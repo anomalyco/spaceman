@@ -1,0 +1,126 @@
+/// Derive a display layout from the user's split tree and known window sizes.
+/// Never write these temporary groupings to workspace state.
+namespace spaceman
+
+pub fn LayoutTree.fitted(
+    tree: LayoutTree,
+    output: Rect,
+    minimums: std.BTreeMap<SlotId, (i32, i32)>,
+) -> Option<LayoutTree> {
+    if minimums.is_empty() {
+        return .None
+    }
+    let candidate = tree.clone()
+    let root = layout_take_root(mut candidate, .Horizontal)
+    layout_set_root(mut candidate, fitting_group_if_needed(move root, output, minimums))
+    let _ = candidate.fit_minimums(output, minimums)
+    if candidate != tree {
+        .Some(move candidate)
+    } else {
+        .None
+    }
+}
+
+/// Whether this fit groups tiles that `requested` keeps apart, so it
+/// differs in more than weights and an edit to it must never be saved.
+pub fn LayoutTree.regroups(tree: LayoutTree, requested: LayoutTree) -> bool {
+    !fitting_same_shape(tree.root, requested.root)
+}
+
+priv fn fitting_same_shape(left: LayoutNode, right: LayoutNode) -> bool {
+    match (left, right) {
+        (.Leaf(left_slot), .Leaf(right_slot)) => left_slot == right_slot
+        (
+            .Split { axis: left_axis, children: left_children, .. },
+            .Split { axis: right_axis, children: right_children, .. },
+        ) => {
+            if left_axis != right_axis || left_children.len() != right_children.len() {
+                return false
+            }
+            for index in 0..left_children.len() {
+                if !fitting_same_shape(left_children[index].node, right_children[index].node) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Grouping neighbors on the other axis saves the smaller of their two
+/// required extents, and costs the sum of their cross-axis minimums. Prefer
+/// the trailing pair to keep the leading tile in place.
+priv fn fitting_group_if_needed(
+    move node: LayoutNode,
+    output: Rect,
+    minimums: std.BTreeMap<SlotId, (i32, i32)>,
+) -> LayoutNode {
+    match move node {
+        .Leaf(slot) => .Leaf(slot)
+        .Split { axis, auto_axis, children } => {
+            let cross = axis.flipped()
+            let sizes = Vec.with_capacity<(i64, i64)>(children.len())
+            let main_sum: i64 = 0
+            for child in children {
+                let main_req = layout_required_extent(child.node, axis, minimums).to_i64()
+                let cross_req = layout_required_extent(child.node, cross, minimums).to_i64()
+                sizes.push((main_req, cross_req))
+                main_sum += main_req
+            }
+            let shortage = main_sum - output.extent(axis).to_i64()
+            let available = output.extent(cross).to_i64()
+            let any_too_tall = sizes.any { size => size.1 > available }
+            if shortage <= 0 || any_too_tall || sizes.len() < 2 {
+                return .Split { axis, auto_axis, children: move children }
+            }
+            let chosen: Option<u64> = .None
+            let pair_count = sizes.len() - 1
+            for offset in 0..pair_count {
+                let idx = pair_count - 1 - offset
+                let first = sizes[idx]
+                let second = sizes[idx + 1]
+                if std.num.min(first.0, second.0) >= shortage && first.1 + second.1 <= available {
+                    chosen = .Some(idx)
+                    break
+                }
+            }
+            let .Some(pair_index) = chosen else {
+                return .Split { axis, auto_axis, children: move children }
+            }
+            let out = Vec.with_capacity<LayoutChild>(children.len() - 1)
+            let left_slot: Option<LayoutChild> = .None
+            let index: u64 = 0
+            for child in move children {
+                if index == pair_index {
+                    left_slot = .Some(move child)
+                } else if index == pair_index + 1 {
+                    if left_slot.take() is .Some(left_raw) {
+                        let (left_weight, left_node) = layout_child_into_parts(move left_raw)
+                        let (right_weight, right_node) = layout_child_into_parts(move child)
+                        let combined_weight = std.u32.saturating_add(left_weight, right_weight)
+                        let stack = LayoutNode.Split {
+                            axis: cross
+                            auto_axis: false
+                            children: [
+                                layout_child(1, move left_node),
+                                layout_child(1, move right_node),
+                            ]
+                        }
+                        out.push(layout_child(combined_weight, move stack))
+                    }
+                } else {
+                    out.push(move child)
+                }
+                index += 1
+            }
+            if out.len() == 1 {
+                let only = layout_take_only_child(move out)
+                let (_, stack) = layout_child_into_parts(move only)
+                stack
+            } else {
+                .Split { axis, auto_axis, children: move out }
+            }
+        }
+    }
+}

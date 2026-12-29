@@ -1,0 +1,1437 @@
+/// Deterministic in-memory `LoopHost.Memory` and `AppLoopInputPort.Memory` layers, their
+/// `TestControl` services (zero op-name overlap with their target services), and core `AppLoop`
+/// smoke tests including an end-to-end `AppLoop` <-> `WorkspaceRuntime` pump test.
+///
+/// Zero capabilities, zero FFI, zero unsafe, zero wall-clock or filesystem access.
+namespace spaceman.runtime
+
+/// Initial virtual monotonic clock (1,000 s) so `AppLoop.new` (`now - 1s`) and deadline tests
+/// (`now - 45s`) always have plenty of headroom.
+priv const LOOP_HOST_CLOCK_START_NS: u64 = 1_000_000_000_000
+/// Initial virtual wall clock in Unix milliseconds.
+priv const LOOP_HOST_UNIX_MILLIS_START: u64 = 1_700_000_000_000
+
+pub struct FakeLoopHostState {
+    priv clock: std.time.Instant
+    priv unix_ms: u64
+    priv logs: Vec<str>
+
+    // Queues and worker
+    priv actions: Vec<Action>
+    priv accept_actions: bool
+    priv controls: Vec<ControlRequest>
+    priv control_responses: std.BTreeMap<u64, std.Result<str, str>>
+    priv worker_commands: Vec<WorkerCommand>
+    priv worker_results: Vec<WorkerResult>
+    priv worker_disconnected: bool
+    priv reject_worker_send: bool
+    priv cancelled: bool
+    priv cancelled_at_send: Vec<bool>
+
+    // Probe and skip marker
+    priv probes: Vec<HostProbe>
+    priv login_requests: Vec<LoginRequest>
+    priv accept_login_requests: bool
+    priv paused_after_skip_recorded: u64
+    priv paused_after_skip_cleared: u64
+
+    // System reads and AX event monitor
+    priv trusted: bool
+    priv current_outputs: std.Result<DisplayOutputs, str>
+    priv topology: Option<DisplayTopology>
+    priv asleep: bool
+    priv displays_asleep_calls: u64
+    priv locked: bool
+    priv frontmost: Option<spaceman.AppInstanceId>
+    priv is_mouse_down: bool
+    priv is_any_mouse_down: bool
+    priv pointer: Option<(i32, i32)>
+    priv point_windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv hover_window: Option<u32>
+    priv server_frames: Option<std.BTreeMap<u32, spaceman.Rect>>
+    priv onscreen_frames: Option<std.BTreeMap<u32, spaceman.Rect>>
+    priv active_space_changed: bool
+    priv space_change_at: Option<std.time.Instant>
+    priv space_gesture_at: Option<std.time.Instant>
+    priv mission_control: bool
+    priv mission_control_at: Option<std.time.Instant>
+    priv events_dirty: bool
+    priv window_created: bool
+    priv frontmost_changed: bool
+    priv session_locked: bool
+    priv invalidations: u64
+
+    // Taps and symbolic hotkey recovery
+    priv swipe_configs: Vec<SwipeMonitorConfig>
+    priv swipe_error: Option<str>
+    priv swipe_healthy: bool
+    priv option_click_states: Vec<spaceman.ToggleState>
+    priv option_click_error: Option<str>
+    priv restore_command_tab_result: std.Result<str, str>
+
+    // Permission guide
+    priv required_error: str
+    priv paused_status: str
+    priv guide_active: bool
+    priv prompt_trust_result: bool
+    priv focus: SettingsFocus
+    priv open_settings_pane: Option<spaceman.DeepLink.Pane>
+
+    // Status item
+    priv status_text: Option<str>
+    priv status_automatic: spaceman.ToggleState
+    priv status_accessibility: spaceman.ToggleState
+    priv status_hud: spaceman.ToggleState
+    priv status_visible: spaceman.ToggleState
+    priv status_launch: Option<LoginItemStatus>
+    priv status_update: Option<str>
+    priv status_layouts: Vec<WorkspaceLayout>
+    priv status_menu: Vec<DisplayWorkspaces>
+
+    // UI publish and host callbacks
+    priv snapshots: Vec<(UiAgentSnapshot, ConfigChange)>
+    priv hud_events: Vec<UiHudEvent>
+    priv toasts: Vec<UiHudEvent.Toast>
+    priv overlay_news: Vec<UiWindowOverlay.News>
+    priv drag_outlines: Vec<Option<UiDragOutline>>
+    priv ghost_updates: Vec<Vec<UiGhostDisplay>>
+    priv focus_cue_updates: Vec<UiFocusCues>
+    priv inventories: Vec<spaceman.OnboardingPlan.Inventory>
+    priv opened_settings: u64
+    priv opened_targets: Vec<spaceman.DeepLink.Target>
+    priv opened_setup: u64
+    priv opened_arrange: u64
+    priv saved_hud: Vec<spaceman.ToggleState>
+
+    // Updater and termination
+    priv update_status: UiUpdateStatus
+    priv update_revision: u64
+    priv update_ready: bool
+    priv update_checks: u64
+    priv update_switches: u64
+    priv update_downloads: u64
+    priv update_install_result: std.Result<InstallOutcome, str>
+    priv update_installs_on_quit: u64
+    priv allowed_terminations: u64
+    priv cancelled_terminations: u64
+}
+
+priv fn fake_loop_host_state_new() -> FakeLoopHostState {
+    FakeLoopHostState {
+        clock: std.time.Instant { ns: LOOP_HOST_CLOCK_START_NS }
+        unix_ms: LOOP_HOST_UNIX_MILLIS_START
+        logs: []
+        actions: []
+        accept_actions: true
+        controls: []
+        control_responses: std.BTreeMap.new()
+        worker_commands: []
+        worker_results: []
+        worker_disconnected: false
+        reject_worker_send: false
+        cancelled: false
+        cancelled_at_send: []
+        probes: []
+        login_requests: []
+        accept_login_requests: true
+        paused_after_skip_recorded: 0
+        paused_after_skip_cleared: 0
+        trusted: true
+        current_outputs: .Ok(test_outputs())
+        topology: .None
+        asleep: false
+        displays_asleep_calls: 0
+        locked: false
+        frontmost: .None
+        is_mouse_down: false
+        is_any_mouse_down: false
+        pointer: .None
+        point_windows: []
+        hover_window: .None
+        server_frames: .None
+        onscreen_frames: .None
+        active_space_changed: false
+        space_change_at: .None
+        space_gesture_at: .None
+        mission_control: false
+        mission_control_at: .None
+        events_dirty: false
+        window_created: false
+        frontmost_changed: false
+        session_locked: false
+        invalidations: 0
+        swipe_configs: []
+        swipe_error: .None
+        swipe_healthy: false
+        option_click_states: []
+        option_click_error: .None
+        restore_command_tab_result: .Ok("native Command-Tab restored")
+        required_error: "Accessibility permission is required"
+        paused_status: "Paused \u{00b7} Accessibility required"
+        guide_active: false
+        prompt_trust_result: false
+        focus: SettingsFocus {}
+        open_settings_pane: .None
+        status_text: .None
+        status_automatic: .Off
+        status_accessibility: .Off
+        status_hud: .Off
+        status_visible: .On
+        status_launch: .None
+        status_update: .None
+        status_layouts: []
+        status_menu: []
+        snapshots: []
+        hud_events: []
+        toasts: []
+        overlay_news: []
+        drag_outlines: []
+        ghost_updates: []
+        focus_cue_updates: []
+        inventories: []
+        opened_settings: 0
+        opened_targets: []
+        opened_setup: 0
+        opened_arrange: 0
+        saved_hud: []
+        update_status: .Unavailable
+        update_revision: 0
+        update_ready: false
+        update_checks: 0
+        update_switches: 0
+        update_downloads: 0
+        update_install_result: .Err("no staged update")
+        update_installs_on_quit: 0
+        allowed_terminations: 0
+        cancelled_terminations: 0
+    }
+}
+
+/// Test-only inspection and mutation handle for `LoopHost.Memory`. Every op name is disjoint from
+/// `LoopHost`.
+pub service LoopHost.TestControl {
+    fn snapshot_host() -> FakeLoopHostState
+    fn replace_host(move next: FakeLoopHostState)
+    fn advance_clock(by: std.time.Duration)
+    fn push_action(move action: Action)
+    fn push_control(id: u64, move command: spaceman.ControlCommand)
+    fn push_worker_result(move result: WorkerResult)
+    fn push_probe(move probe: HostProbe)
+    fn take_worker_commands() -> Vec<WorkerCommand>
+    fn control_response(id: u64) -> Option<std.Result<str, str>>
+    fn is_worker_cancelled() -> bool
+    fn take_cancelled_at_send() -> Vec<bool>
+    fn recorded_logs() -> Vec<str>
+    fn recorded_toasts() -> Vec<UiHudEvent.Toast>
+    fn recorded_overlay_news() -> Vec<UiWindowOverlay.News>
+    fn allowed_termination_count() -> u64
+    fn install_on_quit_count() -> u64
+    fn current_status_text() -> Option<str>
+    fn set_trusted(state: spaceman.ToggleState)
+    fn set_outputs(move next: DisplayOutputs)
+    fn set_topology(next: Option<DisplayTopology>)
+    fn set_space_change_at(at: Option<std.time.Instant>)
+    fn set_space_gesture_at(at: Option<std.time.Instant>)
+    fn set_worker_disconnected(state: spaceman.ToggleState)
+}
+
+pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeLoopHostState>> =
+        std.sync.Shared.new_mutex<FakeLoopHostState>(fake_loop_host_state_new())
+
+    // --- LoopHost: clock and diagnostics ---
+
+    fn now() -> std.time.Instant {
+        state.with_mutex { s => s.clock }
+    }
+
+    fn unix_millis() -> u64 {
+        state.with_mutex { s => s.unix_ms }
+    }
+
+    fn log(line: str) {
+        state.with_mutex { mut s => s.logs.push(line.clone()) }
+    }
+
+    // --- LoopHost: queues and worker ---
+
+    fn try_recv_action() -> Option<Action> {
+        state.with_mutex { mut s => s.actions.try_remove(0) }
+    }
+
+    fn enqueue_action(move action: Action) -> bool {
+        let slot: Option<Action> = .Some(move action)
+        state.with_mutex { mut s =>
+            if !s.accept_actions {
+                false
+            } else {
+                if slot.take() is .Some(item) {
+                    s.actions.push(move item)
+                }
+                true
+            }
+        }
+    }
+
+    fn try_recv_control() -> Option<ControlRequest> {
+        state.with_mutex { mut s => s.controls.try_remove(0) }
+    }
+
+    fn respond_control(id: u64, response: std.Result<str, str>) {
+        state.with_mutex { mut s => s.control_responses.insert(id, response.clone()) }
+    }
+
+    fn send_worker(move command: WorkerCommand) -> bool {
+        let slot: Option<WorkerCommand> = .Some(move command)
+        state.with_mutex { mut s =>
+            if s.reject_worker_send || s.worker_disconnected {
+                false
+            } else {
+                s.cancelled_at_send.push(s.cancelled)
+                if slot.take() is .Some(item) {
+                    s.worker_commands.push(move item)
+                }
+                true
+            }
+        }
+    }
+
+    fn try_recv_worker() -> WorkerPoll {
+        state.with_mutex { mut s =>
+            if s.worker_results.try_remove(0) is .Some(result) {
+                .Item { result: move result }
+            } else if s.worker_disconnected {
+                .Disconnected
+            } else {
+                .Empty
+            }
+        }
+    }
+
+    fn set_cancelled(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.cancelled = next.is_on() }
+    }
+
+    // --- LoopHost: background probe and post-skip pause marker ---
+
+    fn try_recv_probe() -> Option<HostProbe> {
+        state.with_mutex { mut s => s.probes.try_remove(0) }
+    }
+
+    fn request_login(request: LoginRequest) -> bool {
+        state.with_mutex { mut s =>
+            if !s.accept_login_requests {
+                false
+            } else {
+                s.login_requests.push(request)
+                true
+            }
+        }
+    }
+
+    fn record_paused_after_skip() {
+        state.with_mutex { mut s => s.paused_after_skip_recorded += 1 }
+    }
+
+    fn clear_paused_after_skip() {
+        state.with_mutex { mut s => s.paused_after_skip_cleared += 1 }
+    }
+
+    // --- LoopHost: system reads and AX event monitor ---
+
+    fn accessibility_trusted() -> bool {
+        state.with_mutex { s => s.trusted }
+    }
+
+    fn outputs() -> DisplayOutputs fails { LoopHost.Error } {
+        let current = state.with_mutex { s => s.current_outputs.clone() }
+        match move current {
+            .Ok(found) => move found
+            .Err(message) => fail LoopHost.Error { kind: .Unavailable, message: move message }
+        }
+    }
+
+    fn display_topology() -> Option<DisplayTopology> {
+        state.with_mutex { s => s.topology }
+    }
+
+    fn displays_asleep() -> bool {
+        state.with_mutex { mut s =>
+            s.displays_asleep_calls = s.displays_asleep_calls + 1
+            s.asleep
+        }
+    }
+
+    fn screen_locked() -> bool {
+        state.with_mutex { s => s.locked }
+    }
+
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        state.with_mutex { s => s.frontmost }
+    }
+
+    fn mouse_down() -> bool {
+        state.with_mutex { s => s.is_mouse_down }
+    }
+
+    fn any_mouse_button_down() -> bool {
+        state.with_mutex { s => s.is_any_mouse_down }
+    }
+
+    fn mouse_position() -> Option<(i32, i32)> {
+        state.with_mutex { s => s.pointer }
+    }
+
+    fn windows_at_point(_point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+        state.with_mutex { s => s.point_windows.clone() }
+    }
+
+    fn hover_window_at(_point: (i32, i32), _outputs: DisplayOutputs) -> Option<u32> {
+        state.with_mutex { s => s.hover_window }
+    }
+
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { s => s.server_frames.clone() }
+    }
+
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { s => s.onscreen_frames.clone() }
+    }
+
+    fn take_active_space_changed() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.active_space_changed, false) }
+    }
+
+    fn last_active_space_change() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.space_change_at }
+    }
+
+    fn last_space_gesture() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.space_gesture_at }
+    }
+
+    fn mission_control_active(_outputs: DisplayOutputs) -> bool {
+        state.with_mutex { s => s.mission_control }
+    }
+
+    fn last_mission_control() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.mission_control_at }
+    }
+
+    fn take_events_dirty() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.events_dirty, false) }
+    }
+
+    fn take_window_created() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.window_created, false) }
+    }
+
+    fn take_frontmost_changed() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.frontmost_changed, false) }
+    }
+
+    fn take_session_locked() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.session_locked, false) }
+    }
+
+    fn invalidate_events() {
+        state.with_mutex { mut s =>
+            s.events_dirty = true
+            s.invalidations += 1
+        }
+    }
+
+    // --- LoopHost: taps and symbolic hotkey recovery ---
+
+    fn sync_swipe_monitor(config: SwipeMonitorConfig) fails { LoopHost.Error } {
+        let failure = state.with_mutex { mut s =>
+            s.swipe_configs.push(config)
+            s.swipe_healthy = s.swipe_error.is_none() && config.mode != .Off
+            s.swipe_error.clone()
+        }
+        if move failure is .Some(message) {
+            fail LoopHost.Error { kind: .Input, message: move message }
+        }
+    }
+
+    fn swipe_monitor_healthy() -> bool {
+        state.with_mutex { s => s.swipe_healthy }
+    }
+
+    fn set_option_click_guard(next: spaceman.ToggleState) fails { LoopHost.Error } {
+        let failure = state.with_mutex { mut s =>
+            s.option_click_states.push(next)
+            s.option_click_error.clone()
+        }
+        if move failure is .Some(message) {
+            fail LoopHost.Error { kind: .Input, message: move message }
+        }
+    }
+
+    fn restore_command_tab() -> str fails { LoopHost.Error } {
+        let outcome = state.with_mutex { s => s.restore_command_tab_result.clone() }
+        match move outcome {
+            .Ok(message) => move message
+            .Err(message) => fail LoopHost.Error { kind: .Input, message: move message }
+        }
+    }
+
+    // --- LoopHost: permission guide ---
+
+    fn permission_required_error() -> str {
+        state.with_mutex { s => s.required_error.clone() }
+    }
+
+    fn permission_paused_status() -> str {
+        state.with_mutex { s => s.paused_status.clone() }
+    }
+
+    fn permission_guide_active() -> bool {
+        state.with_mutex { s => s.guide_active }
+    }
+
+    fn show_permission_guide() {
+        state.with_mutex { mut s => s.guide_active = true }
+    }
+
+    fn close_permission_guide() {
+        state.with_mutex { mut s => s.guide_active = false }
+    }
+
+    fn prompt_accessibility_trust() -> bool {
+        state.with_mutex { s => s.prompt_trust_result }
+    }
+
+    fn settings_focus() -> SettingsFocus {
+        state.with_mutex { s => s.focus }
+    }
+
+    // --- LoopHost: status item ---
+
+    fn set_status_text(text: str) {
+        state.with_mutex { mut s => s.status_text = .Some(text.clone()) }
+    }
+
+    fn clear_status_text() {
+        state.with_mutex { mut s => s.status_text = .None }
+    }
+
+    fn set_status_automatic(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.status_automatic = next }
+    }
+
+    fn set_status_accessibility(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.status_accessibility = next }
+    }
+
+    fn set_status_hud(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.status_hud = next }
+    }
+
+    fn set_status_visible(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.status_visible = next }
+    }
+
+    fn set_status_launch_at_login(status: LoginItemStatus) {
+        state.with_mutex { mut s => s.status_launch = .Some(status) }
+    }
+
+    fn set_status_update(version: Option<str>) {
+        state.with_mutex { mut s => s.status_update = version.clone() }
+    }
+
+    fn set_status_layouts(layouts: [WorkspaceLayout]) {
+        state.with_mutex { mut s => s.status_layouts = std.slice.to_vec(layouts) }
+    }
+
+    fn set_status_menu(menu: [DisplayWorkspaces]) {
+        state.with_mutex { mut s => s.status_menu = std.slice.to_vec(menu) }
+    }
+
+    // --- LoopHost: UI publish and host callbacks ---
+
+    fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange) {
+        let slot: Option<UiAgentSnapshot> = .Some(move snapshot)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.snapshots.push((move item, config))
+            }
+        }
+    }
+
+    fn publish_hud(move event: UiHudEvent) {
+        let slot: Option<UiHudEvent> = .Some(move event)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.hud_events.push(move item)
+            }
+        }
+    }
+
+    fn publish_toast(move toast: UiHudEvent.Toast) {
+        let slot: Option<UiHudEvent.Toast> = .Some(move toast)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.toasts.push(move item)
+            }
+        }
+    }
+
+    fn publish_window_overlay(move news: UiWindowOverlay.News) {
+        let slot: Option<UiWindowOverlay.News> = .Some(move news)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.overlay_news.push(move item)
+            }
+        }
+    }
+
+    fn publish_drag_outline(outline: Option<UiDragOutline>) {
+        state.with_mutex { mut s => s.drag_outlines.push(outline.clone()) }
+    }
+
+    fn publish_ghost_displays(move displays: Vec<UiGhostDisplay>) {
+        let slot: Option<Vec<UiGhostDisplay>> = .Some(move displays)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.ghost_updates.push(move item)
+            }
+        }
+    }
+
+    fn publish_focus_cues(move cues: UiFocusCues) {
+        let slot: Option<UiFocusCues> = .Some(move cues)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.focus_cue_updates.push(move item)
+            }
+        }
+    }
+
+    fn publish_inventory(move inventory: spaceman.OnboardingPlan.Inventory) {
+        let slot: Option<spaceman.OnboardingPlan.Inventory> = .Some(move inventory)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.inventories.push(move item)
+            }
+        }
+    }
+
+    fn open_settings_pane() -> Option<spaceman.DeepLink.Pane> {
+        state.with_mutex { s => s.open_settings_pane }
+    }
+
+    fn open_settings() fails { LoopHost.Error } {
+        state.with_mutex { mut s => s.opened_settings += 1 }
+    }
+
+    fn open_target(target: spaceman.DeepLink.Target) fails { LoopHost.Error } {
+        state.with_mutex { mut s => s.opened_targets.push(target.clone()) }
+    }
+
+    fn open_setup() fails { LoopHost.Error } {
+        state.with_mutex { mut s => s.opened_setup += 1 }
+    }
+
+    fn open_arrange() fails { LoopHost.Error } {
+        state.with_mutex { mut s => s.opened_arrange += 1 }
+    }
+
+    fn save_hud(next: spaceman.ToggleState) fails { LoopHost.Error } {
+        state.with_mutex { mut s => s.saved_hud.push(next) }
+    }
+
+    // --- LoopHost: updater and termination ---
+
+    fn updater_status() -> UiUpdateStatus {
+        state.with_mutex { s => s.update_status.clone() }
+    }
+
+    fn updater_revision() -> u64 {
+        state.with_mutex { s => s.update_revision }
+    }
+
+    fn updater_ready() -> bool {
+        state.with_mutex { s => s.update_ready }
+    }
+
+    fn updater_check_now() {
+        state.with_mutex { mut s => s.update_checks += 1 }
+    }
+
+    fn updater_confirm_switch() {
+        state.with_mutex { mut s => s.update_switches += 1 }
+    }
+
+    fn updater_open_download() {
+        state.with_mutex { mut s => s.update_downloads += 1 }
+    }
+
+    fn updater_install() -> InstallOutcome fails { LoopHost.Error } {
+        let outcome = state.with_mutex { s => s.update_install_result.clone() }
+        match move outcome {
+            .Ok(installed) => move installed
+            .Err(message) => fail LoopHost.Error { kind: .Update, message: move message }
+        }
+    }
+
+    fn updater_install_on_quit() {
+        state.with_mutex { mut s => s.update_installs_on_quit += 1 }
+    }
+
+    fn allow_next_termination() {
+        state.with_mutex { mut s => s.allowed_terminations += 1 }
+    }
+
+    fn cancel_pending_termination() {
+        state.with_mutex { mut s => s.cancelled_terminations += 1 }
+    }
+
+    // --- LoopHost.TestControl ---
+
+    fn snapshot_host() -> FakeLoopHostState {
+        state.with_mutex { s => s.clone() }
+    }
+
+    fn replace_host(move next: FakeLoopHostState) {
+        let slot: Option<FakeLoopHostState> = .Some(move next)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                let _ = std.mem.replace(mut s, move item)
+            }
+        }
+    }
+
+    fn advance_clock(by: std.time.Duration) {
+        state.with_mutex { mut s =>
+            s.clock = spaceman.instant_add(s.clock, by)
+            s.unix_ms = std.u64.saturating_add(s.unix_ms, spaceman.duration_to_ms(by))
+        }
+    }
+
+    fn push_action(move action: Action) {
+        let slot: Option<Action> = .Some(move action)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.actions.push(move item)
+            }
+        }
+    }
+
+    fn push_control(id: u64, move command: spaceman.ControlCommand) {
+        let slot: Option<spaceman.ControlCommand> = .Some(move command)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.controls.push(ControlRequest { id, command: move item })
+            }
+        }
+    }
+
+    fn push_worker_result(move result: WorkerResult) {
+        let slot: Option<WorkerResult> = .Some(move result)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.worker_results.push(move item)
+            }
+        }
+    }
+
+    fn push_probe(move probe: HostProbe) {
+        let slot: Option<HostProbe> = .Some(move probe)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.probes.push(move item)
+            }
+        }
+    }
+
+    fn take_worker_commands() -> Vec<WorkerCommand> {
+        state.with_mutex { mut s => std.mem.replace(mut s.worker_commands, []) }
+    }
+
+    fn control_response(id: u64) -> Option<std.Result<str, str>> {
+        state.with_mutex { s => s.control_responses.get_cloned(id) }
+    }
+
+    fn is_worker_cancelled() -> bool {
+        state.with_mutex { s => s.cancelled }
+    }
+
+    fn take_cancelled_at_send() -> Vec<bool> {
+        state.with_mutex { mut s => std.mem.replace(mut s.cancelled_at_send, []) }
+    }
+
+    fn recorded_logs() -> Vec<str> {
+        state.with_mutex { s => s.logs.clone() }
+    }
+
+    fn recorded_toasts() -> Vec<UiHudEvent.Toast> {
+        state.with_mutex { s => s.toasts.clone() }
+    }
+
+    fn recorded_overlay_news() -> Vec<UiWindowOverlay.News> {
+        state.with_mutex { s => s.overlay_news.clone() }
+    }
+
+    fn allowed_termination_count() -> u64 {
+        state.with_mutex { s => s.allowed_terminations }
+    }
+
+    fn install_on_quit_count() -> u64 {
+        state.with_mutex { s => s.update_installs_on_quit }
+    }
+
+    fn current_status_text() -> Option<str> {
+        state.with_mutex { s => s.status_text.clone() }
+    }
+
+    fn set_trusted(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.trusted = next.is_on() }
+    }
+
+    fn set_outputs(move next: DisplayOutputs) {
+        let slot: Option<DisplayOutputs> = .Some(move next)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.current_outputs = .Ok(move item)
+            }
+        }
+    }
+
+    fn set_topology(next: Option<DisplayTopology>) {
+        state.with_mutex { mut s => s.topology = next }
+    }
+
+    fn set_space_change_at(at: Option<std.time.Instant>) {
+        state.with_mutex { mut s => s.space_change_at = at }
+    }
+
+    fn set_space_gesture_at(at: Option<std.time.Instant>) {
+        state.with_mutex { mut s => s.space_gesture_at = at }
+    }
+
+    fn set_worker_disconnected(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.worker_disconnected = next.is_on() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Separate in-memory `spaceman.InputPort` layer (zero op-name collision with `LoopHost`)
+// ---------------------------------------------------------------------------
+
+pub struct FakeAppLoopInputState {
+    priv layout: Option<spaceman.KeyboardLayout>
+    priv fail_registrations: u64
+    priv registrations: u64
+    priv live: std.BTreeSet<spaceman.HotkeyRegistrationId>
+    priv listening: bool
+    priv secure: bool
+    priv holder: Option<spaceman.SecureInputHolder>
+    priv pointer: spaceman.InputPort.PointerModifiers
+    priv logs: Vec<str>
+    priv journal: Vec<spaceman.JournalEvent>
+    priv toasts: Vec<str>
+    priv menu_lines: Vec<Option<str>>
+}
+
+priv fn fake_app_loop_input_state_new() -> FakeAppLoopInputState {
+    FakeAppLoopInputState {
+        layout: .None
+        fail_registrations: 0
+        registrations: 0
+        live: std.BTreeSet.new()
+        listening: false
+        secure: false
+        holder: .None
+        pointer: spaceman.InputPort.PointerModifiers {
+            modifiers: spaceman.Modifiers.default()
+            mouse: .Up
+        }
+        logs: []
+        journal: []
+        toasts: []
+        menu_lines: []
+    }
+}
+
+priv fn app_loop_test_keyboard_layout() -> spaceman.KeyboardLayout {
+    let primary: [spaceman.KeyboardLayout.KeyOutput; 9] = [
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x04, character: std.text.Char('h') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x26, character: std.text.Char('j') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x28, character: std.text.Char('k') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x25, character: std.text.Char('l') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x0b, character: std.text.Char('b') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x09, character: std.text.Char('v') },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('=') },
+        spaceman.KeyboardLayout.KeyOutput {
+            key_code: 0x18
+            character: std.text.Char('+')
+            shift: true
+        },
+        spaceman.KeyboardLayout.KeyOutput { key_code: 0x45, character: std.text.Char('+') },
+    ]
+    spaceman.KeyboardLayout.new(
+        spaceman.KeyboardLayout.Fingerprint {
+            selected_source: "test"
+            layout_source: "test-layout"
+            ascii_source: "test-ascii"
+            primary_layout_hash: 1
+            ascii_layout_hash: 2
+        },
+        std.slice.to_vec(primary),
+        [],
+        [],
+    )
+}
+
+/// Test-only control handle for `AppLoopInputPort.Memory` (disjoint from `spaceman.InputPort`).
+pub service AppLoopInputPort.TestControl {
+    fn set_fail_registrations(count: u64)
+    fn set_pointer_modifiers(pointer: spaceman.InputPort.PointerModifiers)
+    fn set_secure_input(state: spaceman.ToggleState)
+    fn set_secure_holder(holder: Option<spaceman.SecureInputHolder>)
+    fn live_count() -> u64
+    fn is_listening() -> bool
+    fn input_logs() -> Vec<str>
+}
+
+pub layer AppLoopInputPort.Memory: spaceman.InputPort, AppLoopInputPort.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeAppLoopInputState>> =
+        std.sync.Shared.new_mutex<FakeAppLoopInputState>(fake_app_loop_input_state_new())
+
+    fn plan(
+        workspaces: [spaceman.WorkspaceId],
+        shortcuts: spaceman.Shortcuts,
+    ) -> spaceman.HotkeyPlan fails { spaceman.InputPort.Error } {
+        let current = state.with_mutex { s =>
+            match s.layout {
+                .Some(layout) => layout.clone()
+                .None => app_loop_test_keyboard_layout()
+            }
+        }
+        match try spaceman.HotkeyPlan.build(current, workspaces, shortcuts) {
+            .Ok(planned) => move planned
+            .Err(error) =>
+                fail spaceman.InputPort.Error { kind: .Plan, message: move error.message }
+        }
+    }
+
+    fn register(
+        move plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { spaceman.InputPort.Error } {
+        let assigned: Option<spaceman.HotkeyRegistrationId> = state.with_mutex { mut s =>
+            if s.fail_registrations > 0 {
+                s.fail_registrations -= 1
+                .None
+            } else {
+                s.registrations += 1
+                let id = spaceman.HotkeyRegistrationId.from_raw(s.registrations)
+                let _ = s.live.insert(id)
+                .Some(id)
+            }
+        }
+        let .Some(id) = assigned else {
+            fail spaceman.InputPort.Error {
+                kind: .Register
+                message: "hotkey is unavailable (-9878)"
+            }
+        }
+        (id, spaceman.HotkeyTable.registered(move plan))
+    }
+
+    fn unregister(id: spaceman.HotkeyRegistrationId) {
+        state.with_mutex { mut s =>
+            let _ = s.live.remove(id)
+        }
+    }
+
+    fn layout() -> spaceman.KeyboardLayout.Fingerprint fails { spaceman.InputPort.Error } {
+        state.with_mutex { s =>
+            match s.layout {
+                .Some(current) => current.fingerprint().to_owned()
+                .None => app_loop_test_keyboard_layout().fingerprint().to_owned()
+            }
+        }
+    }
+
+    fn listen() {
+        state.with_mutex { mut s => s.listening = true }
+    }
+
+    fn secure_input() -> bool {
+        state.with_mutex { s => s.secure }
+    }
+
+    fn secure_input_holder() -> Option<spaceman.SecureInputHolder> {
+        state.with_mutex { s => s.holder.clone() }
+    }
+
+    fn modifiers() -> spaceman.InputPort.PointerModifiers {
+        state.with_mutex { s => s.pointer }
+    }
+
+    fn log(line: str) {
+        state.with_mutex { mut s => s.logs.push(line.clone()) }
+    }
+
+    fn journal(move event: spaceman.JournalEvent) {
+        let slot: Option<spaceman.JournalEvent> = .Some(move event)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.journal.push(move item)
+            }
+        }
+    }
+
+    fn toast(message: str) {
+        state.with_mutex { mut s => s.toasts.push(message.clone()) }
+    }
+
+    fn menu_line(line: Option<str>) {
+        state.with_mutex { mut s => s.menu_lines.push(line.clone()) }
+    }
+
+    // --- AppLoopInputPort.TestControl ---
+
+    fn set_fail_registrations(count: u64) {
+        state.with_mutex { mut s => s.fail_registrations = count }
+    }
+
+    fn set_pointer_modifiers(pointer: spaceman.InputPort.PointerModifiers) {
+        state.with_mutex { mut s => s.pointer = pointer }
+    }
+
+    fn set_secure_input(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.secure = next.is_on() }
+    }
+
+    fn set_secure_holder(holder: Option<spaceman.SecureInputHolder>) {
+        state.with_mutex { mut s => s.holder = holder.clone() }
+    }
+
+    fn live_count() -> u64 {
+        state.with_mutex { s => s.live.len() }
+    }
+
+    fn is_listening() -> bool {
+        state.with_mutex { s => s.listening }
+    }
+
+    fn input_logs() -> Vec<str> {
+        state.with_mutex { s => s.logs.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared smoke-test helpers
+// ---------------------------------------------------------------------------
+
+priv fn app_loop_test_init() -> AppLoopInit {
+    let config = spaceman.config.Config.default()
+    AppLoopInit {
+        scope: .Both
+        hotkey_workspaces: spaceman.WorkspaceId.numbered()
+        settings: SettingsSnapshot.from_config(config)
+        config_stamp: .None
+        trusted: true
+        setup_tour_open: false
+        paused_after_skip: false
+        launch_status: .Ok(.Disabled)
+        build_version: "0.3.11"
+    }
+}
+
+priv fn app_loop_test_ok_status(move active: Vec<spaceman.WorkspaceId>) -> WorkerResult {
+    let status = test_empty_status()
+    status.active = move active
+    .Status {
+        result: .Ok(move status)
+        focus_cues: UiFocusCues.default()
+    }
+}
+
+/// Pumps every queued `WorkerCommand` from `LoopHost.Memory` through `runtime.execute`, pushing
+/// each returned `WorkerResult` back to `LoopHost.Memory`. Returns whether `.Stop` was seen.
+priv fn app_loop_test_pump_worker(
+    mut runtime: WorkspaceRuntime,
+) -> bool needs { Backend, LoopHost.TestControl } {
+    let stopped = false
+    let commands = LoopHost.TestControl.take_worker_commands()
+    for command in move commands {
+        if command is .Stop {
+            stopped = true
+            continue
+        }
+        if runtime.execute(move command) is .Some(result) {
+            LoopHost.TestControl.push_worker_result(move result)
+        }
+    }
+    stopped
+}
+
+/// Finishes `AppLoop.new`'s initial retile and the immediate fallback retile (since `AppLoop.new`
+/// seeds `last_refresh = now - 1s`) so the worker starts cleanly idle.
+priv fn app_loop_test_settle_boot(
+    mut agent: AppLoop,
+) needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    for _ in 0..3 {
+        let commands = LoopHost.TestControl.take_worker_commands()
+        if commands.is_empty() {
+            break
+        }
+        for _ in move commands {
+            LoopHost.TestControl.push_worker_result(
+                app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+            )
+        }
+        assert agent.tick() == .Continue
+    }
+    assert LoopHost.TestControl.take_worker_commands().is_empty()
+}
+
+priv fn app_loop_test_assert_healthy_logs(logs: [str]) {
+    for line in logs {
+        let lower = std.text.ascii_lower_str(line)
+        assert !std.text.contains(lower, "panic")
+        assert !std.text.contains(lower, "error")
+        assert !std.text.contains(lower, "fatal")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Smoke tests
+// ---------------------------------------------------------------------------
+
+test "AppLoop boots automatic, answers ctl status JSON, and quits cleanly after RestoreAll" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        assert AppLoopInputPort.TestControl.live_count() == 1
+        assert AppLoopInputPort.TestControl.is_listening()
+
+        // Initial Retile is in flight immediately on boot.
+        let boot_commands = LoopHost.TestControl.take_worker_commands()
+        assert boot_commands.len() == 1
+        assert boot_commands[0] is .Action { action: .Retile, .. }
+
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        LoopHost.TestControl.push_control(1, .Status)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(1)
+            == .Some(.Ok("{\"active_workspaces\":[1,6],\"busy\":false,\"last_error\":null,\"mode\":\"automatic\"}"))
+
+        // Settle the fallback retile so the worker is idle before quitting.
+        app_loop_test_settle_boot(mut agent)
+        assert agent.timer_tolerance() == spaceman.duration_from_ms(5)
+
+        // Request quit over the control socket.
+        LoopHost.TestControl.push_control(2, .Quit)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(2) == .Some(.Ok("quit queued"))
+        assert AppLoopInputPort.TestControl.live_count() == 0
+
+        let quit_commands = LoopHost.TestControl.take_worker_commands()
+        assert quit_commands.len() == 1
+        assert quit_commands[0] is .RestoreAll
+
+        // Completing RestoreAll sends Stop, allows termination, and returns Quit.
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        assert agent.tick() == .Quit
+        let stop_commands = LoopHost.TestControl.take_worker_commands()
+        assert stop_commands.len() == 1
+        assert stop_commands[0] is .Stop
+        assert LoopHost.TestControl.allowed_termination_count() == 1
+        assert LoopHost.TestControl.install_on_quit_count() == 1
+
+        let host_logs = LoopHost.TestControl.recorded_logs()
+        let input_logs = AppLoopInputPort.TestControl.input_logs()
+        app_loop_test_assert_healthy_logs(host_logs.view_of())
+        app_loop_test_assert_healthy_logs(input_logs.view_of())
+    }
+}
+
+test "AppLoop holds focused input during Space slide and does not preempt post-slide retile" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let slide_at = LoopHost.now()
+        LoopHost.TestControl.set_space_change_at(.Some(slide_at))
+        LoopHost.TestControl.push_action(.Worker { action: .Focus { direction: .Right } })
+        assert agent.tick() == .Continue
+        // Held by SPACE_TRANSITION_SETTLE (700 ms): nothing sent yet.
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Advance past 700 ms: post-slide Retile runs ahead of the held Focus command (#770).
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(700))
+        assert agent.tick() == .Continue
+        let retile_commands = LoopHost.TestControl.take_worker_commands()
+        assert retile_commands.len() == 1
+        assert retile_commands[0] is .Action { action: .Retile, .. }
+        assert !LoopHost.TestControl.is_worker_cancelled()
+
+        // Newer input arriving while the held Focus is already queued must NOT preempt the retile.
+        LoopHost.TestControl.push_action(.Worker { action: .Focus { direction: .Left } })
+        assert agent.drain_fast_actions() == .Continue
+        assert !LoopHost.TestControl.is_worker_cancelled()
+
+        // Once the post-slide retile finishes, the held Focus(Right) dispatches first.
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let next_commands = LoopHost.TestControl.take_worker_commands()
+        assert next_commands.len() == 1
+        assert next_commands[0] is .Action { action: .Focus { direction: .Right }, .. }
+    }
+}
+
+test "AppLoop enforces restart 45s cancel, Terminate upgrade, quit 15s+5s grace, and RestoreCommandTab" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        // RestoreCommandTab delegates directly to LoopHost.
+        LoopHost.TestControl.push_control(10, .RestoreCommandTab)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(10)
+            == .Some(.Ok("native Command-Tab restored"))
+
+        // Start a restart whose restore keeps failing until the 45 s deadline cancels it.
+        LoopHost.TestControl.push_control(11, .Restart)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(11) == .Some(.Ok("restart queued"))
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        assert agent.tick() == .Continue
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(45))
+        assert agent.tick() == .Continue
+        // Restart cancelled and resumed automatic tiling.
+        assert AppLoopInputPort.TestControl.live_count() == 1
+        app_loop_test_settle_boot(mut agent)
+
+        // Start a Quit, keep RestoreAll in flight, upgrade to Terminate, and verify 15s + 5s grace.
+        LoopHost.TestControl.push_action(.Ui { action: .Quit })
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        LoopHost.TestControl.push_action(.Terminate)
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(15))
+        // Still inside the 5 s in-flight grace window.
+        assert agent.tick() == .Continue
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(5))
+        assert agent.tick() == .TerminateAppKit
+        let stop_commands = LoopHost.TestControl.take_worker_commands()
+        assert stop_commands.len() == 1
+        assert stop_commands[0] is .Stop
+    }
+}
+
+test "AppLoop RestartKeepParked refuses while busy or stopping and exits without restoring" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        // Busy worker: refused without stopping or sending RestoreAll.
+        LoopHost.TestControl.push_control(20, .Queue(.Retile))
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.push_control(21, .RestartKeepParked)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(21)
+            == .Some(.Err("Spaceman is busy; retry restart"))
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Complete the retile, then queue a worker action ahead of handoff on the same tick: refused.
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+        )
+        assert agent.tick() == .Continue
+        app_loop_test_settle_boot(mut agent)
+        LoopHost.TestControl.push_action(.Worker { action: .Retile })
+        LoopHost.TestControl.push_control(24, .RestartKeepParked)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(24)
+            == .Some(.Err("Spaceman is busy; retry restart"))
+        app_loop_test_settle_boot(mut agent)
+
+        // Idle with Settings open on Rules: stops cleanly with only .Stop (no .RestoreAll),
+        // releases hotkeys, allows termination, and reports the open pane.
+        let snap = LoopHost.TestControl.snapshot_host()
+        snap.open_settings_pane = .Some(.Rules)
+        LoopHost.TestControl.replace_host(move snap)
+        LoopHost.TestControl.push_control(22, .RestartKeepParked)
+        LoopHost.TestControl.push_control(25, .Status)
+        assert agent.tick() == .Quit
+        assert LoopHost.TestControl.control_response(22)
+            == .Some(.Ok("restart queued (keep-parked, settings=rules)"))
+        assert LoopHost.TestControl.control_response(25)
+            == .Some(.Err("Spaceman agent is stopping"))
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] is .Stop
+        assert AppLoopInputPort.TestControl.live_count() == 0
+        assert LoopHost.TestControl.snapshot_host().allowed_terminations == 1
+
+        // Already stopping: refused.
+        LoopHost.TestControl.push_control(23, .RestartKeepParked)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(23)
+            == .Some(.Err("Spaceman agent is stopping"))
+    }
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        // Closed Settings omits the settings= suffix, and an earlier Quit wins over handoff.
+        LoopHost.TestControl.push_control(30, .RestartKeepParked)
+        assert agent.tick() == .Quit
+        assert LoopHost.TestControl.control_response(30)
+            == .Some(.Ok("restart queued (keep-parked)"))
+    }
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        LoopHost.TestControl.push_action(.Ui { action: .Quit })
+        LoopHost.TestControl.push_control(31, .RestartKeepParked)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(31)
+            == .Some(.Err("Spaceman agent is stopping"))
+    }
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        // Paused with a failed restore awaiting retry: refused as busy.
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.push_control(32, .RestartKeepParked)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(32)
+            == .Some(.Err("Spaceman is busy; retry restart"))
+    }
+}
+
+/// End-to-end `AppLoop` <-> `WorkspaceRuntime` pump body across boot, `ctl debug` privacy,
+/// `SwitchWorkspace(2)` parking, and `ctl quit` restoration.
+///
+/// Kept as a package-private `needs { Backend }` helper because `Backend.Memory` and
+/// `Backend.TestControl` are `priv` (file-private) companions in `backend_memory_tests.blood` and
+/// `ParkPermit.into_write` is restricted to that file. Call from `provide { Backend.Memory }` in
+/// `backend_memory_tests.blood`, or wrap in a `test` here once `Backend.Memory` and
+/// `Backend.TestControl` are marked `pub`.
+priv fn app_loop_test_run_e2e_pump(
+    secret_title: str,
+    secret_document: str,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        LoopHost.TestControl.set_outputs(outputs.clone())
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        let agent = AppLoop.new(app_loop_test_init())
+
+        // Pump boot retile(s) until idle.
+        for _ in 0..3 {
+            let _ = app_loop_test_pump_worker(mut runtime)
+            assert agent.tick() == .Continue
+        }
+
+        // Request `ctl debug` and pump it through WorkspaceRuntime.
+        LoopHost.TestControl.push_control(1, .Debug)
+        assert agent.tick() == .Continue
+        let _ = app_loop_test_pump_worker(mut runtime)
+        assert agent.tick() == .Continue
+        let .Some(.Ok(debug_json)) = LoopHost.TestControl.control_response(1) else {
+            assert false
+            return
+        }
+        assert std.text.contains(debug_json, "\"displays\"")
+        assert !std.text.contains(debug_json, secret_title)
+        assert !std.text.contains(debug_json, secret_document)
+
+        // Switch to workspace 2 through `ctl` so the window is parked durably.
+        LoopHost.TestControl.push_control(
+            2,
+            .Queue { action: .SwitchWorkspace { workspace: test_ws(2) } },
+        )
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(2)
+            == .Some(.Ok("switch to workspace 2 queued"))
+        let _ = app_loop_test_pump_worker(mut runtime)
+        assert agent.tick() == .Continue
+        assert runtime.parked_len() == 1
+
+        // Quit through `ctl`: RestoreAll unparks the window, then Stop + Quit.
+        LoopHost.TestControl.push_control(3, .Quit)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(3) == .Some(.Ok("quit queued"))
+        let _ = app_loop_test_pump_worker(mut runtime)
+        assert runtime.parked_len() == 0
+        assert agent.tick() == .Quit
+        assert app_loop_test_pump_worker(mut runtime)
+
+        let host_logs = LoopHost.TestControl.recorded_logs()
+        app_loop_test_assert_healthy_logs(host_logs.view_of())
+    }
+}
+
+test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in display" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.labs.window_overlay = true
+        let chord = init.settings.shortcuts.modifier.with_shift()
+        let agent = AppLoop.new(move init)
+        app_loop_test_settle_boot(mut agent)
+
+        // Hold the overlay chord alone: armed at t=0, warms at 60 ms, shows warm snapshot at 150 ms.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: chord
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(60))
+        assert agent.tick() == .Continue
+        let warm_commands = LoopHost.TestControl.take_worker_commands()
+        assert warm_commands.len() == 1
+        assert warm_commands[0] is .Action { action: .WindowOverlay { command: .Snapshot }, .. }
+
+        let snapshot = UiWindowOverlay { displays: [] }
+        let status = test_empty_status()
+        status.active = [test_ws(1), test_ws(6)]
+        status.window_overlay = .Some(snapshot.clone())
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move status)
+            focus_cues: UiFocusCues.default()
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_overlay_news().is_empty()
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(90))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_overlay_news() == [.Show { overlay: move snapshot }]
+
+        // Release chord -> Hide.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: spaceman.Modifiers.default()
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        let news = LoopHost.TestControl.recorded_overlay_news()
+        assert news.len() == 2
+        assert news[1] is .Hide
+
+        // Built-in display auto-pause requires 2 consecutive samples and emits TOAST_PAUSED.
+        LoopHost.TestControl.set_topology(.Some(DisplayTopology { builtin: 1, external: 0 }))
+        LoopHost.TestControl.push_action(.Ui { action: .SetPauseOnBuiltinDisplay { state: .On } })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_toasts().is_empty()
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(500))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_toasts() == [UiHudEvent.Toast.paused(TOAST_PAUSED)]
+    }
+}

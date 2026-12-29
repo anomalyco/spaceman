@@ -1,0 +1,880 @@
+/// Settings shortcut catalog, workspace shortcut grouping, and click-to-record press resolution.
+///
+/// Pure and platform-neutral: `BUILT_IN_ACTION_DEFAULTS` in `shortcuts.blood` is the single source
+/// of truth for non-workspace built-in default chords, and `KeyboardLayout` is optional so callers
+/// without a live macOS layout still resolve physical ANSI keys deterministically.
+namespace spaceman
+
+/// Namespace owner for Settings shortcut catalog rows and default-chord queries.
+@derive(Copy)
+pub struct ShortcutCatalog {
+}
+
+/// Card section grouping rows in Settings > Shortcuts.
+@derive(Copy, Eq, Show)
+pub enum ShortcutCatalog.Section {
+    SwitchAndMove
+    TilingAndWindows
+}
+
+/// One display-only summary row or recordable action row in Settings > Shortcuts.
+@derive(Eq, Show)
+pub struct ShortcutCatalog.Row {
+    pub section: ShortcutCatalog.Section
+    pub recordable: bool
+    pub is_custom: bool
+    pub is_paused_secure: bool
+    pub command: str
+    pub title: str
+    pub subtitle: Option<str>
+    pub keycaps: Vec<str>
+}
+
+/// Namespace owner for click-to-record key-press resolution and conflict checks.
+@derive(Copy)
+pub struct ShortcutRecorder {
+}
+
+/// Outcome of pressing one physical key while recording a shortcut, before conflict checks.
+@derive(Eq, Show)
+pub enum ShortcutRecorder.Press {
+    Ignore
+    Cancel
+    Unbind
+    Chord { chord: Chord }
+    Refused { message: str }
+}
+
+priv struct ShortcutCatalog.Action {
+    priv section: ShortcutCatalog.Section
+    priv command: str
+    priv title: str
+}
+
+@derive(Copy, Eq)
+priv enum ShortcutCatalog.WorkspaceKind {
+    Switch
+    Move
+}
+
+priv enum ShortcutCatalog.Occupant {
+    Action { command: str, title: str }
+    Other { title: str }
+}
+
+priv const RECORDER_NEEDS_MODIFIER: str = "Add ⌥, ⌃ or ⌘"
+priv const RECORDER_SHIFT_ALONE: str = "⇧ alone isn't enough: add ⌥, ⌃ or ⌘"
+priv const RECORDER_UNSUPPORTED: str = "That key can't be a shortcut"
+
+priv const CATALOG_ACTIONS: [ShortcutCatalog.Action; 24] = [
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "back-and-forth", title: "Previous workspace" },
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "move-workspace next", title: "Move workspace to next display" },
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "switch next", title: "Step to next workspace on display" },
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "switch prev", title: "Step to previous workspace on display" },
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "move next", title: "Move window to next workspace on display" },
+    ShortcutCatalog.Action { section: .SwitchAndMove, command: "move prev", title: "Move window to previous workspace on display" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus next", title: "Next window" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus prev", title: "Previous window" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus recent", title: "Last used window" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus left", title: "Focus left" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus down", title: "Focus down" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus up", title: "Focus up" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "focus right", title: "Focus right" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "move-direction left", title: "Move left" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "move-direction down", title: "Move down" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "move-direction up", title: "Move up" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "move-direction right", title: "Move right" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "layout", title: "Flip split" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "resize shrink", title: "Shrink tile" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "resize grow", title: "Grow tile" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "float", title: "Toggle floating window" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "fullscreen", title: "Fullscreen layout" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "balance", title: "Balance layout" },
+    ShortcutCatalog.Action { section: .TilingAndWindows, command: "retile", title: "Retile" },
+]
+
+/// Builds all Settings > Shortcuts rows: numbered and named workspace summary/split rows, the 6
+/// recordable Switch & move actions, and the 18 recordable Tiling & windows actions.
+pub fn ShortcutCatalog.rows(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+) -> Vec<ShortcutCatalog.Row> {
+    ShortcutCatalog.rows_with_running(shortcuts, shortcuts, named_workspaces)
+}
+
+/// Builds Settings > Shortcuts rows from the saved `shortcuts` table while evaluating each row's
+/// `is_paused_secure` flag against the currently `running` table by underlying workspace or action
+/// identity (so a rejected edit that splits or merges a workspace range never drops live warnings).
+pub fn ShortcutCatalog.rows_with_running(
+    shortcuts: Shortcuts,
+    running: Shortcuts,
+    named_workspaces: [WorkspaceId],
+) -> Vec<ShortcutCatalog.Row> {
+    let out: Vec<ShortcutCatalog.Row> = []
+    ShortcutCatalog.push_numbered_rows(mut out, shortcuts, running, .Switch, .None)
+    ShortcutCatalog.push_numbered_rows(mut out, shortcuts, running, .Move, .None)
+    ShortcutCatalog.push_named_rows(mut out, shortcuts, running, named_workspaces, .Switch, .None)
+    ShortcutCatalog.push_named_rows(mut out, shortcuts, running, named_workspaces, .Move, .None)
+    let running_only = ShortcutCatalog.running_only_rows(running, shortcuts, named_workspaces)
+    for entry in move running_only {
+        let caps = std.text.join(entry.keycaps, "")
+        out.push(ShortcutCatalog.Row {
+            section: .SwitchAndMove
+            recordable: false
+            is_custom: false
+            is_paused_secure: entry.is_paused_secure
+            command: ""
+            title: move entry.title
+            subtitle: .Some("Still runs $caps")
+            keycaps: []
+        })
+    }
+    for action in CATALOG_ACTIONS {
+        out.push(ShortcutCatalog.action_row(shortcuts, running, named_workspaces, action))
+    }
+    out
+}
+
+/// Rows `running` shows for workspaces `saved` gives no row at all (with `defaults = false`, those
+/// it binds nothing to) while `running` still runs a chord for them, grouped as `running`'s own
+/// rows group them. Empty when `saved` keeps its built-ins, since every workspace already has a
+/// saved row.
+priv fn ShortcutCatalog.running_only_rows(
+    running: Shortcuts,
+    saved: Shortcuts,
+    named_workspaces: [WorkspaceId],
+) -> Vec<ShortcutCatalog.Row> {
+    if saved.defaults {
+        return []
+    }
+    let out: Vec<ShortcutCatalog.Row> = []
+    ShortcutCatalog.push_numbered_rows(mut out, running, running, .Switch, .Some(saved))
+    ShortcutCatalog.push_numbered_rows(mut out, running, running, .Move, .Some(saved))
+    ShortcutCatalog.push_named_rows(mut out, running, running, named_workspaces, .Switch, .Some(saved))
+    ShortcutCatalog.push_named_rows(mut out, running, running, named_workspaces, .Move, .Some(saved))
+    out
+}
+
+/// Compact keycap string (for example `"⌥0"` or `"⌥M"`) for the first chord that switches to
+/// `workspace`, or `.None` when no shortcut switches to it.
+pub fn ShortcutCatalog.workspace_switch_hint(
+    shortcuts: Shortcuts,
+    workspace: WorkspaceId,
+) -> Option<str> {
+    let chords = ShortcutCatalog.workspace_active_chords(shortcuts, .Switch, workspace)
+    if chords.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(chords[0].keycaps(), ""))
+}
+
+/// Resolves a single physical key press during shortcut recording.
+pub fn ShortcutRecorder.resolve_press(
+    key_code: u16,
+    modifiers: Modifiers,
+    characters: str,
+    layout: Option<view KeyboardLayout>,
+) -> ShortcutRecorder.Press {
+    if ShortcutRecorder.is_modifier_key_code(key_code) {
+        return .Ignore
+    }
+    if !modifiers.can_bind() {
+        if key_code == 0x35 {
+            return .Cancel
+        }
+        if key_code == 0x33 || key_code == 0x75 {
+            return .Unbind
+        }
+    }
+    let .Some(name) = ShortcutRecorder.key_name(key_code, characters, layout) else {
+        return .Refused { message: RECORDER_UNSUPPORTED }
+    }
+    if !modifiers.can_bind() {
+        let message = if modifiers.shift { RECORDER_SHIFT_ALONE } else { RECORDER_NEEDS_MODIFIER }
+        return .Refused { message }
+    }
+    match try Chord.parse("${modifiers.source()}+$name") {
+        .Ok(chord) => .Chord { chord }
+        .Err(_) => .Refused { message: RECORDER_UNSUPPORTED }
+    }
+}
+
+/// Named (letter) workspaces from `config_named` and `active`, sorted and deduplicated
+/// (matching oracle `recorder::enabled_named_workspaces`).
+pub fn ShortcutRecorder.enabled_named_workspaces(
+    config_named: [WorkspaceId],
+    active: [WorkspaceId],
+) -> Vec<WorkspaceId> {
+    let set = std.BTreeSet.new<WorkspaceId>()
+    for workspace in config_named {
+        if workspace.letter().is_some() {
+            set.insert(workspace)
+        }
+    }
+    for workspace in active {
+        if workspace.letter().is_some() {
+            set.insert(workspace)
+        }
+    }
+    set.to_vec_cloned()
+}
+
+/// Returns a human-readable refusal (for example `"Used by Focus left"`) when `chord` (or its
+/// alternate Shift spelling on `layout`) is already owned by a shortcut other than
+/// `target_command`, or `.None` when free or owned solely by `target_command`.
+pub fn ShortcutRecorder.conflict(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    target_command: str,
+    chord: Chord,
+    layout: Option<view KeyboardLayout>,
+) -> Option<str> {
+    let target_parsed = ShortcutCatalog.parse_command(target_command)
+    if ShortcutRecorder.check_spelling(shortcuts, named_workspaces, target_command, target_parsed, chord) is .Some(message) {
+        return .Some(message)
+    }
+    if ShortcutRecorder.shifted_twin(chord, layout) is .Some(twin) {
+        return ShortcutRecorder.check_spelling(shortcuts, named_workspaces, target_command, target_parsed, twin)
+    }
+    .None
+}
+
+priv fn ShortcutCatalog.parse_command(source: str) -> Option<Shortcuts.Command> {
+    match try Shortcuts.Command.parse(source) {
+        .Ok(parsed) => parsed
+        .Err(_) => .None
+    }
+}
+
+priv fn ShortcutCatalog.workspace_title_prefix(kind: ShortcutCatalog.WorkspaceKind) -> str {
+    match kind {
+        .Switch => "Switch to workspace"
+        .Move => "Move window to workspace"
+    }
+}
+
+priv fn ShortcutCatalog.named_default_title(kind: ShortcutCatalog.WorkspaceKind) -> str {
+    match kind {
+        .Switch => "Switch to a named workspace"
+        .Move => "Move window to a named workspace"
+    }
+}
+
+priv fn ShortcutCatalog.workspace_shift(kind: ShortcutCatalog.WorkspaceKind) -> ShiftLayer {
+    match kind {
+        .Switch => .Base
+        .Move => .Shifted
+    }
+}
+
+priv fn ShortcutCatalog.workspace_modifiers(kind: ShortcutCatalog.WorkspaceKind, base: Modifiers) -> Modifiers {
+    base.with_shift_layer(ShortcutCatalog.workspace_shift(kind))
+}
+
+priv fn ShortcutCatalog.workspace_command(
+    kind: ShortcutCatalog.WorkspaceKind,
+    workspace: WorkspaceId,
+) -> Shortcuts.Command {
+    let canonical = workspace.canonical()
+    match kind {
+        .Switch => .Switch(canonical)
+        .Move => .Move(canonical)
+    }
+}
+
+priv fn ShortcutCatalog.workspace_active_chords(
+    shortcuts: Shortcuts,
+    kind: ShortcutCatalog.WorkspaceKind,
+    workspace: WorkspaceId,
+) -> Vec<Chord> {
+    let target = ShortcutCatalog.workspace_command(kind, workspace)
+    let chords: Vec<Chord> = []
+    for binding in shortcuts.bindings {
+        if binding.command is .Some(command) && command == target {
+            chords.push(binding.chord)
+        }
+    }
+    if shortcuts.defaults {
+        let shift = ShortcutCatalog.workspace_shift(kind)
+        if Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace) is .Some(default_chord) {
+            if shortcuts.binding(default_chord) is .Unset && !chords.contains(default_chord) {
+                chords.push(default_chord)
+            }
+        }
+    }
+    chords
+}
+
+priv fn ShortcutCatalog.extra_chords_subtitle(chords: [Chord]) -> Option<str> {
+    if chords.len() <= 1 {
+        return .None
+    }
+    let extras = Vec.with_capacity<str>(chords.len() - 1)
+    for index in 1..chords.len() {
+        extras.push(std.text.join(chords[index].keycaps(), ""))
+    }
+    let joined = std.text.join(extras, ", ")
+    .Some("Also $joined")
+}
+
+priv fn ShortcutCatalog.chords_pause_secure(chords: [Chord]) -> bool {
+    !chords.is_empty() && !chords[0].modifiers.works_during_secure_input()
+}
+
+priv fn ShortcutCatalog.workspace_pauses_secure(
+    shortcuts: Shortcuts,
+    kind: ShortcutCatalog.WorkspaceKind,
+    workspace: WorkspaceId,
+) -> bool {
+    let chords = ShortcutCatalog.workspace_active_chords(shortcuts, kind, workspace)
+    ShortcutCatalog.chords_pause_secure(chords.view_of())
+}
+
+priv fn ShortcutCatalog.workspace_custom_row(
+    title: str,
+    chords: [Chord],
+    live_chords: [Chord],
+) -> ShortcutCatalog.Row {
+    let keycaps: Vec<str> = if chords.is_empty() {
+        []
+    } else {
+        chords[0].keycaps()
+    }
+    let is_paused_secure = ShortcutCatalog.chords_pause_secure(live_chords)
+    ShortcutCatalog.Row {
+        section: .SwitchAndMove
+        recordable: false
+        is_custom: true
+        is_paused_secure
+        command: ""
+        title: title.clone()
+        subtitle: ShortcutCatalog.extra_chords_subtitle(chords)
+        keycaps: move keycaps
+    }
+}
+
+priv fn ShortcutCatalog.push_sorted_entries(
+    mut out: Vec<ShortcutCatalog.Row>,
+    move entries: Vec<(u8, ShortcutCatalog.Row)>,
+) {
+    entries.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    }
+    for (_, row) in move entries {
+        out.push(move row)
+    }
+}
+
+priv fn ShortcutCatalog.push_numbered_rows(
+    mut out: Vec<ShortcutCatalog.Row>,
+    shortcuts: Shortcuts,
+    running: Shortcuts,
+    kind: ShortcutCatalog.WorkspaceKind,
+    absent_from: Option<view Shortcuts>,
+) {
+    let default_numbers: Vec<u8> = []
+    let default_paused_secure = false
+    let entries: Vec<(u8, ShortcutCatalog.Row)> = []
+    let prefix = ShortcutCatalog.workspace_title_prefix(kind)
+    let shift = ShortcutCatalog.workspace_shift(kind)
+
+    for workspace in WorkspaceId.numbered() {
+        let .Some(number) = workspace.number() else { continue }
+        let .Some(default_chord) = Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace) else {
+            continue
+        }
+        let chords = ShortcutCatalog.workspace_active_chords(shortcuts, kind, workspace)
+        if absent_from is .Some(saved) {
+            if chords.is_empty()
+                || !ShortcutCatalog.workspace_active_chords(saved, kind, workspace).is_empty()
+            {
+                continue
+            }
+        }
+        if shortcuts.defaults && chords.len() == 1 && chords[0] == default_chord {
+            default_numbers.push(number)
+            if !default_paused_secure
+                && ShortcutCatalog.workspace_pauses_secure(running, kind, workspace)
+            {
+                default_paused_secure = true
+            }
+        } else if shortcuts.defaults || !chords.is_empty() {
+            let live_chords = ShortcutCatalog.workspace_active_chords(running, kind, workspace)
+            let row = ShortcutCatalog.workspace_custom_row(
+                "$prefix $number",
+                chords.view_of(),
+                live_chords.view_of(),
+            )
+            entries.push((number, move row))
+        }
+    }
+
+    if !default_numbers.is_empty() {
+        let first = default_numbers[0]
+        let mods = ShortcutCatalog.workspace_modifiers(kind, shortcuts.modifier)
+        let caps = mods.keycaps()
+        caps.push(ShortcutCatalog.format_number_keycap(default_numbers.view_of()))
+        let ranges = ShortcutCatalog.format_number_ranges(default_numbers.view_of())
+        entries.push((first, ShortcutCatalog.Row {
+            section: .SwitchAndMove
+            recordable: false
+            is_custom: false
+            is_paused_secure: default_paused_secure
+            command: ""
+            title: "$prefix $ranges"
+            subtitle: .None
+            keycaps: move caps
+        }))
+    }
+
+    ShortcutCatalog.push_sorted_entries(mut out, move entries)
+}
+
+priv fn ShortcutCatalog.push_named_rows(
+    mut out: Vec<ShortcutCatalog.Row>,
+    shortcuts: Shortcuts,
+    running: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    kind: ShortcutCatalog.WorkspaceKind,
+    absent_from: Option<view Shortcuts>,
+) {
+    let unique = std.BTreeSet.new<u8>()
+    for workspace in named_workspaces {
+        if workspace.letter() is .Some(letter) {
+            let _ = unique.insert(letter)
+        }
+    }
+    let default_letters: Vec<u8> = []
+    let default_paused_secure = false
+    let entries: Vec<(u8, ShortcutCatalog.Row)> = []
+    let prefix = ShortcutCatalog.workspace_title_prefix(kind)
+    let shift = ShortcutCatalog.workspace_shift(kind)
+
+    for letter in unique.to_vec_cloned() {
+        let .Ok(workspace) = (try WorkspaceId.named(letter)) else { continue }
+        let .Some(default_chord) = Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace) else {
+            continue
+        }
+        let chords = ShortcutCatalog.workspace_active_chords(shortcuts, kind, workspace)
+        if absent_from is .Some(saved) {
+            if chords.is_empty()
+                || !ShortcutCatalog.workspace_active_chords(saved, kind, workspace).is_empty()
+            {
+                continue
+            }
+        }
+        if shortcuts.defaults && chords.len() == 1 && chords[0] == default_chord {
+            default_letters.push(letter)
+            if !default_paused_secure
+                && ShortcutCatalog.workspace_pauses_secure(running, kind, workspace)
+            {
+                default_paused_secure = true
+            }
+        } else if shortcuts.defaults || !chords.is_empty() {
+            let label = std.text.from_scalar(letter.to_u32())
+            let live_chords = ShortcutCatalog.workspace_active_chords(running, kind, workspace)
+            let row = ShortcutCatalog.workspace_custom_row(
+                "$prefix $label",
+                chords.view_of(),
+                live_chords.view_of(),
+            )
+            entries.push((letter, move row))
+        }
+    }
+
+    // The generic A…Z row names no workspace, so a filtered list never shows it.
+    if absent_from.is_none() && shortcuts.defaults && entries.is_empty() {
+        let mods = ShortcutCatalog.workspace_modifiers(kind, shortcuts.modifier)
+        let caps = mods.keycaps()
+        caps.push("A…Z")
+        let is_paused_secure = if default_letters.is_empty() {
+            running.defaults
+                && !ShortcutCatalog.workspace_modifiers(kind, running.modifier)
+                    .works_during_secure_input()
+        } else {
+            default_paused_secure
+        }
+        out.push(ShortcutCatalog.Row {
+            section: .SwitchAndMove
+            recordable: false
+            is_custom: false
+            is_paused_secure
+            command: ""
+            title: ShortcutCatalog.named_default_title(kind)
+            subtitle: .None
+            keycaps: move caps
+        })
+        return
+    }
+
+    if !default_letters.is_empty() {
+        let first = default_letters[0]
+        let labels = Vec.with_capacity<str>(default_letters.len())
+        for letter in default_letters {
+            labels.push(std.text.from_scalar(letter.to_u32()))
+        }
+        let joined = std.text.join(labels, ", ")
+        let mods = ShortcutCatalog.workspace_modifiers(kind, shortcuts.modifier)
+        let caps = mods.keycaps()
+        caps.push(joined.clone())
+        entries.push((first, ShortcutCatalog.Row {
+            section: .SwitchAndMove
+            recordable: false
+            is_custom: false
+            is_paused_secure: default_paused_secure
+            command: ""
+            title: "$prefix $joined"
+            subtitle: .None
+            keycaps: move caps
+        }))
+    }
+
+    ShortcutCatalog.push_sorted_entries(mut out, move entries)
+}
+
+priv fn ShortcutCatalog.consecutive_runs(numbers: [u8]) -> Vec<(u8, u8)> {
+    let runs: Vec<(u8, u8)> = []
+    for number in numbers {
+        if !runs.is_empty() {
+            let last = runs.len() - 1
+            let (start, end) = runs[last]
+            if number == end + 1 {
+                runs[last] = (start, number)
+                continue
+            }
+        }
+        runs.push((number, number))
+    }
+    runs
+}
+
+/// Formats sorted workspace numbers `1..=10` as compact title ranges using U+2013 (`1\u{2013}10`).
+priv fn ShortcutCatalog.format_number_ranges(numbers: [u8]) -> str {
+    let runs = ShortcutCatalog.consecutive_runs(numbers)
+    let parts = Vec.with_capacity<str>(runs.len())
+    for (start, end) in runs {
+        if start == end {
+            parts.push("$start")
+        } else {
+            parts.push("$start\u{2013}$end")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Formats sorted workspace numbers `1..=10` as physical number-row keycaps: `1…9, 0`, `2…9, 0`.
+priv fn ShortcutCatalog.format_number_keycap(numbers: [u8]) -> str {
+    let digits: Vec<u8> = []
+    let has_ten = false
+    for number in numbers {
+        if number < 10 {
+            digits.push(number)
+        } else if number == 10 {
+            has_ten = true
+        }
+    }
+    let runs = ShortcutCatalog.consecutive_runs(digits.view_of())
+    let parts = Vec.with_capacity<str>(runs.len() + 1)
+    for (start, end) in runs {
+        let span = end - start
+        if span == 0 {
+            parts.push("$start")
+        } else if span == 1 {
+            parts.push("$start, $end")
+        } else {
+            parts.push("$start…$end")
+        }
+    }
+    if has_ten {
+        parts.push("0")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn ShortcutCatalog.action_active_chords(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    command_name: str,
+    parsed: Option<Shortcuts.Command>,
+) -> (Vec<Chord>, Option<Chord>) {
+    let active_default = Shortcuts.action_default_chord(shortcuts, named_workspaces, command_name)
+    let chords: Vec<Chord> = []
+    if parsed is .Some(target) {
+        for binding in shortcuts.bindings {
+            if binding.command is .Some(command) && command == target {
+                chords.push(binding.chord)
+            }
+        }
+    }
+    if active_default is .Some(default_chord) {
+        if shortcuts.binding(default_chord) is .Unset && !chords.contains(default_chord) {
+            chords.push(default_chord)
+        }
+    }
+    (chords, active_default)
+}
+
+priv fn ShortcutCatalog.action_row(
+    shortcuts: Shortcuts,
+    running: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    action: ShortcutCatalog.Action,
+) -> ShortcutCatalog.Row {
+    let parsed = ShortcutCatalog.parse_command(action.command)
+    let (chords, active_default) =
+        ShortcutCatalog.action_active_chords(shortcuts, named_workspaces, action.command, parsed)
+    let (live_chords, _) =
+        ShortcutCatalog.action_active_chords(running, named_workspaces, action.command, parsed)
+    let claimed_by: Option<WorkspaceId> = if shortcuts.defaults && active_default.is_none() {
+        match Shortcuts.raw_action_default_chord(shortcuts.modifier, action.command) {
+            .Some(chord) => named_workspace_for_key(named_workspaces, chord.key)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let is_custom = match active_default {
+        .Some(default_chord) => !(chords.len() == 1 && chords[0] == default_chord)
+        .None => !chords.is_empty()
+    }
+    let subtitle: Option<str> = if chords.is_empty() {
+        match claimed_by {
+            .Some(workspace) => .Some("Claimed by workspace $workspace")
+            .None => .None
+        }
+    } else {
+        ShortcutCatalog.extra_chords_subtitle(chords.view_of())
+    }
+    let keycaps: Vec<str> = if chords.is_empty() {
+        []
+    } else {
+        chords[0].keycaps()
+    }
+    let is_paused_secure = ShortcutCatalog.chords_pause_secure(live_chords.view_of())
+    ShortcutCatalog.Row {
+        section: action.section
+        recordable: true
+        is_custom
+        is_paused_secure
+        command: action.command.clone()
+        title: action.title.clone()
+        subtitle: move subtitle
+        keycaps: move keycaps
+    }
+}
+
+priv fn ShortcutCatalog.sentence(description: str) -> str {
+    if description.is_empty() {
+        return ""
+    }
+    let decoded = std.text.decode_char(description, 0)
+    let first = uppercased_unicode(scalar_to_str(decoded.c))
+    if decoded.len >= description.len() {
+        return first
+    }
+    let rest: view str = description[decoded.len..description.len()]
+    let out = first
+    out.push(rest.to_owned())
+    out
+}
+
+priv fn ShortcutCatalog.occupant(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    chord: Chord,
+) -> Option<ShortcutCatalog.Occupant> {
+    let lookup = shortcuts.binding(chord)
+    match move lookup {
+        .Disabled => return .None
+        .Bound(command) => {
+            for action in CATALOG_ACTIONS {
+                if ShortcutCatalog.parse_command(action.command) is .Some(parsed) && parsed == command {
+                    return .Some(.Action {
+                        command: action.command.clone()
+                        title: action.title.clone()
+                    })
+                }
+            }
+            let title = ShortcutCatalog.sentence(command.description())
+            return .Some(.Other { title: move title })
+        }
+        .Unset => {}
+    }
+    if shortcuts.scratchpad && chord.is_scratchpad() {
+        let title = if chord.modifiers.shift {
+            "Move window to or from the scratchpad"
+        } else {
+            "Show or hide the scratchpad"
+        }
+        return .Some(.Other { title })
+    }
+    if !shortcuts.defaults {
+        return .None
+    }
+    // Enabled named workspaces take precedence over built-in letter shortcuts when they overlap.
+    if named_workspace_for_key(named_workspaces, chord.key) is .Some(workspace) {
+        if chord.modifiers == shortcuts.modifier {
+            return .Some(.Other { title: "Switch to workspace $workspace" })
+        }
+        if chord.modifiers == shortcuts.modifier.with_shift() {
+            return .Some(.Other { title: "Move window to workspace $workspace" })
+        }
+    }
+    for action in CATALOG_ACTIONS {
+        if Shortcuts.raw_action_default_chord(shortcuts.modifier, action.command) == .Some(chord) {
+            return .Some(.Action {
+                command: action.command.clone()
+                title: action.title.clone()
+            })
+        }
+    }
+    let .Number(number) = chord.key else {
+        return .None
+    }
+    if (try WorkspaceId.new(number)).is_err() {
+        return .None
+    }
+    if chord.modifiers == shortcuts.modifier {
+        .Some(.Other { title: "Switch to workspace $number" })
+    } else if chord.modifiers == shortcuts.modifier.with_shift() {
+        .Some(.Other { title: "Move window to workspace $number" })
+    } else {
+        .None
+    }
+}
+
+priv fn ShortcutRecorder.is_modifier_key_code(key_code: u16) -> bool {
+    key_code >= 0x36 && key_code <= 0x3f
+}
+
+priv fn ShortcutRecorder.us_ansi_character(key_code: u16) -> Option<std.text.Char> {
+    for (code, letter) in US_ANSI_LETTER_CODES {
+        if code == key_code {
+            return .Some(std.text.Char(letter.to_u32()))
+        }
+    }
+    for (character, code) in PHYSICAL_PUNCTUATION_KEY_CODES {
+        if code == key_code {
+            return .Some(character)
+        }
+    }
+    .None
+}
+
+priv fn ShortcutRecorder.fallback_character(characters: str) -> Option<std.text.Char> {
+    let .Some(character) = KeyboardLayout.one_scalar(characters) else {
+        return .None
+    }
+    // Reject ASCII control scalars, whitespace, and AppKit's PUA function-key scalars (F13-F20).
+    if character < 0x20 || character == 0x7f || (character >= 0xf700 && character <= 0xf8ff) {
+        return .None
+    }
+    if std.text.is_whitespace(character) {
+        return .None
+    }
+    .Some(character)
+}
+
+priv fn ShortcutRecorder.key_name(
+    key_code: u16,
+    characters: str,
+    layout: Option<view KeyboardLayout>,
+) -> Option<str> {
+    if KeyboardLayout.is_keypad_key_code(key_code) {
+        return .None
+    }
+    let wide = key_code.to_u32()
+    for index in 0..WORKSPACE_NUMBER_ROW.len() {
+        if WORKSPACE_NUMBER_ROW[index] == wide {
+            return if index == 9 { .Some("0") } else { .Some("${index + 1}") }
+        }
+    }
+    if key_code_name(key_code) is .Some(named) {
+        return .Some(named)
+    }
+    let from_layout: Option<std.text.Char> = match layout {
+        .Some(active) => active.base_character(wide)
+        .None => .None
+    }
+    let typed: Option<std.text.Char> = match from_layout {
+        .Some(character) => .Some(character)
+        .None => match ShortcutRecorder.us_ansi_character(key_code) {
+            .Some(character) => .Some(character)
+            .None => ShortcutRecorder.fallback_character(characters)
+        }
+    }
+    let .Some(character) = typed else {
+        return .None
+    }
+    .Some(lowercased_unicode(scalar_to_str(character)))
+}
+
+priv fn ShortcutRecorder.logical_key(key: Key) -> LogicalKey {
+    match key {
+        .Character(character) => .Character(character)
+        .Number(number) => .Semantic(.Workspace(number))
+        .Code(0x30) => .Semantic(.Tab)
+        .Code(0x31) => .Semantic(.Space)
+        .Code(code) => .Semantic(.KeyCode(code))
+    }
+}
+
+priv fn ShortcutRecorder.shifted_twin(
+    chord: Chord,
+    layout: Option<view KeyboardLayout>,
+) -> Option<Chord> {
+    if !chord.modifiers.shift {
+        return .None
+    }
+    let from_layout: Option<std.text.Char> = match layout {
+        .Some(active) => active.shifted(ShortcutRecorder.logical_key(chord.key))
+        .None => .None
+    }
+    let resolved: Option<std.text.Char> = match from_layout {
+        .Some(character) => .Some(character)
+        .None => shifted_character(chord.key)
+    }
+    let .Some(typed) = resolved else {
+        return .None
+    }
+    if std.text.is_alphanumeric(typed) || std.text.is_whitespace(typed) {
+        return .None
+    }
+    let modifiers = Modifiers { shift: false, ..chord.modifiers }
+    if !modifiers.can_bind() {
+        return .None
+    }
+    let text = scalar_to_str(typed)
+    match try Chord.parse("${modifiers.source()}+$text") {
+        .Ok(twin) if twin.key != chord.key => .Some(twin)
+        .Ok(_) | .Err(_) => .None
+    }
+}
+
+priv fn ShortcutRecorder.check_spelling(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    target_command: str,
+    target_parsed: Option<Shortcuts.Command>,
+    spelling: Chord,
+) -> Option<str> {
+    let .Some(occupant) = ShortcutCatalog.occupant(shortcuts, named_workspaces, spelling) else {
+        return .None
+    }
+    match occupant {
+        .Action { command, title } => {
+            if command == target_command {
+                return .None
+            }
+            if target_parsed is .Some(target) {
+                if ShortcutCatalog.parse_command(command) is .Some(owner) && owner == target {
+                    return .None
+                }
+            }
+            .Some("Used by $title")
+        }
+        .Other { title } => .Some("Used by $title")
+    }
+}

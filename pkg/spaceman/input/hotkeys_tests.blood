@@ -1,0 +1,821 @@
+namespace spaceman
+
+@derive(Copy, Eq, Show)
+priv enum SampleHotkeyDefaults {
+    Include
+    Omit
+}
+
+priv fn sample_hotkey_output(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+    }
+}
+
+priv fn sample_hotkey_shifted(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        shift: true
+    }
+}
+
+priv fn sample_hotkey_dead(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        dead: true
+    }
+}
+
+priv fn sample_hotkey_shifted_dead(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        shift: true
+        dead: true
+    }
+}
+
+priv fn sample_hotkey_layout() -> KeyboardLayout {
+    let primary: [KeyboardLayout.KeyOutput; 9] = [
+        sample_hotkey_output(60, 'h'),
+        sample_hotkey_output(61, 'j'),
+        sample_hotkey_output(62, 'k'),
+        sample_hotkey_output(63, 'l'),
+        sample_hotkey_output(64, 'f'),
+        sample_hotkey_output(65, '/'),
+        sample_hotkey_output(66, '-'),
+        sample_hotkey_output(67, '='),
+        sample_hotkey_output(68, '`'),
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    sample_keyboard_layout(primary, empty)
+}
+
+/// German QWERTZ as `UCKeyTranslate` reports it: the default shortcuts' keys, and what Option and
+/// Option+Shift type on them. `@` and `[ ] | { } \` come only from Option.
+priv fn sample_hotkey_german() -> KeyboardLayout {
+    let primary: [KeyboardLayout.KeyOutput; 11] = [
+        sample_hotkey_output(4, 'h'),
+        sample_hotkey_output(38, 'j'),
+        sample_hotkey_output(40, 'k'),
+        sample_hotkey_output(37, 'l'),
+        sample_hotkey_output(3, 'f'),
+        sample_hotkey_output(26, '7'),
+        sample_hotkey_shifted(26, '/'),
+        sample_hotkey_output(44, '-'),
+        sample_hotkey_shifted(29, '='),
+        sample_hotkey_shifted_dead(24, '`'),
+        sample_hotkey_shifted(42, '\''),
+    ]
+    let option: [KeyboardLayout.KeyOutput; 15] = [
+        sample_hotkey_output(4, 0x00aa),   // feminine ordinal indicator
+        sample_hotkey_output(38, 0x00ba),  // masculine ordinal indicator
+        sample_hotkey_output(40, 0x2206),  // increment
+        sample_hotkey_output(37, '@'),
+        sample_hotkey_shifted(37, 0xfb02), // fl ligature
+        sample_hotkey_output(3, 0x0192),   // latin small f with hook
+        sample_hotkey_output(18, 0x00a1),  // inverted exclamation mark
+        sample_hotkey_output(23, '['),
+        sample_hotkey_output(22, ']'),
+        sample_hotkey_output(26, '|'),
+        sample_hotkey_shifted(26, '\\'),
+        sample_hotkey_output(28, '{'),
+        sample_hotkey_output(25, '}'),
+        sample_hotkey_shifted_dead(22, '^'),
+        sample_hotkey_output(44, 0x2013),  // en dash (U+2013)
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    sample_keyboard_layout(primary, empty).with_option_layer(option)
+}
+
+priv fn sample_hotkey_action(plan: HotkeyPlan, description: str) -> Option<WorkerAction> {
+    for entry in plan.registrations {
+        if entry.description == description {
+            return .Some(entry.action.clone())
+        }
+    }
+    .None
+}
+
+priv fn sample_hotkey_find_description(
+    plan: HotkeyPlan,
+    description: str,
+) -> Option<HotkeyPlan.Registration> {
+    for entry in plan.registrations {
+        if entry.description == description {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn sample_hotkey_registrations(
+    plan: HotkeyPlan,
+    action: WorkerAction,
+) -> Vec<HotkeyPlan.Registration> {
+    let out: Vec<HotkeyPlan.Registration> = []
+    for entry in plan.registrations {
+        if entry.action == action {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn sample_hotkey_chords(plan: HotkeyPlan, description: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for entry in plan.registrations {
+        if entry.description == description {
+            out.push((entry.key_code, entry.modifiers))
+        }
+    }
+    out
+}
+
+priv fn sample_hotkey_has_chord(plan: HotkeyPlan, key_code: u32, modifiers: u32) -> bool {
+    for entry in plan.registrations {
+        if entry.key_code == key_code && entry.modifiers == modifiers {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sample_hotkey_shortcuts(
+    defaults: SampleHotkeyDefaults,
+    bindings: [(str, str)],
+) -> Shortcuts fails { Shortcuts.Error } {
+    sample_hotkey_shortcuts_with_modifier(defaults, .None, bindings)?
+}
+
+priv fn sample_hotkey_shortcuts_with_modifier(
+    defaults: SampleHotkeyDefaults,
+    modifier: Option<str>,
+    bindings: [(str, str)],
+) -> Shortcuts fails { Shortcuts.Error } {
+    let raw = Shortcuts.Raw.default()
+    raw.defaults = defaults is .Include
+    raw.modifier = modifier.clone()
+    for (chord, command) in bindings {
+        raw.bindings.insert(chord.clone(), command.clone())
+    }
+    raw.parse()?
+}
+
+test "pin shortcut runs the same action as ctl pin" {
+    assert Shortcuts.Command.Pin.to_worker_action() == .TogglePin
+}
+
+test "last used window shortcut runs the same action as ctl focus recent" {
+    assert Shortcuts.Command.FocusRecent.to_worker_action() == .FocusRecent
+}
+
+test "registrations carry switch move layout and float actions including zero key" {
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, Shortcuts.default())?
+    let one = WorkspaceId.new(1)?
+    let ten = WorkspaceId.new(10)?
+    let cases: [(str, WorkerAction); 16] = [
+        ("switch workspace 1", .SwitchWorkspace(one)),
+        ("toggle fullscreen layout", .ToggleFullscreenLayout),
+        ("toggle floating window", .ToggleFloat),
+        ("toggle layout", .ToggleLayout),
+        ("workspace back-and-forth", .WorkspaceBackAndForth),
+        ("move workspace to next display", .MoveWorkspaceToDisplay(.Next)),
+        ("shrink layout", .Resize(.Shrink)),
+        ("grow layout", .Resize(.Grow)),
+        ("cycle workspace windows", .CycleFocus),
+        ("cycle workspace windows backward", .CycleFocusPrevious),
+        ("focus left", .Focus(.Left)),
+        ("focus right", .Focus(.Right)),
+        ("move window left", .Reorder(.Left)),
+        ("move window right", .Reorder(.Right)),
+        ("switch workspace 10", .SwitchWorkspace(ten)),
+        ("move window to workspace 10", .MoveFocused(ten)),
+    ]
+    for (description, expected) in cases {
+        let .Some(found) = sample_hotkey_action(plan, description) else {
+            assert false
+            return
+        }
+        assert found == expected
+    }
+}
+
+test "scratchpad shortcuts register only while the lab is on" {
+    let enabled = WorkspaceId.numbered()
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_hotkey_output(42, '\\')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(primary, empty)
+
+    let off = HotkeyPlan.build(layout, enabled, Shortcuts.default())?
+    let off_count: u64 = 0
+    for entry in off.registrations {
+        if entry.action is .Scratchpad(_) {
+            off_count += 1
+        }
+    }
+    assert off_count == 0
+
+    let shortcuts = Shortcuts.default()
+    shortcuts.scratchpad = true
+    let on = HotkeyPlan.build(layout, enabled, shortcuts)?
+    let found: Vec<(u32, u32, WorkerAction)> = []
+    for entry in on.registrations {
+        if entry.action is .Scratchpad(_) {
+            found.push((entry.key_code, entry.modifiers, entry.action.clone()))
+        }
+    }
+    let expected: Vec<(u32, u32, WorkerAction)> = [
+        (42, OPTION_KEY, .Scratchpad(.Toggle)),
+        (42, OPTION_KEY | SHIFT_KEY, .Scratchpad(.Mark)),
+    ]
+    assert found == expected
+    assert on.registrations.len() == off.registrations.len() + 2
+}
+
+test "full plan contains all thirty seven registrations" {
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, Shortcuts.default())?
+    assert plan.registrations.len() == 37
+    assert plan.registrations.cap() >= 37
+    let move_ws = sample_hotkey_registrations(plan, .MoveWorkspaceToDisplay(.Next))
+    assert move_ws.len() == 1
+    assert move_ws[0].modifiers == (OPTION_KEY | SHIFT_KEY)
+}
+
+test "float shortcut is option shift space and collides with nothing" {
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, Shortcuts.default())?
+    let floats = sample_hotkey_registrations(plan, .ToggleFloat)
+    assert floats.len() == 1
+    // Physical kVK_Space, so every keyboard layout can press it.
+    assert floats[0].key_code == 0x31
+    assert floats[0].modifiers == (OPTION_KEY | SHIFT_KEY)
+    assert floats[0].description == "toggle floating window"
+
+    let seen: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    for entry in plan.registrations {
+        assert seen.insert((entry.key_code, entry.modifiers))
+    }
+    assert seen.len() == plan.registrations.len()
+}
+
+test "named workspace claims its letter shortcuts" {
+    let enabled = WorkspaceId.numbered()
+    let h = WorkspaceId.named('H')?
+    enabled.push(h)
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, Shortcuts.default())?
+    assert sample_hotkey_action(plan, "switch workspace H") == .Some(.SwitchWorkspace(h))
+    assert sample_hotkey_action(plan, "move window to workspace H") == .Some(.MoveFocused(h))
+    assert sample_hotkey_action(plan, "focus left") == .None
+    assert sample_hotkey_action(plan, "move window left") == .None
+}
+
+test "layout required shift is composed with command modifiers" {
+    let primary: [KeyboardLayout.KeyOutput; 9] = [
+        sample_hotkey_output(60, 'h'),
+        sample_hotkey_output(61, 'j'),
+        sample_hotkey_output(62, 'k'),
+        sample_hotkey_output(63, 'l'),
+        sample_hotkey_output(64, 'f'),
+        sample_hotkey_shifted(65, '/'),
+        sample_hotkey_output(66, '-'),
+        sample_hotkey_output(67, '='),
+        sample_hotkey_output(68, '`'),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let layout = sample_keyboard_layout(primary, empty_keys)
+    let plan = HotkeyPlan.build(layout, empty_ws, Shortcuts.default())?
+    let toggles = sample_hotkey_registrations(plan, .ToggleLayout)
+    assert toggles.len() == 1
+    assert toggles[0].modifiers == (OPTION_KEY | SHIFT_KEY)
+}
+
+test "duplicate chords skip only the conflicting shortcut" {
+    let primary: [KeyboardLayout.KeyOutput; 9] = [
+        sample_hotkey_output(60, 'h'),
+        sample_hotkey_output(60, 'j'),
+        sample_hotkey_output(62, 'k'),
+        sample_hotkey_output(63, 'l'),
+        sample_hotkey_output(64, 'f'),
+        sample_hotkey_output(65, '/'),
+        sample_hotkey_output(66, '-'),
+        sample_hotkey_output(67, '='),
+        sample_hotkey_output(68, '`'),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let layout = sample_keyboard_layout(primary, empty_keys)
+    let plan = HotkeyPlan.build(layout, empty_ws, Shortcuts.default())?
+    assert sample_hotkey_action(plan, "focus left") == .Some(.Focus(.Left))
+    assert sample_hotkey_action(plan, "focus down") == .None
+    assert sample_hotkey_action(plan, "toggle layout") == .Some(.ToggleLayout)
+    assert (plan.warnings.any { warning => warning.contains("skipped focus down") })
+}
+
+test "italian pro without a grave keeps tiling and remaps shifted punctuation" {
+    // Italian Pro: no key types a plain grave, `/` is Shift+7 (virtual key 0x1a, the physical 7
+    // key), and `=` is Shift+0 (0x1d, the physical 0 key).
+    let primary: [KeyboardLayout.KeyOutput; 8] = [
+        sample_hotkey_output(4, 'h'),
+        sample_hotkey_output(38, 'j'),
+        sample_hotkey_output(40, 'k'),
+        sample_hotkey_output(37, 'l'),
+        sample_hotkey_output(3, 'f'),
+        sample_hotkey_shifted(0x1a, '/'),
+        sample_hotkey_output(0x1b, '-'),
+        sample_hotkey_shifted(0x1d, '='),
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let italian = sample_keyboard_layout(primary, empty)
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(italian, enabled, Shortcuts.default())?
+
+    // The semantic number row still owns Option+Shift+7 and Option+Shift+0.
+    let .Some(move_7) = sample_hotkey_find_description(plan, "move window to workspace 7") else {
+        assert false
+        return
+    }
+    let .Some(move_10) = sample_hotkey_find_description(plan, "move window to workspace 10") else {
+        assert false
+        return
+    }
+    assert move_7.key_code == 0x1a
+    assert move_10.key_code == 0x1d
+
+    // Each shifted punctuation shortcut moves to its plain ANSI physical key instead of colliding
+    // with a workspace chord or disappearing.
+    let cases: [(str, u32, u32); 4] = [
+        ("toggle layout", 0x2c, OPTION_KEY),
+        ("grow layout", 0x18, OPTION_KEY),
+        ("shrink layout", 0x1b, OPTION_KEY),
+        // The missing grave falls back to the key above Tab.
+        ("cycle workspace windows", 0x32, OPTION_KEY),
+    ]
+    for (description, key_code, modifiers) in cases {
+        let .Some(entry) = sample_hotkey_find_description(plan, description) else {
+            assert false
+            return
+        }
+        assert entry.key_code == key_code
+        assert entry.modifiers == modifiers
+    }
+    let .Some(focus_left) = sample_hotkey_find_description(plan, "focus left") else {
+        assert false
+        return
+    }
+    assert focus_left.key_code == 4
+    assert focus_left.modifiers == OPTION_KEY
+    assert focus_left.action == .Focus(.Left)
+    let .Some(switch_1) = sample_hotkey_find_description(plan, "switch workspace 1") else {
+        assert false
+        return
+    }
+    assert switch_1.key_code == 0x12
+    assert plan.warnings.is_empty()
+}
+
+test "german dead grave key still plans the cycle shortcut" {
+    // German QWERTZ exposes no live grave; the only one is a dead key on 0x0a.
+    let primary: [KeyboardLayout.KeyOutput; 9] = [
+        sample_hotkey_output(4, 'h'),
+        sample_hotkey_output(38, 'j'),
+        sample_hotkey_output(40, 'k'),
+        sample_hotkey_output(37, 'l'),
+        sample_hotkey_output(3, 'f'),
+        sample_hotkey_shifted(0x2c, '/'),
+        sample_hotkey_output(0x1b, '-'),
+        sample_hotkey_output(0x18, '='),
+        sample_hotkey_dead(0x0a, '`'),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let german = sample_keyboard_layout(primary, empty_keys)
+    let plan = HotkeyPlan.build(german, empty_ws, Shortcuts.default())?
+    let cycles = sample_hotkey_registrations(plan, .CycleFocus)
+    assert cycles.len() == 1
+    assert cycles[0].key_code == 0x0a
+    assert cycles[0].modifiers == OPTION_KEY
+    assert plan.warnings.is_empty()
+}
+
+test "layout without letters keeps semantic and punctuation shortcuts" {
+    // Cyrillic without an ASCII-capable fallback cannot type h, j, k or l at all.
+    let primary: [KeyboardLayout.KeyOutput; 7] = [
+        sample_hotkey_output(60, 0x0436), // zhe
+        sample_hotkey_output(61, 0x0434), // de
+        sample_hotkey_output(62, 0x043b), // el
+        sample_hotkey_output(63, 0x043e), // o
+        sample_hotkey_output(65, '/'),
+        sample_hotkey_output(66, '-'),
+        sample_hotkey_output(67, '='),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let layout = sample_keyboard_layout(primary, empty_keys)
+    let plan = HotkeyPlan.build(layout, empty_ws, Shortcuts.default())?
+    assert sample_hotkey_action(plan, "focus left") == .None
+    assert sample_hotkey_action(plan, "toggle layout") == .Some(.ToggleLayout)
+    assert sample_hotkey_action(plan, "workspace back-and-forth") == .Some(.WorkspaceBackAndForth)
+    assert sample_hotkey_action(plan, "cycle workspace windows") == .Some(.CycleFocus)
+    assert (plan.warnings.any { warning =>
+        warning.contains("skipped focus left") && warning.contains("does not produce 'h'")
+    })
+}
+
+test "workspace step bindings register by default" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 1] = [("ctrl+alt+h", "switch next")]
+    let bindings = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, bindings)?
+    assert sample_hotkey_registrations(plan, .StepWorkspace(.Next)).len() == 1
+    assert plan.warnings.is_empty()
+}
+
+test "configured binding replaces the built in shortcut on its chord" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 1] = [("alt+j", "layout")]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, shortcuts)?
+    // Option+J now flips the split instead of focusing down, with no collision warning.
+    let toggles = sample_hotkey_registrations(plan, .ToggleLayout)
+    assert (toggles.any { entry => entry.key_code == 61 && entry.modifiers == OPTION_KEY })
+    assert sample_hotkey_action(plan, "focus down") == .None
+    // The built-in Option+/ stays, and so does Option+Shift+J.
+    assert (toggles.any { entry => entry.key_code == 65 })
+    assert sample_hotkey_action(plan, "move window down") == .Some(.Reorder(.Down))
+    assert plan.warnings.is_empty()
+}
+
+test "arrow keys and extra modifiers register their virtual key codes" {
+    let entries: [(str, str); 4] = [
+        ("alt+left", "move-direction left"),
+        ("alt+shift+ctrl+right", "focus right"),
+        ("alt+shift+b", "balance"),
+        ("ctrl+alt+w", "resize width 1200"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let primary: [KeyboardLayout.KeyOutput; 2] = [
+        sample_hotkey_output(11, 'b'),
+        sample_hotkey_output(13, 'w'),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let layout = sample_keyboard_layout(primary, empty_keys)
+    let plan = HotkeyPlan.build(layout, empty_ws, shortcuts)?
+    let reorder = sample_hotkey_registrations(plan, .Reorder(.Left))
+    assert (reorder.any { entry => entry.key_code == 0x7b && entry.modifiers == OPTION_KEY })
+    let focus = sample_hotkey_registrations(plan, .Focus(.Right))
+    assert (focus.any { entry =>
+        entry.key_code == 0x7c && entry.modifiers == (OPTION_KEY | SHIFT_KEY | CONTROL_KEY)
+    })
+    assert sample_hotkey_registrations(plan, .Balance).len() == 1
+    let resize = sample_hotkey_registrations(plan, .ResizeTo { axis: .Horizontal, points: 1200 })
+    assert (resize.any { entry =>
+        entry.key_code == 13 && entry.modifiers == (OPTION_KEY | CONTROL_KEY)
+    })
+}
+
+test "move tab bindings queue move tab with and without follow" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 2] = [
+        ("ctrl+alt+shift+2", "move-tab 2"),
+        ("ctrl+alt+shift+3", "move-tab 3 --follow"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, shortcuts)?
+    let two = WorkspaceId.two()
+    let three = WorkspaceId.three()
+    let send = sample_hotkey_registrations(plan, .MoveTab { target: two, follow: .Stay })
+    assert send.len() == 1
+    assert send[0].modifiers == (OPTION_KEY | SHIFT_KEY | CONTROL_KEY)
+    assert send[0].description == "move tab to workspace 2"
+    let follow = sample_hotkey_registrations(plan, .MoveTab { target: three, follow: .Follow })
+    assert follow.len() == 1
+    // The built-in Move shortcut on Option+Shift+2 is untouched.
+    assert sample_hotkey_action(plan, "move window to workspace 2") == .Some(.MoveFocused(two))
+    assert plan.warnings.is_empty()
+}
+
+test "none unbinds a built in shortcut without registering anything" {
+    let entries: [(str, str); 1] = [("alt+h", "none")]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let empty_ws: Vec<WorkspaceId> = []
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), empty_ws, shortcuts)?
+    assert sample_hotkey_action(plan, "focus left") == .None
+    assert !sample_hotkey_has_chord(plan, 60, OPTION_KEY)
+    assert plan.warnings.is_empty()
+}
+
+test "unbinding a shifted punctuation shortcut keeps the workspace move on its key" {
+    // German and Nordic type `/` with Shift+7 and `=` with Shift+0, so `ctrl+alt+/` and
+    // `ctrl+alt+=` press the same keys as Move to workspace 7 and 10 (#974).
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 2] = [
+        ("ctrl+alt+/", "none"),
+        ("ctrl+alt+=", "none"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts_with_modifier(.Include, .Some("ctrl+alt"), entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, shortcuts)?
+    let moved = CONTROL_KEY | OPTION_KEY | SHIFT_KEY
+    let expected_7: Vec<(u32, u32)> = [(26, moved)]
+    let expected_10: Vec<(u32, u32)> = [(29, moved)]
+    assert sample_hotkey_chords(plan, "move window to workspace 7") == expected_7
+    assert sample_hotkey_chords(plan, "move window to workspace 10") == expected_10
+    assert sample_hotkey_chords(plan, "toggle layout").is_empty()
+    assert sample_hotkey_chords(plan, "grow layout").is_empty()
+}
+
+test "none still unbinds the tab and space built ins" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 3] = [
+        ("alt+tab", "none"),
+        ("alt+shift+tab", "none"),
+        ("alt+shift+space", "none"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, shortcuts)?
+    let descriptions: [str; 3] = [
+        "workspace back-and-forth",
+        "move workspace to next display",
+        "toggle floating window",
+    ]
+    for description in descriptions {
+        assert sample_hotkey_chords(plan, description).is_empty()
+    }
+    let removed: [(u32, u32); 3] = [
+        (0x30, OPTION_KEY),
+        (0x30, OPTION_KEY | SHIFT_KEY),
+        (0x31, OPTION_KEY | SHIFT_KEY),
+    ]
+    for (key_code, modifiers) in removed {
+        assert !sample_hotkey_has_chord(plan, key_code, modifiers)
+    }
+}
+
+test "none on a built in letter chord still removes the built in" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 1] = [("alt+shift+h", "none")]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, shortcuts)?
+    assert sample_hotkey_chords(plan, "move window left").is_empty()
+    assert !sample_hotkey_chords(plan, "focus left").is_empty()
+}
+
+test "defaults false registers only the configured bindings" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 3] = [
+        ("alt+1", "switch 1"),
+        ("alt+shift+1", "move 1"),
+        ("alt+v", "float"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts(.Omit, entries)?
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_hotkey_output(69, 'v')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let with_v = sample_keyboard_layout(primary, empty)
+    let plan = HotkeyPlan.build(with_v, enabled, shortcuts)?
+    assert plan.registrations.len() == 3
+    assert sample_hotkey_action(plan, "switch workspace 1")
+        == .Some(.SwitchWorkspace(WorkspaceId.new(1)?))
+    assert sample_hotkey_registrations(plan, .ToggleFloat)[0].key_code == 69
+}
+
+test "binding a workspace that is not enabled is skipped with a warning" {
+    let entries: [(str, str); 1] = [("alt+s", "switch S")]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let enabled = WorkspaceId.numbered()
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_hotkey_output(1, 's')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(primary, empty)
+    let plan = HotkeyPlan.build(layout, enabled, shortcuts)?
+    assert sample_hotkey_action(plan, "switch workspace S") == .None
+    assert (plan.warnings.any { warning =>
+        warning.contains("alt+s") && warning.contains("workspace S")
+    })
+}
+
+test "modifier moves every built in shortcut and keeps shift for move" {
+    let entries: [(str, str); 1] = [("alt+h", "layout")]
+    let shortcuts = sample_hotkey_shortcuts_with_modifier(.Include, .Some("ctrl+alt"), entries)?
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_layout(), enabled, shortcuts)?
+    let base = CONTROL_KEY | OPTION_KEY
+    let cases: [(str, u32); 6] = [
+        ("focus left", base),
+        ("move window left", base | SHIFT_KEY),
+        ("switch workspace 3", base),
+        ("move window to workspace 3", base | SHIFT_KEY),
+        ("toggle floating window", base | SHIFT_KEY),
+        ("cycle workspace windows", base),
+    ]
+    for (description, modifiers) in cases {
+        let .Some(found) = sample_hotkey_find_description(plan, description) else {
+            assert false
+            return
+        }
+        assert found.modifiers == modifiers
+    }
+    // A binding is an exact chord: plain Option+H flips the split beside Ctrl+Option+H.
+    let toggles = sample_hotkey_registrations(plan, .ToggleLayout)
+    assert (toggles.any { entry => entry.key_code == 60 && entry.modifiers == OPTION_KEY })
+    assert plan.warnings.is_empty()
+}
+
+test "keeping fixed scratchpad unbind under new base modifier keeps toggle disabled" {
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_hotkey_output(42, '\\')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(primary, empty)
+    let entries: [(str, str); 1] = [("alt+\\", "none")]
+    let shortcuts = sample_hotkey_shortcuts_with_modifier(.Include, .Some("ctrl+alt"), entries)?
+    shortcuts.scratchpad = true
+    let enabled: [WorkspaceId; 1] = [WorkspaceId.new(1)?]
+    let plan = HotkeyPlan.build(layout, enabled, shortcuts)?
+    assert sample_hotkey_action(plan, "show or hide the scratchpad") == .None
+    assert sample_hotkey_action(plan, "move window to or from the scratchpad")
+        == .Some(.Scratchpad(.Mark))
+    let .Some(switch_1) = sample_hotkey_find_description(plan, "switch workspace 1") else {
+        assert false
+        return
+    }
+    assert switch_1.modifiers == (CONTROL_KEY | OPTION_KEY)
+}
+
+test "german option l is left for typing at signs" {
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, Shortcuts.default())?
+    assert sample_hotkey_chords(plan, "focus right").is_empty()
+    assert !sample_hotkey_has_chord(plan, 37, OPTION_KEY)
+    let found_warning: Option<str> = .None
+    for warning in plan.warnings {
+        if warning.contains("skipped focus right") {
+            found_warning = .Some(warning.clone())
+            break
+        }
+    }
+    let .Some(warning) = found_warning else {
+        assert false
+        return
+    }
+    assert warning.contains("Option+L")
+    assert warning.contains("'@'")
+    assert warning.contains("[shortcuts.bindings]")
+    assert warning.contains("modifier = \"ctrl+alt\"")
+    // Option+Shift+L types a ligature, not punctuation: the move stays.
+    let expected_move: Vec<(u32, u32)> = [(37, OPTION_KEY | SHIFT_KEY)]
+    let expected_left: Vec<(u32, u32)> = [(4, OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "move window right") == expected_move
+    assert sample_hotkey_chords(plan, "focus left") == expected_left
+}
+
+test "german number row brackets and braces stay typeable" {
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, Shortcuts.default())?
+    let skipped_numbers: [u8; 5] = [5, 6, 7, 8, 9]
+    for number in skipped_numbers {
+        assert sample_hotkey_chords(plan, "switch workspace $number").is_empty()
+    }
+    let kept_numbers: [u8; 5] = [1, 2, 3, 4, 10]
+    for number in kept_numbers {
+        assert sample_hotkey_chords(plan, "switch workspace $number").len() == 1
+    }
+    // Option+Shift+7 is German's backslash; Option+Shift+6 is a dead circumflex, which the ^ key
+    // types too.
+    assert sample_hotkey_chords(plan, "move window to workspace 7").is_empty()
+    let expected_6: Vec<(u32, u32)> = [(22, OPTION_KEY | SHIFT_KEY)]
+    assert sample_hotkey_chords(plan, "move window to workspace 6") == expected_6
+    assert (plan.warnings.any { warning =>
+        warning.contains("move window to workspace 7")
+            && warning.contains("Option+Shift+7")
+            && warning.contains("'\\\\'")
+    })
+    // Toggle layout's `/` is Shift+7 there; Option+Shift+7 being the backslash, it falls back to
+    // the ANSI slash position, which types an en dash with Option.
+    let expected_toggle: Vec<(u32, u32)> = [(0x2c, OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "toggle layout") == expected_toggle
+    assert plan.warnings.len() == 7
+}
+
+test "a binding on an option layer chord is honored" {
+    let enabled = WorkspaceId.numbered()
+    let entries: [(str, str); 2] = [
+        ("alt+l", "focus right"),
+        ("alt+5", "switch 5"),
+    ]
+    let shortcuts = sample_hotkey_shortcuts(.Include, entries)?
+    let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, shortcuts)?
+    let expected_right: Vec<(u32, u32)> = [(37, OPTION_KEY)]
+    let expected_5: Vec<(u32, u32)> = [(23, OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "focus right") == expected_right
+    assert sample_hotkey_chords(plan, "switch workspace 5") == expected_5
+    assert !(plan.warnings.any { warning =>
+        warning.contains("focus right") || warning.contains("switch workspace 5")
+    })
+}
+
+test "a modifier with control keeps every built in shortcut on german" {
+    let entries: Vec<(str, str)> = []
+    let shortcuts = sample_hotkey_shortcuts_with_modifier(.Include, .Some("ctrl+alt"), entries)?
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, shortcuts)?
+    let expected_right: Vec<(u32, u32)> = [(37, CONTROL_KEY | OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "focus right") == expected_right
+    assert sample_hotkey_chords(plan, "switch workspace 7").len() == 1
+    assert plan.warnings.is_empty()
+}
+
+test "us option layer takes nothing from the built in shortcuts" {
+    // US: Option types symbols (not sign on L, infinity on 5), none of them ASCII punctuation.
+    let option: [KeyboardLayout.KeyOutput; 6] = [
+        sample_hotkey_output(60, 0x02d9),  // dot above
+        sample_hotkey_output(63, 0x00ac),  // not sign
+        sample_hotkey_shifted(63, 0x00d2), // O with grave
+        sample_hotkey_output(23, 0x221e),  // infinity
+        sample_hotkey_dead(68, '`'),
+        sample_hotkey_shifted(68, '`'),
+    ]
+    let us = sample_hotkey_layout().with_option_layer(option)
+    let enabled = WorkspaceId.numbered()
+    let plan = HotkeyPlan.build(us, enabled, Shortcuts.default())?
+    let expected_right: Vec<(u32, u32)> = [(63, OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "focus right") == expected_right
+    assert plan.registrations.len() == 37
+    assert plan.warnings.is_empty()
+}
+
+test "french option shift l is left for typing pipes" {
+    // French AZERTY types | only with Option+Shift+L, and @ on its own key.
+    let primary: [KeyboardLayout.KeyOutput; 5] = [
+        sample_hotkey_output(4, 'h'),
+        sample_hotkey_output(38, 'j'),
+        sample_hotkey_output(40, 'k'),
+        sample_hotkey_output(37, 'l'),
+        sample_hotkey_output(10, '@'),
+    ]
+    let option: [KeyboardLayout.KeyOutput; 3] = [
+        sample_hotkey_output(37, 0x00ac), // not sign
+        sample_hotkey_shifted(37, '|'),
+        sample_hotkey_output(42, '@'),
+    ]
+    let empty_keys: Vec<KeyboardLayout.KeyOutput> = []
+    let empty_ws: Vec<WorkspaceId> = []
+    let french = sample_keyboard_layout(primary, empty_keys).with_option_layer(option)
+    let plan = HotkeyPlan.build(french, empty_ws, Shortcuts.default())?
+    let expected_right: Vec<(u32, u32)> = [(37, OPTION_KEY)]
+    assert sample_hotkey_chords(plan, "focus right") == expected_right
+    assert sample_hotkey_chords(plan, "move window right").is_empty()
+    assert (plan.warnings.any { warning =>
+        warning.contains("move window right") && warning.contains("'|'")
+    })
+    // Option+` lands on 0x2a there, whose @ the @ key also types: it stays.
+    assert french.option_only_character(42, .Base).is_none()
+}
+
+test "hotkey table indexes bindings and reports secure input and key press" {
+    let layout = sample_hotkey_layout().with_source("us")
+    let enabled: [WorkspaceId; 1] = [WorkspaceId.one()]
+    let plan = HotkeyPlan.build(layout, enabled, Shortcuts.default())?
+    let table = HotkeyTable.registered(plan.clone())
+    assert !table.is_empty()
+    assert table.len() == plan.registrations().len()
+    assert plan.warnings().is_empty()
+    assert table.skipped().is_empty()
+    assert table.fingerprint().selected_source == "us"
+    assert table.pauses_under_secure_input()
+    assert table.id_for(60, OPTION_KEY).is_some()
+    assert table.id_for(60, COMMAND_KEY).is_none()
+
+    let .Some(id) = table.id_for(60, OPTION_KEY) else {
+        assert false
+        return
+    }
+    assert table.binding(id) == .Some((.Focus(.Left), "focus left"))
+    assert table.binding(999) == .None
+
+    // Control+Option shortcuts do not pause under Secure Event Input.
+    let no_bindings: Vec<(str, str)> = []
+    let ctrl_alt = sample_hotkey_shortcuts_with_modifier(.Include, .Some("ctrl+alt"), no_bindings)?
+    let ctrl_table = HotkeyTable.registered(HotkeyPlan.build(layout, enabled, ctrl_alt)?)
+    assert !ctrl_table.pauses_under_secure_input()
+    assert pauses_under_secure_input(OPTION_KEY | SHIFT_KEY)
+    assert !pauses_under_secure_input(COMMAND_KEY | OPTION_KEY)
+    assert !pauses_under_secure_input(CONTROL_KEY | OPTION_KEY)
+
+    // `key_press` resolves a chord with layout-required Shift and returns `.None` when missing.
+    assert HotkeyPlan.key_press(sample_hotkey_german(), Chord.parse("alt+/")?)
+        == .Some((26, OPTION_KEY | SHIFT_KEY))
+    assert HotkeyPlan.key_press(layout, Chord.parse("alt+z")?) == .None
+
+    // An empty plan fails with the first warning message.
+    let only_z: [(str, str); 1] = [("alt+z", "retile")]
+    let unmappable = sample_hotkey_shortcuts(.Omit, only_z)?
+    let .Err(error) = (try HotkeyPlan.build(layout, enabled, unmappable)) else {
+        assert false
+        return
+    }
+    assert error.to_str().contains("no shortcut could be planned: skipped shortcut alt+z:")
+}

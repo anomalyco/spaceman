@@ -1,0 +1,1055 @@
+/// Pure, zero-capability, comment-preserving TOML editing for `config.toml`.
+///
+/// Built on `pkg/toml`'s validated lossless CST (`toml.parse_cst_bytes_with`, `toml.edit_with`,
+/// `toml.parse_with`, `toml.check_with`, `toml.format_toml_string`, `toml.write_toml_key_seg`,
+/// `toml.is_valid_bare_key`). File locking, symlink resolution, and atomic writes live in
+/// `spaceman.store`.
+///
+/// Upstream `pkg/toml` gaps bridged here:
+/// - `EditOp.Insert` (insert a new `[[table]]` section or inline-array element at `0..=len`)
+///   would replace `insert_array_table` and `insert_inline_array_entry`.
+/// - Detached-comment-preserving `EditOp.Del` (dropping attached leading comments while keeping
+///   blank-line-separated interior comments and trailing EOF comments, and hoisting comments out
+///   of an emptied inline array) would replace `remove_array_table`, `remove_path`, and
+///   `remove_inline_array_entry`.
+/// - Empty-table pruning (`remove_table_if_empty`) has no `EditOp` counterpart.
+namespace spaceman.config
+
+/// Formats a single TOML key segment: bare when valid, basic-quoted otherwise.
+pub fn format_toml_key(key: str) -> str {
+    if toml.is_valid_bare_key(key) {
+        return key.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(key.len() + 2)
+    toml.write_toml_key_seg(mut out, key)
+    out.into_str_lossy()
+}
+
+/// Formats a `WorkspaceId` as a TOML literal: integer `1..=10` or quoted `"A".."Z"`.
+pub fn format_workspace_literal(workspace: spaceman.WorkspaceId) -> str {
+    match workspace.number() {
+        .Some(number) => "$number"
+        .None => toml.format_toml_string(workspace.to_str())
+    }
+}
+
+/// Formats a slice of strings as a single-line TOML basic-string array literal.
+pub fn format_string_array(items: [str]) -> str {
+    if items.len() == 0 {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.with_capacity(items.len() * 16 + 2)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, items[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Formats `(key, raw_toml_value)` pairs as a single-line TOML inline table `{ k = v, ... }`.
+pub fn format_inline_table(fields: [(str, str)]) -> str {
+    if fields.len() == 0 {
+        return "{}"
+    }
+    let out = std.bytes.Bytes.with_capacity(fields.len() * 24 + 4)
+    out.push_str("{ ")
+    for i in 0..fields.len() {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_key_seg(mut out, fields[i].0)
+        out.push_str(" = ")
+        out.push_str(fields[i].1)
+    }
+    out.push_str(" }")
+    out.into_str_lossy()
+}
+
+/// Inserts a new `[[table_name]]` entry (or inline table when `table_name` already exists as an
+/// inline array `table_name = [...]`) at zero-based `index` in `0..=count`. Each `(key, value)`
+/// in `fields` pairs a decoded key name with a pre-formatted TOML value literal. Preserves
+/// attached vs detached comments and CRLF/LF line endings, and re-validates with `toml.check_with`.
+pub fn insert_array_table(
+    source: str,
+    table_name: str,
+    index: u64,
+    fields: [(str, str)],
+    spec: toml.Spec,
+) -> str fails { Error } {
+    let document = parse_cst(source, spec)?
+    let bytes: [u8] = source
+    let eol = document_line_ending(document)
+
+    if find_root_entry(document, table_name) is .Some(entry_idx) {
+        if document.sections[0].items[entry_idx] is .Entry(entry) {
+            if entry.value is .Array(arr) {
+                let rendered = insert_inline_array_entry(source, arr, table_name, index, fields, eol)?
+                check_toml(rendered, spec)?
+                return rendered
+            }
+            fail Error { kind: .Edit, message: "$table_name is not an array of tables" }
+        }
+    }
+    if has_plain_root_table(document, table_name) {
+        fail Error { kind: .Edit, message: "$table_name is not an array of tables" }
+    }
+
+    let aot_secs = collect_root_aot_sections(document, table_name)
+    let count = aot_secs.len()
+    if index > count {
+        fail Error { kind: .Edit, message: "index $index out of bounds for [[$table_name]] (len $count)" }
+    }
+
+    let block = format_array_table_block(table_name, fields, eol)
+    let rendered = if count == 0 {
+        if bytes.len() == 0 || is_blank_range(bytes, 0, bytes.len()) {
+            block
+        } else {
+            match first_array_table_insert_offset(document) {
+                .Some(ins_at) if !is_blank_range(bytes, ins_at, bytes.len()) =>
+                    splice_block_after(source, bytes, ins_at, block, eol)
+                _ => {
+                    let repl = ""
+                    if bytes[bytes.len() - 1] != '\n' {
+                        repl.push(eol)
+                        repl.push(eol)
+                    } else if previous_blank_line_start(bytes, bytes.len()).is_none() {
+                        repl.push(eol)
+                    }
+                    repl.push(block)
+                    splice_bytes(source, bytes.len(), bytes.len(), repl)
+                }
+            }
+        }
+    } else if index < count {
+        let target_si = aot_secs[index]
+        let ins_at = document.sections[target_si].start_offset
+        splice_bytes(source, ins_at, ins_at, "$block$eol")
+    } else {
+        let last_si = last_section_of_aot(document, table_name, count - 1, aot_secs[count - 1])
+        let ins_at = section_insert_after_offset(document.sections[last_si])
+        splice_block_after(source, bytes, ins_at, block, eol)
+    }
+    check_toml(rendered, spec)?
+    rendered
+}
+
+/// Removes element `index` of `[[table_name]]` (including any nested subtables of that element)
+/// or of an inline array `table_name = [...]`. Attached comments directly above the removed item
+/// go with it; detached and trailing comments stay. Removing the last element of an inline array
+/// drops the emptied `table_name = []` key and hoists any surviving comments out of the brackets.
+pub fn remove_array_table(
+    source: str,
+    table_name: str,
+    index: u64,
+    spec: toml.Spec,
+) -> str fails { Error } {
+    let document = parse_cst(source, spec)?
+    if find_root_entry(document, table_name) is .Some(entry_idx) {
+        if document.sections[0].items[entry_idx] is .Entry(entry) {
+            if entry.value is .Array(arr) {
+                let rendered = remove_inline_array_entry(
+                    source, document, entry_idx, entry, arr, table_name, index, spec,
+                )?
+                check_toml(rendered, spec)?
+                return rendered
+            }
+            fail Error { kind: .Edit, message: "$table_name is not an array of tables" }
+        }
+    }
+
+    let aot_secs = collect_root_aot_sections(document, table_name)
+    let count = aot_secs.len()
+    if index >= count {
+        fail Error { kind: .Edit, message: "index $index out of bounds for [[$table_name]] (len $count)" }
+    }
+
+    let spans: Vec<ByteSpan> = []
+    for si in 1..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() > 0 && addr[0].key == table_name && addr[0].aot_index == .Some(index) {
+            section_delete_spans_into(document.sections[si], mut spans)
+        }
+    }
+    let rendered = delete_line_spans(source, move spans)
+    check_toml(rendered, spec)?
+    rendered
+}
+
+/// Removes a TOML key, dotted-key subtree, or `[table]`/`[[table]]` section at `path` while
+/// dropping attached comments and preserving detached and trailing comments. Returns `source`
+/// unchanged when `path` is absent.
+pub fn remove_path(source: str, path: str, spec: toml.Spec) -> str fails { Error } {
+    let segs: Vec<toml.PathSeg> = try {
+        toml.parse_segments_with(path, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+    if segs.is_empty() {
+        fail Error { kind: .Edit, message: "TOML path must not be empty" }
+    }
+    let document = parse_cst(source, spec)?
+    let segments = segs.view_of()
+    let spans: Vec<ByteSpan> = []
+
+    for si in 0..document.sections.len() {
+        let .Some(consumed) = match_section_addr(document, document.sections[si].addr.view_of(), segments) else {
+            continue
+        }
+        if consumed >= segments.len() { continue }
+        let rem = segments[consumed..segments.len()]
+        let items = document.sections[si].items.view_of()
+        for ii in 0..items.len() {
+            let .Entry(entry) = items[ii] else { continue }
+            let ek = entry.keys.view_of()
+            if ek.len() == rem.len() && keys_match_segs(ek, rem) {
+                let start = attached_entry_start(items, ii)
+                spans.push(ByteSpan { start, end: entry.line_span.end })
+            } else if ek.len() < rem.len() && keys_match_segs(ek, rem) {
+                // Nested inside an inline table or inline array: delegate to `pkg/toml`.
+                let ops: Vec<toml.EditOp> = [.Del { path: path.clone(), if_exists: true }]
+                let rendered = try {
+                    toml.edit_with(source, ops.view_of(), spec)?
+                } catch {
+                    error => fail from_edit_error(error)
+                }
+                return rendered
+            } else if rem.len() < ek.len() && segs_match_key_prefix(rem, ek) {
+                let start = attached_entry_start(items, ii)
+                spans.push(ByteSpan { start, end: entry.line_span.end })
+            }
+        }
+    }
+
+    for si in 1..document.sections.len() {
+        if section_under_target(document, document.sections[si].addr.view_of(), segments) {
+            section_delete_spans_into(document.sections[si], mut spans)
+        }
+    }
+
+    if spans.is_empty() {
+        return source.clone()
+    }
+    let rendered = delete_line_spans(source, move spans)
+    check_toml(rendered, spec)?
+    rendered
+}
+
+/// Removes the explicit `[table_path]` header (or comment-free empty inline table
+/// `table_path = {}`) when it contains no entries, no dotted-key descendants, and no subtables.
+/// Attached comments directly above the header are removed with it; detached comments and any
+/// comments inside the empty section stay in place. Returns `source` unchanged otherwise.
+pub fn remove_table_if_empty(source: str, table_path: str, spec: toml.Spec) -> str fails { Error } {
+    let keys: Vec<str> = try {
+        toml.parse_path_with(table_path, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+    if keys.is_empty() {
+        fail Error { kind: .Edit, message: "TOML table path must not be empty" }
+    }
+    let document = parse_cst(source, spec)?
+    let key_slice = keys.view_of()
+
+    let target_si: Option<u64> = .None
+    for si in 1..document.sections.len() {
+        if document.sections[si].kind == .Table && addr_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
+            target_si = .Some(si)
+            break
+        }
+    }
+
+    if target_si is .Some(si) {
+        for item in document.sections[si].items {
+            if item is .Entry(_) {
+                return source.clone()
+            }
+        }
+        for other in 1..document.sections.len() {
+            if other != si && addr_starts_with_plain_keys(document.sections[other].addr.view_of(), key_slice) {
+                return source.clone()
+            }
+        }
+        if has_dotted_descendant(document, key_slice) {
+            return source.clone()
+        }
+        let spans: Vec<ByteSpan> = [ByteSpan { start: document.sections[si].start_offset, end: document.sections[si].header_line_span.end }]
+        let rendered = delete_line_spans(source, move spans)
+        check_toml(rendered, spec)?
+        return rendered
+    }
+
+    // Also drop a comment-free empty inline table entry matching `table_path` (e.g. `labs = {}`).
+    for si in 0..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() >= key_slice.len() || !addr_is_plain_prefix_of(addr, key_slice) {
+            continue
+        }
+        let rem = key_slice[addr.len()..key_slice.len()]
+        let items = document.sections[si].items.view_of()
+        for ii in 0..items.len() {
+            let .Entry(entry) = items[ii] else { continue }
+            if entry.keys.len() == rem.len() && keys_equal_strs(entry.keys.view_of(), rem) {
+                if entry.value is .InlineTable(tbl) {
+                    if tbl.entries.is_empty() && !trivia_has_comment(tbl.trailing.view_of()) {
+                        let start = attached_entry_start(items, ii)
+                        let spans: Vec<ByteSpan> = [ByteSpan { start, end: entry.line_span.end }]
+                        let rendered = delete_line_spans(source, move spans)
+                        check_toml(rendered, spec)?
+                        return rendered
+                    }
+                }
+                return source.clone()
+            }
+            if entry.keys.len() < rem.len() && keys_equal_strs(entry.keys.view_of(), rem[0..entry.keys.len()]) {
+                if has_empty_nested_inline_table(entry.value, rem[entry.keys.len()..rem.len()]) {
+                    let ops: Vec<toml.EditOp> = [.Del { path: table_path.clone(), if_exists: true }]
+                    let rendered = try {
+                        toml.edit_with(source, ops.view_of(), spec)?
+                    } catch {
+                        error => fail from_edit_error(error)
+                    }
+                    return rendered
+                }
+                return source.clone()
+            }
+        }
+    }
+
+    source.clone()
+}
+
+/// Removes `table_path` when completely empty (via `remove_table_if_empty`), or drops a bare
+/// comment-free `[table_path]` header that has no direct entries or body comment items left even
+/// when explicit `[table_path.*]` subtables keep the table implicitly defined (matching
+/// `toml_edit`'s implicit parent tables after removing a freshly added scalar key).
+priv fn remove_empty_table_header(source: str, table_path: str, spec: toml.Spec) -> str fails { Error } {
+    let pruned = remove_table_if_empty(source, table_path, spec)?
+    if pruned != source {
+        return pruned
+    }
+    let keys: Vec<str> = try {
+        toml.parse_path_with(table_path, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+    let document = parse_cst(source, spec)?
+    let key_slice = keys.view_of()
+    for si in 1..document.sections.len() {
+        if document.sections[si].kind == .Table && addr_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
+            if !document.sections[si].leading_comments.is_empty() || document.sections[si].header_inline_comment.is_some() {
+                return source.clone()
+            }
+            for item in document.sections[si].items {
+                if item is .Entry(_) || item is .Comment {
+                    return source.clone()
+                }
+            }
+            let spans: Vec<ByteSpan> = [ByteSpan {
+                start: document.sections[si].header_line_span.start
+                end: document.sections[si].header_line_span.end
+            }]
+            let rendered = delete_line_spans(source, move spans)
+            check_toml(rendered, spec)?
+            return rendered
+        }
+    }
+    source.clone()
+}
+
+priv fn has_empty_nested_inline_table(value: toml.CstValue, rem: [str]) -> bool {
+    let .InlineTable(tbl) = value else { return false }
+    if rem.len() == 0 {
+        return tbl.entries.is_empty() && !trivia_has_comment(tbl.trailing.view_of())
+    }
+    for entry in tbl.entries {
+        let ek = entry.keys.view_of()
+        if ek.len() <= rem.len() && keys_equal_strs(ek, rem[0..ek.len()]) {
+            return has_empty_nested_inline_table(entry.value, rem[ek.len()..rem.len()])
+        }
+    }
+    false
+}
+
+/// Sets (`.Some`) or clears (`.None`) `workspace`'s `monitor` entry in `workspaces`, preserving
+/// either `[[workspaces]]` or inline `workspaces = [...]` form, comments, and any `launch` key.
+pub fn set_workspace_monitor_toml(
+    source: str,
+    workspace: spaceman.WorkspaceId,
+    monitor: Option<str>,
+) -> str fails { Error } {
+    let root = parse_value(source, TOML_SPEC)?
+    set_workspace_monitor_in(source, root, workspace, monitor)?
+}
+
+priv fn set_workspace_monitor_in(
+    source: str,
+    root: toml.Value,
+    workspace: spaceman.WorkspaceId,
+    monitor: Option<str>,
+) -> str fails { Error } {
+    match root.get("workspaces") {
+        .Some(.Array(items)) => {
+            let found = find_workspace_entry(items.view_of(), workspace)
+            match (found, monitor) {
+                (.Some(index), .Some(mon)) =>
+                    set_toml_string(source, "workspaces[$index].monitor", mon)?
+                (.Some(index), .None) => {
+                    if items[index].get("launch").is_some() {
+                        remove_path(source, "workspaces[$index].monitor", TOML_SPEC)?
+                    } else {
+                        remove_array_table(source, "workspaces", index, TOML_SPEC)?
+                    }
+                }
+                (.None, .Some(mon)) => {
+                    let fields: Vec<(str, str)> = [
+                        ("workspace", format_workspace_literal(workspace)),
+                        ("monitor", toml.format_toml_string(mon)),
+                    ]
+                    insert_array_table(source, "workspaces", items.len(), fields.view_of(), TOML_SPEC)?
+                }
+                (.None, .None) => source.clone()
+            }
+        }
+        .None => {
+            match monitor {
+                .Some(mon) => {
+                    let fields: Vec<(str, str)> = [
+                        ("workspace", format_workspace_literal(workspace)),
+                        ("monitor", toml.format_toml_string(mon)),
+                    ]
+                    insert_array_table(source, "workspaces", 0, fields.view_of(), TOML_SPEC)?
+                }
+                .None => source.clone()
+            }
+        }
+        .Some(_) => {
+            if monitor is .None {
+                source.clone()
+            } else {
+                fail Error { kind: .Edit, message: "workspaces is not an array of tables" }
+            }
+        }
+    }
+}
+
+/// Updates `workspace`'s display assignment in `source`, clearing the `[[workspaces]]` (or inline
+/// `workspaces = [...]`) `monitor` override when it returns to
+/// `DisplaySelector.default_for(workspace)` and `workspace` is numbered, routed by a rule,
+/// declares `launch`, or has no entry while `absent_default` is `.KeepAbsent`. Preserves `launch`,
+/// comments, blank lines, and formatting.
+priv fn apply_workspace_monitor(
+    source: str,
+    workspace: spaceman.WorkspaceId,
+    selector: spaceman.DisplaySelector,
+    absent_default: Edit.AbsentWorkspace,
+) -> str fails { Error } {
+    let root = parse_value(source, TOML_SPEC)?
+    let has_entry = match root.get("workspaces") {
+        .Some(.Array(items)) => find_workspace_entry(items.view_of(), workspace).is_some()
+        .Some(_) | .None => false
+    }
+    let clear = selector == spaceman.DisplaySelector.default_for(workspace)
+        && (workspace.number().is_some()
+            || routes_to(root, workspace)
+            || has_launch(root, workspace)
+            || (absent_default == .KeepAbsent && !has_entry))
+    let monitor: Option<str> = if clear { .None } else { .Some(selector.to_str()) }
+    set_workspace_monitor_in(source, root, workspace, monitor)?
+}
+
+priv fn set_toml_raw(source: str, path: str, raw_value: str) -> str fails { Error } {
+    let ops: Vec<toml.EditOp> = [
+        .Set { path: path.clone(), raw_value: raw_value.clone(), as_string: false },
+    ]
+    try {
+        toml.edit_with(source, ops.view_of(), TOML_SPEC)?
+    } catch {
+        error => fail from_edit_error(error)
+    }
+}
+
+priv struct SubtablePath {
+    priv parent: str
+    priv child: str
+    priv key: str
+}
+
+/// Sets `target.parent.target.child.target.key = raw_value`. When `parent` is an explicit
+/// `[parent]` section and `parent.child` does not exist yet, places the new `[parent.child]`
+/// section directly after `[parent]` (and any contiguous `[parent.*]` subtables) instead of at
+/// EOF, matching oracle `agent/src/rules/spacing.rs`.
+priv fn set_subtable_raw(
+    source: str,
+    target: SubtablePath,
+    raw_value: str,
+) -> str fails { Error } {
+    let parent = target.parent
+    let child = target.child
+    let key = target.key
+    let path = "$parent.$child.$key"
+    let document = parse_cst(source, TOML_SPEC)?
+    let parent_keys: Vec<str> = [parent.clone()]
+    let child_keys: Vec<str> = [parent.clone(), child.clone()]
+    let parent_slice = parent_keys.view_of()
+    let child_slice = child_keys.view_of()
+    let parent_si: Option<u64> = .None
+    for si in 1..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr_starts_with_plain_keys(addr, child_slice) {
+            return set_toml_raw(source, path, raw_value)?
+        }
+        if document.sections[si].kind == .Table && addr_equals_plain_keys(addr, parent_slice) {
+            parent_si = .Some(si)
+        }
+    }
+    let .Some(owner_si) = parent_si else {
+        return set_toml_raw(source, path, raw_value)?
+    }
+    for item in document.sections[owner_si].items {
+        if item is .Entry(entry) {
+            if !entry.keys.is_empty() && entry.keys[0].name == child {
+                return set_toml_raw(source, path, raw_value)?
+            }
+        }
+    }
+    if has_dotted_descendant(document, child_slice) {
+        return set_toml_raw(source, path, raw_value)?
+    }
+    let last_si = owner_si
+    for si in (owner_si + 1)..document.sections.len() {
+        if addr_starts_with_plain_keys(document.sections[si].addr.view_of(), parent_slice) {
+            last_si = si
+        } else {
+            break
+        }
+    }
+    let bytes: [u8] = source
+    let eol = document_line_ending(document)
+    let parent_seg = format_toml_key(parent)
+    let child_seg = format_toml_key(child)
+    let key_seg = format_toml_key(key)
+    let block = "[$parent_seg.$child_seg]$eol$key_seg = $raw_value$eol"
+    let ins_at = section_insert_after_offset(document.sections[last_si])
+    let rendered = splice_block_after(source, bytes, ins_at, block, eol)
+    check_toml(rendered, TOML_SPEC)?
+    rendered
+}
+
+priv fn set_toml_string(source: str, path: str, value: str) -> str fails { Error } {
+    let ops: Vec<toml.EditOp> = [
+        .Set { path: path.clone(), raw_value: value.clone(), as_string: true },
+    ]
+    try {
+        toml.edit_with(source, ops.view_of(), TOML_SPEC)?
+    } catch {
+        error => fail from_edit_error(error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal parsing, formatting, and CST helpers
+// ---------------------------------------------------------------------------
+
+priv fn first_array_table_insert_offset(document: toml.CstDoc) -> Option<u64> {
+    if document.sections.is_empty() {
+        return .None
+    }
+    let last_index = document.sections.len() - 1
+    if last_index == 0 {
+        for item in document.sections[0].items {
+            if item is .Entry(_) {
+                break
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(section_insert_after_offset(document.sections[last_index]))
+}
+
+priv fn splice_block_after(
+    source: str,
+    bytes: [u8],
+    ins_at: u64,
+    block: str,
+    eol: str,
+) -> str {
+    let repl = ""
+    if ins_at > 0 && bytes[ins_at - 1] != '\n' {
+        repl.push(eol)
+    }
+    repl.push(eol)
+    repl.push(block)
+    if ins_at < bytes.len() && next_blank_line_end(bytes, ins_at).is_none() {
+        repl.push(eol)
+    }
+    splice_bytes(source, ins_at, ins_at, repl)
+}
+
+priv fn from_toml_error(error: toml.Error) -> Error {
+    Error {
+        kind: .Parse
+        line: .Some(error.line)
+        column: .Some(error.col)
+        message: "line ${error.line}, column ${error.col}: ${error.msg}"
+    }
+}
+
+priv fn from_edit_error(error: toml.EditError) -> Error {
+    match error {
+        .Parse(parse_error) => from_toml_error(parse_error)
+        .NotFound(path) => Error { kind: .Edit, message: "TOML path not found: $path" }
+        .Conflict { path, msg } => Error { kind: .Edit, message: "TOML edit conflict at $path: $msg" }
+    }
+}
+
+priv fn parse_cst(source: str, spec: toml.Spec) -> toml.CstDoc fails { Error } {
+    let bytes: [u8] = source
+    try {
+        toml.parse_cst_bytes_with(bytes, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+}
+
+priv fn parse_value(source: str, spec: toml.Spec) -> toml.Value fails { Error } {
+    try {
+        toml.parse_with(source, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+}
+
+priv fn check_toml(rendered: str, spec: toml.Spec) fails { Error } {
+    try {
+        toml.check_with(rendered, spec)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+}
+
+priv fn format_array_table_block(table_name: str, fields: [(str, str)], eol: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(table_name.len() + fields.len() * 24 + 16)
+    out.push_str("[[")
+    toml.write_toml_key_seg(mut out, table_name)
+    out.push_str("]]")
+    out.push_str(eol)
+    for i in 0..fields.len() {
+        toml.write_toml_key_seg(mut out, fields[i].0)
+        out.push_str(" = ")
+        out.push_str(fields[i].1)
+        out.push_str(eol)
+    }
+    out.into_str_lossy()
+}
+
+priv fn find_root_entry(document: toml.CstDoc, key: str) -> Option<u64> {
+    if document.sections.is_empty() { return .None }
+    let items = document.sections[0].items.view_of()
+    for i in 0..items.len() {
+        if items[i] is .Entry(entry) {
+            if entry.keys.len() == 1 && entry.keys[0].name == key {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_plain_root_table(document: toml.CstDoc, key: str) -> bool {
+    for si in 1..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() > 0 && addr[0].key == key && addr[0].aot_index.is_none() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_root_aot_sections(document: toml.CstDoc, table_name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for si in 1..document.sections.len() {
+        if document.sections[si].kind == .ArrayTable && document.sections[si].addr.len() == 1 && document.sections[si].addr[0].key == table_name {
+            out.push(si)
+        }
+    }
+    out
+}
+
+priv fn last_section_of_aot(document: toml.CstDoc, table_name: str, aot_index: u64, start_si: u64) -> u64 {
+    let last = start_si
+    for si in (start_si + 1)..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() > 0 && addr[0].key == table_name && addr[0].aot_index == .Some(aot_index) {
+            last = si
+        }
+    }
+    last
+}
+
+priv fn line_indent(source: str, pos: u64) -> str {
+    let bytes: [u8] = source
+    let ls = line_start_at(bytes, pos)
+    let i = ls
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') {
+        i += 1
+    }
+    copy_comment_slice(source, ls, i)
+}
+
+priv fn array_item_indent(source: str, arr: toml.CstArray, ref_idx: u64) -> str {
+    let bytes: [u8] = source
+    if ref_idx < arr.items.len() {
+        let vs = arr.items[ref_idx].value_span.start
+        let ls = line_start_at(bytes, vs)
+        if is_horizontal_whitespace(bytes, ls, vs) {
+            return copy_comment_slice(source, ls, vs)
+        }
+    }
+    let open_indent = line_indent(source, arr.span.start)
+    "$open_indent  "
+}
+
+priv fn max_span_end(base: u64, span: Option<toml.Span>) -> u64 {
+    match span {
+        .Some(sp) if sp.end > base => sp.end
+        _ => base
+    }
+}
+
+priv fn trivia_has_comment(trivia: [toml.ArrayTrivia]) -> bool {
+    for item in trivia {
+        if item is .Comment(_) { return true }
+    }
+    false
+}
+
+priv fn insert_inline_array_entry(
+    source: str,
+    arr: toml.CstArray,
+    table_name: str,
+    index: u64,
+    fields: [(str, str)],
+    eol: str,
+) -> str fails { Error } {
+    let n = arr.items.len()
+    if index > n {
+        fail Error { kind: .Edit, message: "index $index out of bounds for $table_name (len $n)" }
+    }
+    let bytes: [u8] = source
+    let item_text = format_inline_table(fields)
+
+    if n == 0 {
+        if !arr.multiline {
+            return splice_bytes(source, arr.span.start + 1, arr.span.end - 1, item_text)
+        }
+        let indent = array_item_indent(source, arr, 0)
+        let close_ls = line_start_at(bytes, arr.span.end - 1)
+        return splice_bytes(source, close_ls, close_ls, "$indent$item_text,$eol")
+    }
+
+    if !arr.multiline {
+        if index < n {
+            let at = arr.items[index].value_span.start
+            return splice_bytes(source, at, at, "$item_text, ")
+        }
+        let last_idx = n - 1
+        return match arr.items[last_idx].comma_span {
+            .Some(csp) => splice_bytes(source, csp.end, csp.end, " $item_text,")
+            .None => splice_bytes(source, arr.items[last_idx].value_span.end, arr.items[last_idx].value_span.end, ", $item_text")
+        }
+    }
+
+    // Multiline array.
+    if index < n {
+        let vs = arr.items[index].value_span.start
+        let ls = line_start_at(bytes, vs)
+        if !is_horizontal_whitespace(bytes, ls, vs) {
+            return splice_bytes(source, vs, vs, "$item_text, ")
+        }
+        let indent = copy_comment_slice(source, ls, vs)
+        let ins_at = attached_array_trivia_start(bytes, arr.items[index].leading.view_of()) ?? ls
+        return splice_bytes(source, ins_at, ins_at, "$indent$item_text,$eol")
+    }
+
+    let last_idx = n - 1
+    let last_val_end = arr.items[last_idx].value_span.end
+    let last_inline = arr.items[last_idx].inline_comment
+    let indent = array_item_indent(source, arr, last_idx)
+    let value_tail = max_span_end(last_val_end, arr.items[last_idx].same_line_pre_comma)
+    match arr.items[last_idx].comma_span {
+        .Some(csp) => {
+            let tail = max_span_end(csp.end, last_inline)
+            let ce = line_content_end_at(bytes, tail)
+            if is_horizontal_whitespace(bytes, tail, ce) {
+                let le = line_end_at(bytes, tail)
+                splice_bytes(source, le, le, "$indent$item_text,$eol")
+            } else {
+                splice_bytes(source, csp.end, csp.end, " $item_text,")
+            }
+        }
+        .None => {
+            let tail = max_span_end(value_tail, last_inline)
+            let ce = line_content_end_at(bytes, tail)
+            if is_horizontal_whitespace(bytes, tail, ce) {
+                let le = line_end_at(bytes, tail)
+                // Insert the new line first (higher offset), then add the missing comma on the previous last item.
+                let with_line = splice_bytes(source, le, le, "$indent$item_text,$eol")
+                splice_bytes(with_line, last_val_end, last_val_end, ",")
+            } else {
+                splice_bytes(source, last_val_end, last_val_end, ", $item_text")
+            }
+        }
+    }
+}
+
+priv fn remove_inline_array_entry(
+    source: str,
+    document: toml.CstDoc,
+    entry_idx: u64,
+    entry: toml.CstEntry,
+    arr: toml.CstArray,
+    table_name: str,
+    index: u64,
+    spec: toml.Spec,
+) -> str fails { Error } {
+    let n = arr.items.len()
+    if index >= n {
+        fail Error { kind: .Edit, message: "index $index out of bounds for $table_name (len $n)" }
+    }
+    let bytes: [u8] = source
+    let eol = document_line_ending(document)
+
+    // Removing the sole entry drops `table_name = []` and hoists surviving comments out of `[...]`.
+    if n == 1 {
+        let hoisted = detached_array_trivia_comments(source, arr.items[0].leading.view_of())
+        let pre_comma = collect_array_trivia_comments(source, arr.items[0].pre_comma_trivia.view_of())
+        let trailing = collect_array_trivia_comments(source, arr.trailing.view_of())
+        for line in move pre_comma { hoisted.push(move line) }
+        for line in move trailing { hoisted.push(move line) }
+
+        let entry_start = attached_entry_start(document.sections[0].items.view_of(), entry_idx)
+        let entry_end = entry.line_span.end
+        if hoisted.is_empty() {
+            let spans: Vec<ByteSpan> = [ByteSpan { start: entry_start, end: entry_end }]
+            return delete_line_spans(source, move spans)
+        }
+        let joined = std.text.join(hoisted, eol)
+        return splice_bytes(source, entry_start, entry_end, "$joined$eol")
+    }
+
+    if arr.multiline {
+        let vs = arr.items[index].value_span.start
+        let ls = line_start_at(bytes, vs)
+        let value_tail = max_span_end(arr.items[index].value_span.end, arr.items[index].same_line_pre_comma)
+        let tail = max_span_end(max_span_end(value_tail, arr.items[index].comma_span), arr.items[index].inline_comment)
+        let ce = line_content_end_at(bytes, tail)
+        let has_pre_comma_comment = trivia_has_comment(arr.items[index].pre_comma_trivia.view_of())
+        if !has_pre_comma_comment && is_horizontal_whitespace(bytes, ls, vs) && is_horizontal_whitespace(bytes, tail, ce) {
+            let del_start = attached_array_trivia_start(bytes, arr.items[index].leading.view_of()) ?? ls
+            let del_end = line_end_at(bytes, tail)
+            let spans: Vec<ByteSpan> = [ByteSpan { start: del_start, end: del_end }]
+            return delete_line_spans(source, move spans)
+        }
+    }
+
+    let key = format_toml_key(table_name)
+    let ops: Vec<toml.EditOp> = [.Del { path: "$key[$index]", if_exists: false }]
+    try {
+        toml.edit_with(source, ops.view_of(), spec)?
+    } catch {
+        error => fail from_edit_error(error)
+    }
+}
+
+priv fn addr_prefix_matches(a: [toml.AddrPart], b: [toml.AddrPart], depth: u64) -> bool {
+    for k in 0..depth {
+        if a[k].key != b[k].key || a[k].aot_index != b[k].aot_index {
+            return false
+        }
+    }
+    true
+}
+
+priv fn aot_count_at(document: toml.CstDoc, addr: [toml.AddrPart], depth: u64) -> u64 {
+    let max_seen: u64 = 0
+    for si in 1..document.sections.len() {
+        let other = document.sections[si].addr.view_of()
+        if other.len() <= depth { continue }
+        if addr_prefix_matches(other, addr, depth) && other[depth].key == addr[depth].key {
+            if other[depth].aot_index is .Some(idx) {
+                if idx + 1 > max_seen { max_seen = idx + 1 }
+            }
+        }
+    }
+    max_seen
+}
+
+priv fn index_matches(document: toml.CstDoc, addr: [toml.AddrPart], depth: u64, raw: i64, actual: u64) -> bool {
+    if raw >= 0 {
+        return raw.to_u64() == actual
+    }
+    let count = aot_count_at(document, addr, depth)
+    toml.resolve_array_index(raw, count) == .Some(actual)
+}
+
+priv fn match_section_addr(document: toml.CstDoc, addr: [toml.AddrPart], segs: [toml.PathSeg]) -> Option<u64> {
+    let si: u64 = 0
+    for ai in 0..addr.len() {
+        if si >= segs.len() { return .None }
+        let .Key(name) = segs[si] else { return .None }
+        if name != addr[ai].key { return .None }
+        si += 1
+        if addr[ai].aot_index is .Some(actual) {
+            if si >= segs.len() { return .None }
+            let .Index(raw) = segs[si] else { return .None }
+            if !index_matches(document, addr, ai, raw, actual) { return .None }
+            si += 1
+        }
+    }
+    .Some(si)
+}
+
+priv fn section_under_target(document: toml.CstDoc, addr: [toml.AddrPart], segs: [toml.PathSeg]) -> bool {
+    let si: u64 = 0
+    let ai: u64 = 0
+    while si < segs.len() {
+        if ai >= addr.len() { return false }
+        let .Key(name) = segs[si] else { return false }
+        if name != addr[ai].key { return false }
+        si += 1
+        if si == segs.len() { return true }
+        if addr[ai].aot_index is .Some(actual) {
+            let .Index(raw) = segs[si] else { return false }
+            if !index_matches(document, addr, ai, raw, actual) { return false }
+            si += 1
+        }
+        ai += 1
+    }
+    true
+}
+
+priv fn keys_match_segs(keys: [toml.KeySegment], segs: [toml.PathSeg]) -> bool {
+    if keys.len() > segs.len() { return false }
+    for i in 0..keys.len() {
+        let .Key(name) = segs[i] else { return false }
+        if keys[i].name != name { return false }
+    }
+    true
+}
+
+priv fn segs_match_key_prefix(segs: [toml.PathSeg], keys: [toml.KeySegment]) -> bool {
+    if segs.len() > keys.len() { return false }
+    for i in 0..segs.len() {
+        let .Key(name) = segs[i] else { return false }
+        if keys[i].name != name { return false }
+    }
+    true
+}
+
+priv fn addr_equals_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
+    if addr.len() != keys.len() { return false }
+    for i in 0..keys.len() {
+        if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn addr_starts_with_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
+    if addr.len() < keys.len() { return false }
+    for i in 0..keys.len() {
+        if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn addr_is_plain_prefix_of(addr: [toml.AddrPart], keys: [str]) -> bool {
+    if addr.len() > keys.len() { return false }
+    for i in 0..addr.len() {
+        if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn keys_equal_strs(keys: [toml.KeySegment], names: [str]) -> bool {
+    if keys.len() != names.len() { return false }
+    for i in 0..keys.len() {
+        if keys[i].name != names[i] { return false }
+    }
+    true
+}
+
+priv fn has_dotted_descendant(document: toml.CstDoc, keys: [str]) -> bool {
+    for si in 0..document.sections.len() {
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() >= keys.len() || !addr_is_plain_prefix_of(addr, keys) {
+            continue
+        }
+        let rem = keys[addr.len()..keys.len()]
+        for item in document.sections[si].items {
+            let .Entry(entry) = item else { continue }
+            if entry.keys.len() > rem.len() {
+                let prefix = entry.keys.view_of()[0..rem.len()]
+                if keys_equal_strs(prefix, rem) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn workspace_of_value(val: toml.Value) -> Option<spaceman.WorkspaceId> {
+    match val {
+        .Int(number) => {
+            if number < 1 || number > 10 {
+                return .None
+            }
+            (try spaceman.WorkspaceId.new(number.to_u8())).ok()
+        }
+        .Str(name) => (try spaceman.WorkspaceId.parse(name)).ok()
+        _ => .None
+    }
+}
+
+priv fn find_workspace_entry(items: [toml.Value], workspace: spaceman.WorkspaceId) -> Option<u64> {
+    for index in 0..items.len() {
+        if items[index].get("workspace") is .Some(workspace_value) {
+            if workspace_of_value(workspace_value) == .Some(workspace) {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_launch(root: toml.Value, workspace: spaceman.WorkspaceId) -> bool {
+    let .Some(.Array(items)) = root.get("workspaces") else { return false }
+    for item in items {
+        if item.get("workspace") is .Some(workspace_value) {
+            if workspace_of_value(workspace_value) == .Some(workspace) && item.get("launch").is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn routes_to(root: toml.Value, workspace: spaceman.WorkspaceId) -> bool {
+    let .Some(.Array(rules)) = root.get("rules") else { return false }
+    for rule in rules {
+        if rule.get("workspace") is .Some(workspace_value) {
+            if workspace_of_value(workspace_value) == .Some(workspace) {
+                return true
+            }
+        }
+    }
+    false
+}

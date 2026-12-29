@@ -1,0 +1,172 @@
+/// Logical window slots, physical window bindings, and per-workspace model validation.
+namespace spaceman
+
+/// One running launch of a macOS application.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct AppInstanceId {
+    pub pid: i32
+    pub launched_at: u64
+}
+
+pub fn AppInstanceId.new(pid: i32, launched_at: u64) -> AppInstanceId {
+    AppInstanceId { pid, launched_at }
+}
+
+/// One physical window belonging to a specific application launch.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PhysicalWindowId {
+    pub app: AppInstanceId
+    pub window_id: u32
+}
+
+pub fn PhysicalWindowId.new(app: AppInstanceId, window_id: u32) -> PhysicalWindowId {
+    PhysicalWindowId { app, window_id }
+}
+
+/// Stable logical tile identity. Physical window bindings are replaceable evidence.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SlotId {
+    pub raw: u64
+}
+
+pub fn SlotId.new(raw: u64) -> SlotId {
+    SlotId { raw }
+}
+
+/// Current physical binding of a logical slot.
+@derive(Eq, Show)
+pub enum BindingState {
+    Bound { window: PhysicalWindowId }
+    Unresolved {
+        previous: PhysicalWindowId
+        candidates: Vec<PhysicalWindowId>
+        since: u64
+    }
+}
+
+/// A tile's identity and the window bound to it. Size lives only in the workspace's layout tree.
+@derive(Eq, Show)
+pub struct Slot {
+    pub id: SlotId
+    pub binding: BindingState
+}
+
+pub fn Slot.bound(id: SlotId, window: PhysicalWindowId) -> Slot {
+    Slot { id, binding: .Bound(window) }
+}
+
+pub fn Slot.bound_window(slot: Slot) -> Option<PhysicalWindowId> {
+    match slot.binding {
+        .Bound(window) => .Some(window)
+        .Unresolved => .None
+    }
+}
+
+pub fn Slot.identity_window(slot: Slot) -> PhysicalWindowId {
+    match slot.binding {
+        .Bound(window) => window
+        .Unresolved { previous, .. } => previous
+    }
+}
+
+pub fn Slot.belongs_to(slot: Slot, app: AppInstanceId) -> bool {
+    slot.identity_window().app == app
+}
+
+/// Last known focused window for an application, kept across focus-less snapshots.
+@derive(Copy, Eq, Show)
+pub struct AppContinuity {
+    pub previous_focused: Option<PhysicalWindowId> = .None
+}
+
+impl std.Default for AppContinuity {
+    fn default() -> AppContinuity { AppContinuity {} }
+}
+
+/// A workspace's tiles in slot order. Split axis and weights live only in the layout tree.
+@derive(Eq, Show)
+pub struct Workspace {
+    pub slots: Vec<Slot> = []
+}
+
+impl std.Default for Workspace {
+    fn default() -> Workspace { Workspace {} }
+}
+
+/// Coherent logical slot model for one workspace.
+@derive(Eq, Show)
+pub struct Model {
+    pub workspace: Workspace
+    pub continuity: std.BTreeMap<AppInstanceId, AppContinuity>
+    pub next_slot_id: u64 = 1
+}
+
+/// Why a `Model` failed structural validation.
+@derive(Copy, Eq)
+pub enum Model.Error {
+    DuplicateSlot { slot: SlotId }
+    DuplicateWindow { window_id: u32 }
+    CrossAppCandidates { slot: SlotId }
+    NextSlotIdTooSmall
+}
+
+pub fn Model.Error.to_str(error: Model.Error) -> str {
+    match error {
+        .DuplicateSlot(slot) => "duplicate slot ID ${slot.raw}"
+        .DuplicateWindow(window_id) => "window $window_id is owned more than once"
+        .CrossAppCandidates(slot) => "slot ${slot.raw} has cross-application candidates"
+        .NextSlotIdTooSmall => "next_slot_id does not exceed every existing slot ID"
+    }
+}
+
+impl std.Show for Model.Error {
+    fn show(error: Model.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+pub fn Model.default() -> Model {
+    Model {
+        workspace: Workspace {}
+        continuity: std.BTreeMap.new()
+        next_slot_id: 1
+    }
+}
+
+impl std.Default for Model {
+    fn default() -> Model { Model.default() }
+}
+
+pub fn Model.slot_index(model: Model, id: SlotId) -> Option<u64> {
+    model.workspace.slots.find_index { slot => slot.id == id }
+}
+
+/// Borrows the slot with `id`, if present in this workspace.
+pub fn Model.slot(model: Model, id: SlotId) -> Option<view Slot> from { model } {
+    let .Some(index) = model.slot_index(id) else {
+        return .None
+    }
+    model.workspace.slots.get_view(index)
+}
+
+pub fn Model.validate(model: Model) fails { Model.Error } {
+    let slot_ids = std.BTreeSet.new<SlotId>()
+    let windows = std.BTreeSet.new<PhysicalWindowId>()
+    for slot in model.workspace.slots {
+        if !slot_ids.insert(slot.id) {
+            fail .DuplicateSlot(slot.id)
+        }
+        let window = slot.identity_window()
+        if !windows.insert(window) {
+            fail .DuplicateWindow(window.window_id)
+        }
+        if slot.binding is .Unresolved { previous, candidates, .. } {
+            if (candidates.any { candidate => candidate.app != previous.app }) {
+                fail .CrossAppCandidates(slot.id)
+            }
+        }
+    }
+    if (model.workspace.slots.any { slot => slot.id.raw >= model.next_slot_id }) {
+        fail .NextSlotIdTooSmall
+    }
+}

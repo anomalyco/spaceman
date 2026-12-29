@@ -1,0 +1,4727 @@
+/// Native macOS FFI parity and sanity tests for `spaceman.macos`.
+///
+/// Every function and test body that touches `WorkerNative` or `TestNative` guards directly with
+/// `if !(std.os.target() is .MacOs)` so Linux builds strip all `spaceman_mac_*` symbols
+/// and pass with zero undefined references.
+namespace spaceman.macos
+
+/// Test-only (`.Test, .Leaf` batch) macOS C ABI bindings for `mac/spaceman_mac_test.h`.
+@target(os: "macos")
+priv shareable extern service TestNative {
+    priv fn test_should_strip_option(payload: [u8]) -> u8 = "spaceman_mac_test_should_strip_option"
+    priv fn test_suppress_scroll(
+        payload: [u8],
+        mut out: [u8],
+    ) -> i32 = "spaceman_mac_test_suppress_scroll"
+    priv fn test_guide_origin(
+        settings: SmRect,
+        visible: SmRect,
+        width: i32,
+        height: i32,
+        protected_mode: u8,
+        mut out_x: f64,
+        mut out_y: f64,
+    ) = "spaceman_mac_test_guide_origin"
+    priv fn test_guide_analyze_windows(
+        payload: [u8],
+    ) -> i32 = "spaceman_mac_test_guide_analyze_windows"
+    priv fn test_classify(payload: [u8]) -> u32 = "spaceman_mac_test_classify"
+    priv fn test_settings_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_settings_decode"
+    priv fn test_frame_logic(
+        before: SmRect,
+        target: SmRect,
+        actual: SmRect,
+        output: SmRect,
+        tolerance: i32,
+        flags: u8,
+    ) -> u32 = "spaceman_mac_test_frame_logic"
+    priv fn test_frame_apply(
+        mode: u8,
+        before: SmRect,
+        target: SmRect,
+        output: SmRect,
+        tolerance: i32,
+        size_fail_mask: u8,
+        pos_fail_mask: u8,
+        mut out_calls: [u8],
+        mut out_actual: SmRect,
+        mut out_meta: u32,
+    ) -> i32 = "spaceman_mac_test_frame_apply"
+    priv fn test_managed_order(
+        pids: [i32],
+        mut out_pids: [i32],
+        has_first: u8,
+        first_pid: i32,
+        app_count: u32,
+        max_lanes: u32,
+        mut out_lanes: [u32],
+        mut out_lane_count: u32,
+    ) -> i32 = "spaceman_mac_test_managed_order"
+    priv fn test_key_window_record(
+        window_id: u32,
+        event_type: u32,
+        mut out_record: [u8],
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_key_window_record"
+    priv fn test_macos_major(
+        version: [u8],
+        mut out_major: u32,
+    ) -> u8 = "spaceman_mac_test_macos_major"
+    priv fn test_tabs_classify(payload: [u8]) -> i32 = "spaceman_mac_test_tabs_classify"
+    priv fn test_tabs_loctable_count(mut out_has_english: u8) -> u32 = "spaceman_mac_test_tabs_loctable_count"
+    priv fn test_tabs_transient_mask() -> u8 = "spaceman_mac_test_tabs_transient_mask"
+    priv fn test_hover_target(
+        payload: [u8],
+        mut out_window_id: u32,
+    ) -> i32 = "spaceman_mac_test_hover_target"
+    priv fn test_expose_overlay(payload: [u8]) -> i32 = "spaceman_mac_test_expose_overlay"
+    priv fn test_round_i32(value: f64) -> i32 = "spaceman_mac_test_round_i32"
+    priv fn test_launch_match(observed: u64, recorded: u64) -> u8 = "spaceman_mac_test_launch_match"
+    priv fn test_rect_reaches_point(rect: SmRect, point: SmPoint) -> u8 = "spaceman_mac_test_rect_reaches_point"
+    priv fn test_self_proc_start(
+        mut out_pid: i32,
+        mut out_started_ms: u64,
+    ) -> u8 = "spaceman_mac_test_self_proc_start"
+    priv fn sample_bundled_app(
+        mut out_app: SmAppId,
+        mut out_bundle: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_sample_bundled_app"
+    priv fn test_focus_sequence(
+        payload: [u8],
+        mut out_calls: [u8],
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_focus_sequence"
+    priv fn test_display_logic(
+        mode: u8,
+        a: SmRect,
+        b: SmRect,
+        primary_height: f64,
+        mask: u32,
+        mut out_rect: SmRect,
+    ) -> i32 = "spaceman_mac_test_display_logic"
+    priv fn test_event_schedule(
+        mut out_info: [u64],
+    ) -> i32 = "spaceman_mac_test_event_schedule"
+    priv fn test_input_pure(
+        mode: u8,
+        a: u64,
+        b: u64,
+        path: [u8],
+        mut out: [u8],
+        mut out_val: u64,
+    ) -> i32 = "spaceman_mac_test_input_pure"
+    priv fn test_swipe_tap_masks(
+        suppress_scroll: u8,
+        mut out_masks: [u64],
+    ) -> i32 = "spaceman_mac_test_swipe_tap_masks"
+    priv fn test_scroll_event_from_cg(
+        pixel_units: u8,
+        wheel1: i32,
+        wheel2: i32,
+        phase: i64,
+        momentum: i64,
+        mut out_meta: [u32],
+        mut out_dx: f64,
+        mut out_dy: f64,
+    ) -> i32 = "spaceman_mac_test_scroll_event_from_cg"
+    priv fn test_observe_pure(
+        mode: u8,
+        input: [u8],
+        mut out: [u8],
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_observe_pure"
+    priv fn test_login_action(
+        op: u8,
+        current_status: i32,
+    ) -> i32 = "spaceman_mac_test_login_action"
+    priv fn test_hud_shadow_cache(
+        scale: u32,
+        pill_width_pt: u32,
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_hud_shadow_cache"
+    priv fn test_wo_shadow_cache(
+        scale: u32,
+        width_pt: u32,
+        height_pt: u32,
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_wo_shadow_cache"
+}
+
+// ---------------------------------------------------------------------------
+// 1. `option_click` differential parity helpers (`mac/input.m`)
+// ---------------------------------------------------------------------------
+
+priv fn native_encode_option_click(context: spaceman.OptionClickContext) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(128u64)
+    wire_write_u8(mut out, if context.enabled { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if context.option_held { 1u8 } else { 0u8 })
+    wire_write_i32(mut out, context.point.0)
+    wire_write_i32(mut out, context.point.1)
+    match context.frontmost_pid {
+        .Some(pid) => {
+            wire_write_u8(mut out, 1u8)
+            wire_write_i32(mut out, pid)
+        }
+        .None => {
+            wire_write_u8(mut out, 0u8)
+            wire_write_i32(mut out, 0i32)
+        }
+    }
+    wire_write_i32(mut out, context.self_pid)
+    wire_write_u32(mut out, context.menu_bar_strips.len().to_u32())
+    for strip in context.menu_bar_strips {
+        wire_write_rect(mut out, strip)
+    }
+    wire_write_u32(mut out, context.windows.len().to_u32())
+    for window in context.windows {
+        wire_write_i32(mut out, window.owner_pid)
+        wire_write_i64(mut out, window.layer)
+        wire_write_f64(mut out, window.alpha)
+        wire_write_rect(mut out, window.frame)
+        wire_write_u8(mut out, if window.ignores_mouse_events { 1u8 } else { 0u8 })
+        match window.owner_name {
+            .Some(name) => {
+                wire_write_u8(mut out, 1u8)
+                wire_write_str(mut out, name)
+            }
+            .None => wire_write_u8(mut out, 0u8)
+        }
+        match window.bundle_id {
+            .Some(bundle) => {
+                wire_write_u8(mut out, 1u8)
+                wire_write_str(mut out, bundle)
+            }
+            .None => wire_write_u8(mut out, 0u8)
+        }
+    }
+    out
+}
+
+priv fn native_assert_option_click_parity(
+    context: spaceman.OptionClickContext,
+) needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let expected: u8 = if context.should_strip_option() { 1u8 } else { 0u8 }
+    let payload = native_encode_option_click(context)
+    let actual = TestNative.test_should_strip_option(payload)
+    assert actual == expected
+}
+
+priv fn native_rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect {
+    spaceman.Rect { x, y, width, height }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `scroll_suppress` differential parity helpers (`mac/swipes.m`)
+// ---------------------------------------------------------------------------
+
+priv struct ScrollTrace {
+    priv initial_fingers: u8
+    priv op_count: u32
+    priv ops: Vec<u8>
+    priv expected: Vec<u8>
+    priv model: spaceman.ScrollSuppressor
+}
+
+priv fn ScrollTrace.new(fingers: spaceman.Fingers) -> ScrollTrace {
+    ScrollTrace {
+        initial_fingers: fingers.count()
+        op_count: 0u32
+        ops: Vec.with_capacity_u8(512u64)
+        expected: Vec.with_capacity_u8(64u64)
+        model: spaceman.ScrollSuppressor.new(fingers)
+    }
+}
+
+priv fn ScrollTrace.reset(mut trace: ScrollTrace) {
+    wire_write_u8(mut trace.ops, 0u8)
+    trace.op_count += 1u32
+    trace.model.reset()
+}
+
+priv fn ScrollTrace.pointer_pressed(mut trace: ScrollTrace) {
+    wire_write_u8(mut trace.ops, 1u8)
+    trace.op_count += 1u32
+    trace.model.pointer_pressed()
+}
+
+priv fn ScrollTrace.set_fingers(mut trace: ScrollTrace, fingers: spaceman.Fingers) {
+    wire_write_u8(mut trace.ops, 2u8)
+    wire_write_u8(mut trace.ops, fingers.count())
+    trace.op_count += 1u32
+    trace.model.set_fingers(fingers)
+}
+
+priv fn ScrollTrace.set_scrub_hold(mut trace: ScrollTrace, hold: spaceman.ScrubHold) {
+    wire_write_u8(mut trace.ops, 3u8)
+    wire_write_u8(mut trace.ops, if hold is .Enabled { 1u8 } else { 0u8 })
+    trace.op_count += 1u32
+    trace.model.set_scrub_hold(hold)
+}
+
+priv fn ScrollTrace.note_raw_report(
+    mut trace: ScrollTrace,
+    count: u64,
+    began: u64,
+    freshness: spaceman.TouchFreshness,
+) {
+    wire_write_u8(mut trace.ops, 4u8)
+    wire_write_u8(mut trace.ops, count.to_u8())
+    wire_write_u8(mut trace.ops, began.to_u8())
+    wire_write_u8(mut trace.ops, if freshness is .AllNew { 1u8 } else { 0u8 })
+    trace.op_count += 1u32
+    let pts = native_touch_row(count, 0.5, 0.5)
+    let ids = Vec.new<u64>()
+    let report = spaceman.TouchReport.new(pts, began, .None, ids)
+    trace.model.note_raw_report(report, freshness)
+}
+
+priv fn ScrollTrace.hold(mut trace: ScrollTrace, at: f64) {
+    wire_write_u8(mut trace.ops, 5u8)
+    wire_write_f64(mut trace.ops, at)
+    trace.op_count += 1u32
+    trace.model.hold(at)
+}
+
+priv fn ScrollTrace.note_scrub_committed(
+    mut trace: ScrollTrace,
+    at: f64,
+    touches: [(f64, f64)],
+) {
+    wire_write_u8(mut trace.ops, 6u8)
+    wire_write_f64(mut trace.ops, at)
+    wire_write_u8(mut trace.ops, touches.len().to_u8())
+    for pt in touches {
+        wire_write_f64(mut trace.ops, pt.0)
+        wire_write_f64(mut trace.ops, pt.1)
+    }
+    trace.op_count += 1u32
+    trace.model.note_scrub_committed(at, touches)
+}
+
+priv fn ScrollTrace.on_frame(
+    mut trace: ScrollTrace,
+    at: f64,
+    touches: [(f64, f64)],
+    fire: spaceman.SwipeFire,
+) {
+    wire_write_u8(mut trace.ops, 7u8)
+    wire_write_f64(mut trace.ops, at)
+    wire_write_u8(mut trace.ops, if fire is .Fired { 1u8 } else { 0u8 })
+    wire_write_u8(mut trace.ops, touches.len().to_u8())
+    for pt in touches {
+        wire_write_f64(mut trace.ops, pt.0)
+        wire_write_f64(mut trace.ops, pt.1)
+    }
+    trace.op_count += 1u32
+    trace.model.on_frame(at, touches, fire)
+}
+
+priv fn ScrollTrace.scroll(
+    mut trace: ScrollTrace,
+    at: f64,
+    continuous: spaceman.ToggleState,
+    phase_raw: u32,
+    momentum_raw: u32,
+    delta_x: f64,
+    delta_y: f64,
+) {
+    let is_continuous = continuous.is_on()
+    wire_write_u8(mut trace.ops, 8u8)
+    wire_write_f64(mut trace.ops, at)
+    wire_write_u8(mut trace.ops, if is_continuous { 1u8 } else { 0u8 })
+    wire_write_u32(mut trace.ops, phase_raw)
+    wire_write_u32(mut trace.ops, momentum_raw)
+    wire_write_f64(mut trace.ops, delta_x)
+    wire_write_f64(mut trace.ops, delta_y)
+    trace.op_count += 1u32
+    let event = spaceman.ScrollEvent {
+        is_continuous
+        phase: spaceman.ScrollPhase.from_raw(phase_raw)
+        momentum: spaceman.MomentumPhase.from_raw(momentum_raw)
+        delta_x
+        delta_y
+    }
+    let suppressed = trace.model.should_suppress_scroll(at, event)
+    trace.expected.push(if suppressed { 1u8 } else { 0u8 })
+}
+
+priv fn ScrollTrace.check_armed(mut trace: ScrollTrace) {
+    wire_write_u8(mut trace.ops, 9u8)
+    trace.op_count += 1u32
+    trace.expected.push(if trace.model.is_armed() { 1u8 } else { 0u8 })
+}
+
+priv fn ScrollTrace.verify(trace: ScrollTrace) needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let payload = Vec.with_capacity_u8(5u64 + trace.ops.len())
+    wire_write_u8(mut payload, trace.initial_fingers)
+    wire_write_u32(mut payload, trace.op_count)
+    payload.push_bytes(trace.ops)
+
+    let needed = std.num.max(trace.expected.len(), 1u64)
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(needed, 0u8)
+        let rc = TestNative.test_suppress_scroll(payload, mut out)
+        assert rc == trace.expected.len().to_i32()
+        for i in 0..trace.expected.len() {
+            assert out[i] == trace.expected[i]
+        }
+    }
+}
+
+priv fn native_touch_row(count: u64, x: f64, y: f64) -> Vec<(f64, f64)> {
+    let out = Vec.with_capacity<(f64, f64)>(count)
+    for i in 0..count {
+        out.push((x + i.to_f64() * 0.05, y))
+    }
+    out
+}
+
+priv fn native_guide_origin(
+    settings: spaceman.Rect,
+    visible: spaceman.Rect,
+    width: i32,
+    height: i32,
+    mode: PermissionGuide.DragSupport,
+) -> (f64, f64) needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return (0.0, 0.0)
+    }
+    let protected_flag: u8 = match mode {
+        .Protected => 1u8
+        .Supported => 0u8
+    }
+    let out_x: f64 = 0.0
+    let out_y: f64 = 0.0
+    TestNative.test_guide_origin(
+        abi_rect_from(settings),
+        abi_rect_from(visible),
+        width,
+        height,
+        protected_flag,
+        mut out_x,
+        mut out_y,
+    )
+    (out_x, out_y)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `classify` parity helpers (`mac/observe.m`)
+// ---------------------------------------------------------------------------
+
+priv const CLASSIFY_VALID_SUBROLE: u32 = 1u32 << 0
+priv const CLASSIFY_IGNORED: u32 = 1u32 << 1
+priv const CLASSIFY_DIALOG: u32 = 1u32 << 2
+priv const CLASSIFY_NEEDS_ZOOM_BUTTON: u32 = 1u32 << 3
+priv const CLASSIFY_RESCUABLE_OFFSCREEN_DIALOG: u32 = 1u32 << 4
+priv const CLASSIFY_CHROMIUM_POPUP: u32 = 1u32 << 5
+priv const CLASSIFY_FILE_PANEL_IDENTIFIER: u32 = 1u32 << 6
+priv const CLASSIFY_PRIMARY: u32 = 1u32 << 7
+priv const CLASSIFY_BUTTONLESS: u32 = 1u32 << 8
+priv const CLASSIFY_ALL_MASK: u32 = 0x1FFu32
+priv const CLASSIFY_INVALID: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+priv enum ClassifyButton {
+    Absent
+    Disabled
+    Enabled
+}
+
+priv fn ClassifyButton.raw(button: ClassifyButton) -> u8 {
+    match button {
+        .Absent => 0u8
+        .Disabled => 1u8
+        .Enabled => 2u8
+    }
+}
+
+priv struct ClassifyCase {
+    priv layer: i64 = 0i64
+    priv accessory: bool = false
+    priv subrole: str = "AXStandardWindow"
+    priv modal: bool = false
+    priv fullscreen: ClassifyButton = .Absent
+    priv zoom: ClassifyButton = .Absent
+    priv close: ClassifyButton = .Absent
+    priv close_enabled: ClassifyButton = .Absent
+    priv minimize_enabled: ClassifyButton = .Absent
+    priv cancel_button: bool = false
+    priv default_button: bool = false
+    priv title_ui_element: bool = false
+    priv bundle_id: str = "com.example.app"
+    priv identifier: Option<str> = .None
+    priv document: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct ClassifyBits {
+    priv raw: u32
+}
+
+priv fn ClassifyBits.has(bits: ClassifyBits, flag: u32) -> bool {
+    (bits.raw & flag) != 0u32
+}
+
+priv fn ClassifyBits.is_valid_subrole(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_VALID_SUBROLE)
+}
+
+priv fn ClassifyBits.is_ignored(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_IGNORED)
+}
+
+priv fn ClassifyBits.is_dialog(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_DIALOG)
+}
+
+priv fn ClassifyBits.needs_zoom_button(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_NEEDS_ZOOM_BUTTON)
+}
+
+priv fn ClassifyBits.is_rescuable(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_RESCUABLE_OFFSCREEN_DIALOG)
+}
+
+priv fn ClassifyBits.is_chromium_popup(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_CHROMIUM_POPUP)
+}
+
+priv fn ClassifyBits.is_file_panel(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_FILE_PANEL_IDENTIFIER)
+}
+
+priv fn ClassifyBits.is_primary(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_PRIMARY)
+}
+
+priv fn ClassifyBits.is_buttonless(bits: ClassifyBits) -> bool {
+    bits.has(CLASSIFY_BUTTONLESS)
+}
+
+priv fn native_encode_classify(sample: ClassifyCase) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(128u64)
+    wire_write_i64(mut out, sample.layer)
+    wire_write_u8(mut out, if sample.accessory { 1u8 } else { 0u8 })
+    wire_write_str(mut out, sample.subrole)
+    wire_write_u8(mut out, if sample.modal { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, sample.fullscreen.raw())
+    wire_write_u8(mut out, sample.zoom.raw())
+    wire_write_u8(mut out, sample.close.raw())
+    wire_write_u8(mut out, sample.close_enabled.raw())
+    wire_write_u8(mut out, sample.minimize_enabled.raw())
+    wire_write_u8(mut out, if sample.cancel_button { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if sample.default_button { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if sample.title_ui_element { 1u8 } else { 0u8 })
+    wire_write_str(mut out, sample.bundle_id)
+    wire_write_optional_str(mut out, sample.identifier)
+    wire_write_optional_str(mut out, sample.document)
+    out
+}
+
+priv fn native_classify(sample: ClassifyCase) -> ClassifyBits needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return ClassifyBits { raw: 0u32 }
+    }
+    let payload = native_encode_classify(sample)
+    let raw = TestNative.test_classify(payload)
+    assert raw != CLASSIFY_INVALID
+    assert raw <= CLASSIFY_ALL_MASK
+    ClassifyBits { raw }
+}
+
+priv fn native_with_byte(base: [u8], index: u64, value: u8) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(base.len())
+    for i in 0..base.len() {
+        out.push(if i == index { value } else { base[i] })
+    }
+    out
+}
+
+priv fn native_prefix_bytes(base: [u8], length: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(length)
+    for i in 0..length {
+        out.push(base[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "native non-Darwin input and platform guards return Unsupported" {
+    if std.os.target() is .MacOs {
+        return
+    }
+    provide { MainNative, WorkerNative, Host.Live, Platform.Live } {
+        match try Host.keyboard_layout() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(_) => assert false
+        }
+        match try Host.keyboard_layout_fingerprint() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(_) => assert false
+        }
+        match try Host.set_key_tap(.On) {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(()) => assert false
+        }
+        match try Host.set_option_click_guard(.On) {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(()) => assert false
+        }
+        match try Host.pump(0u32, 0u32) {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(()) => assert false
+        }
+        match try Host.poll_events() {
+            .Ok(batch) => {
+                assert batch.sticky.is_empty()
+                assert batch.dropped == 0u32
+                assert batch.malformed == 0u32
+                assert batch.events.is_empty()
+            }
+            .Err(_) => assert false
+        }
+        match try Platform.restore_command_tab() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(.Enabled) | .Ok(.ReadbackOff) => assert false
+        }
+        Platform.cancel_open_menus()
+        assert !Platform.log_write("spaceman non-darwin probe\n")
+        assert !Platform.secure_input_enabled()
+        assert !Platform.mouse_down()
+        assert Platform.command_tab_enabled() is .None
+        assert !Platform.process_alive(1u32)
+        assert Platform.now_ns() == 0u64
+        assert !Platform.is_cancelled()
+        assert Platform.display_topology() is .None
+        assert Platform.app_bundle_id(spaceman.AppInstanceId { pid: 1i32, launched_at: 1u64 }) is .None
+    }
+}
+
+test "native option_click predicate matches OptionClickContext across all combinations" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let self_pid = 999i32
+        let full = native_rect(0, 0, 1440, 900)
+        let primary_bar = native_rect(0, 0, 1440, 37)
+        let secondary_bar = native_rect(1440, 0, 1920, 25)
+        let frontmost_cases: [Option<i32>; 4] = [.None, .Some(100), .Some(200), .Some(self_pid)]
+        let owner_pids: [i32; 5] = [-1, 0, 100, 200, self_pid]
+        let layers: [i64; 10] = [-1, 0, 3, 8, 19, 20, 24, 25, 100, 101]
+        let alphas: [f64; 4] = [1.0, 0.0, -0.5, std.f64.NAN]
+        let bools: [bool; 2] = [false, true]
+
+        // Exhaustive single-window + backing-window matrix over flags, frontmost, owner, layer, alpha.
+        for enabled in bools {
+            for option_held in bools {
+                for frontmost in frontmost_cases {
+                    for owner_pid in owner_pids {
+                        for layer in layers {
+                            for ignores in bools {
+                                let top = spaceman.HitWindow {
+                                    owner_pid
+                                    layer
+                                    alpha: 1.0
+                                    frame: full
+                                    ignores_mouse_events: ignores
+                                    owner_name: .None
+                                    bundle_id: .None
+                                }
+                                let behind = spaceman.HitWindow {
+                                    owner_pid: 200
+                                    layer: 0
+                                    alpha: 1.0
+                                    frame: full
+                                    ignores_mouse_events: false
+                                    owner_name: .None
+                                    bundle_id: .None
+                                }
+                                let context = spaceman.OptionClickContext {
+                                    enabled
+                                    option_held
+                                    point: (500, 400)
+                                    frontmost_pid: frontmost
+                                    self_pid
+                                    menu_bar_strips: [primary_bar, secondary_bar]
+                                    windows: [move top, move behind]
+                                }
+                                native_assert_option_click_parity(context)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Alpha transparency and NaN fall-through to a window behind.
+        for alpha in alphas {
+            let context = spaceman.OptionClickContext {
+                enabled: true
+                option_held: true
+                point: (500, 400)
+                frontmost_pid: .Some(100)
+                self_pid
+                menu_bar_strips: [primary_bar]
+                windows: [
+                    spaceman.HitWindow {
+                        owner_pid: 100
+                        layer: 0
+                        alpha
+                        frame: full
+                        ignores_mouse_events: false
+                        owner_name: .None
+                        bundle_id: .None
+                    },
+                    spaceman.HitWindow {
+                        owner_pid: 200
+                        layer: 0
+                        alpha: 1.0
+                        frame: full
+                        ignores_mouse_events: false
+                        owner_name: .None
+                        bundle_id: .None
+                    },
+                ]
+            }
+            native_assert_option_click_parity(context)
+        }
+
+        // Menu-bar strip hits and exact half-open boundaries (primary and secondary displays).
+        let points: [(i32, i32); 6] = [
+            (0, 0),
+            (500, 36),
+            (500, 37),
+            (1500, 10),
+            (1500, 24),
+            (1500, 25),
+        ]
+        for point in points {
+            let context = spaceman.OptionClickContext {
+                enabled: true
+                option_held: true
+                point
+                frontmost_pid: .Some(100)
+                self_pid
+                menu_bar_strips: [primary_bar, secondary_bar]
+                windows: [
+                    spaceman.HitWindow {
+                        owner_pid: 200
+                        layer: 0
+                        alpha: 1.0
+                        frame: native_rect(0, 0, 3360, 900)
+                        ignores_mouse_events: false
+                        owner_name: .None
+                        bundle_id: .None
+                    },
+                ]
+            }
+            native_assert_option_click_parity(context)
+        }
+
+        // Every system-chrome owner name and bundle ID, plus a non-chrome app.
+        let owners: [str; 12] = [
+            "Dock",
+            "Control Center",
+            "ControlCenter",
+            "SystemUIServer",
+            "Notification Center",
+            "NotificationCenter",
+            "Window Server",
+            "WindowServer",
+            "Wallpaper",
+            "Spotlight",
+            "loginwindow",
+            "Safari",
+        ]
+        for owner in owners {
+            let context = spaceman.OptionClickContext {
+                enabled: true
+                option_held: true
+                point: (200, 200)
+                frontmost_pid: .Some(100)
+                self_pid
+                menu_bar_strips: []
+                windows: [
+                    spaceman.HitWindow {
+                        owner_pid: 200
+                        layer: 0
+                        alpha: 1.0
+                        frame: full
+                        ignores_mouse_events: false
+                        owner_name: .Some(owner.clone())
+                        bundle_id: .None
+                    },
+                ]
+            }
+            native_assert_option_click_parity(context)
+        }
+
+        let bundles: [str; 8] = [
+            "com.apple.dock",
+            "com.apple.controlcenter",
+            "com.apple.systemuiserver",
+            "com.apple.notificationcenterui",
+            "com.apple.Spotlight",
+            "com.apple.wallpaper.agent",
+            "com.apple.loginwindow",
+            "com.apple.Safari",
+        ]
+        for bundle in bundles {
+            let context = spaceman.OptionClickContext {
+                enabled: true
+                option_held: true
+                point: (200, 200)
+                frontmost_pid: .Some(100)
+                self_pid
+                menu_bar_strips: []
+                windows: [
+                    spaceman.HitWindow {
+                        owner_pid: 200
+                        layer: 0
+                        alpha: 1.0
+                        frame: full
+                        ignores_mouse_events: false
+                        owner_name: .None
+                        bundle_id: .Some(bundle.clone())
+                    },
+                ]
+            }
+            native_assert_option_click_parity(context)
+        }
+
+        // Extreme i32 bounds must not overflow (i64 containment), plus empty window list.
+        let extreme = spaceman.OptionClickContext {
+            enabled: true
+            option_held: true
+            point: (2_147_483_640i32, 100)
+            frontmost_pid: .Some(100)
+            self_pid
+            menu_bar_strips: []
+            windows: [
+                spaceman.HitWindow {
+                    owner_pid: 200
+                    layer: 0
+                    alpha: 1.0
+                    frame: native_rect(2_147_483_600i32, 0, 1000, 500)
+                    ignores_mouse_events: false
+                    owner_name: .None
+                    bundle_id: .None
+                },
+            ]
+        }
+        native_assert_option_click_parity(extreme)
+
+        let empty_windows = spaceman.OptionClickContext {
+            enabled: true
+            option_held: true
+            point: (200, 200)
+            frontmost_pid: .Some(100)
+            self_pid
+            menu_bar_strips: []
+            windows: []
+        }
+        native_assert_option_click_parity(empty_windows)
+
+        // Malformed payload is rejected with 0xFF.
+        let truncated: [u8; 3] = [1u8, 1u8, 0u8]
+        assert TestNative.test_should_strip_option(truncated) == 0xFFu8
+    }
+}
+
+test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let empty = Vec.new<(f64, f64)>()
+
+        // Trace 1: 3-finger horizontal swipe, discrete wheel bypass, lift, tail, and momentum.
+        let t1 = ScrollTrace.new(.Three)
+        t1.check_armed()
+        t1.scroll(1.0, .On, 1u32, 0u32, 12.0, 0.0)
+        t1.on_frame(1.0, native_touch_row(3, 0.50, 0.50), .None)
+        t1.check_armed()
+        t1.scroll(1.01, .Off, 0u32, 0u32, 15.0, 0.0)
+        t1.scroll(1.01, .On, 128u32, 0u32, 0.0, 0.0)
+        t1.scroll(1.02, .On, 1u32, 0u32, 10.0, 2.0)
+        t1.on_frame(1.05, native_touch_row(3, 0.55, 0.50), .None)
+        t1.scroll(1.06, .On, 2u32, 0u32, 8.0, 1.0)
+        t1.on_frame(1.10, native_touch_row(3, 0.70, 0.50), .Fired)
+        t1.scroll(1.11, .On, 2u32, 0u32, 6.0, 0.0)
+        // Lift -> post-lift tail + momentum window (0.6 s).
+        t1.on_frame(1.15, empty, .None)
+        t1.check_armed()
+        t1.scroll(1.18, .On, 2u32, 0u32, 3.0, 0.0)
+        t1.scroll(1.19, .On, 4u32, 0u32, 0.0, 0.0)
+        t1.scroll(1.20, .On, 0u32, 1u32, 20.0, 0.0)
+        t1.scroll(1.40, .On, 0u32, 2u32, 10.0, 0.0)
+        t1.scroll(1.70, .On, 0u32, 2u32, 2.0, 0.0)
+        t1.scroll(1.76, .On, 0u32, 2u32, 1.0, 0.0)
+        t1.check_armed()
+        // Momentum End clears window immediately.
+        t1.on_frame(2.00, native_touch_row(3, 0.50, 0.50), .Fired)
+        t1.on_frame(2.05, empty, .None)
+        t1.scroll(2.06, .On, 0u32, 1u32, 10.0, 0.0)
+        t1.scroll(2.10, .On, 0u32, 3u32, 0.0, 0.0)
+        t1.check_armed()
+        t1.scroll(2.12, .On, 0u32, 2u32, 5.0, 0.0)
+        t1.verify()
+
+        // Trace 2: vertical gesture, unclosed Began closing zero-delta Ended, and non-horizontal Began after fire.
+        let t2 = ScrollTrace.new(.Three)
+        t2.on_frame(1.00, native_touch_row(3, 0.50, 0.50), .None)
+        t2.on_frame(1.02, native_touch_row(3, 0.50, 0.55), .None)
+        t2.scroll(1.03, .On, 128u32, 0u32, 0.0, 0.0)
+        t2.scroll(1.04, .On, 1u32, 0u32, 0.0, 12.0)
+        t2.scroll(1.05, .On, 2u32, 0u32, 0.0, 10.0)
+        t2.on_frame(1.08, native_touch_row(3, 0.70, 0.55), .Fired)
+        t2.scroll(1.09, .On, 4u32, 0u32, 0.0, 0.0)
+        t2.scroll(1.10, .On, 4u32, 0u32, 0.0, 0.0)
+        t2.reset()
+        t2.check_armed()
+        // Same unclosed Began closing during momentum window.
+        t2.on_frame(2.00, native_touch_row(3, 0.50, 0.50), .None)
+        t2.scroll(2.01, .On, 1u32, 0u32, 0.0, 5.0)
+        t2.on_frame(2.03, native_touch_row(3, 0.75, 0.50), .Fired)
+        t2.on_frame(2.05, empty, .None)
+        t2.scroll(2.06, .On, 8u32, 0u32, 0.0, 0.0)
+        t2.scroll(2.07, .On, 8u32, 0u32, 0.0, 0.0)
+        t2.scroll(2.12, .On, 2u32, 0u32, 4.0, 0.0)
+        t2.check_armed()
+        // Fired touch receiving a vertical Began disarms.
+        t2.on_frame(3.00, native_touch_row(3, 0.50, 0.50), .Fired)
+        t2.scroll(3.01, .On, 1u32, 0u32, 1.0, 10.0)
+        t2.check_armed()
+        t2.verify()
+
+        // Trace 3: 4-finger mode, Spent transitions (3<->4, 5+), peel-off, raw report, hold, scrub, pointer.
+        let t3 = ScrollTrace.new(.Three)
+        t3.on_frame(1.00, native_touch_row(4, 0.50, 0.50), .None)
+        t3.on_frame(1.05, native_touch_row(3, 0.60, 0.50), .None)
+        t3.check_armed()
+        t3.hold(1.08)
+        t3.hold(2.00)
+        t3.on_frame(2.01, native_touch_row(5, 0.50, 0.50), .None)
+        t3.check_armed()
+        t3.on_frame(2.05, empty, .None)
+        // Switch to 4 fingers and test 4->3 drop before firing.
+        t3.set_fingers(.Four)
+        t3.on_frame(3.00, native_touch_row(4, 0.40, 0.50), .None)
+        t3.check_armed()
+        t3.on_frame(3.05, native_touch_row(3, 0.45, 0.50), .None)
+        t3.check_armed()
+        t3.on_frame(3.10, empty, .None)
+        // Scrub hold extends stale timeout past 0.5 s up to 4.0 s.
+        t3.on_frame(4.00, native_touch_row(4, 0.40, 0.50), .Fired)
+        t3.set_scrub_hold(.Enabled)
+        t3.hold(3.97)
+        t3.hold(6.50)
+        t3.check_armed()
+        t3.scroll(6.55, .On, 2u32, 0u32, 5.0, 0.0)
+        // Peel-off via note_scrub_committed with remaining contacts, then expiry past 0.15 s.
+        t3.note_scrub_committed(6.60, native_touch_row(2, 0.60, 0.50))
+        t3.scroll(6.70, .On, 2u32, 0u32, 5.0, 0.0)
+        t3.scroll(6.76, .On, 2u32, 0u32, 5.0, 0.0)
+        t3.check_armed()
+        // note_scrub_committed on full lift, then fresh 2-finger raw report disarms.
+        t3.note_scrub_committed(7.00, empty)
+        t3.check_armed()
+        t3.note_raw_report(2, 0, .Continuing)
+        t3.check_armed()
+        t3.note_raw_report(2, 0, .AllNew)
+        t3.check_armed()
+        // Momentum arriving before lift frame, plus pointer_pressed disarm.
+        t3.on_frame(8.00, native_touch_row(4, 0.40, 0.50), .Fired)
+        t3.scroll(8.02, .On, 0u32, 1u32, 9.0, 0.0)
+        t3.check_armed()
+        t3.pointer_pressed()
+        t3.check_armed()
+        t3.scroll(8.03, .On, 0u32, 2u32, 9.0, 0.0)
+        // Unfired active touch receiving momentum fails open.
+        t3.on_frame(9.00, native_touch_row(4, 0.40, 0.50), .None)
+        t3.scroll(9.02, .On, 0u32, 1u32, 9.0, 0.0)
+        t3.check_armed()
+        // Fresh 2-finger Began during momentum fails open.
+        t3.note_scrub_committed(10.00, empty)
+        t3.scroll(10.05, .On, 1u32, 0u32, 0.0, 6.0)
+        t3.check_armed()
+        t3.verify()
+
+        // Malformed payload and insufficient output capacity.
+        provide { std.mem.Arena } {
+            let out: [u8] = std.slice.new<u8>(1u64, 0u8)
+            let bad: [u8; 2] = [3u8, 0u8]
+            assert TestNative.test_suppress_scroll(bad, mut out) == SM_ERR_INVALID
+
+            let two_queries = Vec.with_capacity_u8(8u64)
+            wire_write_u8(mut two_queries, 3u8)
+            wire_write_u32(mut two_queries, 2u32)
+            wire_write_u8(mut two_queries, 9u8)
+            wire_write_u8(mut two_queries, 9u8)
+            assert TestNative.test_suppress_scroll(two_queries, mut out) == SM_ERR_BUFFER_TOO_SMALL
+        }
+    }
+}
+
+test "native test_guide_origin matches oracle legacy and protected geometry" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let visible = native_rect(0, 0, 1440, 875)
+
+        // Protected mode: room above and below -> prefers above (+12 pt), centered (unrounded f64).
+        let centered = native_rect(360, 140, 720, 600)
+        let above = native_guide_origin(centered, visible, 658, 52, .Protected)
+        assert above.0 == 360.0 + 360.0 - 658.0 / 2.0
+        assert above.1 == 140.0 + 600.0 + 12.0
+        let odd_width = native_guide_origin(centered, visible, 659, 52, .Protected)
+        assert odd_width.0 == 360.0 + 360.0 - 659.0 / 2.0
+
+        // Protected mode: near top -> falls back below (-12 pt).
+        let near_top = native_rect(360, 250, 720, 600)
+        let below = native_guide_origin(near_top, visible, 658, 52, .Protected)
+        assert below.1 == 250.0 - 52.0 - 12.0
+
+        // Protected mode: tall Settings on laptop -> near top of visible, clear of bottom 120 pt.
+        let laptop_visible = native_rect(0, 0, 1280, 775)
+        let tall_settings = native_rect(200, 15, 880, 745)
+        let fallback = native_guide_origin(tall_settings, laptop_visible, 658, 52, .Protected)
+        assert fallback.1 == 775.0 - 52.0 - 12.0
+        assert fallback.1 >= tall_settings.y.to_f64() + 120.0
+
+        // Protected mode: secondary display with negative Y.
+        let lower_display = native_rect(0, -900, 1440, 875)
+        let tall_on_lower = native_rect(360, -885, 720, 845)
+        let lower_fallback = native_guide_origin(tall_on_lower, lower_display, 658, 52, .Protected)
+        assert lower_fallback.1 == -25.0 - 52.0 - 12.0
+        assert lower_fallback.1 >= tall_on_lower.y.to_f64() + 120.0
+
+        // Protected mode: never overlaps the bottom 120 pt band across standard heights/offsets.
+        let std_visible = native_rect(0, 0, 1280, 720)
+        let heights: [i32; 5] = [400, 550, 650, 700, 720]
+        let offsets: [i32; 6] = [0, 10, 40, 80, 140, 260]
+        for h in heights {
+            for oy in offsets {
+                if oy + h > std_visible.height + 40 {
+                    continue
+                }
+                let settings = native_rect(240, oy, 760, h)
+                let origin = native_guide_origin(settings, std_visible, 658, 52, .Protected)
+                let panel_top = origin.1 + 52.0
+                let settings_y = settings.y.to_f64()
+                let overlaps_bottom = origin.1 < settings_y + 120.0 && panel_top > settings_y
+                assert !overlaps_bottom
+            }
+        }
+
+        // Legacy drag mode: bottom-right inset (16 pt) clamped inside visible frame (8 pt margin).
+        let legacy = native_guide_origin(centered, visible, 480, 116, .Supported)
+        assert legacy.0 == 360.0 + 720.0 - 480.0 - 16.0
+        assert legacy.1 == 140.0 + 16.0
+
+        let off_edge = native_rect(1200, -50, 720, 600)
+        let clamped = native_guide_origin(off_edge, visible, 480, 116, .Supported)
+        assert clamped.0 == 1440.0 - 480.0 - 8.0
+        assert clamped.1 == 8.0
+    }
+}
+
+test "native Platform now_ns, cancel flag, secure_input, and display_topology sanity" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative, Platform.Live } {
+        let t0 = Platform.now_ns()
+        assert t0 > 0u64
+        let t1 = Platform.now_ns()
+        assert t1 >= t0
+
+        let was_cancelled = Platform.is_cancelled()
+        Platform.set_cancelled(.On)
+        assert Platform.is_cancelled()
+        Platform.set_cancelled(.Off)
+        assert !Platform.is_cancelled()
+        if was_cancelled {
+            Platform.set_cancelled(.On)
+        }
+
+        match try Platform.secure_input() {
+            .Ok(state) => {
+                if state.holder is .Some(holder) {
+                    assert holder.pid > 0i32
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        if Platform.display_topology() is .Some(topology) {
+            assert topology.builtin <= 64u64
+            assert topology.external <= 64u64
+        }
+    }
+}
+
+test "native Platform secure_input_enabled and log_write smoke" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative, Platform.Live } {
+        let _ = Platform.secure_input_enabled()
+        assert !Platform.log_write("spaceman native test probe\n")
+    }
+}
+
+test "native TLS pending reply copy_pending retry and discard_pending" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative, std.mem.Arena } {
+        // Capture expected bytes from a deterministic sm_pending_return_bytes entry point.
+        let full: [u8] = std.slice.new<u8>(256u64, 0u8)
+        let full_len: u64 = 0u64
+        assert WorkerNative.permission_guide_list_name(mut full, mut full_len) == SM_OK
+        assert full_len > 1u64 && full_len <= 256u64
+
+        // Trigger SM_ERR_BUFFER_TOO_SMALL with a 1-byte buffer.
+        let tiny: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let needed: u64 = 0u64
+        assert WorkerNative.permission_guide_list_name(mut tiny, mut needed) == SM_ERR_BUFFER_TOO_SMALL
+        assert needed == full_len
+
+        // Undersized copy_pending preserves the pending slot.
+        assert WorkerNative.copy_pending(mut tiny) == SM_ERR_BUFFER_TOO_SMALL
+
+        // Exact-size copy_pending succeeds with identical bytes and clears the slot.
+        let copied: [u8] = std.slice.new<u8>(needed, 0u8)
+        assert WorkerNative.copy_pending(mut copied) == SM_OK
+        for i in 0..needed {
+            assert copied[i] == full[i]
+        }
+        assert WorkerNative.copy_pending(mut copied) == SM_ERR_NOT_FOUND
+
+        // discard_pending clears an overflowed SMW1 reply so a subsequent copy_pending fails.
+        let sec_needed: u64 = 0u64
+        assert WorkerNative.secure_input(mut tiny, mut sec_needed) == SM_ERR_BUFFER_TOO_SMALL
+        assert sec_needed > 1u64
+        WorkerNative.discard_pending()
+        let sec_buf: [u8] = std.slice.new<u8>(sec_needed, 0u8)
+        assert WorkerNative.copy_pending(mut sec_buf) == SM_ERR_NOT_FOUND
+    }
+}
+
+test "native Host.poll_events returns empty batch on empty ring" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { MainNative, WorkerNative, Host.Live } {
+        match try Host.poll_events() {
+            .Ok(batch) => {
+                assert batch.malformed == 0u32
+                assert batch.events.is_empty()
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "native Host bundle metadata, path_writable, and os_version work before app_init" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { MainNative, WorkerNative, Host.Live, std.mem.Arena } {
+        let os = Host.os_version()
+        assert os.major >= 15u32
+
+        assert !Host.path_writable("/System")
+        assert Host.path_writable("/private/tmp")
+        assert !Host.path_writable("")
+        assert !Host.path_writable("/nonexistent-spaceman-path-xyz")
+        assert !Host.path_writable("/private/tmp\u{0000}ignored")
+        let too_long: [u8] = std.slice.new<u8>(1_024u64, 0x61u8)
+        assert MainNative.path_writable(too_long) == 0u8
+
+        // Unbundled test binary has no bundleIdentifier, so bundle_path must return NotFound.
+        match try Host.bundle_path() {
+            .Err(err) => assert err.kind == .NotFound
+            .Ok(_) => assert false
+        }
+        match try Host.bundle_info_string("SpacemanReleaseChannel") {
+            .Ok(value) => assert value.is_none()
+            .Err(_) => assert false
+        }
+        match try Host.bundle_info_string("") {
+            .Err(err) => assert err.kind == .Invalid
+            .Ok(_) => assert false
+        }
+        match try Host.bundle_info_string("CF\u{0000}Key") {
+            .Err(err) => assert err.kind == .Invalid
+            .Ok(_) => assert false
+        }
+        let buf: [u8] = std.slice.new<u8>(64u64, 0u8)
+        let out_len: u64 = 0u64
+        assert MainNative.bundle_info_string([0xFFu8], mut buf, mut out_len) == SM_ERR_INVALID
+    }
+}
+
+test "native process_alive bounds and command_tab_enabled tri-state" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative } {
+        assert WorkerNative.process_alive(0u32) == 0u8
+        assert WorkerNative.process_alive(0xFFFF_FFFFu32) == 0u8
+        let enabled = WorkerNative.command_tab_enabled()
+        assert enabled == -1i32 || enabled == 0i32 || enabled == 1i32
+    }
+}
+
+test "native classify primary, buttonless, and standard windows match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // Exhaustive 3x3x3 title-bar matrix for is_primary and is_buttonless.
+        let buttons: [ClassifyButton; 3] = [.Absent, .Disabled, .Enabled]
+        for fullscreen in buttons {
+            for zoom in buttons {
+                for close in buttons {
+                    let bits = native_classify(ClassifyCase {
+                        fullscreen
+                        zoom
+                        close
+                    })
+                    let expected_primary = !(fullscreen is .Absent) || zoom is .Enabled
+                    let expected_buttonless = fullscreen is .Absent
+                        && zoom is .Absent
+                        && close is .Absent
+                    assert bits.is_valid_subrole()
+                    assert bits.is_primary() == expected_primary
+                    assert bits.is_buttonless() == expected_buttonless
+                }
+            }
+        }
+
+        // FaceTime landscape, Phone, News, Podcasts, Games, Shortcuts, System Settings:
+        // no fullscreen button, enabled zoom button.
+        let zoom_only = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Enabled
+            close: .Enabled
+        })
+        assert !zoom_only.is_ignored()
+        assert !zoom_only.is_dialog()
+        assert zoom_only.is_primary()
+        assert !zoom_only.is_buttonless()
+        assert zoom_only.needs_zoom_button()
+
+        // FaceTime portrait or a window showing a sheet: all traffic lights disabled,
+        // fullscreen button still present.
+        let sheet_disabled = native_classify(ClassifyCase {
+            fullscreen: .Disabled
+            zoom: .Disabled
+            close: .Disabled
+        })
+        assert !sheet_disabled.is_ignored()
+        assert !sheet_disabled.is_dialog()
+        assert sheet_disabled.is_primary()
+        assert !sheet_disabled.is_buttonless()
+        assert !sheet_disabled.needs_zoom_button()
+
+        // Ordinary standard and document-bearing windows.
+        let standard = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            bundle_id: "com.apple.TextEdit"
+        })
+        assert !standard.is_ignored()
+        assert !standard.is_dialog()
+        assert standard.is_primary()
+        assert !standard.is_buttonless()
+        assert !standard.needs_zoom_button()
+        assert !standard.is_chromium_popup()
+        assert !standard.is_file_panel()
+
+        let document_window = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            title_ui_element: true
+            bundle_id: "com.apple.TextEdit"
+            document: .Some("file:///tmp/notes.txt")
+        })
+        assert !document_window.is_ignored()
+        assert !document_window.is_dialog()
+        assert document_window.is_primary()
+        assert !document_window.is_chromium_popup()
+
+        // Borderless regular-app window (Ghostty without decorations).
+        let borderless = native_classify(ClassifyCase {
+            bundle_id: "com.mitchellh.ghostty"
+        })
+        assert !borderless.is_ignored()
+        assert !borderless.is_dialog()
+        assert !borderless.is_primary()
+        assert borderless.is_buttonless()
+        assert !borderless.needs_zoom_button()
+
+        // Primary windows exposing a default Return button still tile.
+        let primary_default = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            default_button: true
+        })
+        assert !primary_default.is_dialog()
+
+        let zoom_default = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Enabled
+            close: .Enabled
+            default_button: true
+        })
+        assert !zoom_default.is_dialog()
+
+        // A disabled zoom button alone is not buttonless, so default_button does not float it,
+        // while needs_zoom_button stays true because fullscreen is absent.
+        let disabled_zoom_default = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Disabled
+            close: .Absent
+            default_button: true
+        })
+        assert !disabled_zoom_default.is_buttonless()
+        assert !disabled_zoom_default.is_dialog()
+        assert disabled_zoom_default.needs_zoom_button()
+    }
+}
+
+test "native classify settings, modals, and accessory windows match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // TextEdit Settings and Calculator: no fullscreen button, zoom disabled.
+        let settings = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Disabled
+            close: .Enabled
+        })
+        assert !settings.is_ignored()
+        assert settings.is_dialog()
+        assert !settings.is_primary()
+        assert settings.needs_zoom_button()
+
+        // Closable window with neither fullscreen nor zoom.
+        let close_only = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Absent
+            close: .Enabled
+        })
+        assert !close_only.is_ignored()
+        assert close_only.is_dialog()
+        assert !close_only.is_primary()
+        assert close_only.needs_zoom_button()
+
+        // Disabled close button still counts as present for standard-window is_dialog.
+        let disabled_close = native_classify(ClassifyCase {
+            fullscreen: .Absent
+            zoom: .Absent
+            close: .Disabled
+        })
+        assert !disabled_close.is_ignored()
+        assert disabled_close.is_dialog()
+        assert disabled_close.needs_zoom_button()
+
+        // Modal windows always float.
+        let modal = native_classify(ClassifyCase {
+            modal: true
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+        })
+        assert !modal.is_ignored()
+        assert modal.is_dialog()
+        assert !modal.needs_zoom_button()
+
+        // Accessory app: tiles only with an enabled fullscreen button;
+        // an enabled zoom button is not enough.
+        let hex_zoom = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Absent
+            zoom: .Enabled
+            close: .Enabled
+            bundle_id: "com.example.Accessory"
+        })
+        assert !hex_zoom.is_ignored()
+        assert hex_zoom.is_dialog()
+        assert !hex_zoom.needs_zoom_button()
+
+        let hex_disabled_fullscreen = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Disabled
+            zoom: .Disabled
+            close: .Enabled
+            bundle_id: "com.example.Accessory"
+        })
+        assert !hex_disabled_fullscreen.is_ignored()
+        assert hex_disabled_fullscreen.is_dialog()
+        assert !hex_disabled_fullscreen.needs_zoom_button()
+
+        let hex_fullscreen = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            bundle_id: "com.example.Accessory"
+        })
+        assert !hex_fullscreen.is_ignored()
+        assert !hex_fullscreen.is_dialog()
+        assert !hex_fullscreen.needs_zoom_button()
+
+        let hex_fullscreen_only = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Enabled
+            zoom: .Absent
+            close: .Absent
+            bundle_id: "com.example.Accessory"
+        })
+        assert !hex_fullscreen_only.is_ignored()
+        assert !hex_fullscreen_only.is_dialog()
+
+        // Accessory buttonless or disabled-button overlays/popovers are ignored outright,
+        // even when marked modal.
+        let hex_overlay = native_classify(ClassifyCase {
+            accessory: true
+            bundle_id: "com.example.Accessory"
+        })
+        assert hex_overlay.is_ignored()
+        assert hex_overlay.is_buttonless()
+
+        let hex_disabled_controls = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Disabled
+            zoom: .Enabled
+            close: .Disabled
+            bundle_id: "com.example.Accessory"
+        })
+        assert hex_disabled_controls.is_ignored()
+
+        let hex_modal_buttonless = native_classify(ClassifyCase {
+            accessory: true
+            modal: true
+            bundle_id: "com.example.Accessory"
+        })
+        assert hex_modal_buttonless.is_ignored()
+
+        let hex_closable_panel = native_classify(ClassifyCase {
+            accessory: true
+            close: .Enabled
+            bundle_id: "com.example.Accessory"
+        })
+        assert !hex_closable_panel.is_ignored()
+        assert hex_closable_panel.is_dialog()
+    }
+}
+
+test "native classify file panels, dialog hints, and needs_zoom_button match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let panel_ids: [str; 8] = [
+            "open-panel",
+            "save-panel",
+            "OPEN-PANEL",
+            "SAVE-PANEL",
+            "NSOpenPanel",
+            "NSSavePanel",
+            "nsopenpanel",
+            "nssavepanel",
+        ]
+        for identifier in panel_ids {
+            let bits = native_classify(ClassifyCase {
+                identifier: .Some(identifier.clone())
+            })
+            assert bits.is_file_panel()
+        }
+
+        let non_panel_ids: [str; 4] = [
+            "",
+            "main-window",
+            "open-panel-2",
+            "NSOpenPanel ",
+        ]
+        for identifier in non_panel_ids {
+            let bits = native_classify(ClassifyCase {
+                identifier: .Some(identifier.clone())
+            })
+            assert !bits.is_file_panel()
+        }
+        assert !native_classify(ClassifyCase {}).is_file_panel()
+
+        // Standalone NSOpenPanel / NSSavePanel (buttonless, non-modal): observed and floats
+        // on file-panel AXIdentifier, AXCancelButton, or buttonless AXDefaultButton.
+        let subroles: [str; 3] = ["AXStandardWindow", "AXDialog", "AXSystemDialog"]
+        for subrole in subroles {
+            let by_panel = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                identifier: .Some("open-panel")
+            })
+            assert !by_panel.is_ignored()
+            assert by_panel.is_dialog()
+            assert by_panel.is_file_panel()
+            assert !by_panel.needs_zoom_button()
+
+            let by_cancel = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                cancel_button: true
+            })
+            assert !by_cancel.is_ignored()
+            assert by_cancel.is_dialog()
+            assert !by_cancel.needs_zoom_button()
+
+            let by_default = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                default_button: true
+            })
+            assert !by_default.is_ignored()
+            assert by_default.is_dialog()
+            assert by_default.needs_zoom_button() == (subrole == "AXStandardWindow")
+        }
+
+        // Even when exposing full traffic lights, file panels and cancel-button dialogs float.
+        let primary_panel = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            identifier: .Some("NSOpenPanel")
+        })
+        assert !primary_panel.is_ignored()
+        assert primary_panel.is_dialog()
+
+        let primary_cancel = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            cancel_button: true
+        })
+        assert !primary_cancel.is_ignored()
+        assert primary_cancel.is_dialog()
+
+        let accessory_panel = native_classify(ClassifyCase {
+            accessory: true
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            identifier: .Some("save-panel")
+        })
+        assert !accessory_panel.is_ignored()
+        assert accessory_panel.is_dialog()
+
+        // needs_zoom_button short-circuits whenever AXZoomButton cannot change is_dialog.
+        assert native_classify(ClassifyCase { close: .Enabled }).needs_zoom_button()
+        assert native_classify(ClassifyCase { close: .Disabled }).needs_zoom_button()
+        assert native_classify(ClassifyCase { default_button: true }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {}).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            accessory: true
+            close: .Enabled
+        }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            modal: true
+            close: .Enabled
+        }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            close: .Enabled
+            identifier: .Some("open-panel")
+        }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            close: .Enabled
+            cancel_button: true
+        }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            fullscreen: .Disabled
+            close: .Enabled
+        }).needs_zoom_button()
+        assert !native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            close: .Enabled
+        }).needs_zoom_button()
+
+        let non_standard: [str; 4] = [
+            "AXDialog",
+            "AXSystemDialog",
+            "AXFloatingWindow",
+            "AXSystemFloatingWindow",
+        ]
+        for subrole in non_standard {
+            assert !native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                close: .Enabled
+            }).needs_zoom_button()
+        }
+    }
+}
+
+test "native classify Chromium and Brave popups vs normal, PWA, and DevTools windows" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let bitwarden_popup = "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout"
+
+        let browsers: [str; 17] = [
+            "com.google.Chrome",
+            "com.google.Chrome.beta",
+            "com.google.Chrome.canary",
+            "com.google.Chrome.app.abcdef",
+            "org.chromium.Chromium",
+            "com.brave.Browser",
+            "com.brave.Browser.nightly",
+            "COM.BRAVE.BROWSER",
+            "com.microsoft.edgemac",
+            "com.microsoft.edgemac.Dev",
+            "net.imput.helium",
+            "company.thebrowser.Browser",
+            "company.thebrowser.dia",
+            "com.operasoftware.Opera",
+            "com.operasoftware.OperaGX",
+            "com.operasoftware.OperaNext",
+            "com.operasoftware.OperaDeveloper",
+        ]
+        let popup_documents: [str; 4] = [
+            bitwarden_popup.clone(),
+            "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/app/app.html#/page/unlock",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "about:blank",
+        ]
+        let normal_documents: [str; 3] = [
+            "https://example.com",
+            "chrome://newtab/",
+            bitwarden_popup.clone(),
+        ]
+        let devtools_documents: [str; 4] = [
+            "devtools://devtools/bundled/devtools_app.html?remoteBase=https://chrome-devtools-frontend.appspot.com/",
+            "chrome-devtools://devtools/bundled/inspector.html",
+            "  \tDEVTOOLS://devtools/bundled/inspector.html",
+            "\u{00A0}chrome-devtools://devtools/bundled/inspector.html",
+        ]
+
+        for browser in browsers {
+            // Extension pop-outs and window.open(..., "popup") expose AXTitleUIElement
+            // alongside enabled fullscreen/zoom buttons, and float.
+            for document in popup_documents {
+                let popup = native_classify(ClassifyCase {
+                    fullscreen: .Enabled
+                    zoom: .Enabled
+                    close: .Enabled
+                    title_ui_element: true
+                    bundle_id: browser.clone()
+                    document: .Some(document.clone())
+                })
+                assert popup.is_chromium_popup()
+                assert popup.is_dialog()
+                assert !popup.is_ignored()
+
+                let popup_no_fullscreen = native_classify(ClassifyCase {
+                    close: .Enabled
+                    title_ui_element: true
+                    bundle_id: browser.clone()
+                    document: .Some(document.clone())
+                })
+                assert popup_no_fullscreen.is_chromium_popup()
+                assert !popup_no_fullscreen.needs_zoom_button()
+            }
+
+            let popup_no_document = native_classify(ClassifyCase {
+                fullscreen: .Enabled
+                zoom: .Enabled
+                close: .Enabled
+                title_ui_element: true
+                bundle_id: browser.clone()
+            })
+            assert popup_no_document.is_chromium_popup()
+            assert popup_no_document.is_dialog()
+
+            // Normal tabbed browser and PWA windows hide the native NSWindow title
+            // (AXTitleUIElement absent) and still tile, even on chrome-extension:// tabs.
+            for document in normal_documents {
+                let normal = native_classify(ClassifyCase {
+                    fullscreen: .Enabled
+                    zoom: .Enabled
+                    close: .Enabled
+                    title_ui_element: false
+                    bundle_id: browser.clone()
+                    document: .Some(document.clone())
+                })
+                assert !normal.is_chromium_popup()
+                assert !normal.is_dialog()
+            }
+
+            let normal_no_document = native_classify(ClassifyCase {
+                fullscreen: .Enabled
+                zoom: .Enabled
+                close: .Enabled
+                title_ui_element: false
+                bundle_id: browser.clone()
+            })
+            assert !normal_no_document.is_chromium_popup()
+            assert !normal_no_document.is_dialog()
+
+            // Undocked DevTools exposes AXTitleUIElement, but devtools:// keeps it tiled.
+            for document in devtools_documents {
+                let devtools = native_classify(ClassifyCase {
+                    fullscreen: .Enabled
+                    zoom: .Enabled
+                    close: .Enabled
+                    title_ui_element: true
+                    bundle_id: browser.clone()
+                    document: .Some(document.clone())
+                })
+                assert !devtools.is_chromium_popup()
+                assert !devtools.is_dialog()
+            }
+        }
+
+        // Vivaldi requires an extension AXDocument URL in addition to AXTitleUIElement.
+        let vivaldi_ext = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            title_ui_element: true
+            bundle_id: "com.vivaldi.Vivaldi"
+            document: .Some(bitwarden_popup.clone())
+        })
+        assert vivaldi_ext.is_chromium_popup()
+        assert vivaldi_ext.is_dialog()
+
+        let vivaldi_snapshot = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            title_ui_element: true
+            bundle_id: "com.vivaldi.Vivaldi.snapshot"
+            document: .Some("extension://nngceckbapebfimnlniiiahkandclblb/popup.html")
+        })
+        assert vivaldi_snapshot.is_chromium_popup()
+        assert vivaldi_snapshot.is_dialog()
+
+        let vivaldi_trimmed = native_classify(ClassifyCase {
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            title_ui_element: true
+            bundle_id: "com.vivaldi.Vivaldi"
+            document: .Some(" \u{3000}CHROME-EXTENSION://abc/popup.html")
+        })
+        assert vivaldi_trimmed.is_chromium_popup()
+
+        assert !native_classify(ClassifyCase {
+            title_ui_element: false
+            bundle_id: "com.vivaldi.Vivaldi"
+            document: .Some(bitwarden_popup.clone())
+        }).is_chromium_popup()
+
+        assert !native_classify(ClassifyCase {
+            title_ui_element: true
+            bundle_id: "com.vivaldi.Vivaldi"
+            document: .Some("https://vivaldi.com")
+        }).is_chromium_popup()
+
+        assert !native_classify(ClassifyCase {
+            title_ui_element: true
+            bundle_id: "com.vivaldi.Vivaldi"
+        }).is_chromium_popup()
+
+        assert !native_classify(ClassifyCase {
+            title_ui_element: true
+            bundle_id: "com.vivaldi.VivaldiX"
+            document: .Some(bitwarden_popup.clone())
+        }).is_chromium_popup()
+
+        // Native apps, prefix-boundary mismatches, and non-ASCII UTF-8 strings never match.
+        let non_chromium: [str; 8] = [
+            "com.apple.Safari",
+            "org.mozilla.firefox",
+            "com.apple.Terminal",
+            "com.mitchellh.ghostty",
+            "com.google.ChromeX",
+            "com.google.Chrom\u{00E9}",
+            "com.brave.BrowserX",
+            "",
+        ]
+        for app in non_chromium {
+            let with_ext = native_classify(ClassifyCase {
+                fullscreen: .Enabled
+                zoom: .Enabled
+                close: .Enabled
+                title_ui_element: true
+                bundle_id: app.clone()
+                document: .Some(bitwarden_popup.clone())
+            })
+            assert !with_ext.is_chromium_popup()
+            assert !with_ext.is_dialog()
+
+            let with_utf8 = native_classify(ClassifyCase {
+                fullscreen: .Enabled
+                zoom: .Enabled
+                close: .Enabled
+                title_ui_element: true
+                bundle_id: app.clone()
+                document: .Some("\u{00E9}")
+            })
+            assert !with_utf8.is_chromium_popup()
+            assert !with_utf8.is_dialog()
+        }
+    }
+}
+
+test "native classify subroles, floating panels, and ignored chrome popups match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let valid_subroles: [str; 5] = [
+            "AXStandardWindow",
+            "AXDialog",
+            "AXSystemDialog",
+            "AXFloatingWindow",
+            "AXSystemFloatingWindow",
+        ]
+        for subrole in valid_subroles {
+            assert native_classify(ClassifyCase {
+                subrole: subrole.clone()
+            }).is_valid_subrole()
+        }
+
+        // Non-window subroles leave bits 0..4 clear while still reporting bits 5..8.
+        let invalid_subroles: [str; 5] = [
+            "AXUnknown",
+            "AXDesktop",
+            "Quick Look",
+            "",
+            "axstandardwindow",
+        ]
+        for subrole in invalid_subroles {
+            let bits = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+            })
+            assert bits.raw == CLASSIFY_BUTTONLESS
+        }
+
+        let invalid_with_traits = native_classify(ClassifyCase {
+            subrole: "AXUnknown"
+            fullscreen: .Enabled
+            close: .Enabled
+            title_ui_element: true
+            bundle_id: "com.brave.Browser"
+            identifier: .Some("open-panel")
+        })
+        assert invalid_with_traits.raw
+            == (CLASSIFY_CHROMIUM_POPUP | CLASSIFY_FILE_PANEL_IDENTIFIER | CLASSIFY_PRIMARY)
+
+        // Little Ardia (AXSystemFloatingWindow / AXFloatingWindow with full traffic lights)
+        // and while a sheet disables its traffic lights: observed, float by default.
+        let floating_subroles: [str; 2] = ["AXFloatingWindow", "AXSystemFloatingWindow"]
+        for subrole in floating_subroles {
+            let little_ardia = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                fullscreen: .Enabled
+                zoom: .Enabled
+                close: .Enabled
+            })
+            assert !little_ardia.is_ignored()
+            assert little_ardia.is_dialog()
+
+            let sheet_attached = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                fullscreen: .Disabled
+                zoom: .Disabled
+                close: .Disabled
+            })
+            assert !sheet_attached.is_ignored()
+            assert sheet_attached.is_dialog()
+        }
+
+        // Little Arc (AXSystemDialog / AXDialog with enabled close): observed, floats.
+        let dialog_subroles: [str; 2] = ["AXDialog", "AXSystemDialog"]
+        for subrole in dialog_subroles {
+            let little_arc = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                close: .Enabled
+            })
+            assert !little_arc.is_ignored()
+            assert little_arc.is_dialog()
+        }
+
+        // Settings and inspectors (enabled close + zoom): observed, float.
+        let non_standard: [str; 4] = [
+            "AXDialog",
+            "AXSystemDialog",
+            "AXFloatingWindow",
+            "AXSystemFloatingWindow",
+        ]
+        for subrole in non_standard {
+            let inspector = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                zoom: .Enabled
+                close: .Enabled
+            })
+            assert !inspector.is_ignored()
+            assert inspector.is_dialog()
+
+            // Modal buttonless non-standard windows stay observed and float.
+            let modal_panel = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                modal: true
+            })
+            assert !modal_panel.is_ignored()
+            assert modal_panel.is_dialog()
+
+            // Transient buttonless overlays (posframe, screen-share pill) stay ignored.
+            let buttonless = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+            })
+            assert buttonless.is_ignored()
+
+            // Xcode Open Quickly (disabled close, no fullscreen, enabled zoom) stays ignored.
+            let open_quickly = native_classify(ClassifyCase {
+                subrole: subrole.clone()
+                zoom: .Enabled
+                close: .Disabled
+            })
+            assert open_quickly.is_ignored()
+
+            // Accessory menu-bar popovers without enabled close or fullscreen stay ignored,
+            // even with cancel and default buttons.
+            assert native_classify(ClassifyCase {
+                accessory: true
+                subrole: subrole.clone()
+            }).is_ignored()
+            assert native_classify(ClassifyCase {
+                accessory: true
+                subrole: subrole.clone()
+                cancel_button: true
+                default_button: true
+            }).is_ignored()
+            assert native_classify(ClassifyCase {
+                accessory: true
+                subrole: subrole.clone()
+                close: .Disabled
+            }).is_ignored()
+            assert native_classify(ClassifyCase {
+                accessory: true
+                subrole: subrole.clone()
+                close: .Disabled
+                cancel_button: true
+                default_button: true
+            }).is_ignored()
+        }
+
+        // Accessory dialog with an enabled close button is observed and floats.
+        let accessory_dialog = native_classify(ClassifyCase {
+            accessory: true
+            subrole: "AXDialog"
+            close: .Enabled
+        })
+        assert !accessory_dialog.is_ignored()
+        assert accessory_dialog.is_dialog()
+
+        // Pure is_ignored does not depend on layer or browser_popup hint (layer filtering
+        // is enforced separately in observe_window and is_rescuable_offscreen_dialog).
+        let layers: [i64; 4] = [0i64, 3i64, 8i64, 25i64]
+        for layer in layers {
+            let popup_overlay = native_classify(ClassifyCase {
+                layer
+                subrole: "AXDialog"
+                title_ui_element: true
+                bundle_id: "com.brave.Browser"
+            })
+            assert popup_overlay.is_chromium_popup()
+            assert popup_overlay.is_ignored()
+            assert !popup_overlay.is_rescuable()
+        }
+    }
+}
+
+test "native classify rescuable offscreen dialogs match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // Layer 3 JetBrains non-resizable JDialog ("Confirm Exit").
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            close: .Enabled
+            close_enabled: .Enabled
+            minimize_enabled: .Disabled
+        }).is_rescuable()
+
+        // Layer 3 JetBrains resizable JDialog (primary bar, but minimize absent).
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            close_enabled: .Enabled
+            minimize_enabled: .Absent
+        }).is_rescuable()
+
+        // Layer 3 standard window requires close_enabled == Enabled and !accessory.
+        assert !native_classify(ClassifyCase {
+            layer: 3i64
+            close: .Enabled
+            close_enabled: .Disabled
+            minimize_enabled: .Absent
+        }).is_rescuable()
+
+        assert !native_classify(ClassifyCase {
+            layer: 3i64
+            accessory: true
+            close: .Enabled
+            close_enabled: .Enabled
+            minimize_enabled: .Absent
+        }).is_rescuable()
+
+        // Layer 3 explicit dialog subroles and dialog-hinted floating panels are rescuable.
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXDialog"
+            close: .Enabled
+            close_enabled: .Enabled
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXSystemDialog"
+            close: .Enabled
+            close_enabled: .Enabled
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXFloatingWindow"
+            modal: true
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXFloatingWindow"
+            cancel_button: true
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXFloatingWindow"
+            default_button: true
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXFloatingWindow"
+            identifier: .Some("open-panel")
+        }).is_rescuable()
+
+        // Layer 8 AppKit modal panel is rescuable; ignored buttonless dialog is not.
+        assert native_classify(ClassifyCase {
+            layer: 8i64
+            subrole: "AXDialog"
+            modal: true
+            cancel_button: true
+            default_button: true
+        }).is_rescuable()
+        assert !native_classify(ClassifyCase {
+            layer: 8i64
+            subrole: "AXDialog"
+        }).is_rescuable()
+
+        // Layer 3 frameless PiP / Slack Huddle overlay (no close button) is rejected.
+        assert !native_classify(ClassifyCase {
+            layer: 3i64
+        }).is_rescuable()
+
+        // Layer 3 floating NSPanel utility palette (non-modal, no dialog hints) is rejected.
+        assert !native_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXFloatingWindow"
+            close: .Enabled
+            close_enabled: .Enabled
+        }).is_rescuable()
+
+        // Layer 3 minimizable always-on-top primary frame is rejected.
+        assert !native_classify(ClassifyCase {
+            layer: 3i64
+            fullscreen: .Enabled
+            zoom: .Enabled
+            close: .Enabled
+            close_enabled: .Enabled
+            minimize_enabled: .Enabled
+        }).is_rescuable()
+
+        // Layer 0 buttonless posframe popup is rejected; closable dialog is rescuable.
+        assert !native_classify(ClassifyCase {
+            layer: 0i64
+            subrole: "AXDialog"
+        }).is_rescuable()
+        assert native_classify(ClassifyCase {
+            layer: 0i64
+            subrole: "AXDialog"
+            close: .Enabled
+            close_enabled: .Enabled
+        }).is_rescuable()
+
+        // Layer 3 Chromium/Brave browser popup (not a modal dialog) is rejected.
+        let layer3_popup = native_classify(ClassifyCase {
+            layer: 3i64
+            close: .Enabled
+            close_enabled: .Enabled
+            title_ui_element: true
+            bundle_id: "com.brave.Browser"
+        })
+        assert layer3_popup.is_chromium_popup()
+        assert !layer3_popup.is_rescuable()
+
+        // Layers outside {0, 3, 8} are never rescuable.
+        let other_layers: [i64; 10] = [
+            -1i64, 1i64, 2i64, 4i64, 7i64, 9i64, 20i64, 24i64, 25i64, 101i64,
+        ]
+        for layer in other_layers {
+            assert !native_classify(ClassifyCase {
+                layer
+                subrole: "AXDialog"
+                modal: true
+                close: .Enabled
+                close_enabled: .Enabled
+            }).is_rescuable()
+        }
+    }
+}
+
+test "native classify rejects malformed, truncated, and trailing-byte payloads" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let empty = Vec.with_capacity_u8(0u64)
+        assert TestNative.test_classify(empty) == CLASSIFY_INVALID
+
+        let valid = native_encode_classify(ClassifyCase {
+            layer: 3i64
+            subrole: "AXStandardWindow"
+            fullscreen: .Enabled
+            zoom: .Disabled
+            close: .Enabled
+            close_enabled: .Enabled
+            minimize_enabled: .Absent
+            title_ui_element: true
+            bundle_id: "com.brave.Browser"
+            identifier: .Some("open-panel")
+            document: .Some("https://example.com")
+        })
+        assert TestNative.test_classify(valid) != CLASSIFY_INVALID
+
+        // Every strict prefix (including empty) is truncated and must return UINT32_MAX.
+        for length in 0..valid.len() {
+            let truncated = native_prefix_bytes(valid, length)
+            assert TestNative.test_classify(truncated) == CLASSIFY_INVALID
+        }
+
+        // Trailing bytes are rejected.
+        let trailing_one = native_prefix_bytes(valid, valid.len())
+        trailing_one.push(0u8)
+        assert TestNative.test_classify(trailing_one) == CLASSIFY_INVALID
+
+        let trailing_two = native_prefix_bytes(valid, valid.len())
+        trailing_two.push(0u8)
+        trailing_two.push(1u8)
+        assert TestNative.test_classify(trailing_two) == CLASSIFY_INVALID
+
+        // Fixed-offset minimal payload (empty subrole and bundle_id, both optional strings None):
+        //   0..8 layer, 8 accessory, 9..13 subrole len, 13 modal, 14 fullscreen, 15 zoom,
+        //   16 close, 17 close_enabled, 18 minimize_enabled, 19 cancel_button,
+        //   20 default_button, 21 title_ui_element, 22..26 bundle_id len,
+        //   26 identifier tag, 27 document tag.
+        let minimal = native_encode_classify(ClassifyCase {
+            subrole: ""
+            bundle_id: ""
+        })
+        assert minimal.len() == 28u64
+        assert TestNative.test_classify(minimal) == CLASSIFY_BUTTONLESS
+
+        let bool_offsets: [u64; 5] = [8u64, 13u64, 19u64, 20u64, 21u64]
+        for offset in bool_offsets {
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 2u8)) == CLASSIFY_INVALID
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 255u8)) == CLASSIFY_INVALID
+        }
+
+        let button_offsets: [u64; 5] = [14u64, 15u64, 16u64, 17u64, 18u64]
+        for offset in button_offsets {
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 3u8)) == CLASSIFY_INVALID
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 255u8)) == CLASSIFY_INVALID
+        }
+
+        let optional_tag_offsets: [u64; 2] = [26u64, 27u64]
+        for offset in optional_tag_offsets {
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 1u8)) == CLASSIFY_INVALID
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 2u8)) == CLASSIFY_INVALID
+            assert TestNative.test_classify(native_with_byte(minimal, offset, 255u8)) == CLASSIFY_INVALID
+        }
+
+        // Over-long string length prefixes are rejected.
+        assert TestNative.test_classify(native_with_byte(minimal, 9u64, 100u8)) == CLASSIFY_INVALID
+        assert TestNative.test_classify(native_with_byte(minimal, 22u64, 100u8)) == CLASSIFY_INVALID
+    }
+}
+
+test "native settings decode accepts open with activity, update without activity, and close" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+
+        let full = settings_test_full_snapshot()
+        let open_bytes = settings_encode(.Open {
+            pane: .Some(.Rules)
+            highlight: .Some("window-overlay")
+            snapshot: full
+        })
+        assert TestNative.test_settings_decode(open_bytes, mut counts) == SM_OK
+        assert counts[0] == SM_SETTINGS_OP_OPEN.to_u32()
+        assert counts[1] == SM_SETTINGS_PANE_RULES.to_u32()
+        assert counts[2] == 2u32
+        assert counts[3] == 2u32
+        assert counts[4] == 2u32
+        assert counts[5] == 3u32
+        assert counts[6] == 2u32
+        assert counts[7] == 2u32
+        assert counts[8] == 1u32
+        assert counts[9] == 2u32
+
+        let no_activity = settings_test_full_snapshot()
+        no_activity.activity = .None
+        no_activity.banner = .None
+        no_activity.login_status = .On
+        let update_bytes = settings_encode(.Update { snapshot: no_activity })
+        assert TestNative.test_settings_decode(update_bytes, mut counts) == SM_OK
+        assert counts[0] == SM_SETTINGS_OP_UPDATE.to_u32()
+        assert counts[1] == SM_SETTINGS_PANE_KEEP.to_u32()
+        assert counts[9] == 0u32
+
+        let close_bytes = settings_encode(.Close)
+        assert TestNative.test_settings_decode(close_bytes, mut counts) == SM_OK
+        assert counts[0] == SM_SETTINGS_OP_CLOSE.to_u32()
+    }
+}
+
+test "native settings decode rejects truncated, trailing, and out-of-range payloads" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+        let empty = Vec.with_capacity_u8(0u64)
+        assert TestNative.test_settings_decode(empty, mut counts) == SM_ERR_INVALID
+
+        let close_bytes = settings_encode(.Close)
+        assert TestNative.test_settings_decode(
+            native_prefix_bytes(close_bytes, close_bytes.len() - 1u64),
+            mut counts,
+        ) == SM_ERR_INVALID
+        let close_trailing = native_prefix_bytes(close_bytes, close_bytes.len())
+        close_trailing.push(0u8)
+        assert TestNative.test_settings_decode(close_trailing, mut counts) == SM_ERR_INVALID
+
+        let open_bytes = settings_encode(.Open {
+            pane: .Some(.General)
+            highlight: .None
+            snapshot: settings_test_full_snapshot()
+        })
+        assert TestNative.test_settings_decode(open_bytes, mut counts) == SM_OK
+
+        // Truncated prefixes (header, fixed fields, and mid-body / missing last byte).
+        let cut_points: [u64; 5] = [4u64, 8u64, 14u64, open_bytes.len() / 2u64, open_bytes.len() - 1u64]
+        for cut in cut_points {
+            let truncated = native_prefix_bytes(open_bytes, cut)
+            assert TestNative.test_settings_decode(truncated, mut counts) == SM_ERR_INVALID
+        }
+
+        // Trailing byte rejected.
+        let open_trailing = native_prefix_bytes(open_bytes, open_bytes.len())
+        open_trailing.push(0u8)
+        assert TestNative.test_settings_decode(open_trailing, mut counts) == SM_ERR_INVALID
+
+        // Out-of-range fixed header/enum bytes:
+        //   8 = op, 9 = pane, 10 = appearance, 13 = preview_overlay.
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, 8u64, 3u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, 9u64, 7u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, 10u64, 3u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, 13u64, 4u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // out_cap < 10 must return SM_ERR_BUFFER_TOO_SMALL.
+        let small_nine: [u32] = std.slice.new<u32>(9u64, 0u32)
+        assert TestNative.test_settings_decode(close_bytes, mut small_nine)
+            == SM_ERR_BUFFER_TOO_SMALL
+        let small_one: [u32] = std.slice.new<u32>(1u64, 0u32)
+        assert TestNative.test_settings_decode(open_bytes, mut small_one)
+            == SM_ERR_BUFFER_TOO_SMALL
+    }
+}
+
+priv fn native_with_u16_le(base: [u8], index: u64, value: u16) -> Vec<u8> {
+    let out = native_with_byte(base, index, (value & 0xFFu16).to_u8())
+    out[index + 1u64] = ((value >> 8) & 0xFFu16).to_u8()
+    out
+}
+
+priv struct NativeSettingsOffsets {
+    priv flags1_at: u64
+    priv highlight_tag_at: u64
+    priv version_byte_at: u64
+    priv error_kind_at: u64
+    priv error_banner_tag_at: u64
+    priv swipe_fingers_at: u64
+    priv swipe_threshold_at: u64
+    priv update_status_at: u64
+    priv update_channel_at: u64
+    priv update_version_tag_at: u64
+    priv update_end_at: u64
+    priv active_count_at: u64
+    priv display_count_at: u64
+    priv ws_count_at: u64
+    priv rule_count_at: u64
+    priv route_ws_at: u64
+    priv float_ws_at: u64
+    priv activity_start_at: u64
+    priv recent_count_at: u64
+    priv first_tone_at: u64
+}
+
+priv fn native_settings_locate_offsets(
+    bytes: [u8],
+) -> NativeSettingsOffsets fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_SETTINGS)?
+    let _ = wire_read_u8(bytes, mut cursor)? // op
+    let _ = wire_read_u8(bytes, mut cursor)? // pane
+    let _ = wire_read_u8(bytes, mut cursor)? // appearance
+    let _ = wire_read_u8(bytes, mut cursor)? // flags0
+    let flags1_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)? // flags1
+    let _ = wire_read_u8(bytes, mut cursor)? // preview_overlay
+    let highlight_tag_at = cursor.at
+    let _ = wire_read_optional_str(bytes, mut cursor)?
+    let version_byte_at = cursor.at + 4u64
+    for _ in 0..5 {
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+    let error_kind_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let error_banner_tag_at = cursor.at
+    let _ = wire_read_optional_str(bytes, mut cursor)?
+    let _ = wire_read_u8(bytes, mut cursor)? // login_status
+    let _ = wire_read_optional_str(bytes, mut cursor)? // login_error
+    for _ in 0..5 {
+        let _ = wire_read_u8(bytes, mut cursor)? // hud_style..layout_mode
+    }
+    let swipe_fingers_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let swipe_threshold_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let update_status_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let update_channel_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let update_version_tag_at = cursor.at
+    let _ = wire_read_optional_str(bytes, mut cursor)? // update_version
+    let _ = wire_read_optional_str(bytes, mut cursor)? // update_detail
+    let update_end_at = cursor.at
+    for _ in 0..7 {
+        let _ = wire_read_i32(bytes, mut cursor)?
+    }
+    let _ = wire_read_u64(bytes, mut cursor)? // rules_revision
+    let _ = wire_read_str(bytes, mut cursor)? // shortcut_modifier
+    let _ = wire_read_optional_str(bytes, mut cursor)? // running_modifier
+    let _ = wire_read_optional_str(bytes, mut cursor)? // secure_input_label
+    let _ = wire_read_u8(bytes, mut cursor)? // secure_input_pauses
+    let _ = wire_read_u8(bytes, mut cursor)? // recorder_state
+    let _ = wire_read_u32(bytes, mut cursor)? // recorder_seq
+    let _ = wire_read_optional_str(bytes, mut cursor)? // recorder_command
+    let _ = wire_read_optional_str(bytes, mut cursor)? // recorder_message
+
+    let active_count_at = cursor.at
+    let active_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..active_n {
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+
+    let display_count_at = cursor.at
+    let display_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..display_n {
+        for _ in 0..4 {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+    }
+
+    let ws_count_at = cursor.at
+    let ws_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..ws_n {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let launch_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+        for _ in 0..launch_n {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+    }
+
+    let rule_count_at = cursor.at
+    let rule_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    let route_ws_at: u64 = 0u64
+    let float_ws_at: u64 = 0u64
+    for i in 0..rule_n {
+        let _ = wire_read_u32(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)? // action
+        if i == 0u64 { route_ws_at = cursor.at }
+        if i == 1u64 { float_ws_at = cursor.at }
+        let _ = wire_read_u8(bytes, mut cursor)? // ws_raw
+        let _ = wire_read_bool(bytes, mut cursor)?
+    }
+
+    let float_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..float_n {
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+
+    let shortcut_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..shortcut_n {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let cap_n = wire_read_u8(bytes, mut cursor)?.to_u64()
+        for _ in 0..cap_n {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+    }
+
+    let lab_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..lab_n {
+        for _ in 0..5 {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+    }
+
+    let activity_start_at = cursor.at
+    let _ = wire_read_optional_str(bytes, mut cursor)? // read_error
+    for _ in 0..8 {
+        let _ = wire_read_u64(bytes, mut cursor)?
+    }
+    let _ = wire_read_optional_str(bytes, mut cursor)? // top_anomaly_label
+    let _ = wire_read_u64(bytes, mut cursor)? // top_anomaly_count
+    let _ = wire_read_optional_str(bytes, mut cursor)? // last_snapshot_age
+    let _ = wire_read_u64(bytes, mut cursor)? // preview_rss_bytes
+    let _ = wire_read_u32(bytes, mut cursor)? // preview_fd_count
+    let recent_count_at = cursor.at
+    let _ = wire_read_u16(bytes, mut cursor)?
+    let first_tone_at = cursor.at
+
+    NativeSettingsOffsets {
+        flags1_at
+        highlight_tag_at
+        version_byte_at
+        error_kind_at
+        error_banner_tag_at
+        swipe_fingers_at
+        swipe_threshold_at
+        update_status_at
+        update_channel_at
+        update_version_tag_at
+        update_end_at
+        active_count_at
+        display_count_at
+        ws_count_at
+        rule_count_at
+        route_ws_at
+        float_ws_at
+        activity_start_at
+        recent_count_at
+        first_tone_at
+    }
+}
+
+test "native settings decode rejects semantic, utf8, cap, and activity-flag violations" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let open_bytes = settings_encode(.Open {
+        pane: .Some(.General)
+        highlight: .None
+        snapshot: settings_test_full_snapshot()
+    })
+    let offsets = native_settings_locate_offsets(open_bytes)?
+
+    let empty_banner_snapshot = settings_test_full_snapshot()
+    empty_banner_snapshot.banner = .Some(SettingsWindow.Banner { kind: .Ui, message: "" })
+    let empty_banner_bytes = settings_encode(.Open {
+        pane: .Some(.General)
+        highlight: .None
+        snapshot: empty_banner_snapshot
+    })
+
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+        assert TestNative.test_settings_decode(open_bytes, mut counts) == SM_OK
+
+        // Invalid UTF-8 in required string (version) and optional string (error_banner).
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.version_byte_at, 0xFFu8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.error_banner_tag_at + 5u64, 0xFFu8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // opt_str tag > 1 (highlight and error_banner).
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.highlight_tag_at, 2u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.highlight_tag_at, 255u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.error_banner_tag_at, 2u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // error_kind == 0 (NONE) with present error_banner (non-empty and empty "").
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.error_kind_at, SM_SETTINGS_ERR_NONE),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(empty_banner_bytes, mut counts) == SM_OK
+        assert TestNative.test_settings_decode(
+            native_with_byte(empty_banner_bytes, offsets.error_kind_at, SM_SETTINGS_ERR_NONE),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // Route with ws_raw == 0 and non-Route (Float) with ws_raw == 1.
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.route_ws_at, 0u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.float_ws_at, 1u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // swipe_fingers (2, 5) and swipe_threshold (2, 41).
+        for bad_fingers in [2u8, 5u8] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(open_bytes, offsets.swipe_fingers_at, bad_fingers),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
+        for bad_threshold in [2u8, 41u8] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(open_bytes, offsets.swipe_threshold_at, bad_threshold),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
+
+        // Removed ActivityTone.Danger (3) is rejected.
+        assert TestNative.test_settings_decode(
+            native_with_byte(open_bytes, offsets.first_tone_at, 3u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // Count-cap overflows.
+        let cap_cases: [(u64, u16); 5] = [
+            (offsets.active_count_at, (SM_SETTINGS_MAX_ACTIVE_WS + 1u64).to_u16()),
+            (offsets.display_count_at, (SM_SETTINGS_MAX_DISPLAYS + 1u64).to_u16()),
+            (offsets.ws_count_at, (SM_SETTINGS_MAX_WORKSPACES + 1u64).to_u16()),
+            (offsets.rule_count_at, (SM_SETTINGS_MAX_RULES + 1u64).to_u16()),
+            (offsets.recent_count_at, (SM_SETTINGS_MAX_ACTIVITY + 1u64).to_u16()),
+        ]
+        for pair in cap_cases {
+            assert TestNative.test_settings_decode(
+                native_with_u16_le(open_bytes, pair.0, pair.1),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
+
+        // Activity flag mismatch: flag set with no activity bytes, flag clear with activity bytes.
+        let flag_set_no_body = native_prefix_bytes(open_bytes, offsets.activity_start_at)
+        assert TestNative.test_settings_decode(flag_set_no_body, mut counts) == SM_ERR_INVALID
+
+        let cleared_flags1 = open_bytes[offsets.flags1_at] & (0xFFu8 ^ SM_SETTINGS_F1_ACTIVITY_LOADED)
+        let flag_clear_with_body = native_with_byte(open_bytes, offsets.flags1_at, cleared_flags1)
+        assert TestNative.test_settings_decode(flag_clear_with_body, mut counts) == SM_ERR_INVALID
+
+        // Sanity: clearing the flag and dropping the activity tail yields a valid payload.
+        let flag_clear_no_body = native_with_byte(flag_set_no_body, offsets.flags1_at, cleared_flags1)
+        assert TestNative.test_settings_decode(flag_clear_no_body, mut counts) == SM_OK
+    }
+}
+
+priv fn native_settings_splice_update(
+    base: [u8],
+    offsets: NativeSettingsOffsets,
+    status: u8,
+    channel: u8,
+    version: Option<str>,
+    detail: Option<str>,
+) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(base.len() + 64u64)
+    out.push_bytes(base[0u64..offsets.update_status_at])
+    wire_write_u8(mut out, status)
+    wire_write_u8(mut out, channel)
+    wire_write_optional_str(mut out, version)
+    wire_write_optional_str(mut out, detail)
+    out.push_bytes(base[offsets.update_end_at..base.len()])
+    out
+}
+
+test "native settings decode validates all update statuses, channels, and opt_str invariants" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let base = settings_encode(.Open {
+        pane: .Some(.General)
+        highlight: .None
+        snapshot: settings_test_full_snapshot()
+    })
+    let offsets = native_settings_locate_offsets(base)?
+
+    provide { TestNative, std.mem.Arena } {
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+
+        // All 11 wire update_status values (plus deferred .Switch -> UNAVAILABLE, and optional detail on NeedsReopen / Failed).
+        let valid_payloads: Vec<Vec<u8>> = [
+            settings_test_encode_update(.Unavailable, .None, .None),
+            settings_test_encode_update(.SourceBuild, .None, .None),
+            settings_test_encode_update(.Idle, .Some(.Beta), .Some("normalized-away")),
+            settings_test_encode_update(.Checking, .Some(.Beta), .None),
+            settings_test_encode_update(.UpToDate, .Some(.Beta), .None),
+            settings_test_encode_update(.Downloading, .Some(.Beta), .None),
+            settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("normalized-away")),
+            settings_test_encode_update(.Switch { channel: "stable", version: "0.4.0" }, .Some(.Beta), .None),
+            settings_test_encode_update(.Download { version: "0.4.0-beta.2" }, .Some(.Beta), .None),
+            settings_test_encode_update(.Installing, .Some(.Beta), .None),
+            settings_test_encode_update(.NeedsReopen { version: "0.4.0-beta.2" }, .Some(.Beta), .None),
+            settings_test_encode_update(.NeedsReopen { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("reopen")),
+            settings_test_encode_update(.Failed, .Some(.Beta), .None),
+            settings_test_encode_update(.Failed, .Some(.Beta), .Some("install failed")),
+        ]
+        for i in 0..valid_payloads.len() {
+            assert TestNative.test_settings_decode(valid_payloads[i], mut counts) == SM_OK
+        }
+
+        // All 4 update_channel values (0..=3).
+        for ch in [
+            SM_SETTINGS_CHANNEL_NONE,
+            SM_SETTINGS_CHANNEL_BETA,
+            SM_SETTINGS_CHANNEL_STABLE,
+            SM_SETTINGS_CHANNEL_DEV,
+        ] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(base, offsets.update_channel_at, ch),
+                mut counts,
+            ) == SM_OK
+        }
+
+        // Out-of-range update_status, update_channel, and opt_str tag.
+        for bad_status in [11u8, 255u8] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(base, offsets.update_status_at, bad_status),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
+        for bad_channel in [4u8, 255u8] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(base, offsets.update_channel_at, bad_channel),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
+        assert TestNative.test_settings_decode(
+            native_with_byte(base, offsets.update_version_tag_at, 2u8),
+            mut counts,
+        ) == SM_ERR_INVALID
+
+        // Mismatched opt_str presence for update_version and update_detail.
+        let invalid_payloads: Vec<Vec<u8>> = [
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .None, .None),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_DOWNLOAD, SM_SETTINGS_CHANNEL_BETA, .None, .None),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_NEEDS_REOPEN, SM_SETTINGS_CHANNEL_BETA, .None, .None),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .None),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("boom")),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("")),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .Some("boom")),
+        ]
+        for i in 0..invalid_payloads.len() {
+            assert TestNative.test_settings_decode(invalid_payloads[i], mut counts) == SM_ERR_INVALID
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `app_bundle_id` and A3-8 native parity tests (`apply`, `focus`, `tabs`, `ax`)
+// ---------------------------------------------------------------------------
+
+priv const TEST_PLAN_POSITION_THEN_SIZE: u32 = 0u32
+priv const TEST_PLAN_SIZE_THEN_POSITION: u32 = 1u32
+priv const TEST_PLAN_SIZE_MOVE_SIZE: u32 = 2u32
+
+priv const TEST_TAB_MATCH_OTHER: i32 = 0i32
+priv const TEST_TAB_MATCH_TITLE: i32 = 1i32
+priv const TEST_TAB_MATCH_SELECTOR: i32 = 2i32
+
+priv const TEST_LAYER_GHOST: i64 = -1i64
+priv const TEST_LAYER_CLICK_THROUGH: i64 = 4i64
+priv const TEST_LAYER_EXPOSE_DOCK: i64 = 18i64
+priv const TEST_LAYER_EXPOSE_SHIELD: i64 = 19i64
+
+@derive(Copy, Eq, Show)
+priv struct FrameWriteFlags {
+    priv moved: bool = false
+    priv sized: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct FrameLogicResult {
+    priv plan: u32
+    priv drifted: bool
+    priv arrived_short: bool
+    priv outcome: u32
+    priv position_matches: bool
+}
+
+priv fn native_frame_logic(
+    before: Option<spaceman.Rect>,
+    target: spaceman.Rect,
+    actual: Option<spaceman.Rect>,
+    output: spaceman.Rect,
+    tolerance: i32,
+    write: FrameWriteFlags,
+) -> FrameLogicResult needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return FrameLogicResult {
+            plan: 0u32
+            drifted: false
+            arrived_short: false
+            outcome: 0u32
+            position_matches: false
+        }
+    }
+    let (raw_before, before_bit) = match before {
+        .Some(rect) => (abi_rect_from(rect), 1u8)
+        .None => (abi_rect_zero(), 0u8)
+    }
+    let (raw_actual, actual_bit) = match actual {
+        .Some(rect) => (abi_rect_from(rect), 2u8)
+        .None => (abi_rect_zero(), 0u8)
+    }
+    let moved_bit: u8 = if write.moved { 4u8 } else { 0u8 }
+    let sized_bit: u8 = if write.sized { 8u8 } else { 0u8 }
+    let flags: u8 = before_bit | actual_bit | moved_bit | sized_bit
+    let packed = TestNative.test_frame_logic(
+        raw_before,
+        abi_rect_from(target),
+        raw_actual,
+        abi_rect_from(output),
+        tolerance,
+        flags,
+    )
+    assert packed != std.u32.MAX
+    FrameLogicResult {
+        plan: packed & 3u32
+        drifted: (packed & (1u32 << 2)) != 0u32
+        arrived_short: (packed & (1u32 << 3)) != 0u32
+        outcome: (packed >> 4) & 0xFu32
+        position_matches: (packed & (1u32 << 8)) != 0u32
+    }
+}
+
+priv struct FrameApplyTrace {
+    priv calls: str
+    priv actual: spaceman.Rect
+    priv moved: bool
+    priv sized: bool
+    priv outcome: u32
+}
+
+priv fn native_frame_apply(
+    mode: u8,
+    before: spaceman.Rect,
+    target: spaceman.Rect,
+    output: spaceman.Rect,
+    tolerance: i32,
+    size_fail_mask: u8,
+    pos_fail_mask: u8,
+) -> FrameApplyTrace needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return FrameApplyTrace {
+            calls: ""
+            actual: before
+            moved: false
+            sized: false
+            outcome: 0u32
+        }
+    }
+    provide { std.mem.Arena } {
+        let call_bytes: [u8] = std.slice.new<u8>(16u64, 0u8)
+        let raw_actual = abi_rect_zero()
+        let meta: u32 = 0u32
+        let rc = TestNative.test_frame_apply(
+            mode,
+            abi_rect_from(before),
+            abi_rect_from(target),
+            abi_rect_from(output),
+            tolerance,
+            size_fail_mask,
+            pos_fail_mask,
+            mut call_bytes,
+            mut raw_actual,
+            mut meta,
+        )
+        assert rc >= 0i32
+        let count = rc.to_u64()
+        let calls = match try std.bytes.to_str(call_bytes[0u64..count]) {
+            .Ok(text) => text
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        FrameApplyTrace {
+            calls
+            actual: abi_rect_to(raw_actual)
+            moved: (meta & 1u32) != 0u32
+            sized: (meta & 2u32) != 0u32
+            outcome: (meta >> 4) & 0xFu32
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TabsLoctable {
+    Ignore,
+    Include,
+}
+
+priv fn native_tabs_classify(
+    identifier: Option<str>,
+    title: Option<str>,
+    loctable: TabsLoctable,
+    extra: [str],
+) -> i32 needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return TEST_TAB_MATCH_OTHER
+    }
+    let payload = Vec.with_capacity_u8(128u64)
+    wire_write_optional_str(mut payload, identifier)
+    wire_write_optional_str(mut payload, title)
+    let use_system: u8 = match loctable {
+        .Ignore => 0u8
+        .Include => 1u8
+    }
+    wire_write_u8(mut payload, use_system)
+    wire_write_u32(mut payload, extra.len().to_u32())
+    for entry in extra {
+        wire_write_str(mut payload, entry)
+    }
+    TestNative.test_tabs_classify(payload)
+}
+
+priv struct HoverWindow {
+    priv pid: i32
+    priv id: u32
+    priv layer: i64
+    priv alpha: f64
+    priv frame: spaceman.Rect
+    priv owner_name: Option<str> = .None
+    priv owner_bundle: Option<str> = .None
+}
+
+priv fn native_copy_optional_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone())
+        .None => .None
+    }
+}
+
+priv fn HoverWindow.duplicate(window: HoverWindow) -> HoverWindow {
+    HoverWindow {
+        pid: window.pid
+        id: window.id
+        layer: window.layer
+        alpha: window.alpha
+        frame: window.frame
+        owner_name: native_copy_optional_str(window.owner_name)
+        owner_bundle: native_copy_optional_str(window.owner_bundle)
+    }
+}
+
+priv fn native_hover_target(
+    windows: [HoverWindow],
+    screens: [spaceman.Rect],
+    point: (i32, i32),
+    own_pid: i32,
+) -> Option<u32> needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return .None
+    }
+    let payload = Vec.with_capacity_u8(256u64)
+    wire_write_i32(mut payload, point.0)
+    wire_write_i32(mut payload, point.1)
+    wire_write_i32(mut payload, own_pid)
+    wire_write_u32(mut payload, screens.len().to_u32())
+    for screen in screens {
+        wire_write_rect(mut payload, screen)
+    }
+    wire_write_u32(mut payload, windows.len().to_u32())
+    for window in windows {
+        wire_write_i32(mut payload, window.pid)
+        wire_write_u32(mut payload, window.id)
+        wire_write_i64(mut payload, window.layer)
+        wire_write_f64(mut payload, window.alpha)
+        wire_write_rect(mut payload, window.frame)
+        wire_write_optional_str(mut payload, window.owner_name)
+        wire_write_optional_str(mut payload, window.owner_bundle)
+    }
+    let window_id: u32 = 0u32
+    let rc = TestNative.test_hover_target(payload, mut window_id)
+    if rc == SM_OK {
+        .Some(window_id)
+    } else {
+        assert rc == SM_ERR_NOT_FOUND
+        .None
+    }
+}
+
+priv fn native_expose_overlay(
+    layer: i64,
+    frame: spaceman.Rect,
+    screens: [spaceman.Rect],
+    owner_bundle: Option<str>,
+    owner_name: Option<str>,
+) -> bool needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    let payload = Vec.with_capacity_u8(128u64)
+    wire_write_i64(mut payload, layer)
+    wire_write_rect(mut payload, frame)
+    wire_write_u32(mut payload, screens.len().to_u32())
+    for screen in screens {
+        wire_write_rect(mut payload, screen)
+    }
+    wire_write_optional_str(mut payload, owner_bundle)
+    wire_write_optional_str(mut payload, owner_name)
+    let rc = TestNative.test_expose_overlay(payload)
+    assert rc == 0i32 || rc == 1i32
+    rc == 1i32
+}
+
+priv fn native_u32_eq(actual: [u32], expected: [u32]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn native_reaches_ids(
+    windows: [(u32, spaceman.Rect)],
+    point: (i32, i32),
+) -> Vec<u32> needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return []
+    }
+    let raw_point = SmPoint { x: point.0, y: point.1 }
+    let out = Vec.with_capacity<u32>(windows.len())
+    for entry in windows {
+        if TestNative.test_rect_reaches_point(abi_rect_from(entry.1), raw_point) != 0u8 {
+            out.push(entry.0)
+        }
+    }
+    out
+}
+
+test "native Platform app_bundle_id validates pid and incarnation without crashing" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative, TestNative, Platform.Live, std.mem.Arena } {
+        for bad_pid in [0i32, -1i32, std.i32.MIN, std.i32.MAX] {
+            let bad = spaceman.AppInstanceId { pid: bad_pid, launched_at: 1u64 }
+            assert Platform.app_bundle_id(bad) is .None
+        }
+
+        let buffer: [u8] = std.slice.new<u8>(64u64, 0u8)
+        let out_len: u64 = 99u64
+        assert WorkerNative.app_bundle_id(
+            SmAppId { launched_at: 1u64, pid: 0i32, reserved: 0u32 },
+            mut buffer,
+            mut out_len,
+        ) == SM_ERR_INVALID
+        assert out_len == 0u64
+
+        assert WorkerNative.app_bundle_id(
+            SmAppId { launched_at: 1u64, pid: -1i32, reserved: 0u32 },
+            mut buffer,
+            mut out_len,
+        ) == SM_ERR_INVALID
+        assert out_len == 0u64
+
+        assert WorkerNative.app_bundle_id(
+            SmAppId { launched_at: 1u64, pid: std.i32.MAX, reserved: 0u32 },
+            mut buffer,
+            mut out_len,
+        ) == SM_ERR_GONE
+        assert out_len == 0u64
+
+        // Mismatched incarnation for pid 1 and for our own process.
+        assert Platform.app_bundle_id(spaceman.AppInstanceId { pid: 1i32, launched_at: 42u64 }) is .None
+        assert Platform.app_bundle_id(spaceman.AppInstanceId { pid: 1i32, launched_at: 0u64 }) is .None
+
+        let self_pid: i32 = 0i32
+        let self_started: u64 = 0u64
+        assert TestNative.test_self_proc_start(mut self_pid, mut self_started) == 1u8
+        assert self_pid > 0i32
+        assert self_started > 60_000u64
+
+        let wrong_self = spaceman.AppInstanceId { pid: self_pid, launched_at: self_started - 60_000u64 }
+        assert Platform.app_bundle_id(wrong_self) is .None
+        assert WorkerNative.app_bundle_id(abi_app_from(wrong_self), mut buffer, mut out_len) == SM_ERR_GONE
+
+        // Headless test runner may have no bundleIdentifier; verify it returns cleanly.
+        let live_self = spaceman.AppInstanceId { pid: self_pid, launched_at: self_started }
+        if Platform.app_bundle_id(live_self) is .Some(bundle_id) {
+            assert !bundle_id.is_empty()
+        }
+
+        // Positive contract against the oldest live bundled running application (no silent skip).
+        let raw_sample = abi_app_zero()
+        let sample_buf: [u8] = std.slice.new<u8>(4096u64, 0u8)
+        let sample_len: u64 = 0u64
+        assert TestNative.sample_bundled_app(mut raw_sample, mut sample_buf, mut sample_len) == SM_OK
+        assert sample_len > 0u64 && sample_len <= 4096u64
+        let expected = match try std.bytes.to_str(sample_buf[0u64..sample_len]) {
+            .Ok(text) => text
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        assert !expected.is_empty()
+        let sample = abi_app_to(raw_sample)
+        assert Platform.app_bundle_id(sample) == .Some(expected.clone())
+
+        let empty_buf: [u8] = std.slice.new<u8>(0u64, 0u8)
+        let needed_zero: u64 = 0u64
+        assert WorkerNative.app_bundle_id(raw_sample, mut empty_buf, mut needed_zero) == SM_ERR_BUFFER_TOO_SMALL
+        assert needed_zero == expected.len()
+
+        let short_buf: [u8] = std.slice.new<u8>(expected.len() - 1u64, 0u8)
+        let needed_short: u64 = 0u64
+        assert WorkerNative.app_bundle_id(raw_sample, mut short_buf, mut needed_short) == SM_ERR_BUFFER_TOO_SMALL
+        assert needed_short == expected.len()
+
+        let exact_buf: [u8] = std.slice.new<u8>(expected.len(), 0u8)
+        let exact_len: u64 = 0u64
+        assert WorkerNative.app_bundle_id(raw_sample, mut exact_buf, mut exact_len) == SM_OK
+        assert exact_len == expected.len()
+        for i in 0u64..expected.len() {
+            assert exact_buf[i] == sample_buf[i]
+        }
+
+        if sample.launched_at > 60_000u64 {
+            let stale = spaceman.AppInstanceId {
+                pid: sample.pid,
+                launched_at: sample.launched_at - 60_000u64,
+            }
+            assert Platform.app_bundle_id(stale) is .None
+            assert WorkerNative.app_bundle_id(abi_app_from(stale), mut exact_buf, mut exact_len) == SM_ERR_GONE
+        }
+    }
+}
+
+test "native frame write_plan, drifted, arrived_short, frame_outcome, and position_matches match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let display = native_rect(0, 30, 2560, 1410)
+        let right_half = native_rect(1280, 30, 1280, 1410)
+        let left_half = native_rect(0, 30, 1280, 1410)
+        let portrait = native_rect(-1440, -583, 1440, 2530)
+        let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+        let none_written = FrameWriteFlags { moved: false, sized: false }
+
+        // #797: growing on same display moves then sizes once; shrinking sizes then moves.
+        assert native_frame_logic(.Some(right_half), display, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_POSITION_THEN_SIZE
+        assert native_frame_logic(.Some(display), right_half, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_SIZE_THEN_POSITION
+        assert native_frame_logic(.Some(right_half), left_half, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_POSITION_THEN_SIZE
+
+        // #428: another display or unknown frame uses SizeMoveSize.
+        assert native_frame_logic(.Some(portrait), display, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_SIZE_MOVE_SIZE
+        assert native_frame_logic(.None, display, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_SIZE_MOVE_SIZE
+
+        // Growing one axis and shrinking the other uses SizeMoveSize.
+        let wide = native_rect(0, 30, 2560, 705)
+        assert native_frame_logic(.Some(right_half), wide, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_SIZE_MOVE_SIZE
+
+        // Shrink whose in-place frame leaves the display uses SizeMoveSize.
+        let hanging = native_rect(100, 900, 1200, 1000)
+        let shrink_target = native_rect(0, 30, 1000, 1000)
+        assert display.contains_center(hanging)
+        assert native_frame_logic(.Some(hanging), shrink_target, .None, display, tolerance, none_written).plan
+            == TEST_PLAN_SIZE_MOVE_SIZE
+
+        // drifted: only a window off its target origin counts as drifted.
+        let short = native_rect(1280, 30, 900, 1410)
+        let anchored = native_rect(1660, 30, 900, 1410)
+        assert !native_frame_logic(.None, right_half, .Some(short), display, tolerance, none_written).drifted
+        assert !native_frame_logic(.None, right_half, .Some(right_half), display, tolerance, none_written).drifted
+        assert !native_frame_logic(.None, right_half, .None, display, tolerance, none_written).drifted
+        assert native_frame_logic(.None, right_half, .Some(anchored), display, tolerance, none_written).drifted
+
+        // #428: arrived_short from another display.
+        let clamped = native_rect(-1440, -583, 1440, 2023)
+        let elsewhere_clamped = native_rect(0, -583, 1440, 2023)
+        assert native_frame_logic(.Some(display), portrait, .Some(clamped), portrait, tolerance, none_written).arrived_short
+        assert !native_frame_logic(.Some(portrait), portrait, .Some(clamped), portrait, tolerance, none_written).arrived_short
+        assert !native_frame_logic(.Some(display), portrait, .Some(portrait), portrait, tolerance, none_written).arrived_short
+        assert !native_frame_logic(.Some(display), portrait, .Some(elsewhere_clamped), portrait, tolerance, none_written).arrived_short
+        assert !native_frame_logic(.None, portrait, .Some(clamped), portrait, tolerance, none_written).arrived_short
+
+        // #726: frame_outcome for moved-only vs refused vs exact vs missing readback.
+        let tile = native_rect(0, 30, 1280, 1410)
+        let native_size = native_rect(0, 30, 620, 420)
+        let elsewhere = native_rect(900, 600, 620, 420)
+        let moved_only = FrameWriteFlags { moved: true, sized: false }
+        let both_written = FrameWriteFlags { moved: true, sized: true }
+        assert native_frame_logic(.None, tile, .Some(native_size), display, 0i32, moved_only).outcome
+            == SM_OUTCOME_CONSTRAINED
+        assert native_frame_logic(.None, tile, .Some(elsewhere), display, 0i32, moved_only).outcome
+            == SM_OUTCOME_UNAVAILABLE
+        assert native_frame_logic(.None, tile, .Some(elsewhere), display, 0i32, both_written).outcome
+            == SM_OUTCOME_CONSTRAINED
+        assert native_frame_logic(.None, tile, .Some(native_size), display, 0i32, none_written).outcome
+            == SM_OUTCOME_UNAVAILABLE
+        assert native_frame_logic(.None, tile, .Some(tile), display, 0i32, none_written).outcome
+            == SM_OUTCOME_APPLIED
+        assert native_frame_logic(.None, tile, .None, display, 0i32, moved_only).outcome
+            == SM_OUTCOME_UNAVAILABLE
+
+        // position_only_validation_ignores_window_size (src/macos/tests.rs).
+        let pos_target = native_rect(100, 200, 800, 600)
+        let diff_size = native_rect(100, 200, 320, 240)
+        assert native_frame_logic(.None, pos_target, .Some(diff_size), display, 0i32, none_written).position_matches
+    }
+}
+
+test "native frame write order, refused writes, and Little Arc re-anchor match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let display = native_rect(0, 30, 2560, 1410)
+        let right_half = native_rect(1280, 30, 1280, 1410)
+        let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+
+        let plan_cases: [(u8, str); 3] = [
+            (0u8, "PS"),
+            (1u8, "SP"),
+            (2u8, "SPS"),
+        ]
+        for pair in plan_cases {
+            let trace = native_frame_apply(pair.0, right_half, display, display, tolerance, 0u8, 0u8)
+            assert trace.moved && trace.sized
+            assert trace.calls == pair.1
+        }
+
+        // #726: a refused single size write still moves the window.
+        for mode in [0u8, 1u8] {
+            let trace = native_frame_apply(mode, right_half, display, display, tolerance, 1u8, 0u8)
+            assert trace.moved
+            assert !trace.sized
+        }
+
+        // SizeMoveSize: refused first size (bit 0) still moves and succeeds on final size.
+        let first_refused = native_frame_apply(2u8, right_half, display, display, tolerance, 1u8, 0u8)
+        assert first_refused.moved && first_refused.sized
+        assert first_refused.calls == "SPS"
+
+        // SizeMoveSize: refused move or refused final size (bit 1) is not fully written.
+        let move_refused = native_frame_apply(2u8, right_half, display, display, tolerance, 0u8, 1u8)
+        assert !(move_refused.moved && move_refused.sized)
+        let final_refused = native_frame_apply(2u8, right_half, display, display, tolerance, 2u8, 0u8)
+        assert final_refused.moved && !final_refused.sized
+
+        // #705: Little Arc snaps back to its corner on every resize; final position-only write lands it.
+        let corner = native_rect(1660, 800, 900, 640)
+        let arc = native_frame_apply(3u8, corner, right_half, display, tolerance, 0u8, 0u8)
+        assert arc.calls == "PSSPSP"
+        assert arc.actual == native_rect(right_half.x, right_half.y, corner.width, corner.height)
+        assert arc.outcome == SM_OUTCOME_CONSTRAINED
+    }
+}
+
+test "native managed focus_first and lane_assignment match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let initial: [i32; 3] = [1i32, 2i32, 3i32]
+        let out_pids: [i32] = std.slice.new<i32>(3u64, 0i32)
+        let out_lanes: [u32] = std.slice.new<u32>(16u64, 0u32)
+        let lane_count: u32 = 0u32
+
+        let max_lanes = TestNative.test_managed_order(
+            initial, mut out_pids, 1u8, 3i32, 2u32, 6u32, mut out_lanes, mut lane_count,
+        )
+        assert max_lanes == 6i32
+        assert out_pids[0u64] == 3i32
+        assert out_pids[1u64] == 1i32
+        assert out_pids[2u64] == 2i32
+        assert lane_count == 2u32
+        assert out_lanes[0u64] == ((0u32 << 16) | 0u32)
+        assert out_lanes[1u64] == ((1u32 << 16) | 1u32)
+
+        // None and unknown pid leave [3, 1, 2] unchanged.
+        let rotated: [i32; 3] = [3i32, 1i32, 2i32]
+        assert TestNative.test_managed_order(
+            rotated, mut out_pids, 0u8, 0i32, 8u32, 3u32, mut out_lanes, mut lane_count,
+        ) == 6i32
+        assert out_pids[0u64] == 3i32 && out_pids[1u64] == 1i32 && out_pids[2u64] == 2i32
+        assert lane_count == 3u32
+        let expected_8_3: [u32; 8] = [
+            (0u32 << 16) | 0u32,
+            (0u32 << 16) | 3u32,
+            (0u32 << 16) | 6u32,
+            (1u32 << 16) | 1u32,
+            (1u32 << 16) | 4u32,
+            (1u32 << 16) | 7u32,
+            (2u32 << 16) | 2u32,
+            (2u32 << 16) | 5u32,
+        ]
+        for i in 0u64..8u64 {
+            assert out_lanes[i] == expected_8_3[i]
+        }
+
+        assert TestNative.test_managed_order(
+            rotated, mut out_pids, 1u8, 9i32, 13u32, 6u32, mut out_lanes, mut lane_count,
+        ) == 6i32
+        assert out_pids[0u64] == 3i32 && out_pids[1u64] == 1i32 && out_pids[2u64] == 2i32
+        assert lane_count == 6u32
+        let seen_mask: u32 = 0u32
+        for i in 0u64..13u64 {
+            let lane = out_lanes[i] >> 16
+            let app_index = out_lanes[i] & 0xFFFFu32
+            assert lane < 6u32
+            assert app_index < 13u32
+            seen_mask = seen_mask | (1u32 << app_index)
+        }
+        assert seen_mask == ((1u32 << 13) - 1u32)
+
+        let empty_pids: [i32; 0] = []
+        assert TestNative.test_managed_order(
+            empty_pids, mut out_pids, 0u8, 0i32, 0u32, 6u32, mut out_lanes, mut lane_count,
+        ) == 6i32
+        assert lane_count == 0u32
+    }
+}
+
+test "native SmKeyWindowRecord layout, pair posting, SkyLight symbols, and macOS major gate match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let down: [u8] = std.slice.new<u8>(0x100u64, 0xAAu8)
+        let up: [u8] = std.slice.new<u8>(0x100u64, 0xAAu8)
+        let info: [u32] = std.slice.new<u32>(9u64, 0u32)
+        let expected_coord_bits = std.f64.to_bits(300000.0)
+
+        for wid in [0x1234_5678u32, std.u32.MAX] {
+            assert TestNative.test_key_window_record(wid, 1u32, mut down, mut info) == SM_OK
+            assert info[0u64] == 0x100u32
+            assert info[1u64] == 8u32
+            // Require independent NSProcessInfo host-version discovery and verify SkyLight
+            // resolution against the oracle's tested 14..=27 range without reusing the prod gate.
+            let host_major = info[8u64]
+            assert host_major >= 10u32
+            let expected_skylight: u32 =
+                if host_major >= 14u32 && host_major <= 27u32 { 1u32 } else { 0u32 }
+            assert info[2u64] == expected_skylight
+            // Invalid pid/window_id combinations return false before any IPC.
+            assert info[3u64] == 7u32
+            // post_key_window_pair: both ok -> true [1,2]; down fails -> false [1]; up fails -> false [1,2].
+            assert info[4u64] == 7u32
+            assert info[5u64] == (2u32 | (1u32 << 8) | (2u32 << 16))
+            assert info[6u64] == (1u32 | (1u32 << 8))
+            assert info[7u64] == (2u32 | (1u32 << 8) | (2u32 << 16))
+
+            assert TestNative.test_key_window_record(wid, 2u32, mut up, mut info) == SM_OK
+            assert std.bytes.load_u32_le(down, 0x04u64) == 0xF8u32
+            assert down[0x04u64] == 0xF8u8
+            assert std.bytes.load_u32_le(down, 0x08u64) == 1u32
+            assert std.bytes.load_u32_le(up, 0x08u64) == 2u32
+
+            for offset in [0x10u64, 0x18u64, 0x20u64, 0x28u64] {
+                let bits = std.bytes.load_u64_le(down, offset)
+                assert bits == expected_coord_bits
+                assert std.f64.from_bits(bits) == 300000.0
+            }
+
+            assert down[0x3Au64] == 0x10u8
+            assert std.bytes.load_u32_le(down, 0x3Cu64) == wid
+
+            for i in 0x00u64..0x04u64 { assert down[i] == 0u8 }
+            for i in 0x0Cu64..0x10u64 { assert down[i] == 0u8 }
+            for i in 0x30u64..0x3Au64 { assert down[i] == 0u8 }
+            assert down[0x3Bu64] == 0u8
+            for i in 0x40u64..0x100u64 { assert down[i] == 0u8 }
+
+            // `up` matches `down` byte-for-byte outside offset 0x08..0x0c.
+            for i in 0x00u64..0x100u64 {
+                if i < 0x08u64 || i >= 0x0Cu64 {
+                    assert up[i] == down[i]
+                }
+            }
+        }
+
+        // macOS major version parsing and 14..=27 gate.
+        let major: u32 = 0u32
+        let valid_cases: [(str, u32, u8); 8] = [
+            ("14.6.1", 14u32, 2u8),
+            ("27.0.1\n", 27u32, 2u8),
+            ("13.7", 13u32, 1u8),
+            ("14", 14u32, 2u8),
+            ("15.0", 15u32, 2u8),
+            ("26.1", 26u32, 2u8),
+            (" 27 \n", 27u32, 2u8),
+            ("28.0", 28u32, 1u8),
+        ]
+        for item in valid_cases {
+            assert TestNative.test_macos_major(item.0, mut major) == item.2
+            assert major == item.1
+        }
+        for invalid in ["", "abc", "14 foo", "14 .0", "4294967296"] {
+            assert TestNative.test_macos_major(invalid, mut major) == 0u8
+        }
+    }
+}
+
+test "native tabs classify_item, MenuCommands.loctable, and transient AX errors match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let no_extra: [str; 0] = []
+        assert native_tabs_classify(
+            .Some("moveTabToNewWindow:"),
+            .Some("Tab in ein neues Fenster bewegen"),
+            .Ignore,
+            no_extra,
+        ) == TEST_TAB_MATCH_SELECTOR
+        assert native_tabs_classify(
+            .Some("moveTabToNewWindow:"),
+            .None,
+            .Ignore,
+            no_extra,
+        ) == TEST_TAB_MATCH_SELECTOR
+
+        let german: [str; 1] = ["Tab in ein neues Fenster bewegen"]
+        for title in [
+            "Move Tab to New Window",
+            "Move Tabs to New Window",
+            "Move Tab(s) to New Window",
+            " move tab to new window ",
+            "Tab in ein neues Fenster bewegen",
+        ] {
+            assert native_tabs_classify(.None, .Some(title.clone()), .Ignore, german) == TEST_TAB_MATCH_TITLE
+        }
+        for title in [
+            "Merge All Windows",
+            "New Window",
+            "",
+            "Move Window to Left Side of Screen",
+        ] {
+            assert native_tabs_classify(.Some("_NS:42"), .Some(title.clone()), .Ignore, german) == TEST_TAB_MATCH_OTHER
+        }
+        assert native_tabs_classify(.None, .None, .Ignore, german) == TEST_TAB_MATCH_OTHER
+
+        // AppKit ships > 10 translations including English primary title.
+        let has_english: u8 = 0u8
+        let count = TestNative.test_tabs_loctable_count(mut has_english)
+        assert has_english == 1u8
+        assert count > 10u32
+        assert native_tabs_classify(.None, .Some("Move Tab to New Window"), .Include, no_extra)
+            == TEST_TAB_MATCH_TITLE
+
+        // Only CannotComplete (bit 0) and APIDisabled (bit 1) are transient AX errors.
+        assert TestNative.test_tabs_transient_mask() == 3u8
+
+        // Malformed payload is rejected.
+        let empty_payload: [u8; 0] = []
+        assert TestNative.test_tabs_classify(empty_payload) == SM_ERR_INVALID
+    }
+}
+
+test "native hover_target and expose_overlay_surface match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let own = 1i32
+        let screen = native_rect(0, 0, 1600, 830)
+        let tile = HoverWindow {
+            pid: 2i32, id: 20u32, layer: 0i64, alpha: 1.0,
+            frame: native_rect(0, 30, 800, 800), owner_name: .Some("Editor"),
+        }
+        let menu_bar = HoverWindow {
+            pid: 3i32, id: 30u32, layer: 24i64, alpha: 1.0,
+            frame: native_rect(0, 0, 1600, 30), owner_name: .Some("Window Server"),
+        }
+        let hud = HoverWindow {
+            pid: own, id: 10u32, layer: 0i64, alpha: 1.0,
+            frame: native_rect(300, 300, 200, 100), owner_name: .Some("Spaceman"),
+        }
+        let menu = HoverWindow {
+            pid: 3i32, id: 40u32, layer: 101i64, alpha: 1.0,
+            frame: native_rect(900, 30, 200, 300), owner_name: .Some("Window Server"),
+        }
+
+        assert native_hover_target(
+            [menu_bar.duplicate(), hud.duplicate(), tile.duplicate()],
+            [screen], (100, 100), own,
+        ) == .Some(20u32)
+        assert native_hover_target(
+            [menu_bar.duplicate(), hud.duplicate(), tile.duplicate()],
+            [screen], (100, 10), own,
+        ) is .None
+        assert native_hover_target(
+            [menu_bar.duplicate(), hud.duplicate(), tile.duplicate()],
+            [screen], (350, 350), own,
+        ) is .None
+        assert native_hover_target(
+            [menu_bar.duplicate(), tile.duplicate()],
+            [screen], (1200, 400), own,
+        ) is .None
+        assert native_hover_target(
+            [menu, menu_bar, tile],
+            [screen], (100, 100), own,
+        ) is .None
+
+        // Full-display Dock backdrop (#729), transparent/NaN overlays, and own click-through/ghost (#886).
+        let display = native_rect(0, 0, 1470, 956)
+        let dock_backdrop = HoverWindow {
+            pid: 4i32, id: 41u32, layer: 20i64, alpha: 1.0,
+            frame: display, owner_name: .Some("Dock"),
+        }
+        let transparent = HoverWindow {
+            pid: 5i32, id: 51u32, layer: 25i64, alpha: 0.0,
+            frame: display, owner_name: .Some("Overlay"),
+        }
+        let nan_overlay = HoverWindow {
+            pid: 5i32, id: 52u32, layer: 25i64, alpha: std.f64.NAN,
+            frame: display, owner_name: .Some("Overlay"),
+        }
+        let focus_overlay = HoverWindow {
+            pid: own, id: 99u32, layer: TEST_LAYER_CLICK_THROUGH, alpha: 1.0,
+            frame: display, owner_name: .Some("Spaceman"),
+        }
+        let ghost_overlay = HoverWindow {
+            pid: own, id: 98u32, layer: TEST_LAYER_GHOST, alpha: 1.0,
+            frame: display, owner_name: .Some("Spaceman"),
+        }
+        let tile_front = HoverWindow {
+            pid: 2i32, id: 21u32, layer: 0i64, alpha: 1.0,
+            frame: native_rect(0, 33, 735, 850), owner_name: .Some("Editor"),
+        }
+        let tile_back = HoverWindow {
+            pid: 6i32, id: 22u32, layer: 0i64, alpha: 1.0,
+            frame: native_rect(0, 33, 1470, 850), owner_name: .Some("Browser"),
+        }
+        assert native_hover_target(
+            [
+                transparent,
+                nan_overlay,
+                focus_overlay,
+                ghost_overlay,
+                dock_backdrop.duplicate(),
+                tile_front.duplicate(),
+                tile_back.duplicate(),
+            ],
+            [display], (200, 200), own,
+        ) == .Some(21u32)
+        assert native_hover_target(
+            [dock_backdrop.duplicate(), tile_front.duplicate(), tile_back.duplicate()],
+            [display], (900, 200), own,
+        ) == .Some(22u32)
+
+        let popover = HoverWindow {
+            pid: 2i32, id: 61u32, layer: 3i64, alpha: 1.0,
+            frame: native_rect(150, 150, 240, 180), owner_name: .Some("Editor"),
+        }
+        assert native_hover_target(
+            [dock_backdrop.duplicate(), popover, tile_front],
+            [display], (200, 200), own,
+        ) is .None
+
+        let spotlight = HoverWindow {
+            pid: 7i32, id: 71u32, layer: 23i64, alpha: 1.0,
+            frame: native_rect(400, 180, 680, 430), owner_name: .Some("Spotlight"),
+        }
+        assert native_hover_target(
+            [dock_backdrop, spotlight, tile_back.duplicate()],
+            [display], (600, 300), own,
+        ) is .None
+
+        let dock_strip = HoverWindow {
+            pid: 4i32, id: 42u32, layer: 20i64, alpha: 1.0,
+            frame: native_rect(300, 886, 870, 70), owner_name: .Some("Dock"),
+        }
+        assert native_hover_target([dock_strip, tile_back], [display], (500, 910), own) is .None
+
+        // is_expose_overlay_surface (Mission Control / App Expose / Show Desktop).
+        let studio = native_rect(0, 0, 2560, 1440)
+        let builtin = native_rect(-1512, 0, 1512, 982)
+        let screens: [spaceman.Rect; 2] = [studio, builtin]
+        let no_screens: [spaceman.Rect; 0] = []
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_DOCK, studio, screens, .Some("com.apple.dock"), .Some("Dock"),
+        )
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_DOCK, builtin, screens, .Some("com.apple.dock"), .Some("程序坞"),
+        )
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, studio, screens, .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, builtin, screens, .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_DOCK, studio, screens, .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert !native_expose_overlay(
+            20i64, studio, screens, .Some("com.apple.dock"), .Some("Dock"),
+        )
+        assert !native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, native_rect(2823, 771, 66, 82), screens,
+            .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert !native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, studio, screens, .Some("com.apple.dock"), .Some("Dock"),
+        )
+        assert !native_expose_overlay(
+            0i64, studio, screens, .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert !native_expose_overlay(
+            TEST_LAYER_EXPOSE_DOCK, studio, screens, .Some("com.example.FakeDock"), .Some("Dock"),
+        )
+        assert !native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, studio, no_screens,
+            .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        assert !native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, native_rect(100, 100, 1600, 1000), screens,
+            .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+        let rounded_builtin = native_rect(builtin.x + 1, builtin.y + 1, builtin.width - 2, builtin.height - 2)
+        assert native_expose_overlay(
+            TEST_LAYER_EXPOSE_SHIELD, rounded_builtin, screens,
+            .Some("com.apple.WindowManager"), .Some("WindowManager"),
+        )
+
+        // Mission Control suppression with transparent shield and localized Dock backdrop.
+        let mc_screen = native_rect(0, 0, 1728, 1117)
+        let mc_tile = HoverWindow {
+            pid: 2i32, id: 21u32, layer: 0i64, alpha: 1.0,
+            frame: native_rect(0, 37, 864, 1000), owner_name: .Some("Editor"),
+        }
+        let localized_dock = HoverWindow {
+            pid: 4i32, id: 41u32, layer: 20i64, alpha: 1.0,
+            frame: mc_screen, owner_name: .Some("程序坞"), owner_bundle: .Some("com.apple.dock"),
+        }
+        assert native_hover_target(
+            [localized_dock.duplicate(), mc_tile.duplicate()],
+            [mc_screen], (200, 200), own,
+        ) == .Some(21u32)
+
+        let transparent_shield = HoverWindow {
+            pid: 5i32, id: 51u32, layer: TEST_LAYER_EXPOSE_SHIELD, alpha: 0.0,
+            frame: mc_screen, owner_name: .Some("WindowManager"),
+            owner_bundle: .Some("com.apple.WindowManager"),
+        }
+        assert native_hover_target(
+            [transparent_shield, localized_dock.duplicate(), mc_tile.duplicate()],
+            [mc_screen], (200, 200), own,
+        ) is .None
+
+        let stage_icon = HoverWindow {
+            pid: 5i32, id: 52u32, layer: TEST_LAYER_EXPOSE_SHIELD, alpha: 1.0,
+            frame: native_rect(1650, 500, 66, 82), owner_name: .Some("WindowManager"),
+            owner_bundle: .Some("com.apple.WindowManager"),
+        }
+        assert native_hover_target(
+            [stage_icon, localized_dock, mc_tile],
+            [mc_screen], (200, 200), own,
+        ) == .Some(21u32)
+    }
+}
+
+test "native ax round_i32, launch matching, self proc start, and pointer hit-testing match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { WorkerNative, TestNative, Platform.Live } {
+        // sm_round_i32: halfway away from zero, NaN -> 0, Inf/overflow saturate to i32 bounds.
+        let pos_inf = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+        let neg_inf = std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+        let neg_nan = std.f64.from_bits(0xFFF8_0000_0000_0000u64)
+        let round_cases: [(f64, i32); 18] = [
+            (0.0, 0i32),
+            (std.f64.from_bits(0x8000_0000_0000_0000u64), 0i32),
+            (0.4999, 0i32),
+            (-0.4999, 0i32),
+            (0.5, 1i32),
+            (-0.5, -1i32),
+            (1.5, 2i32),
+            (-1.5, -2i32),
+            (2.5, 3i32),
+            (-2.5, -3i32),
+            (std.f64.NAN, 0i32),
+            (neg_nan, 0i32),
+            (pos_inf, std.i32.MAX),
+            (neg_inf, std.i32.MIN),
+            (2147483647.0, std.i32.MAX),
+            (2147483648.0, std.i32.MAX),
+            (-2147483648.0, std.i32.MIN),
+            (-2147483649.0, std.i32.MIN),
+        ]
+        for pair in round_cases {
+            assert TestNative.test_round_i32(pair.0) == pair.1
+        }
+        assert TestNative.test_round_i32(2147483646.5) == std.i32.MAX
+        assert TestNative.test_round_i32(-2147483647.5) == std.i32.MIN
+        assert TestNative.test_round_i32(1000000000000.0) == std.i32.MAX
+        assert TestNative.test_round_i32(-1000000000000.0) == std.i32.MIN
+
+        // sm_same_launch (bit 0) and sm_kernel_start_matches_launch (bit 1).
+        assert (TestNative.test_launch_match(1_000_000u64, 1_000_000u64) & 1u8) != 0u8
+        assert (TestNative.test_launch_match(1_000_008u64, 1_000_000u64) & 1u8) != 0u8
+        assert (TestNative.test_launch_match(1_000_000u64, 1_000_250u64) & 1u8) != 0u8
+        assert (TestNative.test_launch_match(1_000_000u64, 1_000_251u64) & 1u8) == 0u8
+        assert (TestNative.test_launch_match(0u64, 100u64) & 1u8) == 0u8
+        assert (TestNative.test_launch_match(100u64, 0u64) & 1u8) == 0u8
+        assert (TestNative.test_launch_match(0u64, 0u64) & 1u8) != 0u8
+
+        // Kernel start may lag launchDate by up to 10_000 ms, never precede beyond 250 ms.
+        assert TestNative.test_launch_match(1_001_400u64, 1_000_000u64) == 2u8
+        assert TestNative.test_launch_match(1_010_000u64, 1_000_000u64) == 2u8
+        assert TestNative.test_launch_match(1_010_001u64, 1_000_000u64) == 0u8
+        assert TestNative.test_launch_match(999_000u64, 1_000_000u64) == 0u8
+        assert TestNative.test_launch_match(1_000u64, 0u64) == 0u8
+
+        // #1014: live process unknown to LaunchServices is vouched for by its kernel start time.
+        let pid: i32 = 0i32
+        let started: u64 = 0u64
+        assert TestNative.test_self_proc_start(mut pid, mut started) == 1u8
+        let pid_again: i32 = 0i32
+        let started_again: u64 = 0u64
+        assert TestNative.test_self_proc_start(mut pid_again, mut started_again) == 1u8
+        assert pid == pid_again && started == started_again
+        assert Platform.is_process_running(spaceman.AppInstanceId { pid, launched_at: started })
+        assert Platform.is_process_running(spaceman.AppInstanceId { pid, launched_at: started - 1_400u64 })
+        assert !Platform.is_process_running(spaceman.AppInstanceId { pid, launched_at: started - 60_000u64 })
+        assert !Platform.is_process_running(spaceman.AppInstanceId { pid, launched_at: started + 1_000u64 })
+        assert !Platform.is_process_running(spaceman.AppInstanceId { pid, launched_at: 0u64 })
+
+        // Pointer hit-testing (front-to-back, 10-pt resize border reach, extreme i32 coordinates).
+        let overlap: [(u32, spaceman.Rect); 2] = [
+            (10u32, native_rect(-1000, -200, 400, 300)),
+            (20u32, native_rect(-1000, -200, 800, 300)),
+        ]
+        assert native_u32_eq(native_reaches_ids(overlap, (-900, -100)), [10u32, 20u32])
+        assert native_u32_eq(native_reaches_ids(overlap, (-500, -100)), [20u32])
+        assert native_reaches_ids(overlap, (100, 100)).is_empty()
+
+        let gapped: [(u32, spaceman.Rect); 2] = [
+            (20u32, native_rect(508, 0, 500, 800)),
+            (10u32, native_rect(0, 0, 500, 800)),
+        ]
+        assert native_u32_eq(native_reaches_ids(gapped, (504, 400)), [20u32, 10u32])
+        assert native_u32_eq(native_reaches_ids(gapped, (509, 400)), [20u32, 10u32])
+        assert native_u32_eq(native_reaches_ids(gapped, (300, 400)), [10u32])
+        assert native_reaches_ids(gapped, (540, 900)).is_empty()
+
+        let extreme: [(u32, spaceman.Rect); 3] = [
+            (1u32, native_rect(std.i32.MIN, std.i32.MIN, 100, 100)),
+            (2u32, native_rect(std.i32.MAX - 5, std.i32.MAX - 5, std.i32.MAX, std.i32.MAX)),
+            (3u32, native_rect(std.i32.MIN, std.i32.MIN, std.i32.MIN, std.i32.MIN)),
+        ]
+        assert native_u32_eq(native_reaches_ids(extreme, (std.i32.MIN, std.i32.MIN)), [1u32])
+        assert native_reaches_ids(extreme, (std.i32.MIN + 110, std.i32.MIN)).is_empty()
+        assert native_u32_eq(native_reaches_ids(extreme, (std.i32.MAX, std.i32.MAX)), [2u32])
+        assert native_u32_eq(native_reaches_ids(extreme, (std.i32.MAX - 15, std.i32.MAX - 15)), [2u32])
+        assert native_reaches_ids(extreme, (0, 0)).is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus orchestration parity (`mac/focus.m` vs oracle `src/macos/apply/focus.rs`)
+// ---------------------------------------------------------------------------
+
+priv const FOCUS_ATTEMPT_OK: u8 = 0u8
+priv const FOCUS_ATTEMPT_GONE: u8 = 1u8
+priv const FOCUS_ATTEMPT_UNAVAILABLE: u8 = 2u8
+priv const FOCUS_ATTEMPT_UNANSWERED: u8 = 3u8
+
+priv const FOCUS_SINGLE_FOCUSED: u8 = 0u8
+priv const FOCUS_SINGLE_UNAVAILABLE: u8 = 1u8
+priv const FOCUS_SINGLE_WINDOW_UNAVAILABLE: u8 = 2u8
+
+priv const FOCUS_APP_FOCUSED: u8 = 0u8
+priv const FOCUS_APP_UNAVAILABLE: u8 = 1u8
+priv const FOCUS_APP_WINDOW_GONE: u8 = 2u8
+
+priv const FOCUS_RULE_NEVER: u8 = 0u8
+priv const FOCUS_RULE_ALWAYS: u8 = 1u8
+priv const FOCUS_RULE_POLLS_AT_LEAST: u8 = 2u8
+priv const FOCUS_RULE_SINGLE_AT_LEAST: u8 = 3u8
+priv const FOCUS_RULE_APP_AT_LEAST: u8 = 4u8
+
+priv const FOCUS_FRONTMOST_POLL_MS: u32 = 10u32
+priv const FOCUS_FRONTMOST_REASSERTS: u32 = 3u32
+
+priv struct FocusTrace {
+    priv calls: str
+    priv result: u32
+    priv polls: u32
+    priv sleeps: u32
+    priv total_slept_ms: u32
+    priv all_sleeps_equal_poll: bool
+    priv reasserts: u32
+}
+
+@derive(Copy)
+priv struct FocusParity {
+}
+
+priv fn FocusParity.run(payload: [u8]) -> FocusTrace needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return FocusTrace {
+            calls: ""
+            result: 0u32
+            polls: 0u32
+            sleeps: 0u32
+            total_slept_ms: 0u32
+            all_sleeps_equal_poll: false
+            reasserts: 0u32
+        }
+    }
+    provide { std.mem.Arena } {
+        let call_bytes: [u8] = std.slice.new<u8>(32u64, 0u8)
+        let info: [u32] = std.slice.new<u32>(6u64, 0u32)
+        let rc = TestNative.test_focus_sequence(payload, mut call_bytes, mut info)
+        assert rc >= 0i32
+        let count = rc.to_u64()
+        let calls = match try std.bytes.to_str(call_bytes[0u64..count]) {
+            .Ok(text) => text
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        FocusTrace {
+            calls
+            result: info[0u64]
+            polls: info[1u64]
+            sleeps: info[2u64]
+            total_slept_ms: info[3u64]
+            all_sleeps_equal_poll: info[4u64] == 1u32
+            reasserts: info[5u64]
+        }
+    }
+}
+
+priv fn FocusParity.app_sequence(
+    raise_attempt: u8,
+    frontmost_ok: u8,
+    activate_ok: u8,
+) -> FocusTrace needs { TestNative } {
+    let payload = Vec.with_capacity_u8(4u64)
+    wire_write_u8(mut payload, 0u8)
+    wire_write_u8(mut payload, raise_attempt)
+    wire_write_u8(mut payload, frontmost_ok)
+    wire_write_u8(mut payload, activate_ok)
+    FocusParity.run(payload)
+}
+
+priv fn FocusParity.single_sequence(
+    incarnation: u8,
+    prepare_attempt: u8,
+    skylight_ok: u8,
+    raise_attempt: u8,
+) -> FocusTrace needs { TestNative } {
+    let payload = Vec.with_capacity_u8(5u64)
+    wire_write_u8(mut payload, 1u8)
+    wire_write_u8(mut payload, incarnation)
+    wire_write_u8(mut payload, prepare_attempt)
+    wire_write_u8(mut payload, skylight_ok)
+    wire_write_u8(mut payload, raise_attempt)
+    FocusParity.run(payload)
+}
+
+priv fn FocusParity.preflight(
+    main_error_code: u8,
+    main_unanswered: u8,
+    frame_state: u8,
+) -> FocusTrace needs { TestNative } {
+    let payload = Vec.with_capacity_u8(4u64)
+    wire_write_u8(mut payload, 2u8)
+    wire_write_u8(mut payload, main_error_code)
+    wire_write_u8(mut payload, main_unanswered)
+    wire_write_u8(mut payload, frame_state)
+    FocusParity.run(payload)
+}
+
+priv fn FocusParity.raise_with_focus(
+    set_focus: u8,
+    main_error_code: u8,
+    main_unanswered: u8,
+    focused_error_code: u8,
+    focused_unanswered: u8,
+    raise_error_code: u8,
+    raise_unanswered: u8,
+) -> FocusTrace needs { TestNative } {
+    let payload = Vec.with_capacity_u8(8u64)
+    wire_write_u8(mut payload, 4u8)
+    wire_write_u8(mut payload, set_focus)
+    wire_write_u8(mut payload, main_error_code)
+    wire_write_u8(mut payload, main_unanswered)
+    wire_write_u8(mut payload, focused_error_code)
+    wire_write_u8(mut payload, focused_unanswered)
+    wire_write_u8(mut payload, raise_error_code)
+    wire_write_u8(mut payload, raise_unanswered)
+    FocusParity.run(payload)
+}
+
+priv fn FocusParity.focus_window(
+    single_results: [u8],
+    app_results: [u8],
+    frontmost_rule: u8,
+    frontmost_param: u32,
+) -> FocusTrace needs { TestNative } {
+    let payload = Vec.with_capacity_u8(24u64)
+    wire_write_u8(mut payload, 3u8)
+    wire_write_u8(mut payload, frontmost_rule)
+    wire_write_u32(mut payload, frontmost_param)
+    wire_write_u8(mut payload, single_results.len().to_u8())
+    for item in single_results {
+        wire_write_u8(mut payload, item)
+    }
+    wire_write_u8(mut payload, app_results.len().to_u8())
+    for item in app_results {
+        wire_write_u8(mut payload, item)
+    }
+    FocusParity.run(payload)
+}
+
+
+test "native focus_raises_the_target_window_before_bringing_the_app_forward" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let trace = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 1u8, 0u8)
+        assert trace.result == FOCUS_APP_FOCUSED.to_u32()
+        assert trace.calls == "RFA"
+    }
+}
+
+test "native either_app_step_brings_the_app_forward" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let ax_only = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 1u8, 0u8)
+        assert ax_only.result == FOCUS_APP_FOCUSED.to_u32()
+        let appkit_only = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 0u8, 1u8)
+        assert appkit_only.result == FOCUS_APP_FOCUSED.to_u32()
+    }
+}
+
+test "native focus_fails_when_the_app_stays_behind_or_the_window_cannot_raise" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let behind = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 0u8, 0u8)
+        assert behind.result == FOCUS_APP_UNAVAILABLE.to_u32()
+
+        let unavailable = FocusParity.app_sequence(FOCUS_ATTEMPT_UNAVAILABLE, 1u8, 1u8)
+        assert unavailable.result == FOCUS_APP_UNAVAILABLE.to_u32()
+        assert unavailable.calls == "R"
+
+        let gone = FocusParity.app_sequence(FOCUS_ATTEMPT_GONE, 1u8, 1u8)
+        assert gone.result == FOCUS_APP_WINDOW_GONE.to_u32()
+        assert gone.calls == "R"
+    }
+}
+
+test "native single_window_sequence_preflights_window_before_skylight_and_guards_stale_pids" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let ok = FocusParity.single_sequence(1u8, FOCUS_ATTEMPT_OK, 1u8, FOCUS_ATTEMPT_OK)
+        assert ok.result == FOCUS_SINGLE_FOCUSED.to_u32()
+        assert ok.calls == "IPKR"
+
+        let stale = FocusParity.single_sequence(0u8, FOCUS_ATTEMPT_OK, 1u8, FOCUS_ATTEMPT_OK)
+        assert stale.result == FOCUS_SINGLE_WINDOW_UNAVAILABLE.to_u32()
+        assert stale.calls == "IE"
+
+        let gone_prep = FocusParity.single_sequence(1u8, FOCUS_ATTEMPT_GONE, 1u8, FOCUS_ATTEMPT_OK)
+        assert gone_prep.result == FOCUS_SINGLE_WINDOW_UNAVAILABLE.to_u32()
+        assert gone_prep.calls == "IP"
+
+        let busy_prep = FocusParity.single_sequence(
+            1u8, FOCUS_ATTEMPT_UNAVAILABLE, 1u8, FOCUS_ATTEMPT_OK,
+        )
+        assert busy_prep.result == FOCUS_SINGLE_UNAVAILABLE.to_u32()
+        assert busy_prep.calls == "IP"
+
+        let refused = FocusParity.single_sequence(1u8, FOCUS_ATTEMPT_OK, 0u8, FOCUS_ATTEMPT_OK)
+        assert refused.result == FOCUS_SINGLE_UNAVAILABLE.to_u32()
+        assert refused.calls == "IPK"
+
+        let gone_raise = FocusParity.single_sequence(1u8, FOCUS_ATTEMPT_OK, 1u8, FOCUS_ATTEMPT_GONE)
+        assert gone_raise.result == FOCUS_SINGLE_WINDOW_UNAVAILABLE.to_u32()
+        assert gone_raise.calls == "IPKR"
+
+        let busy_raise = FocusParity.single_sequence(
+            1u8, FOCUS_ATTEMPT_OK, 1u8, FOCUS_ATTEMPT_UNAVAILABLE,
+        )
+        assert busy_raise.result == FOCUS_SINGLE_UNAVAILABLE.to_u32()
+        assert busy_raise.calls == "IPKR"
+
+        // interpret_main_preflight: 0=Success, 1=InvalidUIElement, 2=AttributeUnsupported, 3=CannotComplete.
+        let pf_ok = FocusParity.preflight(0u8, 0u8, 0u8)
+        assert pf_ok.result == FOCUS_ATTEMPT_OK.to_u32()
+        assert pf_ok.calls == ""
+
+        let pf_gone = FocusParity.preflight(1u8, 1u8, 1u8)
+        assert pf_gone.result == FOCUS_ATTEMPT_GONE.to_u32()
+        assert pf_gone.calls == ""
+
+        let pf_main_unanswered = FocusParity.preflight(3u8, 1u8, 1u8)
+        assert pf_main_unanswered.result == FOCUS_ATTEMPT_UNANSWERED.to_u32()
+        assert pf_main_unanswered.calls == ""
+
+        let pf_unsupported = FocusParity.preflight(2u8, 0u8, 1u8)
+        assert pf_unsupported.result == FOCUS_ATTEMPT_OK.to_u32()
+        assert pf_unsupported.calls == "G"
+
+        let pf_busy = FocusParity.preflight(3u8, 0u8, 0u8)
+        assert pf_busy.result == FOCUS_ATTEMPT_UNAVAILABLE.to_u32()
+        assert pf_busy.calls == "G"
+
+        let pf_frame_unanswered = FocusParity.preflight(3u8, 0u8, 2u8)
+        assert pf_frame_unanswered.result == FOCUS_ATTEMPT_UNANSWERED.to_u32()
+        assert pf_frame_unanswered.calls == "G"
+    }
+}
+
+test "native raise_with_focus treats AXMain and AXFocused as best-effort except when unanswered" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // Error codes: 0=Success, 1=InvalidUIElement, 2=AttributeUnsupported, 3=CannotComplete.
+        let invalid_attrs_ok = FocusParity.raise_with_focus(1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8)
+        assert invalid_attrs_ok.result == FOCUS_ATTEMPT_OK.to_u32()
+        assert invalid_attrs_ok.calls == "MFR"
+
+        let raise_gone = FocusParity.raise_with_focus(1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8)
+        assert raise_gone.result == FOCUS_ATTEMPT_GONE.to_u32()
+        assert raise_gone.calls == "MFR"
+
+        let raise_unavailable = FocusParity.raise_with_focus(1u8, 2u8, 0u8, 3u8, 0u8, 3u8, 0u8)
+        assert raise_unavailable.result == FOCUS_ATTEMPT_UNAVAILABLE.to_u32()
+        assert raise_unavailable.calls == "MFR"
+
+        let raise_unanswered = FocusParity.raise_with_focus(1u8, 0u8, 0u8, 0u8, 0u8, 3u8, 1u8)
+        assert raise_unanswered.result == FOCUS_ATTEMPT_UNANSWERED.to_u32()
+        assert raise_unanswered.calls == "MFR"
+
+        let main_unanswered = FocusParity.raise_with_focus(1u8, 3u8, 1u8, 0u8, 0u8, 0u8, 0u8)
+        assert main_unanswered.result == FOCUS_ATTEMPT_UNANSWERED.to_u32()
+        assert main_unanswered.calls == "M"
+
+        let focused_unanswered = FocusParity.raise_with_focus(1u8, 1u8, 0u8, 3u8, 1u8, 0u8, 0u8)
+        assert focused_unanswered.result == FOCUS_ATTEMPT_UNANSWERED.to_u32()
+        assert focused_unanswered.calls == "MF"
+
+        let no_focus = FocusParity.raise_with_focus(0u8, 3u8, 1u8, 3u8, 1u8, 0u8, 0u8)
+        assert no_focus.result == FOCUS_ATTEMPT_OK.to_u32()
+        assert no_focus.calls == "R"
+    }
+}
+
+test "native single_window_focus_succeeds_without_calling_ax_frontmost" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let immediate = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_FOCUSED], FOCUS_RULE_ALWAYS, 0u32,
+        )
+        assert immediate.result == 1u32
+        assert immediate.calls == "S"
+        assert immediate.sleeps == 0u32
+        assert immediate.reasserts == 0u32
+
+        let settled = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_FOCUSED], FOCUS_RULE_POLLS_AT_LEAST, 2u32,
+        )
+        assert settled.result == 1u32
+        assert settled.calls == "S"
+        assert settled.polls == 2u32
+        assert settled.reasserts == 0u32
+    }
+}
+
+test "native unavailable_single_window_focus_falls_back_immediately_to_ax_frontmost" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let fallback = FocusParity.focus_window(
+            [FOCUS_SINGLE_UNAVAILABLE], [FOCUS_APP_FOCUSED], FOCUS_RULE_ALWAYS, 0u32,
+        )
+        assert fallback.result == 1u32
+        assert fallback.calls == "SA"
+        assert fallback.sleeps == 0u32
+
+        let both_failed = FocusParity.focus_window(
+            [FOCUS_SINGLE_UNAVAILABLE], [FOCUS_APP_UNAVAILABLE], FOCUS_RULE_NEVER, 0u32,
+        )
+        assert both_failed.result == 0u32
+        assert both_failed.calls == "SA"
+        assert both_failed.sleeps == 0u32
+
+        let gone = FocusParity.focus_window(
+            [FOCUS_SINGLE_WINDOW_UNAVAILABLE], [FOCUS_APP_FOCUSED], FOCUS_RULE_NEVER, 0u32,
+        )
+        assert gone.result == 0u32
+        assert gone.calls == "S"
+        assert gone.sleeps == 0u32
+    }
+}
+
+test "native fallback_reassert_keeps_polling_on_transient_unavailable_and_aborts_on_window_gone" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let transient = FocusParity.focus_window(
+            [FOCUS_SINGLE_UNAVAILABLE],
+            [FOCUS_APP_FOCUSED, FOCUS_APP_UNAVAILABLE],
+            FOCUS_RULE_POLLS_AT_LEAST,
+            7u32,
+        )
+        assert transient.result == 1u32
+        assert transient.calls == "SAA"
+        assert transient.polls == 7u32
+        assert transient.reasserts == 1u32
+
+        let gone = FocusParity.focus_window(
+            [FOCUS_SINGLE_UNAVAILABLE],
+            [FOCUS_APP_FOCUSED, FOCUS_APP_WINDOW_GONE],
+            FOCUS_RULE_NEVER,
+            0u32,
+        )
+        assert gone.result == 0u32
+        assert gone.calls == "SAA"
+        assert gone.sleeps == 5u32
+    }
+}
+
+test "native single_window_focus_retries_once_then_falls_back_to_ax_frontmost_when_app_stays_behind" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let retried = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_FOCUSED], FOCUS_RULE_SINGLE_AT_LEAST, 2u32,
+        )
+        assert retried.result == 1u32
+        assert retried.calls == "SS"
+        assert retried.reasserts == 1u32
+
+        let escalated = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_FOCUSED], FOCUS_RULE_APP_AT_LEAST, 1u32,
+        )
+        assert escalated.result == 1u32
+        assert escalated.calls == "SSA"
+
+        let bounded = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_FOCUSED], FOCUS_RULE_NEVER, 0u32,
+        )
+        assert bounded.result == 1u32
+        assert bounded.calls == "SSAA"
+        assert bounded.reasserts == FOCUS_FRONTMOST_REASSERTS
+        assert bounded.all_sleeps_equal_poll
+        assert bounded.total_slept_ms <= FOCUS_FRONTMOST_POLL_MS * 20u32
+
+        let gone_on_second = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED], [FOCUS_APP_WINDOW_GONE], FOCUS_RULE_NEVER, 0u32,
+        )
+        assert gone_on_second.result == 0u32
+        assert gone_on_second.calls == "SSA"
+        assert gone_on_second.sleeps == 10u32
+    }
+}
+
+test "native transient_reassert_unavailability_keeps_polling_and_preserves_initial_focus" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let focused = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED, FOCUS_SINGLE_UNAVAILABLE],
+            [FOCUS_APP_UNAVAILABLE],
+            FOCUS_RULE_POLLS_AT_LEAST,
+            7u32,
+        )
+        assert focused.result == 1u32
+        assert focused.calls == "SSA"
+        assert focused.polls == 7u32
+        assert focused.reasserts == 1u32
+
+        let gone = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED, FOCUS_SINGLE_UNAVAILABLE],
+            [FOCUS_APP_WINDOW_GONE],
+            FOCUS_RULE_NEVER,
+            0u32,
+        )
+        assert gone.result == 0u32
+        assert gone.calls == "SSA"
+        assert gone.sleeps == 5u32
+    }
+}
+
+test "native window_unavailable_on_reassert_aborts_polling_immediately_and_returns_false" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let trace = FocusParity.focus_window(
+            [FOCUS_SINGLE_FOCUSED, FOCUS_SINGLE_WINDOW_UNAVAILABLE],
+            [FOCUS_APP_FOCUSED],
+            FOCUS_RULE_POLLS_AT_LEAST,
+            7u32,
+        )
+        assert trace.result == 0u32
+        assert trace.calls == "SS"
+        assert trace.sleeps == 5u32
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Pure display, event-schedule, key-modifier, and secure-input app-name parity
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct NativePureParity {
+}
+
+priv fn NativePureParity.screen_rect(
+    appkit: spaceman.Rect,
+    primary_height: f64,
+) -> spaceman.Rect needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return appkit
+    }
+    let out = abi_rect_zero()
+    let rc = TestNative.test_display_logic(
+        0u8, abi_rect_from(appkit), abi_rect_zero(), primary_height, 0u32, mut out,
+    )
+    assert rc == 1i32
+    abi_rect_to(out)
+}
+
+priv fn NativePureParity.menu_bar_strip(
+    full: spaceman.Rect,
+    visible: spaceman.Rect,
+) -> Option<spaceman.Rect> needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return .None
+    }
+    let out = abi_rect_zero()
+    let rc = TestNative.test_display_logic(
+        1u8, abi_rect_from(full), abi_rect_from(visible), 0.0, 0u32, mut out,
+    )
+    if rc == 1i32 {
+        return .Some(abi_rect_to(out))
+    }
+    assert rc == 0i32
+    .None
+}
+
+priv fn NativePureParity.all_displays_asleep(
+    has_online: i32,
+    count: i32,
+    asleep_mask: u32,
+) -> bool needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    let args = SmRect { x: has_online, y: count, width: 0i32, height: 0i32 }
+    let out = abi_rect_zero()
+    let rc = TestNative.test_display_logic(
+        2u8, args, abi_rect_zero(), 0.0, asleep_mask, mut out,
+    )
+    assert rc == 0i32 || rc == 1i32
+    rc == 1i32
+}
+
+priv fn NativePureParity.carbon_modifiers(flags: u64) -> u32 needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return 0u32
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(0u8, flags, 0u64, "", mut scratch, mut value) == SM_OK
+        value.to_u32()
+    }
+}
+
+priv fn NativePureParity.flags_changed(was: u32, now: u32) -> (Option<u32>, bool) needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return (.None, false)
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(
+            1u8, was.to_u64(), now.to_u64(), "", mut scratch, mut value,
+        ) == SM_OK
+        let option_down: Option<u32> = if (value & 1u64) != 0u64 {
+            .Some((value >> 32).to_u32())
+        } else {
+            .None
+        }
+        let command_up = (value & 2u64) != 0u64
+        (option_down, command_up)
+    }
+}
+
+priv fn NativePureParity.secure_input_app_name(path: str) -> Option<str> needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return .None
+    }
+    provide { std.mem.Arena } {
+        let buffer: [u8] = std.slice.new<u8>(256u64, 0u8)
+        let written: u64 = 0u64
+        let rc = TestNative.test_input_pure(2u8, 0u64, 0u64, path, mut buffer, mut written)
+        if rc == SM_ERR_NOT_FOUND {
+            return .None
+        }
+        assert rc == SM_OK
+        match try std.bytes.to_str(buffer[0u64..written]) {
+            .Ok(name) => .Some(name)
+            .Err(_) => {
+                assert false
+                .None
+            }
+        }
+    }
+}
+
+test "native displays screen_rect, menu_bar_strip, and displays_asleep match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // screen_rect_converts_visible_frames_excluding_menu_bars_on_side_displays (#357).
+        assert NativePureParity.screen_rect(native_rect(0, 0, 2560, 1410), 1440.0)
+            == native_rect(0, 30, 2560, 1410)
+        assert NativePureParity.screen_rect(native_rect(-1440, -507, 1440, 2530), 1440.0)
+            == native_rect(-1440, -583, 1440, 2530)
+        assert NativePureParity.screen_rect(native_rect(2560, -551, 1440, 2530), 1440.0)
+            == native_rect(2560, -539, 1440, 2530)
+
+        // menu_bar_strips_match_notched_and_standard_displays_and_skip_hidden_bars.
+        assert NativePureParity.menu_bar_strip(
+            native_rect(0, 0, 1728, 1117),
+            native_rect(0, 37, 1728, 1080),
+        ) == .Some(native_rect(0, 0, 1728, 37))
+        assert NativePureParity.menu_bar_strip(
+            native_rect(1728, 0, 2560, 1440),
+            native_rect(1728, 25, 2560, 1415),
+        ) == .Some(native_rect(1728, 0, 2560, 25))
+        assert NativePureParity.menu_bar_strip(
+            native_rect(-1440, 0, 1440, 900),
+            native_rect(-1440, 0, 1440, 900),
+        ) is .None
+
+        // displays_asleep_fails_awake_on_cg_error_and_treats_empty_online_list_as_asleep.
+        assert !NativePureParity.all_displays_asleep(0i32, 0i32, 0xFFFF_FFFFu32)
+        assert NativePureParity.all_displays_asleep(1i32, 0i32, 0u32)
+        assert NativePureParity.all_displays_asleep(1i32, 2i32, 3u32)
+        assert !NativePureParity.all_displays_asleep(1i32, 2i32, 1u32)
+    }
+}
+
+test "native events observer backoff, sweep scheduling, and exit cleanup match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let info: [u64] = std.slice.new<u64>(12u64, 0u64)
+        assert TestNative.test_event_schedule(mut info) == SM_OK
+
+        // failed_observers_back_off_and_cap (500 ms min, doubles, 60 s cap).
+        let retry_min_ns: u64 = 500_000_000u64
+        let retry_max_ns: u64 = 60_000_000_000u64
+        assert info[0u64] == retry_min_ns
+        assert info[1u64] == retry_min_ns * 2u64
+        assert info[2u64] == retry_max_ns
+
+        // sweeps_do_not_retry_failed_observers_before_their_backoff.
+        assert info[3u64] == 1u64
+        assert info[4u64] == 3u64
+        assert info[6u64] > info[5u64]
+        assert info[7u64] == 3u64
+        assert info[8u64] == (1u64 | (2u64 << 8) | (2u64 << 16))
+
+        // exited_applications_release_observers_and_forget_failures.
+        assert info[9u64] == 1u64
+        assert info[10u64] == 1u64
+        assert info[11u64] == 1u64
+    }
+}
+
+test "native keys carbon_modifiers and flags_changed match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let cg_alpha_shift: u64 = 0x0001_0000u64
+        let cg_shift: u64 = 0x0002_0000u64
+        let cg_alternate: u64 = 0x0008_0000u64
+
+        // event_flags_become_carbon_modifiers.
+        assert NativePureParity.carbon_modifiers(cg_alternate | cg_shift)
+            == (spaceman.OPTION_KEY | spaceman.SHIFT_KEY)
+        assert NativePureParity.carbon_modifiers(cg_alternate | cg_alpha_shift)
+            == spaceman.OPTION_KEY
+
+        // only_the_change_that_presses_option_reports_it.
+        assert NativePureParity.flags_changed(0u32, spaceman.OPTION_KEY)
+            == (.Some(spaceman.OPTION_KEY), false)
+        assert NativePureParity.flags_changed(
+            spaceman.OPTION_KEY, spaceman.OPTION_KEY | spaceman.SHIFT_KEY,
+        ) == (.None, false)
+        assert NativePureParity.flags_changed(spaceman.OPTION_KEY, 0u32) == (.None, false)
+        assert NativePureParity.flags_changed(0u32, spaceman.CONTROL_KEY) == (.None, false)
+        assert NativePureParity.flags_changed(
+            spaceman.CONTROL_KEY, spaceman.CONTROL_KEY | spaceman.OPTION_KEY,
+        ) == (.Some(spaceman.CONTROL_KEY | spaceman.OPTION_KEY), false)
+
+        // only_the_change_that_lets_command_go_reports_it.
+        assert NativePureParity.flags_changed(0u32, spaceman.COMMAND_KEY) == (.None, false)
+        assert NativePureParity.flags_changed(
+            spaceman.COMMAND_KEY, spaceman.COMMAND_KEY | spaceman.SHIFT_KEY,
+        ) == (.None, false)
+        assert NativePureParity.flags_changed(
+            spaceman.COMMAND_KEY | spaceman.SHIFT_KEY, spaceman.SHIFT_KEY,
+        ) == (.None, true)
+        assert NativePureParity.flags_changed(spaceman.COMMAND_KEY, spaceman.OPTION_KEY)
+            == (.Some(spaceman.OPTION_KEY), true)
+    }
+}
+
+test "native secure_input app_name matches oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        // app_name_is_the_outermost_bundle.
+        assert NativePureParity.secure_input_app_name(
+            "/Applications/1Password.app/Contents/MacOS/1Password",
+        ) == .Some("1Password")
+        assert NativePureParity.secure_input_app_name(
+            "/Applications/Google Chrome.app/Contents/Frameworks/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+        ) == .Some("Google Chrome")
+        assert NativePureParity.secure_input_app_name(
+            "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow",
+        ) == .Some("loginwindow")
+
+        // app_name_falls_back_to_the_executable.
+        assert NativePureParity.secure_input_app_name("/usr/bin/sudo") == .Some("sudo")
+        assert NativePureParity.secure_input_app_name("/") is .None
+    }
+}
+
+@derive(Copy)
+priv struct GuideWindowCase {
+    priv pid: i32
+    priv layer: i32
+    priv alpha: f64
+    priv frame: spaceman.Rect
+    priv flags: u8
+}
+
+priv fn NativePureParity.analyze_guide_windows(
+    windows: [GuideWindowCase],
+    self_pid: i32,
+) -> i32 needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return 0i32
+    }
+    let payload = Vec.with_capacity_u8(12u64 + windows.len() * 49u64)
+    wire_write_i32(mut payload, self_pid)
+    wire_write_i32(mut payload, 8i32)
+    wire_write_u32(mut payload, windows.len().to_u32())
+    for window in windows {
+        wire_write_i32(mut payload, window.pid)
+        wire_write_i32(mut payload, window.layer)
+        wire_write_f64(mut payload, window.alpha)
+        wire_write_f64(mut payload, window.frame.x.to_f64())
+        wire_write_f64(mut payload, window.frame.y.to_f64())
+        wire_write_f64(mut payload, window.frame.width.to_f64())
+        wire_write_f64(mut payload, window.frame.height.to_f64())
+        wire_write_u8(mut payload, window.flags)
+    }
+    TestNative.test_guide_analyze_windows(payload)
+}
+
+priv fn NativePureParity.strip_option_flag(flags: u64) -> u64 needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return 0u64
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(3u8, flags, 0u64, "", mut scratch, mut value) == SM_OK
+        value
+    }
+}
+
+test "native permission guide analyze_windows matches oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let settings_flag: u8 = 1u8
+        let prompt_flag: u8 = 2u8
+        let main_frame = native_rect(300, 100, 720, 620)
+        let sheet_frame = native_rect(430, 200, 460, 360)
+        let main_window = GuideWindowCase {
+            pid: 500i32, layer: 0i32, alpha: 1.0, frame: main_frame, flags: settings_flag,
+        }
+        let layer0_sheet = GuideWindowCase {
+            pid: 500i32, layer: 0i32, alpha: 1.0, frame: sheet_frame, flags: settings_flag,
+        }
+        let modal_sheet = GuideWindowCase {
+            pid: 500i32, layer: 8i32, alpha: 1.0, frame: sheet_frame, flags: settings_flag,
+        }
+        let tiny_helper = GuideWindowCase {
+            pid: 500i32, layer: 0i32, alpha: 1.0,
+            frame: native_rect(310, 110, 24, 24), flags: settings_flag,
+        }
+        let invisible_helper = GuideWindowCase {
+            pid: 500i32, layer: 0i32, alpha: 0.0, frame: sheet_frame, flags: settings_flag,
+        }
+        let security_prompt = GuideWindowCase {
+            pid: 700i32, layer: 8i32, alpha: 1.0, frame: sheet_frame, flags: prompt_flag,
+        }
+        let xpc_sheet = GuideWindowCase {
+            pid: 801i32, layer: 0i32, alpha: 1.0, frame: sheet_frame, flags: 0u8,
+        }
+        let own_panel = GuideWindowCase {
+            pid: 999i32, layer: 3i32, alpha: 1.0,
+            frame: native_rect(300, 40, 658, 52), flags: 0u8,
+        }
+        let other_monitor = GuideWindowCase {
+            pid: 802i32, layer: 0i32, alpha: 1.0,
+            frame: native_rect(2000, 100, 900, 700), flags: 0u8,
+        }
+        let app_behind = GuideWindowCase {
+            pid: 803i32, layer: 0i32, alpha: 1.0, frame: main_frame, flags: 0u8,
+        }
+
+        // Bit 0 = has_settings_frame, bit 1 = has_blocking_sheet_or_prompt.
+        assert NativePureParity.analyze_guide_windows([main_window], 999i32) == 1i32
+        assert NativePureParity.analyze_guide_windows([layer0_sheet, main_window], 999i32) == 3i32
+        assert NativePureParity.analyze_guide_windows([modal_sheet, main_window], 999i32) == 3i32
+        assert NativePureParity.analyze_guide_windows(
+            [tiny_helper, invisible_helper, main_window], 999i32,
+        ) == 1i32
+        assert NativePureParity.analyze_guide_windows([security_prompt, main_window], 999i32) == 3i32
+        assert NativePureParity.analyze_guide_windows([xpc_sheet, main_window], 999i32) == 3i32
+        assert NativePureParity.analyze_guide_windows(
+            [own_panel, other_monitor, main_window, app_behind], 999i32,
+        ) == 1i32
+        let empty = Vec.with_capacity_u8(0u64)
+        assert TestNative.test_guide_analyze_windows(empty) == SM_ERR_INVALID
+    }
+}
+
+test "native option_click strip_option_flag matches oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let cg_shift: u64 = 0x0002_0000u64
+        let cg_control: u64 = 0x0004_0000u64
+        let cg_alternate: u64 = 0x0008_0000u64
+        let cg_command: u64 = 0x0010_0000u64
+
+        assert (NativePureParity.strip_option_flag(cg_alternate) & cg_alternate) == 0u64
+        let stripped_command = NativePureParity.strip_option_flag(cg_alternate | cg_command)
+        assert stripped_command == cg_command
+        let all = cg_alternate | cg_command | cg_shift | cg_control
+        assert NativePureParity.strip_option_flag(all) == (cg_command | cg_shift | cg_control)
+    }
+}
+
+test "native swipes tap_masks and scroll_event_from_cg match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let masks: [u64] = std.slice.new<u64>(4u64, 0u64)
+        let modes: [u8; 2] = [0u8, 1u8]
+        for suppress in modes {
+            assert TestNative.test_swipe_tap_masks(suppress, mut masks) == SM_OK
+            let listen = masks[0u64]
+            let filter = masks[1u64]
+            let gesture = masks[2u64]
+            let scroll = masks[3u64]
+            assert (listen & gesture) != 0u64
+            assert (listen & scroll) == 0u64
+            let expected_filter = if suppress == 1u8 { scroll } else { 0u64 }
+            assert filter == expected_filter
+        }
+
+        let meta: [u32] = std.slice.new<u32>(4u64, 0u32)
+        let delta_x: f64 = 0.0
+        let delta_y: f64 = 0.0
+        // Pixel scroll: wheel1=10 (dy), wheel2=-24 (dx), phase=Changed (2), momentum=Begin (1).
+        assert TestNative.test_scroll_event_from_cg(
+            1u8, 10i32, -24i32, 2i64, 1i64, mut meta, mut delta_x, mut delta_y,
+        ) == SM_OK
+        assert meta[0u64] == 1u32
+        assert meta[1u64] == 2u32
+        assert meta[2u64] == 1u32
+        assert meta[3u64] == 1u32
+        assert delta_x == -24.0
+        assert delta_y == 10.0
+
+        // Discrete line scroll is not continuous.
+        assert TestNative.test_scroll_event_from_cg(
+            0u8, -3i32, 0i32, 0i64, 0i64, mut meta, mut delta_x, mut delta_y,
+        ) == SM_OK
+        assert meta[0u64] == 0u32
+    }
+}
+
+test "native observe sanitize_ax_token, diag log, is_settable, and title probe match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let buffer: [u8] = std.slice.new<u8>(256u64, 0u8)
+        let info: [u32] = std.slice.new<u32>(5u64, 0u32)
+
+        assert TestNative.test_observe_pure(
+            0u8, "AXUnknown\nInjected\rLine", mut buffer, mut info,
+        ) == SM_OK
+        let written = info[0u64].to_u64()
+        let cleaned = match try std.bytes.to_str(buffer[0u64..written]) {
+            .Ok(text) => text
+            .Err(_) => ""
+        }
+        assert cleaned == "AXUnknown Injected Line"
+
+        let long_input: [u8] = std.slice.new<u8>(120u64, 65u8)
+        assert TestNative.test_observe_pure(0u8, long_input, mut buffer, mut info) == SM_OK
+        assert info[0u64] == info[1u64]
+        assert info[1u64] == 64u32
+
+        // Isolated diagnostic log: first, restarted, fill, and overflow insert; dups do not.
+        assert TestNative.test_observe_pure(1u8, "", mut buffer, mut info) == SM_OK
+        let capacity = info[0u64]
+        assert capacity == 256u32
+        assert info[1u64] == ((1u32 << 0) | (1u32 << 2) | (1u32 << 3) | (1u32 << 5))
+        assert info[2u64] == capacity
+        assert info[3u64] == capacity
+        assert info[4u64] == 1u32
+
+        // is_settable short-circuits both AXPosition and AXSize after batch CannotComplete.
+        assert TestNative.test_observe_pure(2u8, "", mut buffer, mut info) == SM_OK
+        assert info[0u64] == 3u32
+
+        // Rule-probe AXTitle mapping: all 6 cases match oracle.
+        assert TestNative.test_observe_pure(3u8, "", mut buffer, mut info) == SM_OK
+        assert info[0u64] == 0x3Fu32
+    }
+}
+
+test "native login_item action mapping matches oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let act_noop = 0i32
+        let act_register = 1i32
+        let act_unregister = 2i32
+        let act_open_settings = 3i32
+
+        assert TestNative.test_login_action(SM_LOGIN_OP_TOGGLE, SM_LOGIN_DISABLED) == act_register
+        assert TestNative.test_login_action(SM_LOGIN_OP_TOGGLE, SM_LOGIN_ENABLED) == act_unregister
+        assert TestNative.test_login_action(SM_LOGIN_OP_TOGGLE, SM_LOGIN_REQUIRES_APPROVAL)
+            == act_open_settings
+
+        assert TestNative.test_login_action(SM_LOGIN_OP_ENABLE, SM_LOGIN_DISABLED) == act_register
+        assert TestNative.test_login_action(SM_LOGIN_OP_DISABLE, SM_LOGIN_DISABLED) == act_noop
+        assert TestNative.test_login_action(SM_LOGIN_OP_ENABLE, SM_LOGIN_ENABLED) == act_noop
+        assert TestNative.test_login_action(SM_LOGIN_OP_DISABLE, SM_LOGIN_ENABLED) == act_unregister
+        assert TestNative.test_login_action(SM_LOGIN_OP_ENABLE, SM_LOGIN_REQUIRES_APPROVAL)
+            == act_noop
+        assert TestNative.test_login_action(SM_LOGIN_OP_DISABLE, SM_LOGIN_REQUIRES_APPROVAL)
+            == act_unregister
+
+        assert TestNative.test_login_action(99u8, SM_LOGIN_DISABLED) == SM_ERR_INVALID
+        assert TestNative.test_login_action(SM_LOGIN_OP_TOGGLE, 99i32) == SM_ERR_INVALID
+    }
+}
+
+test "native HUD and window-overlay shadow caches match direct CoreGraphics shadows" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let info: [u32] = std.slice.new<u32>(4u64, 0u32)
+        let small: [u32] = std.slice.new<u32>(3u64, 0u32)
+
+        // Covers narrow direct-cached pills (< 140 pt), exact 2*cap boundary (140 pt),
+        // and stitched 3-slice widths at both 1x and 2x.
+        let hud_cases: [(u32, u32)] = [
+            (1u32, 44u32),
+            (1u32, 140u32),
+            (1u32, 260u32),
+            (2u32, 2u32),
+            (2u32, 80u32),
+            (2u32, 139u32),
+            (2u32, 140u32),
+            (2u32, 141u32),
+            (2u32, 260u32),
+            (2u32, 600u32),
+        ]
+        for (scale, width) in hud_cases {
+            assert TestNative.test_hud_shadow_cache(scale, width, mut info) == SM_OK
+            assert info[0u64] == 0u32
+            assert info[1u64] == 0u32
+            assert info[2u64] == 1u32
+            assert info[3u64] == 1u32
+        }
+        assert TestNative.test_hud_shadow_cache(0u32, 260u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_hud_shadow_cache(5u32, 260u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_hud_shadow_cache(2u32, 0u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_hud_shadow_cache(2u32, 1025u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_hud_shadow_cache(2u32, 260u32, mut small) == SM_ERR_INVALID
+
+        let wo_cases: [(u32, u32, u32)] = [
+            (1u32, 240u32, 120u32),
+            (2u32, 320u32, 180u32),
+            (2u32, 160u32, 96u32),
+        ]
+        for (scale, width, height) in wo_cases {
+            assert TestNative.test_wo_shadow_cache(scale, width, height, mut info) == SM_OK
+            assert info[0u64] == 0u32
+            assert info[1u64] == 0u32
+            assert info[2u64] == 1u32
+            assert info[3u64] == 0x7fu32
+        }
+        assert TestNative.test_wo_shadow_cache(0u32, 200u32, 100u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_wo_shadow_cache(5u32, 200u32, 100u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_wo_shadow_cache(2u32, 0u32, 100u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_wo_shadow_cache(2u32, 200u32, 0u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_wo_shadow_cache(2u32, 1025u32, 100u32, mut info) == SM_ERR_INVALID
+        assert TestNative.test_wo_shadow_cache(2u32, 200u32, 100u32, mut small) == SM_ERR_INVALID
+    }
+}
+
+test "is_stamped_release_channel allows only beta, stable, and dev" {
+    for channel in ["beta", "stable", "dev"] {
+        assert is_stamped_release_channel(channel)
+    }
+    for bad_channel in ["", "nightly", "BETA", "check"] {
+        assert !is_stamped_release_channel(bad_channel)
+    }
+}

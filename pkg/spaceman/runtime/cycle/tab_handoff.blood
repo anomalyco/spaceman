@@ -1,0 +1,392 @@
+/// A native-tab switch caught mid-handoff under a route-every-window rule (#706).
+///
+/// Routing runs before any display is reconciled, so a rule that routes every new window decides on
+/// one snapshot. An incoming native tab can show up at its tile's frame while the outgoing tab is
+/// still listed, or before focus reaches it. That snapshot can't prove a replacement yet, and
+/// routing it would send the tab to the rule's workspace and retire its tile. Such a window is held
+/// instead, its app left unreconciled, for a bounded settle; a window still unexplained after that
+/// is routed as new.
+namespace spaceman.runtime
+
+/// How long an incoming tab at its tile's frame may wait for evidence of a replacement (seconds).
+priv const TAB_HANDOFF_SETTLE_SECS: u64 = 1
+
+/// Per-cycle record of exact windows held mid-handoff so `tab_handoffs` retains only windows that
+/// actually entered a hold this cycle.
+@derive(Eq, Show)
+priv struct HandoffHolds {
+    priv windows: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv recheck: Option<std.time.Instant>
+}
+
+priv fn handoff_holds_default() -> HandoffHolds {
+    HandoffHolds { windows: std.BTreeSet.new(), recheck: .None }
+}
+
+priv fn handoff_holds_record(
+    mut holds: HandoffHolds,
+    window: spaceman.PhysicalWindowId,
+    deadline: std.time.Instant,
+) -> FrozenWindowAffinity {
+    let _ = holds.windows.insert(window)
+    holds.recheck = spaceman.instant_optional_min(holds.recheck, .Some(deadline))
+    .Ignored
+}
+
+priv fn HandoffHolds.begin_hold(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+) -> Option<std.time.Instant> needs { Backend } {
+    let now = Backend.now()
+    let since = match runtime.tab_handoffs.get_cloned(window) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log("hold $window: a native tab mid-handoff at workspace $workspace's tile")
+            runtime.tab_handoffs.insert(window, now)
+            now
+        }
+    }
+    let deadline = spaceman.instant_add(since, spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+    if spaceman.instant_lt(now, deadline) {
+        .Some(deadline)
+    } else {
+        .None
+    }
+}
+
+/// Whether `window` was held mid-handoff and its settle window has now expired, so a frame-matched
+/// single-slot replacement can proceed even if `AXFocusedWindow` stayed lagged (#718/#763).
+priv fn tab_handoff_settled(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend } {
+    let .Some(since) = runtime.tab_handoffs.get_cloned(window) else {
+        return false
+    }
+    let deadline = spaceman.instant_add(since, spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+    spaceman.instant_ge(Backend.now(), deadline)
+}
+
+/// When `window`, unbound and at the frame of one of its app's tiles on the visible workspace it
+/// opened over, is held mid-handoff: the deadline its hold ends.
+priv fn hold_tab_handoff(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.ObservedWindow,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) -> Option<std.time.Instant> needs { Backend } {
+    if !has_positive_tab_evidence(mut runtime, window.id, focused) {
+        return .None
+    }
+    let (workspace, output) = for resolved in visible {
+        if resolved.screen.contains_center(window.frame) {
+            break (resolved.workspace, resolved.output)
+        }
+    } else {
+        return .None
+    }
+    let settings = layout_settings(runtime, output)
+    let pending = runtime.workspaces
+        .engine(workspace)
+        .native_tab_handoff_pending(settings, window, windows)
+    if !pending {
+        return .None
+    }
+    HandoffHolds.begin_hold(mut runtime, window.id, workspace)
+}
+
+/// Holds an unbound window of a non-routed app when it sits at one of its app's tiles mid-handoff
+/// (#763): either focus has not yet reached `window`, or the outgoing tile's window is already
+/// omitted/ordered out. Does not delay a genuinely new focused window opened on top of an
+/// on-screen sibling tile.
+priv fn hold_non_routed_tab_handoff(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.ObservedWindow,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+    mut onscreen: CachedServerFrames,
+) -> Option<std.time.Instant> needs { Backend } {
+    let (workspace, output) = for resolved in visible {
+        if resolved.screen.contains_center(window.frame) {
+            break (resolved.workspace, resolved.output)
+        }
+    } else {
+        return .None
+    }
+    let settings = layout_settings(runtime, output)
+    let .Some(outgoing) = runtime.workspaces
+        .engine(workspace)
+        .native_tab_handoff_target(settings, window, windows)
+    else {
+        return .None
+    }
+    let outgoing_listed = windows.any { other => other.id == outgoing }
+    if outgoing_listed {
+        // While the outgoing window is still on screen in WindowServer, another window at the same
+        // frame is a newly opened sibling, not an ordered-out native tab mid-handoff.
+        let outgoing_on_screen = omission_cached_onscreen_contains(mut onscreen, outgoing.window_id)
+        if outgoing_on_screen != .Some(false) {
+            return .None
+        }
+    } else if focused == .Some(window.id) {
+        // Focus is already on the incoming tab and the outgoing tab is gone: reconciliation can
+        // replace the slot immediately without waiting.
+        return .None
+    }
+    HandoffHolds.begin_hold(mut runtime, window.id, workspace)
+}
+
+/// Before `app`'s window affinities freeze: the app's own "Move Tab to New Window" (#756).
+///
+/// An AppKit tab group moves the detached tab's own window out, still keyed, and shows its next
+/// tab's window in place. That window is held as a handoff at the tile's frame, but the outgoing
+/// window never leaves the list. Once the settle runs out with the tile's window still listed there
+/// and focused, the held window is the group: it takes over the tile, and the window that left it
+/// is the new one, returned with its route's workspace. A genuinely new window there takes focus,
+/// so it still routes as new.
+priv fn claim_app_detached_tab(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> needs { Backend } {
+    let .Some(focused_id) = focused else {
+        return .None
+    }
+    let source_index = for index in 0..windows.len() {
+        if windows[index].id == focused_id {
+            break index
+        }
+    } else {
+        return .None
+    }
+    let source_id = windows[source_index].id
+    let source_frame = windows[source_index].frame
+    let .Some(owner) = runtime.workspaces.workspace_of(source_id) else {
+        return .None
+    }
+    let output = for resolved in visible {
+        if resolved.workspace == owner && resolved.screen.contains_center(source_frame) {
+            break resolved.output
+        }
+    } else {
+        return .None
+    }
+    if !runtime.config.routes_every_window(app.bundle_id, windows[source_index]) {
+        return .None
+    }
+    let .Some(target) = runtime.config.patch(app.bundle_id, windows[source_index]).home else {
+        return .None
+    }
+    if target == owner {
+        return .None
+    }
+    let settings = layout_settings(runtime, output)
+    let now = Backend.now()
+    let settle = spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS)
+    let remaining = for window in windows {
+        if window.id == source_id {
+            continue
+        }
+        let settled = match runtime.tab_handoffs.get_cloned(window.id) {
+            .Some(since) => spaceman.instant_ge(now, spaceman.instant_add(since, settle))
+            .None => false
+        }
+        if settled
+            && runtime.workspaces.residency(window.id).is_none()
+            && window.frame.approximately_equals(source_frame, settings.frame_tolerance)
+            && runtime.workspaces
+                .engine(owner)
+                .native_tab_handoff_pending(settings, window, windows)
+        {
+            break window.id
+        }
+    } else {
+        return .None
+    }
+    if !hand_slot_to(mut runtime, source_id, remaining) {
+        return .None
+    }
+    let _ = runtime.tab_handoffs.remove(remaining)
+    Backend.log(
+        "app detached $source_id from its tab group: $remaining keeps workspace $owner's tile; routing it to workspace $target",
+    )
+    .Some((source_id, target))
+}
+
+/// Whether `window` is a previously tiled window waiting to return from native fullscreen (#884),
+/// a macOS Desktop Space round trip (#826), or a Cmd+M/Cmd+H set-aside (#668).
+priv fn is_released_tile(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    fullscreen_home(runtime, window).is_some()
+        || departed_spaces_contains_window(runtime.space_transition.departed_layouts, window)
+        || runtime.released_set_aside_tiles.contains(window)
+}
+
+/// Whether an unowned window should default to floating under `settings.float_new_windows`. Sits
+/// strictly below explicit `[[rules]]`, recalled relaunch placements, setup tour targets, saved
+/// Desktop Space round trips (#826), released set-aside tiles (#668), and native fullscreen returns
+/// (#884).
+priv fn should_default_float(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    rule_management: Option<spaceman.Management>,
+    flags: DefaultFloatFlags,
+) -> bool {
+    runtime.config.float_new_windows()
+        && runtime.workspaces.residency(window).is_none()
+        && rule_management.is_none()
+        && !flags.already_floating
+        && !flags.has_recall
+        && arranged_target(runtime, window).is_none()
+        && !is_released_tile(runtime, window)
+}
+
+/// Gives an already-tiled app's native-tab switches a chance to replace or reserve a slot before
+/// `settings.float_new_windows` floats an unbound window (#905).
+priv fn defer_default_float_for_tab(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    window: spaceman.ObservedWindow,
+    route_home: Option<spaceman.WorkspaceId>,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+    mut onscreen: CachedServerFrames,
+    mut holds: HandoffHolds,
+    mut deferred: std.BTreeSet<spaceman.PhysicalWindowId>,
+) -> Option<FrozenWindowAffinity> needs { Backend } {
+    let routes_all =
+        route_home.is_some() && runtime.config.routes_every_window(app.bundle_id, window)
+    if routes_all {
+        if runtime_replaces_native_tab(mut runtime, app.bundle_id, window, focused, windows, visible)
+        {
+            return .Some(.CurrentDisplay)
+        }
+        if hold_tab_handoff(mut runtime, window, focused, windows, visible) is .Some(deadline) {
+            return .Some(handoff_holds_record(mut holds, window.id, deadline))
+        }
+        return .None
+    }
+    let display_workspace: Option<spaceman.WorkspaceId> = for resolved in visible {
+        if resolved.screen.contains_center(window.frame) {
+            break .Some(resolved.workspace)
+        }
+    } else {
+        .None
+    }
+    if display_workspace is .Some(workspace) {
+        let has_missing_or_unresolved = for slot in runtime.workspaces.engine(workspace).slots() {
+            if slot.identity_window().app == app.id {
+                let missing = match slot.bound_window() {
+                    .Some(bound) => !(windows.any { observed => observed.id == bound })
+                    .None => true
+                }
+                if missing {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if has_missing_or_unresolved {
+            let _ = deferred.insert(window.id)
+            return .Some(.CurrentDisplay)
+        }
+    }
+    let .Some(deadline) = hold_non_routed_tab_handoff(
+        mut runtime,
+        window,
+        focused,
+        windows,
+        visible,
+        mut onscreen,
+    ) else {
+        return .None
+    }
+    .Some(handoff_holds_record(mut holds, window.id, deadline))
+}
+
+/// Turns any `deferred_default_floats` candidate that reconciliation emitted as a brand-new
+/// `WindowInserted` (neither replacing a slot nor reserved as `Unresolved`) into a manual float
+/// before layout writes run (#905).
+priv fn float_inserted_deferred(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    decisions: [spaceman.Decision],
+    deferred: std.BTreeSet<spaceman.PhysicalWindowId>,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> std.BTreeSet<spaceman.PhysicalWindowId> needs { Backend } {
+    let floated = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for decision in decisions {
+        match decision {
+            .WindowRemoved { window, .. } => {
+                let in_server = match server_frames {
+                    .Some(frames) => frames.contains(window.window_id)
+                    .None => false
+                }
+                if !park_table_contains(runtime.parked, window)
+                    && !runtime.released_set_aside_tiles.contains(window)
+                    && in_server
+                    && Backend.confirms_set_aside(window)
+                {
+                    let _ = runtime.released_set_aside_tiles.insert(window)
+                }
+            }
+            .WindowInserted { window, .. } if deferred.contains(window) => {
+                forget_window(mut runtime, workspace, window)
+                runtime.workspaces.float(window, workspace, .Manual)
+                note_placement(mut runtime, window, .Active, workspace)
+                Backend.log("adopt deferred floating $window -> workspace $workspace")
+                let _ = floated.insert(window)
+            }
+            _ => {}
+        }
+    }
+    floated
+}
+
+priv fn runtime_replaces_native_tab(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) -> bool needs { Backend } {
+    if !has_positive_tab_evidence(mut runtime, window.id, focused) {
+        return false
+    }
+    if focused != .Some(window.id) && !tab_handoff_settled(runtime, window.id) {
+        return false
+    }
+    let (workspace, output, screen) = for resolved in visible {
+        if resolved.screen.contains_center(window.frame) {
+            break (resolved.workspace, resolved.output, resolved.screen)
+        }
+    } else {
+        return false
+    }
+    // The app's windows that workspace's reconciliation would see as new. It never sees an ignored
+    // window, so an ignored one left open on this display must not make the incoming tab look
+    // ambiguous (#598).
+    let unbound: Vec<spaceman.PhysicalWindowId> = []
+    for other in windows {
+        if screen.contains_center(other.frame)
+            && runtime.workspaces.workspace_of_any(other.id).is_none()
+            && !runtime.config.patch(bundle_id, other).is_ignored()
+        {
+            unbound.push(other.id)
+        }
+    }
+    let settings = layout_settings(runtime, output)
+    runtime.workspaces
+        .engine(workspace)
+        .replaces_native_tab(settings, windows, unbound.view_of(), focused)
+}

@@ -1,0 +1,296 @@
+/// Space around and between tiles: `[settings.gaps]`, `single_window_max_width`, and
+/// `single_window_max_height`.
+///
+/// The usable rect is the output less its outer padding. The layout tree partitions the canvas,
+/// which is the usable rect grown by half the inner gap on every side. Every tile is then inset
+/// by that same half gap so neighbors sit exactly `inner` apart and outer tiles meet `usable`.
+namespace spaceman
+
+pub const SPACING_INNER_MAX: i32 = 48
+pub const SPACING_EDGE_MAX: i32 = 128
+pub const SPACING_OUTER_KEY: str = "gaps.outer"
+pub const SPACING_MIN_USABLE_WIDTH: i32 = 320
+pub const SPACING_MIN_USABLE_HEIGHT: i32 = 240
+pub const SPACING_MAX_WIDTH_LIMIT: i32 = 16_384
+pub const SPACING_MIN_SINGLE: i32 = 320
+
+@derive(Copy, Eq, Show)
+pub struct Spacing {
+    pub inner: i32 = 0
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+    pub right: i32 = 0
+    /// Centered width cap for a lone tile; `0` is off.
+    pub single_window_max_width: i32 = 0
+    /// Centered height cap for a lone tile; `0` is off.
+    pub single_window_max_height: i32 = 0
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Spacing.Key {
+    Inner
+    Top
+    Bottom
+    Left
+    Right
+    SingleWindowMaxWidth
+    SingleWindowMaxHeight
+}
+
+@derive(Eq)
+pub struct Spacing.Error {
+    pub message: str
+}
+
+impl std.Show for Spacing.Error {
+    fn show(error: Spacing.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+pub const SPACING_KEYS: [Spacing.Key; 7] = [
+    .Inner,
+    .Top,
+    .Bottom,
+    .Left,
+    .Right,
+    .SingleWindowMaxWidth,
+    .SingleWindowMaxHeight,
+]
+
+pub const SPACING_EDGE_KEYS: [Spacing.Key; 4] = [
+    .Top,
+    .Bottom,
+    .Left,
+    .Right,
+]
+
+impl std.Default for Spacing {
+    fn default() -> Spacing { Spacing {} }
+}
+
+pub fn Spacing.none() -> Spacing { Spacing {} }
+
+pub fn Spacing.Key.path(key: Spacing.Key) -> str {
+    match key {
+        .Inner => "gaps.inner"
+        .Top => "gaps.top"
+        .Bottom => "gaps.bottom"
+        .Left => "gaps.left"
+        .Right => "gaps.right"
+        .SingleWindowMaxWidth => "single_window_max_width"
+        .SingleWindowMaxHeight => "single_window_max_height"
+    }
+}
+
+pub fn Spacing.Key.gap_name(key: Spacing.Key) -> Option<str> {
+    match key {
+        .Inner => .Some("inner")
+        .Top => .Some("top")
+        .Bottom => .Some("bottom")
+        .Left => .Some("left")
+        .Right => .Some("right")
+        .SingleWindowMaxWidth | .SingleWindowMaxHeight => .None
+    }
+}
+
+pub fn Spacing.Key.is_edge(key: Spacing.Key) -> bool {
+    key is .Top | .Bottom | .Left | .Right
+}
+
+/// Value when `config.toml` omits the key: `outer`, if set, at a screen edge.
+pub fn Spacing.Key.fallback(key: Spacing.Key, outer: Option<i32>) -> i32 {
+    match outer {
+        .Some(value) if key.is_edge() => value
+        .Some(_) | .None => 0
+    }
+}
+
+/// Whether `value` needs its key written in `config.toml`.
+pub fn Spacing.Key.is_written(key: Spacing.Key, value: i32, outer: Option<i32>) -> bool {
+    value != 0 || (outer.is_some() && key.is_edge())
+}
+
+pub fn Spacing.Key.parse(raw: str) -> Option<Spacing.Key> {
+    let trimmed = std.text.strip_prefix(raw, "settings.") ?? raw.clone()
+    for key in SPACING_KEYS {
+        if key.path() == trimmed {
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+pub fn Spacing.Key.get(key: Spacing.Key, spacing: Spacing) -> i32 {
+    match key {
+        .Inner => spacing.inner
+        .Top => spacing.top
+        .Bottom => spacing.bottom
+        .Left => spacing.left
+        .Right => spacing.right
+        .SingleWindowMaxWidth => spacing.single_window_max_width
+        .SingleWindowMaxHeight => spacing.single_window_max_height
+    }
+}
+
+pub fn Spacing.Key.set(key: Spacing.Key, mut spacing: Spacing, value: i32) {
+    match key {
+        .Inner => spacing.inner = value
+        .Top => spacing.top = value
+        .Bottom => spacing.bottom = value
+        .Left => spacing.left = value
+        .Right => spacing.right = value
+        .SingleWindowMaxWidth => spacing.single_window_max_width = value
+        .SingleWindowMaxHeight => spacing.single_window_max_height = value
+    }
+}
+
+priv fn check_spacing_points(key: str, value: i64, max: i32) -> i32 fails { Spacing.Error } {
+    if value >= 0 && value <= max.to_i64() {
+        value.to_i32()
+    } else {
+        fail Spacing.Error {
+            message: "settings.$key must be between 0 and $max px, got $value"
+        }
+    }
+}
+
+pub fn Spacing.Key.check(key: Spacing.Key, value: i64) -> i32 fails { Spacing.Error } {
+    let path = key.path()
+    match key {
+        .Inner => check_spacing_points(path, value, SPACING_INNER_MAX)?
+        .Top | .Bottom | .Left | .Right => check_spacing_points(path, value, SPACING_EDGE_MAX)?
+        .SingleWindowMaxWidth | .SingleWindowMaxHeight => {
+            if value == 0 || (value >= SPACING_MIN_SINGLE.to_i64() && value <= SPACING_MAX_WIDTH_LIMIT.to_i64()) {
+                value.to_i32()
+            } else {
+                fail Spacing.Error {
+                    message: "settings.$path must be 0 (off) or between $SPACING_MIN_SINGLE and $SPACING_MAX_WIDTH_LIMIT px, got $value"
+                }
+            }
+        }
+    }
+}
+
+pub fn Spacing.check_outer(value: i64) -> i32 fails { Spacing.Error } {
+    check_spacing_points(SPACING_OUTER_KEY, value, SPACING_EDGE_MAX)?
+}
+
+pub fn Spacing.is_none(spacing: Spacing) -> bool {
+    spacing.inner == 0
+        && spacing.top == 0
+        && spacing.bottom == 0
+        && spacing.left == 0
+        && spacing.right == 0
+        && spacing.single_window_max_width == 0
+        && spacing.single_window_max_height == 0
+}
+
+pub fn Spacing.with_edges(spacing: Spacing, padding: i32) -> Spacing {
+    Spacing {
+        top: padding
+        bottom: padding
+        left: padding
+        right: padding
+        ..spacing
+    }
+}
+
+pub fn Spacing.uniform_edges(spacing: Spacing) -> Option<i32> {
+    if spacing.top == spacing.bottom && spacing.top == spacing.left && spacing.top == spacing.right {
+        .Some(spacing.top)
+    } else {
+        .None
+    }
+}
+
+priv fn Spacing.halves(spacing: Spacing) -> (i32, i32) {
+    let inner = if spacing.inner > 0 { spacing.inner } else { 0 }
+    (inner - inner / 2, inner / 2)
+}
+
+priv fn cap_span(start: i32, length: i32, max: i32) -> (i32, i32) {
+    if max <= 0 || max >= length {
+        (start, length)
+    } else {
+        (start + (length - max) / 2, max)
+    }
+}
+
+priv fn inset_span(start: i32, length: i32, raw_lead: i32, raw_trail: i32, minimum: i32) -> (i32, i32) {
+    let lead = std.num.max(raw_lead, 0)
+    let trail = std.num.max(raw_trail, 0)
+    let room = std.num.max(length - minimum, 0)
+    let total = lead + trail
+    if total == 0 || room == 0 {
+        return (start, length)
+    }
+    let (used_lead, used_trail) = if total <= room {
+        (lead, trail)
+    } else {
+        let scaled = (lead.to_i64() * room.to_i64() / total.to_i64()).to_i32()
+        (scaled, room - scaled)
+    }
+    (start + used_lead, length - used_lead - used_trail)
+}
+
+/// `output` less outer padding. Padding shrinks proportionally before dropping below the minimum
+/// usable rect; an output already smaller keeps its whole size.
+pub fn Spacing.usable(spacing: Spacing, output: Rect) -> Rect {
+    let (x, width) = inset_span(output.x, output.width, spacing.left, spacing.right, SPACING_MIN_USABLE_WIDTH)
+    let (y, height) = inset_span(output.y, output.height, spacing.top, spacing.bottom, SPACING_MIN_USABLE_HEIGHT)
+    Rect { x, y, width, height }
+}
+
+/// `usable` grown by half the inner gap on every side for the layout tree to partition.
+pub fn Spacing.canvas(spacing: Spacing, usable: Rect) -> Rect {
+    let (lead, trail) = spacing.halves()
+    Rect {
+        x: usable.x - lead
+        y: usable.y - lead
+        width: usable.width + lead + trail
+        height: usable.height + lead + trail
+    }
+}
+
+/// A lone tile's frame in `usable`, centered under the independent width and height caps.
+pub fn Spacing.single(spacing: Spacing, usable: Rect) -> Rect {
+    let (x, width) = cap_span(usable.x, usable.width, spacing.single_window_max_width)
+    let (y, height) = cap_span(usable.y, usable.height, spacing.single_window_max_height)
+    Rect { x, y, width, height }
+}
+
+/// Window frame for one cell of the layout's partition of the canvas.
+pub fn Spacing.tile(spacing: Spacing, cell: Rect) -> Rect {
+    let (lead, trail) = spacing.halves()
+    Rect {
+        x: cell.x + lead
+        y: cell.y + lead
+        width: std.num.max(cell.width - lead - trail, 1)
+        height: std.num.max(cell.height - lead - trail, 1)
+    }
+}
+
+/// Inverse of `tile`: maps a window frame back into canvas coordinates.
+pub fn Spacing.untile(spacing: Spacing, frame: Rect) -> Rect {
+    let (lead, trail) = spacing.halves()
+    Rect {
+        x: frame.x - lead
+        y: frame.y - lead
+        width: frame.width + lead + trail
+        height: frame.height + lead + trail
+    }
+}
+
+/// Window frames for a layout's cells: a lone tile uses `single`, multiple tiles use `tile`.
+pub fn Spacing.place<T: std.Copy>(spacing: Spacing, usable: Rect, cells: [(T, Rect)]) -> Vec<(T, Rect)> {
+    let lone = cells.len() == 1
+    let out = Vec.with_capacity<(T, Rect)>(cells.len())
+    for pair in cells {
+        let (id, cell) = pair
+        let frame = if lone { spacing.single(usable) } else { spacing.tile(cell) }
+        out.push((id, frame))
+    }
+    out
+}

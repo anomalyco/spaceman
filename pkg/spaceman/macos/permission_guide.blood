@@ -1,0 +1,48 @@
+/// Pure copy helpers and OS-version/focus-bitmask decoders for the Accessibility permission guide.
+/// Reuses `spaceman.runtime.{SettingsFocus, ReturnFromSettings}` directly (SSOT).
+/// Mirrors oracle `src/permission_guide.rs`.
+namespace spaceman.macos
+
+/// Whether System Settings accepts dragging Spaceman's app tile into its Accessibility list.
+/// macOS 27.3+ (`System & App Protection Override`) rejects drops and uses protected mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PermissionGuide.DragSupport {
+    Protected
+    Supported
+}
+
+/// Default list name through macOS 26 (and fallback when queried off macOS).
+pub const PERMISSION_LIST_LEGACY: str = "Accessibility"
+/// List name on macOS 27.0 through 27.2.
+pub const PERMISSION_LIST_27_0: str = "Device Control and Data Access"
+/// List name on macOS 27.3 and later.
+pub const PERMISSION_LIST_27_3: str = "System & App Protection Override"
+
+/// Error string naming the active macOS Privacy & Security list when permission is missing.
+pub fn PermissionGuide.required_error_for(list_name: str) -> str {
+    "$list_name permission is required"
+}
+
+/// Menu-bar status line naming the active macOS Privacy & Security list when permission is missing.
+pub fn PermissionGuide.paused_status_for(list_name: str) -> str {
+    "Paused \u{00b7} $list_name required"
+}
+
+/// Instructions shown while Accessibility is missing; never asks to drag on protected panes.
+pub fn PermissionGuide.instructions(
+    list_name: str,
+    drag: PermissionGuide.DragSupport,
+) -> str {
+    match drag {
+        .Supported => "Drag Spaceman into the $list_name list, or switch it on in System Settings."
+        .Protected => "Click the Privacy & Security notification, or add Spaceman in $list_name."
+    }
+}
+
+/// Decodes the bitmask returned by `spaceman_mac_permission_guide_settings_state`.
+pub fn PermissionGuide.decode_settings_focus(bits: i32) -> spaceman.runtime.SettingsFocus {
+    spaceman.runtime.SettingsFocus {
+        settings_frontmost: (bits & SM_SETTINGS_FRONTMOST) != 0
+        spaceman_active: (bits & SM_SETTINGS_SPACEMAN_ACTIVE) != 0
+    }
+}

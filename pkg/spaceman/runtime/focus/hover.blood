@@ -1,0 +1,82 @@
+/// Focus follows mouse (`[labs] focus_follows_mouse`), the worker's half. The main thread only
+/// times how long the pointer rests and asks the window server which window is in front there;
+/// this side decides whether that window is a visible tile and focuses it. Floats, the Scratchpad,
+/// and unmanaged windows never take focus by hover, and the pointer is never moved.
+namespace spaceman.runtime
+
+/// Focuses the visible tile `window_id` the pointer rests on at `point`, unless the Lab is off,
+/// the pointer has moved on, a button is held, a drag is under way, Spaceman put the pointer
+/// there, or another window is in front of the point by the time the hover runs. During a Space
+/// slide it focuses nothing and returns the hold in `space_hold_until`, so the main thread can
+/// retry the hover once the slide settles.
+priv fn focus_hovered(
+    mut runtime: WorkspaceRuntime,
+    window_id: u32,
+    point: (i32, i32),
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    if !runtime.config.labs().focus_follows_mouse {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let pointer = Backend.pointer_location()
+    focus_tracker_note_pointer(mut runtime.focus, pointer)
+    probe_mission_control(mut runtime, outputs)
+    let (x, y) = point
+    let frames = outputs.frames()
+    let inside_usable = frames.any { frame => frame.contains(x, y) }
+    if focus_tracker_take_warp(mut runtime.focus, point)
+        || runtime.gesture.is_some()
+        || Backend.any_mouse_button_down()
+        || pointer != .Some(point)
+        // Outside every display's usable frame (menu bar or pinned Dock strip, #729).
+        || !inside_usable
+    {
+        return runtime_status(runtime, 0, outputs)
+    }
+    // A Space slide is under way: report how long it holds, so the main thread retries this hover
+    // once it settles if the pointer is still resting here, instead of losing it until the pointer
+    // moves (#1005).
+    if space_transition_until(mut runtime) is .Some(until) {
+        let status = runtime_status(runtime, 0, outputs)
+        status.space_hold_until = .Some(until)
+        return status
+    }
+    // The pointer stayed put but what is in front of it changed while the hover waited in the
+    // queue: a workspace switch showed a float over the tile (#539). Hovering never raises a tile
+    // over it.
+    if Backend.hover_window_at(point, outputs) != .Some(window_id) {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let .Some(target) = focus_hover_visible_tile(runtime, window_id, outputs) else {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let focused = current_focus(mut runtime)
+    if focused == .Some(target) {
+        return runtime_status(runtime, 0, outputs)
+    }
+    // Best effort: a window that refuses focus (an unresponsive app) keeps focus where it is,
+    // without an error every time the pointer rests on it.
+    match try focus_tile(mut runtime, focused, target, outputs, .Passive) {
+        .Ok(()) | .Err(_) => {}
+    }
+    runtime_status(runtime, 0, outputs)
+}
+
+/// The tile bound to window-server window `window_id` on a visible, managed workspace.
+priv fn focus_hover_visible_tile(
+    runtime: WorkspaceRuntime,
+    window_id: u32,
+    outputs: DisplayOutputs,
+) -> Option<spaceman.PhysicalWindowId> {
+    for resolved in visible_workspaces(runtime, outputs) {
+        if !runtime.scope.manages_selector(resolved.selector) {
+            continue
+        }
+        for window in runtime.workspaces.engine(resolved.workspace).bound_windows() {
+            if window.window_id == window_id {
+                return .Some(window)
+            }
+        }
+    }
+    .None
+}

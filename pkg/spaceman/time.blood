@@ -1,0 +1,158 @@
+/// Sole owner of `std.time.Instant.ns` and `std.time.Duration.ns` arithmetic and comparisons in
+/// `spaceman` until `std.time` seals those fields behind methods. Zero capabilities, zero FFI,
+/// zero unsafe.
+namespace spaceman
+
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const NANOS_PER_SEC: u64 = 1_000_000_000
+priv const NANOS_PER_SEC_F64: f64 = 1_000_000_000.0
+
+/// Converts `ms` milliseconds to a `std.time.Duration`, saturating at `i64.MAX` nanoseconds.
+pub fn duration_from_ms(ms: u64) -> std.time.Duration {
+    let max_ms = std.i64.MAX.to_u64() / NANOS_PER_MILLI
+    if ms > max_ms {
+        std.time.Duration { ns: std.i64.MAX }
+    } else {
+        std.time.Duration { ns: (ms * NANOS_PER_MILLI).to_i64() }
+    }
+}
+
+/// Converts `secs` seconds to a `std.time.Duration`, saturating at `i64.MAX` nanoseconds.
+pub fn duration_from_secs(secs: u64) -> std.time.Duration {
+    let max_secs = std.i64.MAX.to_u64() / NANOS_PER_SEC
+    if secs > max_secs {
+        std.time.Duration { ns: std.i64.MAX }
+    } else {
+        std.time.Duration { ns: (secs * NANOS_PER_SEC).to_i64() }
+    }
+}
+
+/// Whole milliseconds in `duration`, clamped at `0`.
+pub fn duration_to_ms(duration: std.time.Duration) -> u64 {
+    if duration.ns <= 0 {
+        0
+    } else {
+        duration.ns.to_u64() / NANOS_PER_MILLI
+    }
+}
+
+/// Seconds in `duration` as `f64`, clamped at `0.0`.
+pub fn duration_to_secs_f64(duration: std.time.Duration) -> f64 {
+    if duration.ns <= 0 {
+        0.0
+    } else {
+        duration.ns.to_f64() / NANOS_PER_SEC_F64
+    }
+}
+
+pub fn duration_lt(left: std.time.Duration, right: std.time.Duration) -> bool {
+    left.ns < right.ns
+}
+
+pub fn duration_le(left: std.time.Duration, right: std.time.Duration) -> bool {
+    left.ns <= right.ns
+}
+
+pub fn duration_ge(left: std.time.Duration, right: std.time.Duration) -> bool {
+    left.ns >= right.ns
+}
+
+/// Saturating elapsed duration from `earlier` to `later`, clamped to `0..=i64.MAX` nanoseconds.
+pub fn elapsed_since(earlier: std.time.Instant, later: std.time.Instant) -> std.time.Duration {
+    if later.ns <= earlier.ns {
+        return std.time.Duration { ns: 0 }
+    }
+    if later.ns - earlier.ns > std.i64.MAX.to_u64() {
+        return std.time.Duration { ns: std.i64.MAX }
+    }
+    let elapsed = std.time.since(earlier, later)
+    if elapsed.ns <= 0 { std.time.Duration { ns: 0 } } else { elapsed }
+}
+
+/// Adds `duration` to `at`, saturating at `0` and `u64.MAX` nanoseconds.
+pub fn instant_add(at: std.time.Instant, duration: std.time.Duration) -> std.time.Instant {
+    if duration.ns <= 0 {
+        let delta = negative_duration_magnitude(duration.ns)
+        if delta >= at.ns {
+            return std.time.Instant { ns: 0 }
+        }
+        return std.time.Instant { ns: at.ns - delta }
+    }
+    let delta = duration.ns.to_u64()
+    if delta > std.u64.MAX - at.ns {
+        std.time.Instant { ns: std.u64.MAX }
+    } else {
+        std.time.Instant { ns: at.ns + delta }
+    }
+}
+
+/// Subtracts `duration` from `at`, saturating at `0` and `u64.MAX` nanoseconds.
+pub fn instant_sub(at: std.time.Instant, duration: std.time.Duration) -> std.time.Instant {
+    if duration.ns <= 0 {
+        let delta = negative_duration_magnitude(duration.ns)
+        if delta > std.u64.MAX - at.ns {
+            return std.time.Instant { ns: std.u64.MAX }
+        }
+        return std.time.Instant { ns: at.ns + delta }
+    }
+    let delta = duration.ns.to_u64()
+    if delta >= at.ns {
+        std.time.Instant { ns: 0 }
+    } else {
+        std.time.Instant { ns: at.ns - delta }
+    }
+}
+
+pub fn instant_lt(left: std.time.Instant, right: std.time.Instant) -> bool {
+    left.ns < right.ns
+}
+
+pub fn instant_le(left: std.time.Instant, right: std.time.Instant) -> bool {
+    left.ns <= right.ns
+}
+
+pub fn instant_ge(left: std.time.Instant, right: std.time.Instant) -> bool {
+    left.ns >= right.ns
+}
+
+pub fn instant_min(left: std.time.Instant, right: std.time.Instant) -> std.time.Instant {
+    if left.ns <= right.ns { left } else { right }
+}
+
+pub fn instant_max(left: std.time.Instant, right: std.time.Instant) -> std.time.Instant {
+    if left.ns >= right.ns { left } else { right }
+}
+
+pub fn instant_optional_min(
+    left: Option<std.time.Instant>,
+    right: Option<std.time.Instant>,
+) -> Option<std.time.Instant> {
+    match (left, right) {
+        (.Some(a), .Some(b)) => .Some(instant_min(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+pub fn instant_optional_max(
+    left: Option<std.time.Instant>,
+    right: Option<std.time.Instant>,
+) -> Option<std.time.Instant> {
+    match (left, right) {
+        (.Some(a), .Some(b)) => .Some(instant_max(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+priv fn negative_duration_magnitude(ns: i64) -> u64 {
+    if ns == std.i64.MIN {
+        std.i64.MAX.to_u64() + 1
+    } else if ns < 0 {
+        (0i64 - ns).to_u64()
+    } else {
+        0
+    }
+}

@@ -1,0 +1,782 @@
+/// The setup tour's suggested arrangement: a local heuristic over the windows open right now.
+///
+/// Everything here is pure and title-free by construction. An `OnboardingPlan.Inventory` holds
+/// bundle IDs, an optional Launch Services category, window sizes and resizability, and each
+/// display's width and workspaces; nothing else leaves the observation it was built from.
+/// `OnboardingPlan.from_inventory` groups the open apps by role, caps how many tiles a workspace
+/// gets, spreads a many-window app over several workspaces, and sets small utilities aside to
+/// float.
+///
+/// A plan only moves the windows that are open. It never becomes a route rule: people work in
+/// projects, and a rule would pull every later window of a browser or terminal back to one
+/// workspace.
+namespace spaceman
+
+/// A display this wide or narrower is a laptop panel: two tiles a workspace.
+pub const ONBOARDING_LAPTOP_WIDTH: i32 = 1728
+
+/// A window under this size on both sides is a small utility, not something to tile.
+priv const ONBOARDING_SMALL_SIDE: i32 = 480
+
+/// A display's width over its height, near enough for a miniature.
+priv const ONBOARDING_DWINDLE_ASPECT: f32 = 1.6
+
+/// The suggestion the tour draws and the user edits.
+@derive(Eq, Show)
+pub struct OnboardingPlan {
+    /// The workspaces to show, each display's in order: at least the first four on one
+    /// display, the first two of each on two.
+    pub workspaces: Vec<OnboardingPlan.Workspace> = []
+    /// Bundle IDs of the apps that float.
+    pub floating: Vec<str> = []
+}
+
+impl std.Default for OnboardingPlan {
+    fn default() -> OnboardingPlan { OnboardingPlan {} }
+}
+
+/// A window as the plan sees it. There is no title field to leak.
+@derive(Copy, Eq, Show)
+pub struct OnboardingPlan.Window {
+    pub resizable: bool
+    pub width: i32
+    pub height: i32
+}
+
+priv fn OnboardingPlan.Window.is_small(window: OnboardingPlan.Window) -> bool {
+    window.width < ONBOARDING_SMALL_SIDE && window.height < ONBOARDING_SMALL_SIDE
+}
+
+/// An open application as the plan sees it.
+@derive(Eq, Show)
+pub struct OnboardingPlan.App {
+    pub bundle_id: str
+    /// The app's `LSApplicationCategoryType`, for apps the role table doesn't know.
+    pub category: Option<str> = .None
+    pub windows: Vec<OnboardingPlan.Window> = []
+}
+
+/// A display: its usable width and the workspaces that show on it, in order.
+@derive(Eq, Show)
+pub struct OnboardingPlan.Lane {
+    pub width: i32 = 0
+    pub workspaces: Vec<WorkspaceId> = []
+}
+
+impl std.Default for OnboardingPlan.Lane {
+    fn default() -> OnboardingPlan.Lane { OnboardingPlan.Lane {} }
+}
+
+/// The most tiles a workspace on this display gets.
+pub fn OnboardingPlan.Lane.capacity(lane: OnboardingPlan.Lane) -> u64 {
+    if lane.width <= ONBOARDING_LAPTOP_WIDTH { 2 } else { 3 }
+}
+
+/// Title-free snapshot of open apps and display lanes passed into `OnboardingPlan.from_inventory`.
+@derive(Eq, Show)
+pub struct OnboardingPlan.Inventory {
+    pub apps: Vec<OnboardingPlan.App> = []
+    pub main: OnboardingPlan.Lane = OnboardingPlan.Lane {}
+    pub secondary: Option<OnboardingPlan.Lane> = .None
+}
+
+impl std.Default for OnboardingPlan.Inventory {
+    fn default() -> OnboardingPlan.Inventory { OnboardingPlan.Inventory {} }
+}
+
+/// The open apps of `observation`, merged by bundle ID in the order first seen. Only each
+/// window's size and resizability are read.
+pub fn OnboardingPlan.Inventory.from_observation(
+    observation: NativeObservation,
+    move main: OnboardingPlan.Lane,
+    move secondary: Option<OnboardingPlan.Lane>,
+) -> OnboardingPlan.Inventory {
+    let inventory = OnboardingPlan.Inventory {
+        apps: []
+        main: move main
+        secondary: move secondary
+    }
+    for application in observation.applications {
+        if application is .Complete { app, windows, .. } {
+            for window in windows {
+                inventory.record_window(
+                    app.bundle_id,
+                    OnboardingPlan.Window {
+                        resizable: window.resizable
+                        width: window.frame.width
+                        height: window.frame.height
+                    },
+                )
+            }
+        }
+    }
+    inventory
+}
+
+/// Adds one open window of `bundle_id`, such as one parked on a hidden workspace that an
+/// observation of the screen leaves out.
+pub fn OnboardingPlan.Inventory.record_window(
+    mut inventory: OnboardingPlan.Inventory,
+    bundle_id: str,
+    window: OnboardingPlan.Window,
+) {
+    for app in mut inventory.apps {
+        if app.bundle_id == bundle_id {
+            app.windows.push(window)
+            return
+        }
+    }
+    inventory.apps.push(OnboardingPlan.App {
+        bundle_id: bundle_id.clone()
+        category: .None
+        windows: [window]
+    })
+}
+
+priv fn OnboardingPlan.Inventory.app_index(
+    inventory: OnboardingPlan.Inventory,
+    bundle_id: str,
+) -> Option<u64> {
+    inventory.apps.find_index { app => app.bundle_id == bundle_id }
+}
+
+/// What an app is for, which decides the workspace it starts on.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingPlan.Role {
+    Web
+    Code
+    Chat
+    Docs
+    Media
+    /// Unknown: shares the Docs workspace.
+    Other
+}
+
+/// Which display a planned workspace shows on.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingPlan.Screen {
+    Main
+    Secondary
+}
+
+/// Whether an app's windows are placed as tiles or floated in the plan.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingPlan.Placement {
+    Tiled
+    Floating
+}
+
+/// One workspace shown in an `OnboardingPlan`.
+@derive(Eq, Show)
+pub struct OnboardingPlan.Workspace {
+    pub workspace: WorkspaceId
+    pub screen: OnboardingPlan.Screen
+    /// One bundle ID per tile, in layout order.
+    pub tiles: Vec<str> = []
+}
+
+/// Where one of an app's windows goes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingPlan.ArrangedSlot {
+    Tile { workspace: WorkspaceId }
+    Float
+}
+
+/// One app's planned window slots in worker order.
+@derive(Eq, Show)
+pub struct OnboardingPlan.ArrangedApp {
+    pub bundle_id: str
+    /// The app's windows in a stable order; windows past the last slot follow it.
+    pub slots: Vec<OnboardingPlan.ArrangedSlot> = []
+}
+
+/// A plan as the worker applies it: per app, where each open window goes. No titles and no
+/// native handles, so it may cross threads.
+@derive(Eq, Show)
+pub struct OnboardingPlan.Arrangement {
+    pub apps: Vec<OnboardingPlan.ArrangedApp> = []
+}
+
+impl std.Default for OnboardingPlan.Arrangement {
+    fn default() -> OnboardingPlan.Arrangement { OnboardingPlan.Arrangement {} }
+}
+
+priv const ONBOARDING_ROLE_ORDER: [OnboardingPlan.Role; 6] = [
+    .Web,
+    .Code,
+    .Chat,
+    .Docs,
+    .Media,
+    .Other,
+]
+
+priv const ONBOARDING_WEB_BUNDLES: [str; 16] = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "com.brave.Browser",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "company.thebrowser.Browser",
+    "company.thebrowser.dia",
+    "com.microsoft.edgemac",
+    "com.vivaldi.Vivaldi",
+    "com.operasoftware.Opera",
+    "com.kagi.kagimacOS",
+    "com.duckduckgo.macos.browser",
+    "app.zen-browser.zen",
+    "net.imput.helium",
+]
+
+priv const ONBOARDING_CODE_BUNDLES: [str; 18] = [
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "dev.warp.Warp-Stable",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "com.github.wez.wezterm",
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.todesktop.230313mzl4w4u92",
+    "dev.zed.Zed",
+    "com.apple.dt.Xcode",
+    "com.sublimetext.4",
+    "com.panic.Nova",
+    "ai.opencode.desktop",
+    "ai.opencode.desktop.beta",
+    "com.github.GitHubClient",
+    "com.docker.docker",
+]
+
+priv const ONBOARDING_CODE_PREFIXES: [str; 1] = ["com.jetbrains."]
+
+priv const ONBOARDING_CHAT_BUNDLES: [str; 14] = [
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.Discord",
+    "com.apple.MobileSMS",
+    "com.apple.mail",
+    "com.apple.FaceTime",
+    "ru.keepcoder.Telegram",
+    "net.whatsapp.WhatsApp",
+    "org.whispersystems.signal-desktop",
+    "us.zoom.xos",
+    "com.microsoft.teams2",
+    "com.microsoft.Outlook",
+    "com.readdle.smartemail-Mac",
+    "com.superhuman.electron",
+    "com.mimestream.Mimestream",
+]
+
+priv const ONBOARDING_DOCS_BUNDLES: [str; 19] = [
+    "com.apple.Notes",
+    "com.apple.TextEdit",
+    "com.apple.Preview",
+    "com.apple.finder",
+    "com.apple.iCal",
+    "com.apple.reminders",
+    "com.apple.iWork.Pages",
+    "com.apple.iWork.Numbers",
+    "com.apple.iWork.Keynote",
+    "com.microsoft.Word",
+    "com.microsoft.Excel",
+    "com.microsoft.Powerpoint",
+    "md.obsidian",
+    "notion.id",
+    "com.linear",
+    "com.figma.Desktop",
+    "com.bohemiancoding.sketch3",
+    "net.shinyfrog.bear",
+    "com.culturedcode.ThingsMac",
+]
+
+priv const ONBOARDING_MEDIA_BUNDLES: [str; 8] = [
+    "com.spotify.client",
+    "com.apple.Music",
+    "com.apple.TV",
+    "com.apple.podcasts",
+    "com.apple.Photos",
+    "com.apple.QuickTimePlayerX",
+    "org.videolan.vlc",
+    "com.colliderli.iina",
+]
+
+priv fn OnboardingPlan.has_ascii_prefix(value: str, prefix: str) -> bool {
+    if value.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(value.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn OnboardingPlan.known_role(bundle_id: str) -> Option<OnboardingPlan.Role> {
+    for known in ONBOARDING_WEB_BUNDLES {
+        if same_bundle_id(known, bundle_id) { return .Some(.Web) }
+    }
+    for known in ONBOARDING_CODE_BUNDLES {
+        if same_bundle_id(known, bundle_id) { return .Some(.Code) }
+    }
+    for known in ONBOARDING_CHAT_BUNDLES {
+        if same_bundle_id(known, bundle_id) { return .Some(.Chat) }
+    }
+    for known in ONBOARDING_DOCS_BUNDLES {
+        if same_bundle_id(known, bundle_id) { return .Some(.Docs) }
+    }
+    for known in ONBOARDING_MEDIA_BUNDLES {
+        if same_bundle_id(known, bundle_id) { return .Some(.Media) }
+    }
+    for prefix in ONBOARDING_CODE_PREFIXES {
+        if OnboardingPlan.has_ascii_prefix(bundle_id, prefix) { return .Some(.Code) }
+    }
+    .None
+}
+
+/// The role a Launch Services category implies, for an app the table doesn't name.
+priv fn OnboardingPlan.category_role(category: str) -> OnboardingPlan.Role {
+    let kind = std.text.strip_prefix(category, "public.app-category.") ?? category.clone()
+    match kind {
+        "developer-tools" => .Code
+        "social-networking" | "business" => .Chat
+        "productivity" | "graphics-design" | "photography" | "reference" | "education" | "finance" | "news" | "medical" | "lifestyle" => .Docs
+        "music" | "video" | "entertainment" | "sports" => .Media
+        _ => if std.text.ends_with(kind, "games") { .Media } else { .Other }
+    }
+}
+
+/// An app's role: the table of well-known bundle IDs first, then its category.
+pub fn OnboardingPlan.role(bundle_id: str, category: Option<str>) -> OnboardingPlan.Role {
+    if OnboardingPlan.known_role(bundle_id) is .Some(found) {
+        return found
+    }
+    match category {
+        .Some(raw) => OnboardingPlan.category_role(raw)
+        .None => .Other
+    }
+}
+
+/// Whether the plan starts `app` floating: a utility Spaceman floats by default (a Stickies note
+/// tiled to half a display is nobody's intent), an app with no resizable window, or an app the
+/// role table doesn't know whose windows are all small.
+pub fn OnboardingPlan.App.floats(app: OnboardingPlan.App) -> bool {
+    if floats_by_default(app.bundle_id) {
+        return true
+    }
+    if (app.windows.all { window => !window.resizable }) {
+        return true
+    }
+    OnboardingPlan.known_role(app.bundle_id).is_none()
+        && (app.windows.all { window => window.is_small() })
+}
+
+/// How many tiles `app` takes: its resizable windows, and at least one.
+priv fn OnboardingPlan.App.tile_count(app: OnboardingPlan.App) -> u64 {
+    let resizable = app.windows.count { window => window.resizable }
+    std.num.max(resizable, 1u64)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum OnboardingDisplayLayout {
+    Single
+    Dual
+}
+
+/// The lane and the place in it where `role` starts.
+priv fn OnboardingPlan.Role.home(
+    role: OnboardingPlan.Role,
+    layout: OnboardingDisplayLayout,
+) -> (u64, u64) {
+    match role {
+        .Web => (0, 0)
+        .Code => (0, 1)
+        .Chat => match layout {
+            .Single => (0, 2)
+            .Dual => (1, 0)
+        }
+        .Docs | .Other => match layout {
+            .Single => (0, 3)
+            .Dual => (1, 1)
+        }
+        .Media => match layout {
+            .Single => (0, 4)
+            .Dual => (1, 2)
+        }
+    }
+}
+
+priv struct OnboardingFillSlot {
+    priv workspace: WorkspaceId
+    priv tiles: Vec<str>
+}
+
+priv struct OnboardingFill {
+    priv screen: OnboardingPlan.Screen
+    priv cap: u64
+    priv workspaces: Vec<OnboardingFillSlot>
+}
+
+priv struct OnboardingSpill {
+    priv lane: u64
+    priv tiles: Vec<str>
+}
+
+priv fn OnboardingFill.new(
+    screen: OnboardingPlan.Screen,
+    lane: OnboardingPlan.Lane,
+) -> OnboardingFill {
+    let workspaces = [
+        OnboardingFillSlot { workspace, tiles: [] }
+        for workspace in lane.workspaces
+    ]
+    OnboardingFill {
+        screen
+        cap: lane.capacity()
+        workspaces: move workspaces
+    }
+}
+
+priv fn OnboardingFill.empty(fill: OnboardingFill) -> Option<u64> {
+    fill.workspaces.find_index { slot => slot.tiles.is_empty() }
+}
+
+priv fn OnboardingFill.spill_target(fills: [OnboardingFill], lane: u64) -> (u64, u64) {
+    if fills[lane].empty() is .Some(place) {
+        return (lane, place)
+    }
+    for other in 0..fills.len() {
+        if fills[other].empty() is .Some(place) {
+            return (other, place)
+        }
+    }
+    // Every workspace holds something: the emptiest of this display's takes it (first on ties).
+    let best_place: u64 = 0
+    let best_len = fills[lane].workspaces[0].tiles.len()
+    for place in 1..fills[lane].workspaces.len() {
+        let len = fills[lane].workspaces[place].tiles.len()
+        if len < best_len {
+            best_len = len
+            best_place = place
+        }
+    }
+    (lane, best_place)
+}
+
+/// Splits `count` tiles into the fewest workspaces of at most `cap`, as evenly as they go:
+/// four tiles under a cap of three are two and two, not three and one.
+priv fn onboarding_chunk_sizes(count: u64, cap: u64) -> Vec<u64> {
+    if count == 0 {
+        return []
+    }
+    let chunks = (count - 1) / cap + 1
+    let base = count / chunks
+    let extra = count % chunks
+    let out = Vec.with_capacity<u64>(chunks)
+    for index in 0..chunks {
+        let bump: u64 = if index < extra { 1 } else { 0 }
+        out.push(base + bump)
+    }
+    out
+}
+
+/// Suggests where the open windows go.
+pub fn OnboardingPlan.from_inventory(inventory: OnboardingPlan.Inventory) -> OnboardingPlan {
+    let fills: Vec<OnboardingFill> = [OnboardingFill.new(.Main, inventory.main)]
+    if inventory.secondary is .Some(secondary) {
+        if !secondary.workspaces.is_empty() {
+            fills.push(OnboardingFill.new(.Secondary, secondary))
+        }
+    }
+    let layout: OnboardingDisplayLayout = if fills.len() == 2 { .Dual } else { .Single }
+    let floating = [app.bundle_id.clone() for app in inventory.apps if app.floats()]
+    if fills[0].workspaces.is_empty() {
+        return OnboardingPlan {
+            workspaces: []
+            floating: move floating
+        }
+    }
+
+    // Each role's tiles go to its home first; what doesn't fit waits for an empty workspace.
+    let spill: Vec<OnboardingSpill> = []
+    for role in ONBOARDING_ROLE_ORDER {
+        let tiles: Vec<str> = []
+        for app in inventory.apps {
+            if !app.floats() && OnboardingPlan.role(app.bundle_id, app.category) == role {
+                let count = app.tile_count()
+                for _ in 0..count {
+                    tiles.push(app.bundle_id.clone())
+                }
+            }
+        }
+        if tiles.is_empty() {
+            continue
+        }
+        let (lane, raw_place) = role.home(layout)
+        let cap = fills[lane].cap
+        let place = std.num.min(raw_place, fills[lane].workspaces.len() - 1)
+        let room = std.u64.saturating_sub(cap, fills[lane].workspaces[place].tiles.len())
+        let initial_sizes = onboarding_chunk_sizes(tiles.len(), cap)
+        let desired = if initial_sizes.is_empty() { 0u64 } else { initial_sizes[0] }
+        let first = std.num.min(desired, room)
+        let rest_len = tiles.len() - first
+        let rest_sizes = onboarding_chunk_sizes(rest_len, cap)
+        let home_tiles = Vec.with_capacity<str>(first)
+        let rest = Vec.with_capacity<str>(rest_len)
+        let taken: u64 = 0
+        for tile in move tiles {
+            if taken < first {
+                home_tiles.push(move tile)
+            } else {
+                rest.push(move tile)
+            }
+            taken += 1
+        }
+        fills[lane].workspaces[place].tiles.append_move(move home_tiles)
+        if !rest_sizes.is_empty() {
+            let chunks = Vec.with_capacity<Vec<str>>(rest_sizes.len())
+            for size in rest_sizes {
+                chunks.push(Vec.with_capacity<str>(size))
+            }
+            let chunk_idx: u64 = 0
+            for tile in move rest {
+                chunks[chunk_idx].push(move tile)
+                if chunks[chunk_idx].len() == rest_sizes[chunk_idx] {
+                    chunk_idx += 1
+                }
+            }
+            for chunk in move chunks {
+                spill.push(OnboardingSpill { lane, tiles: move chunk })
+            }
+        }
+    }
+
+    for item in move spill {
+        let OnboardingSpill { lane, tiles } = move item
+        let (target_lane, target_place) = OnboardingFill.spill_target(fills.view_of(), lane)
+        fills[target_lane].workspaces[target_place].tiles.append_move(move tiles)
+    }
+
+    let shown: u64 = match layout {
+        .Dual => 2
+        .Single => 4
+    }
+    let workspaces: Vec<OnboardingPlan.Workspace> = []
+    for fill in move fills {
+        let used: u64 = 0
+        for i in 0..fill.workspaces.len() {
+            if !fill.workspaces[i].tiles.is_empty() {
+                used = i + 1
+            }
+        }
+        let keep = std.num.max(used, shown)
+        let OnboardingFill { screen, workspaces: slots, .. } = move fill
+        let emitted: u64 = 0
+        for slot in move slots {
+            if emitted >= keep {
+                break
+            }
+            let OnboardingFillSlot { workspace, tiles } = move slot
+            workspaces.push(OnboardingPlan.Workspace {
+                workspace
+                screen
+                tiles: move tiles
+            })
+            emitted += 1
+        }
+    }
+
+    OnboardingPlan {
+        workspaces: move workspaces
+        floating: move floating
+    }
+}
+
+/// How many tiles the plan places.
+pub fn OnboardingPlan.tile_count(plan: OnboardingPlan) -> u64 {
+    let total: u64 = 0
+    for workspace in plan.workspaces {
+        total += workspace.tiles.len()
+    }
+    total
+}
+
+/// Nothing to arrange: at most one window would move.
+pub fn OnboardingPlan.is_trivial(plan: OnboardingPlan) -> bool {
+    plan.tile_count() <= 1
+}
+
+/// The workspace after `workspace` among those shown, wrapping: where a click sends a tile.
+pub fn OnboardingPlan.next_workspace(
+    plan: OnboardingPlan,
+    workspace: WorkspaceId,
+) -> Option<WorkspaceId> {
+    let .Some(index) = (plan.workspaces.find_index { entry => entry.workspace == workspace }) else {
+        return .None
+    }
+    let next = plan.workspaces[(index + 1) % plan.workspaces.len()].workspace
+    if next != workspace { .Some(next) } else { .None }
+}
+
+/// Moves tile `index` of `from` to the end of `to`. Returns whether anything moved.
+pub fn OnboardingPlan.move_tile(
+    mut plan: OnboardingPlan,
+    from: WorkspaceId,
+    index: u64,
+    to: WorkspaceId,
+) -> bool {
+    if from == to {
+        return false
+    }
+    let .Some(target_idx) = (plan.workspaces.find_index { entry => entry.workspace == to }) else {
+        return false
+    }
+    let .Some(source_idx) = (plan.workspaces.find_index { entry => entry.workspace == from }) else {
+        return false
+    }
+    let .Some(tile) = plan.workspaces[source_idx].tiles.try_remove(index) else {
+        return false
+    }
+    plan.workspaces[target_idx].tiles.push(move tile)
+    true
+}
+
+/// Floats `bundle_id`'s windows, or tiles them again on the workspace its role starts on.
+pub fn OnboardingPlan.set_floating(
+    mut plan: OnboardingPlan,
+    bundle_id: str,
+    placement: OnboardingPlan.Placement,
+    inventory: OnboardingPlan.Inventory,
+) {
+    let want_floating = placement is .Floating
+    let is_floating = plan.floating.any { known => known == bundle_id }
+    if want_floating == is_floating {
+        return
+    }
+    if want_floating {
+        for workspace in mut plan.workspaces {
+            workspace.tiles.retain { tile => tile != bundle_id }
+        }
+        plan.floating.push(bundle_id.clone())
+        return
+    }
+    let .Some(app_idx) = inventory.app_index(bundle_id) else {
+        return
+    }
+    let layout: OnboardingDisplayLayout = if (plan.workspaces.any { workspace => workspace.screen == .Secondary }) {
+        .Dual
+    } else {
+        .Single
+    }
+    let app_role = OnboardingPlan.role(bundle_id, inventory.apps[app_idx].category)
+    let count = inventory.apps[app_idx].tile_count()
+    let (lane, place) = app_role.home(layout)
+    let screen: OnboardingPlan.Screen = if lane == 0 { .Main } else { .Secondary }
+    let lane_len = plan.workspaces.count { workspace => workspace.screen == screen }
+    if lane_len == 0 {
+        return
+    }
+    let wanted = std.num.min(place, lane_len - 1)
+    let seen: u64 = 0
+    for workspace in mut plan.workspaces {
+        if workspace.screen == screen {
+            if seen == wanted {
+                for _ in 0..count {
+                    workspace.tiles.push(bundle_id.clone())
+                }
+                break
+            }
+            seen += 1
+        }
+    }
+    plan.floating.retain { known => known != bundle_id }
+}
+
+/// The plan for the worker: each app's windows in order, tiles by workspace then position.
+pub fn OnboardingPlan.arrangement(plan: OnboardingPlan) -> OnboardingPlan.Arrangement {
+    let apps: Vec<OnboardingPlan.ArrangedApp> = []
+    for workspace in plan.workspaces {
+        for tile in workspace.tiles {
+            let slot = OnboardingPlan.ArrangedSlot.Tile(workspace.workspace)
+            let found = apps.find_index { app => app.bundle_id == tile }
+            match found {
+                .Some(index) => apps[index].slots.push(slot)
+                .None => apps.push(OnboardingPlan.ArrangedApp {
+                    bundle_id: tile.clone()
+                    slots: [slot]
+                })
+            }
+        }
+    }
+    for bundle_id in plan.floating {
+        if !(apps.any { app => app.bundle_id == bundle_id }) {
+            apps.push(OnboardingPlan.ArrangedApp {
+                bundle_id: bundle_id.clone()
+                slots: [.Float]
+            })
+        }
+    }
+    OnboardingPlan.Arrangement { apps: move apps }
+}
+
+/// The floating apps that need a `float` rule to stay floating: those with a resizable window,
+/// which Spaceman would otherwise tile. A utility that floats by default needs none.
+pub fn OnboardingPlan.float_rules(
+    plan: OnboardingPlan,
+    inventory: OnboardingPlan.Inventory,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for bundle_id in plan.floating {
+        if floats_by_default(bundle_id) {
+            continue
+        }
+        if inventory.app_index(bundle_id) is .Some(index) {
+            if (inventory.apps[index].windows.any { window => window.resizable }) {
+                out.push(bundle_id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The open utilities that float by default but this plan tiles: each needs a `tile` rule, or
+/// Spaceman floats it again. With `float_rules`, the only rules a plan asks for.
+pub fn OnboardingPlan.tile_rules(
+    plan: OnboardingPlan,
+    inventory: OnboardingPlan.Inventory,
+) -> Vec<str> {
+    [
+        app.bundle_id.clone()
+        for app in inventory.apps
+        if floats_by_default(app.bundle_id) && !(plan.floating.any { floating => floating == app.bundle_id })
+    ]
+}
+
+/// Dwindle's frames for `count` tiles in a landscape workspace, in the unit square
+/// (`[x, y, width, height]`): each new tile halves the last one's space, across its longer side.
+pub fn OnboardingPlan.dwindle(count: u64) -> Vec<[f32; 4]> {
+    let frames = Vec.with_capacity<[f32; 4]>(count)
+    let rest: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    for index in 0..count {
+        if index + 1 == count {
+            frames.push(rest)
+            break
+        }
+        let x = rest[0]
+        let y = rest[1]
+        let w = rest[2]
+        let h = rest[3]
+        if w * ONBOARDING_DWINDLE_ASPECT >= h {
+            let half: f32 = w / 2.0
+            frames.push([x, y, half, h])
+            rest = [x + half, y, half, h]
+        } else {
+            let half: f32 = h / 2.0
+            frames.push([x, y, w, half])
+            rest = [x, y + half, w, half]
+        }
+    }
+    frames
+}

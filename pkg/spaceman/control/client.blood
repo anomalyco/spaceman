@@ -1,0 +1,200 @@
+/// Blocking-with-deadline client for the local Spaceman Unix-domain control socket.
+///
+/// Validates the command locally via [`parse_command`] before resolving `socket_path` or
+/// connecting, matching the frozen Spaceman `0.3.11` client order and error messages.
+namespace spaceman.control
+
+priv const CLIENT_READ_CHUNK_BYTES: u64 = 64 * 1024
+priv const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+priv const CLIENT_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+
+@derive(Copy, Eq)
+priv enum ClientPollState {
+    Unregistered
+    Writable
+    Readable
+}
+
+/// Sends `arguments` (joined with single spaces) to the default Application Support `control.sock`.
+pub fn send(
+    arguments: [str],
+) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let command = join_command_arguments(arguments)
+    let _ = parse_command(command)?
+    let path = socket_path()?
+    send_validated_at(path, command, CLIENT_TIMEOUT_MS)?
+}
+
+/// Sends `arguments` (joined with single spaces) to the control socket at `path`, bounding the
+/// send phase and the receive phase independently by `timeout_ms`.
+pub fn send_with_timeout_at(
+    path: str,
+    arguments: [str],
+    timeout_ms: u64,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let command = join_command_arguments(arguments)
+    let _ = parse_command(command)?
+    send_validated_at(path, command, timeout_ms)?
+}
+
+/// On macOS/BSD, `shutdown(SHUT_WR)` fails with `ENOTCONN` if the server already read the
+/// newline-framed command, queued its reply, and closed its end of the Unix socket.
+priv fn is_shutdown_peer_closed(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Other { code } => code == std.os.ENOTCONN
+        _ => false
+    }
+}
+
+priv fn join_command_arguments(arguments: [str]) -> str {
+    let out = ""
+    let first = true
+    for argument in arguments {
+        if !first {
+            out.push(" ")
+        }
+        out.push(argument)
+        first = false
+    }
+    out
+}
+
+priv fn send_validated_at(
+    path: str,
+    command: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = try {
+        std.sys.Unix.connect(path)?
+    } catch {
+        _ => fail Error { kind: .Io, message: "Spaceman agent is not running" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        error => fail os_error("failed to configure control command", error)
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        error => fail os_error("failed to configure control response", error)
+    }
+
+    let outcome: std.Result<str, Error> = try {
+        .Ok(exchange_command(fd, mut poller, command, timeout_ms)?)
+    } catch {
+        error => .Err(error)
+    }
+    deregister_fd_quiet(mut poller, fd)
+    close_poller_quiet(mut poller)
+    match move outcome {
+        .Ok(reply) => reply
+        .Err(error) => fail error
+    }
+}
+
+priv fn exchange_command(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    command: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let poll_state = ClientPollState.Unregistered
+    let tx = bytes_from_str("$command\n")
+    let write_deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    let offset: u64 = 0
+    while offset < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, offset) {
+            .Ok(0) => fail Error {
+                kind: .Io
+                message: "failed to send control command: write returned zero bytes"
+            }
+            .Ok(sent) => offset += sent
+            .Err(error) if error.is_interrupted() => continue
+            .Err(error) if error.kind is .WouldBlock => {
+                poll_state = ensure_client_interest(
+                    fd,
+                    mut poller,
+                    poll_state,
+                    .Writable,
+                    "failed to send control command",
+                )?
+                wait_until_deadline(mut poller, write_deadline, "failed to send control command")?
+            }
+            .Err(error) => fail os_error("failed to send control command", error)
+        }
+    }
+
+    match try std.sys.Net.shutdown_write(fd) {
+        .Ok(()) => {}
+        .Err(error) if is_shutdown_peer_closed(error) => {}
+        .Err(error) => fail os_error("failed to finish control command", error)
+    }
+
+    let read_deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    let rx = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, CLIENT_READ_CHUNK_BYTES) {
+            .Ok(0) => break
+            .Ok(_) => {
+                if rx.len() > MAX_RESPONSE_BYTES {
+                    fail Error {
+                        kind: .Framing
+                        message: "failed to read control response: response is too large"
+                    }
+                }
+            }
+            .Err(error) if error.is_interrupted() => continue
+            .Err(error) if error.kind is .WouldBlock => {
+                poll_state = ensure_client_interest(
+                    fd,
+                    mut poller,
+                    poll_state,
+                    .Readable,
+                    "failed to read control response",
+                )?
+                wait_until_deadline(mut poller, read_deadline, "failed to read control response")?
+            }
+            .Err(error) => fail os_error("failed to read control response", error)
+        }
+    }
+
+    let response = try {
+        rx.into_str()?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Framing
+            message: "failed to read control response: stream did not contain valid UTF-8"
+        }
+    }
+    parse_response(response)?
+}
+
+priv fn ensure_client_interest(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    current: ClientPollState,
+    desired: ClientPollState,
+    context: str,
+) -> ClientPollState needs { std.sys.Poll } fails { Error } {
+    if current == desired {
+        return current
+    }
+    let flag: std.sys.InterestFlag = match desired {
+        .Writable => .Writable
+        .Readable | .Unregistered => .Readable
+    }
+    let interest = std.sys.Interest.of(flag)
+    try {
+        if current is .Unregistered {
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), CLIENT_POLL_TOKEN, interest)?
+        } else {
+            std.sys.Poll.modify_fd(mut poller, fd.borrow(), CLIENT_POLL_TOKEN, interest)?
+        }
+    } catch {
+        error => fail os_error(context, error)
+    }
+    desired
+}

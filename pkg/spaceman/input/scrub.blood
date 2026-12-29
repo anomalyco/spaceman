@@ -1,0 +1,311 @@
+/// Pure, deterministic finger-tracked horizontal scrub state machine
+/// (`[labs] swipe_scrub`, #831).
+///
+/// Uses `Swipe.Threshold` as half a workspace step (`step_distance = 2.0 * threshold`),
+/// so a quick flick crossing `threshold` reaches `0.5` step and commits `+1`/`-1` on
+/// release, while holding fingers down lets the user glide continuously across multiple
+/// workspaces, reverse direction, or return to `0` to cancel.
+namespace spaceman
+
+/// Minimum horizontal travel (as a fraction of trackpad width, `1.5%`) with horizontal
+/// dominance before a scrub gesture engages and opens the HUD picker. Ignores resting
+/// palms and stationary taps while engaging well before any valid `Swipe.Threshold`
+/// (`3%..=40%`).
+pub const SCRUB_ENGAGE_DISTANCE: f64 = 0.015
+
+/// Maximum motionless pause while actively scrubbing before treating a missing lift
+/// event as stale and failing safe with `ScrubEvent.Cancel`.
+pub const SCRUB_HOLD_STALE_SECONDS: f64 = 4.0
+
+/// Tiny tolerance for IEEE-754 subtraction noise at exact half-step boundaries
+/// (e.g. `0.70 - 0.55 = 0.1499999999999999`).
+priv const SCRUB_HALF_STEP_EPSILON: f64 = 0.000_000_001
+
+/// Output of one frame of `ScrubTracker`.
+///
+/// Positive values correspond to fingers moving left (next workspace under macOS
+/// Natural scrolling); call `ScrubEvent.for_scroll_direction` to apply the user's
+/// scroll direction setting.
+@derive(Copy, Eq, Show)
+pub enum ScrubEvent {
+    /// Fingers are scrubbing horizontally: `progress` is continuous workspace steps from
+    /// the touch-down origin (`signed_travel / (2.0 * threshold)`), and `target_offset`
+    /// is the discrete workspace offset that will commit if fingers lift now.
+    Update { progress: f32, target_offset: i64 }
+    /// Fingers lifted while highlighting a non-zero offset: switch straight there.
+    Commit { steps: i64 }
+    /// Gesture ended on the starting workspace (`steps == 0`) or was cancelled (pointer
+    /// drag, extra contact, stale timeout, mode change): change nothing.
+    Cancel
+}
+
+/// Maps raw trackpad travel to workspace direction the way macOS Spaces does:
+/// with Natural scrolling on, swiping left advances (`+`); with Standard scrolling,
+/// swiping right advances (`+`).
+pub fn ScrubEvent.for_scroll_direction(event: ScrubEvent, direction: ScrollDirection) -> ScrubEvent {
+    if direction is .Natural {
+        return event
+    }
+    match event {
+        .Update { progress, target_offset } => .Update {
+            progress: -progress
+            target_offset: std.i64.saturating_sub(0, target_offset)
+        }
+        .Commit(steps) => .Commit(std.i64.saturating_sub(0, steps))
+        .Cancel => .Cancel
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScrubTracker.State {
+    Ready
+    /// Configured finger count is down, awaiting horizontal dominance (engage) or
+    /// vertical travel (disqualify for Mission Control / App Expose).
+    Pending { start_x: f64, start_y: f64 }
+    /// Horizontal scrub is actively tracking fingers.
+    Scrubbing { start_x: f64, target_offset: i64 }
+    /// Gesture ended or disqualified: ignore remaining touches until all fingers lift.
+    Spent
+}
+
+/// Tracks a continuous three- or four-finger horizontal scrub across workspaces.
+@derive(Copy, Eq, Show)
+pub struct ScrubTracker {
+    priv fingers: Fingers
+    priv threshold: Swipe.Threshold
+    priv state: ScrubTracker.State
+    priv last_frame: Option<f64>
+}
+
+/// Creates a scrub tracker for `fingers` contacts using `threshold` as half a step.
+pub fn ScrubTracker.new(fingers: Fingers, threshold: Swipe.Threshold) -> ScrubTracker {
+    ScrubTracker {
+        fingers
+        threshold
+        state: .Ready
+        last_frame: .None
+    }
+}
+
+pub fn ScrubTracker.default() -> ScrubTracker {
+    ScrubTracker.new(.Three, Swipe.Threshold.default())
+}
+
+impl std.Default for ScrubTracker {
+    fn default() -> ScrubTracker {
+        ScrubTracker.default()
+    }
+}
+
+/// Configured workspace-swipe finger count.
+pub fn ScrubTracker.fingers(tracker: ScrubTracker) -> Fingers {
+    tracker.fingers
+}
+
+/// Configured half-step travel threshold.
+pub fn ScrubTracker.threshold(tracker: ScrubTracker) -> Swipe.Threshold {
+    tracker.threshold
+}
+
+/// Whether a horizontal scrub is currently engaged (HUD picker active).
+pub fn ScrubTracker.is_scrubbing(tracker: ScrubTracker) -> bool {
+    tracker.state is .Scrubbing
+}
+
+/// Updates the configured finger count; cancels any active scrub if it changed.
+pub fn ScrubTracker.set_fingers(mut tracker: ScrubTracker, fingers: Fingers) -> Option<ScrubEvent> {
+    if tracker.fingers != fingers {
+        tracker.fingers = fingers
+        return tracker.reset()
+    }
+    .None
+}
+
+/// Updates the half-step travel threshold for subsequent frames.
+pub fn ScrubTracker.set_threshold(mut tracker: ScrubTracker, threshold: Swipe.Threshold) {
+    tracker.threshold = threshold
+}
+
+/// Notes a skipped partial report at `at` so the gap is not mistaken for a missed lift.
+pub fn ScrubTracker.hold(mut tracker: ScrubTracker, at: f64) {
+    tracker.last_frame = .Some(at)
+}
+
+/// Cancels an active scrub while spending the current touch sequence until every
+/// finger lifts (used for pointer drags / Three Finger Drag).
+pub fn ScrubTracker.cancel(mut tracker: ScrubTracker) -> Option<ScrubEvent> {
+    let was_scrubbing = tracker.is_scrubbing()
+    tracker.state = if was_scrubbing { .Spent } else { .Ready }
+    if was_scrubbing { .Some(.Cancel) } else { .None }
+}
+
+/// Ends any active or spent gesture completely, returning `Cancel` if one was active.
+pub fn ScrubTracker.reset(mut tracker: ScrubTracker) -> Option<ScrubEvent> {
+    let was_scrubbing = tracker.is_scrubbing()
+    tracker.state = .Ready
+    tracker.last_frame = .None
+    if was_scrubbing { .Some(.Cancel) } else { .None }
+}
+
+priv fn ScrubTracker.expected_count(tracker: ScrubTracker) -> u64 {
+    match tracker.fingers {
+        .Three => 3
+        .Four => 4
+    }
+}
+
+priv fn ScrubTracker.step_distance(tracker: ScrubTracker) -> f64 {
+    2.0 * tracker.threshold.fraction()
+}
+
+priv fn ScrubTracker.nearest_offset(progress: f64) -> i64 {
+    if progress == 0.0 {
+        return 0
+    }
+    (progress + progress.signum() * SCRUB_HALF_STEP_EPSILON).round().to_i64()
+}
+
+priv fn ScrubTracker.finish(target_offset: i64) -> ScrubEvent {
+    if target_offset == 0 {
+        .Cancel
+    } else {
+        .Commit(target_offset)
+    }
+}
+
+/// Feeds one accepted touch frame at `at` (seconds) without an explicit lift signal.
+pub fn ScrubTracker.frame(
+    mut tracker: ScrubTracker,
+    at: f64,
+    touches: [(f64, f64)],
+) -> Option<ScrubEvent> {
+    tracker.frame_with_lift(at, touches, .None)
+}
+
+/// Feeds one accepted touch frame at `at` (seconds); `touches` are the contacts on
+/// the trackpad, each `(x, y)` normalized in `0..=1`, and `lift` reports whether
+/// AppKit reported any contact ending or cancelling in this report.
+pub fn ScrubTracker.frame_with_lift(
+    mut tracker: ScrubTracker,
+    at: f64,
+    touches: [(f64, f64)],
+    lift: TouchLift,
+) -> Option<ScrubEvent> {
+    tracker.frame_outcome(at, touches, lift).0
+}
+
+/// Like `ScrubTracker.frame_with_lift`, also reporting whether an engaged scrub ended
+/// via finger release or peel-off (even when `target_offset == 0`), as opposed to a
+/// stale timeout, extra contact, or lost lift.
+pub fn ScrubTracker.frame_outcome(
+    mut tracker: ScrubTracker,
+    at: f64,
+    touches: [(f64, f64)],
+    lift: TouchLift,
+) -> (Option<ScrubEvent>, bool) {
+    let (stale_short, stale_scrub) = match tracker.last_frame {
+        .Some(last) => {
+            let dt = at - last
+            (
+                !(dt >= 0.0 && dt <= SWIPE_STALE_SECONDS),
+                !(dt >= 0.0 && dt <= SCRUB_HOLD_STALE_SECONDS),
+            )
+        }
+        .None => (false, false)
+    }
+    tracker.last_frame = .Some(at)
+
+    if tracker.state is .Scrubbing { start_x, target_offset } {
+        if stale_scrub {
+            tracker.state = .Ready
+            return (.Some(.Cancel), false)
+        }
+        if touches.is_empty() {
+            tracker.state = .Ready
+            return (.Some(ScrubTracker.finish(target_offset)), true)
+        }
+        let expected = tracker.expected_count()
+        if touches.len() < expected {
+            // Finger peel-off on release: commit the last full-count selection at once
+            // without letting the shifting partial centroid jump the marker. If AppKit
+            // explicitly reported a lift (even after a motionless pause > 0.5s, bounded
+            // by SCRUB_HOLD_STALE_SECONDS), commit; if no lift was reported and the gap
+            // exceeded SWIPE_STALE_SECONDS, treat it as a fresh gesture after a lost lift
+            // and fail safe with Cancel.
+            tracker.state = .Spent
+            return if lift is .Lifted || !stale_short {
+                (.Some(ScrubTracker.finish(target_offset)), true)
+            } else {
+                (.Some(.Cancel), false)
+            }
+        }
+        if touches.len() > expected {
+            // Extra contact (4th finger in 3-finger mode, or palm): cancel safely.
+            tracker.state = .Spent
+            return (.Some(.Cancel), false)
+        }
+        let (x, _) = swipe_centroid(touches)
+        let progress = -(x - start_x) / tracker.step_distance()
+        let next_offset = ScrubTracker.nearest_offset(progress)
+        tracker.state = .Scrubbing { start_x, target_offset: next_offset }
+        return (
+            .Some(.Update { progress: progress.to_f32(), target_offset: next_offset }),
+            false,
+        )
+    }
+
+    if stale_short {
+        tracker.state = .Ready
+    }
+    if touches.is_empty() {
+        tracker.state = .Ready
+        return (.None, false)
+    }
+    if touches.len() > SWIPE_MAX_FINGERS {
+        tracker.state = .Spent
+        return (.None, false)
+    }
+    if tracker.state is .Spent {
+        return (.None, false)
+    }
+    let .Some(fingers) = Fingers.of(touches.len()) else {
+        tracker.state = .Ready
+        return (.None, false)
+    }
+    if fingers != tracker.fingers {
+        match (tracker.fingers, fingers, tracker.state) {
+            (.Three, .Four, _) | (.Four, .Three, .Pending) => {
+                tracker.state = .Spent
+            }
+            _ => {
+                tracker.state = .Ready
+            }
+        }
+        return (.None, false)
+    }
+
+    let (x, y) = swipe_centroid(touches)
+    let (start_x, start_y) = match tracker.state {
+        .Pending { start_x: sx, start_y: sy } => (sx, sy)
+        _ => {
+            tracker.state = .Pending { start_x: x, start_y: y }
+            return (.None, false)
+        }
+    }
+    let dx = x - start_x
+    let dy = y - start_y
+    if dy.abs() >= SCRUB_ENGAGE_DISTANCE && dy.abs() > dx.abs() {
+        tracker.state = .Spent
+        return (.None, false)
+    }
+    if dx.abs() < SCRUB_ENGAGE_DISTANCE || dx.abs() < SWIPE_DOMINANCE * dy.abs() {
+        return (.None, false)
+    }
+    let progress = -dx / tracker.step_distance()
+    let target_offset = ScrubTracker.nearest_offset(progress)
+    tracker.state = .Scrubbing { start_x, target_offset }
+    (
+        .Some(.Update { progress: progress.to_f32(), target_offset }),
+        false,
+    )
+}

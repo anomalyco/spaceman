@@ -1,0 +1,353 @@
+/// `[labs] window_overlay`, the worker's half: what the overlay shows over each visible window,
+/// and its buttons, which act on that window whether or not it has focus. Title-free: bundle IDs,
+/// frames, workspaces, and window counts only.
+namespace spaceman.runtime
+
+/// The most windows one display's overlay carries.
+priv const OVERLAY_MAX_WINDOWS: u64 = 32
+/// The most apps a workspace names for a card's "send to" preview.
+priv const OVERLAY_MAX_WORKSPACE_APPS: u64 = 4
+/// The sides a tile can swap toward, in the order a card shows them: left, up, down, right.
+priv const OVERLAY_SWAP_SIDES: [spaceman.Direction; 4] = [
+    .Left,
+    .Up,
+    .Down,
+    .Right,
+]
+
+/// What one snapshot of the window server says, shared by every display's overlay.
+priv struct OverlayEvidence {
+    /// On-screen windows' frames, by window ID.
+    priv frames: std.BTreeMap<u32, spaceman.Rect>
+    /// On-screen window IDs, front-most first. Empty when the window server gave none.
+    priv stacking: Vec<u32>
+    priv focused: Option<spaceman.PhysicalWindowId>
+}
+
+@derive(Copy, Eq)
+priv enum OverlayWindowKind {
+    Tiled
+    Floating
+}
+
+priv fn window_overlay_command(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.WindowOverlayCommand,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let status = match command {
+        .Snapshot => runtime_status(runtime, 0, outputs)
+        .MoveTo { window, workspace } => {
+            move_window(mut runtime, window, workspace, outputs.clone())?
+        }
+        .ToggleFloat { window } => {
+            toggle_float_window(mut runtime, window, outputs.clone())?
+        }
+        .TogglePin { window } => {
+            toggle_pin_window(mut runtime, window, outputs.clone())?
+        }
+        .ToggleFullscreen { window } => {
+            let workspace = OverlayEvidence.visible_tile_workspace(runtime, window, outputs)?
+            toggle_fullscreen_with(mut runtime, window, workspace, outputs.clone())?
+        }
+        .Swap { window, direction } => {
+            let workspace = OverlayEvidence.visible_tile_workspace(runtime, window, outputs)?
+            reorder_window(mut runtime, window, workspace, direction, outputs.clone(), .Passive)?
+        }
+    }
+    status.window_overlay = .Some(build_window_overlay(mut runtime, outputs))
+    status
+}
+
+/// What the overlay shows: each managed display's visible windows and the workspaces they can go
+/// to.
+priv fn build_window_overlay(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> UiWindowOverlay needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    let tiles = navigation_tiles_for(runtime, visible.view_of())
+    // The full CG list retains bounds for hidden apps and ordered-out panels whose AXWindow still
+    // exists. Only fresh on-screen evidence can produce a card.
+    let frames = Backend.onscreen_window_frames().unwrap_or(std.BTreeMap.new())
+    // Read after the frames: a window missing here has left the screen since.
+    let stacking: Vec<u32> = if frames.is_empty() {
+        []
+    } else {
+        Backend.onscreen_window_order().unwrap_or([])
+    }
+    let focused = Backend.focused_window()
+    let evidence = OverlayEvidence {
+        frames: move frames
+        stacking: move stacking
+        focused
+    }
+    let displays: Vec<UiWindowOverlay.Display> = []
+    for resolved in visible {
+        if displays.len() >= HUD_MAX_DISPLAYS {
+            break
+        }
+        if runtime.scope.manages_selector(resolved.selector) {
+            displays.push(OverlayEvidence.build_display(
+                runtime,
+                resolved,
+                visible.view_of(),
+                tiles.view_of(),
+                evidence,
+                outputs,
+            ))
+        }
+    }
+    UiWindowOverlay { displays: move displays }
+}
+
+priv fn OverlayEvidence.visible_tile_workspace(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId fails { Error } {
+    match runtime.workspaces.workspace_of(window) {
+        .Some(workspace) if is_workspace_visible(runtime, workspace, outputs) => workspace
+        _ => fail .Message("Window is not a tile on an active workspace")
+    }
+}
+
+/// Each display's number by its ID: 1 the main display, 2 the secondary, then every further
+/// display left to right, as Settings > Workspaces counts them.
+priv fn OverlayEvidence.display_numbers(outputs: DisplayOutputs) -> std.BTreeMap<str, u64> {
+    let numbers = std.BTreeMap.new<str, u64>()
+    let next: u64 = 1
+    let main_id = outputs.main().id.clone()
+    numbers.insert(main_id.clone(), next)
+    next += 1
+    let secondary_id: Option<str> = match outputs.secondary() {
+        .Some(display) => {
+            let id = display.id.clone()
+            numbers.insert(id.clone(), next)
+            next += 1
+            .Some(move id)
+        }
+        .None => .None
+    }
+    for display in outputs.ordered() {
+        let is_secondary = match secondary_id {
+            .Some(id) => display.id == id
+            .None => false
+        }
+        if display.id != main_id && !is_secondary {
+            numbers.insert(display.id.clone(), next)
+            next += 1
+        }
+    }
+    numbers
+}
+
+/// `windows` (tiles, then floats) back to front as `stacking` (front-most first) has them, less
+/// every window that the stacked windows in front of it hide whole. A window `stacking` leaves out
+/// goes to the back, keeping its place among the others it leaves out, and hides nothing: only the
+/// window server's order proves one window is behind another.
+priv fn OverlayEvidence.stack(
+    move windows: Vec<UiWindowOverlay.Window>,
+    stacking: [u32],
+) -> Vec<UiWindowOverlay.Window> {
+    let ordered = move windows
+    sort_back_to_front(mut ordered, stacking) { window => window.window.window_id }
+    let hidden: Vec<bool> = []
+    for index in 0..ordered.len() {
+        let fronts: Vec<spaceman.Rect> = []
+        for front_index in (index + 1)..ordered.len() {
+            let front_id = ordered[front_index].window.window_id
+            let is_ranked = for id in stacking {
+                if id == front_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_ranked {
+                fronts.push(ordered[front_index].frame)
+            }
+        }
+        hidden.push(ordered[index].frame.is_covered_by(fronts.view_of()))
+    }
+    let out: Vec<UiWindowOverlay.Window> = []
+    let index: u64 = 0
+    for window in move ordered {
+        if !hidden[index] {
+            out.push(move window)
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn OverlayEvidence.visible_frame(
+    evidence: OverlayEvidence,
+    screen: spaceman.Rect,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> {
+    match evidence.frames.get_cloned(window.window_id) {
+        .Some(frame) => if frame.shows_on([screen]) { .Some(frame) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn OverlayEvidence.card(
+    runtime: WorkspaceRuntime,
+    evidence: OverlayEvidence,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    owner: spaceman.WorkspaceId,
+    kind: OverlayWindowKind,
+) -> UiWindowOverlay.Window {
+    UiWindowOverlay.Window {
+        window
+        bundle_id: runtime_bundle_id(runtime, window.app)
+        frame
+        workspace: owner
+        floating: kind == .Floating
+        pinned: runtime.workspaces.is_pinned(window)
+        focused: evidence.focused == .Some(window)
+        swaps: []
+    }
+}
+
+priv fn OverlayEvidence.build_display(
+    runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    visible: [ResolvedWorkspace],
+    tiles: [spaceman.NavigationTile],
+    evidence: OverlayEvidence,
+    outputs: DisplayOutputs,
+) -> UiWindowOverlay.Display {
+    let workspace = resolved.workspace
+    let fullscreen = runtime.workspaces.deck(workspace).is_monocle()
+    let local: Vec<spaceman.NavigationTile> = []
+    for tile in tiles {
+        if tile.workspace == workspace {
+            local.push(tile)
+        }
+    }
+    // Fullscreen Layout stacks every tile in one place: only the visible one in front shows.
+    let preferred_front: Option<spaceman.PhysicalWindowId> = match runtime.workspaces.preferred_focus(workspace) {
+        .Some(candidate) => {
+            let is_visible_local = for tile in local {
+                if tile.window == candidate
+                    && OverlayEvidence.visible_frame(evidence, resolved.screen, tile.window).is_some()
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_visible_local { .Some(candidate) } else { .None }
+        }
+        .None => .None
+    }
+    let front: Option<spaceman.PhysicalWindowId> = match preferred_front {
+        .Some(candidate) => .Some(candidate)
+        .None => for tile in local {
+            if OverlayEvidence.visible_frame(evidence, resolved.screen, tile.window).is_some() {
+                break .Some(tile.window)
+            }
+        } else {
+            .None
+        }
+    }
+    let windows: Vec<UiWindowOverlay.Window> = []
+    for tile in local {
+        if fullscreen && front != .Some(tile.window) {
+            continue
+        }
+        let .Some(frame) = OverlayEvidence.visible_frame(evidence, resolved.screen, tile.window) else {
+            continue
+        }
+        let card = OverlayEvidence.card(runtime, evidence, tile.window, frame, workspace, .Tiled)
+        if !fullscreen {
+            for i in 0..OVERLAY_SWAP_SIDES.len() {
+                let side = OVERLAY_SWAP_SIDES[i]
+                if spaceman.NavigationTile.target(local.view_of(), tile.window, side).is_some() {
+                    card.swaps.push(side)
+                }
+            }
+        }
+        windows.push(move card)
+    }
+    // Floats it owns and pins from anywhere, with on-screen evidence on this display. A pinned
+    // window straddling two displays gets one card, on the display holding its center.
+    let floats: Vec<UiWindowOverlay.Window> = []
+    for (window, owner) in runtime.workspaces.floating_entries() {
+        let pinned = runtime.workspaces.is_pinned(window)
+        if owner != workspace && !pinned {
+            continue
+        }
+        let .Some(frame) = OverlayEvidence.visible_frame(evidence, resolved.screen, window) else {
+            continue
+        }
+        if pinned && !resolved.screen.contains_center(frame) {
+            let owned_by_other = for other in visible {
+                if other.display_id != resolved.display_id
+                    && runtime.scope.manages_selector(other.selector)
+                    && other.screen.contains_center(frame)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if owned_by_other {
+                continue
+            }
+        }
+        floats.push(OverlayEvidence.card(runtime, evidence, window, frame, owner, .Floating))
+    }
+    floats.sort_by { left, right => std.Ord.cmp(left.window, right.window) }
+    windows.append_move(move floats)
+    let windows = OverlayEvidence.stack(move windows, evidence.stacking.view_of())
+    let excess = windows.len().saturating_sub(OVERLAY_MAX_WINDOWS)
+    if excess > 0 {
+        windows.drop_front(excess)
+    }
+    let numbers = OverlayEvidence.display_numbers(outputs)
+    let workspaces: Vec<UiWindowOverlay.Workspace> = []
+    for listed in all_ordered_workspaces(runtime, outputs) {
+        let selector = runtime.workspaces.assignment(listed)
+        if !runtime.workspaces.is_enabled(listed) || !runtime.scope.manages_selector(selector) {
+            continue
+        }
+        let held = runtime.workspaces.windows(listed)
+        let apps: Vec<str> = []
+        for window in held {
+            if apps.len() < OVERLAY_MAX_WORKSPACE_APPS
+                && runtime_bundle_id(runtime, window.app) is .Some(bundle)
+                && !apps.contains(bundle)
+            {
+                apps.push(move bundle)
+            }
+        }
+        let display = outputs.resolve(selector)
+        let is_listed_visible = for shown in visible {
+            if shown.workspace == listed {
+                break true
+            }
+        } else {
+            false
+        }
+        workspaces.push(UiWindowOverlay.Workspace {
+            workspace: listed
+            windows: held.len()
+            apps: move apps
+            on_this_display: display.id == resolved.display_id
+            display: numbers.get_cloned(display.id).unwrap_or(1)
+            visible: is_listed_visible
+        })
+    }
+    UiWindowOverlay.Display {
+        id: resolved.display_id.clone()
+        screen: resolved.screen
+        workspace
+        fullscreen
+        workspaces: move workspaces
+        windows: move windows
+    }
+}

@@ -1,0 +1,66 @@
+/// A floating window dropped on another display joins the workspace showing there, as a tile does.
+/// It keeps its frame and why it floats.
+namespace spaceman.runtime
+
+/// After a pointer drag of a float ends: when the window's center landed on a display other than
+/// its workspace's, move it to the workspace showing there. Returns `.None` (nothing changes) for
+/// a drop on the same display, a display showing no workspace, a pinned or summoned scratchpad
+/// window, or a parked one.
+priv fn drop_floating_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    move outputs: DisplayOutputs,
+) -> Option<CycleStatus> needs { Backend } fails { Error } {
+    let .Some(residency) = runtime.workspaces.residency(window) else {
+        return .None
+    }
+    let .Floating { workspace: source, pin, .. } = residency else {
+        return .None
+    }
+    if pin.by_hand || pin.by_rule || park_table_contains(runtime.parked, window) {
+        return .None
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    let source_index: Option<u64> = for index in 0..visible.len() {
+        if visible[index].workspace == source {
+            break .Some(index)
+        }
+    } else {
+        .None
+    }
+    let .Some(source_idx) = source_index else {
+        return .None
+    }
+    if !runtime.scope.manages_selector(visible[source_idx].selector) {
+        return .None
+    }
+    let frame_found: Option<spaceman.Rect> = match Backend.window_server_frame(window) {
+        .Some(frame) => .Some(frame)
+        .None => (try Backend.frame(window)).ok()
+    }
+    let .Some(frame) = frame_found else {
+        return .None
+    }
+    // The full display bounds, so a center over the Dock or menu bar still counts (#393).
+    let landed_index: Option<u64> = for index in 0..visible.len() {
+        if visible[index].screen.contains_center(frame) {
+            break .Some(index)
+        }
+    } else {
+        .None
+    }
+    let .Some(landed_idx) = landed_index else {
+        return .None
+    }
+    if visible[landed_idx].display_id == visible[source_idx].display_id
+        || !runtime.scope.manages_selector(visible[landed_idx].selector)
+    {
+        return .None
+    }
+    let target = visible[landed_idx].workspace
+    Backend.log(
+        "drop: float $window joins workspace ${target.to_str()} on its new display (was ${source.to_str()})",
+    )
+    let status = move_window(mut runtime, window, target, move outputs)?
+    .Some(move status)
+}

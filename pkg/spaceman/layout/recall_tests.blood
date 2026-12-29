@@ -1,0 +1,689 @@
+namespace spaceman
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RecallTestOrigin {
+    Auto
+    Manual
+}
+
+priv fn sample_recall_slot(id: u64) -> Slot {
+    Slot.bound(
+        SlotId.new(id),
+        PhysicalWindowId {
+            app: AppInstanceId { pid: id.to_i32(), launched_at: 1 }
+            window_id: id.to_u32()
+        },
+    )
+}
+
+priv fn sample_recall_placement_map(placements: [(SlotId, Rect)]) -> std.BTreeMap<SlotId, Rect> {
+    let map = std.BTreeMap.new<SlotId, Rect>()
+    for entry in placements {
+        map.insert(entry.0, entry.1)
+    }
+    map
+}
+
+priv fn sample_recall_five_app_ultrawide() -> (LayoutTree, std.BTreeMap<SlotId, str>, Rect) {
+    let output = Rect.new(0, 0, 5120, 1440)
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.example.Aside")
+    bundles.insert(SlotId.new(2), "com.example.Slack")
+    bundles.insert(SlotId.new(3), "com.example.Zed")
+    bundles.insert(SlotId.new(4), "com.example.Rex")
+    bundles.insert(SlotId.new(5), "com.example.Zen")
+    let tree = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: false
+        children: [
+            layout_child(1024, .Split {
+                axis: .Vertical
+                auto_axis: false
+                children: [
+                    layout_child(576, .Leaf(SlotId.new(1))),
+                    layout_child(864, .Leaf(SlotId.new(2))),
+                ]
+            }),
+            layout_child(1536, .Leaf(SlotId.new(3))),
+            layout_child(1280, .Leaf(SlotId.new(4))),
+            layout_child(1280, .Leaf(SlotId.new(5))),
+        ]
+    })
+    (move tree, move bundles, output)
+}
+
+/// Recalls C into `[A | (B over C)]`, closes A, and returns B and C's frames.
+priv fn sample_recall_then_close_left(
+    origin: RecallTestOrigin,
+) -> (Vec<(SlotId, Rect)>, Vec<(SlotId, Rect)>) needs { std.test.Asserts } fails { std.NotFound } {
+    let output = Rect.new(0, 0, 2560, 1410)
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.example.A")
+    bundles.insert(SlotId.new(2), "com.example.B")
+    bundles.insert(SlotId.new(3), "com.example.C")
+    let inner_auto = origin == .Auto
+    let original = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Leaf(SlotId.new(1))),
+            layout_child(1, .Split {
+                axis: .Vertical
+                auto_axis: inner_auto
+                children: [
+                    layout_child(1, .Leaf(SlotId.new(2))),
+                    layout_child(1, .Leaf(SlotId.new(3))),
+                ]
+            }),
+        ]
+    })
+    let remembered = original.remember_tile(SlotId.new(3), bundles).get()?
+    let control = original.clone()
+    let _ = control.sync_near(
+        .Horizontal,
+        [sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+
+    let recalled = original.clone()
+    let _ = recalled.sync_near(
+        .Horizontal,
+        [sample_recall_slot(1), sample_recall_slot(2)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+    let recalled_map = std.BTreeMap.new<SlotId, RememberedTile>()
+    recalled_map.insert(SlotId.new(3), move remembered)
+    let no_shown: Option<LayoutTree> = .None
+    assert recalled.sync_shown_with_recalled(
+        .Horizontal,
+        [sample_recall_slot(1), sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+        no_shown,
+        recalled_map,
+        bundles,
+    )
+    assert recalled.placements(output) == original.placements(output)
+    let _ = recalled.sync_near(
+        .Horizontal,
+        [sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+    (control.placements(output), recalled.placements(output))
+}
+
+test "each departing tile in a five app nested layout returns to its exact frame" {
+    let (original, bundles, output) = sample_recall_five_app_ultrawide()
+    let expected = original.placements(output)
+    let all_ids: [u64; 5] = [1, 2, 3, 4, 5]
+    let all_slots = [sample_recall_slot(id) for id in all_ids]
+
+    for departed_raw in all_ids {
+        let departed = SlotId.new(departed_raw)
+        let remembered = original.remember_tile(departed, bundles).get()?
+        let tree = original.clone()
+        let remaining_slots: Vec<Slot> = []
+        let live_bundles = std.BTreeMap.new<SlotId, str>()
+        for id in all_ids {
+            if id != departed_raw {
+                let s = sample_recall_slot(id)
+                let bundle = bundles.get_cloned(s.id).get()?
+                live_bundles.insert(s.id, move bundle)
+                remaining_slots.push(move s)
+            }
+        }
+        assert tree.sync_near(
+            .Horizontal,
+            remaining_slots,
+            .Some(remaining_slots[0].id),
+            .Dwindle,
+            output,
+        )
+        assert tree.insert_remembered(departed, remembered, live_bundles)
+        tree.validate(all_slots)?
+
+        let restored = sample_recall_placement_map(tree.placements(output))
+        for entry in expected {
+            let (id, want) = entry
+            let got = restored.get_cloned(id).get()?
+            assert got.approximately_equals(want, 1)
+        }
+    }
+}
+
+test "rebuilding a five app nested layout from empty converges under scrambled orders" {
+    let (original, bundles, output) = sample_recall_five_app_ultrawide()
+    let expected = original.placements(output)
+    let tiles = std.BTreeMap.new<SlotId, RememberedTile>()
+    for id in [1u64, 2, 3, 4, 5] {
+        let s = SlotId.new(id)
+        let tile = original.remember_tile(s, bundles).get()?
+        tiles.insert(s, move tile)
+    }
+
+    let orders: [[u64; 5]; 6] = [
+        [1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1],
+        [5, 2, 4, 1, 3],
+        [1, 2, 5, 3, 4],
+        [5, 1, 2, 4, 3],
+        [3, 5, 1, 4, 2],
+    ]
+    let no_shown: Option<LayoutTree> = .None
+    for order in orders {
+        let tree = LayoutTree.default()
+        let present: Vec<Slot> = []
+        for id in order {
+            let slot_id = SlotId.new(id)
+            present.push(sample_recall_slot(id))
+            let recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+            let tile = tiles.get_cloned(slot_id).get()?
+            recalled.insert(slot_id, move tile)
+            let live_bundles = std.BTreeMap.new<SlotId, str>()
+            for p in present {
+                let bundle = bundles.get_cloned(p.id).get()?
+                live_bundles.insert(p.id, move bundle)
+            }
+            assert tree.sync_shown_with_recalled(
+                .Horizontal,
+                present,
+                .Some(present[0].id),
+                .Dwindle,
+                output,
+                no_shown,
+                recalled,
+                live_bundles,
+            )
+            tree.validate(present)?
+        }
+        let restored = sample_recall_placement_map(tree.placements(output))
+        for entry in expected {
+            let (id, want) = entry
+            let got = restored.get_cloned(id).get()?
+            assert got.approximately_equals(want, 1)
+        }
+    }
+}
+
+test "nested binary dwindle tree preserves inner split and weights on relaunch" {
+    let output = Rect.new(0, 0, 2560, 1440)
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.example.Left")
+    bundles.insert(SlotId.new(2), "com.example.Mid")
+    bundles.insert(SlotId.new(3), "com.example.Right")
+    // Split(H, [Left(50%), Split(H, [Mid(60% of right = 30%), Right(40% of right = 20%)])])
+    let original = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1280, .Leaf(SlotId.new(1))),
+            layout_child(1280, .Split {
+                axis: .Horizontal
+                auto_axis: true
+                children: [
+                    layout_child(768, .Leaf(SlotId.new(2))),
+                    layout_child(512, .Leaf(SlotId.new(3))),
+                ]
+            }),
+        ]
+    })
+    let expected = original.placements(output)
+    let mid_tile = original.remember_tile(SlotId.new(2), bundles).get()?
+
+    let tree = move original
+    let remaining = [sample_recall_slot(1), sample_recall_slot(3)]
+    let _ = tree.sync_near(.Horizontal, remaining, .Some(SlotId.new(1)), .Dwindle, output)
+    let live_bundles = std.BTreeMap.new<SlotId, str>()
+    live_bundles.insert(SlotId.new(1), "com.example.Left")
+    live_bundles.insert(SlotId.new(3), "com.example.Right")
+    assert tree.insert_remembered(SlotId.new(2), mid_tile, live_bundles)
+    tree.validate([sample_recall_slot(1), sample_recall_slot(2), sample_recall_slot(3)])?
+
+    let restored = sample_recall_placement_map(tree.placements(output))
+    for entry in expected {
+        let (id, want) = entry
+        let got = restored.get_cloned(id).get()?
+        assert got.approximately_equals(want, 1)
+    }
+}
+
+test "missing neighbors fall back so caller splits the focused tile" {
+    let (original, bundles, _) = sample_recall_five_app_ultrawide()
+    let rex_tile = original.remember_tile(SlotId.new(4), bundles).get()?
+
+    let unrelated = LayoutTree.flat(.Horizontal, [SlotId.new(10), SlotId.new(11)])
+    assert unrelated.move_relative(SlotId.new(11), SlotId.new(10), .Right)
+    let unrelated_bundles = std.BTreeMap.new<SlotId, str>()
+    unrelated_bundles.insert(SlotId.new(10), "com.example.Browser")
+    unrelated_bundles.insert(SlotId.new(11), "com.example.Mail")
+    assert !unrelated.insert_remembered(SlotId.new(4), rex_tile, unrelated_bundles)
+}
+
+test "a same app pair returning together keeps its order" {
+    // Two Brave windows side by side; the right one went into native
+    // fullscreen, then both left and came back in one change (#947).
+    let output = Rect.new(0, 0, 2560, 1440)
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.brave.Browser")
+    bundles.insert(SlotId.new(2), "com.brave.Browser")
+    let original = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Leaf(SlotId.new(1))),
+            layout_child(1, .Leaf(SlotId.new(2))),
+        ]
+    })
+    let expected = original.placements(output)
+    let right_tile = original.remember_tile(SlotId.new(2), bundles).get()?
+
+    // Only the fullscreen window has a remembered place, and it is listed first.
+    let returning = [sample_recall_slot(2), sample_recall_slot(1)]
+    let recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    recalled.insert(SlotId.new(2), move right_tile)
+    let tree = LayoutTree.default()
+    let no_shown: Option<LayoutTree> = .None
+    assert tree.sync_shown_with_recalled(
+        .Horizontal,
+        returning,
+        .None,
+        .Dwindle,
+        output,
+        no_shown,
+        recalled,
+        bundles,
+    )
+    tree.validate(returning)?
+    let restored = sample_recall_placement_map(tree.placements(output))
+    for entry in expected {
+        let (id, want) = entry
+        let got = restored.get_cloned(id).get()?
+        assert got.approximately_equals(want, 1)
+    }
+}
+
+test "recalled splits keep their automatic or manual origin" {
+    let (auto_control, auto_recalled) = sample_recall_then_close_left(.Auto)?
+    assert auto_recalled == auto_control
+    assert auto_recalled[1].1.y == 0
+
+    let (manual_control, manual_recalled) = sample_recall_then_close_left(.Manual)?
+    assert manual_recalled == manual_control
+    assert manual_recalled[1].1.x == 0
+}
+
+test "dwindle outer tile restart reorients flipped sibling subtree" {
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.example.A")
+    bundles.insert(SlotId.new(2), "com.example.B")
+    bundles.insert(SlotId.new(3), "com.example.C")
+    let no_shown: Option<LayoutTree> = .None
+
+    let outputs: [Rect; 2] = [Rect.new(0, 0, 1440, 900), Rect.new(0, 0, 2560, 1410)]
+    for output in outputs {
+        let original = layout_tree_from_root(.Split {
+            axis: .Horizontal
+            auto_axis: true
+            children: [
+                layout_child(1, .Leaf(SlotId.new(1))),
+                layout_child(1, .Split {
+                    axis: .Vertical
+                    auto_axis: true
+                    children: [
+                        layout_child(1, .Leaf(SlotId.new(2))),
+                        layout_child(1, .Leaf(SlotId.new(3))),
+                    ]
+                }),
+            ]
+        })
+        let expected = original.placements(output)
+        let tile_a = original.remember_tile(SlotId.new(1), bundles).get()?
+
+        let tree = original.clone()
+        assert tree.sync_near(
+            .Horizontal,
+            [sample_recall_slot(2), sample_recall_slot(3)],
+            .Some(SlotId.new(2)),
+            .Dwindle,
+            output,
+        )
+        let flipped = tree.placements(output)
+        assert flipped[0].1.y == 0 && flipped[1].1.y == 0
+        let recalled_map = std.BTreeMap.new<SlotId, RememberedTile>()
+        recalled_map.insert(SlotId.new(1), tile_a.clone())
+        let all_slots = [sample_recall_slot(1), sample_recall_slot(2), sample_recall_slot(3)]
+        assert tree.sync_shown_with_recalled(
+            .Horizontal,
+            all_slots,
+            .Some(SlotId.new(2)),
+            .Dwindle,
+            output,
+            no_shown,
+            recalled_map,
+            bundles,
+        )
+        tree.validate(all_slots)?
+        assert tree.placements(output) == expected
+
+        let engine = Engine.default()
+        engine.insert_slot_with(sample_recall_slot(1), .Dwindle, output, .None)
+        engine.insert_slot_with(sample_recall_slot(2), .Dwindle, output, .Some(SlotId.new(1)))
+        engine.insert_slot_with(sample_recall_slot(3), .Dwindle, output, .Some(SlotId.new(2)))
+        engine.commit_layout_tree(original.clone())
+        let win_a = sample_recall_slot(1).bound_window().get()?
+        assert engine.take_slot_with(win_a, .Dwindle, output).is_some()
+        let engine_flipped = engine.layout().placements(output)
+        assert engine_flipped[0].1.y == 0 && engine_flipped[1].1.y == 0
+        let live_bundles = std.BTreeMap.new<SlotId, str>()
+        live_bundles.insert(SlotId.new(2), "com.example.B")
+        live_bundles.insert(SlotId.new(3), "com.example.C")
+        engine.insert_recalled_slot_with(
+            sample_recall_slot(1),
+            .Dwindle,
+            output,
+            .None,
+            .Some(move tile_a),
+            live_bundles,
+        )
+        assert engine.layout().placements(output) == expected
+    }
+
+    // Right-side outer tile: H(auto)[V(auto)[B, C], A].
+    let output = Rect.new(0, 0, 1440, 900)
+    let right_orig = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Split {
+                axis: .Vertical
+                auto_axis: true
+                children: [
+                    layout_child(1, .Leaf(SlotId.new(2))),
+                    layout_child(1, .Leaf(SlotId.new(3))),
+                ]
+            }),
+            layout_child(1, .Leaf(SlotId.new(1))),
+        ]
+    })
+    let right_expected = right_orig.placements(output)
+    let right_tile_a = right_orig.remember_tile(SlotId.new(1), bundles).get()?
+    let right_tree = move right_orig
+    assert right_tree.sync_near(
+        .Horizontal,
+        [sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+    let right_recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    right_recalled.insert(SlotId.new(1), move right_tile_a)
+    let three_slots = [sample_recall_slot(1), sample_recall_slot(2), sample_recall_slot(3)]
+    assert right_tree.sync_shown_with_recalled(
+        .Horizontal,
+        three_slots,
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+        no_shown,
+        right_recalled,
+        bundles,
+    )
+    right_tree.validate(three_slots)?
+    assert right_tree.placements(output) == right_expected
+
+    // Four-window spiral: H(auto)[A, V(auto)[B, H(auto)[C, D]]].
+    bundles.insert(SlotId.new(4), "com.example.D")
+    let spiral_orig = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Leaf(SlotId.new(1))),
+            layout_child(1, .Split {
+                axis: .Vertical
+                auto_axis: true
+                children: [
+                    layout_child(1, .Leaf(SlotId.new(2))),
+                    layout_child(1, .Split {
+                        axis: .Horizontal
+                        auto_axis: true
+                        children: [
+                            layout_child(1, .Leaf(SlotId.new(3))),
+                            layout_child(1, .Leaf(SlotId.new(4))),
+                        ]
+                    }),
+                ]
+            }),
+        ]
+    })
+    let spiral_expected = spiral_orig.placements(output)
+    let four_slots = [
+        sample_recall_slot(1),
+        sample_recall_slot(2),
+        sample_recall_slot(3),
+        sample_recall_slot(4),
+    ]
+    for departed_raw in [1u64, 2] {
+        let departed = SlotId.new(departed_raw)
+        let tile = spiral_orig.remember_tile(departed, bundles).get()?
+        let remaining: Vec<Slot> = []
+        for id in [1u64, 2, 3, 4] {
+            if id != departed_raw {
+                remaining.push(sample_recall_slot(id))
+            }
+        }
+        let spiral = spiral_orig.clone()
+        assert spiral.sync_near(.Horizontal, remaining, .Some(remaining[0].id), .Dwindle, output)
+        let spiral_recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+        spiral_recalled.insert(departed, move tile)
+        assert spiral.sync_shown_with_recalled(
+            .Horizontal,
+            four_slots,
+            .Some(remaining[0].id),
+            .Dwindle,
+            output,
+            no_shown,
+            spiral_recalled,
+            bundles,
+        )
+        spiral.validate(four_slots)?
+        assert spiral.placements(output) == spiral_expected
+    }
+}
+
+test "dwindle recall keeps manual, flat three column, and columns mode splits flat" {
+    let output = Rect.new(0, 0, 1440, 900)
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    bundles.insert(SlotId.new(1), "com.example.A")
+    bundles.insert(SlotId.new(2), "com.example.B")
+    bundles.insert(SlotId.new(3), "com.example.C")
+    let all_slots = [sample_recall_slot(1), sample_recall_slot(2), sample_recall_slot(3)]
+    let no_shown: Option<LayoutTree> = .None
+
+    let nested = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Leaf(SlotId.new(1))),
+            layout_child(1, .Split {
+                axis: .Vertical
+                auto_axis: true
+                children: [
+                    layout_child(1, .Leaf(SlotId.new(2))),
+                    layout_child(1, .Leaf(SlotId.new(3))),
+                ]
+            }),
+        ]
+    })
+    let nested_tile_a = nested.remember_tile(SlotId.new(1), bundles).get()?
+
+    // Manual auto_axis: false horizontal split stays flat.
+    let manual = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: false
+        children: [
+            layout_child(1, .Leaf(SlotId.new(2))),
+            layout_child(1, .Leaf(SlotId.new(3))),
+        ]
+    })
+    let manual_recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    manual_recalled.insert(SlotId.new(1), nested_tile_a.clone())
+    assert manual.sync_shown_with_recalled(
+        .Horizontal,
+        all_slots,
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+        no_shown,
+        manual_recalled,
+        bundles,
+    )
+    let manual_frames = manual.placements(output)
+    assert (manual_frames.all { entry => entry.1.y == 0 && entry.1.height == output.height })
+
+    // Flat 3-column H[A, B, C] (after.len() == 2) stays flat.
+    let flat_orig = layout_tree_from_root(.Split {
+        axis: .Horizontal
+        auto_axis: true
+        children: [
+            layout_child(1, .Leaf(SlotId.new(1))),
+            layout_child(1, .Leaf(SlotId.new(2))),
+            layout_child(1, .Leaf(SlotId.new(3))),
+        ]
+    })
+    let flat_expected = flat_orig.placements(output)
+    let flat_tile_a = flat_orig.remember_tile(SlotId.new(1), bundles).get()?
+    assert flat_tile_a.splits[0].after.len() == 2
+    let flat_tree = move flat_orig
+    assert flat_tree.sync_near(
+        .Horizontal,
+        [sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+    let flat_recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    flat_recalled.insert(SlotId.new(1), move flat_tile_a)
+    assert flat_tree.sync_shown_with_recalled(
+        .Horizontal,
+        all_slots,
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+        no_shown,
+        flat_recalled,
+        bundles,
+    )
+    assert flat_tree.placements(output) == flat_expected
+
+    // LayoutMode.Columns does not reorient the flipped H(auto)[B, C] split.
+    let cols_tree = move nested
+    assert cols_tree.sync_near(
+        .Horizontal,
+        [sample_recall_slot(2), sample_recall_slot(3)],
+        .Some(SlotId.new(2)),
+        .Dwindle,
+        output,
+    )
+    let cols_recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    cols_recalled.insert(SlotId.new(1), move nested_tile_a)
+    assert cols_tree.sync_shown_with_recalled(
+        .Horizontal,
+        all_slots,
+        .Some(SlotId.new(2)),
+        .Columns,
+        output,
+        no_shown,
+        cols_recalled,
+        bundles,
+    )
+    let cols_frames = cols_tree.placements(output)
+    assert (cols_frames.all { entry => entry.1.y == 0 && entry.1.height == output.height })
+}
+
+test "same bundle sibling branches are not double counted on recall" {
+    let output = Rect.new(0, 0, 1200, 800)
+    let no_shown: Option<LayoutTree> = .None
+
+    // Equal 3-window same-bundle flat split H[A1, A2, A3] rebuilt as A1, A3, A2.
+    let same_bundles = std.BTreeMap.new<SlotId, str>()
+    same_bundles.insert(SlotId.new(1), "com.example.A")
+    same_bundles.insert(SlotId.new(2), "com.example.A")
+    same_bundles.insert(SlotId.new(3), "com.example.A")
+    let triple = LayoutTree.flat(.Horizontal, [SlotId.new(1), SlotId.new(2), SlotId.new(3)])
+    let triple_tiles = std.BTreeMap.new<SlotId, RememberedTile>()
+    for id in [1u64, 2, 3] {
+        let slot_id = SlotId.new(id)
+        triple_tiles.insert(slot_id, triple.remember_tile(slot_id, same_bundles).get()?)
+    }
+    let rebuilt = LayoutTree.default()
+    let present: Vec<Slot> = []
+    for id in [1u64, 3, 2] {
+        let slot_id = SlotId.new(id)
+        present.push(sample_recall_slot(id))
+        let recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+        recalled.insert(slot_id, triple_tiles.get_cloned(slot_id).get()?)
+        assert rebuilt.sync_shown_with_recalled(
+            .Horizontal,
+            present,
+            .Some(present[0].id),
+            .Columns,
+            output,
+            no_shown,
+            recalled,
+            same_bundles,
+        )
+    }
+    let rebuilt_map = sample_recall_placement_map(rebuilt.placements(output))
+    assert rebuilt_map.get_cloned(SlotId.new(1)).get()?.approximately_equals(Rect.new(0, 0, 400, 800), 2)
+    assert rebuilt_map.get_cloned(SlotId.new(2)).get()?.approximately_equals(Rect.new(400, 0, 400, 800), 2)
+    assert rebuilt_map.get_cloned(SlotId.new(3)).get()?.approximately_equals(Rect.new(800, 0, 400, 800), 2)
+
+    // H[A1, A2, B] with A2 closed and B relaunched gives 50/50.
+    let pair_bundles = std.BTreeMap.new<SlotId, str>()
+    pair_bundles.insert(SlotId.new(1), "com.example.A")
+    pair_bundles.insert(SlotId.new(2), "com.example.A")
+    pair_bundles.insert(SlotId.new(3), "com.example.B")
+    let aab = LayoutTree.flat(.Horizontal, [SlotId.new(1), SlotId.new(2), SlotId.new(3)])
+    let tile_b = aab.remember_tile(SlotId.new(3), pair_bundles).get()?
+    assert aab.sync_near(.Horizontal, [sample_recall_slot(1)], .Some(SlotId.new(1)), .Columns, output)
+    let live_a1 = std.BTreeMap.new<SlotId, str>()
+    live_a1.insert(SlotId.new(1), "com.example.A")
+    assert aab.insert_remembered(SlotId.new(3), tile_b, live_a1)
+    let aab_map = sample_recall_placement_map(aab.placements(output))
+    assert aab_map.get_cloned(SlotId.new(1)).get()?.approximately_equals(Rect.new(0, 0, 600, 800), 2)
+    assert aab_map.get_cloned(SlotId.new(3)).get()?.approximately_equals(Rect.new(600, 0, 600, 800), 2)
+
+    // H[A1, A2, C, B] with A2 closed and B relaunched gives equal thirds.
+    let quad_bundles = std.BTreeMap.new<SlotId, str>()
+    quad_bundles.insert(SlotId.new(1), "com.example.A")
+    quad_bundles.insert(SlotId.new(2), "com.example.A")
+    quad_bundles.insert(SlotId.new(3), "com.example.C")
+    quad_bundles.insert(SlotId.new(4), "com.example.B")
+    let aacb = LayoutTree.flat(
+        .Horizontal,
+        [SlotId.new(1), SlotId.new(2), SlotId.new(3), SlotId.new(4)],
+    )
+    let quad_tile_b = aacb.remember_tile(SlotId.new(4), quad_bundles).get()?
+    assert aacb.sync_near(
+        .Horizontal,
+        [sample_recall_slot(1), sample_recall_slot(3)],
+        .Some(SlotId.new(1)),
+        .Columns,
+        output,
+    )
+    let live_ac = std.BTreeMap.new<SlotId, str>()
+    live_ac.insert(SlotId.new(1), "com.example.A")
+    live_ac.insert(SlotId.new(3), "com.example.C")
+    assert aacb.insert_remembered(SlotId.new(4), quad_tile_b, live_ac)
+    let aacb_map = sample_recall_placement_map(aacb.placements(output))
+    assert aacb_map.get_cloned(SlotId.new(1)).get()?.approximately_equals(Rect.new(0, 0, 400, 800), 2)
+    assert aacb_map.get_cloned(SlotId.new(3)).get()?.approximately_equals(Rect.new(400, 0, 400, 800), 2)
+    assert aacb_map.get_cloned(SlotId.new(4)).get()?.approximately_equals(Rect.new(800, 0, 400, 800), 2)
+}

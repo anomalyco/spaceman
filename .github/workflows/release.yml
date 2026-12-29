@@ -1,0 +1,274 @@
+name: Release
+
+# Builds, signs, notarizes, and publishes the Blood rewrite of Spaceman for
+# Apple silicon from one exact commit of `blood` to Anomaly's release service
+# `spaceman/desktop` `beta` channel (https://anoma.ly/release/spaceman).
+# Manual dispatch only; never touches `stable`, `dev`, `v*` tags, or Homebrew.
+#
+# - build-macos and verify-macos run repository code with no environment, no
+#   secrets, no id-token, and no Actions caches.
+# - sign-macos and publish run in the `release` environment, check out only
+#   .github/release/, and run only those scripts and SHA-pinned actions on
+#   digest-verified artifacts treated as data. Apple credentials come from AWS
+#   Secrets Manager (role/github/spaceman-release) through GitHub OIDC and live
+#   only in the single step that reads them (.github/release/with-secrets.sh).
+# - CODEOWNERS requires @thdxr review for changes under .github/.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Run from blood. check (build, sign, and verify only) or beta (publish beta channel).
+        type: choice
+        options: [check, beta]
+        default: check
+      version:
+        description: Strict SemVer prerelease for beta (e.g. 0.4.0-beta.1); check defaults to 0.0.0-check.<run>.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-blood-${{ inputs.channel || 'check' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SPACEMAN_TEAM_ID: 5NZ4Q7NXJ4
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/blood'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      bundle-version: ${{ steps.plan.outputs.bundle-version }}
+      build-number: ${{ steps.plan.outputs.build-number }}
+      channel: ${{ steps.plan.outputs.channel }}
+      release-channel: ${{ steps.plan.outputs.release-channel }}
+      service: ${{ steps.plan.outputs.service }}
+      notes-url: ${{ steps.plan.outputs.notes-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /app/Info.plist
+            /scripts/install-toolchain.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: plan
+        run: SHA=$(git rev-parse HEAD) bash .github/release/plan.sh
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+
+  # ---- Build: repository code; no environment, secrets, or id-token ---------
+
+  build-macos:
+    needs: plan
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          cache_dir="$RUNNER_TEMP/blood-cache"
+          mkdir -p "$cache_dir"
+          chmod 0700 "$cache_dir"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          bash scripts/install-toolchain.sh
+      - name: Check metadata, canon, and tests
+        run: |
+          set -euo pipefail
+          scripts/validate-release.sh --metadata-only
+          bash scripts/check.sh lint
+          bash scripts/build-macos.sh --test -- --all-reaching
+      - name: Build Spaceman.app
+        env:
+          SPACEMAN_RELEASE_UNSIGNED: "1"
+          SPACEMAN_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+          SPACEMAN_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          SPACEMAN_BUILD_NUMBER: ${{ needs.plan.outputs.build-number }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos.sh --release > "$RUNNER_TEMP/bundle.out"
+          bundle=$(tail -n 1 "$RUNNER_TEMP/bundle.out")
+          [ "$bundle" = "$PWD/out/Spaceman.app" ] || { echo "::error::build-macos.sh made $bundle."; exit 1; }
+          SPACEMAN_RELEASE_ARCH=arm64 scripts/validate-release.sh --unsigned "$bundle"
+          mkdir -p "$RUNNER_TEMP/macos"
+          /usr/bin/ditto -c -k --keepParent "$bundle" "$RUNNER_TEMP/macos/Spaceman.app.zip"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-macos-arm64
+          path: ${{ runner.temp }}/macos
+
+  # ---- Sign: release environment; only .github/release/ is checked out ------
+
+  sign-macos:
+    needs: [plan, build-macos]
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SPACEMAN_VERSION: ${{ needs.plan.outputs.version }}
+      SPACEMAN_BUNDLE_VERSION: ${{ needs.plan.outputs.bundle-version }}
+      SPACEMAN_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+      SPACEMAN_BUILD_NUMBER: ${{ needs.plan.outputs.build-number }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Require the Apple values
+        env:
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          [ -n "$KEY_ID" ] && [ -n "$ISSUER" ] ||
+            { echo "::error::The release environment needs APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID."; exit 1; }
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: build-macos-arm64
+          digests: build-macos-arm64=${{ needs.build-macos.outputs.digest }}
+      - id: aws
+        name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/spaceman-release
+          role-session-name: spaceman-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import the certificate and notary key
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign, notarize, and staple
+        env:
+          SPACEMAN_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          SPACEMAN_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/build-macos-arm64/Spaceman.app.zip" "$RUNNER_TEMP/out"
+      - name: Remove the credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/credentials"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: sign-macos
+          path: ${{ runner.temp }}/out
+
+  # ---- Verify: repository code on the signed files; no secrets --------------
+
+  verify-macos:
+    needs: [plan, sign-macos]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 20
+    env:
+      SPACEMAN_VERSION: ${{ needs.plan.outputs.version }}
+      SPACEMAN_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+      SPACEMAN_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      SPACEMAN_BUILD_NUMBER: ${{ needs.plan.outputs.build-number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-macos
+          digests: sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Check the signed app
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/in/sign-macos"
+          zip="Spaceman-$SPACEMAN_VERSION-macos-arm64.zip"
+          (cd "$dir" && shasum -a 256 -c "$zip.sha256")
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          /usr/bin/ditto -x -k "$dir/$zip" "$check"
+          app="$check/Spaceman.app"
+          SPACEMAN_RELEASE_ARCH=arm64 scripts/validate-release.sh "$app" "$dir/$zip"
+          details=$(codesign --display --verbose=4 "$app" 2>&1)
+          grep -qx "TeamIdentifier=$SPACEMAN_TEAM_ID" <<< "$details" || { echo "::error::Not signed by team $SPACEMAN_TEAM_ID."; exit 1; }
+          update_req="$(< .github/release/update-requirement.txt)"
+          [ -n "$update_req" ] || { echo "::error::.github/release/update-requirement.txt is empty."; exit 1; }
+          cmp -s .github/release/update-requirement.txt app/update-requirement.txt ||
+            { echo "::error::app/update-requirement.txt drifted from .github/release/update-requirement.txt."; exit 1; }
+          codesign --verify --deep --strict --all-architectures --verbose=2 -R "=$update_req" "$app"
+          spctl --assess --type execute --verbose=2 "$app" 2>&1 | tee "$check/spctl.txt"
+          grep -q 'source=Notarized Developer ID' "$check/spctl.txt" || { echo "::error::Gatekeeper does not see a notarized Developer ID app."; exit 1; }
+          [ "$("$app/Contents/MacOS/spaceman" --version)" = "spaceman $SPACEMAN_VERSION" ]
+          [ "$("$app/Contents/MacOS/spaceman-agent" --version)" = "spaceman-agent $SPACEMAN_VERSION" ]
+          "$app/Contents/MacOS/spaceman" config-check config.example.toml
+          "$app/Contents/MacOS/spaceman" replay fixtures/ghostty-tab-replacement.json >/dev/null
+          codesign -dv "$app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- Publish: release environment; only .github/release/ is checked out ---
+
+  publish:
+    needs: [plan, sign-macos, verify-macos]
+    if: needs.plan.outputs.channel == 'beta'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      SPACEMAN_VERSION: ${{ needs.plan.outputs.version }}
+      SPACEMAN_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-macos
+          digests: sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Publish
+        env:
+          NOTES_URL: ${{ needs.plan.outputs.notes-url }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/in/sign-macos"
+          bash .github/release/release-service.sh publish "$dir" "$NOTES_URL"
+          { echo '### Manifest'; echo '```json'; cat "$dir/manifest.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

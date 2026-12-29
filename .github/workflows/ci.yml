@@ -1,0 +1,184 @@
+name: CI
+
+# Credential-free CI gate for the `blood` branch (no secrets, no id-token, no Actions caches).
+on:
+  push:
+    branches: [blood]
+  pull_request:
+    branches: [blood]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          if ! command -v clang-18 >/dev/null 2>&1 || ! command -v shellcheck >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential clang-18 curl git shellcheck
+          fi
+          clang-18 --version
+          cache_dir="$RUNNER_TEMP/blood-cache"
+          mkdir -p "$cache_dir"
+          chmod 0700 "$cache_dir"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+      - name: ShellCheck scripts
+        run: |
+          set -euo pipefail
+          shellcheck -x scripts/*.sh
+          shellcheck -x -e SC1091,SC2164 .github/release/*.sh
+      - name: Check installer refuses unmanaged destinations
+        run: |
+          set -euo pipefail
+          guard="$RUNNER_TEMP/tc-guard"
+          mkdir -p "$guard/shared"
+          printf 'keep\n' > "$guard/shared/sentinel"
+          if BLOOD_INSTALL_DIR="$guard/shared" bash scripts/install-toolchain.sh; then exit 1; fi
+          if BLOOD_INSTALL_DIR="$guard/shared" bash scripts/install-toolchain.sh --force; then exit 1; fi
+          [ "$(cat "$guard/shared/sentinel")" = "keep" ]
+          ln -s "$guard/shared" "$guard/link"
+          if BLOOD_INSTALL_DIR="$guard/link" bash scripts/install-toolchain.sh --force; then exit 1; fi
+          if BLOOD_INSTALL_DIR="$guard/link/" bash scripts/install-toolchain.sh --force; then exit 1; fi
+          [ "$(cat "$guard/shared/sentinel")" = "keep" ]
+          rm -rf "$guard"
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh
+      - name: Check, canon, lint, test, and build
+        # Frozen Rust oracle 611e2519 builds unpatched only on macOS; the macOS
+        # job below runs both differential parity campaigns against it.
+        env:
+          BLOOD_CC: clang-18
+          SPACEMAN_ALLOW_NO_ORACLE: "1"
+        run: bash scripts/check.sh all
+
+  macos:
+    name: macOS checks
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out frozen Rust oracle (611e2519)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 611e25195089729622d9d8c1c4d9174803f498a3
+          path: .build/oracle
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.100.0
+      - name: Install pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          cache_dir="$RUNNER_TEMP/blood-cache"
+          mkdir -p "$cache_dir"
+          chmod 0700 "$cache_dir"
+          printf 'BLOOD_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          bash scripts/install-toolchain.sh
+      - name: Check release metadata
+        run: scripts/validate-release.sh --metadata-only
+      - name: Check, lint, and test
+        run: |
+          set -euo pipefail
+          bash scripts/check.sh lint
+          bash scripts/build-macos.sh --test -- --all-reaching
+      - name: Differential parity against frozen Rust oracle
+        run: |
+          set -euo pipefail
+          (cd .build/oracle && cargo build --locked --bin spaceman)
+          SPACEMAN_ORACLE="$PWD/.build/oracle/target/debug/spaceman" bash scripts/check.sh parity
+      - name: Build and smoke-test unsigned release bundle
+        env:
+          SPACEMAN_RELEASE_UNSIGNED: "1"
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos.sh --release > "$RUNNER_TEMP/bundle.out"
+          bundle=$(tail -n 1 "$RUNNER_TEMP/bundle.out")
+          [ "$bundle" = "$PWD/out/Spaceman.app" ]
+          SPACEMAN_RELEASE_ARCH=arm64 scripts/validate-release.sh --unsigned "$bundle"
+          smoke="$RUNNER_TEMP/smoke-unstamped/Spaceman.app"
+          rm -rf "$RUNNER_TEMP/smoke-unstamped"
+          mkdir -p "$RUNNER_TEMP/smoke-unstamped"
+          cp -R "$bundle" "$smoke"
+          codesign --force --sign - "$smoke/Contents/MacOS/spaceman"
+          codesign --force --sign - "$smoke/Contents/MacOS/spaceman-agent"
+          codesign --force --sign - --identifier anomaly.spaceman "$smoke"
+          base_ver=$(/usr/bin/plutil -extract CFBundleShortVersionString raw app/Info.plist)
+          [ "$("$smoke/Contents/MacOS/spaceman" --version)" = "spaceman $base_ver" ]
+          [ "$("$smoke/Contents/MacOS/spaceman-agent" --version)" = "spaceman-agent $base_ver" ]
+          "$smoke/Contents/MacOS/spaceman" config-check config.example.toml
+          "$smoke/Contents/MacOS/spaceman" replay fixtures/ghostty-tab-replacement.json >/dev/null
+      - name: Verify build-macos.sh rejects invalid version and failed builds
+        run: |
+          set -euo pipefail
+          if SPACEMAN_RELEASE_UNSIGNED=1 SPACEMAN_RELEASE_CHANNEL=beta SPACEMAN_RELEASE_VERSION=invalid \
+            bash scripts/build-macos.sh --release; then exit 1; fi
+          if /usr/bin/plutil -extract SpacemanReleaseChannel raw out/Spaceman.app/Contents/Info.plist >/dev/null 2>&1; then exit 1; fi
+          bad_blood="$RUNNER_TEMP/fail-blood.sh"
+          printf '#!/bin/sh\nexit 1\n' > "$bad_blood"
+          chmod 755 "$bad_blood"
+          if BLOOD_BIN="$bad_blood" SPACEMAN_RELEASE_UNSIGNED=1 bash scripts/build-macos.sh --release; then exit 1; fi
+      - name: Build and smoke-test stamped beta bundle (direct and symlinked)
+        env:
+          SPACEMAN_RELEASE_UNSIGNED: "1"
+          SPACEMAN_RELEASE_CHANNEL: beta
+          SPACEMAN_RELEASE_VERSION: 0.4.0-beta.1
+          SPACEMAN_BUILD_NUMBER: "1"
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos.sh --release > "$RUNNER_TEMP/bundle-beta.out"
+          bundle=$(tail -n 1 "$RUNNER_TEMP/bundle-beta.out")
+          [ "$bundle" = "$PWD/out/Spaceman.app" ]
+          SPACEMAN_RELEASE_ARCH=arm64 scripts/validate-release.sh --unsigned "$bundle"
+          smoke="$RUNNER_TEMP/smoke-beta/Spaceman.app"
+          rm -rf "$RUNNER_TEMP/smoke-beta"
+          mkdir -p "$RUNNER_TEMP/smoke-beta"
+          cp -R "$bundle" "$smoke"
+          codesign --force --sign - "$smoke/Contents/MacOS/spaceman"
+          codesign --force --sign - "$smoke/Contents/MacOS/spaceman-agent"
+          codesign --force --sign - --identifier anomaly.spaceman "$smoke"
+          ln -s "$smoke/Contents/MacOS/spaceman" "$RUNNER_TEMP/smoke-beta/spaceman-link"
+          [ "$("$smoke/Contents/MacOS/spaceman" --version)" = "spaceman 0.4.0-beta.1" ]
+          [ "$("$RUNNER_TEMP/smoke-beta/spaceman-link" --version)" = "spaceman 0.4.0-beta.1" ]
+          [ "$("$smoke/Contents/MacOS/spaceman-agent" --version)" = "spaceman-agent 0.4.0-beta.1" ]
+      - name: Build and smoke-test dev bundle CLI isolation (direct and symlinked)
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos.sh --dev > "$RUNNER_TEMP/bundle-dev.out"
+          dev_cli="$PWD/out/SpacemanDev.app/Contents/MacOS/spaceman"
+          fake="$RUNNER_TEMP/smoke-dev"
+          rm -rf "$fake"
+          mkdir -p "$fake/user-home/Library/Application Support/Spaceman" "$fake/bin"
+          ln -s "$dev_cli" "$fake/bin/spaceman"
+          live="$fake/user-home/Library/Application Support/Spaceman"
+          want="$fake/user-home/Library/Application Support/Spaceman-blood-dev/config.toml"
+          for cli in "$dev_cli" "$fake/bin/spaceman"; do
+            got=$(env -u SPACEMAN_APPLICATION_SUPPORT -u SPACEMAN_CONFIG HOME="$fake/user-home" "$cli" config path)
+            [ "$got" = "$want" ]
+            rc=0
+            env -u SPACEMAN_CONFIG HOME="$fake/user-home" SPACEMAN_APPLICATION_SUPPORT="$live" "$cli" config path >/dev/null 2>&1 || rc=$?
+            [ "$rc" -eq 2 ]
+            rc=0
+            env -u HOME -u SPACEMAN_CONFIG SPACEMAN_APPLICATION_SUPPORT="$live" "$cli" config path >/dev/null 2>&1 || rc=$?
+            [ "$rc" -eq 2 ]
+          done

@@ -1,0 +1,973 @@
+/// Reconciliation cycle orchestration and relocation evidence cleanup.
+namespace spaceman.runtime
+
+/// How long a bound window may be missing from its app's Accessibility snapshot while the window
+/// server still shows it on screen before the omission is believed (seconds). Electron apps
+/// rebuild their accessibility tree under load (Slack starting a huddle) and briefly report a
+/// partial window list; one such snapshot must not retire a slot.
+priv const OMISSION_SETTLE_SECS: u64 = 2
+
+/// Mutable accumulators threaded across each visible display's reconciliation pass.
+@derive(Copy, Eq, Show)
+priv struct CycleReconcileOutcome {
+    priv failed: u64
+    priv close_recheck: Option<std.time.Instant>
+    priv fullscreen_hud: Option<spaceman.WorkspaceId>
+    priv applied_any: bool
+}
+
+/// One background cycle; see `cycle_workspace`, which times it for Space slides.
+priv fn run_cycle(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let failed: u64 = 0
+    if runtime_is_cancelled(runtime) {
+        fail .Cancelled
+    }
+    focus_tracker_note_pointer(mut runtime.focus, Backend.pointer_location())
+    if active_space_hold(mut runtime, outputs) is .Some(until) {
+        return defer_for_space_transition(runtime, until, outputs)
+    }
+    if !Backend.mouse_down() {
+        let outputs_view: Option<view DisplayOutputs> = .Some(outputs)
+        abandon_gesture(mut runtime, outputs_view)
+    }
+    prune_recently_restored_apps(mut runtime)
+    {
+        let outputs_view: Option<view DisplayOutputs> = .Some(outputs)
+        prune_parked_app_dialogs(mut runtime, outputs_view)
+    }
+    follow_displays(mut runtime, outputs)
+    settle_empty_choice(mut runtime, outputs)
+    reconcile_recently_restored_for_outputs(mut runtime, outputs)
+    let already_rescued = std.BTreeSet.new<u32>()
+    // Parking is durable before workspace ownership. A crash between those writes must not strand
+    // an unowned window behind an otherwise valid state. Hidden scratchpad windows are unowned on
+    // purpose until summoned.
+    failed = failed + recover_unowned_parked(mut runtime, mut already_rescued)?
+    let visible = visible_workspaces(runtime, outputs)
+    let frontmost = Backend.frontmost_application()
+    let focused = Backend.focused_window()
+    let focused_is_frontmost = match focused {
+        .Some(focused_window) => match frontmost {
+            .Some(frontmost_app) => focused_window.app == frontmost_app
+            .None => true
+        }
+        .None => false
+    }
+    let frontmost_match: FrontmostMatch = if focused_is_frontmost { .Match } else { .Mismatch }
+    let own_frontmost = (match frontmost {
+        .Some(app) => is_own_process(app.pid)
+        .None => false
+    }) || (focused_is_frontmost && match focused {
+        .Some(window) => is_own_process(window.app.pid)
+        .None => false
+    })
+    // One window-server snapshot serves every authoritative-frame check in this cycle; per-window
+    // queries would each copy the full window list.
+    let server_snapshot = Backend.window_server_frames()
+    let has_server_snapshot = server_snapshot.is_some()
+    let server_frames: std.BTreeMap<u32, spaceman.Rect> = match move server_snapshot {
+        .Some(frames) => frames
+        .None => std.BTreeMap.new()
+    }
+    // A guard lasts until Accessibility reports a different focus, and a report a focus request in
+    // flight explains is no focus change at all: it must neither switch a display nor rewrite
+    // history (#399). Spaceman's own windows (such as Settings) also leave focus guards and history
+    // untouched so closing one on an empty workspace does not snap back to a parked workspace.
+    let _ = retry_follow_after_space_change(mut runtime)
+    if focused_is_frontmost && !own_frontmost {
+        if focused is .Some(reported) {
+            reclaim_from_sibling(mut runtime, reported, visible.view_of())
+        }
+    }
+    if !own_frontmost {
+        let _ = expire_resumed_pending_window(mut runtime)
+    }
+    let suppressed = own_frontmost || focus_tracker_holds_back(
+        runtime.focus,
+        Backend.now(),
+        focused,
+        frontmost,
+        frontmost_match,
+    )
+    let suppression: FocusSuppression = if suppressed { .Suppressed } else { .Allowed }
+    let (offscreen_unmanaged_focus, focus_workspace) = resolve_cycle_focus_target(
+        mut runtime,
+        suppression,
+        focused,
+        frontmost,
+        frontmost_match,
+        visible.view_of(),
+        CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+        mut already_rescued,
+        mut failed,
+        outputs,
+    )
+    if !suppressed && offscreen_unmanaged_focus.is_none() {
+        if guard_resumed_parked_focus(
+            mut runtime,
+            focused,
+            frontmost,
+            frontmost_match,
+            focus_workspace,
+            visible.view_of(),
+        ) {
+            suppressed = true
+        } else if focus_workspace is .Some(workspace) {
+            let is_visible = visible.any { resolved => resolved.workspace == workspace }
+            let guard_focused: Option<spaceman.PhysicalWindowId> =
+                if focused_is_frontmost { focused } else { .None }
+            if !is_visible
+                && guard_set_aside_sibling_focus(
+                    mut runtime,
+                    guard_focused,
+                    frontmost,
+                    workspace,
+                    visible.view_of(),
+                    outputs,
+                    CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+                )
+            {
+                suppressed = true
+            }
+        } else if frontmost_match is .Mismatch
+            && !(focused.is_none() && Backend.frontmost_focus_is_desktop())
+            && guard_ambiguous_exit_handoff(
+                mut runtime,
+                frontmost,
+                visible.view_of(),
+                outputs,
+                CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+            )
+        {
+            suppressed = true
+        }
+    }
+    if !suppressed {
+        clear_suppressed_focus(mut runtime)
+        // Only an accepted report reorders the Desk Switcher's history.
+        if focused.is_some() {
+            focus_tracker_note_focus_at(mut runtime.focus, Backend.now())
+        }
+        if focused_is_frontmost {
+            if focused is .Some(reported) {
+                note_mru_focus(mut runtime, reported)
+            }
+        }
+        let shown_window: Option<spaceman.PhysicalWindowId> =
+            if focused_is_frontmost { focused } else { .None }
+        note_shown_focus(
+            mut runtime,
+            shown_window,
+            frontmost,
+            focus_workspace,
+            visible.view_of(),
+            CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+        )
+        if focus_workspace is .Some(workspace) {
+            let is_visible = visible.any { resolved => resolved.workspace == workspace }
+            if !is_visible {
+                let input = match Backend.recent_input() {
+                    .Some(recent) => recent.to_str()
+                    .None => "input unknown"
+                }
+                Backend.log(
+                    "focus follow: $focused (frontmost $frontmost) -> workspace $workspace ($input)",
+                )
+                let follow_started = Backend.now()
+                // A follow answers focus the user already moved: the pointer stays.
+                let followed: std.Result<CycleStatus, Error> = match offscreen_unmanaged_focus {
+                    .Some((dialog, _)) => try switch_for_offscreen_modal(
+                        mut runtime,
+                        workspace,
+                        outputs.clone(),
+                        dialog,
+                    )
+                    .None => try switch_with(
+                        mut runtime,
+                        workspace,
+                        outputs.clone(),
+                        .KeepFocus,
+                        .Passive,
+                    )
+                }
+                // An activation (or a finished drag) cancels background cycles, often the very one
+                // this follow answers (a notification click). A cancelled follow lets the next
+                // cycle follow again; a switch that fails for any other reason keeps focus
+                // suppressed so it cannot loop, unless a macOS Space slide explains the failure.
+                match move followed {
+                    .Ok(status) => return status
+                    .Err(error) => {
+                        if error.is_cancelled() {
+                            clear_suppressed_focus(mut runtime)
+                        } else {
+                            focus_tracker_follow_failed(mut runtime.focus, follow_started)
+                            if retry_follow_after_space_change(mut runtime) {
+                                let until = match space_transition_until(mut runtime) {
+                                    .Some(at) => at
+                                    .None => spaceman.instant_add(
+                                        Backend.now(),
+                                        spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS),
+                                    )
+                                }
+                                return defer_for_space_transition(runtime, until, outputs)
+                            }
+                        }
+                        match move error {
+                            .Cancelled => fail .Cancelled
+                            .Message(message) => fail .Message(move message)
+                        }
+                    }
+                }
+            }
+            // Focus moved to a workspace already on screen, such as a click on another display.
+            // Option+Tab goes back from here.
+            record_focused_workspace(mut runtime, workspace)
+        }
+    }
+    if focused.is_none() && !own_frontmost {
+        settle_empty_desktop_click(mut runtime, visible.view_of(), outputs)
+    }
+    for resolved in visible {
+        runtime.workspaces.seed_display_front(resolved.display_id, resolved.selector)
+    }
+    // Recovery records this cycle did not create: a hidden tab group's outgoing tab may only hand
+    // over its tile when it was on screen going in (#753).
+    let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in park_table_keys(runtime.parked) {
+        let _ = parked_before.insert(window)
+    }
+    pin_parked_windows_by_rule(mut runtime)
+    if runtime_is_cancelled(runtime) {
+        fail .Cancelled
+    }
+    if offscreen_unmanaged_focus is .Some((window, frame)) {
+        if !suppressed || focus_tracker_allows_modal_rescue_retry(runtime.focus) {
+            let target_display = match focus_workspace {
+                .Some(ws) => output_for(runtime.workspaces, ws, outputs)
+                .None => match runtime.recently_restored_apps.get_cloned(window.app) {
+                    .Some((display, _)) => connected_display_for(display, outputs)
+                    .None => outputs.main().frame
+                }
+            }
+            failed = failed + rescue_focused_modal(
+                mut runtime,
+                window,
+                frame,
+                target_display,
+                focus_workspace,
+                visible.view_of(),
+                outputs,
+                mut already_rescued,
+            )
+        }
+    }
+    let restore_recheck =
+        restore_visible(mut runtime, visible.view_of(), outputs, mut already_rescued, mut failed)
+    if runtime_is_cancelled(runtime) {
+        fail .Cancelled
+    }
+    recover_stale_parked_windows(
+        mut runtime,
+        outputs,
+        server_frames,
+        parked_before,
+        already_rescued,
+    )
+    let fullscreen_hud =
+        park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+    recover_stranded_visible(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+    if runtime_is_cancelled(runtime) {
+        fail .Cancelled
+    }
+    let observation =
+        CycleReconcileOutcome.snapshot_unless_cancelled(outputs, runtime.cancel_policy)?
+    if recover_observed_unowned_parked(mut runtime, observation, mut already_rescued, mut failed)? {
+        observation =
+            CycleReconcileOutcome.snapshot_unless_cancelled(outputs, runtime.cancel_policy)?
+        if has_observed_unowned_parked(runtime, observation) {
+            fail .Message("Recovery pending for observed unowned parked window(s)")
+        }
+    }
+    note_listed_focus(mut runtime, observation)
+    let window_owners = std.BTreeMap.new<u32, Option<spaceman.AppInstanceId>>()
+    let affinity_policy = freeze_window_affinities(
+        mut runtime,
+        observation,
+        visible.view_of(),
+        outputs,
+        CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+        parked_before,
+        mut window_owners,
+    )?
+    route_before_reconcile(
+        mut runtime,
+        mut affinity_policy,
+        observation,
+        visible.view_of(),
+        outputs,
+        mut failed,
+    )
+    if affinity_policy.fullscreen_hud is .Some(workspace) {
+        fullscreen_hud = .Some(workspace)
+    }
+    // Taken after the Accessibility snapshot so a window listed here was on screen no earlier than
+    // the snapshot that may have omitted it.
+    let onscreen_snapshot = Backend.onscreen_window_frames()
+    let has_onscreen_snapshot = onscreen_snapshot.is_some()
+    let onscreen_frames: std.BTreeMap<u32, spaceman.Rect> = match move onscreen_snapshot {
+        .Some(frames) => frames
+        .None => std.BTreeMap.new()
+    }
+    let outcome = CycleReconcileOutcome {
+        failed
+        close_recheck: spaceman.instant_optional_min(affinity_policy.handoff_recheck, restore_recheck)
+        fullscreen_hud
+        applied_any: false
+    }
+    let pre_focus: Option<spaceman.PhysicalWindowId> =
+        if focused_is_frontmost { effective_focus(runtime, focused) } else { .None }
+    for resolved in visible {
+        if !runtime.scope.manages_selector(resolved.selector) {
+            continue
+        }
+        CycleReconcileOutcome.reconcile_display(
+            mut runtime,
+            resolved,
+            observation,
+            affinity_policy,
+            pre_focus,
+            CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+            CycleReconcileOutcome.optional_frames(has_onscreen_snapshot, onscreen_frames),
+            mut window_owners,
+            mut outcome,
+        )?
+    }
+    failed = outcome.failed
+    let close_recheck = outcome.close_recheck
+    fullscreen_hud = outcome.fullscreen_hud
+    let applied_any = outcome.applied_any
+
+    let attempted_focus_restore = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for resolved in visible {
+        if !focus_tracker_restores_fullscreen(runtime.focus, resolved.workspace) {
+            continue
+        }
+        let _ = attempted_focus_restore.insert(resolved.workspace)
+        let .Some(window) = runtime.workspaces.preferred_focus(resolved.workspace) else {
+            focus_tracker_settle_fullscreen(mut runtime.focus, resolved.workspace)
+            continue
+        }
+        if Backend.confirms_set_aside(window) {
+            focus_tracker_settle_fullscreen(mut runtime.focus, resolved.workspace)
+            continue
+        }
+        let restored = if focus_workspace == .Some(resolved.workspace) {
+            Backend.focus_window(window)
+        } else {
+            Backend.raise_window(window)
+        }
+        focus_tracker_settle_fullscreen(mut runtime.focus, resolved.workspace)
+        if !restored {
+            failed = failed + 1
+        }
+    }
+    // New tiles split the effectively focused tile: a report that lags a focus command must not
+    // move the split back to the tile it left (#411).
+    let remembered_focus = resolve_focus(mut runtime, focused)
+    if focused_is_frontmost {
+        if remembered_focus is .Some(focused_window) {
+            if runtime.workspaces.workspace_of(focused_window) is .Some(workspace) {
+                runtime.workspaces.with_engine(workspace) { engine =>
+                    engine.remember_insertion_focus(focused_window)
+                }
+                let is_visible = visible.any { resolved => resolved.workspace == workspace }
+                if runtime.workspaces.deck(workspace).is_monocle()
+                    && !attempted_focus_restore.contains(workspace)
+                    && is_visible
+                {
+                    runtime.workspaces.remember_focus(workspace, focused_window)
+                }
+            }
+        }
+    }
+    let apply_state: CycleApplyState = if applied_any { .Applied } else { .Unchanged }
+    record_window_memory(
+        mut runtime,
+        CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+        CycleReconcileOutcome.optional_frames(has_onscreen_snapshot, onscreen_frames),
+        parked_before,
+        apply_state,
+        observation,
+    )
+    prune_float_frames(mut runtime)
+    settle_pending_launches(mut runtime, affinity_policy.launch_candidates.view_of())
+    // Creation can wake the worker before CG orders the window on screen. Only a recent
+    // create/activation on the main thread enables retries.
+    let missing_frontmost_window: Option<spaceman.AppInstanceId> = match frontmost {
+        .Some(app) => {
+            if is_own_process(app.pid) {
+                .None
+            } else {
+                let missing = match focused {
+                    .Some(window) if window.app == app => !affinity_policy.windows.contains(window)
+                    _ => {
+                        let has_app_window =
+                            affinity_policy.windows.keys_cloned().any { window => window.app == app }
+                        !has_app_window
+                    }
+                }
+                if missing { .Some(app) } else { .None }
+            }
+        }
+        .None => .None
+    }
+    record_settled_window_server(
+        mut runtime,
+        frontmost,
+        focused,
+        CycleReconcileOutcome.optional_frames(has_server_snapshot, server_frames),
+        CycleReconcileOutcome.optional_frames(has_onscreen_snapshot, onscreen_frames),
+        observation,
+    )
+    let cached_onscreen: Option<std.BTreeMap<u32, spaceman.Rect>> =
+        if !applied_any && has_onscreen_snapshot {
+            .Some(move onscreen_frames)
+        } else {
+            .None
+        }
+    runtime.cycle_cues_cache = .Some(CycleCuesCache {
+        onscreen_frames: move cached_onscreen
+        mission_control_clear: true
+    })
+    runtime.journal.observation = .Some(move observation)
+    match try persist_workspace_state_if_changed(mut runtime) {
+        .Ok(_) | .Err(_) => {}
+    }
+    let status = runtime_status_for_visible(runtime, failed, visible.view_of(), outputs)
+    if fullscreen_hud is .Some(workspace) {
+        if is_stacked_fullscreen(runtime, workspace) {
+            status.hud = .Some(hud_for(
+                runtime,
+                workspace,
+                .Fullscreen { enabled: true },
+                .None,
+                outputs,
+            ))
+        }
+    }
+    status.close_recheck = spaceman.instant_optional_min(status.close_recheck, close_recheck)
+    status.missing_frontmost_window = missing_frontmost_window
+    settle_tab_detach(mut runtime, move status, outputs)?
+}
+
+/// Bookkeeping shared by every path that moves a window between workspaces.
+priv fn clear_relocation_evidence(
+    mut runtime: WorkspaceRuntime,
+    source: spaceman.WorkspaceId,
+    target: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+) {
+    let source_index = source.index()
+    let target_index = target.index()
+    frame_state_remove_window(mut runtime.frame_state[source_index], window)
+    frame_state_remove_window(mut runtime.frame_state[target_index], window)
+}
+
+priv fn CycleReconcileOutcome.optional_frames(
+    present: bool,
+    frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> Option<view std.BTreeMap<u32, spaceman.Rect>> from { frames } {
+    if present { .Some(frames) } else { .None }
+}
+
+priv fn CycleReconcileOutcome.snapshot_unless_cancelled(
+    outputs: DisplayOutputs,
+    cancel: CancelPolicy,
+) -> spaceman.NativeObservation needs { Backend } fails { Error } {
+    match try Backend.snapshot_unless_cancelled(0, outputs, cancel) {
+        .Ok(.Some(observation)) => observation
+        .Ok(.None) => fail .Cancelled
+        .Err(error) => fail .Message("Observation error: $error")
+    }
+}
+
+priv fn CycleReconcileOutcome.reconcile_display(
+    mut runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    observation: spaceman.NativeObservation,
+    affinity_policy: FrozenAffinityPolicy,
+    pre_focus: Option<spaceman.PhysicalWindowId>,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+    mut outcome: CycleReconcileOutcome,
+) needs { Backend } fails { Error } {
+    let workspace = resolved.workspace
+    let index = workspace.index()
+    let output = resolved.output
+    // A new window centered over this display's Dock or menu-bar strip is on this display, though
+    // outside its tiling area (#394).
+    let screen = resolved.screen
+    let ticket = runtime.workspaces.with_engine(workspace) { engine =>
+        engine.invalidate()
+        engine.begin_cycle()
+    }
+    let scoped_observation = scope_observation_for_display(
+        runtime,
+        observation,
+        ticket.cycle,
+        workspace,
+        screen,
+        affinity_policy,
+    )
+    let settings = layout_settings(runtime, output)
+    guard_omitted_windows_with_cache(
+        mut runtime,
+        workspace,
+        mut scoped_observation,
+        server_frames,
+        onscreen_frames,
+        mut outcome.close_recheck,
+        mut window_owners,
+    )
+    let observed_frames = spaceman.observed_frames(scoped_observation)
+    let apps_with_evidence = apps_with_window_server_evidence(
+        mut runtime,
+        workspace,
+        scoped_observation,
+        observed_frames,
+        server_frames,
+        onscreen_frames,
+        mut outcome.close_recheck,
+        mut window_owners,
+    )
+    // Precompute liveness for absent known apps because `append_absent_applications_with`'s probe
+    // callback cannot declare `needs { Backend }`.
+    let present_apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app_obs in scoped_observation.applications {
+        let _ = present_apps.insert(app_obs.app_id())
+    }
+    let server_missing = server_frames.is_none()
+    let liveness = std.BTreeMap.new<spaceman.AppInstanceId, spaceman.AppLiveness>()
+    // Snapshot non-empty bundle IDs before `append_absent_applications_with` drops exited apps so
+    // slot-retirement logs still name the departing bundle.
+    let departing_bundles = std.BTreeMap.new<spaceman.AppInstanceId, str>()
+    for app in runtime.known_apps[index].keys_cloned() {
+        if !present_apps.contains(app) {
+            if runtime.known_apps[index].get_view(app) is .Some(bundle) && !bundle.is_empty() {
+                departing_bundles.insert(app, bundle.to_owned())
+            }
+            let state: spaceman.AppLiveness = if !Backend.is_process_running(app) {
+                .Terminated
+            } else if server_missing || apps_with_evidence.contains(app) {
+                .AbsentWithEvidence
+            } else {
+                .AbsentEmpty
+            }
+            liveness.insert(app, state)
+        }
+    }
+    let (unparked_gone, held_parked_apps) = retire_gone_absent_parked_tiles(
+        mut runtime,
+        workspace,
+        scoped_observation,
+        observed_frames,
+        liveness,
+        server_frames,
+    )
+    if !held_parked_apps.is_empty() {
+        for app in held_parked_apps.to_vec_cloned() {
+            if liveness.contains(app) {
+                liveness.insert(app, .AbsentWithEvidence)
+            }
+        }
+        let drained = std.mem.take(mut scoped_observation.applications)
+        let updated = std.Vec.with_capacity<spaceman.AppObservation>(drained.len())
+        let downgraded = false
+        for app_obs in move drained {
+            let app_id = app_obs.app_id()
+            if held_parked_apps.contains(app_id) {
+                match move app_obs {
+                    .Complete { app, .. } => {
+                        runtime.known_apps[index].insert(app.id, app.bundle_id.clone())
+                        updated.push(.Unavailable {
+                            app: app.id
+                            error: "waiting to persist recovery removal for parked window"
+                        })
+                        downgraded = true
+                    }
+                    .Terminated(app) => {
+                        updated.push(.Unavailable {
+                            app
+                            error: "waiting to persist recovery removal for parked window"
+                        })
+                        downgraded = true
+                    }
+                    other => updated.push(move other)
+                }
+            } else {
+                updated.push(move app_obs)
+            }
+        }
+        scoped_observation.applications = move updated
+        if downgraded {
+            observed_frames = spaceman.observed_frames(scoped_observation)
+        }
+    }
+    spaceman.append_absent_applications_with(
+        mut scoped_observation,
+        mut runtime.known_apps[index],
+    ) { app =>
+        match liveness.get_cloned(app) {
+            .Some(state) => state
+            .None => .AbsentWithEvidence
+        }
+    }
+    let non_tab_windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    affinity_policy.windows.for_each { window, affinity =>
+        if affinity is .ExplicitRoute(_) | .DetachedTab(_) {
+            let _ = non_tab_windows.insert(window)
+        }
+    }
+    let fullscreen_before = fullscreen_tiles_before(mut runtime, workspace)
+    let fullscreen_positions =
+        native_fullscreen_positions(mut runtime, workspace, scoped_observation)
+    let departing_space = capture_departing_space(
+        mut runtime,
+        resolved,
+        scoped_observation,
+        settings,
+        server_frames,
+        onscreen_frames,
+    )
+    let restored_option = restore_departed_space(
+        mut runtime,
+        resolved,
+        SpaceReturnOptions {
+            ticket
+            departing: departing_space.is_some()
+            settings
+            pre_focus
+        },
+        scoped_observation,
+        non_tab_windows,
+        server_frames,
+        onscreen_frames,
+    )?
+    let (restored_decisions, added_decisions, restored_space): (
+        Vec<spaceman.Decision>,
+        Vec<spaceman.Decision>,
+        bool,
+    ) = match move restored_option {
+        .Some(restored) => {
+            if restored.spacing_changed {
+                settings.frame_tolerance = 0
+            }
+            (move restored.restored_decisions, move restored.added_decisions, true)
+        }
+        .None => {
+            let reconciliation = accept_scoped_observation(
+                mut runtime,
+                workspace,
+                ticket,
+                scoped_observation,
+                settings,
+                move non_tab_windows,
+            )?
+            ([], move reconciliation.decisions, false)
+        }
+    }
+    commit_departing_space(mut runtime, move departing_space)
+    settle_native_fullscreen_positions(
+        mut runtime,
+        workspace,
+        move fullscreen_positions,
+        server_frames,
+    )
+    CycleReconcileOutcome.log_binding_decisions(
+        runtime,
+        workspace,
+        restored_decisions.view_of(),
+        affinity_policy,
+        departing_bundles,
+    )
+    CycleReconcileOutcome.log_binding_decisions(
+        runtime,
+        workspace,
+        added_decisions.view_of(),
+        affinity_policy,
+        departing_bundles,
+    )
+    let floated_deferred = float_inserted_deferred(
+        mut runtime,
+        workspace,
+        added_decisions.view_of(),
+        affinity_policy.deferred_default_floats,
+        server_frames,
+    )
+    for decision in added_decisions {
+        let .WindowInserted { window, .. } = decision else {
+            continue
+        }
+        if floated_deferred.contains(window) {
+            continue
+        }
+        let affinity = affinity_policy.windows.get_cloned(window)
+        let source: spaceman.PlacementSource = match affinity {
+            .Some(.ExplicitRoute(_)) => .Rule
+            .Some(.Inferred(_)) => .Recall
+            .Some(.CurrentDisplay | .FocusedEmptyDisplay(_)) | .None => .Active
+            .Some(_) => continue
+        }
+        if runtime.workspaces.workspace_of(window) is .Some(owner) {
+            note_placement(mut runtime, window, source, owner)
+        }
+        if affinity is .Some(.FocusedEmptyDisplay(_)) {
+            focus_tracker_set_empty_choice(mut runtime.focus, .None)
+            record_focused_workspace(mut runtime, workspace)
+            let reported = Backend.focused_window()
+            if reported != .Some(window) {
+                let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+                let _ = request_focus(mut runtime, window, left.view_of())
+            }
+        }
+    }
+    let inserted: Vec<spaceman.PhysicalWindowId> = []
+    for decision in added_decisions {
+        if decision is .WindowInserted { window, .. } && !floated_deferred.contains(window) {
+            inserted.push(window)
+        }
+    }
+    if !restored_space {
+        settle_fullscreen_set_aside(
+            mut runtime,
+            workspace,
+            fullscreen_before.view_of(),
+            inserted.view_of(),
+            server_frames,
+        )
+    }
+    if !inserted.is_empty() && runtime.workspaces.deck(workspace).is_monocle() {
+        outcome.fullscreen_hud = .Some(workspace)
+    }
+    let bound = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in runtime.workspaces.engine(workspace).bound_windows() {
+        let _ = bound.insert(window)
+    }
+    runtime.workspaces.prune_intents(workspace)
+    for window in unparked_gone {
+        if !park_table_contains(runtime.parked, window)
+            && runtime.workspaces.workspace_of_any(window).is_none()
+            && !runtime.workspaces.scratchpad().contains(window)
+        {
+            forget_window(mut runtime, workspace, window)
+        }
+    }
+    clear_fullscreen_restore_if_inactive(mut runtime, workspace)
+    for window in runtime.released_set_aside_tiles.to_vec_cloned() {
+        if bound.contains(window) {
+            let _ = runtime.released_set_aside_tiles.remove(window)
+        }
+    }
+    frame_state_retain_windows(mut runtime.frame_state[index], bound)
+    for window in runtime.minimum_sizes.keys_cloned() {
+        if runtime.workspaces.workspace_of(window).is_none() {
+            let _ = runtime.minimum_sizes.remove(window)
+        }
+    }
+    let _ = claim_and_sync_ghost_stage(mut runtime, workspace, settings.canvas())
+    let minimums = runtime.minimum_sizes.clone()
+    let placements = runtime.workspaces.with_engine(workspace) { engine =>
+        let _ = engine.fit_minimums(settings, minimums)
+        let computed = engine.placements(settings)
+        for placement in computed {
+            engine.record_placement_target(placement.slot, placement.frame)
+        }
+        computed
+    }
+    project_deck(mut runtime, workspace, mut placements, settings)
+    let now = Backend.now()
+    if !scoped_observation.mouse_down {
+        let abs_tolerance = std.i64.abs(settings.frame_tolerance.to_i64())
+        for placement in placements {
+            let .Some(window) = placement.window else {
+                continue
+            }
+            let .Some(observed) = observed_frames.get_cloned(window) else {
+                continue
+            }
+            let target = placement.frame
+            if observed.approximately_equals(target, settings.frame_tolerance) {
+                let _ = runtime.frame_state[index].unavailable_retry.remove(window)
+                let settling = match runtime.frame_state[index].applied.get_cloned(window) {
+                    .Some(applied) => applied_frame_is_settling(applied, target, now)
+                    .None => false
+                }
+                if !settling {
+                    frame_state_remove_window(mut runtime.frame_state[index], window)
+                }
+                continue
+            }
+            if runtime.frame_state[index].constrained.get_cloned(window)
+                is .Some((constrained_target, _))
+                && constrained_target != target
+            {
+                let _ = runtime.frame_state[index].constrained.remove(window)
+            }
+            if runtime.frame_state[index].apply_attempts.get_cloned(window)
+                is .Some((attempted_target, _))
+                && attempted_target != target
+            {
+                let _ = runtime.frame_state[index].apply_attempts.remove(window)
+            }
+            if runtime.frame_state[index].unavailable_retry.get_cloned(window) is .Some(retry)
+                && retry.target != target
+            {
+                let _ = runtime.frame_state[index].unavailable_retry.remove(window)
+            }
+            // A window that kept its size but left this display was moved there, not refused its
+            // frame: the next write brings it back (#392).
+            let moved_away =
+                std.i64.abs(observed.width.to_i64() - target.width.to_i64()) <= abs_tolerance
+                    && std.i64.abs(observed.height.to_i64() - target.height.to_i64())
+                        <= abs_tolerance
+                    && !screen.contains_center(observed)
+            // A late clamp (an Electron aspect ratio) only resizes the window where it was put; a
+            // frame whose top-left corner moved too is the app placing the window itself, not
+            // refusing its tile, so it is written again, within the usual attempt limit (#723).
+            let clamped_in_place =
+                observed.position_approximately_equals(target, settings.frame_tolerance)
+            let bounced_target = match runtime.frame_state[index].applied.remove(window) {
+                .Some(applied) => applied.target == target
+                .None => false
+            }
+            if bounced_target && !moved_away {
+                if clamped_in_place {
+                    runtime.frame_state[index].constrained.insert(window, (target, observed))
+                }
+                record_apply_attempt(
+                    mut runtime.frame_state[index].apply_attempts,
+                    workspace,
+                    window,
+                    target,
+                )
+            }
+            if runtime.frame_state[index].apply_attempts.get_cloned(window)
+                is .Some((attempted_target, count))
+                && attempted_target == target
+                && count >= APPLY_ATTEMPT_LIMIT
+            {
+                if !runtime.frame_state[index].constrained.contains(window) {
+                    runtime.frame_state[index].constrained.insert(window, (target, observed))
+                }
+            }
+        }
+    }
+    let to_apply: Vec<spaceman.Placement> = []
+    for placement in placements {
+        if !spaceman.needs_application(placement, observed_frames, settings.frame_tolerance) {
+            continue
+        }
+        let .Some(window) = placement.window else {
+            continue
+        }
+        let frozen = match runtime.frame_state[index].apply_attempts.get_cloned(window) {
+            .Some((target, count)) => target == placement.frame && count >= APPLY_ATTEMPT_LIMIT
+            .None => false
+        }
+        if frozen {
+            continue
+        }
+        if runtime.frame_state[index].unavailable_retry.get_cloned(window) is .Some(retry)
+            && retry.target == placement.frame
+            && spaceman.instant_lt(now, retry.retry_at)
+        {
+            outcome.close_recheck =
+                spaceman.instant_optional_min(outcome.close_recheck, .Some(retry.retry_at))
+            continue
+        }
+        let already_constrained = match (
+            runtime.frame_state[index].constrained.get_cloned(window),
+            observed_frames.get_cloned(window),
+        ) {
+            (.Some((target, accepted)), .Some(observed)) => {
+                target == placement.frame
+                    && observed.approximately_equals(accepted, settings.frame_tolerance)
+            }
+            _ => false
+        }
+        if !already_constrained {
+            to_apply.push(placement)
+        }
+    }
+    if !to_apply.is_empty() {
+        outcome.applied_any = true
+        let cancel = runtime.cancel_policy
+        let results = Backend.apply_observed(to_apply.view_of(), settings, cancel)
+        record_results(mut runtime, workspace, results.view_of())
+        // A tile still parked (its workspace revealed by a config reload, its restore not yet
+        // confirmed) is on screen now: retire its recovery frame, or a restore retry writes it
+        // back over the tile (#701).
+        retire_laid_out(mut runtime, results.view_of())
+        let initially_failed = failed_results(results.view_of())
+        let step_failed = match refit_minimum_sizes(mut runtime, workspace, output, move results) {
+            .Some(status) => status.failed
+            .None => initially_failed
+        }
+        outcome.failed = outcome.failed + step_failed
+        let next_recheck = outcome.close_recheck
+        runtime.frame_state[index].unavailable_retry.for_each { _, retry =>
+            if spaceman.instant_lt(now, retry.retry_at) {
+                next_recheck = spaceman.instant_optional_min(next_recheck, .Some(retry.retry_at))
+            }
+        }
+        outcome.close_recheck = next_recheck
+    }
+}
+
+/// Slot-identity changes are the events that explain "my window moved"; the steady-state decisions
+/// (unavailable, deferred) would only add noise.
+priv fn CycleReconcileOutcome.log_binding_decisions(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    decisions: [spaceman.Decision],
+    affinity_policy: FrozenAffinityPolicy,
+    departing_bundles: std.BTreeMap<spaceman.AppInstanceId, str>,
+) needs { Backend } {
+    for decision in decisions {
+        match decision {
+            .WindowInserted { slot, window } => {
+                let bundle = match runtime_bundle_id(runtime, window.app) {
+                    .Some(found) => found
+                    .None => "unknown"
+                }
+                let affinity = affinity_policy.windows.get_cloned(window)
+                Backend.log(
+                    "workspace $workspace: bound $window ($bundle, $affinity) to slot $slot",
+                )
+            }
+            .WindowRemoved { slot, window } => {
+                let bundle = match runtime_bundle_id(runtime, window.app) {
+                    .Some(found) => found
+                    .None => match departing_bundles.get_cloned(window.app) {
+                        .Some(found) => found
+                        .None => "unknown"
+                    }
+                }
+                Backend.log(
+                    "workspace $workspace: retired slot $slot ($window / $bundle absent)",
+                )
+            }
+            .NativeTabReplaced { slot, previous, current } => {
+                Backend.log("workspace $workspace: slot $slot $previous -> $current")
+            }
+            .ApplicationTerminated(app) => {
+                Backend.log("workspace $workspace: $app terminated")
+            }
+            .NativeTabAmbiguous(_) | .ObservationUnavailable | .MouseDownDeferred => {}
+        }
+    }
+}

@@ -1,0 +1,680 @@
+/// CLI regression parity tests (oracle: `src/cli/tests/regressions.rs`).
+namespace spaceman_cli
+
+priv fn count_comment_lines(source: str) -> u64 {
+    let count: u64 = 0
+    for line in std.text.lines(source) {
+        if line.starts_with("#") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn race_config_set(
+    barrier: std.sync.Barrier,
+    path: str,
+    key: str,
+    value: str,
+) -> std.Result<str, str> needs { std.sys.Fs } {
+    let _ = barrier.wait()
+    let args: [str; 2] = [key.clone(), value.clone()]
+    try {
+        let (format, key_name, parsed_value) = parse_config_set_args(args)?
+        .Ok(apply_config_set_at(path, format, key_name, parsed_value)?)
+    } catch {
+        error => .Err(error.to_str())
+    }
+}
+
+priv fn race_rules_add(
+    barrier: std.sync.Barrier,
+    path: str,
+) -> std.Result<str, str> needs { std.sys.Fs } {
+    let _ = barrier.wait()
+    let args: [str; 4] = ["--app", "com.example.App", "--workspace", "2"]
+    try {
+        let options = parse_rules_add_options(args)?
+        .Ok(apply_rules_add_at(path, move options)?)
+    } catch {
+        error => .Err(error.to_str())
+    }
+}
+
+priv fn race_workspaces_assign(
+    barrier: std.sync.Barrier,
+    path: str,
+) -> std.Result<str, str> needs { std.sys.Fs } {
+    let _ = barrier.wait()
+    let args: [str; 2] = ["3", "secondary"]
+    try {
+        let (format, workspace, monitor) = parse_workspaces_assign_args(args)?
+        .Ok(apply_workspaces_assign_at(path, format, workspace, monitor)?)
+    } catch {
+        error => .Err(error.to_str())
+    }
+}
+
+test "concurrent_config_set_commands_preserve_both_edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-concurrent-set")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        for _ in 0u64..40u64 {
+            write_test_config(dir, path, "version = 1\n")?
+            let barrier = std.sync.Barrier.new(2u64)
+            let (out_a, out_b) = scope {
+                let left = fork { race_config_set(barrier, path, "hud", "false") }
+                let right = fork { race_config_set(barrier, path, "hud_style", "layouts") }
+                (std.tasks.Task.join_ok(move left), std.tasks.Task.join_ok(move right))
+            }
+            assert out_a.is_ok()
+            assert out_b.is_ok()
+
+            let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+            assert !parsed.hud()
+            assert parsed.hud_style() == .Layouts
+        }
+
+        // Sequential control.
+        write_test_config(dir, path, "version = 1\n")?
+        assert run_command_at(path, "config", ["set", "hud", "false"])?.exit_code == 0
+        assert run_command_at(path, "config", ["set", "hud_style", "layouts"])?.exit_code == 0
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert !parsed.hud()
+        assert parsed.hud_style() == .Layouts
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "concurrent_mixed_cli_config_mutations_preserve_every_edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-concurrent-mixed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        for _ in 0u64..20u64 {
+            write_test_config(dir, path, "version = 1\n")?
+            let barrier = std.sync.Barrier.new(3u64)
+            let (out_1, out_2, out_3) = scope {
+                let t1 = fork { race_config_set(barrier, path, "hud", "false") }
+                let t2 = fork { race_rules_add(barrier, path) }
+                let t3 = fork { race_workspaces_assign(barrier, path) }
+                (
+                    std.tasks.Task.join_ok(move t1),
+                    std.tasks.Task.join_ok(move t2),
+                    std.tasks.Task.join_ok(move t3),
+                )
+            }
+            assert out_1.is_ok()
+            assert out_2.is_ok()
+            assert out_3.is_ok()
+
+            let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+            assert !parsed.hud()
+            assert parsed.patch("com.example.App", sample_observed_window(.None))
+                == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.two()))
+            let workspaces = spaceman.Workspaces.default()
+            parsed.configure_workspaces(mut workspaces)
+            assert workspaces.assignment(spaceman.WorkspaceId.new(3)?) == .Secondary
+        }
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "config_edits_preserve_symlink_and_update_target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-symlink-preserve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+        std.sys.Fs.make_dir_all(dir)?
+        let target = std.path.join(dir, "dotfiles.toml")
+        std.sys.Fs.write(target, std.bytes.of_str("version = 1\n"))?
+        std.sys.Fs.symlink("dotfiles.toml", path)?
+
+        let check = run_command_at(path, "config", ["check"])?
+        assert check.exit_code == 0
+        assert check.stdout == .Some("configuration is valid")
+
+        let set = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set hud = false")
+
+        assert std.sys.Fs.lstat(path)?.kind is .Symlink
+        assert std.sys.Fs.read_link(path)? == "dotfiles.toml"
+        assert run_command_at(path, "config", ["get", "hud"])?.stdout == .Some("false")
+        assert run_command_at(target, "config", ["get", "hud"])?.stdout == .Some("false")
+
+        // Rules and workspace edits also preserve the symlink and leave no sidecar lock files.
+        assert run_command_at(path, "rules", ["add", "--app", "com.example.App", "--float"])?.exit_code == 0
+        assert run_command_at(path, "workspaces", ["assign", "2", "secondary"])?.exit_code == 0
+        assert std.sys.Fs.lstat(path)?.kind is .Symlink
+
+        let target_parsed = spaceman.config.Config.parse(std.sys.Fs.read_text(target)?)?
+        assert !target_parsed.hud()
+        assert target_parsed.patch("com.example.App", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Floating)
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "config_set_follows_chained_and_dangling_symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-symlink-chain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+        let nested = std.path.join(dir, "repo")
+        std.sys.Fs.make_dir_all(nested)?
+
+        // Chained symlink: config.toml -> mid.toml -> repo/real.toml.
+        let real = std.path.join(nested, "real.toml")
+        std.sys.Fs.write(real, std.bytes.of_str("version = 1\n"))?
+        let mid = std.path.join(dir, "mid.toml")
+        std.sys.Fs.symlink("repo/real.toml", mid)?
+        std.sys.Fs.symlink("mid.toml", path)?
+
+        let set = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert set.exit_code == 0
+        assert std.sys.Fs.lstat(path)?.kind is .Symlink
+        assert std.sys.Fs.lstat(mid)?.kind is .Symlink
+        assert !spaceman.config.Config.parse(std.sys.Fs.read_text(real)?)?.hud()
+
+        // Dangling symlink: dangling.toml -> repo/created.toml (does not exist yet).
+        let created = std.path.join(nested, "created.toml")
+        let dangling = std.path.join(dir, "dangling.toml")
+        std.sys.Fs.symlink("repo/created.toml", dangling)?
+
+        let set_dangling = run_command_at(dangling, "config", ["set", "hud_style", "layouts"])?
+        assert set_dangling.exit_code == 0
+        assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+        assert spaceman.config.Config.parse(std.sys.Fs.read_text(created)?)?.hud_style() == .Layouts
+    }
+}
+
+test "config_show_includes_shortcuts_and_labs_in_toml_and_json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-show-shortcuts-labs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let source = "version = 1\n[settings]\nhud = false\n[shortcuts]\ndefaults = false\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"ctrl+alt+f\" = \"fullscreen\"\n[labs]\nscratchpad = true\n"
+        write_test_config(dir, path, source)?
+
+        let check = run_command_at(path, "config", ["check"])?
+        assert check.exit_code == 0
+
+        let show_toml = run_command_at(path, "config", ["show"])?
+        assert show_toml.exit_code == 0
+        let rendered = require_stdout(show_toml)?
+
+        // Shown TOML validates with both Config.parse and `spaceman config check <file>`.
+        let shown_file = std.path.join(dir, "shown.toml")
+        std.sys.Fs.write(shown_file, std.bytes.of_str(rendered))?
+        let recheck = run_command_at(path, "config", ["check", shown_file])?
+        assert recheck.exit_code == 0
+
+        let parsed = spaceman.config.Config.parse(rendered)?
+        assert !parsed.hud()
+        assert parsed.labs().scratchpad
+        let shortcuts = parsed.shortcuts()
+        assert !shortcuts.defaults
+        assert shortcuts.modifier == spaceman.Modifiers {
+            control: true
+            option: true
+            command: false
+            shift: false
+        }
+        assert shortcuts.bindings.len() == 1
+        assert shortcuts.bindings[0].source == "ctrl+alt+f"
+        assert shortcuts.bindings[0].command == .Some(.Fullscreen)
+        assert shortcuts.bindings[0].chord.key == .Character(std.text.Char('f'))
+
+        let show_json_out = run_command_at(path, "config", ["show", "--json"])?
+        assert show_json_out.exit_code == 0
+        let shown_json = parse_stdout_json(show_json_out)?
+        assert shown_json.get("settings")?.get("hud")?.as_bool() == .Some(false)
+        assert shown_json.get("labs")?.get("scratchpad")?.as_bool() == .Some(true)
+        let shown_shortcuts = shown_json.get("shortcuts")?
+        assert shown_shortcuts.get("defaults")?.as_bool() == .Some(false)
+        assert shown_shortcuts.get("modifier")?.as_str() == .Some("ctrl+alt")
+        assert shown_shortcuts.get("bindings")?.get("ctrl+alt+f")?.as_str() == .Some("fullscreen")
+
+        // Control: config without [shortcuts] or [labs] omits both optional tables and stays valid.
+        let plain_dir = std.path.join(tmp.path(), "plain")
+        let plain_path = std.path.join(plain_dir, "config.toml")
+        write_test_config(plain_dir, plain_path, "version = 1\n[settings]\nhud = false\n")?
+        let plain_toml = require_stdout(run_command_at(plain_path, "config", ["show"])?)?
+        assert !plain_toml.contains("[labs]")
+        assert !plain_toml.contains("[shortcuts")
+        let plain_parsed = spaceman.config.Config.parse(plain_toml)?
+        assert !plain_parsed.hud()
+        assert !plain_parsed.labs().scratchpad
+        assert plain_parsed.shortcuts().defaults
+
+        let plain_json = parse_stdout_json(run_command_at(plain_path, "config", ["show", "--json"])?)?
+        assert !json_has_key(plain_json, "labs")
+        assert !json_has_key(plain_json, "shortcuts")
+    }
+}
+
+test "write_stdout_line_handles_broken_pipe_cleanly_and_reports_other_write_errors" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.BrokenPipe } {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str("--version")
+        assert run_raw([arg]) == 0
+    }
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Full } {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str("--version")
+        assert run_raw([arg]) == 1
+    }
+}
+
+test "config_commands_keep_and_show_the_workspace_order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspace-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"W\"]\n")?
+        let order = [
+            spaceman.WorkspaceId.one(),
+            spaceman.WorkspaceId.named('Q')?,
+            spaceman.WorkspaceId.named('W')?,
+        ]
+
+        let set = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert set.exit_code == 0
+        assert std.slice.eq(spaceman.config.Config.parse(read_test_config(path)?)?.workspace_order(), order)
+
+        let show_out = run_command_at(path, "config", ["show", "--json"])?
+        assert show_out.exit_code == 0
+        let show = parse_stdout_json(show_out)?
+        let shown_order = show.get("settings")?.get("workspace_order")?
+        assert shown_order.is_array()
+        assert shown_order.len() == 3
+        assert shown_order.at(0)?.as_i64() == .Some(1)
+        assert shown_order.at(1)?.as_str() == .Some("Q")
+        assert shown_order.at(2)?.as_str() == .Some("W")
+    }
+}
+
+test "config_gets_sets_and_resets_layout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "# Mine.\nversion = 1\n[settings]\nhud_style = \"layouts\"\n")?
+        assert run_command_at(path, "config", ["get", "layout"])?.stdout == .Some("dwindle")
+        assert run_command_at(path, "config", ["get", "settings.layout"])?.stdout == .Some("dwindle")
+
+        let set_columns = run_command_at(path, "config", ["set", "settings.layout", "columns"])?
+        assert set_columns.exit_code == 0
+        assert set_columns.stdout == .Some("set layout = columns")
+        let after_set = read_test_config(path)?
+        assert spaceman.config.Config.parse(after_set)?.layout() == .Columns
+        assert after_set.contains("hud_style = \"layouts\"")
+
+        assert run_command_at(path, "config", ["get", "layout"])?.stdout == .Some("columns")
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("layout")?.as_str() == .Some("columns")
+        assert show.get("settings")?.get("hud_style")?.as_str() == .Some("layouts")
+
+        let reset = run_command_at(path, "config", ["reset", "layout"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset layout = dwindle")
+        let source = read_test_config(path)?
+        assert !source.contains("layout =")
+        assert source.contains("hud_style = \"layouts\"")
+        assert spaceman.config.Config.parse(source)?.layout() == .Dwindle
+
+        write_test_config(dir, path, "version = 1\n[settings]\nlayout = \"columns\"\n")?
+        let reset_json = parse_stdout_json(
+            run_command_at(path, "config", ["reset", "settings.layout", "--json"])?,
+        )?
+        assert reset_json.get("key")?.as_str() == .Some("layout")
+        assert reset_json.get("value")?.as_str() == .Some("dwindle")
+        assert !read_test_config(path)?.contains("[settings]")
+
+        let bad = run_command_at(path, "config", ["set", "layout", "bsp"])?
+        assert bad.exit_code != 0
+        assert require_stderr(bad)?.contains("expected 'dwindle' or 'columns'")
+    }
+}
+
+test "rules_add_writes_pin_and_title_contains_rules_and_lists_them_back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-pin-title")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let pinned = run_command_at(path, "rules", ["add", "--app", "com.apple.Stickies", "--pin"])?
+        assert pinned.exit_code == 0
+        assert pinned.stdout == .Some("added rule 1: bundle_id=com.apple.Stickies -> pin")
+
+        let routed = run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.apple.Safari", "--title-contains", "Work", "--workspace", "2"],
+        )?
+        assert routed.exit_code == 0
+        assert routed.stdout
+            == .Some("added rule 2: bundle_id=com.apple.Safari title_contains=\"Work\" -> workspace 2")
+
+        let config = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert config.patch("com.apple.Stickies", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Pinned)
+        assert config.patch("com.apple.Safari", sample_observed_window(.Some("work \u{2014} PR")))
+            == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.two()))
+
+        let listed = parse_stdout_json(run_command_at(path, "rules", ["list", "--json"])?)?
+        assert listed.get("rules")?.at(1)?.get("title_contains")?.as_str() == .Some("Work")
+
+        let both = run_command_at(path, "rules", ["add", "--app", "x", "--pin", "--float"])?
+        assert both.exit_code != 0
+    }
+}
+
+test "config_gets_sets_shows_and_resets_trackpad_swipe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-trackpad-swipe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n")?
+        assert run_command_at(path, "config", ["get", "trackpad_swipe"])?.stdout == .Some("true")
+
+        let bad = run_command_at(path, "config", ["set", "trackpad_swipe", "off"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'true' or 'false'")
+
+        let set = run_command_at(path, "config", ["set", "trackpad_swipe", "false"])?
+        assert set.exit_code == 0
+        assert !spaceman.config.Config.parse(read_test_config(path)?)?.trackpad_swipe()
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("trackpad_swipe")?.as_bool() == .Some(false)
+
+        let reset = run_command_at(path, "config", ["reset", "trackpad_swipe"])?
+        assert reset.exit_code == 0
+        assert !read_test_config(path)?.contains("trackpad_swipe")
+    }
+}
+
+test "config_gets_sets_shows_and_resets_trackpad_swipe_fingers_and_migrates_legacy_lab" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-swipe-fingers")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n")?
+        assert run_command_at(path, "config", ["get", "trackpad_swipe_fingers"])?.stdout == .Some("3")
+
+        let bad_num = run_command_at(path, "config", ["set", "trackpad_swipe_fingers", "5"])?
+        assert bad_num.exit_code == 1
+        assert require_stderr(bad_num)?.contains("settings.trackpad_swipe_fingers must be 3 or 4, got 5")
+        let bad_str = run_command_at(path, "config", ["set", "trackpad_swipe_fingers", "four"])?
+        assert bad_str.exit_code == 1
+        assert require_stderr(bad_str)?.contains("expected 3 or 4")
+
+        let set = run_command_at(path, "config", ["set", "trackpad_swipe_fingers", "4"])?
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set trackpad_swipe_fingers = 4")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.swipe_fingers() == .Four
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("trackpad_swipe_fingers")?.as_i64() == .Some(4)
+
+        let reset = run_command_at(path, "config", ["reset", "trackpad_swipe_fingers"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_fingers = 3")
+        assert !read_test_config(path)?.contains("trackpad_swipe_fingers")
+
+        // Legacy [labs] four_finger_swipe = true is honored by get/show and cleared on set/reset.
+        write_test_config(dir, path, "version = 1\n[labs]\nfour_finger_swipe = true\n")?
+        assert run_command_at(path, "config", ["get", "trackpad_swipe_fingers"])?.stdout == .Some("4")
+        let show_legacy = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show_legacy.get("settings")?.get("trackpad_swipe_fingers")?.as_i64() == .Some(4)
+        assert !json_has_key(show_legacy, "labs")
+
+        // An unrelated config edit preserves legacy four_finger_swipe so the user keeps 4 fingers.
+        let unrelated = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert unrelated.exit_code == 0
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.swipe_fingers() == .Four
+
+        // Setting trackpad_swipe_fingers = 3 clears legacy four_finger_swipe so 3 wins.
+        let set_three = run_command_at(path, "config", ["set", "trackpad_swipe_fingers", "3"])?
+        assert set_three.exit_code == 0
+        let after_three = read_test_config(path)?
+        assert !after_three.contains("four_finger_swipe")
+        assert spaceman.config.Config.parse(after_three)?.swipe_fingers() == .Three
+
+        // Resetting trackpad_swipe_fingers clears legacy four_finger_swipe too.
+        write_test_config(dir, path, "version = 1\n[labs]\nfour_finger_swipe = true\n")?
+        let reset_legacy = run_command_at(path, "config", ["reset", "trackpad_swipe_fingers"])?
+        assert reset_legacy.exit_code == 0
+        let after_reset_legacy = read_test_config(path)?
+        assert !after_reset_legacy.contains("four_finger_swipe")
+        assert spaceman.config.Config.parse(after_reset_legacy)?.swipe_fingers() == .Three
+    }
+}
+
+test "config_gets_sets_shows_and_resets_trackpad_swipe_suppress_scroll" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-swipe-suppress")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n")?
+        assert run_command_at(path, "config", ["get", "trackpad_swipe_suppress_scroll"])?.stdout == .Some("true")
+        assert run_command_at(path, "config", ["get", "settings.trackpad_swipe_suppress_scroll"])?.stdout
+            == .Some("true")
+
+        let bad = run_command_at(path, "config", ["set", "trackpad_swipe_suppress_scroll", "off"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'true' or 'false'")
+
+        let set = run_command_at(path, "config", ["set", "trackpad_swipe_suppress_scroll", "false"])?
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set trackpad_swipe_suppress_scroll = false")
+        assert !spaceman.config.Config.parse(read_test_config(path)?)?.trackpad_swipe_suppress_scroll()
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("trackpad_swipe_suppress_scroll")?.as_bool() == .Some(false)
+
+        let reset = run_command_at(path, "config", ["reset", "trackpad_swipe_suppress_scroll"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_suppress_scroll = true")
+        assert !read_test_config(path)?.contains("trackpad_swipe_suppress_scroll")
+    }
+}
+
+test "config_edits_keep_every_comment_they_do_not_remove" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-keep-comments")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let before = "# My Spaceman config.\nversion = 1\n\n[settings]\n# Columns on this Mac.\nlayout = \"columns\"\nhud_position = \"top\"\n\n[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n# Terminals\n[[rules]]\nbundle_id = \"com.apple.Terminal\"\naction = \"route\"\nworkspace = 2\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"\n# action = \"route\"\n# workspace = 1\n"
+
+        // Nothing to change leaves the file byte for byte.
+        let noop_cases: Vec<Vec<str>> = [
+            ["reset", "hud_style"],
+            ["set", "layout", "columns"],
+        ]
+        for args in noop_cases {
+            write_test_config(dir, path, before)?
+            let outcome = run_command_at(path, "config", args)?
+            assert outcome.exit_code == 0
+            assert read_test_config(path)? == before
+        }
+
+        write_test_config(dir, path, before)?
+        let reset_pos = run_command_at(path, "config", ["reset", "hud_position"])?
+        assert reset_pos.exit_code == 0
+        assert read_test_config(path)? == std.text.replace(before, "hud_position = \"top\"\n", "")
+
+        // The comment above `outer` goes with it and the table it empties; nothing else does.
+        write_test_config(dir, path, before)?
+        let reset_outer = run_command_at(path, "config", ["reset", "gaps.outer"])?
+        assert reset_outer.exit_code == 0
+        assert read_test_config(path)?
+            == std.text.replace(before, "[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n", "")
+
+        write_test_config(dir, path, before)?
+        let set_layout = run_command_at(path, "config", ["set", "layout", "dwindle"])?
+        assert set_layout.exit_code == 0
+        assert read_test_config(path)?
+            == std.text.replace(before, "layout = \"columns\"", "layout = \"dwindle\"")
+
+        let before_comments = count_comment_lines(before)
+        let edit_cases: Vec<(str, Vec<str>)> = [
+            ("workspaces", ["assign", "9", "main"]),
+            ("rules", ["add", "--app", "com.apple.Notes", "--float"]),
+            ("rules", ["remove", "1"]),
+        ]
+        for (command, args) in edit_cases {
+            write_test_config(dir, path, before)?
+            let outcome = run_command_at(path, command, args)?
+            assert outcome.exit_code == 0
+            let source = read_test_config(path)?
+            assert (try spaceman.config.Config.parse(source)).is_ok()
+            assert source.contains("# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"")
+            assert count_comment_lines(source) >= before_comments - 1
+        }
+    }
+}
+
+test "removing_one_of_two_equal_rules_keeps_the_survivors_own_comments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-equal-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let first = "# First copy\n[[rules]]\nbundle_id = \"test.example.documents\"\ntitle_contains = \"Planning\" # First inline\naction = \"route\"\nworkspace = 6\n\n"
+        let second = "# Second copy\n[[rules]]\nbundle_id = \"test.example.documents\"\ntitle_contains = \"Planning\" # Second inline\naction = \"route\"\nworkspace = 6\n\n"
+        let other = "# Notes\n[[rules]]\nbundle_id = \"com.apple.Notes\"\naction = \"float\"\n\n# End of file.\n"
+        let before = "version = 1\n\n$first$second$other"
+
+        let cases = [("1", first), ("2", second)]
+        for (index, gone) in cases {
+            write_test_config(dir, path, before)?
+            let outcome = run_command_at(path, "rules", ["remove", index.clone()])?
+            assert outcome.exit_code == 0
+            assert read_test_config(path)? == std.text.replace(before, gone, "")
+        }
+    }
+}
+
+test "removing_a_key_or_entry_keeps_the_comment_a_blank_line_sets_off_from_it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-set-off-comments")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let gaps = "version = 1\n\n[settings.gaps]\nouter = 12 # Keep outer\n# Detached gap notes\n\n# Attached left-edge note\nleft = 20 # Left edge\n\n# EOF note\n"
+        let left = "\n# Attached left-edge note\nleft = 20 # Left edge\n"
+        let workspaces = "version = 1\n\n# Office notes\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\n\n# Detached workspace notes\n\n# Attached workspace note\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\" # Six\n\n# Seven\n[[workspaces]]\nworkspace = 7\nmonitor = \"main\"\n\n# EOF note\n"
+        let six = "\n# Attached workspace note\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\" # Six\n"
+
+        let cases: Vec<(str, str, Vec<str>, str)> = [
+            (gaps, "config", ["reset", "gaps.left"], left),
+            (workspaces, "workspaces", ["clear", "6"], six),
+        ]
+        for (before, command, args, gone) in cases {
+            write_test_config(dir, path, before)?
+            let after = std.text.replace(before, gone, "")
+            for _ in 0..2 {
+                let outcome = run_command_at(path, command, args)?
+                assert outcome.exit_code == 0
+                assert read_test_config(path)? == after
+            }
+        }
+    }
+}
+
+test "config_commands_preserve_shortcuts_option_click_keep_visible" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-option-click")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n\n[shortcuts]\noption_click_keep_visible = false\n")?
+        let show = run_command_at(path, "config", ["show", "--json"])?
+        assert show.exit_code == 0
+        let parsed_json = parse_stdout_json(show)?
+        assert parsed_json.get("shortcuts")?.get("option_click_keep_visible")?.as_bool() == .Some(false)
+
+        let set = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert set.exit_code == 0
+        let saved = read_test_config(path)?
+        assert saved.contains("option_click_keep_visible = false")
+        let parsed = spaceman.config.Config.parse(saved)?
+        assert !parsed.hud()
+        assert !parsed.shortcuts().option_click_keep_visible
+    }
+}
+
+test "edit_locked_errors_and_preserves_file_when_comment_preserving_merge_fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-merge-error")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let before = "# Keep this comment.\nversion = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"float\"\n"
+        write_test_config(dir, path, before)?
+
+        let result: std.Result<(), Error> = try ConfigDocument.edit_locked_removing(path, { doc =>
+            doc.rules.clear()
+            // Out-of-bounds removal position forces comment-preserving merge to fail.
+            let positions: Vec<u64> = [99u64]
+            .Ok(((), .Some(positions)))
+        })
+        let .Err(error) = result else {
+            assert false
+            return
+        }
+        assert error.message.contains("comments and formatting could not be preserved")
+        assert read_test_config(path)? == before
+    }
+}
+
+test "cli_errors_escape_control_and_invisible_scalars_like_rust_debug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-debug-escape")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+        write_test_config(dir, path, "version = 1\n")?
+
+        let sample = "\u{001B}\u{009B}\u{00A0}\u{200B}"
+        let expected = "\"\\u{1b}\\u{9b}\\u{a0}\\u{200b}\""
+
+        let bad_key = run_command_at(path, "config", ["get", sample.clone()])?
+        assert bad_key.exit_code != 0
+        assert require_stderr(bad_key)?.contains("unknown setting $expected;")
+
+        let bad_value = run_command_at(path, "config", ["set", "hud", sample.clone()])?
+        assert bad_value.exit_code != 0
+        assert require_stderr(bad_value)?.contains("got $expected")
+
+        let bad_rule = run_command_at(path, "rules", ["remove", sample.clone()])?
+        assert bad_rule.exit_code != 0
+        assert require_stderr(bad_rule)?.contains("no rules found for bundle_id $expected")
+    }
+}

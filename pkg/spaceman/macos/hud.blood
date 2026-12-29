@@ -1,0 +1,888 @@
+/// Pure Workspace HUD visibility/deadline state machine (`Hud.Flow`), per-app context menu builder
+/// and rule resolver (`Hud.Menu`), and title-free command DTOs (`Hud.Command`) encoded for
+/// `mac/hud.m`. Mirrors oracle `agent/src/hud/{flow,menu,pill}.rs`.
+///
+/// Privacy invariant: zero window titles or `AXDocument` values ever enter any `Hud.*` type.
+namespace spaceman.macos
+
+/// Standard hold before a Workspace HUD capsule begins to fade out (ms).
+pub const HUD_HOLD_MS: u64 = 1_150
+/// Hold for a transient status toast before fading out (ms).
+pub const HUD_TOAST_HOLD_MS: u64 = 2_500
+/// Grace period before auto-dismissing once the pointer leaves or a context menu closes (ms).
+pub const HUD_RESUME_HOLD_MS: u64 = 600
+/// Brief hold after an interactive scrub lifts while passive Workspace HUD is off (ms).
+pub const HUD_SCRUB_DISMISS_MS: u64 = 260
+/// Exit duration before ordering a leaving panel out (ms).
+pub const HUD_LEAVE_MS: u64 = 170
+/// First-frame dwell at `from` before the marker springs to `visible` (ms).
+pub const HUD_FRESH_MS: u64 = 16
+/// Retry interval while waiting for the first frame to finish drawing (ms).
+priv const HUD_DRAW_RETRY_MS: u64 = 16
+
+/// Whether native overlay animations run normally or cross-fade only (Reduce Motion).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MotionPolicy {
+    Full
+    Reduced
+}
+
+pub fn MotionPolicy.is_reduced(policy: MotionPolicy) -> bool {
+    policy is .Reduced
+}
+
+/// Visual configuration shared by all HUD panels.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Hud.Config {
+    pub style: spaceman.HudStyle = .Icons
+    pub position: spaceman.HudPosition = .Bottom
+    pub motion: MotionPolicy = .Full
+}
+
+/// Continuous finger-tracked scrub state while fingers remain on the trackpad.
+@derive(Copy, Eq, Show)
+pub struct Hud.ScrubVisual {
+    /// Continuous index across `row.workspaces` (rubber-banded past `0` and `len - 1`).
+    pub position: f32
+    /// Nearest valid workspace that will commit when fingers lift.
+    pub selected: spaceman.WorkspaceId
+}
+
+/// Result of triggering or updating a `Hud.Flow`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.Transition {
+    /// The HUD is off.
+    Ignored
+    /// It was hidden: order the panel in.
+    Show
+    /// It was up or leaving: continue from its current pose.
+    Update
+}
+
+/// Result of advancing a `Hud.Flow` clock.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.Tick {
+    Idle
+    /// The fresh capsule has drawn: move the marker to the visible workspace.
+    Arrive
+    /// The hold elapsed: start the exit animation.
+    Leave
+    /// The exit finished: order the panel out.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+priv enum HudStage {
+    Hidden
+    Shown { hide_at_ms: u64 }
+    Leaving { gone_at_ms: u64 }
+}
+
+@derive(Eq, Show)
+priv enum HudContent {
+    Workspaces { row: spaceman.runtime.UiHudEvent.Display }
+    Toast { toast: spaceman.runtime.UiHudEvent.Toast }
+}
+
+/// One workspace-capsule snapshot produced by `Hud.Flow.workspace_snapshot`.
+@derive(Eq, Show)
+pub struct Hud.WorkspaceSnapshot {
+    pub display_id: str
+    pub portrait: bool
+    pub shown: bool
+    pub fresh: bool
+    pub focus: Option<spaceman.WorkspaceId>
+    pub scrub: Option<Hud.ScrubVisual>
+    pub motion: MotionPolicy
+    /// `row.workspaces` merged with `visited_empty` and `focus` in listing order.
+    pub entries: Vec<spaceman.runtime.UiHudEvent.Workspace>
+}
+
+/// One toast-capsule snapshot produced by `Hud.Flow.toast_snapshot`.
+@derive(Eq, Show)
+pub struct Hud.ToastSnapshot {
+    pub toast: spaceman.runtime.UiHudEvent.Toast
+    pub shown: bool
+    pub motion: MotionPolicy
+}
+
+/// Pure HUD visibility, hold, hover, and deadline state machine for one display's capsule.
+@derive(Eq, Show)
+pub struct Hud.Flow {
+    priv enabled: bool
+    priv stage: HudStage
+    priv content: Option<HudContent>
+    priv from: Option<spaceman.WorkspaceId>
+    priv fresh: bool
+    priv fresh_until_ms: u64
+    priv drawn: bool
+    priv hovered: bool
+    priv menu_open: bool
+    priv scrub: Option<Hud.ScrubVisual>
+    priv visited_empty: std.BTreeSet<spaceman.WorkspaceId>
+}
+
+pub fn Hud.Flow.new(state: spaceman.ToggleState) -> Hud.Flow {
+    Hud.Flow {
+        enabled: state.is_on()
+        stage: .Hidden
+        content: .None
+        from: .None
+        fresh: true
+        fresh_until_ms: 0
+        drawn: false
+        hovered: false
+        menu_open: false
+        scrub: .None
+        visited_empty: std.BTreeSet.new<spaceman.WorkspaceId>()
+    }
+}
+
+pub fn Hud.Flow.default() -> Hud.Flow {
+    Hud.Flow.new(.On)
+}
+
+impl std.Default for Hud.Flow {
+    fn default() -> Hud.Flow { Hud.Flow.new(.On) }
+}
+
+pub fn Hud.Flow.is_enabled(flow: Hud.Flow) -> bool { flow.enabled }
+
+pub fn Hud.Flow.is_up(flow: Hud.Flow) -> bool {
+    !(flow.stage is .Hidden)
+}
+
+pub fn Hud.Flow.is_shown(flow: Hud.Flow) -> bool {
+    flow.stage is .Shown
+}
+
+pub fn Hud.Flow.is_fresh(flow: Hud.Flow) -> bool { flow.fresh }
+
+pub fn Hud.Flow.is_scrubbing(flow: Hud.Flow) -> bool {
+    flow.scrub is .Some(_)
+}
+
+pub fn Hud.Flow.is_held(flow: Hud.Flow) -> bool {
+    flow.hovered || flow.menu_open || flow.scrub is .Some(_)
+}
+
+/// Marks that the native panel has drawn its initial frame at `from`.
+pub fn Hud.Flow.mark_drawn(mut flow: Hud.Flow) {
+    flow.drawn = true
+}
+
+/// Current workspace row, if the capsule holds workspaces (including while leaving).
+pub fn Hud.Flow.current(
+    flow: Hud.Flow,
+) -> Option<view spaceman.runtime.UiHudEvent.Display> from { flow } {
+    match flow.content {
+        .Some(.Workspaces { row }) => .Some(row)
+        _ => .None
+    }
+}
+
+priv fn Hud.Flow.workspace_is_empty(
+    row: spaceman.runtime.UiHudEvent.Display,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    for entry in row.workspaces {
+        if entry.workspace == target {
+            return entry.tiles.is_empty() && entry.floating.is_empty()
+        }
+    }
+    true
+}
+
+priv fn Hud.Flow.order_rank(
+    order: [spaceman.WorkspaceId],
+    workspace: spaceman.WorkspaceId,
+) -> (u64, u8) {
+    for i in 0..order.len() {
+        if order[i] == workspace {
+            return (i, workspace.unique_key())
+        }
+    }
+    (std.u64.MAX, workspace.unique_key())
+}
+
+priv fn Hud.Flow.rank_less(left: (u64, u8), right: (u64, u8)) -> bool {
+    if left.0 != right.0 {
+        left.0 < right.0
+    } else {
+        left.1 < right.1
+    }
+}
+
+priv fn Hud.Flow.insert_empty_if_missing(
+    mut entries: Vec<spaceman.runtime.UiHudEvent.Workspace>,
+    order: [spaceman.WorkspaceId],
+    workspace: spaceman.WorkspaceId,
+) {
+    for entry in entries {
+        if entry.workspace == workspace {
+            return
+        }
+    }
+    let target_rank = Hud.Flow.order_rank(order, workspace)
+    let at = entries.len()
+    for i in 0..entries.len() {
+        if !Hud.Flow.rank_less(Hud.Flow.order_rank(order, entries[i].workspace), target_rank) {
+            at = i
+            break
+        }
+    }
+    let empty = spaceman.runtime.UiHudEvent.Workspace {
+        workspace
+        fullscreen: false
+        front_tile: .None
+        tiles: []
+        floating: []
+    }
+    if at >= entries.len() {
+        entries.push(move empty)
+    } else {
+        match try entries.insert(at, move empty) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}
+
+/// Builds the workspace capsule snapshot (with `visited_empty` and `focus` merged in listing
+/// order). The last row stays through the exit so the capsule never blanks.
+pub fn Hud.Flow.workspace_snapshot(
+    flow: Hud.Flow,
+    motion: MotionPolicy,
+) -> Option<Hud.WorkspaceSnapshot> {
+    let .Some(.Workspaces { row }) = flow.content else {
+        return .None
+    }
+    let focus: Option<spaceman.WorkspaceId> = match flow.scrub {
+        .Some(scrub) => .Some(scrub.selected)
+        .None => if flow.fresh {
+            match flow.from {
+                .Some(origin) => .Some(origin)
+                .None => row.visible
+            }
+        } else {
+            row.visible
+        }
+    }
+    let entries = row.workspaces.clone()
+    for visited in flow.visited_empty.to_vec_cloned() {
+        Hud.Flow.insert_empty_if_missing(mut entries, row.order, visited)
+    }
+    if focus is .Some(focused) {
+        Hud.Flow.insert_empty_if_missing(mut entries, row.order, focused)
+    }
+    .Some(Hud.WorkspaceSnapshot {
+        display_id: row.id.clone()
+        portrait: row.portrait
+        shown: flow.stage is .Shown
+        fresh: flow.fresh
+        focus
+        scrub: flow.scrub
+        motion
+        entries
+    })
+}
+
+/// Builds the transient status toast snapshot; stays through its exit so it never blanks.
+pub fn Hud.Flow.toast_snapshot(
+    flow: Hud.Flow,
+    motion: MotionPolicy,
+) -> Option<Hud.ToastSnapshot> {
+    let .Some(.Toast { toast }) = flow.content else {
+        return .None
+    }
+    .Some(Hud.ToastSnapshot {
+        toast: toast.clone()
+        shown: flow.stage is .Shown
+        motion
+    })
+}
+
+priv fn Hud.Flow.finish_hold_update(
+    mut flow: Hud.Flow,
+    was_active: bool,
+    active: bool,
+    now_ms: u64,
+) -> bool {
+    let resurrected = if active && flow.stage is .Leaving {
+        flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, HUD_HOLD_MS) }
+        true
+    } else {
+        false
+    }
+    if !active && !flow.is_held() {
+        if flow.stage is .Shown { hide_at_ms } {
+            let resumed = std.u64.saturating_add(now_ms, HUD_RESUME_HOLD_MS)
+            flow.stage = .Shown { hide_at_ms: std.num.max(hide_at_ms, resumed) }
+        }
+    }
+    resurrected || was_active != flow.is_held()
+}
+
+/// Updates pointer hover over the capsule. Hovering pauses auto-dismiss and resurrects a leaving
+/// capsule; leaving resumes auto-dismiss after `HUD_RESUME_HOLD_MS`.
+pub fn Hud.Flow.set_hovered(
+    mut flow: Hud.Flow,
+    state: spaceman.ToggleState,
+    now_ms: u64,
+) -> bool {
+    if flow.stage is .Hidden {
+        flow.hovered = false
+        return false
+    }
+    let was_active = flow.is_held()
+    let active = state.is_on()
+    flow.hovered = active
+    Hud.Flow.finish_hold_update(mut flow, was_active, active, now_ms)
+}
+
+/// Tracks an open per-app context menu so the capsule stays visible while the menu tracks.
+pub fn Hud.Flow.set_menu_open(
+    mut flow: Hud.Flow,
+    state: spaceman.ToggleState,
+    now_ms: u64,
+) -> bool {
+    let active = state.is_on()
+    let has_workspaces = flow.content is .Some(.Workspaces)
+    if flow.stage is .Hidden || (active && !has_workspaces) {
+        flow.menu_open = false
+        return false
+    }
+    let was_active = flow.is_held()
+    flow.menu_open = active
+    Hud.Flow.finish_hold_update(mut flow, was_active, active, now_ms)
+}
+
+/// Shows or updates the workspace capsule for `row`.
+pub fn Hud.Flow.trigger(
+    mut flow: Hud.Flow,
+    move row: spaceman.runtime.UiHudEvent.Display,
+    now_ms: u64,
+) -> Hud.Transition {
+    if !flow.enabled {
+        return .Ignored
+    }
+    if flow.scrub is .Some(_) {
+        return .Update
+    }
+    let hidden = flow.stage is .Hidden
+    if hidden {
+        flow.fresh = true
+        flow.fresh_until_ms = std.u64.saturating_add(now_ms, HUD_FRESH_MS)
+        flow.from = row.from
+        flow.drawn = false
+        flow.hovered = false
+        flow.menu_open = false
+        flow.visited_empty.clear()
+    } else if flow.fresh {
+        if flow.drawn {
+            flow.fresh = false
+        } else if flow.from is .None {
+            flow.from = row.from
+        }
+    }
+    // A workspace that moved to another display without a switch here keeps no empty slot (#419).
+    let previous_visible: Option<spaceman.WorkspaceId> = match flow.content {
+        .Some(.Workspaces { row: current }) => current.visible
+        _ => .None
+    }
+    if previous_visible is .Some(left) {
+        if row.visible != .Some(left) && row.from != .Some(left) {
+            flow.visited_empty.remove(left)
+        }
+    }
+    if row.visible is .Some(visible) {
+        if Hud.Flow.workspace_is_empty(row, visible) {
+            flow.visited_empty.insert(visible)
+        }
+    }
+    flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, HUD_HOLD_MS) }
+    flow.content = .Some(.Workspaces { row: move row })
+    if hidden { .Show } else { .Update }
+}
+
+/// Updates the capsule for an active interactive trackpad scrub (even if passive HUD is off).
+pub fn Hud.Flow.scrub_update(
+    mut flow: Hud.Flow,
+    move row: spaceman.runtime.UiHudEvent.Display,
+    position: f32,
+    selected: spaceman.WorkspaceId,
+    now_ms: u64,
+) -> Hud.Transition {
+    let hidden = flow.stage is .Hidden
+    if hidden {
+        flow.fresh = true
+        flow.fresh_until_ms = std.u64.saturating_add(now_ms, HUD_FRESH_MS)
+        flow.from = .None
+        flow.drawn = false
+        flow.hovered = false
+        flow.menu_open = false
+        flow.visited_empty.clear()
+    } else {
+        if flow.fresh && flow.drawn {
+            flow.fresh = false
+        }
+        if flow.scrub is .None {
+            let stale = Vec.new<spaceman.WorkspaceId>()
+            for ws in flow.visited_empty.to_vec_cloned() {
+                for entry in row.workspaces {
+                    if entry.workspace == ws {
+                        break
+                    }
+                } else {
+                    stale.push(ws)
+                }
+            }
+            for ws in stale {
+                flow.visited_empty.remove(ws)
+            }
+        }
+    }
+    if row.visible is .Some(visible) {
+        if Hud.Flow.workspace_is_empty(row, visible) {
+            flow.visited_empty.insert(visible)
+        }
+    }
+    flow.scrub = .Some(Hud.ScrubVisual { position, selected })
+    flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, HUD_HOLD_MS) }
+    flow.content = .Some(.Workspaces { row: move row })
+    if hidden { .Show } else { .Update }
+}
+
+/// Commits an active scrub onto `target` and resumes auto-dismiss.
+pub fn Hud.Flow.scrub_commit(
+    mut flow: Hud.Flow,
+    target: spaceman.WorkspaceId,
+    now_ms: u64,
+) -> bool {
+    let was_scrubbing = flow.scrub is .Some(_)
+    flow.scrub = .None
+    flow.fresh = false
+    if !flow.is_up() {
+        return was_scrubbing
+    }
+    let updated = match flow.content {
+        .Some(.Workspaces { row }) => row.clone()
+        _ => return was_scrubbing
+    }
+    updated.from = updated.visible
+    updated.visible = .Some(target)
+    if Hud.Flow.workspace_is_empty(updated, target) {
+        flow.visited_empty.insert(target)
+    }
+    flow.content = .Some(.Workspaces { row: move updated })
+    let hold = if flow.enabled { HUD_HOLD_MS } else { HUD_SCRUB_DISMISS_MS }
+    flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, hold) }
+    true
+}
+
+/// Cancels an active scrub without switching workspaces and resumes auto-dismiss.
+pub fn Hud.Flow.scrub_cancel(mut flow: Hud.Flow, now_ms: u64) -> bool {
+    let was_scrubbing = flow.scrub is .Some(_)
+    flow.scrub = .None
+    flow.fresh = false
+    if was_scrubbing && flow.is_up() {
+        let hold = if flow.enabled { HUD_RESUME_HOLD_MS } else { HUD_SCRUB_DISMISS_MS }
+        flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, hold) }
+        return true
+    }
+    false
+}
+
+/// Triggers a transient status toast regardless of whether the Workspace HUD is enabled.
+pub fn Hud.Flow.trigger_toast(
+    mut flow: Hud.Flow,
+    move toast: spaceman.runtime.UiHudEvent.Toast,
+    now_ms: u64,
+) -> Hud.Transition {
+    let hidden = flow.stage is .Hidden
+    flow.fresh = false
+    flow.from = .None
+    flow.hovered = false
+    flow.menu_open = false
+    flow.scrub = .None
+    flow.visited_empty.clear()
+    flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, HUD_TOAST_HOLD_MS) }
+    flow.content = .Some(.Toast { toast: move toast })
+    if hidden { .Show } else { .Update }
+}
+
+priv fn Hud.Flow.leave(mut flow: Hud.Flow, now_ms: u64) {
+    flow.stage = .Leaving { gone_at_ms: std.u64.saturating_add(now_ms, HUD_LEAVE_MS) }
+}
+
+/// Advances timers to `now_ms`.
+pub fn Hud.Flow.tick(mut flow: Hud.Flow, now_ms: u64) -> Hud.Tick {
+    if flow.fresh && flow.is_up() && now_ms >= flow.fresh_until_ms && flow.drawn {
+        flow.fresh = false
+        return .Arrive
+    }
+    match flow.stage {
+        .Shown { hide_at_ms } => {
+            if !flow.is_held() && now_ms >= hide_at_ms {
+                Hud.Flow.leave(mut flow, now_ms)
+                .Leave
+            } else {
+                .Idle
+            }
+        }
+        .Leaving { gone_at_ms } => {
+            if now_ms >= gone_at_ms {
+                flow.stage = .Hidden
+                flow.hovered = false
+                flow.menu_open = false
+                flow.visited_empty.clear()
+                .Gone
+            } else {
+                .Idle
+            }
+        }
+        .Hidden => .Idle
+    }
+}
+
+/// Milliseconds until the next pending deadline, or `.None` while hidden or held after arrival.
+pub fn Hud.Flow.remaining_ms(flow: Hud.Flow, now_ms: u64) -> Option<u64> {
+    let arrive: Option<u64> = if flow.fresh {
+        if now_ms < flow.fresh_until_ms {
+            .Some(flow.fresh_until_ms - now_ms)
+        } else {
+            .Some(HUD_DRAW_RETRY_MS)
+        }
+    } else {
+        .None
+    }
+    match flow.stage {
+        .Hidden => .None
+        .Shown { hide_at_ms } => {
+            if flow.is_held() {
+                match arrive {
+                    .Some(ms) => .Some(std.num.max(ms, 1u64))
+                    .None => .None
+                }
+            } else {
+                let remaining = std.u64.saturating_sub(hide_at_ms, now_ms)
+                let bounded = match arrive {
+                    .Some(ms) => std.num.min(remaining, ms)
+                    .None => remaining
+                }
+                .Some(std.num.max(bounded, 1u64))
+            }
+        }
+        .Leaving { gone_at_ms } => {
+            let remaining = std.u64.saturating_sub(gone_at_ms, now_ms)
+            let bounded = match arrive {
+                .Some(ms) => std.num.min(remaining, ms)
+                .None => remaining
+            }
+            .Some(std.num.max(bounded, 1u64))
+        }
+    }
+}
+
+/// Updates `enabled`; returns `true` if a shown workspace HUD starts leaving immediately.
+/// An active status toast stays up until its hold expires.
+pub fn Hud.Flow.set_enabled(
+    mut flow: Hud.Flow,
+    state: spaceman.ToggleState,
+    now_ms: u64,
+) -> bool {
+    let enabled = state.is_on()
+    if flow.enabled == enabled {
+        return false
+    }
+    flow.enabled = enabled
+    if !enabled
+        && flow.scrub is .None
+        && flow.stage is .Shown
+        && flow.content is .Some(.Workspaces)
+    {
+        flow.hovered = false
+        flow.menu_open = false
+        Hud.Flow.leave(mut flow, now_ms)
+        return true
+    }
+    false
+}
+
+/// Hides the capsule immediately without an exit animation.
+pub fn Hud.Flow.dismiss(mut flow: Hud.Flow) {
+    flow.stage = .Hidden
+    flow.hovered = false
+    flow.menu_open = false
+    flow.scrub = .None
+    flow.visited_empty.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Per-app context menu (`agent/src/hud/menu.rs` + `rules::Place`)
+// ---------------------------------------------------------------------------
+
+/// Where an app-wide `config.toml` rule sends an app's windows.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.Place {
+    Workspace { workspace: spaceman.WorkspaceId }
+    Float
+    Pin
+    Tile
+    Ignore
+}
+
+/// Whether an app floats by Spaceman's built-in default (`spaceman.floats_by_default`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.DefaultPlacement {
+    Tiled
+    Floating
+}
+
+pub fn Hud.DefaultPlacement.for_bundle(bundle_id: str) -> Hud.DefaultPlacement {
+    if spaceman.floats_by_default(bundle_id) { .Floating } else { .Tiled }
+}
+
+/// Actionable item ID inside the HUD per-app right-click `NSMenu`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.MenuAction {
+    ToggleFloat
+    TogglePin
+    ToggleRoute
+    ClearRoute
+}
+
+pub fn Hud.MenuAction.to_raw(action: Hud.MenuAction) -> u8 {
+    match action {
+        .ToggleFloat => SM_HUD_MENU_TOGGLE_FLOAT
+        .TogglePin => SM_HUD_MENU_TOGGLE_PIN
+        .ToggleRoute => SM_HUD_MENU_TOGGLE_ROUTE
+        .ClearRoute => SM_HUD_MENU_CLEAR_ROUTE
+    }
+}
+
+pub fn Hud.MenuAction.from_raw(raw: u8) -> Option<Hud.MenuAction> {
+    if raw == SM_HUD_MENU_TOGGLE_FLOAT {
+        .Some(.ToggleFloat)
+    } else if raw == SM_HUD_MENU_TOGGLE_PIN {
+        .Some(.TogglePin)
+    } else if raw == SM_HUD_MENU_TOGGLE_ROUTE {
+        .Some(.ToggleRoute)
+    } else if raw == SM_HUD_MENU_CLEAR_ROUTE {
+        .Some(.ClearRoute)
+    } else {
+        .None
+    }
+}
+
+/// One row inside a `Hud.Menu`.
+@derive(Eq, Show)
+pub enum Hud.MenuItem {
+    Separator
+    Action {
+        action: Hud.MenuAction
+        checked: bool
+        title: str
+        sf_symbol: str
+    }
+}
+
+/// Native right-click menu built for an app icon in a HUD workspace cell.
+@derive(Eq, Show)
+pub struct Hud.Menu {
+    pub items: Vec<Hud.MenuItem>
+}
+
+priv fn Hud.Menu.floats(
+    current: Option<Hud.Place>,
+    default_mode: Hud.DefaultPlacement,
+) -> bool {
+    match current {
+        .Some(.Float) | .Some(.Pin) => true
+        .Some(.Tile) | .Some(.Ignore) => false
+        .Some(.Workspace) | .None => default_mode is .Floating
+    }
+}
+
+/// Builds the native context menu for right-clicking `app_name` in `workspace`.
+pub fn Hud.Menu.build(
+    app_name: str,
+    workspace: spaceman.WorkspaceId,
+    current: Option<Hud.Place>,
+    default_mode: Hud.DefaultPlacement,
+) -> Hud.Menu {
+    let items = Vec.with_capacity<Hud.MenuItem>(5)
+    if Hud.Menu.floats(current, default_mode) {
+        items.push(.Action {
+            action: .ToggleFloat
+            checked: false
+            title: "Tile $app_name"
+            sf_symbol: "rectangle.split.2x1"
+        })
+    } else {
+        items.push(.Action {
+            action: .ToggleFloat
+            checked: false
+            title: "Float $app_name"
+            sf_symbol: "rectangle.on.rectangle"
+        })
+    }
+    if current == .Some(.Pin) {
+        items.push(.Action {
+            action: .TogglePin
+            checked: false
+            title: "Unpin $app_name"
+            sf_symbol: "pin.slash"
+        })
+    } else {
+        items.push(.Action {
+            action: .TogglePin
+            checked: false
+            title: "Pin $app_name on all workspaces"
+            sf_symbol: "pin"
+        })
+    }
+    items.push(.Separator)
+    let home = workspace.canonical()
+    let home_label = home.to_str()
+    items.push(.Action {
+        action: .ToggleRoute
+        checked: current == .Some(.Workspace(home))
+        title: "Always open $app_name on Workspace $home_label"
+        sf_symbol: "arrow.down.right.square"
+    })
+    if current is .Some(.Workspace(other)) && other != home {
+        let other_label = other.to_str()
+        items.push(.Action {
+            action: .ClearRoute
+            checked: true
+            title: "Always open $app_name on Workspace $other_label"
+            sf_symbol: "arrow.down.right.square"
+        })
+    }
+    Hud.Menu { items }
+}
+
+/// Resolves a picked `Hud.MenuAction` into the new `Hud.Place` (`.None` removes the app's rule).
+pub fn Hud.Menu.resolve(
+    action: Hud.MenuAction,
+    workspace: spaceman.WorkspaceId,
+    current: Option<Hud.Place>,
+    default_mode: Hud.DefaultPlacement,
+) -> Option<Hud.Place> {
+    let home = workspace.canonical()
+    let is_default_float = default_mode is .Floating
+    let floating: Option<Hud.Place> = if is_default_float { .None } else { .Some(.Float) }
+    match action {
+        .ToggleFloat => {
+            if Hud.Menu.floats(current, default_mode) {
+                if is_default_float { .Some(.Tile) } else { .None }
+            } else {
+                floating
+            }
+        }
+        .TogglePin => {
+            if current == .Some(.Pin) {
+                floating
+            } else {
+                .Some(.Pin)
+            }
+        }
+        .ToggleRoute => {
+            if current == .Some(.Workspace(home)) {
+                .None
+            } else {
+                .Some(.Workspace(home))
+            }
+        }
+        .ClearRoute => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native HUD panel commands (Blood -> C)
+// ---------------------------------------------------------------------------
+
+/// Per-slot panel lifecycle instruction inside `Hud.Command.SyncDisplays`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hud.PanelAction {
+    Hide
+    HideInstant
+    Show
+    Update
+}
+
+/// One panel slot (`0..8`) update sent to `mac/hud.m`.
+@derive(Eq, Show)
+pub struct Hud.PanelUpdate {
+    pub slot: u8
+    pub action: Hud.PanelAction
+    pub display_id: str
+    pub shown: bool
+    pub fresh: bool
+    pub portrait: bool
+    pub scrub_position: Option<f32>
+    pub focus: Option<spaceman.WorkspaceId>
+    pub workspaces: Vec<spaceman.runtime.UiHudEvent.Workspace>
+}
+
+pub fn Hud.PanelUpdate.hide(slot: u8, action: Hud.PanelAction) -> Hud.PanelUpdate {
+    Hud.PanelUpdate {
+        slot
+        action
+        display_id: ""
+        shown: false
+        fresh: false
+        portrait: false
+        scrub_position: .None
+        focus: .None
+        workspaces: []
+    }
+}
+
+pub fn Hud.PanelUpdate.from_snapshot(
+    slot: u8,
+    action: Hud.PanelAction,
+    move snapshot: Hud.WorkspaceSnapshot,
+) -> Hud.PanelUpdate {
+    let scrub_position: Option<f32> = match snapshot.scrub {
+        .Some(scrub) => .Some(scrub.position)
+        .None => .None
+    }
+    Hud.PanelUpdate {
+        slot
+        action
+        display_id: snapshot.display_id
+        shown: snapshot.shown
+        fresh: snapshot.fresh
+        portrait: snapshot.portrait
+        scrub_position
+        focus: snapshot.focus
+        workspaces: snapshot.entries
+    }
+}
+
+/// Command sent to `Host.apply_hud`.
+@derive(Eq, Show)
+pub enum Hud.Command {
+    SyncDisplays {
+        config: Hud.Config
+        panels: Vec<Hud.PanelUpdate>
+    }
+    Toast {
+        config: Hud.Config
+        shown: bool
+        toast: spaceman.runtime.UiHudEvent.Toast
+    }
+    SetConfig {
+        config: Hud.Config
+    }
+    ShowAppMenu {
+        config: Hud.Config
+        slot: u8
+        x: f32
+        y: f32
+        workspace: spaceman.WorkspaceId
+        bundle_id: str
+        menu: Hud.Menu
+    }
+}

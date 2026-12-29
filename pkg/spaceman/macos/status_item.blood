@@ -1,0 +1,165 @@
+/// Pure, title-free `NSStatusItem` snapshot, button-content state, key-equivalent helpers, and
+/// menu-action routing. Reuses `spaceman.ToggleState` and `spaceman.runtime.{WorkspaceLayout,
+/// DisplayWorkspaces, MenuWorkspace, LoginItemStatus, Action}` directly (SSOT).
+namespace spaceman.macos
+
+/// Whether a display section's numbered workspace rows bind their Option key equivalents.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StatusItem.NumberShortcuts {
+    Unbound
+    Bound
+}
+
+/// What the status-bar button draws.
+@derive(Eq, Show)
+pub enum StatusItem.Content {
+    Paused
+    Numbers { labels: Vec<str> }
+    Layouts { layouts: Vec<spaceman.runtime.WorkspaceLayout> }
+}
+
+/// Complete, title-free state of the macOS menu-bar status item and its `NSMenu`.
+@derive(Eq, Show)
+pub struct StatusItem.Snapshot {
+    pub visible: bool = true
+    pub automatic: bool = false
+    pub hud_enabled: bool = true
+    pub trusted: bool = false
+    pub login_status: spaceman.runtime.LoginItemStatus = .Disabled
+    pub status_line: Option<str> = .None
+    pub secure_input_line: Option<str> = .None
+    pub update_version: Option<str> = .None
+    pub has_layouts: bool = false
+    pub numbers: Vec<str> = []
+    pub layouts: Vec<spaceman.runtime.WorkspaceLayout> = []
+    pub menu: Vec<spaceman.runtime.DisplayWorkspaces> = []
+}
+
+pub fn StatusItem.Snapshot.default() -> StatusItem.Snapshot {
+    StatusItem.Snapshot {}
+}
+
+impl std.Default for StatusItem.Snapshot {
+    fn default() -> StatusItem.Snapshot { StatusItem.Snapshot {} }
+}
+
+/// Effective button content (always `Paused` when `automatic == false`, matching the oracle).
+pub fn StatusItem.Snapshot.content(snapshot: StatusItem.Snapshot) -> StatusItem.Content {
+    if !snapshot.automatic {
+        .Paused
+    } else if snapshot.has_layouts {
+        .Layouts { layouts: snapshot.layouts.clone() }
+    } else {
+        .Numbers { labels: snapshot.numbers.clone() }
+    }
+}
+
+/// Updates `automatic`; clears workspace menu rows when pausing so stale rows cannot be picked.
+pub fn StatusItem.Snapshot.set_automatic(
+    mut snapshot: StatusItem.Snapshot,
+    state: spaceman.ToggleState,
+) {
+    let on = state.is_on()
+    snapshot.automatic = on
+    if !on {
+        snapshot.menu.clear()
+    }
+}
+
+/// Replaces the status-bar button's layout glyphs.
+pub fn StatusItem.Snapshot.set_layouts(
+    mut snapshot: StatusItem.Snapshot,
+    layouts: [spaceman.runtime.WorkspaceLayout],
+) {
+    snapshot.has_layouts = true
+    snapshot.layouts.clear()
+    for item in layouts {
+        snapshot.layouts.push(item.clone())
+    }
+}
+
+/// Replaces the status-bar button's numeric fallback labels.
+pub fn StatusItem.Snapshot.set_numbers(
+    mut snapshot: StatusItem.Snapshot,
+    labels: [str],
+) {
+    snapshot.has_layouts = false
+    snapshot.layouts.clear()
+    snapshot.numbers.clear()
+    for label in labels {
+        snapshot.numbers.push(label.clone())
+    }
+}
+
+/// Replaces the per-display workspace menu sections.
+pub fn StatusItem.Snapshot.set_menu(
+    mut snapshot: StatusItem.Snapshot,
+    menu: [spaceman.runtime.DisplayWorkspaces],
+) {
+    snapshot.menu.clear()
+    for section in menu {
+        snapshot.menu.push(section.clone())
+    }
+}
+
+/// The key that, with Option, switches to `workspace` (`"1".."9"`, `"0"` for 10, `"a".."z"`).
+pub fn StatusItem.key_equivalent(workspace: spaceman.WorkspaceId) -> str {
+    if workspace.number() is .Some(number) {
+        let digit = number % 10u8
+        return "$digit"
+    }
+    if workspace.letter() is .Some(letter) {
+        let lower = std.text.ascii_lower(letter)
+        return std.text.from_scalar(lower.to_u32())
+    }
+    ""
+}
+
+/// Option key equivalent for a menu row: numbered workspaces bind only when their display section
+/// owns the number shortcuts, while named workspaces (`A`..`Z`) always keep theirs.
+pub fn StatusItem.row_key_equivalent(
+    workspace: spaceman.WorkspaceId,
+    binding: StatusItem.NumberShortcuts,
+) -> str {
+    if workspace.number() is .Some(_) && binding is .Unbound {
+        ""
+    } else {
+        StatusItem.key_equivalent(workspace)
+    }
+}
+
+/// Menu item clicked inside the native `NSStatusItem` menu.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StatusItem.MenuAction {
+    ToggleAutomatic
+    ToggleHud
+    ToggleLaunchAtLogin
+    OpenSettings
+    OpenShortcuts
+    OpenSetup
+    CheckForUpdates
+    InstallUpdate
+    Quit
+    SwitchWorkspace { workspace: spaceman.WorkspaceId }
+}
+
+/// Converts a status-menu click into the exact `spaceman.runtime.Action` sequence the oracle sends.
+/// (`CheckForUpdates` enqueues both `CheckForUpdates` and `OpenSettings`.)
+pub fn StatusItem.MenuAction.to_actions(
+    action: StatusItem.MenuAction,
+) -> Vec<spaceman.runtime.Action> {
+    match action {
+        .ToggleAutomatic => [.Ui(.ToggleAutomatic)]
+        .ToggleHud => [.ToggleHud]
+        .ToggleLaunchAtLogin => [.Ui(.ToggleLaunchAtLogin)]
+        .OpenSettings => [.Ui(.OpenSettings)]
+        .OpenShortcuts => [
+            .OpenTarget(spaceman.DeepLink.Target { pane: .Some(.Shortcuts) }),
+        ]
+        .OpenSetup => [.OpenSetup]
+        .CheckForUpdates => [.Ui(.CheckForUpdates), .Ui(.OpenSettings)]
+        .InstallUpdate => [.Ui(.InstallUpdate)]
+        .Quit => [.Ui(.Quit)]
+        .SwitchWorkspace(workspace) => [.Worker(.SelectWorkspace(workspace))]
+    }
+}

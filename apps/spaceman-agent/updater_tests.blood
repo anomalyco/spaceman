@@ -1,0 +1,1965 @@
+/// Unit, storage, fake-layer subprocess, process-group, and macOS-guarded integration tests for the
+/// in-app Release v1 auto-updater.
+namespace spaceman_agent
+
+priv const TEST_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const TEST_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const TEST_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn updater_test_probe() -> Updater.BundleProbe {
+    Updater.BundleProbe {
+        updates_disabled: false
+        bundle_id: spaceman.store.RELEASE_BUNDLE_ID
+        release_channel: .Some("beta")
+        raw_bundle_path: "/Applications/Spaceman.app"
+        bundle_path: "/Applications/Spaceman.app"
+        executable_path: "/Applications/Spaceman.app/Contents/MacOS/spaceman-agent"
+        has_info_plist: true
+        bundle_version: "0.4.0-beta.1"
+        parent_access: .Writable
+        bundle_access: .Writable
+    }
+}
+
+priv fn updater_test_scratch(
+    label: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(dir) => if dir.is_empty() { "/tmp" } else { dir }
+        .None => "/tmp"
+    }
+    let raw = match try std.sys.Random.bytes(8u64) {
+        .Ok(bytes) => bytes
+        .Err(errno) => fail std.sys.io_of(errno.code, base)
+    }
+    let suffix = std.text.to_hex(raw)
+    let path = std.path.join(base, "bsm-upd-$label-$suffix")
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn updater_test_remove_tree(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(path) {
+        .Ok(()) | .Err(_) => {}
+    }
+}
+
+priv fn updater_test_write_bytes(
+    path: str,
+    data: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn updater_test_read_requirement() -> Option<str> needs { std.sys.Fs } {
+    if test_read_text("app/update-requirement.txt") is .Some(text) {
+        return .Some(std.text.trim(text))
+    }
+    if test_read_text("../../app/update-requirement.txt") is .Some(text) {
+        return .Some(std.text.trim(text))
+    }
+    .None
+}
+
+priv fn updater_test_bytes_args(items: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for item in items {
+        let bytes = std.bytes.Bytes.with_capacity(item.len())
+        bytes.push_bytes(item)
+        out.push(move bytes)
+    }
+    out
+}
+
+priv fn updater_test_plist_xml(
+    version: str,
+    min_os: Option<str>,
+    channel: Option<str>,
+) -> str {
+    let min_entry = match min_os {
+        .Some(value) => "<key>LSMinimumSystemVersion</key><string>$value</string>"
+        .None => ""
+    }
+    let channel_entry = match channel {
+        .Some(value) => "<key>SpacemanReleaseChannel</key><string>$value</string>"
+        .None => ""
+    }
+    "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>anomaly.spaceman</string><key>CFBundleShortVersionString</key><string>$version</string><key>CFBundleExecutable</key><string>spaceman-agent</string><key>CFBundlePackageType</key><string>APPL</string>$min_entry$channel_entry</dict></plist>"
+}
+
+priv fn updater_test_extract_plist(xml: str, key: str) -> Option<str> {
+    let marker = "<key>$key</key><string>"
+    let start = xml.find(marker) ?? return .None
+    let after = start + marker.len()
+    let rest = xml[after..xml.len()].clone()
+    let end = rest.find("</string>") ?? return .None
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn updater_test_unpack_stored_zip(
+    zip_path: str,
+    dest: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(zip_path)?
+    let archive = zip.Archive.from_bytes(raw.view_of()) ?? fail std.sys.io(.Invalid, zip_path)
+    let entries = archive.entries()
+    let options = zip.Options.default()
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        let out_path = "$dest/$name"
+        if name.ends_with("/") {
+            std.sys.Fs.make_dir_all(out_path)?
+        } else {
+            if (try std.path.parent(out_path)) is .Ok(parent) {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            let body = archive.bytes_at(i, options) ?? fail std.sys.io(.Invalid, zip_path)
+            std.sys.Fs.write(out_path, body)?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum UpdaterTestRollbackMarker {
+    None
+    RejectInstalled
+}
+
+priv fn updater_test_bundle_zip(
+    version: str,
+    min_os: Option<str>,
+    channel: Option<str>,
+    marker: UpdaterTestRollbackMarker,
+) -> Vec<u8> fails { std.sys.IoError } {
+    let archive = zip.Archive.new()
+    let plist = updater_test_plist_xml(version, min_os, channel)
+    let exe = "agent-$version"
+    let built: std.Result<(), zip.Error> = try {
+        archive.put("Spaceman.app/", b"", .Stored)?
+        archive.put("Spaceman.app/Contents/", b"", .Stored)?
+        archive.put("Spaceman.app/Contents/MacOS/", b"", .Stored)?
+        archive.put("Spaceman.app/Contents/Info.plist", plist, .Stored)?
+        archive.put("Spaceman.app/Contents/MacOS/spaceman-agent", exe, .Stored)?
+        if marker is .RejectInstalled {
+            archive.put("Spaceman.app/rollback", b"reject", .Stored)?
+        }
+        .Ok(())
+    } catch {
+        error => .Err(error)
+    }
+    if built.is_err() {
+        fail std.sys.io(.Invalid, "Spaceman.zip")
+    }
+    archive.to_bytes()
+}
+
+priv fn updater_test_create_installed_bundle(
+    parent: str,
+    version: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bundle = std.path.join(parent, "Spaceman.app")
+    std.sys.Fs.make_dir_all("$bundle/Contents/MacOS")?
+    updater_test_write_bytes(
+        "$bundle/Contents/Info.plist",
+        updater_test_plist_xml(version, .Some("15.0"), .Some("beta")),
+    )?
+    updater_test_write_bytes("$bundle/Contents/MacOS/spaceman-agent", "agent-$version")?
+    bundle
+}
+
+priv struct UpdaterTestManifestSpec {
+    priv app: str
+    priv channel: str
+    priv target: str
+    priv version: str
+    priv size: u64
+    priv sha256: str
+}
+
+priv fn updater_test_manifest(spec: UpdaterTestManifestSpec) -> str {
+    let file = "{\"url\":\"/release/${spec.app}/files/${spec.sha256}/Spaceman.zip\",\"size\":${spec.size},\"sha256\":\"${spec.sha256}\"}"
+    let rel = "{\"version\":\"${spec.version}\",\"rollout_percent\":100,\"targets\":{\"${spec.target}\":$file},\"distributions\":[]}"
+    "{\"schema\":1,\"app\":\"${spec.app}\",\"artifact\":\"desktop\",\"channel\":\"${spec.channel}\",\"sequence\":7,\"published_at\":\"2026-12-28\",\"release\":$rel}"
+}
+
+priv fn updater_test_arg_value(args: [str], flag: str) -> Option<str> {
+    if args.len() < 2u64 {
+        return .None
+    }
+    for i in 0..args.len() - 1u64 {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn updater_test_count_stage_dirs(parent: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(parent) else { return 0u64 }
+    let count: u64 = 0u64
+    for entry in entries {
+        if entry.name.starts_with(UPDATER_STAGE_PREFIX) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv struct UpdaterTestProcessFixture {
+    priv manifest_json: str
+    priv archive_bytes: Vec<u8>
+    priv expected_version: str
+    priv fail_plutil_key: Option<str> = .None
+    priv fail_ditto: bool = false
+}
+
+priv layer Process.UpdaterFixture(
+    move fixture: UpdaterTestProcessFixture,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let refused = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "refused" }
+        let args = cmd.args
+        if cmd.program == "/usr/bin/curl" {
+            let .Some(dest) = updater_test_arg_value(args.view_of(), "--output") else {
+                return refused
+            }
+            if args.is_empty() {
+                return refused
+            }
+            let url = args[args.len() - 1u64]
+            if url.ends_with("/spaceman/desktop/beta.json") {
+                updater_test_write_bytes(dest, fixture.manifest_json)?
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "200", stderr: "" }
+            }
+            if url.starts_with(UPDATER_DOWNLOAD_URL_PREFIX) && url.ends_with("/Spaceman.zip") {
+                std.sys.Fs.write(dest, fixture.archive_bytes)?
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "200", stderr: "" }
+            }
+            return refused
+        }
+        if cmd.program == "/usr/bin/plutil" && args.len() >= 10u64 && args[0u64] == "-extract" {
+            let key = args[1u64]
+            if fixture.fail_plutil_key is .Some(bad_key) && bad_key == key {
+                fail std.sys.io(.WouldBlock, "/usr/bin/plutil")
+            }
+            let path = args[args.len() - 1u64]
+            let xml = std.sys.Fs.read_text(path) ?? return refused
+            let .Some(value) = updater_test_extract_plist(xml, key) else {
+                return std.sys.Output {
+                    status: .Code { code: 1 }
+                    stdout: ""
+                    stderr: "$path: Could not extract value, error: No value at that key path or invalid key path: $key"
+                }
+            }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: value, stderr: "" }
+        }
+        if cmd.program == "/usr/bin/ditto" && args.len() == 5u64 && args[0u64] == "-x" {
+            if fixture.fail_ditto {
+                return refused
+            }
+            updater_test_unpack_stored_zip(args[3u64], args[4u64]) ?? return refused
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        if cmd.program == "/usr/bin/codesign" && !args.is_empty() {
+            let bundle = args[args.len() - 1u64]
+            let exe = std.sys.Fs.read_text("$bundle/Contents/MacOS/spaceman-agent") ?? return refused
+            if exe != "agent-${fixture.expected_version}" {
+                return refused
+            }
+            let in_stage = bundle.contains("/.spaceman-update-")
+            if !in_stage {
+                if std.sys.Fs.exists("$bundle/rollback")? {
+                    return refused
+                }
+            }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        refused
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+
+    fn pid() -> u32 { 1u32 }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+
+    fn ignore_sigpipe() {}
+
+    fn exit(_code: u8) {}
+}
+
+priv struct UpdaterTestStdioState {
+    priv input: Vec<u8>
+    priv cursor: u64
+    priv stdout: std.bytes.Bytes
+    priv stderr: std.bytes.Bytes
+}
+
+priv fn release_updater_test_stdio(move state: std.sync.Shared<std.sync.Mutex<UpdaterTestStdioState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer Stdio.UpdaterMemory(
+    move state: std.sync.Shared<std.sync.Mutex<UpdaterTestStdioState>>,
+): std.sys.Stdio {
+    defer release_updater_test_stdio(move state)
+
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let chunk: Vec<u8> = state.with_mutex { mut s =>
+            let out: Vec<u8> = []
+            if s.cursor < s.input.len() {
+                for i in s.cursor..s.input.len() {
+                    out.push(s.input[i])
+                }
+                s.cursor = s.input.len()
+            }
+            out
+        }
+        let count = chunk.len()
+        into.push_bytes(chunk.view_of())
+        count
+    }
+
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let chunk: Vec<u8> = state.with_mutex { mut s =>
+            let out: Vec<u8> = []
+            if max_bytes > 0u64 && s.cursor < s.input.len() {
+                let remaining = s.input.len() - s.cursor
+                let take = if remaining < max_bytes { remaining } else { max_bytes }
+                let end = s.cursor + take
+                for i in s.cursor..end {
+                    out.push(s.input[i])
+                }
+                s.cursor = end
+            }
+            out
+        }
+        let count = chunk.len()
+        into.push_bytes(chunk.view_of())
+        count
+    }
+
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        state.with_mutex { mut s => s.stdout.push_bytes(bytes) }
+    }
+
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        state.with_mutex { mut s => s.stderr.push_bytes(bytes) }
+    }
+
+    fn eprintln(line: str) {
+        state.with_mutex { mut s =>
+            s.stderr.push_bytes(line)
+            s.stderr.push_byte('\n')
+        }
+    }
+
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn updater_test_swap_dirs(
+    from: str,
+    to: str,
+    flags: u32,
+) -> i32 needs { std.sys.Fs } fails { std.os.Errno } {
+    if flags != 2u32 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let tmp = "$to.__swap_tmp__"
+    std.sys.Fs.rename(to, tmp) ?? fail std.os.Errno { code: std.os.EINVAL }
+    std.sys.Fs.rename(from, to) ?? fail std.os.Errno { code: std.os.EINVAL }
+    std.sys.Fs.rename(tmp, from) ?? fail std.os.Errno { code: std.os.EINVAL }
+    0i32
+}
+
+priv layer Darwin.TestSwap: release.Darwin needs { std.sys.Fs } {
+    fn exchange(from: str, to: str, flags: u32) -> i32 fails { std.os.Errno } {
+        updater_test_swap_dirs(from, to, flags)?
+    }
+}
+
+priv layer Darwin.TestCountSwap(
+    move calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): release.Darwin needs { std.sys.Fs } {
+    defer release_atomic_u64(move calls)
+
+    fn exchange(from: str, to: str, flags: u32) -> i32 fails { std.os.Errno } {
+        let _ = calls.with { cell => cell.fetch_add(1u64, .Relaxed) }
+        updater_test_swap_dirs(from, to, flags)?
+    }
+}
+
+priv layer Darwin.TestFailRollback(): release.Darwin needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer release_atomic_u64(move calls)
+
+    fn exchange(from: str, to: str, flags: u32) -> i32 fails { std.os.Errno } {
+        let prev = calls.with { cell => cell.fetch_add(1u64, .Relaxed) }
+        if prev >= 1u64 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        updater_test_swap_dirs(from, to, flags)?
+    }
+}
+
+priv fn updater_test_run_cmd(
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = move args
+    command.cwd = cwd.clone()
+    command.env = .Some(updater_stripped_env())
+    std.sys.Process.run_status(command)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "updater_classify_all_ten_rows" {
+    // Row 1: updates_disabled wins over SourceBuild.
+    let p1 = updater_test_probe()
+    p1.updates_disabled = true
+    p1.bundle_id = spaceman.store.DEV_BUNDLE_ID
+    p1.release_channel = .None
+    assert Updater.classify(p1) == .Disabled { status: .Unavailable }
+
+    // Row 2: blood-dev bundle ID is always SourceBuild even if stamped.
+    let p2 = updater_test_probe()
+    p2.bundle_id = spaceman.store.DEV_BUNDLE_ID
+    assert Updater.classify(p2) == .Disabled { status: .SourceBuild }
+
+    // Row 3: missing or empty release channel is SourceBuild.
+    let p3a = updater_test_probe()
+    p3a.release_channel = .None
+    assert Updater.classify(p3a) == .Disabled { status: .SourceBuild }
+    let p3b = updater_test_probe()
+    p3b.release_channel = .Some("")
+    assert Updater.classify(p3b) == .Disabled { status: .SourceBuild }
+
+    // Row 4: unknown channel is Unavailable.
+    for bad_channel in ["nightly", "BETA", "alpha"] {
+        let p4 = updater_test_probe()
+        p4.release_channel = .Some(bad_channel.clone())
+        assert Updater.classify(p4) == .Disabled { status: .Unavailable }
+    }
+
+    // Row 5: unexpected bundle_id is Unavailable.
+    for bad_id in ["", "com.example.spaceman"] {
+        let p5 = updater_test_probe()
+        p5.bundle_id = bad_id.clone()
+        assert Updater.classify(p5) == .Disabled { status: .Unavailable }
+    }
+
+    // Row 6: invalid bundle_path or missing Info.plist is Unavailable.
+    for bad_path in [
+        "",
+        "/Applications/\0Spaceman.app",
+        "Applications/Spaceman.app",
+        "/Applications/Spaceman 2.app",
+        "/Applications/Spaceman.app/",
+    ] {
+        let p6 = updater_test_probe()
+        p6.bundle_path = bad_path.clone()
+        p6.executable_path = "$bad_path/Contents/MacOS/spaceman-agent"
+        assert Updater.classify(p6) == .Disabled { status: .Unavailable }
+    }
+    let p6_plist = updater_test_probe()
+    p6_plist.has_info_plist = false
+    assert Updater.classify(p6_plist) == .Disabled { status: .Unavailable }
+
+    // Row 7: mismatched executable_path is Unavailable.
+    let p7 = updater_test_probe()
+    p7.executable_path = "/Applications/Spaceman.app/Contents/MacOS/spaceman"
+    assert Updater.classify(p7) == .Disabled { status: .Unavailable }
+
+    // Row 8: invalid SemVer (including +build and leading zero prerelease) is Unavailable.
+    for bad_ver in ["", "0.4.0+build.1", "0.4.0-beta.01", "v0.4.0", "0.4"] {
+        let p8 = updater_test_probe()
+        p8.bundle_version = bad_ver.clone()
+        assert Updater.classify(p8) == .Disabled { status: .Unavailable }
+    }
+
+    // Row 9: AppTranslocation, /System/, or read-only parent/bundle -> DownloadOnly.
+    let p9_raw = updater_test_probe()
+    p9_raw.raw_bundle_path = "/private/var/folders/xx/AppTranslocation/UUID/d/Spaceman.app"
+    assert Updater.classify(p9_raw) == .Enabled { method: .DownloadOnly, channel: .Beta }
+
+    let p9_resolved = updater_test_probe()
+    p9_resolved.bundle_path = "/private/var/folders/xx/AppTranslocation/UUID/d/Spaceman.app"
+    p9_resolved.executable_path =
+        "/private/var/folders/xx/AppTranslocation/UUID/d/Spaceman.app/Contents/MacOS/spaceman-agent"
+    assert Updater.classify(p9_resolved) == .Enabled { method: .DownloadOnly, channel: .Beta }
+
+    let p9_sys = updater_test_probe()
+    p9_sys.bundle_path = "/System/Applications/Spaceman.app"
+    p9_sys.executable_path = "/System/Applications/Spaceman.app/Contents/MacOS/spaceman-agent"
+    assert Updater.classify(p9_sys) == .Enabled { method: .DownloadOnly, channel: .Beta }
+
+    let p9_parent = updater_test_probe()
+    p9_parent.parent_access = .ReadOnly
+    assert Updater.classify(p9_parent) == .Enabled { method: .DownloadOnly, channel: .Beta }
+
+    let p9_bundle = updater_test_probe()
+    p9_bundle.bundle_access = .ReadOnly
+    assert Updater.classify(p9_bundle) == .Enabled { method: .DownloadOnly, channel: .Beta }
+
+    // Non-segment substring "AppTranslocation" stays Direct.
+    let p10_sub = updater_test_probe()
+    p10_sub.bundle_path = "/Applications/MyAppTranslocation/Spaceman.app"
+    p10_sub.executable_path =
+        "/Applications/MyAppTranslocation/Spaceman.app/Contents/MacOS/spaceman-agent"
+    assert Updater.classify(p10_sub) == .Enabled { method: .Direct, channel: .Beta }
+
+    // Row 10: Direct for beta, stable, dev.
+    let e_beta = Updater.classify(updater_test_probe())
+    assert e_beta == .Enabled { method: .Direct, channel: .Beta }
+    assert e_beta.initial_status() == .Idle
+    assert e_beta.settings_channel() == .Some(.Beta)
+
+    let p_stable = updater_test_probe()
+    p_stable.release_channel = .Some("stable")
+    assert Updater.classify(p_stable) == .Enabled { method: .Direct, channel: .Stable }
+
+    let p_dev = updater_test_probe()
+    p_dev.release_channel = .Some("dev")
+    assert Updater.classify(p_dev) == .Enabled { method: .Direct, channel: .Dev }
+}
+
+test "updater_config_matches_requirement_and_hidden_cli" {
+    provide { std.sys.SystemFs } {
+        let config = updater_config(.Beta, "0.4.0-beta.1")
+        assert (try release.manifest_url(config))
+            == .Ok("https://anoma.ly/release/spaceman/desktop/beta.json")
+        assert config.user_agent() == "spaceman/beta/0.4.0-beta.1"
+        assert !config.allow_insecure_loopback
+        assert config.bundle_name == "Spaceman.app"
+        assert config.max_archive_bytes == 67_108_864u64
+
+        let .Some(expected_req) = updater_test_read_requirement() else {
+            assert false
+            return
+        }
+        assert config.signing.requirement() == expected_req
+
+        // `spaceman.UpdateChannel` stays untouched so `beta` is never accepted in `config.toml`.
+        assert spaceman.UpdateChannel.parse("beta").is_none()
+
+        // Hidden internal flags never appear in `--help`.
+        assert !agent_usage().contains("--internal-update")
+
+        let valid_keep = ".spaceman-update-0.4.0-beta.2-0123456789abcdef01234567"
+        let check_bare = updater_test_bytes_args(["--internal-update-check"])
+        assert parse_launch_args(check_bare.view_of()) is .InternalUpdateCheck
+        let check_opts = updater_test_bytes_args([
+            "--internal-update-check",
+            "--cleanup",
+            "--keep",
+            valid_keep.clone(),
+        ])
+        assert parse_launch_args(check_opts.view_of()) is .InternalUpdateCheck
+
+        let bad_checks: Vec<Vec<str>> = [
+            ["--internal-update-check", "beta"],
+            ["--internal-update-check", "--bundle", "/Applications/Spaceman.app"],
+            ["--internal-update-check", "--updates-dir", "/tmp/updates"],
+            ["--internal-update-check", "--cleanup", "--cleanup"],
+            ["--internal-update-check", "--keep"],
+            ["--internal-update-check", "--keep", ".spaceman-update-backup"],
+            ["--internal-update-check", "--keep", "/Applications/$valid_keep"],
+            ["--internal-update-check", "--keep", valid_keep.clone(), "--keep", valid_keep],
+        ]
+        for raw in bad_checks {
+            let encoded = updater_test_bytes_args(raw.view_of())
+            assert parse_launch_args(encoded.view_of()) is .Invalid
+        }
+
+        let stage_args = updater_test_bytes_args(["--internal-update-stage"])
+        assert parse_launch_args(stage_args.view_of()) is .InternalUpdateStage
+        for extra in ["--bundle", "--updates-dir", "--cleanup", "beta"] {
+            let bad_stage = updater_test_bytes_args(["--internal-update-stage", extra.clone()])
+            assert parse_launch_args(bad_stage.view_of()) is .Invalid
+        }
+    }
+}
+
+test "updater_parse_os_version_and_ordering" {
+    let v15 = parse_os_version("15.0")
+    let v15_0_0 = parse_os_version("15.0.0")
+    let v15_4_1 = parse_os_version("15.4.1")
+    let v26 = parse_os_version("26.0")
+    assert v15 == .Some(spaceman.macos.OsVersion { major: 15u32, minor: 0u32, patch: 0u32 })
+    assert v15 == v15_0_0
+    assert v15_4_1 == .Some(spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 1u32 })
+    assert v26 == .Some(spaceman.macos.OsVersion { major: 26u32, minor: 0u32, patch: 0u32 })
+    assert parse_os_version("0.0.0")
+        == .Some(spaceman.macos.OsVersion { major: 0u32, minor: 0u32, patch: 0u32 })
+    assert parse_os_version("4294967295.0.0")
+        == .Some(spaceman.macos.OsVersion { major: std.u32.MAX, minor: 0u32, patch: 0u32 })
+
+    if v15 is .Some(a) && v15_4_1 is .Some(b) && v26 is .Some(c) {
+        assert a < b
+        assert b < c
+        assert format_os_version(b) == "15.4.1"
+    } else {
+        assert false
+    }
+
+    for bad in [
+        "", "15", "15.", ".0", "15..0", "15.0.0.0", "015.0", "15.01", "15.0.01",
+        "15.a", " 15.0", "15.0 ", "4294967296.0", "-1.0",
+    ] {
+        assert parse_os_version(bad).is_none()
+    }
+}
+
+test "updater_event_codec_round_trip_and_rejections" {
+    let bundle = "/Applications/Spaceman.app"
+    let url = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+    let stage = "/Applications/.spaceman-update-0.4.0-beta.2-0123456789abcdef01234567"
+    let events: Vec<Updater.Event> = [
+        .UpToDate,
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url.clone() },
+        .Staged {
+            version: "0.4.0-beta.2"
+            sha256: TEST_SHA_A
+            exe_sha256: TEST_SHA_B
+            stage_dir: stage.clone()
+        },
+        .Applied { version: "0.4.0-beta.2" },
+        .Rollback { stage_dir: stage.clone() },
+        .Rejected { sha256: TEST_SHA_A, message: "Requires macOS 26.0 or later" },
+        .Error { message: "failed to download update" },
+    ]
+    for event in events {
+        let encoded = event.encode()
+        assert Updater.Event.parse(encoded, bundle) == .Some(event.clone())
+    }
+
+    let dirty: Updater.Event = .Error { message: "line1\tcol\r\nline2\0end" }
+    assert dirty.encode() == "ERROR\tline1 col  line2 end"
+
+    let bad_lines: Vec<str> = [
+        "",
+        "UNKNOWN",
+        "UP_TO_DATE\textra",
+        "AVAILABLE\t0.4.0+meta\t$TEST_SHA_A\t$url",
+        "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_B\t$url",
+        "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttp://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip",
+        "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://evil.example/release/spaceman/files/$TEST_SHA_A/Spaceman.zip",
+        "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip?x=1",
+        "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Space man.zip",
+        "SWITCH\tstable\t0.4.0\t$TEST_SHA_A",
+        "REJECTED\tshort\tRequires macOS 26.0 or later",
+        "REJECTED\t$TEST_SHA_A\t",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t/tmp/.spaceman-update-0.4.0-beta.2-0123456789abcdef01234567",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t/Applications/../tmp/.spaceman-update-0.4.0-beta.2-0123456789abcdef01234567",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t/Applications/Spaceman.app",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t/Applications/.spaceman-update-backup",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t$stage/",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t$stage/sub",
+        "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\tshort\t$stage",
+        "APPLIED\tbad",
+        "ROLLBACK\t/tmp/.spaceman-update-0.4.0-beta.2-0123456789abcdef01234567",
+        "ERROR\t",
+    ]
+    for bad in bad_lines {
+        assert Updater.Event.parse(bad, bundle).is_none()
+    }
+}
+
+test "updater_core_transitions_backoff_and_staged_preservation" {
+    assert updater_retry_delay_secs(1u32, .Beta) == 300u64
+    assert updater_retry_delay_secs(2u32, .Beta) == 600u64
+    assert updater_retry_delay_secs(3u32, .Beta) == 1_200u64
+    assert updater_retry_delay_secs(4u32, .Beta) == 2_400u64
+    assert updater_retry_delay_secs(9u32, .Beta) == 2_400u64
+    assert updater_retry_delay_secs(1u32, .Dev) == 300u64
+    assert updater_retry_delay_secs(2u32, .Dev) == 600u64
+    assert updater_retry_delay_secs(3u32, .Dev) == 900u64
+
+    let t0 = std.time.Instant { ns: 1_000u64 }
+    let url_a = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+    let url_b = "https://anoma.ly/release/spaceman/files/$TEST_SHA_B/Spaceman.zip"
+    let core = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t0)
+    assert core.status() == .Idle
+    assert core.revision == 0u64
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(10u64))
+
+    // check_now moves Idle -> Checking and coalesces while busy.
+    assert core.request_check()
+    assert core.status() == .Checking
+    let r1 = core.revision
+    assert r1 > 0u64
+    core.note_active_started(.Check, t0)
+    assert !core.request_check()
+    assert core.check_requested
+    assert core.revision == r1
+
+    // AVAILABLE -> StartStage -> STAGED -> Ready.
+    let tr1 = core.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    )
+    assert tr1 == .StartStage
+    assert core.status() == .Downloading
+    let r2 = core.revision
+    assert r2 > r1
+
+    core.note_active_started(.Stage, t0)
+    let tr2 = core.apply_event(
+        .Staged {
+            version: "0.4.0-beta.2"
+            sha256: TEST_SHA_A
+            exe_sha256: TEST_SHA_C
+            stage_dir: "/Applications/.spaceman-update-0.4.0-beta.2-111111111111111111111111"
+        },
+        t0,
+    )
+    assert tr2 == .PromoteActiveToStaged
+    assert core.is_ready()
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(3_600u64))
+    let r3 = core.revision
+    assert r3 > r2
+
+    // Re-check and same-sha AVAILABLE preserve Ready without bumping revision.
+    assert !core.request_check()
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+    core.note_active_started(.Check, t0)
+    let tr_same = core.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    )
+    assert tr_same == .None
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+    assert core.revision == r3
+
+    // Newer-sha AVAILABLE starts staging while status stays Ready(beta.2) until STAGED.
+    core.note_active_started(.Check, t0)
+    let tr_new = core.apply_event(
+        .Available { version: "0.4.0-beta.3", sha256: TEST_SHA_B, url: url_b.clone() },
+        t0,
+    )
+    assert tr_new == .StartStage
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+
+    // Failure while staged still preserves Ready(beta.2) and schedules retry backoff.
+    core.note_active_started(.Stage, t0)
+    let tr_err = core.apply_event(.Error { message: "network down" }, t0)
+    assert tr_err == .LogError { message: "network down" }
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(300u64))
+
+    // Deterministic rejection while staged preserves Ready(beta.2) and uses normal interval.
+    core.note_active_started(.Stage, t0)
+    assert core.apply_event(
+        .Rejected { sha256: TEST_SHA_B, message: "Requires macOS 26.0 or later" },
+        t0,
+    ) == .LogError { message: "Requires macOS 26.0 or later" }
+    assert core.status() == .Ready { version: "0.4.0-beta.2" }
+    assert core.detail().is_none()
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(3_600u64))
+
+    // UP_TO_DATE clears staged and rejection and asks coordinator to discard it.
+    core.note_active_started(.Check, t0)
+    let tr_utd = core.apply_event(.UpToDate, t0)
+    assert tr_utd == .DiscardStaged
+    assert !core.is_ready()
+    assert core.status() == .UpToDate
+    assert core.rejected_sha.is_none()
+    assert core.failures == 0u32
+    assert core.revision > r3
+
+    // Deterministic rejection without staged suppresses re-download of the same SHA.
+    core.note_active_started(.Stage, t0)
+    let r_pre_rej = core.revision
+    assert core.apply_event(
+        .Rejected { sha256: TEST_SHA_A, message: "Requires macOS 26.0 or later" },
+        t0,
+    ) == .LogError { message: "Requires macOS 26.0 or later" }
+    assert core.status() == .Failed
+    assert core.detail() == .Some("Requires macOS 26.0 or later")
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(3_600u64))
+    assert core.revision > r_pre_rej
+
+    // Updating the rejection reason while already .Failed still bumps revision.
+    let r_rej1 = core.revision
+    core.note_active_started(.Stage, t0)
+    let _ = core.apply_event(
+        .Rejected { sha256: TEST_SHA_A, message: "bundle signature verification failed" },
+        t0,
+    )
+    assert core.revision > r_rej1
+    assert core.detail() == .Some("bundle signature verification failed")
+
+    // Same SHA AVAILABLE does not re-stage and keeps normal interval + detail.
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    ) == .None
+    assert core.status() == .Failed
+    assert core.detail() == .Some("bundle signature verification failed")
+    assert core.next_check == spaceman.instant_add(t0, spaceman.duration_from_secs(3_600u64))
+
+    // A later transient .Error hides the stale rejection detail (and bumps revision), while
+    // keeping rejected_sha so a subsequent same-SHA AVAILABLE still skips re-download.
+    let r_before_err = core.revision
+    core.note_active_started(.Check, t0)
+    let _ = core.apply_event(.Error { message: "failed to download update" }, t0)
+    assert core.status() == .Failed
+    assert core.detail().is_none()
+    assert core.revision > r_before_err
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    ) == .None
+    assert core.detail() == .Some("bundle signature verification failed")
+
+    // Manual request_check clears the cached rejection so the same SHA retries staging.
+    assert core.request_check()
+    assert core.rejected_sha.is_none()
+    assert core.detail().is_none()
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    ) == .StartStage
+
+    // Re-reject TEST_SHA_A, then verify a different SHA clears rejection and starts staging.
+    core.note_active_started(.Stage, t0)
+    let _ = core.apply_event(
+        .Rejected { sha256: TEST_SHA_A, message: "Requires macOS 26.0 or later" },
+        t0,
+    )
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Available { version: "0.4.0-beta.3", sha256: TEST_SHA_B, url: url_b },
+        t0,
+    ) == .StartStage
+    assert core.rejected_sha.is_none()
+    assert core.detail().is_none()
+
+    // cleanup_done becomes true only after a cleanup check completes with a valid result.
+    core.cleanup_done = false
+    core.note_active_started(.Check, t0)
+    core.active_cleanup = true
+    let _ = core.apply_event(.Error { message: "helper exited early" }, t0)
+    assert !core.cleanup_done
+    assert !core.active_cleanup
+    core.note_active_started(.Check, t0)
+    core.active_cleanup = true
+    let _ = core.apply_event(.UpToDate, t0)
+    assert core.cleanup_done
+
+    // Stage .Error and .Rejected reset cleanup_done so any leftover staging dir is swept next check.
+    core.note_active_started(.Stage, t0)
+    let _ = core.apply_event(.Error { message: "stage failed" }, t0)
+    assert !core.cleanup_done
+    core.cleanup_done = true
+    core.note_active_started(.Stage, t0)
+    let _ = core.apply_event(
+        .Rejected { sha256: TEST_SHA_B, message: "Requires macOS 26.0 or later" },
+        t0,
+    )
+    assert !core.cleanup_done
+    core.note_active_started(.Check, t0)
+    core.active_cleanup = true
+    let _ = core.apply_event(.UpToDate, t0)
+    assert core.cleanup_done
+
+    // Install failure sets .Failed and bumps revision.
+    let r_before_fail = core.revision
+    core.note_install_failed(t0)
+    assert core.status() == .Failed
+    assert core.revision > r_before_fail
+
+    // Terminal locks: NeedsReopen and Installed.
+    core.note_needs_reopen("0.4.0-beta.2")
+    assert !core.is_live()
+    assert core.status() == .NeedsReopen { version: "0.4.0-beta.2" }
+    assert !core.request_check()
+
+    let installed = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t0)
+    installed.note_installed()
+    assert !installed.is_live()
+    assert installed.status() == .Installing
+    assert !installed.request_check()
+
+    // DownloadOnly never stages.
+    let dl_only = Updater.Core.new(.Enabled { method: .DownloadOnly, channel: .Beta }, t0)
+    dl_only.note_active_started(.Check, t0)
+    assert dl_only.apply_event(
+        .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url_a },
+        t0,
+    ) == .None
+    assert dl_only.status() == .Download { version: "0.4.0-beta.2" }
+}
+
+test "updater_storage_bucket_receipt_and_retained_recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let root = updater_test_scratch("storage")?
+        defer updater_test_remove_tree(root)
+
+        let updates = std.path.join(root, "updates")
+        assert ensure_updates_dir(updates).is_ok()
+        assert test_file_mode(updates) == .Some(0o700u16)
+        assert test_set_mode(updates, 0o755u32)
+        assert ensure_updates_dir(updates).is_ok()
+        assert test_file_mode(updates) == .Some(0o700u16)
+
+        // Reject symlink and regular file as updates_dir.
+        let link_dir = std.path.join(root, "updates-link")
+        std.sys.Fs.symlink(updates, link_dir)?
+        assert ensure_updates_dir(link_dir).is_err()
+        let file_dir = std.path.join(root, "updates-file")
+        updater_test_write_bytes(file_dir, "x")?
+        assert ensure_updates_dir(file_dir).is_err()
+
+        // Bucket: preserves Rust raw u32 >= 100 without rewriting.
+        let bucket_path = std.path.join(updates, "bucket")
+        updater_test_write_bytes(bucket_path, "3000000042\n")?
+        assert load_or_create_bucket(updates) == .Ok(42u8)
+        assert test_read_text(bucket_path) == .Some("3000000042\n")
+
+        updater_test_write_bytes(bucket_path, "4294967295\n")?
+        assert load_or_create_bucket(updates) == .Ok(95u8)
+
+        // Overflow / corrupt / missing bucket creates a fresh 0600 raw u32\n.
+        updater_test_write_bytes(bucket_path, "4294967296\n")?
+        let .Ok(fresh) = load_or_create_bucket(updates) else {
+            assert false
+            return
+        }
+        assert fresh < 100u8
+        assert test_file_mode(bucket_path) == .Some(0o600u16)
+        assert load_or_create_bucket(updates) == .Ok(fresh)
+
+        // Streaming SHA-256 across > 64 KiB, size limit, and symlink rejection.
+        let big = std.bytes.Bytes.with_capacity(70_000u64)
+        for i in 0..70_000u64 {
+            big.push_byte(((i * 31u64) & 0xffu64).to_u8())
+        }
+        let exe_path = std.path.join(root, "spaceman-agent")
+        updater_test_write_bytes(exe_path, big.view_of())?
+        let expected_exe_sha = std.enc.hex_32(std.crypto.sha256(big.view_of()))
+        assert sha256_file_bounded(exe_path, UPDATER_MAX_EXE_BYTES) == .Ok(expected_exe_sha.clone())
+        assert sha256_file_bounded(exe_path, 69_999u64).is_err()
+        let exe_link = std.path.join(root, "spaceman-agent-link")
+        std.sys.Fs.symlink(exe_path, exe_link)?
+        assert sha256_file_bounded(exe_link, UPDATER_MAX_EXE_BYTES).is_err()
+
+        // installed.json exact 3-field schema, mode 0600, and ct_eq check.
+        let receipt = Updater.Receipt {
+            sha256: TEST_SHA_A
+            version: "0.4.0-beta.2"
+            executable: expected_exe_sha.clone()
+        }
+        assert write_installed_receipt(updates, receipt).is_ok()
+        let receipt_path = std.path.join(updates, "installed.json")
+        assert test_file_mode(receipt_path) == .Some(0o600u16)
+        assert test_read_text(receipt_path)
+            == .Some("{\"sha256\":\"$TEST_SHA_A\",\"version\":\"0.4.0-beta.2\",\"executable\":\"$expected_exe_sha\"}")
+        assert read_running_receipt_sha(updates, exe_path) == .Some(TEST_SHA_A)
+        assert read_running_receipt_sha(updates, exe_link).is_none()
+
+        // Mismatched executable, extra key, duplicate key, bad version.
+        let other_exe = std.path.join(root, "other-agent")
+        updater_test_write_bytes(other_exe, "different")?
+        assert read_running_receipt_sha(updates, other_exe).is_none()
+        updater_test_write_bytes(
+            receipt_path,
+            "{\"sha256\":\"$TEST_SHA_A\",\"version\":\"0.4.0-beta.2\",\"executable\":\"$expected_exe_sha\",\"extra\":1}",
+        )?
+        assert read_running_receipt_sha(updates, exe_path).is_none()
+        updater_test_write_bytes(
+            receipt_path,
+            "{\"sha256\":\"$TEST_SHA_A\",\"sha256\":\"$TEST_SHA_A\",\"version\":\"0.4.0-beta.2\",\"executable\":\"$expected_exe_sha\"}",
+        )?
+        assert read_running_receipt_sha(updates, exe_path).is_none()
+        updater_test_write_bytes(
+            receipt_path,
+            "{\"sha256\":\"$TEST_SHA_A\",\"version\":\"0.4.0+bad\",\"executable\":\"$expected_exe_sha\"}",
+        )?
+        assert read_running_receipt_sha(updates, exe_path).is_none()
+
+        // retained-recovery dedup + mode 0600 + removal + strict fail-closed framing.
+        let stage_name = ".spaceman-update-0.4.0-beta.1-0123456789abcdef01234567"
+        let stage_a = std.path.join(root, stage_name)
+        assert record_retained_recovery(updates, stage_a).is_ok()
+        assert record_retained_recovery(updates, stage_a).is_ok()
+        let retained_path = std.path.join(updates, "retained-recovery")
+        assert test_file_mode(retained_path) == .Some(0o600u16)
+        let .Ok(set) = read_retained_recovery(updates) else {
+            assert false
+            return
+        }
+        assert set.contains(stage_a)
+        assert set.contains(stage_name)
+        assert set.len() == 2u64
+        assert remove_retained_recovery(updates, stage_a).is_ok()
+        assert !(std.sys.Fs.exists(retained_path)?)
+        assert remove_retained_recovery(updates, stage_a).is_ok()
+
+        // Existing 0-byte marker is treated as truncated/corrupt (empty set is an absent file).
+        updater_test_write_bytes(retained_path, "")?
+        assert read_retained_recovery(updates).is_err()
+        assert record_retained_recovery(updates, stage_a).is_err()
+        assert remove_retained_recovery(updates, stage_a).is_err()
+
+        // Writer refuses to grow retained-recovery past UPDATER_MAX_RETAINED_BYTES or write empty.
+        std.sys.Fs.remove(retained_path)?
+        assert record_retained_recovery(updates, stage_a).is_ok()
+        assert write_retained_recovery(updates, std.BTreeSet.new<str>()).is_err()
+        let oversized = std.BTreeSet.new<str>()
+        let long_prefix = "/Applications/"
+        for _ in 0..65_540u64 {
+            long_prefix.push("a")
+        }
+        let _ = oversized.insert(move long_prefix)
+        assert write_retained_recovery(updates, oversized).is_err()
+        assert read_retained_recovery(updates).is_ok()
+
+        // Invalid UTF-8 fails closed and record/remove refuse to overwrite.
+        std.sys.Fs.write(retained_path, [0xffu8, 0xfeu8])?
+        assert read_retained_recovery(updates).is_err()
+        assert record_retained_recovery(updates, stage_a).is_err()
+        assert remove_retained_recovery(updates, stage_a).is_err()
+
+        // > 64 KiB fails closed.
+        let huge = std.bytes.Bytes.with_capacity(65_537u64)
+        for _ in 0..65_537u64 {
+            huge.push_byte('a')
+        }
+        updater_test_write_bytes(retained_path, huge.view_of())?
+        assert read_retained_recovery(updates).is_err()
+
+        // Malformed UTF-8 framing fails closed and refuses overwrite.
+        for bad_retained in [
+            "broken\n",
+            "$stage_a",
+            "\n",
+            "\n\n",
+            "$stage_a\n\n",
+            "../escape\n",
+            "/Applications/.spaceman-update-backup\n",
+            "/Applications//$stage_name\n",
+            "/Applications/$stage_name/\n",
+        ] {
+            updater_test_write_bytes(retained_path, bad_retained)?
+            assert read_retained_recovery(updates).is_err()
+            assert record_retained_recovery(updates, stage_a).is_err()
+            assert remove_retained_recovery(updates, stage_a).is_err()
+        }
+    }
+}
+
+test "updater_cleanup_stale_staging_and_fetches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let root = updater_test_scratch("cleanup")?
+        defer updater_test_remove_tree(root)
+
+        let apps = std.path.join(root, "Applications")
+        let updates = std.path.join(root, "updates")
+        let outside = std.path.join(root, "outside-target")
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all(outside)?
+        assert ensure_updates_dir(updates).is_ok()
+
+        let running_dir = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-111111111111111111111111")
+        let running_app = std.path.join(running_dir, "Spaceman.app")
+        std.sys.Fs.make_dir_all(running_app)?
+        let bundle = std.path.join(apps, "Spaceman.app")
+        std.sys.Fs.symlink(running_app, bundle)?
+
+        let keep_name = ".spaceman-update-0.4.0-beta.1-333333333333333333333333"
+        let other_app = std.path.join(apps, "Other.app")
+        let stale_lower = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-222222222222222222222222")
+        let stale_upper_pid = std.path.join(apps, ".Spaceman-update-0.3.11-1234-1")
+        let stale_upper_bare = std.path.join(apps, ".Spaceman-update-0.3.3")
+        let backup_lower = std.path.join(apps, ".spaceman-update-backup")
+        let backup_upper = std.path.join(apps, ".Spaceman-update-backup")
+        let kept = std.path.join(apps, keep_name)
+        let retained = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-444444444444444444444444")
+        let link_stage = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-555555555555555555555555")
+        let file_stage = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-666666666666666666666666")
+        for dir in [
+            other_app.clone(),
+            stale_lower.clone(),
+            stale_upper_pid.clone(),
+            stale_upper_bare.clone(),
+            backup_lower.clone(),
+            backup_upper.clone(),
+            kept.clone(),
+            retained.clone(),
+        ] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.symlink(outside, link_stage)?
+        updater_test_write_bytes(file_stage, "keep")?
+
+        // Fail closed when retained-recovery is corrupt (non-UTF-8 or malformed framing).
+        let retained_file = std.path.join(updates, "retained-recovery")
+        std.sys.Fs.write(retained_file, [0xffu8])?
+        cleanup_stale_staging(bundle, updates, .Some(keep_name.clone()))
+        assert std.sys.Fs.exists(stale_lower)?
+        for bad in ["", "broken\n", "$retained", "\n\n", "/Applications/.spaceman-update-backup\n"] {
+            updater_test_write_bytes(retained_file, bad)?
+            cleanup_stale_staging(bundle, updates, .Some(keep_name.clone()))
+            assert std.sys.Fs.exists(retained)?
+            assert std.sys.Fs.exists(stale_lower)?
+            assert std.sys.Fs.exists(stale_upper_pid)?
+        }
+
+        // Valid retained-recovery (e.g. interrupted pre-swap promotion) preserves retained, kept,
+        // running, and non-matching backup dirs while removing valid stale staging dirs.
+        std.sys.Fs.remove(retained_file)?
+        assert record_retained_recovery(updates, retained).is_ok()
+        cleanup_stale_staging(bundle, updates, .Some(keep_name))
+        assert !(std.sys.Fs.exists(stale_lower)?)
+        assert !(std.sys.Fs.exists(stale_upper_pid)?)
+        assert !(std.sys.Fs.exists(stale_upper_bare)?)
+        assert !is_staging_dir_name(".spaceman-update-backup")
+        assert !is_staging_dir_name(".Spaceman-update-backup")
+        assert std.sys.Fs.exists(backup_lower)?
+        assert std.sys.Fs.exists(backup_upper)?
+        assert std.sys.Fs.exists(kept)?
+        assert std.sys.Fs.exists(retained)?
+        assert std.sys.Fs.exists(running_dir)?
+        assert std.sys.Fs.exists(other_app)?
+        assert std.sys.Fs.exists(outside)?
+        assert (try std.sys.Fs.stat(link_stage)).is_ok()
+        assert std.sys.Fs.exists(file_stage)?
+
+        // Fetch cleanup removes only `.spaceman-fetch-<24hex>` real dirs.
+        let fetch_dir = std.path.join(updates, ".spaceman-fetch-0123456789abcdef01234567")
+        let fetch_other = std.path.join(updates, ".spaceman-fetch-backup")
+        let fetch_link = std.path.join(updates, ".spaceman-fetch-111111111111111111111111")
+        let fetch_file = std.path.join(updates, ".spaceman-fetch-222222222222222222222222")
+        let rust_dir = std.path.join(updates, TEST_SHA_A)
+        std.sys.Fs.make_dir_all(fetch_dir)?
+        std.sys.Fs.make_dir_all(fetch_other)?
+        std.sys.Fs.symlink(outside, fetch_link)?
+        updater_test_write_bytes(fetch_file, "keep")?
+        std.sys.Fs.make_dir_all(rust_dir)?
+        cleanup_stale_fetches(updates)
+        assert !(std.sys.Fs.exists(fetch_dir)?)
+        assert std.sys.Fs.exists(fetch_other)?
+        assert (try std.sys.Fs.stat(fetch_link)).is_ok()
+        assert std.sys.Fs.exists(outside)?
+        assert std.sys.Fs.exists(fetch_file)?
+        assert std.sys.Fs.exists(rust_dir)?
+    }
+}
+
+priv struct UpdaterTestStageCase {
+    priv label: str
+    priv min_os: Option<str>
+    priv channel: Option<str> = .Some("beta")
+    priv host_os: str
+    priv marker: UpdaterTestRollbackMarker
+    priv stdin_text: str
+    priv initial_retained: Option<str> = .None
+    priv fail_plutil_key: Option<str> = .None
+    priv fail_ditto: bool = false
+}
+
+priv enum UpdaterTestRetained {
+    Absent
+    Corrupt
+    Valid { entries: std.BTreeSet<str> }
+}
+
+priv fn updater_test_run_stage_case(
+    case: UpdaterTestStageCase,
+) -> (u8, str, u64, str, UpdaterTestRetained) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    release.Darwin,
+} fails { std.sys.IoError } {
+    let root = updater_test_scratch(case.label)?
+    defer updater_test_remove_tree(root)
+    let apps = std.path.join(root, "Applications")
+    let updates = std.path.join(root, "updates")
+    std.sys.Fs.make_dir_all(apps)?
+    if case.initial_retained is .Some(seed) {
+        std.sys.Fs.create_dir_mode(updates, 0o700u32)?
+        updater_test_write_bytes(std.path.join(updates, "retained-recovery"), seed)?
+    }
+    let bundle = updater_test_create_installed_bundle(apps, "0.4.0-beta.1")?
+    let exe = "$bundle/Contents/MacOS/spaceman-agent"
+
+    let archive = updater_test_bundle_zip("0.4.0-beta.2", case.min_os, case.channel, case.marker)?
+    let zip_sha = std.enc.hex_32(std.crypto.sha256(archive.view_of()))
+    let zip_len = archive.len()
+    let config = updater_config(.Beta, "0.4.0-beta.1")
+    let manifest = updater_test_manifest(UpdaterTestManifestSpec {
+        app: "spaceman"
+        channel: "beta"
+        target: config.target.clone()
+        version: "0.4.0-beta.2"
+        size: zip_len
+        sha256: zip_sha
+    })
+    let fixture = UpdaterTestProcessFixture {
+        manifest_json: manifest
+        archive_bytes: move archive
+        expected_version: "0.4.0-beta.2"
+        fail_plutil_key: case.fail_plutil_key.clone()
+        fail_ditto: case.fail_ditto
+    }
+    let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
+        input: std.bytes.of_str(case.stdin_text)
+        cursor: 0u64
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+    })
+    let stdio_share = stdio_state.share()
+    let args = Updater.StageArgs {
+        bundle_path: bundle.clone()
+        exe_path: exe.clone()
+        updates_dir: updates.clone()
+        host_os_version: case.host_os.clone()
+    }
+    let code = provide {
+        Process.UpdaterFixture(move fixture),
+        Stdio.UpdaterMemory(move stdio_share),
+    } {
+        run_internal_update_stage_with(args, config)
+    }
+    let stdout = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
+    std.sync.Shared.release_mutex(move stdio_state)
+    let rb_tag = "\nROLLBACK\t"
+    if (try stdout.find(rb_tag)) is .Ok(rb_pos) {
+        let rb_start = rb_pos + rb_tag.len()
+        let rb_dir = stdout[rb_start..stdout.len() - 1u64].clone()
+        assert std.sys.Fs.exists(rb_dir)?
+    }
+    let stage_count = updater_test_count_stage_dirs(apps)
+    let installed_exe = test_read_text(exe) ?? ""
+    let retained_state: UpdaterTestRetained = if !(std.sys.Fs.exists(std.path.join(updates, "retained-recovery"))?) {
+        .Absent
+    } else {
+        match read_retained_recovery(updates) {
+            .Ok(entries) => .Valid { entries: move entries }
+            .Err(_) => .Corrupt
+        }
+    }
+    (code, stdout, stage_count, installed_exe, retained_state)
+}
+
+test "updater_subprocess_check_and_stage_with_fakes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        // Check: AVAILABLE + cleanup.
+        let root = updater_test_scratch("check")?
+        defer updater_test_remove_tree(root)
+        let apps = std.path.join(root, "Applications")
+        let updates = std.path.join(root, "updates")
+        std.sys.Fs.make_dir_all(apps)?
+        let stale = std.path.join(apps, ".spaceman-update-0.4.0-beta.1-0123456789abcdef01234567")
+        std.sys.Fs.make_dir_all(stale)?
+        let bundle = updater_test_create_installed_bundle(apps, "0.4.0-beta.1")?
+        let exe = "$bundle/Contents/MacOS/spaceman-agent"
+        let config = updater_config(.Beta, "0.4.0-beta.1")
+        let manifest = updater_test_manifest(UpdaterTestManifestSpec {
+            app: "spaceman"
+            channel: "beta"
+            target: config.target.clone()
+            version: "0.4.0-beta.2"
+            size: 128u64
+            sha256: TEST_SHA_A
+        })
+        let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
+            input: []
+            cursor: 0u64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+        })
+        let stdio_share = stdio_state.share()
+        let fixture = UpdaterTestProcessFixture {
+            manifest_json: manifest
+            archive_bytes: []
+            expected_version: "0.4.0-beta.2"
+        }
+        let check_args = Updater.CheckArgs {
+            bundle_path: bundle
+            exe_path: exe
+            updates_dir: updates
+            cleanup: .Run
+            keep_name: .None
+        }
+        let check_code = provide {
+            Process.UpdaterFixture(move fixture),
+            Stdio.UpdaterMemory(move stdio_share),
+        } {
+            run_internal_update_check_with(check_args, config)
+        }
+        let check_out = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
+        std.sync.Shared.release_mutex(move stdio_state)
+        assert check_code == 0u8
+        assert check_out
+            == "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip\n"
+        assert !(std.sys.Fs.exists(stale)?)
+
+        // Stage cases with succeeding Darwin swap.
+        provide { Darwin.TestSwap } {
+            let (c_ok, out_ok, n_ok, exe_ok, ret_ok) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "apply"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert c_ok == 0u8
+            assert out_ok.starts_with("STAGED\t0.4.0-beta.2\t")
+            assert out_ok.ends_with("\nAPPLIED\t0.4.0-beta.2\n")
+            assert n_ok == 0u64
+            assert exe_ok == "agent-0.4.0-beta.2"
+            assert ret_ok is .Absent
+
+            let (c_disc, out_disc, n_disc, exe_disc, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "discard"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "DISCARD\n"
+            })?
+            assert c_disc == 0u8
+            assert out_disc.starts_with("STAGED\t0.4.0-beta.2\t")
+            assert !out_disc.contains("APPLIED")
+            assert n_disc == 0u64
+            assert exe_disc == "agent-0.4.0-beta.1"
+
+            let (c_hi, out_hi, n_hi, exe_hi, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "minos-hi"
+                min_os: .Some("26.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert c_hi == 1u8
+            assert out_hi.starts_with("REJECTED\t")
+            assert out_hi.ends_with("\tRequires macOS 26.0 or later\n")
+            assert n_hi == 0u64
+            assert exe_hi == "agent-0.4.0-beta.1"
+
+            let (c_miss, out_miss, n_miss, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "minos-miss"
+                min_os: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert c_miss == 1u8
+            assert out_miss.starts_with("REJECTED\t")
+            assert out_miss.ends_with("\tInvalid LSMinimumSystemVersion in update\n")
+            assert n_miss == 0u64
+
+            let (c_ch_miss, out_ch_miss, n_ch_miss, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "chan-miss"
+                min_os: .Some("15.0")
+                channel: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert c_ch_miss == 1u8
+            assert out_ch_miss.starts_with("REJECTED\t")
+            assert out_ch_miss.ends_with("\tstaged update is missing SpacemanReleaseChannel\n")
+            assert n_ch_miss == 0u64
+
+            let (c_ch_bad, out_ch_bad, n_ch_bad, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "chan-bad"
+                min_os: .Some("15.0")
+                channel: .Some("stable")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert c_ch_bad == 1u8
+            assert out_ch_bad.starts_with("REJECTED\t")
+            assert out_ch_bad.ends_with("\tstaged update channel does not match beta\n")
+            assert n_ch_bad == 0u64
+
+            let (c_rb, out_rb, n_rb, exe_rb, ret_rb) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "rolledback"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .RejectInstalled
+                stdin_text: "APPLY\n"
+            })?
+            assert c_rb == 1u8
+            assert out_rb.contains("\nERROR\tbundle signature verification failed\n")
+            assert n_rb == 0u64
+            assert exe_rb == "agent-0.4.0-beta.1"
+            assert ret_rb is .Absent
+
+            // Transient plutil spawn failure (EAGAIN) and ditto failure emit retryable ERROR,
+            // never REJECTED, so the same SHA can stage on retry.
+            let (c_pl, out_pl, n_pl, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "plutil-eagain"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+                fail_plutil_key: .Some("LSMinimumSystemVersion")
+            })?
+            assert c_pl == 1u8
+            assert out_pl.starts_with("ERROR\tcould not run plutil for LSMinimumSystemVersion:")
+            assert n_pl == 0u64
+            let pl_line = out_pl[0u64..out_pl.len() - 1u64].clone()
+            let .Some(pl_event) = Updater.Event.parse(pl_line, "/Applications/Spaceman.app") else {
+                assert false
+                return
+            }
+            let t_retry = std.time.Instant { ns: 1_000_000_000u64 }
+            let retry_core = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t_retry)
+            retry_core.note_active_started(.Stage, t_retry)
+            let _ = retry_core.apply_event(move pl_event, t_retry)
+            assert retry_core.rejected_sha.is_none()
+            retry_core.note_active_started(.Check, t_retry)
+            let retry_url = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+            assert retry_core.apply_event(
+                .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: retry_url },
+                t_retry,
+            ) == .StartStage
+
+            let (c_dt, out_dt, n_dt, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "ditto-fail"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+                fail_ditto: true
+            })?
+            assert c_dt == 1u8
+            assert out_dt == "ERROR\tinvalid or unsupported update archive\n"
+            assert n_dt == 0u64
+        }
+
+        // Corrupt retained-recovery refuses staging before downloading or calling Darwin.exchange.
+        let swap_calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer release_atomic_u64(move swap_calls)
+        let swap_share = swap_calls.share()
+        provide { Darwin.TestCountSwap(move swap_share) } {
+            let (c_pre, out_pre, n_pre, exe_pre, ret_pre) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "preswap-corrupt"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+                initial_retained: .Some("broken\n")
+            })?
+            assert c_pre == 1u8
+            assert out_pre.starts_with("ERROR\tcould not read recovery marker before download:")
+            assert !out_pre.contains("STAGED\t")
+            assert n_pre == 0u64
+            assert exe_pre == "agent-0.4.0-beta.1"
+            assert ret_pre is .Corrupt
+        }
+        let swap_count = swap_calls.with { cell => cell.load(.Relaxed) }
+        assert swap_count == 0u64
+
+        // Unconfirmed rollback retains stage dir and decodes a valid marker naming it.
+        provide { Darwin.TestFailRollback() } {
+            let (c_fail, out_fail, n_fail, _, ret_fail) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "rollback-fail"
+                min_os: .Some("15.0")
+                host_os: "15.4.0"
+                marker: .RejectInstalled
+                stdin_text: "APPLY\n"
+            })?
+            assert c_fail == 1u8
+            assert n_fail == 1u64
+            let rb_tag = "\nROLLBACK\t"
+            let .Ok(rb_pos) = try out_fail.find(rb_tag) else {
+                assert false
+                return
+            }
+            let rb_start = rb_pos + rb_tag.len()
+            let rb_dir = out_fail[rb_start..out_fail.len() - 1u64].clone()
+            let .Ok(rb_name) = try std.path.file_name(rb_dir) else {
+                assert false
+                return
+            }
+            let .Valid { entries: rb_entries } = ret_fail else {
+                assert false
+                return
+            }
+            assert rb_entries.contains(rb_dir)
+            assert rb_entries.contains(rb_name)
+        }
+    }
+}
+
+test "updater_internal_entrypoints_refuse_unbundled_without_mutation" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        release.SystemDarwin,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+    } {
+        let root = updater_test_scratch("unbundled")?
+        defer updater_test_remove_tree(root)
+        let support = std.path.join(root, "support")
+        let updates = std.path.join(support, "updates")
+        let fake_stage = std.path.join(root, ".spaceman-update-0.4.0-beta.1-0123456789abcdef01234567")
+        let fake_fetch = std.path.join(updates, ".spaceman-fetch-0123456789abcdef01234567")
+        std.sys.Fs.make_dir_all(fake_fetch)?
+        std.sys.Fs.make_dir_all(fake_stage)?
+        assert test_set_mode(updates, 0o755u32)
+
+        let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
+            input: []
+            cursor: 0u64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+        })
+        let stdio_share = stdio_state.share()
+        let (check_code, stage_code) = provide {
+            std.sys.Env.Test,
+            Stdio.UpdaterMemory(move stdio_share),
+        } {
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", support)
+            let cc = run_internal_update_check(Updater.CheckOptions {
+                cleanup: .Run
+                keep_name: .None
+            })
+            let sc = run_internal_update_stage()
+            (cc, sc)
+        }
+        let stdout = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
+        std.sync.Shared.release_mutex(move stdio_state)
+        assert check_code == 1u8
+        assert stage_code == 1u8
+        assert stdout == "ERROR\tupdates are disabled for this build\nERROR\tin-place updates are disabled for this build\n"
+        assert test_file_mode(updates) == .Some(0o755u16)
+        assert std.sys.Fs.exists(fake_stage)?
+        assert std.sys.Fs.exists(fake_fetch)?
+    }
+}
+
+test "updater_coordinator_poll_and_apply_child" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("coord")?
+        defer updater_test_remove_tree(root)
+        let helper = std.path.join(root, "helper.sh")
+        updater_test_write_bytes(helper, "#!/bin/sh\nprintf 'UP_TO_DATE\\n'\n")?
+        assert test_set_mode(helper, 0o700u32)
+
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: helper
+            updates_dir: std.path.join(root, "updates")
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            home_dir: .Some(root.clone())
+            support_override: .Some(std.path.join(root, "support"))
+            has_path_override: true
+        }
+        let env = updater_helper_env(init)
+        assert env == [
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "LC_ALL=C",
+            "HOME=$root",
+            "SPACEMAN_APPLICATION_SUPPORT=$root/support",
+        ]
+
+        // 1. Helper writes UP_TO_DATE\n and exits before polling: no false "exited without output".
+        let spawned = spawn_check_helper(init, Updater.CheckOptions { cleanup: .Run, keep_name: .None })
+        let .Ok(child) = move spawned else {
+            assert false
+            return
+        }
+        let waited: Option<std.sys.Exit> = match try std.sys.IoChild.wait_within(mut child, 5_000_000_000u64) {
+            .Ok(status) => status
+            .Err(_) => .None
+        }
+        assert waited.is_some()
+        let active_slot = new_updater_child_slot()
+        defer release_updater_slot(move active_slot)
+        let staged_slot = new_updater_child_slot()
+        defer release_updater_slot(move staged_slot)
+        let core = new_updater_core(init)
+        defer release_updater_core(move core)
+        core.with_mutex { mut c => c.note_active_started(.Check, t0) }
+        put_slot_child(active_slot, move child)
+        let t1 = spaceman.instant_add(t0, spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS))
+        updater_poll_active(init, core, active_slot, staged_slot, t1)
+        let polled_status = core.with_mutex { c => c.status() }
+        assert polled_status == .UpToDate
+
+        // 2. apply_staged_child: APPLIED, early EOF, and timeout.
+        let ok_cmd = std.sys.command("/bin/sh")
+        ok_cmd.args = ["-c", "read _cmd; printf 'APPLIED\\t0.4.0-beta.2\\n'"]
+        ok_cmd.env = .Some(updater_stripped_env())
+        let ok_child = std.sys.spawn_io(ok_cmd, std.sys.SpawnOptions.piped())?
+        let ok_outcome = apply_staged_child(move ok_child, init.bundle_path, 5_000u64)
+        assert ok_outcome is .Applied { version } && version == "0.4.0-beta.2"
+
+        let eof_cmd = std.sys.command("/bin/sh")
+        eof_cmd.args = ["-c", "exit 0"]
+        eof_cmd.env = .Some(updater_stripped_env())
+        let eof_child = std.sys.spawn_io(eof_cmd, std.sys.SpawnOptions.piped())?
+        assert apply_staged_child(move eof_child, init.bundle_path, 5_000u64) is .Failed
+
+        let slow_cmd = std.sys.command("/bin/sh")
+        slow_cmd.args = ["-c", "exec sleep 30"]
+        slow_cmd.env = .Some(updater_stripped_env())
+        let slow_child = std.sys.spawn_io(slow_cmd, std.sys.SpawnOptions.piped())?
+        assert apply_staged_child(move slow_child, init.bundle_path, 100u64) is .TimedOut
+    }
+}
+
+test "updater_relaunch_command_argv_and_escaping" {
+    let tricky = "/Applications/My \"Weird\" 'Dir' $$HOME `id`/Spaceman.app"
+    let command = updater_relaunch_command(4242u32, tricky)
+    assert command.program == "/bin/sh"
+    assert command.args.len() == 5u64
+    assert command.args[0u64] == "-c"
+    let script = command.args[1u64]
+    assert !script.contains("$$$$")
+    assert script.contains("\"$$1\"")
+    assert script.contains("\"$$2\"")
+    assert !script.contains("Weird")
+    assert command.args[2u64] == "spaceman-relaunch"
+    assert command.args[3u64] == "4242"
+    assert command.args[4u64] == tricky
+    assert command.env == .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
+}
+
+test "updater_same_group_and_abort_kills_grandchild" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+    } {
+        let self_pid = std.sys.Process.pid()
+        let parent_out = updater_test_run_cmd(
+            "ps",
+            ["-o", "pgid=", "-p", "$self_pid"],
+            "",
+        )?
+        let parent_pgid = std.text.trim(parent_out.stdout)
+        assert !parent_pgid.is_empty()
+
+        // Under `Process.SameGroup`, a command with `timeout_ns > 0` stays in the caller's pgid.
+        let child_pgid = provide { Process.SameGroup } {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", "ps -o pgid= -p $$$$"]
+            cmd.env = .Some(updater_stripped_env())
+            cmd.timeout_ns = 30_000_000_000u64
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.status is .Code { code: 0 }
+            std.text.trim(out.stdout)
+        }
+        assert child_pgid == parent_pgid
+
+        // `IoChild.abort()` kills a grandchild sharing the helper's process group.
+        // The grandchild alone holds the FIFO write end, so EOF on the reader reports its exit
+        // directly without sleeping or racing PID 1 zombie reaping.
+        let root = updater_test_scratch("pgid")?
+        defer updater_test_remove_tree(root)
+        let fifo = std.path.join(root, "alive.fifo")
+        let mkfifo_out = updater_test_run_cmd("mkfifo", [fifo.clone()], "")?
+        assert mkfifo_out.status is .Code { code: 0 }
+
+        let reader_cmd = std.sys.command("/bin/cat")
+        reader_cmd.args = [fifo.clone()]
+        reader_cmd.env = .Some(updater_stripped_env())
+        let reader = std.sys.spawn_io(reader_cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move reader)
+
+        let tree_cmd = std.sys.command("/bin/sh")
+        tree_cmd.args = [
+            "-c",
+            "(echo r; exec sleep 30) >\"$$1\" & echo $$!; wait",
+            "spaceman-pgid-test",
+            fifo,
+        ]
+        tree_cmd.env = .Some(updater_stripped_env())
+        let child = std.sys.spawn_io(tree_cmd, std.sys.SpawnOptions.piped())?
+        let out = std.bytes.Bytes.new()
+        for _ in 0..40u64 {
+            if find_newline_byte(out).is_some() {
+                break
+            }
+            match try std.sys.IoChild.read_stdout_within(mut child, mut out, 50_000_000u64) {
+                .Ok(0u64) => break
+                .Ok(_) | .Err(_) => {}
+            }
+        }
+        let ready = std.bytes.Bytes.new()
+        for _ in 0..40u64 {
+            if find_newline_byte(ready).is_some() {
+                break
+            }
+            match try std.sys.IoChild.read_stdout_within(mut reader, mut ready, 50_000_000u64) {
+                .Ok(0u64) => break
+                .Ok(_) | .Err(_) => {}
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        let .Some(nl) = find_newline_byte(out) else {
+            assert false
+            return
+        }
+        let .Some(line) = extract_first_line(out, nl) else {
+            assert false
+            return
+        }
+        let gpid = std.num.parse_u64(std.text.trim(line)) ?? 0u64
+        assert gpid > 1u64
+        assert find_newline_byte(ready).is_some()
+
+        let drain = std.bytes.Bytes.new()
+        let saw_eof = for _ in 0..40u64 {
+            match try std.sys.IoChild.read_stdout_within(mut reader, mut drain, 50_000_000u64) {
+                .Ok(0u64) => break true
+                .Ok(_) | .Err(_) => {}
+            }
+        } else {
+            false
+        }
+        if !saw_eof {
+            match try std.sys.Process.kill(gpid, 9i32) {
+                .Ok(()) | .Err(_) => {}
+            }
+        }
+        assert saw_eof
+    }
+}
+
+priv fn updater_test_macos_sign_two_macho(
+    bundle: str,
+    version: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$bundle/Contents/MacOS")?
+    updater_test_write_bytes(
+        "$bundle/Contents/Info.plist",
+        updater_test_plist_xml(version, .Some("15.0"), .Some("beta")),
+    )?
+    let cp_agent = updater_test_run_cmd(
+        "/bin/cp",
+        ["/usr/bin/true", "$bundle/Contents/MacOS/spaceman-agent"],
+        "",
+    )?
+    assert cp_agent.status is .Code { code: 0 }
+    let cp_cli = updater_test_run_cmd(
+        "/bin/cp",
+        ["/usr/bin/true", "$bundle/Contents/MacOS/spaceman"],
+        "",
+    )?
+    assert cp_cli.status is .Code { code: 0 }
+    let sign_cli = updater_test_run_cmd(
+        "/usr/bin/codesign",
+        ["--force", "-s", "-", "--identifier", "spaceman", "$bundle/Contents/MacOS/spaceman"],
+        "",
+    )?
+    assert sign_cli.status is .Code { code: 0 }
+    let sign_app = updater_test_run_cmd(
+        "/usr/bin/codesign",
+        ["--force", "-s", "-", "--identifier", spaceman.store.RELEASE_BUNDLE_ID, bundle.clone()],
+        "",
+    )?
+    assert sign_app.status is .Code { code: 0 }
+}
+
+priv fn updater_test_download_for_archive(
+    config: release.Config,
+    archive: str,
+    version: str,
+) -> Option<release.Download> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read(archive) else { return .None }
+    let digest = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    let manifest = updater_test_manifest(UpdaterTestManifestSpec {
+        app: "spaceman"
+        channel: config.channel.clone()
+        target: config.target.clone()
+        version: version.clone()
+        size: raw.len()
+        sha256: digest
+    })
+    let install = release.Install {
+        version: config.version.clone()
+        target: config.target.clone()
+        distribution: "direct"
+        rollout_bucket: 0u8
+        sha256: .None
+        channel: .Some(config.channel.clone())
+    }
+    match release.decide_with(config, manifest, install) {
+        .Install { download, .. } => .Some(download)
+        _ => .None
+    }
+}
+
+test "updater_macos_csreq_two_macho_and_path_writable" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        release.SystemDarwin,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+    } {
+        let root = updater_test_scratch("macos")?
+        defer updater_test_remove_tree(root)
+
+        // 1. `csreq` compiles `app/update-requirement.txt`.
+        let .Some(req) = updater_test_read_requirement() else {
+            assert false
+            return
+        }
+        let csreq_out = updater_test_run_cmd("/usr/bin/csreq", ["-r", "=$req", "-t"], "")?
+        assert csreq_out.status is .Code { code: 0 }
+
+        // 1b. Real /usr/bin/plutil classifies present string, missing, wrong type, and missing file.
+        let probe_plist = std.path.join(root, "probe.plist")
+        updater_test_write_bytes(
+            probe_plist,
+            "<plist version=\"1.0\"><dict><key>S</key><string>beta</string><key>N</key><integer>5</integer></dict></plist>",
+        )?
+        assert read_plist_string(probe_plist, "S") == .Value { text: "beta" }
+        assert read_plist_string(probe_plist, "Missing") is .MissingOrWrongType
+        assert read_plist_string(probe_plist, "N") is .MissingOrWrongType
+        assert read_plist_string("$probe_plist.absent", "S") is .Transient
+
+        // 2. `Host.path_writable` on writable dir, 0555 dir, and `/System`.
+        let ro_dir = std.path.join(root, "ro")
+        std.sys.Fs.create_dir_mode(ro_dir, 0o700u32)?
+        assert spaceman.macos.Host.path_writable(ro_dir)
+        assert test_set_mode(ro_dir, 0o555u32)
+        assert !spaceman.macos.Host.path_writable(ro_dir)
+        assert test_set_mode(ro_dir, 0o700u32)
+        assert !spaceman.macos.Host.path_writable("/System")
+
+        // 3. Two-Mach-O ad-hoc signed `Spaceman.app` packed with both `zip` and `ditto`.
+        let src_dir = std.path.join(root, "src")
+        let src_app = std.path.join(src_dir, "Spaceman.app")
+        updater_test_macos_sign_two_macho(src_app, "0.4.0-beta.2")?
+
+        let zip_path = std.path.join(root, "infozip.zip")
+        let zip_out = updater_test_run_cmd(
+            "/usr/bin/zip",
+            ["-qry", "--symlinks", zip_path.clone(), "Spaceman.app"],
+            src_dir,
+        )?
+        assert zip_out.status is .Code { code: 0 }
+
+        let ditto_path = std.path.join(root, "ditto.zip")
+        let ditto_out = updater_test_run_cmd(
+            "/usr/bin/ditto",
+            ["-c", "-k", "--keepParent", src_app.clone(), ditto_path.clone()],
+            "",
+        )?
+        assert ditto_out.status is .Code { code: 0 }
+
+        let adhoc_config = updater_config(.Beta, "0.4.0-beta.1")
+        adhoc_config.signing = .Requirement {
+            bundle_id: spaceman.store.RELEASE_BUNDLE_ID
+            designated: "identifier \"anomaly.spaceman\""
+        }
+        let prod_config = updater_config(.Beta, "0.4.0-beta.1")
+
+        let idx: u64 = 0u64
+        for archive in [zip_path.clone(), ditto_path] {
+            let install_dir = std.path.join(root, "install-$idx")
+            idx = idx + 1u64
+            let installed = std.path.join(install_dir, "Spaceman.app")
+            updater_test_macos_sign_two_macho(installed, "0.4.0-beta.1")?
+            let .Some(dl) = updater_test_download_for_archive(adhoc_config, archive, "0.4.0-beta.2") else {
+                assert false
+                return
+            }
+            // Production Notarized policy rejects ad-hoc bundle.
+            let prod_attempt = try release.stage_archive(prod_config, dl, archive, installed)
+            match move prod_attempt {
+                .Ok(unexpected) => {
+                    let _ = discard_staged_bundle(move unexpected)
+                    assert false
+                }
+                .Err(fault) => assert fault is .Signature
+            }
+            // Ad-hoc Requirement policy stages and applies cleanly.
+            let staged_attempt = try release.stage_archive(adhoc_config, dl, archive, installed)
+            let stage = match move staged_attempt {
+                .Ok(ready) => ready
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let applied = try release.apply(mut stage)
+            assert applied is .Ok(.Applied)
+            assert discard_staged_bundle(move stage).is_none()
+        }
+
+        // 4. Tampering nested `Contents/MacOS/spaceman` is rejected by `--deep --strict`.
+        let cli_path = "$src_app/Contents/MacOS/spaceman"
+        let cli_bytes = std.sys.Fs.read(cli_path)?
+        cli_bytes.push(0u8)
+        std.sys.Fs.write(cli_path, cli_bytes)?
+        let tampered_zip = std.path.join(root, "tampered.zip")
+        let t_out = updater_test_run_cmd(
+            "/usr/bin/zip",
+            ["-qry", "--symlinks", tampered_zip.clone(), "Spaceman.app"],
+            src_dir,
+        )?
+        assert t_out.status is .Code { code: 0 }
+        let tamper_dir = std.path.join(root, "install-tamper")
+        let tamper_installed = std.path.join(tamper_dir, "Spaceman.app")
+        updater_test_macos_sign_two_macho(tamper_installed, "0.4.0-beta.1")?
+        let .Some(t_dl) = updater_test_download_for_archive(adhoc_config, tampered_zip, "0.4.0-beta.2") else {
+            assert false
+            return
+        }
+        let tamper_attempt = try release.stage_archive(adhoc_config, t_dl, tampered_zip, tamper_installed)
+        match move tamper_attempt {
+            .Ok(unexpected) => {
+                let _ = discard_staged_bundle(move unexpected)
+                assert false
+            }
+            .Err(fault) => assert fault is .Signature
+        }
+    }
+}

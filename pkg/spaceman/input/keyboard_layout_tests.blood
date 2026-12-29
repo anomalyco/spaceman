@@ -1,0 +1,371 @@
+namespace spaceman
+
+priv fn sample_keyboard_layout(
+    primary: [KeyboardLayout.KeyOutput],
+    fallback: [KeyboardLayout.KeyOutput],
+) -> KeyboardLayout {
+    KeyboardLayout.new(
+        KeyboardLayout.Fingerprint {
+            selected_source: "test"
+            layout_source: "test-layout"
+            ascii_source: "test-ascii"
+            primary_layout_hash: 1
+            ascii_layout_hash: 2
+        },
+        std.slice.to_vec(primary),
+        std.slice.to_vec(fallback),
+        [],
+    )
+}
+
+priv fn sample_keyboard_output(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+    }
+}
+
+priv fn sample_keyboard_shifted(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        shift: true
+    }
+}
+
+priv fn sample_keyboard_dead(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        dead: true
+    }
+}
+
+priv fn sample_keyboard_shifted_dead(key_code: u16, code: u32) -> KeyboardLayout.KeyOutput {
+    KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(code)
+        shift: true
+        dead: true
+    }
+}
+
+priv fn sample_keyboard_is_char(actual: Option<std.text.Char>, expected: u32) -> bool {
+    match actual {
+        .Some(character) => character == std.text.Char(expected)
+        .None => false
+    }
+}
+
+priv fn sample_keyboard_fingerprint(id: str) -> KeyboardLayout.Fingerprint {
+    KeyboardLayout.Fingerprint {
+        selected_source: id.clone()
+        layout_source: "$id-layout"
+        ascii_source: "$id-ascii"
+        primary_layout_hash: 1
+        ascii_layout_hash: 2
+    }
+}
+
+/// German QWERTZ's L and number row, as `UCKeyTranslate` reports them on macOS 26.
+priv fn sample_keyboard_german() -> KeyboardLayout {
+    let primary: [KeyboardLayout.KeyOutput; 8] = [
+        sample_keyboard_output(37, 'l'),
+        sample_keyboard_shifted(37, 'L'),
+        sample_keyboard_output(23, '5'),
+        sample_keyboard_shifted(23, '%'),
+        sample_keyboard_output(26, '7'),
+        sample_keyboard_shifted(26, '/'),
+        sample_keyboard_output(42, '#'),
+        sample_keyboard_shifted(42, '\''),
+    ]
+    let option: [KeyboardLayout.KeyOutput; 6] = [
+        sample_keyboard_output(37, '@'),
+        sample_keyboard_output(23, '['),
+        sample_keyboard_output(26, '|'),
+        sample_keyboard_shifted(26, '\\'),
+        sample_keyboard_output(42, 0x2018), // left single quotation mark
+        // Option+Shift+3 types `#`, which the # key types too.
+        sample_keyboard_shifted(20, '#'),
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    sample_keyboard_layout(primary, empty).with_option_layer(option)
+}
+
+test "shifted names what the same key types with shift" {
+    // US: `=` and `+` share 0x18; `1` and `!` share the number row's 0x12.
+    let primary: [KeyboardLayout.KeyOutput; 7] = [
+        sample_keyboard_output(0x18, '='),
+        sample_keyboard_shifted(0x18, '+'),
+        sample_keyboard_output(0x45, '+'),
+        sample_keyboard_output(0x12, '1'),
+        sample_keyboard_shifted(0x12, '!'),
+        sample_keyboard_output(0x04, 'h'),
+        sample_keyboard_shifted(0x04, 'H'),
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let snapshot = sample_keyboard_layout(primary, empty)
+    assert sample_keyboard_is_char(snapshot.shifted(.Character(std.text.Char('='))), '+')
+    assert sample_keyboard_is_char(snapshot.shifted(.Semantic(.Workspace(1))), '!')
+    assert sample_keyboard_is_char(snapshot.shifted(.Character(std.text.Char('h'))), 'H')
+    // `+` resolves to Shift+`=` itself, so it has no shifted twin.
+    assert snapshot.shifted(.Character(std.text.Char('+'))).is_none()
+    assert snapshot.shifted(.Character(std.text.Char('x'))).is_none()
+}
+
+test "reverse lookup resolves exact unmodified character" {
+    let outputs: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_output(4, 'h'),
+        sample_keyboard_output(38, 'j'),
+    ]
+    let found = reverse_lookup_live_key(outputs, std.text.Char('j'))?
+    assert found.key_code == 38
+    assert (try reverse_lookup_live_key(outputs, std.text.Char('H')))
+        == .Err(.MissingCharacter(std.text.Char('H')))
+}
+
+test "reverse lookup handles unicode strings safely" {
+    let lambda = std.text.Char(0x03bb)
+    let grin = std.text.Char(0x1f600)
+    let outputs: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_output(12, 0x03bb),
+        sample_keyboard_output(13, 0x1f600),
+    ]
+    assert reverse_lookup_live_key(outputs, lambda)?.key_code == 12
+    assert reverse_lookup_live_key(outputs, grin)?.key_code == 13
+}
+
+test "translations must be exactly one unicode scalar" {
+    assert sample_keyboard_is_char(KeyboardLayout.one_scalar("\u{1f600}"), 0x1f600)
+    assert KeyboardLayout.one_scalar("").is_none()
+    assert KeyboardLayout.one_scalar("ab").is_none()
+    assert KeyboardLayout.one_scalar("e\u{0301}").is_none()
+}
+
+test "semantic keys are independent of character outputs" {
+    let primary: Vec<KeyboardLayout.KeyOutput> = [
+        sample_keyboard_output(99, '1'),
+        sample_keyboard_output(98, '\t'),
+    ]
+    let snapshot = KeyboardLayout.new(
+        sample_keyboard_fingerprint("test"),
+        move primary,
+        [],
+        [],
+    )
+    assert snapshot.resolve(.Semantic(.Workspace(1)))?.key_code == 0x12
+    assert snapshot.resolve(.Semantic(.Tab))?.key_code == 0x30
+    // Space stays physical kVK_Space (0x31) in every layout.
+    assert snapshot.resolve(.Semantic(.Space))?.key_code == 0x31
+    assert snapshot.resolve(.Character(std.text.Char('1')))?.key_code == 99
+}
+
+test "ascii fallback only applies when primary character is missing" {
+    let primary: Vec<KeyboardLayout.KeyOutput> = [
+        sample_keyboard_output(1, 0x0436), // Cyrillic zhe
+        sample_keyboard_output(2, '-'),
+    ]
+    let fallback: Vec<KeyboardLayout.KeyOutput> = [
+        sample_keyboard_output(3, 'h'),
+        sample_keyboard_output(4, '-'),
+    ]
+    let snapshot = KeyboardLayout.new(
+        sample_keyboard_fingerprint("test"),
+        move primary,
+        move fallback,
+        [],
+    )
+    assert snapshot.resolve(.Character(std.text.Char('h')))?.key_code == 3
+    assert snapshot.resolve(.Character(std.text.Char('-')))?.key_code == 2
+    let lambda = std.text.Char(0x03bb)
+    assert (try snapshot.resolve(.Character(lambda))) == .Err(.MissingCharacter(lambda))
+}
+
+test "punctuation can require shift but letters cannot" {
+    let slash_outputs: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_shifted(9, '/')]
+    let h_outputs: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_shifted(10, 'h')]
+    assert reverse_lookup_live_key(slash_outputs, std.text.Char('/'))?.shift
+    assert (try reverse_lookup_live_key(h_outputs, std.text.Char('h')))
+        == .Err(.MissingCharacter(std.text.Char('h')))
+}
+
+test "dead key candidates are rejected" {
+    let outputs: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_dead(9, '=')]
+    assert (try reverse_lookup_live_key(outputs, std.text.Char('=')))
+        == .Err(.MissingCharacter(std.text.Char('=')))
+}
+
+test "candidates prefer live keys then dead then physical position" {
+    let primary: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_shifted(0x0a, 0x00b0), // degree sign
+        sample_keyboard_dead(0x0a, '`'),
+    ]
+    let fallback: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_output(0x32, '`')]
+    let layout = sample_keyboard_layout(primary, fallback)
+    let expected: Vec<ResolvedKey> = [
+        ResolvedKey { key_code: 0x32, shift: false },
+        ResolvedKey { key_code: 0x0a, shift: false },
+    ]
+    // The live ASCII key wins, then the dead key; the physical key is deduplicated.
+    assert layout.candidates(.Character(std.text.Char('`')))? == expected
+    assert layout.resolve(.Character(std.text.Char('`')))?
+        == ResolvedKey { key_code: 0x32, shift: false }
+}
+
+test "dead key alone resolves a character" {
+    // German QWERTZ has no live grave at all; its only grave is a dead key.
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_dead(0x0a, '`')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(primary, empty)
+    assert layout.resolve(.Character(std.text.Char('`')))?
+        == ResolvedKey { key_code: 0x0a, shift: false }
+}
+
+test "missing punctuation falls back to its physical ansi key" {
+    // Italian Pro cannot type a plain grave, and a layout may hide `/` behind Shift.
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(empty, empty)
+    let cases: [(u32, u32); 4] = [
+        ('`', 0x32),
+        ('/', 0x2c),
+        ('-', 0x1b),
+        ('=', 0x18),
+    ]
+    for (code, key_code) in cases {
+        assert layout.resolve(.Character(std.text.Char(code)))?
+            == ResolvedKey { key_code, shift: false }
+    }
+}
+
+test "physical fallback never invents letter keys" {
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(empty, empty)
+    let h = std.text.Char('h')
+    assert (try layout.resolve(.Character(h))) == .Err(.MissingCharacter(h))
+    assert (try layout.candidates(.Character(h))) == .Err(.MissingCharacter(h))
+}
+
+test "main keyboard slash precedes keypad even when shifted" {
+    // Russian-PC uses Shift+Backslash; Russian uses the unshifted Slash key.
+    let cases: [(u16, ShiftLayer); 2] = [(0x2a, .Shifted), (0x2c, .Base)]
+    let fallback: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_output(0x2c, '/')]
+    for (key_code, layer) in cases {
+        let shift = layer.is_shifted()
+        let primary: [KeyboardLayout.KeyOutput; 4] = [
+            KeyboardLayout.KeyOutput { key_code, character: std.text.Char('/'), shift },
+            sample_keyboard_output(0x4b, '/'),
+            sample_keyboard_shifted(0x4b, '/'),
+            sample_keyboard_shifted(0x4d, '/'),
+        ]
+        let layout = sample_keyboard_layout(primary, fallback)
+        assert layout.resolve(.Character(std.text.Char('/')))?
+            == ResolvedKey { key_code: key_code.to_u32(), shift }
+    }
+}
+
+test "keypad fallback keeps primary precedence and rejects dead keys" {
+    let fallback: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_output(0x2c, '/')]
+    let first: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_shifted(0x4b, '/'),
+        sample_keyboard_output(0x4b, '/'),
+    ]
+    let second: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_shifted_dead(0x2a, '/'),
+        sample_keyboard_output(0x4b, '/'),
+    ]
+    let expected = ResolvedKey { key_code: 0x4b, shift: false }
+    assert sample_keyboard_layout(first, fallback).resolve(.Character(std.text.Char('/')))?
+        == expected
+    assert sample_keyboard_layout(second, fallback).resolve(.Character(std.text.Char('/')))?
+        == expected
+}
+
+test "non keypad candidates still prefer unshifted output" {
+    let primary: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_shifted(0x2a, '/'),
+        sample_keyboard_output(0x2c, '/'),
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let layout = sample_keyboard_layout(primary, empty)
+    assert layout.resolve(.Character(std.text.Char('/')))?
+        == ResolvedKey { key_code: 0x2c, shift: false }
+}
+
+test "keypad codes exclude function media and jis main keys" {
+    // F17, volume up/down, mute, F18/F19/F20, JIS Yen and Underscore.
+    let excluded: [u16; 9] = [0x40, 0x48, 0x49, 0x4a, 0x4f, 0x50, 0x5a, 0x5d, 0x5e]
+    for key_code in excluded {
+        assert !KeyboardLayout.is_keypad_key_code(key_code)
+    }
+    assert KeyboardLayout.is_keypad_key_code(0x5f) // JIS KeypadComma
+}
+
+test "option only characters are the ones no other key types" {
+    let german = sample_keyboard_german()
+    assert sample_keyboard_is_char(german.option_only_character(37, .Base), '@')
+    assert sample_keyboard_is_char(german.option_only_character(23, .Base), '[')
+    assert sample_keyboard_is_char(german.option_only_character(26, .Base), '|')
+    assert sample_keyboard_is_char(german.option_only_character(26, .Shifted), '\\')
+    assert sample_keyboard_is_char(german.option_only_character(42, .Base), 0x2018)
+    // The # key types # without Option.
+    assert german.option_only_character(20, .Shifted).is_none()
+    assert german.option_only_character(37, .Shifted).is_none()
+    // No Option layer recorded: nothing to leave alone.
+    let primary: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_output(37, 'l')]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let bare = sample_keyboard_layout(primary, empty)
+    assert bare.option_only_character(37, .Base).is_none()
+}
+
+test "option types ascii punctuation detects layouts needing option for punctuation" {
+    assert sample_keyboard_german().option_types_ascii_punctuation()
+
+    // French AZERTY types `|` only on Option+Shift+L, while `@` has its own key.
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    let french_primary: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_output(37, 'l'),
+        sample_keyboard_output(10, '@'),
+    ]
+    let french_option: [KeyboardLayout.KeyOutput; 2] = [
+        sample_keyboard_shifted(37, '|'),
+        sample_keyboard_output(42, '@'),
+    ]
+    let french = sample_keyboard_layout(french_primary, empty).with_option_layer(french_option)
+    assert french.option_types_ascii_punctuation()
+
+    // US English produces all ASCII punctuation without Option.
+    let us_primary: [KeyboardLayout.KeyOutput; 8] = [
+        sample_keyboard_shifted(19, '@'),
+        sample_keyboard_output(33, '['),
+        sample_keyboard_shifted(33, '{'),
+        sample_keyboard_output(30, ']'),
+        sample_keyboard_shifted(30, '}'),
+        sample_keyboard_output(42, '\\'),
+        sample_keyboard_shifted(42, '|'),
+        sample_keyboard_shifted(50, '~'),
+    ]
+    let us_option: [KeyboardLayout.KeyOutput; 3] = [
+        sample_keyboard_output(37, 0x00ac), // not sign
+        sample_keyboard_output(23, 0x221e), // infinity
+        sample_keyboard_dead(45, '~'),
+    ]
+    let us = sample_keyboard_layout(us_primary, empty).with_option_layer(us_option)
+    assert !us.option_types_ascii_punctuation()
+}
+
+test "the option layer never resolves a shortcut key" {
+    // `@` is typed only with Option on German QWERTZ; a binding on `@` still needs a key that
+    // types it plainly or shifted.
+    let at = std.text.Char('@')
+    assert (try sample_keyboard_german().resolve(.Character(at))) == .Err(.MissingCharacter(at))
+}
+
+test "fingerprint changes with any input source identity" {
+    let a = sample_keyboard_fingerprint("a")
+    let b = sample_keyboard_fingerprint("b")
+    assert a == sample_keyboard_fingerprint("a")
+    assert a != b
+    let changed_bytes = sample_keyboard_fingerprint("a")
+    changed_bytes.primary_layout_hash += 1
+    assert a != changed_bytes
+}

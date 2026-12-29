@@ -1,0 +1,85 @@
+namespace spaceman
+
+test "default model is empty, valid, and starts next_slot_id at 1" {
+    let model = Model.default()
+    assert model.workspace.slots.is_empty()
+    assert model.continuity.is_empty()
+    assert model.next_slot_id == 1
+    model.validate()?
+}
+
+test "model validation rejects duplicate slot IDs" {
+    let app = AppInstanceId.new(10, 100)
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                Slot.bound(SlotId.new(1), PhysicalWindowId.new(app, 101)),
+                Slot.bound(SlotId.new(1), PhysicalWindowId.new(app, 102)),
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 2
+    }
+    let result = try model.validate()
+    assert result.err() == .Some(.DuplicateSlot(SlotId.new(1)))
+    assert Model.Error.DuplicateSlot(SlotId.new(1)).to_str() == "duplicate slot ID 1"
+}
+
+test "model validation rejects a window owned by two slots" {
+    let app = AppInstanceId.new(10, 100)
+    let win = PhysicalWindowId.new(app, 101)
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                Slot.bound(SlotId.new(1), win),
+                Slot {
+                    id: SlotId.new(2)
+                    binding: .Unresolved { previous: win, candidates: [], since: 3 }
+                },
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 3
+    }
+    let result = try model.validate()
+    assert result.err() == .Some(.DuplicateWindow(101))
+    assert Model.Error.DuplicateWindow(101).to_str() == "window 101 is owned more than once"
+}
+
+test "model validation rejects cross-application unresolved candidates" {
+    let app_a = AppInstanceId.new(10, 100)
+    let app_b = AppInstanceId.new(20, 200)
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                Slot {
+                    id: SlotId.new(4)
+                    binding: .Unresolved {
+                        previous: PhysicalWindowId.new(app_a, 1)
+                        candidates: [PhysicalWindowId.new(app_b, 2)]
+                        since: 1
+                    }
+                },
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 5
+    }
+    let result = try model.validate()
+    assert result.err() == .Some(.CrossAppCandidates(SlotId.new(4)))
+    assert Model.Error.CrossAppCandidates(SlotId.new(4)).to_str() == "slot 4 has cross-application candidates"
+}
+
+test "model validation requires next_slot_id to exceed every slot ID" {
+    let app = AppInstanceId.new(10, 100)
+    let model = Model {
+        workspace: Workspace {
+            slots: [Slot.bound(SlotId.new(3), PhysicalWindowId.new(app, 101))]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 3
+    }
+    let result = try model.validate()
+    assert result.err() == .Some(.NextSlotIdTooSmall)
+    assert Model.Error.NextSlotIdTooSmall.to_str() == "next_slot_id does not exceed every existing slot ID"
+}

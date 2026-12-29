@@ -1,0 +1,106 @@
+/// Cross-workspace MRU focus recording, reconciliation, and `switch_target_window` resolution
+/// (ported from `src/app/switcher.rs`; the Desk Switcher UI itself is deferred).
+namespace spaceman.runtime
+
+/// `window` took focus the runtime accepts (a report nothing holds back, or a focus Spaceman gave
+/// it): it leads the history. Unmanaged windows and hidden Scratchpad windows are not in it.
+priv fn note_mru_focus(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) {
+    if focus_mru_entry_for(runtime, window) is .Some(entry) {
+        let _ = runtime.focus.mru.touch(entry)
+    }
+}
+
+/// What `window` is now: a tile's slot or a float, or nothing.
+priv fn focus_mru_entry_for(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.WindowMru.Entry> {
+    if runtime.workspaces.workspace_of(window) is .Some(workspace) {
+        let slots = runtime.workspaces.engine(workspace).slots()
+        for slot in slots {
+            if slot.identity_window() == window {
+                return .Some(spaceman.WindowMru.Entry {
+                    identity: .Tile { workspace, slot: slot.id }
+                    workspace
+                    window
+                })
+            }
+        }
+        return .None
+    }
+    let .Some(workspace) = runtime.workspaces.floating_workspace_of(window) else {
+        return .None
+    }
+    .Some(spaceman.WindowMru.Entry {
+        identity: .Float(window)
+        workspace
+        window
+    })
+}
+
+/// Brings the history up to the model: a slot keeps its place across a native-tab replacement, a
+/// window that moved or floated keeps its place under its new identity, and closed, retired, and
+/// hidden Scratchpad windows leave.
+priv fn reconcile_mru(mut runtime: WorkspaceRuntime) {
+    let mru = std.mem.take(mut runtime.focus.mru)
+    let _ = mru.retain_resolved { entry => focus_mru_resolve_entry(runtime, entry) }
+    runtime.focus.mru = move mru
+}
+
+priv fn focus_mru_resolve_entry(
+    runtime: WorkspaceRuntime,
+    entry: spaceman.WindowMru.Entry,
+) -> Option<spaceman.WindowMru.Entry> {
+    match entry.identity {
+        .Tile { workspace, slot } => {
+            if runtime.workspaces.engine(workspace).model().slot(slot) is .Some(found) {
+                let window = match found.bound_window() {
+                    .Some(bound) => bound
+                    .None => entry.window
+                }
+                return .Some(spaceman.WindowMru.Entry {
+                    identity: entry.identity
+                    workspace: entry.workspace
+                    window
+                })
+            }
+        }
+        .Float(window) => {
+            if runtime.workspaces.floating_workspace_of(window) is .Some(workspace) {
+                return .Some(spaceman.WindowMru.Entry {
+                    identity: entry.identity
+                    workspace
+                    window: entry.window
+                })
+            }
+        }
+    }
+    focus_mru_entry_for(runtime, entry.window)
+}
+
+/// The window `target` names on `workspace`, if it is there.
+priv fn switch_target_window(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.SwitchWindowTarget,
+) -> Option<spaceman.PhysicalWindowId> {
+    match target {
+        .Slot(slot) => {
+            let .Some(found) = runtime.workspaces.engine(workspace).model().slot(slot) else {
+                return .None
+            }
+            found.bound_window()
+        }
+        .Window(window_id) => {
+            for window in runtime.workspaces.windows(workspace) {
+                if window.window_id == window_id {
+                    return .Some(window)
+                }
+            }
+            .None
+        }
+    }
+}

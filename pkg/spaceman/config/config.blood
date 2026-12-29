@@ -1,0 +1,1232 @@
+/// Strict TOML configuration parser, validator, and in-memory window rule matcher.
+///
+/// Zero capabilities and zero file I/O: filesystem loading, paths, locking, and atomic writes
+/// live in `spaceman.store`.
+namespace spaceman.config
+
+/// TOML specification version matching the oracle's `toml = "1"` (TOML 1.1).
+pub const TOML_SPEC: toml.Spec = .V1_1
+
+/// Category of a `config.toml` parse, validation, or edit failure.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Parse,
+    Invalid,
+    Edit,
+}
+
+/// Why a `config.toml` document, edit, or bundle identifier was rejected.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub line: Option<u64> = .None
+    pub column: Option<u64> = .None
+    pub message: str
+}
+
+pub fn Error.to_str(error: Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Parses `source` with the shared `TOML_SPEC`, mapping syntax errors into `Error`.
+pub fn parse_toml(source: str) -> toml.Value fails { Error } {
+    try {
+        toml.parse_with(source, TOML_SPEC)?
+    } catch {
+        toml.Error { line, col, msg, .. } =>
+            fail Error {
+                kind: .Parse
+                line: .Some(line)
+                column: .Some(col)
+                message: "TOML parse error at line $line, column $col: $msg"
+            }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct AppSettings {
+    priv hud: bool = true
+    priv hud_style: spaceman.HudStyle = .Icons
+    priv hud_position: spaceman.HudPosition = .Bottom
+    priv layout: spaceman.LayoutMode = .Dwindle
+    priv update_channel: spaceman.UpdateChannel = .Stable
+    priv mouse_follows_focus: spaceman.MouseFollowsFocus = .Off
+    priv trackpad_swipe: bool = true
+    priv trackpad_swipe_fingers: spaceman.Fingers = .Three
+    priv trackpad_swipe_threshold: spaceman.Swipe.Threshold
+    priv trackpad_swipe_suppress_scroll: bool = true
+    priv menu_bar_icon: spaceman.MenuBarIcon = .Full
+    priv pause_on_builtin_display: bool = false
+    priv per_display_workspaces: bool = false
+    priv float_new_windows: bool = false
+    priv spacing: spaceman.Spacing = spaceman.Spacing {}
+}
+
+priv fn AppSettings.default() -> AppSettings {
+    AppSettings {
+        trackpad_swipe_threshold: spaceman.Swipe.Threshold.default()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct WorkspaceLaunchSpan {
+    priv workspace: spaceman.WorkspaceId
+    priv start: u64
+    priv end: u64
+}
+
+/// Validated Spaceman configuration (`config.toml` schema version 1).
+@derive(Eq, Show)
+pub struct Config {
+    priv settings: AppSettings
+    priv labs: spaceman.LabsConfig
+    priv rules: Vec<WindowRule>
+    priv workspace_monitors: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)>
+    priv workspace_launches: Vec<WorkspaceLaunchSpan>
+    priv launch_bundles: Vec<str>
+    priv workspace_order: Vec<spaceman.WorkspaceId>
+    priv shortcuts: spaceman.Shortcuts
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        settings: AppSettings.default()
+        labs: spaceman.LabsConfig {}
+        rules: []
+        workspace_monitors: []
+        workspace_launches: []
+        launch_bundles: []
+        workspace_order: []
+        shortcuts: spaceman.Shortcuts.default()
+    }
+}
+
+impl std.Default for Config {
+    fn default() -> Config { Config.default() }
+}
+
+@derive(Eq, Show)
+priv struct WindowRule {
+    priv matcher: WindowMatcher
+    priv action: spaceman.WindowDisposition
+    /// `windows = "all"`: a `route` rule that routes every new window of its app.
+    priv every_window: bool
+}
+
+/// User-authored rule matchers (never observed window titles).
+@derive(Eq, Show)
+priv struct WindowMatcher {
+    priv bundle_id: Option<str>
+    priv title: Option<str>
+    /// Lowercased; matched case-insensitively against the live title, in memory only.
+    priv title_contains: Option<str>
+}
+
+@derive(Copy, Eq)
+priv enum LegacySwipeFingers {
+    Three
+    Four
+}
+
+priv struct RawConfig {
+    priv version: u32
+    priv settings: RawSettings
+    priv labs: LabsDocument
+    priv rules: Vec<RawWindowRule>
+    priv workspaces: Vec<RawWorkspace>
+    priv shortcuts: spaceman.Shortcuts.Raw
+}
+
+priv struct RawSettings {
+    priv hud: bool = true
+    priv hud_style: spaceman.HudStyle = .Icons
+    priv hud_position: spaceman.HudPosition = .Bottom
+    priv layout: spaceman.LayoutMode = .Dwindle
+    priv update_channel: spaceman.UpdateChannel = .Stable
+    priv mouse_follows_focus: spaceman.MouseFollowsFocus = .Off
+    priv trackpad_swipe: bool = true
+    priv trackpad_swipe_fingers: Option<i64> = .None
+    priv trackpad_swipe_threshold: Option<i64> = .None
+    priv trackpad_swipe_suppress_scroll: bool = true
+    priv menu_bar_icon: spaceman.MenuBarIcon = .Full
+    priv pause_on_builtin_display: bool = false
+    priv per_display_workspaces: bool = false
+    priv float_new_windows: bool = false
+    priv single_window_max_width: i64 = 0
+    priv single_window_max_height: i64 = 0
+    priv workspace_order: Vec<spaceman.WorkspaceId> = []
+    priv gaps: RawGaps = RawGaps {}
+}
+
+/// `[settings.gaps]`, read wide so out-of-range values get a clear message.
+/// Intentionally not `Copy`: six `Option<i64>` fields exceed 64 bytes.
+priv struct RawGaps {
+    priv inner: Option<i64> = .None
+    priv outer: Option<i64> = .None
+    priv top: Option<i64> = .None
+    priv bottom: Option<i64> = .None
+    priv left: Option<i64> = .None
+    priv right: Option<i64> = .None
+}
+
+priv struct RawWindowRule {
+    priv bundle_id: Option<str> = .None
+    priv title: Option<str> = .None
+    priv title_contains: Option<str> = .None
+    priv action: str
+    priv workspace: Option<spaceman.WorkspaceId> = .None
+    priv windows: Option<spaceman.RouteWindows> = .None
+}
+
+priv struct RawWorkspace {
+    priv workspace: spaceman.WorkspaceId
+    priv monitor: Option<str> = .None
+    priv launch: Option<WorkspaceLaunch> = .None
+}
+
+priv fn config_toml_kind(value: toml.Value) -> str {
+    match value {
+        .Str(_) => "string"
+        .Int(_) => "integer"
+        .Float(_) => "floating point"
+        .Bool(_) => "boolean"
+        .DateTime => "datetime"
+        .Array(_) => "array"
+        .Table(_) => "table"
+    }
+}
+
+priv fn decode_toml_bool(value: toml.Value, field: str) -> bool fails { Error } {
+    match value {
+        .Bool(v) => v
+        _ => {
+            let kind = config_toml_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a boolean, got $kind" }
+        }
+    }
+}
+
+priv fn decode_toml_i64(value: toml.Value, field: str) -> i64 fails { Error } {
+    match value {
+        .Int(v) => v
+        _ => {
+            let kind = config_toml_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected an integer, got $kind" }
+        }
+    }
+}
+
+priv fn decode_toml_u32(value: toml.Value, field: str) -> u32 fails { Error } {
+    let raw = decode_toml_i64(value, field)?
+    if raw < 0 || raw > std.u32.MAX.to_i64() {
+        fail Error { kind: .Invalid, message: "invalid value for `$field`: integer $raw out of range for u32" }
+    }
+    raw.to_u32()
+}
+
+priv fn decode_toml_str(value: toml.Value, field: str) -> str fails { Error } {
+    match value {
+        .Str(v) => v.clone()
+        _ => {
+            let kind = config_toml_kind(value)
+            fail Error { kind: .Invalid, message: "invalid type for `$field`: expected a string, got $kind" }
+        }
+    }
+}
+
+priv fn decode_toml_choice<T>(
+    value: toml.Value,
+    field: str,
+    expected: str,
+    parse: str -> Option<T>,
+) -> T fails { Error } {
+    let text = decode_toml_str(value, field)?
+    match parse(text) {
+        .Some(parsed) => parsed
+        .None => fail Error {
+            kind: .Invalid
+            message: "unknown variant `$text` for `$field`, expected $expected"
+        }
+    }
+}
+
+priv fn decode_toml_workspace_id(
+    value: toml.Value,
+    field: str,
+) -> spaceman.WorkspaceId fails { Error } {
+    match value {
+        .Int(raw) => {
+            if raw < 0 || raw > std.u8.MAX.to_i64() {
+                fail Error {
+                    kind: .Invalid
+                    message: "workspace must be 1 through 10 or A through Z, got $raw"
+                }
+            }
+            match try spaceman.WorkspaceId.new(raw.to_u8()) {
+                .Ok(id) => id
+                .Err(error) => fail Error { kind: .Invalid, message: error.to_str() }
+            }
+        }
+        .Str(text) => match try spaceman.WorkspaceId.parse(text) {
+            .Ok(id) => id
+            .Err(error) => fail Error { kind: .Invalid, message: error.to_str() }
+        }
+        _ => {
+            let kind = config_toml_kind(value)
+            fail Error {
+                kind: .Invalid
+                message: "invalid type for `$field`: expected a workspace number (1-10) or letter (A-Z), got $kind"
+            }
+        }
+    }
+}
+
+priv fn RawGaps.from_toml(value: toml.Value) -> RawGaps fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `settings.gaps`: expected a table, got $kind" }
+    }
+    let gaps = RawGaps {}
+    for entry in entries {
+        let key = entry.key
+        if key == "inner" {
+            gaps.inner = .Some(decode_toml_i64(entry.value, "settings.gaps.inner")?)
+        } else if key == "outer" {
+            gaps.outer = .Some(decode_toml_i64(entry.value, "settings.gaps.outer")?)
+        } else if key == "top" {
+            gaps.top = .Some(decode_toml_i64(entry.value, "settings.gaps.top")?)
+        } else if key == "bottom" {
+            gaps.bottom = .Some(decode_toml_i64(entry.value, "settings.gaps.bottom")?)
+        } else if key == "left" {
+            gaps.left = .Some(decode_toml_i64(entry.value, "settings.gaps.left")?)
+        } else if key == "right" {
+            gaps.right = .Some(decode_toml_i64(entry.value, "settings.gaps.right")?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `inner`, `outer`, `top`, `bottom`, `left`, `right`" }
+        }
+    }
+    gaps
+}
+
+priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `settings`: expected a table, got $kind" }
+    }
+    let settings = RawSettings {}
+    for entry in entries {
+        let key = entry.key
+        if key == "hud" {
+            settings.hud = decode_toml_bool(entry.value, "settings.hud")?
+        } else if key == "hud_style" {
+            settings.hud_style = decode_toml_choice(
+                entry.value,
+                "settings.hud_style",
+                "`layouts` or `icons`",
+                { text => spaceman.HudStyle.parse(text) },
+            )?
+        } else if key == "hud_position" {
+            settings.hud_position = decode_toml_choice(
+                entry.value,
+                "settings.hud_position",
+                "`bottom` or `top`",
+                { text => spaceman.HudPosition.parse(text) },
+            )?
+        } else if key == "layout" {
+            settings.layout = decode_toml_choice(
+                entry.value,
+                "settings.layout",
+                "`dwindle` or `columns`",
+                { text => spaceman.LayoutMode.parse(text) },
+            )?
+        } else if key == "update_channel" {
+            settings.update_channel = decode_toml_choice(
+                entry.value,
+                "settings.update_channel",
+                "`stable` or `dev`",
+                { text => spaceman.UpdateChannel.parse(text) },
+            )?
+        } else if key == "mouse_follows_focus" {
+            settings.mouse_follows_focus = decode_toml_choice(
+                entry.value,
+                "settings.mouse_follows_focus",
+                "one of `off`, `display`, `window`",
+                { text => spaceman.MouseFollowsFocus.parse(text) },
+            )?
+        } else if key == "trackpad_swipe" {
+            settings.trackpad_swipe = decode_toml_bool(entry.value, "settings.trackpad_swipe")?
+        } else if key == "trackpad_swipe_fingers" {
+            settings.trackpad_swipe_fingers =
+                .Some(decode_toml_i64(entry.value, "settings.trackpad_swipe_fingers")?)
+        } else if key == "trackpad_swipe_threshold" {
+            settings.trackpad_swipe_threshold =
+                .Some(decode_toml_i64(entry.value, "settings.trackpad_swipe_threshold")?)
+        } else if key == "trackpad_swipe_suppress_scroll" {
+            settings.trackpad_swipe_suppress_scroll =
+                decode_toml_bool(entry.value, "settings.trackpad_swipe_suppress_scroll")?
+        } else if key == "menu_bar_icon" {
+            settings.menu_bar_icon = decode_toml_choice(
+                entry.value,
+                "settings.menu_bar_icon",
+                "one of `full`, `compact`, `off`",
+                { text => spaceman.MenuBarIcon.parse(text) },
+            )?
+        } else if key == "pause_on_builtin_display" {
+            settings.pause_on_builtin_display =
+                decode_toml_bool(entry.value, "settings.pause_on_builtin_display")?
+        } else if key == "per_display_workspaces" {
+            settings.per_display_workspaces =
+                decode_toml_bool(entry.value, "settings.per_display_workspaces")?
+        } else if key == "float_new_windows" {
+            settings.float_new_windows =
+                decode_toml_bool(entry.value, "settings.float_new_windows")?
+        } else if key == "single_window_max_width" {
+            settings.single_window_max_width =
+                decode_toml_i64(entry.value, "settings.single_window_max_width")?
+        } else if key == "single_window_max_height" {
+            settings.single_window_max_height =
+                decode_toml_i64(entry.value, "settings.single_window_max_height")?
+        } else if key == "workspace_order" {
+            let .Array(items) = entry.value else {
+                let kind = config_toml_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `settings.workspace_order`: expected an array, got $kind"
+                }
+            }
+            let order = Vec.with_capacity<spaceman.WorkspaceId>(items.len())
+            for item in items {
+                order.push(decode_toml_workspace_id(item, "settings.workspace_order")?)
+            }
+            settings.workspace_order = move order
+        } else if key == "gaps" {
+            settings.gaps = RawGaps.from_toml(entry.value)?
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`" }
+        }
+    }
+    settings
+}
+
+priv fn RawSettings.spacing(raw: RawSettings) -> spaceman.Spacing fails { Error } {
+    let outer: Option<i32> = match raw.gaps.outer {
+        .Some(value) => try {
+            .Some(spaceman.Spacing.check_outer(value)?)
+        } catch {
+            spaceman.Spacing.Error { message } => fail Error { kind: .Invalid, message }
+        }
+        .None => .None
+    }
+    let spacing = spaceman.Spacing {}
+    let pairs: [(spaceman.Spacing.Key, Option<i64>); 7] = [
+        (.Inner, raw.gaps.inner),
+        (.Top, raw.gaps.top),
+        (.Bottom, raw.gaps.bottom),
+        (.Left, raw.gaps.left),
+        (.Right, raw.gaps.right),
+        (.SingleWindowMaxWidth, .Some(raw.single_window_max_width)),
+        (.SingleWindowMaxHeight, .Some(raw.single_window_max_height)),
+    ]
+    for (key, maybe_value) in pairs {
+        let resolved = match maybe_value {
+            .Some(value) => try {
+                key.check(value)?
+            } catch {
+                spaceman.Spacing.Error { message } => fail Error { kind: .Invalid, message }
+            }
+            .None => key.fallback(outer)
+        }
+        key.set(mut spacing, resolved)
+    }
+    spacing
+}
+
+priv fn RawSettings.swipe_fingers(
+    raw: RawSettings,
+    legacy: LegacySwipeFingers,
+) -> spaceman.Fingers fails { Error } {
+    match raw.trackpad_swipe_fingers {
+        .Some(value) => try {
+            spaceman.Fingers.check(value)?
+        } catch {
+            spaceman.Swipe.Error { message } => fail Error { kind: .Invalid, message }
+        }
+        .None => match legacy {
+            .Four => .Four
+            .Three => .Three
+        }
+    }
+}
+
+priv fn RawSettings.swipe_threshold(raw: RawSettings) -> spaceman.Swipe.Threshold fails { Error } {
+    match raw.trackpad_swipe_threshold {
+        .Some(value) => try {
+            spaceman.Swipe.Threshold.check(value)?
+        } catch {
+            spaceman.Swipe.Error { message } => fail Error { kind: .Invalid, message }
+        }
+        .None => spaceman.Swipe.Threshold.default()
+    }
+}
+
+priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `rules` entry: expected a table, got $kind" }
+    }
+    let bundle_id: Option<str> = .None
+    let title: Option<str> = .None
+    let title_contains: Option<str> = .None
+    let action: Option<str> = .None
+    let workspace: Option<spaceman.WorkspaceId> = .None
+    let windows: Option<spaceman.RouteWindows> = .None
+    for entry in entries {
+        let key = entry.key
+        if key == "bundle_id" {
+            bundle_id = .Some(decode_toml_str(entry.value, "rules.bundle_id")?)
+        } else if key == "title" {
+            title = .Some(decode_toml_str(entry.value, "rules.title")?)
+        } else if key == "title_contains" {
+            title_contains = .Some(decode_toml_str(entry.value, "rules.title_contains")?)
+        } else if key == "action" {
+            action = .Some(decode_toml_str(entry.value, "rules.action")?)
+        } else if key == "workspace" {
+            workspace = .Some(decode_toml_workspace_id(entry.value, "rules.workspace")?)
+        } else if key == "windows" {
+            windows = .Some(decode_toml_choice(
+                entry.value,
+                "rules.windows",
+                "`first` or `all`",
+                { text => spaceman.RouteWindows.parse(text) },
+            )?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key` in rules" }
+        }
+    }
+    let .Some(action_value) = move action else {
+        fail Error { kind: .Invalid, message: "missing field `action` in rules" }
+    }
+    RawWindowRule {
+        bundle_id: move bundle_id
+        title: move title
+        title_contains: move title_contains
+        action: move action_value
+        workspace
+        windows
+    }
+}
+
+priv fn RawWorkspace.from_toml(value: toml.Value) -> RawWorkspace fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `workspaces` entry: expected a table, got $kind" }
+    }
+    let workspace: Option<spaceman.WorkspaceId> = .None
+    let monitor: Option<str> = .None
+    let launch: Option<WorkspaceLaunch> = .None
+    for entry in entries {
+        let key = entry.key
+        if key == "workspace" {
+            workspace = .Some(decode_toml_workspace_id(entry.value, "workspaces.workspace")?)
+        } else if key == "monitor" {
+            monitor = .Some(decode_toml_str(entry.value, "workspaces.monitor")?)
+        } else if key == "launch" {
+            launch = .Some(WorkspaceLaunch.from_toml(entry.value)?)
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `workspace`, `monitor`, `launch`" }
+        }
+    }
+    let .Some(id) = workspace else {
+        fail Error { kind: .Invalid, message: "missing field `workspace` in workspaces" }
+    }
+    RawWorkspace {
+        workspace: id
+        monitor: move monitor
+        launch: move launch
+    }
+}
+
+priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `shortcuts`: expected a table, got $kind" }
+    }
+    let raw = spaceman.Shortcuts.Raw.default()
+    for entry in entries {
+        let key = entry.key
+        if key == "defaults" {
+            raw.defaults = decode_toml_bool(entry.value, "shortcuts.defaults")?
+        } else if key == "modifier" {
+            raw.modifier = .Some(decode_toml_str(entry.value, "shortcuts.modifier")?)
+        } else if key == "option_click_keep_visible" {
+            raw.option_click_keep_visible =
+                decode_toml_bool(entry.value, "shortcuts.option_click_keep_visible")?
+        } else if key == "bindings" {
+            let .Table(binding_entries) = entry.value else {
+                let kind = config_toml_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `shortcuts.bindings`: expected a table, got $kind"
+                }
+            }
+            for binding in binding_entries {
+                let chord = binding.key
+                let command = decode_toml_str(binding.value, "shortcuts.bindings.$chord")?
+                raw.bindings.insert(chord.clone(), move command)
+            }
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `defaults`, `modifier`, `option_click_keep_visible`, `bindings`" }
+        }
+    }
+    raw
+}
+
+priv fn RawConfig.from_toml(value: toml.Value) -> RawConfig fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for config root: expected a table, got $kind" }
+    }
+    let version: Option<u32> = .None
+    let settings = RawSettings {}
+    let labs = LabsDocument {}
+    let rules: Vec<RawWindowRule> = []
+    let workspaces: Vec<RawWorkspace> = []
+    let shortcuts = spaceman.Shortcuts.Raw.default()
+    for entry in entries {
+        let key = entry.key
+        if key == "version" {
+            version = .Some(decode_toml_u32(entry.value, "version")?)
+        } else if key == "settings" {
+            settings = RawSettings.from_toml(entry.value)?
+        } else if key == "labs" {
+            labs = LabsDocument.from_toml(entry.value)?
+        } else if key == "rules" {
+            let .Array(items) = entry.value else {
+                let kind = config_toml_kind(entry.value)
+                fail Error { kind: .Invalid, message: "invalid type for `rules`: expected an array, got $kind" }
+            }
+            let decoded = Vec.with_capacity<RawWindowRule>(items.len())
+            for item in items {
+                decoded.push(RawWindowRule.from_toml(item)?)
+            }
+            rules = move decoded
+        } else if key == "workspaces" {
+            let .Array(items) = entry.value else {
+                let kind = config_toml_kind(entry.value)
+                fail Error {
+                    kind: .Invalid
+                    message: "invalid type for `workspaces`: expected an array, got $kind"
+                }
+            }
+            let decoded = Vec.with_capacity<RawWorkspace>(items.len())
+            for item in items {
+                decoded.push(RawWorkspace.from_toml(item)?)
+            }
+            workspaces = move decoded
+        } else if key == "shortcuts" {
+            shortcuts = decode_toml_shortcuts(entry.value)?
+        } else {
+            fail Error {
+                kind: .Invalid
+                message: "unknown field `$key`, expected one of `version`, `settings`, `labs`, `rules`, `workspaces`, `shortcuts`"
+            }
+        }
+    }
+    let .Some(parsed_version) = version else {
+        fail Error { kind: .Invalid, message: "missing field `version`" }
+    }
+    RawConfig {
+        version: parsed_version
+        settings: move settings
+        labs
+        rules: move rules
+        workspaces: move workspaces
+        shortcuts: move shortcuts
+    }
+}
+
+/// Checks that `bundle_id` is a safe reverse-DNS macOS bundle identifier.
+///
+/// One trailing `/` is tolerated because macOS accepts it and shipping apps report it
+/// (PrusaSlicer is `com.prusa3d.slic3r/`, #979).
+pub fn validate_bundle_id(bundle_id: str) fails { Error } {
+    if spaceman.trimmed_unicode(bundle_id).is_empty() {
+        fail Error { kind: .Invalid, message: "cannot be empty" }
+    }
+    let total_len = bundle_id.len()
+    let core_len = if bundle_id.byte(total_len - 1) == '/' { total_len - 1 } else { total_len }
+    let valid = false
+    if total_len <= 255 && core_len > 0 && std.text.is_ascii_alnum(bundle_id.byte(0)) {
+        let saw_dot = false
+        let seg_len: u64 = 0
+        for index in 0..core_len {
+            let byte = bundle_id.byte(index)
+            if byte == '.' {
+                if seg_len == 0 {
+                    break
+                }
+                saw_dot = true
+                seg_len = 0
+            } else if std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' {
+                seg_len += 1
+            } else {
+                break
+            }
+        } else {
+            valid = saw_dot && seg_len > 0
+        }
+    }
+    if !valid {
+        let quoted = spaceman.format_debug_str(bundle_id)
+        fail Error {
+            kind: .Invalid
+            message: "must be a valid bundle identifier (for example \"com.apple.mail\"), got $quoted"
+        }
+    }
+}
+
+priv fn validate_rule_action(
+    action: str,
+    workspace: Option<spaceman.WorkspaceId>,
+) -> spaceman.WindowDisposition fails { Error } {
+    if action == "float" {
+        if workspace.is_some() { fail Error { kind: .Invalid, message: "float rule cannot specify workspace" } }
+        .Floating
+    } else if action == "pin" {
+        if workspace.is_some() { fail Error { kind: .Invalid, message: "pin rule cannot specify workspace" } }
+        .Pinned
+    } else if action == "ignore" {
+        if workspace.is_some() { fail Error { kind: .Invalid, message: "ignore rule cannot specify workspace" } }
+        .Ignored
+    } else if action == "tile" {
+        if workspace.is_some() { fail Error { kind: .Invalid, message: "tile rule cannot specify workspace" } }
+        .Tiled
+    } else if action == "route" {
+        match workspace {
+            .Some(target) => .Route(target)
+            .None => fail Error { kind: .Invalid, message: "route rule requires workspace" }
+        }
+    } else {
+        let quoted = spaceman.format_debug_str(action)
+        fail Error { kind: .Invalid, message: "unknown window rule action $quoted" }
+    }
+}
+
+/// Strictly parses and validates a `config.toml` document.
+pub fn Config.parse(source: str) -> Config fails { Error } {
+    let document = parse_toml(source)?
+    let raw = RawConfig.from_toml(document)?
+    if raw.version != 1 {
+        let version = raw.version
+        fail Error { kind: .Invalid, message: "unsupported config version $version; expected 1" }
+    }
+    let rules = Vec.with_capacity<WindowRule>(raw.rules.len())
+    for rule in move raw.rules {
+        if rule.bundle_id.is_none() && rule.title.is_none() && rule.title_contains.is_none() {
+            fail Error { kind: .Invalid, message: "window rule must contain at least one matcher" }
+        }
+        if rule.bundle_id is .Some(bundle_id) {
+            try {
+                validate_bundle_id(bundle_id)?
+            } catch {
+                Error { message, .. } => fail Error { kind: .Invalid, message: "window rule bundle_id $message" }
+            }
+        }
+        if rule.title is .Some(title) {
+            if title.is_empty() {
+                fail Error { kind: .Invalid, message: "title cannot be empty" }
+            }
+        }
+        if rule.title_contains is .Some(needle) {
+            if needle.is_empty() {
+                fail Error { kind: .Invalid, message: "title_contains cannot be empty" }
+            }
+        }
+        let action = validate_rule_action(rule.action, rule.workspace)?
+        if rule.windows.is_some() && !(action is .Route(_)) {
+            let action_name = rule.action
+            fail Error { kind: .Invalid, message: "$action_name rule cannot specify windows" }
+        }
+        let lowered_contains: Option<str> = match rule.title_contains {
+            .Some(needle) => .Some(spaceman.lowercased_unicode(needle))
+            .None => .None
+        }
+        rules.push(WindowRule {
+            matcher: WindowMatcher {
+                bundle_id: move rule.bundle_id
+                title: move rule.title
+                title_contains: move lowered_contains
+            }
+            action
+            every_window: rule.windows == .Some(.All)
+        })
+    }
+    let seen_workspaces = std.BTreeSet.new<spaceman.WorkspaceId>()
+    let workspace_monitors =
+        Vec.with_capacity<(spaceman.WorkspaceId, spaceman.DisplaySelector)>(raw.workspaces.len())
+    let workspace_launches: Vec<WorkspaceLaunchSpan> = []
+    let launch_bundles: Vec<str> = []
+    for workspace in move raw.workspaces {
+        let id = workspace.workspace
+        if !seen_workspaces.insert(id) {
+            fail Error { kind: .Invalid, message: "workspace $id is configured more than once" }
+        }
+        if workspace.monitor.is_none() && workspace.launch.is_none() {
+            fail Error { kind: .Invalid, message: "workspace $id must specify monitor or launch" }
+        }
+        if workspace.monitor is .Some(monitor) {
+            if spaceman.trimmed_unicode(monitor).is_empty() {
+                fail Error { kind: .Invalid, message: "workspace $id monitor cannot be empty" }
+            }
+            workspace_monitors.push((id, spaceman.DisplaySelector.parse(monitor)))
+        }
+        if move workspace.launch is .Some(launch) {
+            launch.validate(id)?
+            let start = launch_bundles.len()
+            let bundles = launch.into_vec()
+            for bundle_id in move bundles {
+                launch_bundles.push(move bundle_id)
+            }
+            workspace_launches.push(WorkspaceLaunchSpan {
+                workspace: id
+                start
+                end: launch_bundles.len()
+            })
+        }
+    }
+    for index in 0..raw.settings.workspace_order.len() {
+        let workspace = raw.settings.workspace_order[index]
+        for earlier in 0..index {
+            if raw.settings.workspace_order[earlier] == workspace {
+                fail Error {
+                    kind: .Invalid
+                    message: "workspace $workspace appears more than once in settings.workspace_order"
+                }
+            }
+        }
+    }
+    let shortcuts = try {
+        raw.shortcuts.parse()?
+    } catch {
+        spaceman.Shortcuts.Error { message } => fail Error { kind: .Invalid, message }
+    }
+    let labs = raw.labs.to_config()
+    shortcuts.scratchpad = labs.scratchpad
+    let legacy_fingers: LegacySwipeFingers = if raw.labs.retired("four_finger_swipe") == .Some(true) {
+        .Four
+    } else {
+        .Three
+    }
+    let swipe_fingers = raw.settings.swipe_fingers(legacy_fingers)?
+    let swipe_threshold = raw.settings.swipe_threshold()?
+    let spacing = raw.settings.spacing()?
+    Config {
+        settings: AppSettings {
+            hud: raw.settings.hud
+            hud_style: raw.settings.hud_style
+            hud_position: raw.settings.hud_position
+            layout: raw.settings.layout
+            update_channel: raw.settings.update_channel
+            mouse_follows_focus: raw.settings.mouse_follows_focus
+            trackpad_swipe: raw.settings.trackpad_swipe
+            trackpad_swipe_fingers: swipe_fingers
+            trackpad_swipe_threshold: swipe_threshold
+            trackpad_swipe_suppress_scroll: raw.settings.trackpad_swipe_suppress_scroll
+            menu_bar_icon: raw.settings.menu_bar_icon
+            pause_on_builtin_display: raw.settings.pause_on_builtin_display
+            per_display_workspaces: raw.settings.per_display_workspaces
+            float_new_windows: raw.settings.float_new_windows
+            spacing
+        }
+        labs
+        rules: move rules
+        workspace_monitors: move workspace_monitors
+        workspace_launches: move workspace_launches
+        launch_bundles: move launch_bundles
+        workspace_order: move raw.settings.workspace_order
+        shortcuts: move shortcuts
+    }
+}
+
+/// Parses `source` and prefixes any error message with `path: `.
+pub fn Config.parse_at(path: str, source: str) -> Config fails { Error } {
+    try {
+        Config.parse(source)?
+    } catch {
+        Error { kind, line, column, message } => fail Error {
+            kind
+            line
+            column
+            message: "$path: $message"
+        }
+    }
+}
+
+/// Whether any `[[rules]]` entry is configured.
+pub fn Config.has_rules(config: Config) -> bool {
+    !config.rules.is_empty()
+}
+
+/// Whether any rule ignores windows. Built-in defaults never do.
+pub fn Config.has_ignore_rules(config: Config) -> bool {
+    config.rules.any { rule => rule.action == .Ignored }
+}
+
+/// Whether some rule that can match `bundle_id`'s windows looks at titles, so a window's
+/// disposition is unknown until its title is read.
+pub fn Config.has_title_rules(config: Config, bundle_id: str) -> bool {
+    config.rules.any { rule =>
+        rule.matcher.matches_titles() && rule.matcher.matches_bundle(bundle_id)
+    }
+}
+
+/// The `[shortcuts]` table: user bindings and whether built-in shortcuts stay.
+pub fn Config.shortcuts(config: Config) -> spaceman.Shortcuts {
+    config.shortcuts.clone()
+}
+
+/// The `[labs]` switches: experimental features, all off by default.
+pub fn Config.labs(config: Config) -> spaceman.LabsConfig {
+    config.labs
+}
+
+pub fn Config.hud(config: Config) -> bool {
+    config.settings.hud
+}
+
+pub fn Config.hud_style(config: Config) -> spaceman.HudStyle {
+    config.settings.hud_style
+}
+
+pub fn Config.hud_position(config: Config) -> spaceman.HudPosition {
+    config.settings.hud_position
+}
+
+pub fn Config.layout(config: Config) -> spaceman.LayoutMode {
+    config.settings.layout
+}
+
+pub fn Config.update_channel(config: Config) -> spaceman.UpdateChannel {
+    config.settings.update_channel
+}
+
+pub fn Config.mouse_follows_focus(config: Config) -> spaceman.MouseFollowsFocus {
+    config.settings.mouse_follows_focus
+}
+
+/// Whether a horizontal trackpad swipe steps through workspaces (`settings.trackpad_swipe`,
+/// default `true`).
+pub fn Config.trackpad_swipe(config: Config) -> bool {
+    config.settings.trackpad_swipe
+}
+
+/// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`, default `15%`).
+pub fn Config.trackpad_swipe_threshold(config: Config) -> spaceman.Swipe.Threshold {
+    config.settings.trackpad_swipe_threshold
+}
+
+/// Whether Spaceman drops application `ScrollWheel` events belonging to recognized workspace
+/// swipes while tiling (`settings.trackpad_swipe_suppress_scroll`, default `true`).
+pub fn Config.trackpad_swipe_suppress_scroll(config: Config) -> bool {
+    config.settings.trackpad_swipe_suppress_scroll
+}
+
+/// How the menu bar icon looks (`settings.menu_bar_icon`, default `.Full`).
+pub fn Config.menu_bar_icon(config: Config) -> spaceman.MenuBarIcon {
+    config.settings.menu_bar_icon
+}
+
+pub fn Config.pause_on_builtin_display(config: Config) -> bool {
+    config.settings.pause_on_builtin_display
+}
+
+/// Whether each connected display gets its own independent workspaces 1-10
+/// (`settings.per_display_workspaces`, default `false`).
+pub fn Config.per_display_workspaces(config: Config) -> bool {
+    config.settings.per_display_workspaces
+}
+
+/// Whether unrecognized newly opened windows start floating instead of tiling
+/// (`settings.float_new_windows`, default `false`).
+pub fn Config.float_new_windows(config: Config) -> bool {
+    config.settings.float_new_windows
+}
+
+/// How many fingers the workspace swipe takes (`settings.trackpad_swipe_fingers`, default three;
+/// legacy `[labs] four_finger_swipe = true` resolves to four when unset).
+pub fn Config.swipe_fingers(config: Config) -> spaceman.Fingers {
+    config.settings.trackpad_swipe_fingers
+}
+
+/// `settings.workspace_order`: workspaces the HUD, menu bar, and swipes list first, in order.
+pub fn Config.workspace_order(config: Config) -> [spaceman.WorkspaceId] {
+    config.workspace_order.view_of()
+}
+
+/// Explicit `[[workspaces]]` monitor assignments in config order.
+pub fn Config.workspace_monitors(config: Config) -> [(spaceman.WorkspaceId, spaceman.DisplaySelector)] {
+    config.workspace_monitors.view_of()
+}
+
+/// Every workspace in listing order: `settings.workspace_order`, then the rest by number, then A-Z.
+pub fn Config.ordered_workspaces(config: Config) -> Vec<spaceman.WorkspaceId> {
+    let out = Vec.with_capacity<spaceman.WorkspaceId>(spaceman.WORKSPACE_COUNT)
+    for workspace in config.workspace_order {
+        out.push(workspace)
+    }
+    for workspace in spaceman.WorkspaceId.all() {
+        if !config.workspace_order.contains(workspace) {
+            out.push(workspace)
+        }
+    }
+    out
+}
+
+/// Gaps between tiles, outer screen padding, and the lone-window width/height caps.
+pub fn Config.spacing(config: Config) -> spaceman.Spacing {
+    config.settings.spacing
+}
+
+priv fn Config.matching_rule_index(
+    config: Config,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+) -> Option<u64> {
+    let lower_title: Option<str> = .None
+    for index in 0..config.rules.len() {
+        if config.rules[index].matcher.matches_with(bundle_id, window, mut lower_title) {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// What the rules and built-in defaults say about `window`: the first matching user rule over
+/// the built-in default. Reads `window.title` in memory only.
+pub fn Config.patch(
+    config: Config,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+) -> spaceman.DispositionPatch {
+    let rule = match config.matching_rule_index(bundle_id, window) {
+        .Some(index) => spaceman.DispositionPatch.from_disposition(config.rules[index].action)
+        .None => spaceman.DispositionPatch.none()
+    }
+    rule.over(spaceman.DispositionPatch.for_bundle(bundle_id))
+}
+
+/// Title-free bundle disposition before a window exists: the first app-wide rule matching
+/// `bundle_id` over the built-in default.
+pub fn Config.bundle_patch(config: Config, bundle_id: str) -> spaceman.DispositionPatch {
+    let rule = spaceman.DispositionPatch.none()
+    for candidate in config.rules {
+        if !candidate.matcher.matches_titles() && candidate.matcher.matches_bundle(bundle_id) {
+            rule = spaceman.DispositionPatch.from_disposition(candidate.action)
+            break
+        }
+    }
+    rule.over(spaceman.DispositionPatch.for_bundle(bundle_id))
+}
+
+/// Whether the `route` rule matching `window` routes it even when its app already has a window:
+/// a title-matched route, or one with `windows = "all"`. Reads `window.title` in memory only.
+pub fn Config.routes_every_window(
+    config: Config,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+) -> bool {
+    let .Some(index) = config.matching_rule_index(bundle_id, window) else { return false }
+    let rule = config.rules[index]
+    (rule.action is .Route(_)) && (rule.matcher.matches_titles() || rule.every_window)
+}
+
+/// Whether `window` matched a title-specific `route` rule rather than a bundle-level one.
+/// Reads `window.title` in memory only.
+pub fn Config.matches_title_route(
+    config: Config,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+) -> bool {
+    let .Some(index) = config.matching_rule_index(bundle_id, window) else { return false }
+    let rule = config.rules[index]
+    (rule.action is .Route(_)) && rule.matcher.matches_titles()
+}
+
+/// Configured display selector for `workspace`, or its built-in default assignment.
+pub fn Config.workspace_monitor(
+    config: Config,
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.DisplaySelector {
+    for entry in config.workspace_monitors {
+        if entry.0 == workspace {
+            return entry.1.clone()
+        }
+    }
+    spaceman.DisplaySelector.default_for(workspace)
+}
+
+/// Applies named workspaces and display assignments without preserving front status across
+/// selector renames.
+pub fn Config.configure_workspaces(config: Config, mut workspaces: spaceman.Workspaces) {
+    config.configure_workspaces_with(mut workspaces, { _, _, _ => false })
+}
+
+/// Applies named workspaces and display assignments. `keeps_front` says whether a workspace is
+/// shown and its old and new selectors name the one connected display showing it, so it stays in
+/// front when only its selector changes.
+pub fn Config.configure_workspaces_with(
+    config: Config,
+    mut workspaces: spaceman.Workspaces,
+    keeps_front: (spaceman.WorkspaceId, spaceman.DisplaySelector, spaceman.DisplaySelector) -> bool,
+) {
+    let named = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for workspace in config.named_workspaces() {
+        let _ = named.insert(workspace)
+    }
+    workspaces.retain_named { workspace => named.contains(workspace) }
+    let mode: spaceman.WorkspacePoolMode = if config.settings.per_display_workspaces {
+        .PerDisplay
+    } else {
+        .Shared
+    }
+    workspaces.set_pool_mode_with(mode, { ws => config.workspace_monitor(ws) })
+    workspaces.retain_named { workspace => named.contains(workspace) }
+    for workspace in named.to_vec_cloned() {
+        workspaces.enable(workspace)
+    }
+    for workspace in spaceman.WorkspaceId.all() {
+        if !workspaces.is_enabled(workspace) {
+            continue
+        }
+        if config.settings.per_display_workspaces && workspace.number().is_some() {
+            // In per-display mode, pool 0 owns Main's 1..=10; extra pools own other displays'.
+            continue
+        }
+        let target = config.workspace_monitor(workspace)
+        workspaces.set_assignment_with(workspace, target, keeps_front)
+    }
+    workspaces.retain_named { workspace => named.contains(workspace) }
+}
+
+/// The ordered macOS application bundle identifiers configured to launch when switching to
+/// `workspace` (`[[workspaces]] launch = "..."` or `launch = ["...", ...]`).
+pub fn Config.workspace_launches(
+    config: Config,
+    workspace: spaceman.WorkspaceId,
+) -> [str] from { config } {
+    let canonical = workspace.canonical()
+    for entry in config.workspace_launches {
+        if entry.workspace == canonical {
+            return config.launch_bundles[entry.start..entry.end]
+        }
+    }
+    config.launch_bundles[0..0]
+}
+
+/// The first macOS application bundle identifier configured to launch when switching to
+/// `workspace`, if any.
+pub fn Config.workspace_launch(config: Config, workspace: spaceman.WorkspaceId) -> Option<str> {
+    let launches = config.workspace_launches(workspace)
+    if launches.is_empty() { .None } else { .Some(launches[0].clone()) }
+}
+
+/// Updates or clears `workspace`'s monitor override in memory, keeping named workspaces enabled
+/// when they have no route or launch entry.
+pub fn Config.set_workspace_monitor(
+    mut config: Config,
+    workspace: spaceman.WorkspaceId,
+    selector: spaceman.DisplaySelector,
+) {
+    let should_clear = selector == spaceman.DisplaySelector.default_for(workspace)
+        && (workspace.number().is_some()
+            || config.has_workspace_route(workspace)
+            || config.workspace_launch(workspace).is_some())
+    if should_clear {
+        config.workspace_monitors.retain { entry => entry.0 != workspace }
+        return
+    }
+    if (config.workspace_monitors.find_index { entry => entry.0 == workspace }) is .Some(index) {
+        config.workspace_monitors[index] = (workspace, selector.clone())
+    } else {
+        config.workspace_monitors.push((workspace, selector.clone()))
+    }
+}
+
+/// Whether any `[[rules]]` entry routes windows to `workspace`.
+pub fn Config.has_workspace_route(config: Config, workspace: spaceman.WorkspaceId) -> bool {
+    config.rules.any { rule => rule.action == .Route(workspace) }
+}
+
+/// Named workspaces (`A..=Z`) referenced by `[[workspaces]]` monitors, launch-only
+/// `[[workspaces]]` entries, and `route` rules, in the oracle's exact iteration order
+/// (route rules are not deduplicated against `[[workspaces]]`).
+pub fn Config.named_workspaces(config: Config) -> Vec<spaceman.WorkspaceId> {
+    let out: Vec<spaceman.WorkspaceId> = []
+    for entry in config.workspace_monitors {
+        if entry.0.letter().is_some() {
+            out.push(entry.0)
+        }
+    }
+    for entry in config.workspace_launches {
+        let workspace = entry.workspace
+        if workspace.letter().is_some()
+            && !(config.workspace_monitors.any { existing => existing.0 == workspace })
+        {
+            out.push(workspace)
+        }
+    }
+    for rule in config.rules {
+        if rule.action is .Route(workspace) {
+            if workspace.letter().is_some() {
+                out.push(workspace)
+            }
+        }
+    }
+    out
+}
+
+priv fn WindowMatcher.matches_bundle(matcher: WindowMatcher, bundle_id: str) -> bool {
+    match matcher.bundle_id {
+        .Some(expected) => spaceman.same_bundle_id(expected, bundle_id)
+        .None => true
+    }
+}
+
+priv fn WindowMatcher.matches_with(
+    matcher: WindowMatcher,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+    mut lower_title: Option<str>,
+) -> bool {
+    if !matcher.matches_bundle(bundle_id) {
+        return false
+    }
+    if matcher.title is .Some(expected) {
+        match window.title {
+            .Some(actual) => if actual != expected { return false }
+            .None => return false
+        }
+    }
+    if matcher.title_contains is .Some(needle) {
+        let .Some(actual) = window.title else { return false }
+        if lower_title.is_none() {
+            lower_title = .Some(spaceman.lowercased_unicode(actual))
+        }
+        if lower_title is .Some(lowered) {
+            return std.text.contains(lowered, needle)
+        }
+        return false
+    }
+    true
+}
+
+/// Whether this matcher looks at window titles, so it covers only some of an app's windows.
+priv fn WindowMatcher.matches_titles(matcher: WindowMatcher) -> bool {
+    matcher.title.is_some() || matcher.title_contains.is_some()
+}

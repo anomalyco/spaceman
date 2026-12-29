@@ -1,0 +1,83 @@
+/// `[shortcuts]` applied while Spaceman runs, and Settings > Shortcuts and the setup tour holding
+/// the hotkeys off. The decisions belong to `spaceman.InputSupervisor`. Zero capabilities, zero
+/// FFI, zero unsafe.
+namespace spaceman.runtime
+
+priv const APP_LOOP_SHORTCUTS_NOT_APPLIED: str = "Shortcuts not applied"
+
+@derive(Copy, Eq, Show)
+priv struct RejectedShortcutsState {
+    priv automatic: bool = false
+    priv registered: bool = false
+    priv rejected: bool = false
+}
+
+/// A rejected table leaves the previous one running only while tiling is on and the hotkeys are
+/// registered (or held for a recording). A failed rollback or a pause leaves none registered.
+priv fn app_loop_rejected_table_keeps_previous(state: RejectedShortcutsState) -> bool {
+    state.automatic && state.registered && state.rejected
+}
+
+/// Keeps the active Option-click event tap installed only while automatic tiling is running, the
+/// setting is on, and Spaceman is not exiting.
+priv fn agent_sync_option_click_guard(mut agent: AppLoop) needs { LoopHost } {
+    let want = agent.automatic
+        && agent.input.shortcuts().option_click_keep_visible
+        && agent.exit_intent.is_none()
+    match (want, agent.option_click_active) {
+        (true, false) => match try LoopHost.set_option_click_guard(.On) {
+            .Ok(()) => agent.option_click_active = true
+            .Err(error) => LoopHost.log("option-click guard unavailable: ${error.message}")
+        }
+        (false, true) => {
+            match try LoopHost.set_option_click_guard(.Off) {
+                .Ok(()) | .Err(_) => {}
+            }
+            agent.option_click_active = false
+        }
+        _ => {}
+    }
+}
+
+/// Applies a `[shortcuts]` table read from `config.toml`, on a Settings save or a hand edit.
+/// A table that cannot be registered leaves the previous hotkeys working and says why.
+priv fn agent_apply_shortcuts(
+    mut agent: AppLoop,
+    move shortcuts: spaceman.Shortcuts,
+) needs { LoopHost, spaceman.InputPort } {
+    let upkeep = agent.input.set_shortcuts(move shortcuts)
+    agent_sync_option_click_guard(mut agent)
+    agent_apply_input_upkeep(mut agent, move upkeep)
+}
+
+/// Holds the hotkeys off for this tick, or lets them back.
+priv fn agent_hold_hotkeys(
+    mut agent: AppLoop,
+    request: spaceman.InputSupervisor.HoldRequest,
+) needs { LoopHost, spaceman.InputPort } {
+    let now = LoopHost.now()
+    agent.last_tick_now = now
+    let upkeep = agent.input.hold(now, request)
+    agent_apply_input_upkeep(mut agent, move upkeep)
+}
+
+/// Whether the previous table still runs after the saved one was rejected: tiling is on and its
+/// shortcuts are registered, or only held off for a recording.
+priv fn agent_previous_shortcuts_run(agent: AppLoop) -> bool {
+    app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: agent.automatic
+        registered: agent.input.has_shortcuts()
+        rejected: agent_has_shortcuts_not_applied(agent)
+    })
+}
+
+priv fn agent_has_shortcuts_not_applied(agent: AppLoop) -> bool {
+    status_is_shortcuts_not_applied(agent.last_error)
+}
+
+priv fn agent_shortcuts_not_applied(mut agent: AppLoop, reason: str) needs { LoopHost } {
+    let message = "${APP_LOOP_SHORTCUTS_NOT_APPLIED}: ${reason}"
+    LoopHost.log("hotkeys: $message")
+    agent.last_error = .Some(move message)
+    agent.ui_dirty = true
+}

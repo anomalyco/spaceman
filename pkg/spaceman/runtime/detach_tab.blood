@@ -1,0 +1,646 @@
+/// Send Tab to Workspace (`move-tab`): presses the app's own "Move Tab to New Window", then claims
+/// the window that press opens for the target workspace the first time an observation sees it. A
+/// window with a single tab (or an app without native tabs) moves whole, like `move`.
+namespace spaceman.runtime
+
+/// How long a pressed detach waits for its new window before it is dropped.
+priv const TAB_DETACH_TIMEOUT_MS: u64 = 800
+/// How soon to observe again while a detach waits for its window.
+priv const TAB_DETACH_RECHECK_MS: u64 = 15
+/// Frames within this many points are the same place on screen.
+priv const TAB_DETACH_SAME_PLACE: i32 = 8
+
+/// Where a detach without `--follow` leaves focus.
+@derive(Copy, Eq, Show)
+priv enum TabDetachSettleFocus {
+    /// The press went to the focused window: focus stays with its tabs.
+    Remaining
+    /// Keying the source moved focus off this window (#597): it gets it back.
+    HandBack {
+        window: spaceman.PhysicalWindowId
+        shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    }
+    /// Keying moved focus off nothing reported: leave it alone.
+    Keep
+}
+
+/// `move_tab` focused the window to press on, away from `left`.
+/// Affine (exceeds the 64-byte `Copy` budget).
+@derive(Eq, Show)
+priv struct TabDetachKeyed {
+    priv left: Option<spaceman.PhysicalWindowId>
+    /// Live `shown_focus` for `left` before keying the source, so handing focus back to a pinned
+    /// or unmanaged window restores its display workspace.
+    priv left_shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    /// The window was parked on a hidden workspace and keyed under a departure guard, without a
+    /// focus request.
+    priv parked: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum TabDetachPhase {
+    /// The press went through; no new window has been observed yet.
+    Awaiting
+    /// This cycle routed `detached` to the target; `remaining` holds the source slot. Focus
+    /// settles at the end of the cycle.
+    Claimed {
+        detached: spaceman.PhysicalWindowId
+        remaining: spaceman.PhysicalWindowId
+    }
+}
+
+/// A pressed "Move Tab to New Window" awaiting the window it opens.
+@derive(Eq, Show)
+priv struct PendingTabDetach {
+    priv app: spaceman.AppInstanceId
+    priv source_window: spaceman.PhysicalWindowId
+    priv source_workspace: spaceman.WorkspaceId
+    priv target_workspace: spaceman.WorkspaceId
+    priv follow: spaceman.FollowMode
+    priv expires_at: std.time.Instant
+    /// Where `source_window` was before the press.
+    priv source_frame: Option<spaceman.Rect>
+    /// Every window on screen before the press; none of them is the new one. `.None` when the
+    /// window server could not be read before the press.
+    priv onscreen_before: Option<std.BTreeSet<u32>>
+    /// Where focus goes once a detach without `--follow` settles.
+    priv settle_focus: TabDetachSettleFocus
+    priv phase: TabDetachPhase
+}
+
+/// A settled tab detach: `detached` went to its target and `remaining` took over the source slot
+/// at `settled_at`.
+@derive(Copy, Eq, Show)
+priv struct TabDetachHandoff {
+    priv detached: spaceman.PhysicalWindowId
+    priv remaining: spaceman.PhysicalWindowId
+    priv settled_at: std.time.Instant
+}
+
+priv fn move_tab(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    follow: spaceman.FollowMode,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let _ = ensure_managed_workspace(runtime, target)?
+    let should_follow = follow is .Follow
+    // Capture who had focus when the command arrived, before waiting for an earlier detach whose
+    // settlement may switch workspaces or focus the first detached tab.
+    let window = current_focus(mut runtime)
+    let handoff = PendingTabDetach.finish_pending(mut runtime, outputs)?
+    if handoff is .Some((detached, remaining)) {
+        if window == .Some(detached) {
+            // An AppKit tab group moved `source_window` out and handed the remaining tab group's
+            // slot to `remaining`.
+            window = .Some(remaining)
+        }
+    }
+    let resolved_window: Option<spaceman.PhysicalWindowId> = match window {
+        .Some(found) => .Some(found)
+        .None => current_focus(mut runtime)
+    }
+    let .Some(window) = resolved_window else {
+        fail .Message("Focused window is unavailable")
+    }
+    let source = match runtime.workspaces.workspace_of_any(window) {
+        .Some(owner) => owner
+        .None => {
+            let _ = cycle_workspace(mut runtime, outputs.clone())?
+            let .Some(owner) = runtime.workspaces.workspace_of_any(window) else {
+                fail .Message("Window is not managed by Spaceman")
+            }
+            owner
+        }
+    }
+    let keyed = PendingTabDetach.key_window(mut runtime, window, source, outputs)?
+    let onscreen_before: Option<std.BTreeSet<u32>> = match Backend.onscreen_window_frames() {
+        .Some(frames) => {
+            let ids: std.BTreeSet<u32> = std.BTreeSet.new()
+            for id in frames.keys_cloned() {
+                let _ = ids.insert(id)
+            }
+            .Some(move ids)
+        }
+        .None => .None
+    }
+    let source_frame = (try Backend.frame(window)).ok()
+    match Backend.detach_tab(window) {
+        .SingleTabOrUnsupported => {
+            Backend.log("move tab: $window has no tab to detach; moving the window")
+            // Keyed only for the press: hand focus back and move the window the way `move` moves
+            // one that is not focused.
+            let was_keyed = match move keyed {
+                .Some(state) => {
+                    PendingTabDetach.hand_back_keyed(mut runtime, move state, window, outputs)
+                    true
+                }
+                .None => false
+            }
+            if !was_keyed && current_focus(mut runtime) == .Some(window) {
+                if should_follow {
+                    move_focused_follow(mut runtime, target, move outputs)?
+                } else {
+                    move_focused(mut runtime, target, move outputs)?
+                }
+            } else if should_follow {
+                let was_visible = is_workspace_visible(runtime, target, outputs)
+                let moved = move_window_explicit(mut runtime, window, target, outputs.clone())?
+                if was_visible {
+                    return moved
+                }
+                runtime.workspaces.remember_focus(target, window)
+                let switched = switch_with(
+                    mut runtime,
+                    target,
+                    move outputs,
+                    .KeepFocus,
+                    .Explicit,
+                )?
+                switched.failed += moved.failed
+                switched
+            } else {
+                move_window_explicit(mut runtime, window, target, move outputs)?
+            }
+        }
+        .Error { message } => {
+            match move keyed {
+                .Some(state) => {
+                    PendingTabDetach.hand_back_keyed(mut runtime, move state, window, outputs)
+                }
+                .None => {}
+            }
+            fail .Message("Move Tab to New Window failed: $message")
+        }
+        .Detached => {
+            Backend.log("move tab: detached a tab of $window for workspace ${target.to_str()}")
+            let settle_focus: TabDetachSettleFocus = match move keyed {
+                .None => .Remaining
+                .Some(TabDetachKeyed { left: .Some(left), left_shown, .. }) => {
+                    .HandBack { window: left, shown: left_shown }
+                }
+                .Some(TabDetachKeyed { left: .None, .. }) => .Keep
+            }
+            let expires_at = spaceman.instant_add(
+                Backend.now(),
+                spaceman.duration_from_ms(TAB_DETACH_TIMEOUT_MS),
+            )
+            runtime.tab_detach = .Some(PendingTabDetach {
+                app: window.app
+                source_window: window
+                source_workspace: source
+                target_workspace: target
+                follow
+                expires_at
+                source_frame
+                onscreen_before: move onscreen_before
+                settle_focus: move settle_focus
+                phase: .Awaiting
+            })
+            cycle_workspace(mut runtime, move outputs)?
+        }
+    }
+}
+
+/// The app's menu command acts on its key window. After an earlier `--follow` that is the tab it
+/// sent away, not the tab group this command means (#597), so key `window` first and return the
+/// focus it took from another window. A window on a shown workspace takes focus as usual; one
+/// parked on a hidden workspace is keyed without letting focus follow chase it. Fails if `window`
+/// cannot be focused, rather than pressing on another.
+priv fn PendingTabDetach.key_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> Option<TabDetachKeyed> needs { Backend } fails { Error } {
+    let reported = Backend.focused_window()
+    if reported == .Some(window) {
+        return .None
+    }
+    // What the user has focused: a focus command still in flight counts over Accessibility's
+    // lagging report of the window it left.
+    let effective = effective_focus(runtime, reported)
+    if effective == .Some(window) {
+        // Already the focused window in all but the report: key it again for the press, but it
+        // stays focused like any other move-tab.
+        let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+        if !request_focus(mut runtime, window, left.view_of()) {
+            Backend.log("move tab: could not key $window again; pressing anyway")
+        }
+        return .None
+    }
+    let left_shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+        match focus_tracker_live_shown_focus(runtime.focus) {
+            .Some((shown, workspace)) if effective == .Some(shown) => .Some((shown, workspace))
+            _ => .None
+        }
+    if is_workspace_visible(runtime, source, outputs) {
+        let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported, effective]
+        if request_focus(mut runtime, window, left.view_of()) {
+            return .Some(TabDetachKeyed {
+                left: effective
+                left_shown
+                parked: false
+            })
+        }
+    } else if Backend.focus_window(window) {
+        guard_departure(mut runtime, .Some(window), .Some(window.app))
+        return .Some(TabDetachKeyed {
+            left: effective
+            left_shown
+            parked: true
+        })
+    }
+    fail .Message("Could not focus $window to detach its tab")
+}
+
+/// Undoes `PendingTabDetach.key_window` when the press detached nothing.
+priv fn PendingTabDetach.hand_back_keyed(
+    mut runtime: WorkspaceRuntime,
+    move keyed: TabDetachKeyed,
+    window: spaceman.PhysicalWindowId,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    if keyed.parked {
+        clear_suppressed_focus(mut runtime)
+    }
+    if keyed.left is .Some(left) {
+        let stale: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(window)]
+        if request_focus(mut runtime, left, stale.view_of()) {
+            PendingTabDetach.restore_hand_back_shown_focus(
+                mut runtime,
+                left,
+                keyed.left_shown,
+                outputs,
+            )
+        }
+    }
+}
+
+/// Restores prior `shown_focus` when handing focus back to a pinned or unmanaged window, because
+/// `request_focus` only records owned windows that follow their workspace.
+priv fn PendingTabDetach.restore_hand_back_shown_focus(
+    mut runtime: WorkspaceRuntime,
+    left: spaceman.PhysicalWindowId,
+    left_shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    if !stays_on_screen(runtime, left) && runtime.workspaces.workspace_of_any(left).is_some() {
+        return
+    }
+    match left_shown {
+        .Some((shown_window, shown_workspace)) if shown_window == left => {
+            if stays_on_screen(runtime, left) {
+                let _ = note_requested_shown_focus(mut runtime, left, shown_workspace, outputs)
+            } else {
+                focus_tracker_note_shown_focus(mut runtime.focus, shown_window, shown_workspace)
+            }
+        }
+        _ => match runtime.workspaces.workspace_of_any(left) {
+            .Some(home) => {
+                let _ = note_requested_shown_focus(mut runtime, left, home, outputs)
+            }
+            .None => focus_tracker_forget_shown_focus(mut runtime.focus)
+        }
+    }
+}
+
+/// A newer `move-tab` lets an earlier detach still waiting for its window finish first: it observes
+/// until that window is claimed and sent to its own target, or the detach expires, so the earlier
+/// tab keeps its destination (#570). Returns `(detached, remaining)` if the pending detach settled
+/// while waiting, or settled in the moments before this command ran, while it was already queued
+/// (#597).
+priv fn PendingTabDetach.finish_pending(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.PhysicalWindowId)> needs { Backend } fails { Error } {
+    let was_cancelled = false
+    let recheck = spaceman.duration_from_ms(TAB_DETACH_RECHECK_MS)
+    loop {
+        let expires_at: Option<std.time.Instant> = match runtime.tab_detach {
+            .Some(pending) => .Some(pending.expires_at)
+            .None => .None
+        }
+        let .Some(deadline) = expires_at else {
+            break
+        }
+        if runtime_is_cancelled(runtime) {
+            was_cancelled = true
+            break
+        }
+        let _ = cycle_workspace(mut runtime, outputs.clone())?
+        if runtime.tab_detach.is_none() || spaceman.instant_ge(Backend.now(), deadline) {
+            break
+        }
+        Backend.pause(recheck)
+    }
+    match runtime.tab_detach.take() {
+        .Some(dropped) => {
+            let reason = if was_cancelled || runtime_is_cancelled(runtime) {
+                "cancelled"
+            } else {
+                "a newer move tab began"
+            }
+            Backend.log("move tab: dropped the detach of ${dropped.source_window}: $reason")
+        }
+        .None => {}
+    }
+    let now = Backend.now()
+    let timeout = spaceman.duration_from_ms(TAB_DETACH_TIMEOUT_MS)
+    match runtime.last_tab_detach_handoff.take() {
+        .Some(handoff) => {
+            if spaceman.instant_lt(now, spaceman.instant_add(handoff.settled_at, timeout)) {
+                .Some((handoff.detached, handoff.remaining))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Before `app`'s window affinities freeze: its first window that was not on screen before the
+/// press and unowned came from the detach. Returns the window to route to the target and the
+/// target.
+///
+/// Chromium opens the tab in that new window. An AppKit tab group instead moves the tab's own
+/// window (`source_window`) out and shows its next tab's window in place, so that one takes over
+/// the source slot, unless an Ignore rule matches it: then the slot closes and it stays unmanaged.
+priv fn claim_detached_tab(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow],
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> needs { Backend } {
+    let candidate = match runtime.tab_detach {
+        .None => return .None
+        .Some(pending) => {
+            if pending.app != app.id
+                || !(pending.phase is .Awaiting)
+                || spaceman.instant_ge(Backend.now(), pending.expires_at)
+            {
+                return .None
+            }
+            let .Some(onscreen_before) = pending.onscreen_before else {
+                return .None
+            }
+            let first_fresh: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> = .None
+            let first_managed: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> = .None
+            for window in windows {
+                if window.id == pending.source_window
+                    || onscreen_before.contains(window.id.window_id)
+                    || runtime.workspaces.residency(window.id).is_some()
+                    || park_table_contains(runtime.parked, window.id)
+                {
+                    continue
+                }
+                if first_fresh.is_none() {
+                    first_fresh = .Some((window.id, window.frame))
+                }
+                if !runtime.config.patch(app.bundle_id, window).is_ignored() {
+                    first_managed = .Some((window.id, window.frame))
+                    break
+                }
+            }
+            // An ignored window is never sent anywhere, but it may be the tab an AppKit tab group
+            // shows in place of the one that moved out (#670).
+            let (new_id, new_frame, new_ignored) = match first_managed {
+                .Some((id, frame)) => (id, frame, false)
+                .None => match first_fresh {
+                    .Some((id, frame)) => (id, frame, true)
+                    .None => return .None
+                }
+            }
+            (
+                pending.source_window,
+                pending.target_workspace,
+                pending.source_frame,
+                new_id,
+                new_frame,
+                new_ignored,
+            )
+        }
+    }
+    let (source, target, source_frame, new_id, new_frame, new_ignored) = candidate
+    let source_now: Option<spaceman.Rect> = .None
+    for window in windows {
+        if window.id == source {
+            source_now = .Some(window.frame)
+            break
+        }
+    }
+    let looks_like_tab_group = match (source_frame, source_now) {
+        (.Some(before), .Some(now)) => {
+            let new_in_place = new_frame.approximately_equals(before, TAB_DETACH_SAME_PLACE)
+            let source_in_place = now.approximately_equals(before, TAB_DETACH_SAME_PLACE)
+            match (new_in_place, source_in_place) {
+                (true, false) => true
+                (false, true) => false
+                // Both or neither in place: AppKit keeps the moved tab's window key, Chromium
+                // focuses its new window.
+                _ => Backend.focused_window() == .Some(source)
+            }
+        }
+        _ => false
+    }
+    let tab_group = looks_like_tab_group
+        && if new_ignored {
+            // Its tile or float closes: an ignored window takes no slot.
+            PendingTabDetach.release_slot(mut runtime, source)
+        } else {
+            hand_slot_to(mut runtime, source, new_id)
+        }
+    if new_ignored && !tab_group {
+        // The tab itself opened in a window an Ignore rule matches.
+        return .None
+    }
+    let (detached, remaining) = if tab_group {
+        (source, new_id)
+    } else {
+        (new_id, source)
+    }
+    let kind = if tab_group { "tab group" } else { "new window" }
+    Backend.log("move tab: claimed $detached for workspace ${target.to_str()} ($kind); $remaining stays")
+    match runtime.tab_detach.take() {
+        .Some(updated) => {
+            updated.phase = .Claimed { detached, remaining }
+            runtime.tab_detach = .Some(move updated)
+        }
+        .None => {}
+    }
+    .Some((detached, target))
+}
+
+/// Gives `source`'s tile or float to `target`, leaving `source` unowned.
+priv fn hand_slot_to(
+    mut runtime: WorkspaceRuntime,
+    source: spaceman.PhysicalWindowId,
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    if runtime.workspaces.workspace_of(source) is .Some(owner) {
+        let rebound = runtime.workspaces.with_engine(owner) { engine =>
+            engine.rebind_window(source, target)
+        }
+        if !rebound {
+            return false
+        }
+        PendingTabDetach.forget_window_state(mut runtime, owner, source)
+        return true
+    }
+    runtime.workspaces.hand_float_to(source, target)
+}
+
+/// Removes `window`'s tile or float, leaving it unowned.
+priv fn PendingTabDetach.release_slot(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    let owner: Option<spaceman.WorkspaceId> = match runtime.workspaces.workspace_of(window) {
+        .Some(tiled) => .Some(tiled)
+        .None => runtime.workspaces.floating_workspace_of(window)
+    }
+    let .Some(workspace) = owner else {
+        return false
+    }
+    forget_window(mut runtime, workspace, window)
+    true
+}
+
+/// Per-window evidence about `window` on `workspace`, which no longer owns it.
+priv fn PendingTabDetach.forget_window_state(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+) {
+    let index = workspace.index()
+    frame_state_remove_window(mut runtime.frame_state[index], window)
+    let _ = runtime.minimum_sizes.remove(window)
+    departed_spaces_forget_window(mut runtime.space_transition.departed_layouts, window)
+}
+
+/// At the end of a cycle: hands focus where `move-tab` promised once the detached window is
+/// claimed, keeps waiting (with a prompt re-observation) until the detach expires, and then drops
+/// it.
+priv fn settle_tab_detach(
+    mut runtime: WorkspaceRuntime,
+    move status: CycleStatus,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let current = move status
+    let .Some(pending) = runtime.tab_detach.take() else {
+        return current
+    }
+    let (detached, remaining) = match pending.phase {
+        .Claimed { detached, remaining } => {
+            runtime.last_tab_detach_handoff = .Some(TabDetachHandoff {
+                detached
+                remaining
+                settled_at: Backend.now()
+            })
+            (detached, remaining)
+        }
+        .Awaiting => {
+            if spaceman.instant_ge(Backend.now(), pending.expires_at) {
+                Backend.log("move tab: no window appeared for the tab detached from ${pending.source_window}; dropped")
+                return current
+            }
+            let recheck = spaceman.instant_add(
+                Backend.now(),
+                spaceman.duration_from_ms(TAB_DETACH_RECHECK_MS),
+            )
+            current.close_recheck = spaceman.instant_optional_min(current.close_recheck, .Some(recheck))
+            runtime.tab_detach = .Some(move pending)
+            return current
+        }
+    }
+    let target = pending.target_workspace
+    if runtime.workspaces.workspace_of_any(detached) != .Some(target) {
+        Backend.log("move tab: $detached did not reach workspace ${target.to_str()}")
+        return current
+    }
+    runtime.cycle_cues_cache = .None
+    // Routing already put it on the target's display, parked there if the target is hidden.
+    let target_visible = is_workspace_visible(runtime, target, outputs)
+    let should_follow = pending.follow is .Follow
+    if should_follow && !target_visible {
+        runtime.workspaces.remember_focus(target, detached)
+        let failed = current.failed
+        current = switch_with(
+            mut runtime,
+            target,
+            outputs.clone(),
+            .KeepFocus,
+            .Explicit,
+        )?
+        current.failed += failed
+    } else {
+        let (focus, hand_back_shown, is_hand_back): (
+            Option<spaceman.PhysicalWindowId>,
+            Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+            bool,
+        ) = if should_follow {
+            (.Some(detached), .None, false)
+        } else {
+            match pending.settle_focus {
+                .Remaining => (.Some(remaining), .None, false)
+                .HandBack { window, shown } => (.Some(window), shown, true)
+                .Keep => (.None, .None, false)
+            }
+        }
+        // Handing focus back leaves the window keyed for the press behind too; it may still be
+        // reported while the request is in flight.
+        let keyed: Option<spaceman.PhysicalWindowId> = if is_hand_back {
+            .Some(pending.source_window)
+        } else {
+            .None
+        }
+        let reported = Backend.focused_window()
+        let refocused = false
+        match focus {
+            .Some(focus_window) => {
+                let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported, keyed]
+                if request_focus(mut runtime, focus_window, left.view_of()) {
+                    refocused = true
+                    if is_hand_back {
+                        PendingTabDetach.restore_hand_back_shown_focus(
+                            mut runtime,
+                            focus_window,
+                            hand_back_shown,
+                            outputs,
+                        )
+                    }
+                    if should_follow {
+                        record_focused_workspace(mut runtime, target)
+                        // The pointer follows the tab the command sent and followed, onto its
+                        // display (#417).
+                        let display = outputs.resolve(runtime.workspaces.assignment(target)).to_owned()
+                        let display_id = display.id
+                        let output = display.frame
+                        let frame = focus_window_frame(mut runtime, focus_window, target, output)
+                        follow_pointer_to(
+                            mut runtime,
+                            .Explicit,
+                            display_id,
+                            output,
+                            frame,
+                            outputs,
+                        )
+                    }
+                } else {
+                    Backend.log("move tab: could not focus $focus_window")
+                }
+            }
+            .None => {}
+        }
+        if !target_visible {
+            // Focus follow must not chase the parked tab back to its workspace.
+            guard_departure(mut runtime, .Some(detached), .Some(detached.app))
+        }
+        if refocused {
+            let visible = visible_workspaces(runtime, outputs)
+            current.menu = workspace_menu(runtime, visible.view_of(), outputs)
+        }
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    current.hud = .Some(hud_for(runtime, target, .Moved, .None, outputs))
+    current
+}

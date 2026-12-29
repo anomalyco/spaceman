@@ -1,0 +1,677 @@
+/// The Scratchpad Lab's runtime side: hiding windows in the scratchpad, summoning them onto the
+/// focused display, and keeping the pure `spaceman.Scratchpad` model honest as windows close,
+/// workspaces switch, or the Lab is turned off.
+///
+/// Hidden scratchpad windows are parked with the same durable recovery frames as inactive
+/// workspace windows and owned by no workspace. The cycle leaves them parked (instead of
+/// recovering them as stray unowned windows) only while they are in the scratchpad, so pause,
+/// quit, restart, a crash or switching the Lab off all bring them back on screen.
+namespace spaceman.runtime
+
+priv const SCRATCHPAD_LAB_OFF: str = "Scratchpad is off (set [labs] scratchpad = true in config.toml)"
+
+priv fn scratchpad_arrived(
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> bool needs { Backend } {
+    match Backend.window_server_frame(window) {
+        .Some(actual) => actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
+        .None => false
+    }
+}
+
+priv fn scratchpad_command(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.Scratchpad.Command,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    if !runtime.config.labs().scratchpad {
+        fail .Message(SCRATCHPAD_LAB_OFF)
+    }
+    match command {
+        .Toggle => toggle_scratchpad(mut runtime, outputs)?
+        .Mark => mark_scratchpad(mut runtime, move outputs)?
+    }
+}
+
+/// Send the focused window to the scratchpad, or take a shown scratchpad window out of it.
+priv fn mark_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let .Some(window) = current_focus(mut runtime) else {
+        fail .Message("Focused window is unavailable")
+    }
+    if runtime.workspaces.scratchpad().entry(window) is .Some(entry) {
+        return match entry.shown_on {
+            .Some(workspace) => {
+                release_from_scratchpad(mut runtime, window, workspace, move outputs)?
+            }
+            .None => fail .Message("Focused window is already hidden in the scratchpad")
+        }
+    }
+    if runtime.workspaces.workspace_of_any(window).is_none() {
+        // A window observed for the first time may not be bound yet.
+        let _ = cycle_workspace(mut runtime, outputs.clone())?
+    }
+    let .Some(home) = runtime.workspaces.workspace_of_any(window) else {
+        fail .Message("Focused window is not managed by Spaceman")
+    }
+    // A pin shows on whichever workspace its display shows, which need not be its home, and stays
+    // on screen through every park, so it hides from there without its pin (#659).
+    let pinned = runtime.workspaces.is_pinned(window)
+    let workspace = if pinned {
+        let visible = visible_workspaces(runtime, outputs)
+        let .Some(shown) = shown_workspace_for(mut runtime, window, visible.view_of(), outputs) else {
+            fail .Message("Focused window is not on an active workspace")
+        }
+        shown.workspace
+    } else {
+        home
+    }
+    if !is_workspace_visible(runtime, workspace, outputs) {
+        fail .Message("Focused window is not on an active workspace")
+    }
+    if park_table_is_exempt(runtime.parked, window) {
+        fail .Message("Focused window keeps moving itself back on screen, so it cannot be hidden")
+    }
+    // A floating window keeps its size; a tile gets the default summon size.
+    let size: Option<(i32, i32)> = if runtime.workspaces.floating_workspace_of(window).is_some() {
+        match try Backend.frame(window) {
+            .Ok(frame) => .Some((frame.width, frame.height))
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    // Parked while its workspace still owns it: the recovery frame is durable before the window
+    // leaves the screen, and a crash before ownership changes restores it in place.
+    let canvas = layout_settings(runtime, output).canvas()
+    // The Scratchpad drops a float's record, pin included, once it is hidden. A rule pin is judged
+    // again on the next observation; only a hand pin needs putting back.
+    let pinned_by_hand = pinned && runtime.workspaces.unpin(window)
+    if pinned {
+        runtime.workspaces.set_rule_pinned(window, .Unpinned)
+        runtime.workspaces.own_floating(window, workspace)
+    }
+    match park_window(mut runtime, window, output, outputs) {
+        .Applied if park_table_contains(runtime.parked, window) => {}
+        .Gone => {
+            // `plan_park` and `write_park` already confirmed closure without removing a
+            // pre-existing `ParkRecord`; drop it durably before releasing ownership.
+            let pending = stage_unpark(mut runtime, window)
+            commit_unpark(mut runtime, move pending)
+            if !park_table_contains(runtime.parked, window) {
+                forget_window_on(mut runtime, workspace, window, canvas)
+            } else {
+                if pinned {
+                    runtime.workspaces.own_floating(window, home)
+                }
+                if pinned_by_hand {
+                    let _ = runtime.workspaces.pin(window)
+                }
+            }
+            fail .Message("Focused window has closed")
+        }
+        _ => {
+            if pinned {
+                runtime.workspaces.own_floating(window, home)
+            }
+            if pinned_by_hand {
+                let _ = runtime.workspaces.pin(window)
+            }
+            fail .Message("Focused window could not be moved off-screen")
+        }
+    }
+    forget_window_on(mut runtime, workspace, window, canvas)
+    let _ = runtime.workspaces.stash(window, size)
+    Backend.log("scratchpad: hid $window from workspace ${workspace.to_str()}")
+    let layout = layout_workspace(mut runtime, workspace, output)
+    persist_workspace_state_if_changed(mut runtime)?
+    let hidden: Vec<spaceman.PhysicalWindowId> = [window]
+    focus_after_scratchpad(mut runtime, workspace, hidden.view_of())
+    runtime_status(runtime, layout.failed, outputs)
+}
+
+/// A shown scratchpad window leaves the scratchpad and joins the tiles of the workspace it is
+/// shown on, or floats there when a rule or its size keeps it out of the tiles. One residency
+/// transition: its route never applies, since it is not a new window (#414).
+priv fn release_from_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // A summon still landing becomes an ordinary restore.
+    park_table_cancel_summon(mut runtime.parked, window)
+    Backend.log("scratchpad: released $window on workspace ${workspace.to_str()}")
+    if keeps_floating(mut runtime, window, outputs).is_some() {
+        runtime.workspaces.float(window, workspace, .Automatic)
+        persist_workspace_state_if_changed(mut runtime)?
+        return runtime_status(runtime, 0, outputs)
+    }
+    tile_in_place(mut runtime, window, workspace, move outputs)?
+}
+
+/// Hide the scratchpad window shown on the focused display's workspace, or summon the next one.
+priv fn toggle_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let scratchpad = runtime.workspaces.scratchpad()
+    if scratchpad.is_empty() {
+        fail .Message("Scratchpad is empty")
+    }
+    let target = scratchpad_target(mut runtime, outputs)?
+    let shown = scratchpad.shown_on(target.workspace)
+    if !shown.is_empty() {
+        return scratchpad_hide(mut runtime, shown.view_of(), target, outputs)?
+    }
+    let .Some(window) = scratchpad.next_for(target.workspace) else {
+        fail .Message("Scratchpad is empty")
+    }
+    summon_scratchpad(mut runtime, window, target, outputs)?
+}
+
+/// The visible workspace a toggle acts on: the one showing on the display the focused float
+/// (pinned or not, #556/#652) or unmanaged window sits on, else the focused window's own workspace
+/// (a shown Scratchpad window's is the one it was summoned onto), else the last focused workspace,
+/// else the main display's.
+priv fn scratchpad_target(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> ResolvedWorkspace needs { Backend } fails { Error } {
+    let all_visible = visible_workspaces(runtime, outputs)
+    let visible: Vec<ResolvedWorkspace> = []
+    for resolved in move all_visible {
+        if runtime.scope.manages_selector(resolved.selector) {
+            visible.push(move resolved)
+        }
+    }
+    let (resolved, _) = focused_visible_workspace(mut runtime, visible.view_of(), outputs)?
+    resolved
+}
+
+priv fn summon_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: ResolvedWorkspace,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let size: Option<(i32, i32)> = match runtime.workspaces.scratchpad().entry(window) {
+        .Some(entry) => entry.size
+        .None => .None
+    }
+    let frame = spaceman.Scratchpad.summon_frame(target.output, size)
+    let expected = restore_target(runtime, frame)
+    let (write_outcome, pending_unpark) = write_restore_position(mut runtime, window, expected)
+    match write_outcome {
+        .Applied => {
+            commit_unpark(mut runtime, move pending_unpark)
+        }
+        .Gone => {
+            Backend.log("scratchpad: $window closed while hidden")
+            commit_unpark(mut runtime, move pending_unpark)
+            if park_table_contains(runtime.parked, window) {
+                fail .Message("Scratchpad window could not be shown")
+            }
+            leave_scratchpad(mut runtime, window)
+            return toggle_scratchpad(mut runtime, outputs)?
+        }
+        outcome => {
+            commit_unpark(mut runtime, move pending_unpark)
+            if outcome is .Unavailable {
+                let single: Vec<spaceman.PhysicalWindowId> = [window]
+                let empty_windows: Vec<spaceman.PhysicalWindowId> = []
+                rescue_blocking_modals(
+                    mut runtime,
+                    single.view_of(),
+                    .None,
+                    empty_windows.view_of(),
+                    .None,
+                    target.output,
+                    outputs,
+                )
+            }
+            fail .Message("Scratchpad window could not be shown")
+        }
+    }
+    let placement = spaceman.Placement {
+        slot: spaceman.SlotId.new(0)
+        window: .Some(window)
+        frame
+    }
+    let placements: Vec<spaceman.Placement> = [placement]
+    let settings = layout_settings(runtime, target.output)
+    let results = Backend.apply_managed(placements.view_of(), settings, runtime.cancel_policy)
+    let failed = failed_results(results.view_of())
+    runtime.workspaces.show_scratchpad(window, target.workspace)
+    prune_parked_app_dialogs(mut runtime, .Some(outputs))
+    if focus_tracker_guarded_window(runtime.focus) == .Some(window) {
+        focus_tracker_clear_guard(mut runtime.focus)
+    }
+    if !Backend.confirms_set_aside(window) {
+        note_restored_app(mut runtime, window.app, target.output)
+        let rescue_apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect> = std.BTreeMap.new()
+        rescue_apps.insert(window.app, target.output)
+        clear_departure_guard_for_returning_apps(mut runtime, rescue_apps)
+        let rescued: std.BTreeSet<u32> = std.BTreeSet.new()
+        failed += rescue_offscreen_app_windows(mut runtime, rescue_apps, outputs, mut rescued)
+    }
+    // Like any restore, the recovery frame is retired only once the window server confirms the
+    // window arrived at its centered summon frame; until then its owner's cycles confirm or retry
+    // the centered destination rather than the former tile frame.
+    if park_table_contains(runtime.parked, window) {
+        if scratchpad_arrived(window, expected) {
+            commit_summon_unpark(mut runtime, window, frame)
+        } else {
+            park_table_summon_written(mut runtime.parked, window, frame, Backend.now())
+        }
+    }
+    let empty_stale: Vec<spaceman.PhysicalWindowId> = []
+    if !scratchpad_focus_target(mut runtime, window, empty_stale.view_of()) {
+        Backend.log("scratchpad: could not focus $window")
+    }
+    record_focused_workspace(mut runtime, target.workspace)
+    Backend.log("scratchpad: showed $window on workspace ${target.workspace.to_str()}")
+    persist_workspace_state_if_changed(mut runtime)?
+    let status = runtime_status(runtime, failed, outputs)
+    status.hud = .Some(hud_for(runtime, target.workspace, .Workspace, .None, outputs))
+    status
+}
+
+/// Confirms an arrived scratchpad summon or promotes its pending target over the stale pre-summon
+/// tile recovery frame before moving the float to another workspace so its floating position is
+/// preserved (#304).
+priv fn settle_pending_summon_for_move(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) needs { Backend } {
+    let .Some(summon) = park_table_summon_destination(runtime.parked, window) else {
+        return
+    }
+    let expected = restore_target(runtime, summon)
+    if park_table_contains(runtime.parked, window) {
+        let _ = finish_scratchpad_summon(mut runtime, window, summon, .Throttled)
+        if park_table_contains(runtime.parked, window) {
+            let _ = record_recovery(mut runtime, window, expected)
+        }
+    }
+}
+
+/// Retires `window`'s recovery record once a scratchpad summon arrives or hands off to an incoming
+/// native tab, restoring `destination` when `persist_parked` fails (since `commit_unpark` rolls
+/// back to `.Resting`).
+priv fn commit_summon_unpark(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    destination: spaceman.Rect,
+) needs { Backend } {
+    let last_write = park_table_last_restore_write(runtime.parked, window)
+        .unwrap_or(Backend.now())
+    let staged = stage_unpark(mut runtime, window)
+    commit_unpark(mut runtime, move staged)
+    if park_table_contains(runtime.parked, window) {
+        park_table_summon_written(mut runtime.parked, window, destination, last_write)
+    }
+}
+
+/// Confirms or retries a summoned scratchpad window's centered destination without replacing it
+/// with the old parked recovery frame.
+priv fn finish_scratchpad_summon(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    throttle: RetryThrottle,
+) -> ApplyOutcome needs { Backend } {
+    if !park_table_contains(runtime.parked, window) {
+        return .Applied
+    }
+    let expected = restore_target(runtime, target)
+    if scratchpad_arrived(window, expected) {
+        commit_summon_unpark(mut runtime, window, target)
+        return .Applied
+    }
+    if throttle is .Throttled {
+        return .Applied
+    }
+    // Applied keeps the summon pending (and throttles the next retry) until the window server
+    // confirms the window arrived.
+    let (outcome, pending_unpark) = write_restore_position(mut runtime, window, expected)
+    match outcome {
+        .Applied => {
+            commit_unpark(mut runtime, move pending_unpark)
+            if !scratchpad_arrived(window, expected) {
+                return .Applied
+            }
+            commit_summon_unpark(mut runtime, window, target)
+            .Applied
+        }
+        .Gone => {
+            let staged: Option<PendingUnpark> = match move pending_unpark {
+                .Some(entry) => .Some(move entry)
+                .None => stage_unpark(mut runtime, window)
+            }
+            commit_unpark(mut runtime, move staged)
+            .Gone
+        }
+        other => {
+            commit_unpark(mut runtime, move pending_unpark)
+            other
+        }
+    }
+}
+
+priv fn scratchpad_hide(
+    mut runtime: WorkspaceRuntime,
+    windows: [spaceman.PhysicalWindowId],
+    target: ResolvedWorkspace,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let failed: u64 = 0
+    for window in windows {
+        let size: Option<(i32, i32)> = match try Backend.frame(window) {
+            .Ok(frame) => .Some((frame.width, frame.height))
+            .Err(_) => .None
+        }
+        match park_scratchpad_window(mut runtime, window, target.output, outputs) {
+            .Applied => {
+                runtime.workspaces.hide_scratchpad(window, size)
+                clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+            }
+            .Gone => {}
+            _ => {
+                failed += 1
+            }
+        }
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    focus_after_scratchpad(mut runtime, target.workspace, windows)
+    runtime_status(runtime, failed, outputs)
+}
+
+/// Park a shown scratchpad window; the caller then hides it. A closed window leaves the scratchpad
+/// (`Gone`); any other failure leaves it shown.
+priv fn park_scratchpad_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> ApplyOutcome needs { Backend } {
+    let displays = outputs.frames()
+    let already_parked_not_summoned = park_table_contains(runtime.parked, window)
+        && park_table_summon_destination(runtime.parked, window).is_none()
+    let already_hidden = already_parked_not_summoned
+        && match Backend.window_server_frame(window) {
+            .Some(frame) => !frame.shows_on(displays.view_of())
+            .None => false
+        }
+    if !already_hidden {
+        let outcome = if already_parked_not_summoned {
+            park_window_with_capture(mut runtime, window, output, .Keep, outputs, .Skip)
+        } else {
+            park_window(mut runtime, window, output, outputs)
+        }
+        match outcome {
+            .Applied => {
+                if !park_table_contains(runtime.parked, window) {
+                    return .Unavailable
+                }
+            }
+            .Gone => {
+                let pending = stage_unpark(mut runtime, window)
+                commit_unpark(mut runtime, move pending)
+                if park_table_contains(runtime.parked, window) {
+                    return .Unavailable
+                }
+                leave_scratchpad(mut runtime, window)
+                runtime.workspaces.forget_floating(window)
+                return .Gone
+            }
+            other => return other
+        }
+    }
+    Backend.log("scratchpad: hid $window")
+    .Applied
+}
+
+/// `window` left the scratchpad; a summon still landing becomes an ordinary restore.
+priv fn leave_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) {
+    let _ = runtime.workspaces.leave_scratchpad(window)
+    park_table_cancel_summon(mut runtime.parked, window)
+}
+
+/// Cancels in-flight scratchpad summon destinations so a bulk restore returns them to their saved
+/// recovery frames.
+priv fn cancel_scratchpad_summons(mut runtime: WorkspaceRuntime) {
+    for entry in runtime.workspaces.scratchpad().entries() {
+        park_table_cancel_summon(mut runtime.parked, entry.window)
+    }
+}
+
+/// Releases every scratchpad entry except hidden entries whose `ParkRecord` is still retained (for
+/// example after a failed restore or failed `persist_parked`), keeping them owned until a retry
+/// durably removes their recovery record.
+priv fn clear_restored_scratchpad(mut runtime: WorkspaceRuntime) {
+    for entry in runtime.workspaces.scratchpad().entries() {
+        park_table_cancel_summon(mut runtime.parked, entry.window)
+        if entry.shown_on.is_some() || !park_table_contains(runtime.parked, entry.window) {
+            let _ = runtime.workspaces.leave_scratchpad(entry.window)
+        }
+    }
+}
+
+/// Hand focus back to the workspace's tiles once a scratchpad window leaves the screen.
+priv fn focus_after_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    hidden: [spaceman.PhysicalWindowId],
+) needs { Backend } {
+    let reported = Backend.focused_window()
+    let frontmost = Backend.frontmost_application()
+    let reported_is_visible_here = match reported {
+        .Some(window) => {
+            !(hidden.any { item => item == window })
+                && (runtime.workspaces.workspace_of_any(window) == .Some(workspace)
+                    || stays_on_screen(runtime, window))
+                && is_visible_unhidden_window(mut runtime, window)
+        }
+        .None => false
+    }
+    let target: Option<spaceman.PhysicalWindowId> = match runtime.workspaces.preferred_focus(workspace) {
+        .Some(preferred) => .Some(preferred)
+        .None => {
+            let bound = runtime.workspaces.engine(workspace).bound_windows()
+            if bound.is_empty() {
+                .None
+            } else {
+                .Some(bound[0])
+            }
+        }
+    }
+    let fallback_window: Option<spaceman.PhysicalWindowId> = if hidden.is_empty() {
+        .None
+    } else {
+        .Some(hidden[0])
+    }
+    let fallback_app: Option<spaceman.AppInstanceId> = if hidden.is_empty() {
+        .None
+    } else {
+        .Some(hidden[0].app)
+    }
+    match target {
+        .Some(target_window) => {
+            if !scratchpad_focus_target(mut runtime, target_window, hidden) {
+                Backend.log("scratchpad: could not focus $target_window on workspace ${workspace.to_str()}")
+                focus_tracker_end_request(mut runtime.focus)
+            }
+            if reported == .Some(target_window) || reported_is_visible_here {
+                clear_suppressed_focus(mut runtime)
+            } else {
+                let candidate_window: Option<spaceman.PhysicalWindowId> = match reported {
+                    .Some(window) if window != target_window => .Some(window)
+                    _ => .None
+                }
+                guard_departure_ignoring_own(
+                    mut runtime,
+                    candidate_window,
+                    frontmost,
+                    fallback_window,
+                    fallback_app,
+                )
+            }
+        }
+        .None => {
+            focus_tracker_end_request(mut runtime.focus)
+            if reported_is_visible_here {
+                clear_suppressed_focus(mut runtime)
+            } else {
+                guard_departure_ignoring_own(
+                    mut runtime,
+                    reported,
+                    frontmost,
+                    fallback_window,
+                    fallback_app,
+                )
+            }
+        }
+    }
+}
+
+/// Requests focus on `target` and records the request so immediate follow-up commands address
+/// `target` while Accessibility still reports the previous or just-hidden window.
+priv fn scratchpad_focus_target(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+    extra_stale: [spaceman.PhysicalWindowId],
+) -> bool needs { Backend } {
+    let reported = Backend.focused_window()
+    let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+    for window in extra_stale {
+        left.push(.Some(window))
+    }
+    request_focus(mut runtime, target, left.view_of())
+}
+
+/// After every worker command: hide windows whose workspace was switched away (i3 keeps them
+/// hidden until summoned again), let go of hidden windows that closed or came back on screen by
+/// other means, and bring everything back when the Lab is turned off. A window that closed, tiled,
+/// or moved while shown already left the scratchpad with its residency.
+/// Reconciles scratchpad visibility with the active workspaces, returning `true` if any window was
+/// restored or parked.
+priv fn sync_scratchpad(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> bool needs { Backend } {
+    let scratchpad = runtime.workspaces.scratchpad()
+    if scratchpad.is_empty() {
+        return false
+    }
+    if !runtime.config.labs().scratchpad {
+        let hidden = scratchpad.hidden()
+        let restored_any = !hidden.is_empty()
+        let displays = outputs.frames()
+        let main_frame = outputs.main().frame
+        let candidate_displays: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> =
+            std.BTreeMap.new()
+        for window in hidden {
+            let display = match recovery_target(runtime, window) {
+                .Some(target) => target.owning_display(displays.view_of(), 1).unwrap_or(main_frame)
+                .None => main_frame
+            }
+            candidate_displays.insert(window, display)
+        }
+        cancel_scratchpad_summons(mut runtime)
+        Backend.log("scratchpad: Lab off; restoring ${hidden.len()} window(s)")
+        let (_, eligible) = restore_windows_reporting(mut runtime, hidden.view_of(), .Skip)
+        clear_restored_scratchpad(mut runtime)
+        let rescue_apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect> = std.BTreeMap.new()
+        for window in eligible {
+            if candidate_displays.get_cloned(window) is .Some(display) {
+                if !rescue_apps.contains(window.app) {
+                    rescue_apps.insert(window.app, display)
+                }
+                note_restored_app(mut runtime, window.app, display)
+            }
+        }
+        if !rescue_apps.is_empty() {
+            prune_parked_app_dialogs(mut runtime, .Some(outputs))
+            clear_departure_guard_for_returning_apps(mut runtime, rescue_apps)
+            let rescued: std.BTreeSet<u32> = std.BTreeSet.new()
+            let _ = rescue_offscreen_app_windows(mut runtime, rescue_apps, outputs, mut rescued)
+        }
+        return restored_any
+    }
+    let visible: std.BTreeSet<spaceman.WorkspaceId> = std.BTreeSet.new()
+    for resolved in visible_workspaces(runtime, outputs) {
+        let _ = visible.insert(resolved.workspace)
+    }
+    let closed = std.Vec.new<PendingUnpark>()
+    let closed_windows: Vec<spaceman.PhysicalWindowId> = []
+    let hid = false
+    for entry in scratchpad.entries() {
+        let window = entry.window
+        match entry.shown_on {
+            .Some(workspace) if visible.contains(workspace) => {}
+            .Some(workspace) => {
+                let output = output_for(runtime.workspaces, workspace, outputs)
+                // Prefer the window's live (or pending-summon) size over `runtime.parked`: when a
+                // workspace switch happens before a delayed summon is confirmed, `runtime.parked`
+                // still holds the pre-summon tile recovery frame (#258).
+                let frame: Option<spaceman.Rect> = match try Backend.frame(window) {
+                    .Ok(live) => .Some(live)
+                    .Err(_) => match park_table_summon_destination(runtime.parked, window) {
+                        .Some(summon) => .Some(summon)
+                        .None => park_table_get(runtime.parked, window)
+                    }
+                }
+                let size: Option<(i32, i32)> = match frame {
+                    .Some(rect) => .Some((rect.width, rect.height))
+                    .None => .None
+                }
+                if park_scratchpad_window(mut runtime, window, output, outputs) is .Applied {
+                    runtime.workspaces.hide_scratchpad(window, size)
+                    clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+                    hid = true
+                }
+            }
+            // Back on screen by other means (healed, recovered): an ordinary window.
+            .None if !park_table_contains(runtime.parked, window) => {
+                leave_scratchpad(mut runtime, window)
+            }
+            .None => {
+                let still_alive = Backend.is_process_running(window.app)
+                    && (Backend.displays_asleep()
+                        || Backend.screen_locked()
+                        || Backend.window_server_frame(window).is_some()
+                        || !((try Backend.frame(window)) is .Err(.Gone))
+                        || !confirm_gone(mut runtime, window))
+                if still_alive {
+                    continue
+                }
+                Backend.log("scratchpad: $window closed while hidden")
+                match stage_unpark(mut runtime, window) {
+                    .Some(staged) => closed.push(move staged)
+                    .None => {}
+                }
+                closed_windows.push(window)
+            }
+        }
+    }
+    commit_unparks(mut runtime, move closed)
+    for window in closed_windows {
+        if !park_table_contains(runtime.parked, window) {
+            leave_scratchpad(mut runtime, window)
+        }
+    }
+    if hid {
+        if (try persist_workspace_state_if_changed(mut runtime)) is .Err(error) {
+            Backend.log("scratchpad: could not persist workspace state: ${error.to_str()}")
+        }
+    }
+    hid
+}

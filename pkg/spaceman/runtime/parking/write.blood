@@ -1,0 +1,344 @@
+/// Single-window parking plans and position writes (`plan_park`, `write_park`, `park_window*`,
+/// and `park_from_recovery`).
+namespace spaceman.runtime
+
+/// Write a parked window's off-screen position from its recovery frame alone,
+/// without first reading it (its app may not be answering). A rolled-back
+/// switch uses it to supersede a restore the app has not yet applied: the write
+/// goes out on the window's cached handle, which an unanswering app keeps.
+priv fn park_from_recovery(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> ApplyOutcome needs { Backend } {
+    let .Some(original) = park_table_get(runtime.parked, window) else {
+        return .Applied
+    }
+    if stays_on_screen(runtime, window) {
+        return .Applied
+    }
+    let displays = outputs.frames()
+    let screens = outputs.screens()
+    let park_output = display_for_frame(original, displays.view_of()).unwrap_or(output)
+    let target = spaceman.Rect.parked_frame_clear_of(
+        park_output,
+        displays.view_of(),
+        screens.view_of(),
+        original,
+    )
+    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
+        return .Applied
+    }
+    let outcome = Backend.set_parked_position(move permit)
+    let _ = runtime.omitted_windows.remove(window)
+    Backend.log("park from recovery: $window from $original ($outcome)")
+    outcome
+}
+
+priv fn park_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> ApplyOutcome needs { Backend } {
+    park_window_with_capture(mut runtime, window, output, .Keep, outputs, .Capture)
+}
+
+priv fn park_window_with_capture(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    relocate: Relocate,
+    outputs: DisplayOutputs,
+    capture: DialogCapture,
+) -> ApplyOutcome needs { Backend } {
+    let plan = match plan_park(mut runtime, window, output, relocate, outputs, .None) {
+        .Ok(.Some(plan)) => move plan
+        .Ok(.None) => return .Applied
+        .Err(outcome) => return outcome
+    }
+    let capture_departing = capture is .Capture
+    let single: Vec<spaceman.PhysicalWindowId> = [window]
+    let departing: Vec<DepartingDialog> = if capture_departing {
+        let displays = outputs.frames()
+        let from_display = display_for_frame(plan.frame, displays.view_of()).unwrap_or(output)
+        capture_departing_app_dialogs(
+            mut runtime,
+            single.view_of(),
+            from_display,
+            .None,
+            outputs,
+        )
+    } else {
+        []
+    }
+    let .Some(permit) = acquire_park_permit(mut runtime, move plan) else {
+        return .Unavailable
+    }
+    let outcome = write_park(mut runtime, move permit)
+    if outcome is .Applied && capture_departing {
+        record_parked_app_dialogs(mut runtime, move departing, single.view_of())
+        clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+    }
+    outcome
+}
+
+/// Park a window that is moving to a hidden workspace on another display. It
+/// parks off the edge of the display it currently occupies (falling back to
+/// `from`): macOS can clamp a write off another display's edge back onto the
+/// window's own display, which used to fail the whole move. Its recovery frame
+/// moves from `from` onto `to` (same size, same place relative to the display),
+/// so showing the workspace, or recovering after a crash, brings it back on the
+/// display its workspace lives on.
+priv fn park_window_across(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.Rect,
+    to: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> ApplyOutcome needs { Backend } {
+    park_window_with_capture(
+        mut runtime,
+        window,
+        from,
+        .Across { from, to },
+        outputs,
+        .Capture,
+    )
+}
+
+/// Park a window that is joining a hidden workspace with its recovery frame at
+/// `remembered` (position and size), so showing the workspace brings it back at
+/// its remembered frame.
+priv fn park_window_at(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.Rect,
+    remembered: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> ApplyOutcome needs { Backend } {
+    park_window_with_capture(
+        mut runtime,
+        window,
+        from,
+        .At { frame: remembered },
+        outputs,
+        .Capture,
+    )
+}
+
+/// Read where parking `window` hides it and which recovery frame that records,
+/// writing nothing. `.Ok(.None)`: there is nothing to hide (the window stays on
+/// screen everywhere, or is already off screen by its app's own doing, or
+/// already parked and out of Accessibility's reach while the window server
+/// lists it, #844). `server_frames`, one window-server snapshot shared by a
+/// batch of parks, stands in for a per-window read.
+priv fn plan_park(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    relocate: Relocate,
+    outputs: DisplayOutputs,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> std.Result<Option<ParkPlan>, ApplyOutcome> needs { Backend } {
+    if stays_on_screen(runtime, window) {
+        return .Ok(.None)
+    }
+    let ax_frame = match try Backend.frame(window) {
+        .Ok(frame) => frame
+        .Err(.Gone) => {
+            // A parked window the window server still lists stays parked with
+            // its recovery frame and workspace; forgetting it as closed would
+            // strand its record unowned and halt every cycle (#844).
+            if park_table_contains(runtime.parked, window) {
+                if !confirm_gone(mut runtime, window) {
+                    if park_table_get(runtime.parked, window) is .Some(original) {
+                        let displays = outputs.frames()
+                        let recovery =
+                            relocated_recovery_frame(original, relocate, displays.view_of())
+                        if recovery != original && !record_recovery(mut runtime, window, recovery) {
+                            return .Err(.Unavailable)
+                        }
+                    }
+                    Backend.log("park skip: $window already parked and unreachable")
+                    return .Ok(.None)
+                }
+            } else if !confirm_gone_with(mut runtime, window, server_frames) {
+                return .Err(.Unavailable)
+            }
+            return .Err(.Gone)
+        }
+        // A batch's showing float whose app is too slow to be read is planned
+        // from the window server's snapshot (#1036): a slow float does not hold
+        // a switch away from its workspace.
+        .Err(.Unavailable) => {
+            let fallback: Option<spaceman.Rect> = if !park_table_contains(runtime.parked, window)
+                && runtime.workspaces.floating_workspace_of(window).is_some()
+            {
+                match server_frames {
+                    .Some(frames) => frames.get_cloned(window.window_id)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            match fallback {
+                .Some(frame) => frame
+                .None => return .Err(.Unavailable)
+            }
+        }
+    }
+    // Prefer the window server's frame: Accessibility reads can be stale right
+    // after a move, which would misclassify the window and record a wrong
+    // recovery frame.
+    let server = match server_frames {
+        .Some(frames) => frames.get_cloned(window.window_id)
+        .None => Backend.window_server_frame(window)
+    }
+    let frame = server.unwrap_or(ax_frame)
+    let was_parked = park_table_contains(runtime.parked, window)
+    let displays = outputs.frames()
+    let recovery_frame = if !frame.shows_on(displays.view_of()) && !was_parked {
+        let lost = display_watch_lost_displays(runtime.displays)
+        if !frame.shows_on(lost)
+            || runtime.workspaces.workspace_of_any(window).is_none()
+            || Backend.confirms_set_aside(window)
+        {
+            // The app keeps this window off-screen itself (or it is minimized /
+            // hidden). There is nothing to hide and no on-screen frame worth
+            // recording for recovery.
+            Backend.log("park skip: $window already off-screen at $frame")
+            return .Ok(.None)
+        }
+        let empty: Vec<spaceman.Rect> = []
+        frame.onto_displays(empty.view_of(), output)
+    } else {
+        frame
+    }
+    let original = park_table_get(runtime.parked, window).unwrap_or(recovery_frame)
+    let recovery = relocated_recovery_frame(original, relocate, displays.view_of())
+    // Park off the display the window currently occupies (falling back to
+    // `output` when already off-screen) so macOS does not clamp a cross-display
+    // write back on-screen. Use the window's current size so a grown window
+    // leaves nothing showing.
+    let park_output = display_for_frame(frame, displays.view_of()).unwrap_or(output)
+    let park_size = spaceman.Rect {
+        width: if frame.width >= ax_frame.width { frame.width } else { ax_frame.width }
+        height: if frame.height >= ax_frame.height { frame.height } else { ax_frame.height }
+        ..frame
+    }
+    let screens = outputs.screens()
+    let target = spaceman.Rect.parked_frame_clear_of(
+        park_output,
+        displays.view_of(),
+        screens.view_of(),
+        park_size,
+    )
+    .Ok(.Some(ParkPlan {
+        window
+        frame
+        was_parked
+        original
+        recovery
+        target
+    }))
+}
+
+priv fn relocated_recovery_frame(
+    original: spaceman.Rect,
+    relocate: Relocate,
+    displays: [spaceman.Rect],
+) -> spaceman.Rect {
+    match relocate {
+        .At { frame: remembered } => remembered
+        .Across { from, to } => {
+            if from != to
+                && (from.contains_center(original)
+                    || display_for_frame(original, displays) == .Some(from))
+            {
+                translate_frame_to_output(original, from, to)
+            } else {
+                original
+            }
+        }
+        .Keep => original
+    }
+}
+
+/// Recovery metadata saved from a consumed `ParkPermit` so a caller can undo a
+/// park that did not land (64 bytes).
+@derive(Copy, Eq, Show)
+priv struct ParkUndo {
+    priv window: spaceman.PhysicalWindowId
+    priv original: spaceman.Rect
+    priv recovery: spaceman.Rect
+    priv was_parked: bool
+}
+
+/// Move a planned window off screen, consuming the `ParkPermit` proving its
+/// recovery frame is already durable. A write that does not land puts the
+/// window back where it was and its record as it was.
+priv fn write_park(
+    mut runtime: WorkspaceRuntime,
+    move permit: ParkPermit,
+) -> ApplyOutcome needs { Backend } {
+    let (outcome, undo) = send_park(mut runtime, move permit)
+    if !(outcome is .Applied) {
+        return undo_park(mut runtime, undo, outcome)
+    }
+    outcome
+}
+
+/// Send a planned park, consuming its `ParkPermit` and leaving a write that
+/// does not land to the caller.
+priv fn send_park(
+    mut runtime: WorkspaceRuntime,
+    move permit: ParkPermit,
+) -> (ApplyOutcome, ParkUndo) needs { Backend } {
+    let window = permit.window
+    let frame = permit.frame
+    let undo = ParkUndo {
+        window
+        original: permit.original
+        recovery: permit.recovery
+        was_parked: permit.was_parked
+    }
+    let outcome = Backend.set_parked_position(move permit)
+    Backend.log("park: $window from ${undo.recovery} ($outcome)")
+    if outcome is .Applied {
+        park_table_park_applied_from(mut runtime.parked, window, Backend.now(), frame)
+        let _ = runtime.omitted_windows.remove(window)
+    }
+    (outcome, undo)
+}
+
+/// Put a window whose park did not land back where it was, and its record as
+/// it was. Returns `.Unavailable` when a reported `.Gone` is refuted so callers
+/// never retire a live window or strand its recovery record.
+priv fn undo_park(
+    mut runtime: WorkspaceRuntime,
+    undo: ParkUndo,
+    outcome: ApplyOutcome,
+) -> ApplyOutcome needs { Backend } {
+    let window = undo.window
+    // Undo onto the frame it had, not the display it was heading to.
+    // If reverting the durable record fails, `record_recovery` already
+    // rolled `runtime.parked` back to what remains on disk (`recovery`);
+    // never diverge memory from disk by inserting an unpersisted frame.
+    if undo.recovery != undo.original {
+        let _ = record_recovery(mut runtime, window, undo.original)
+    }
+    if !undo.was_parked {
+        let target = restore_target(runtime, undo.original)
+        let restored = restore_window_to(mut runtime, window, target)
+        if outcome is .Gone
+            && (!(restored is .Gone) || park_table_contains(runtime.parked, window))
+        {
+            return .Unavailable
+        }
+    } else if outcome is .Gone && !confirm_gone(mut runtime, window) {
+        return .Unavailable
+    }
+    outcome
+}

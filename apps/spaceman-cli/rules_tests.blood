@@ -1,0 +1,280 @@
+/// CLI parity tests for `rules` and cross-section edit preservation
+/// (oracle: `src/cli/tests/{rules,edits}.rs`).
+namespace spaceman_cli
+
+// --- oracle: src/cli/tests/rules.rs (5 tests) ---
+
+test "rules_list_add_position_and_remove_by_index_and_bundle_id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "rules", ["list"])?.stdout == .Some("No rules configured.")
+
+        // Add route rule (creates version = 1 file).
+        let r1 = run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.tinyspeck.slackmacgap", "--workspace", "2", "--json"],
+        )?
+        assert r1.exit_code == 0
+        let r1_json = parse_stdout_json(r1)?
+        let r1_rule = r1_json.get("rule")?
+        assert r1_rule.get("index")?.as_i64() == .Some(1)
+        assert r1_rule.get("bundle_id")?.as_str() == .Some("com.tinyspeck.slackmacgap")
+        assert r1_rule.get("action")?.as_str() == .Some("route")
+        assert r1_rule.get("workspace")?.as_i64() == .Some(2)
+
+        // Add named workspace route rule (lowercase normalizes to uppercase).
+        let r2 = run_command_at(path, "rules", ["add", "--app=ai.opencode.desktop", "--workspace=d"])?
+        assert r2.exit_code == 0
+        assert r2.stdout == .Some("added rule 2: bundle_id=ai.opencode.desktop -> workspace D")
+
+        // Insert title-specific float rule at position 1 (first-match wins).
+        let r3 = run_command_at(
+            path,
+            "rules",
+            [
+                "add",
+                "--app",
+                "com.tinyspeck.slackmacgap",
+                "--title",
+                "Preferences",
+                "--float",
+                "--position",
+                "1",
+            ],
+        )?
+        assert r3.exit_code == 0
+
+        // Add ignore rule.
+        let r4 = run_command_at(path, "rules", ["add", "--app", "com.granola.app", "--ignore"])?
+        assert r4.exit_code == 0
+
+        // Validate with real Config.parse and check first-match semantics.
+        let config = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert config.patch("com.tinyspeck.slackmacgap", sample_observed_window(.Some("Preferences")))
+            == spaceman.DispositionPatch.from_disposition(.Floating)
+        assert config.patch("com.tinyspeck.slackmacgap", sample_observed_window(.Some("General")))
+            == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.two()))
+        assert config.patch("ai.opencode.desktop", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.named('D')?))
+        assert config.patch("com.granola.app", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Ignored)
+
+        // List as JSON.
+        let listed = parse_stdout_json(run_command_at(path, "rules", ["list", "--json"])?)?
+        let rules = listed.get("rules")?
+        assert rules.is_array()
+        assert rules.len() == 4
+        assert rules.at(0)?.get("title")?.as_str() == .Some("Preferences")
+        assert rules.at(0)?.get("action")?.as_str() == .Some("float")
+        assert rules.at(2)?.get("workspace")?.as_str() == .Some("D")
+
+        // Remove by 1-based index (remove com.granola.app at index 4).
+        let rem_idx = run_command_at(path, "rules", ["remove", "4", "--json"])?
+        assert rem_idx.exit_code == 0
+        let rem_idx_json = parse_stdout_json(rem_idx)?
+        let removed_idx = rem_idx_json.get("removed")?
+        assert removed_idx.is_array()
+        assert removed_idx.len() == 1
+        assert removed_idx.at(0)?.get("bundle_id")?.as_str() == .Some("com.granola.app")
+        assert rem_idx_json.get("remaining")?.as_i64() == .Some(3)
+
+        // Remove by --app bundle-id (removes both slack rules).
+        let rem_app = run_command_at(
+            path,
+            "rules",
+            ["remove", "--app", "com.tinyspeck.slackmacgap", "--json"],
+        )?
+        assert rem_app.exit_code == 0
+        let rem_app_json = parse_stdout_json(rem_app)?
+        let removed_app = rem_app_json.get("removed")?
+        assert removed_app.is_array()
+        assert removed_app.len() == 2
+        assert rem_app_json.get("remaining")?.as_i64() == .Some(1)
+
+        // Remove last remaining rule by positional bundle-id.
+        let rem_pos_app = run_command_at(path, "rules", ["remove", "ai.opencode.desktop"])?
+        assert rem_pos_app.exit_code == 0
+        assert run_command_at(path, "rules", ["list"])?.stdout == .Some("No rules configured.")
+        assert (try spaceman.config.Config.parse(read_test_config(path)?)).is_ok()
+    }
+}
+
+test "rules_add_tile_writes_a_tile_rule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-tile")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let added = run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.apple.systempreferences", "--tile"],
+        )?
+        assert added.exit_code == 0
+        assert added.stdout == .Some("added rule 1: bundle_id=com.apple.systempreferences -> tile")
+        let config = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert config.patch("com.apple.systempreferences", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Tiled)
+
+        let conflicting_cases: Vec<Vec<str>> = [
+            ["add", "--app", "com.example.App", "--tile", "--float"],
+            ["add", "--app", "com.example.App", "--ignore", "--tile"],
+            ["add", "--app", "com.example.App", "--tile=yes"],
+        ]
+        for args in conflicting_cases {
+            assert run_command_at(path, "rules", args)?.exit_code == 1
+        }
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--tile", "--workspace", "2"],
+        )?.exit_code == 1
+    }
+}
+
+test "rules_rejects_invalid_inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        // Missing matcher.
+        assert run_command_at(path, "rules", ["add", "--float"])?.exit_code == 1
+        // Missing action.
+        assert run_command_at(path, "rules", ["add", "--app", "com.example.App"])?.exit_code == 1
+        // Conflicting actions.
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--float", "--ignore"],
+        )?.exit_code == 1
+        // Invalid workspace.
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--workspace", "11"],
+        )?.exit_code == 1
+        // Out of range position (0 or 2 when empty).
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--float", "--position", "0"],
+        )?.exit_code == 1
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--float", "--position", "2"],
+        )?.exit_code == 1
+        // Remove out-of-range / nonexistent.
+        assert run_command_at(path, "rules", ["remove", "0"])?.exit_code == 1
+        assert run_command_at(path, "rules", ["remove", "1"])?.exit_code == 1
+        assert run_command_at(path, "rules", ["remove", "com.missing.App"])?.exit_code == 1
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "rules_add_accepts_literal_help_flag_as_title" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-help-title")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let added = run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.Editor", "--title", "--help", "--float", "--json"],
+        )?
+        assert added.exit_code == 0
+        let parsed = parse_stdout_json(added)?
+        assert parsed.get("rule")?.get("title")?.as_str() == .Some("--help")
+        assert parsed.get("rule")?.get("action")?.as_str() == .Some("float")
+
+        let listed = run_command_at(path, "rules", ["list", "--json"])?
+        assert listed.exit_code == 0
+        let list_json = parse_stdout_json(listed)?
+        assert list_json.get("rules")?.at(0)?.get("title")?.as_str() == .Some("--help")
+
+        let help_only = run_command_at(path, "rules", ["add", "--help"])?
+        assert help_only.exit_code == 0
+        assert require_stdout(help_only)?.contains("Manage ordered, first-match window rules")
+    }
+}
+
+test "rules_remove_matches_bundle_id_ascii_case_insensitively" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let added = run_command_at(path, "rules", ["add", "--app", "com.apple.Safari", "--float"])?
+        assert added.exit_code == 0
+
+        let removed = run_command_at(path, "rules", ["remove", "COM.APPLE.SAFARI", "--json"])?
+        assert removed.exit_code == 0
+        let parsed = parse_stdout_json(removed)?
+        assert parsed.get("removed")?.at(0)?.get("bundle_id")?.as_str() == .Some("com.apple.Safari")
+        assert parsed.get("remaining")?.as_i64() == .Some(0)
+    }
+}
+
+// --- oracle: src/cli/tests/edits.rs (1 test) ---
+
+test "edits_preserve_other_sections_and_named_rule_workspaces_appear_in_list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-preserve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        // The example leaves `[shortcuts]` commented out so copying it changes nothing; add one
+        // here so every edit below has to carry a real table through untouched.
+        let source = std.sys.Fs.read_text("fixtures/config.example.toml")?
+        source.push("\n[shortcuts]\ndefaults = true\n\n[shortcuts.bindings]\n\"alt+shift+b\" = \"balance\"\n")
+        write_test_config(dir, path, source)?
+
+        // Verify example config parses cleanly through all read commands.
+        assert run_command_at(path, "config", ["check", "--json"])?.exit_code == 0
+        let initial_rules = parse_stdout_json(run_command_at(path, "rules", ["list", "--json"])?)?
+        let initial_list = initial_rules.get("rules")?
+        assert initial_list.is_array()
+        assert initial_list.len() >= 4
+
+        // Edit settings, add a named-workspace rule (W), and assign workspace 3.
+        assert run_command_at(path, "config", ["set", "hud", "false"])?.exit_code == 0
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.Writer", "--workspace", "W"],
+        )?.exit_code == 0
+        assert run_command_at(path, "workspaces", ["assign", "3", "secondary"])?.exit_code == 0
+
+        // Re-parse with strict Config.parse and verify all sections survived intact.
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert !parsed.hud()
+        assert parsed.hud_style() == .Icons
+        assert parsed.patch("com.example.Writer", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.named('W')?))
+        assert parsed.patch("com.granola.app", sample_observed_window(.None))
+            == spaceman.DispositionPatch.from_disposition(.Ignored)
+        // The appended [shortcuts] table survives every edit above.
+        let shortcuts = parsed.shortcuts()
+        assert shortcuts.defaults
+        assert shortcuts.bindings.len() == 1
+        assert shortcuts.bindings[0].source == "alt+shift+b"
+
+        // Named workspace W (only referenced by a rule) appears in workspaces list with default main.
+        let workspaces = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let w_entry = find_workspace_entry(workspaces, "W")?
+        assert w_entry.get("monitor")?.as_str() == .Some("main")
+        assert w_entry.get("configured")?.as_bool() == .Some(false)
+    }
+}

@@ -1,0 +1,395 @@
+/// Pure, comment-preserving `config.toml` mutations and revision hashing for Settings and the
+/// HUD menu.
+///
+/// Every edit validates the input document and the rendered output with `Config.parse`, unsets
+/// default-valued keys, and prunes emptied `[settings.gaps]`, `[settings]`, `[labs]`,
+/// `[shortcuts.bindings]`, and `[shortcuts]` tables. Low-level TOML CST primitives live in
+/// `edit/toml.blood`; rule and shortcut edits live in `edit/rules.blood` and
+/// `edit/shortcuts.blood`.
+namespace spaceman.config
+
+/// Revision sentinel representing a `config.toml` file that does not exist on disk.
+pub const MISSING_CONFIG_REVISION: u64 = 0
+
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+
+/// One `[[rules]]` entry in `config.toml` order, preserving user-authored matcher casing.
+@derive(Eq, Show)
+pub struct RuleEntry {
+    pub index: u64
+    pub bundle_id: Option<str>
+    pub exact_title: Option<str>
+    pub title_contains: Option<str>
+    pub action: spaceman.RuleAction
+    pub every_window: bool
+}
+
+/// Whether setting an unconfigured named workspace to its default display declares it in
+/// `config.toml` or leaves it absent.
+@derive(Copy, Eq, Show)
+pub enum Edit.AbsentWorkspace {
+    Declare
+    KeepAbsent
+}
+
+/// One structured, comment-preserving edit to `config.toml`.
+@derive(Eq, Show)
+pub enum Edit {
+    SetHud { state: spaceman.ToggleState }
+    SetHudMode { mode: spaceman.HudMode }
+    SetHudPosition { position: spaceman.HudPosition }
+    SetMenuBarIcon { icon: spaceman.MenuBarIcon }
+    SetMouseFollowsFocus { mode: spaceman.MouseFollowsFocus }
+    SetPauseOnBuiltinDisplay { state: spaceman.ToggleState }
+    SetLayout { mode: spaceman.LayoutMode }
+    SetSpacing { spacing: spaceman.Spacing }
+    SetPerDisplayWorkspaces { state: spaceman.ToggleState }
+    SetWorkspaceMonitor {
+        workspace: spaceman.WorkspaceId
+        selector: spaceman.DisplaySelector
+        absent_default: Edit.AbsentWorkspace = .Declare
+    }
+    ToggleWorkspaceLaunch { workspace: spaceman.WorkspaceId, bundle_id: Option<str> }
+    SetAppWideRule { bundle_id: str, action: Option<spaceman.RuleAction> }
+    AddRule { bundle_id: str, title_contains: Option<str>, action: spaceman.RuleAction }
+    UpdateRule { index: u64, revision: u64, title_filter: spaceman.TitleFilterUpdate, action: spaceman.RuleAction }
+    RemoveRule { index: u64, revision: u64 }
+    SetDefaultFloat { bundle_id: str, mode: spaceman.DefaultFloatMode }
+    SetSwipeMode { fingers: Option<spaceman.Fingers> }
+    SetSwipeThreshold { threshold: spaceman.Swipe.Threshold }
+    SetLab { feature: spaceman.LabFeature, state: spaceman.ToggleState }
+    SetShortcutModifier { modifier: spaceman.Modifiers }
+    SetShortcut {
+        command: str
+        chord: Option<spaceman.Chord>
+        active_named: Vec<spaceman.WorkspaceId> = []
+    }
+    ResetShortcuts
+}
+
+/// Rendered TOML source, validated `Config`, FNV-1a revision, and whether the edit changed the
+/// source text, produced by `apply_edit`.
+@derive(Eq, Show)
+pub struct EditedConfig {
+    pub source: str
+    pub config: Config
+    pub revision: u64
+    pub changed: bool
+}
+
+/// Deterministic 64-bit FNV-1a hash of raw `config.toml` bytes (`0` for an empty string).
+pub fn source_revision(source: str) -> u64 {
+    if source.is_empty() {
+        return MISSING_CONFIG_REVISION
+    }
+    let hash: u64 = FNV_OFFSET_BASIS
+    let bytes: [u8] = source
+    for byte in bytes {
+        hash = (hash ^ byte.to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    hash
+}
+
+/// Applies `edit` to `source`, validating both the input and rendered TOML with `Config.parse`.
+pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
+    let parsed = Config.parse(source)?
+    let rendered = match edit {
+        .SetHud { state } => {
+            let raw: Option<str> = match state {
+                .On => .None
+                .Off => .Some("false")
+            }
+            Edit.set_setting(source, "hud", raw)?
+        }
+        .SetHudMode { mode } => match mode {
+            .Off => Edit.set_setting(source, "hud", .Some("false"))?
+            .Icons => {
+                let next = Edit.set_setting(source, "hud", .None)?
+                Edit.set_setting(next, "hud_style", .None)?
+            }
+            .Layouts => {
+                let next = Edit.set_setting(source, "hud", .None)?
+                Edit.set_setting(next, "hud_style", .Some(toml.format_toml_string("layouts")))?
+            }
+        }
+        .SetHudPosition { position } => Edit.set_setting(
+            source,
+            "hud_position",
+            Edit.non_default_string(position.to_str(), spaceman.HudPosition.default().to_str()),
+        )?
+        .SetMenuBarIcon { icon } => Edit.set_setting(
+            source,
+            "menu_bar_icon",
+            Edit.non_default_string(icon.to_str(), spaceman.MenuBarIcon.default().to_str()),
+        )?
+        .SetMouseFollowsFocus { mode } => Edit.set_setting(
+            source,
+            "mouse_follows_focus",
+            Edit.non_default_string(mode.to_str(), spaceman.MouseFollowsFocus.default().to_str()),
+        )?
+        .SetPauseOnBuiltinDisplay { state } => {
+            let raw: Option<str> = match state {
+                .On => .Some("true")
+                .Off => .None
+            }
+            Edit.set_setting(source, "pause_on_builtin_display", raw)?
+        }
+        .SetLayout { mode } => Edit.set_setting(
+            source,
+            "layout",
+            Edit.non_default_string(mode.to_str(), spaceman.LayoutMode.default().to_str()),
+        )?
+        .SetSpacing { spacing } => Edit.apply_spacing(source, parsed.spacing(), spacing)?
+        .SetPerDisplayWorkspaces { state } => {
+            let raw: Option<str> = match state {
+                .On => .Some("true")
+                .Off => .None
+            }
+            Edit.set_setting(source, "per_display_workspaces", raw)?
+        }
+        .SetWorkspaceMonitor { workspace, selector, absent_default } =>
+            apply_workspace_monitor(source, workspace, selector, absent_default)?
+        .ToggleWorkspaceLaunch { workspace, bundle_id } =>
+            Edit.apply_toggle_launch(source, parsed, workspace, bundle_id)?
+        .SetAppWideRule { bundle_id, action } =>
+            apply_app_wide_rule(source, bundle_id, action)?
+        .AddRule { bundle_id, title_contains, action } =>
+            apply_add_rule(source, bundle_id, title_contains, action)?
+        .UpdateRule { index, revision, title_filter, action } =>
+            apply_update_rule(source, index, revision, title_filter, action)?
+        .RemoveRule { index, revision } =>
+            apply_remove_rule(source, index, revision)?
+        .SetDefaultFloat { bundle_id, mode } => {
+            let action: Option<spaceman.RuleAction> = match mode {
+                .Float => .None
+                .Tile => .Some(.Tile)
+                .Pin => .Some(.Pin)
+            }
+            apply_app_wide_rule(source, bundle_id, action)?
+        }
+        .SetSwipeMode { fingers } => Edit.apply_swipe_mode(source, fingers)?
+        .SetSwipeThreshold { threshold } => {
+            let raw: Option<str> = if threshold == spaceman.Swipe.Threshold.default() {
+                .None
+            } else {
+                .Some("${threshold.percent()}")
+            }
+            Edit.set_setting(source, "trackpad_swipe_threshold", raw)?
+        }
+        .SetLab { feature, state } => {
+            let raw: Option<str> = match state {
+                .On => .Some("true")
+                .Off => .None
+            }
+            Edit.set_table_key(source, "labs", feature.key(), raw)?
+        }
+        .SetShortcutModifier { modifier } =>
+            apply_shortcut_modifier(source, parsed, modifier)?
+        .SetShortcut { command, chord, active_named } =>
+            apply_set_shortcut(source, parsed, command, chord, active_named.view_of())?
+        .ResetShortcuts => apply_reset_shortcuts(source)?
+    }
+    let config = try {
+        Config.parse(rendered)?
+    } catch {
+        error => fail Error {
+            kind: .Invalid
+            line: error.line
+            column: error.column
+            message: "refusing to write invalid config.toml: ${error.to_str()}"
+        }
+    }
+    let changed = rendered != source
+    let revision = source_revision(rendered)
+    EditedConfig { source: move rendered, config: move config, revision, changed }
+}
+
+// ---------------------------------------------------------------------------
+// Settings, spacing, swipe, and workspace launch edits
+// ---------------------------------------------------------------------------
+
+priv fn Edit.set_table_key(
+    source: str,
+    table: str,
+    key: str,
+    raw_value: Option<str>,
+) -> str fails { Error } {
+    let path = "$table.$key"
+    match raw_value {
+        .Some(raw) => set_toml_raw(source, path, raw)?
+        .None => {
+            let next = remove_path(source, path, TOML_SPEC)?
+            if next != source {
+                remove_empty_table_header(next, table, TOML_SPEC)?
+            } else {
+                remove_table_if_empty(next, table, TOML_SPEC)?
+            }
+        }
+    }
+}
+
+priv fn Edit.set_setting(
+    source: str,
+    key: str,
+    raw_value: Option<str>,
+) -> str fails { Error } {
+    Edit.set_table_key(source, "settings", key, raw_value)?
+}
+
+priv fn Edit.non_default_string(value: str, default_value: str) -> Option<str> {
+    if value == default_value {
+        .None
+    } else {
+        .Some(toml.format_toml_string(value))
+    }
+}
+
+priv fn Edit.set_gap(
+    source: str,
+    name: str,
+    raw_value: Option<str>,
+) -> str fails { Error } {
+    let path = "settings.gaps.$name"
+    match raw_value {
+        .Some(raw) => set_subtable_raw(
+            source,
+            SubtablePath { parent: "settings", child: "gaps", key: name.clone() },
+            raw,
+        )?
+        .None => {
+            let next = remove_path(source, path, TOML_SPEC)?
+            let without_gaps = remove_table_if_empty(next, "settings.gaps", TOML_SPEC)?
+            remove_table_if_empty(without_gaps, "settings", TOML_SPEC)?
+        }
+    }
+}
+
+priv fn Edit.read_outer_gap(root: toml.Value) -> Option<i32> {
+    let .Some(settings) = root.get("settings") else { return .None }
+    let .Some(gaps) = settings.get("gaps") else { return .None }
+    let .Some(.Int(raw)) = gaps.get("outer") else { return .None }
+    (try spaceman.Spacing.check_outer(raw)).ok()
+}
+
+priv fn Edit.apply_spacing(
+    source: str,
+    current: spaceman.Spacing,
+    target: spaceman.Spacing,
+) -> str fails { Error } {
+    for key in spaceman.SPACING_KEYS {
+        let value = key.get(target)
+        try {
+            let _ = key.check(value.to_i64())?
+        } catch {
+            spaceman.Spacing.Error { message } => fail Error { kind: .Invalid, message }
+        }
+    }
+    let root = parse_toml(source)?
+    let outer = Edit.read_outer_gap(root)
+    let out = source.clone()
+    for key in spaceman.SPACING_KEYS {
+        let value = key.get(target)
+        if key.get(current) == value {
+            continue
+        }
+        let raw: Option<str> = if key.is_written(value, outer) {
+            .Some("$value")
+        } else {
+            .None
+        }
+        out = match key.gap_name() {
+            .Some(name) => Edit.set_gap(out, name, raw)?
+            .None => Edit.set_setting(out, key.path(), raw)?
+        }
+    }
+    out
+}
+
+priv fn Edit.apply_swipe_mode(
+    source: str,
+    fingers: Option<spaceman.Fingers>,
+) -> str fails { Error } {
+    let next = match fingers {
+        .None => Edit.set_setting(source, "trackpad_swipe", .Some("false"))?
+        .Some(.Three) => {
+            let enabled = Edit.set_setting(source, "trackpad_swipe", .None)?
+            Edit.set_setting(enabled, "trackpad_swipe_fingers", .None)?
+        }
+        .Some(.Four) => {
+            let enabled = Edit.set_setting(source, "trackpad_swipe", .None)?
+            Edit.set_setting(enabled, "trackpad_swipe_fingers", .Some("4"))?
+        }
+    }
+    Edit.set_table_key(next, "labs", "four_finger_swipe", .None)?
+}
+
+priv fn Edit.apply_toggle_launch(
+    source: str,
+    parsed: Config,
+    workspace: spaceman.WorkspaceId,
+    bundle_id: Option<str>,
+) -> str fails { Error } {
+    let canonical = workspace.canonical()
+    let next: Vec<str> = []
+    if bundle_id is .Some(target) {
+        let existing = parsed.workspace_launches(canonical)
+        let removed = false
+        for item in existing {
+            if spaceman.same_bundle_id(item, target) {
+                removed = true
+            } else {
+                next.push(item.clone())
+            }
+        }
+        if !removed {
+            next.push(target.clone())
+        }
+        if !next.is_empty() {
+            let _ = WorkspaceLaunch.new(canonical, next.clone())?
+        }
+    }
+
+    let root = parse_toml(source)?
+    let found_index: Option<u64> = .None
+    let has_monitor = false
+    let count: u64 = 0
+    if root.get("workspaces") is .Some(.Array(items)) {
+        count = items.len()
+        found_index = find_workspace_entry(items.view_of(), canonical)
+        if found_index is .Some(index) {
+            has_monitor = items[index].get("monitor").is_some()
+        }
+    }
+    let keep_named = canonical.letter().is_some() && !routes_to(root, canonical) && !has_monitor
+
+    if next.is_empty() {
+        let .Some(index) = found_index else {
+            return source.clone()
+        }
+        if has_monitor {
+            return remove_path(source, "workspaces[$index].launch", TOML_SPEC)?
+        }
+        if keep_named {
+            let without_launch = remove_path(source, "workspaces[$index].launch", TOML_SPEC)?
+            return set_toml_string(without_launch, "workspaces[$index].monitor", "main")?
+        }
+        return remove_array_table(source, "workspaces", index, TOML_SPEC)?
+    }
+
+    let raw_launch = if next.len() == 1 {
+        toml.format_toml_string(next[0])
+    } else {
+        format_string_array(next.view_of())
+    }
+    match found_index {
+        .Some(index) => set_toml_raw(source, "workspaces[$index].launch", raw_launch)?
+        .None => {
+            let fields: Vec<(str, str)> = [
+                ("workspace", format_workspace_literal(canonical)),
+                ("launch", raw_launch),
+            ]
+            insert_array_table(source, "workspaces", count, fields.view_of(), TOML_SPEC)?
+        }
+    }
+}

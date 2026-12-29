@@ -1,0 +1,215 @@
+/// Linux-runnable tests for the native event-ring batch decoder and `StickyFlags`.
+namespace spaceman.macos
+
+priv fn events_test_push_frame(mut out: Vec<u8>, kind: u16, payload: [u8]) {
+    wire_write_u16(mut out, kind)
+    wire_write_u16(mut out, 0u16)
+    wire_write_u32(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+test "StickyFlags decodes every bit independently" {
+    assert StickyFlags.from_bits(0u32).is_empty()
+    let all = StickyFlags.from_bits(0x7FFu32)
+    assert all.terminate
+    assert all.signal_quit
+    assert all.ax_dirty
+    assert all.ax_window_created
+    assert all.ax_title_changed
+    assert all.frontmost_changed
+    assert all.active_space_changed
+    assert all.displays_changed
+    assert all.swipe_tap_disabled
+    assert all.session_locked
+    assert !all.is_empty()
+    assert !StickyFlags.from_bits(0x3FFu32).session_locked
+    let locked_only = StickyFlags.from_bits(SM_STICKY_SESSION_LOCKED)
+    assert locked_only.session_locked
+    assert !locked_only.swipe_tap_disabled
+    assert !locked_only.ax_dirty
+    assert !locked_only.is_empty()
+    assert StickyFlags.from_bits(1u32 << 7).is_empty()
+}
+
+test "events_decode_batch decodes all 7 record kinds" {
+    let ring = Vec.with_capacity_u8(256)
+
+    // 1. Hotkey
+    let p1 = Vec.new<u8>()
+    wire_write_u32(mut p1, 3u32)
+    events_test_push_frame(mut ring, SM_EVENT_HOTKEY, p1)
+
+    // 2. Key (OptionChord)
+    let p2 = Vec.new<u8>()
+    wire_write_u8(mut p2, SM_KEY_SUB_OPTION_CHORD)
+    wire_write_u32(mut p2, 18u32)
+    wire_write_u32(mut p2, spaceman.OPTION_KEY)
+    events_test_push_frame(mut ring, SM_EVENT_KEY, p2)
+
+    // 3. TouchReport
+    let p3 = Vec.new<u8>()
+    wire_write_f64(mut p3, 12.5)
+    wire_write_i32(mut p3, 300)
+    wire_write_i32(mut p3, 400)
+    wire_write_u8(mut p3, SM_TOUCH_FLAG_NATURAL_SCROLL | SM_TOUCH_FLAG_HAS_IDS)
+    wire_write_u8(mut p3, 1u8)
+    wire_write_u8(mut p3, 1u8)
+    wire_write_f64(mut p3, 0.25)
+    wire_write_f64(mut p3, 0.75)
+    wire_write_u64(mut p3, 99u64)
+    events_test_push_frame(mut ring, SM_EVENT_TOUCH_REPORT, p3)
+
+    // 4. StatusAction (SwitchWorkspace 106)
+    let p4 = Vec.new<u8>()
+    wire_write_u8(mut p4, SM_STATUS_CMD_SWITCH_WORKSPACE)
+    wire_write_u8(mut p4, 106u8)
+    events_test_push_frame(mut ring, SM_EVENT_STATUS_ACTION, p4)
+
+    // 5. OpenUrl
+    let p5 = Vec.new<u8>()
+    wire_write_str(mut p5, "spaceman://settings/shortcuts")
+    events_test_push_frame(mut ring, SM_EVENT_OPEN_URL, p5)
+
+    // 6. Hud (MenuPick)
+    let p6 = Vec.new<u8>()
+    wire_write_u8(mut p6, SM_HUD_EV_MENU_PICK)
+    wire_write_u8(mut p6, 0u8)
+    wire_write_u8(mut p6, 2u8)
+    wire_write_u8(mut p6, SM_HUD_MENU_TOGGLE_PIN)
+    wire_write_f32(mut p6, 10.0f32)
+    wire_write_f32(mut p6, 20.0f32)
+    wire_write_optional_str(mut p6, .Some("com.example.app"))
+    events_test_push_frame(mut ring, SM_EVENT_HUD, p6)
+
+    // 7. OverlayAction (Swap Right)
+    let win = spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(7, 8u64), 9u32)
+    let p7 = Vec.new<u8>()
+    wire_write_u8(mut p7, SM_OVERLAY_CMD_SWAP)
+    wire_write_window_id(mut p7, win)
+    wire_write_u8(mut p7, SM_DIR_RIGHT)
+    events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p7)
+
+    let batch = events_decode_batch(SM_STICKY_AX_DIRTY, 2u32, ring)
+    assert batch.sticky.ax_dirty
+    assert !batch.sticky.terminate
+    assert batch.dropped == 2u32
+    assert batch.malformed == 0u32
+    assert batch.events.len() == 7
+    assert batch.events[0] is .Hotkey { id: 3u32 }
+    assert batch.events[1] is .Key { event: .OptionChord { key_code: 18u32, .. } }
+    match batch.events[2] {
+        .Touch { sample } => {
+            assert sample.pointer == (300, 400)
+            assert sample.natural_scroll
+            assert !sample.tap_reset
+            assert sample.report.len() == 1
+            assert sample.report.identity_count == 1
+        }
+        _ => assert false
+    }
+    assert batch.events[3] is .StatusAction { action: .SwitchWorkspace }
+    assert batch.events[4] is .OpenUrl
+    assert batch.events[5] is .Hud { event: .MenuPick { action: .TogglePin, .. } }
+    assert batch.events[6] is .OverlayAction { command: .Swap { direction: .Right, .. } }
+}
+
+test "events_decode_batch counts truncated records and oversized touch counts as malformed" {
+    let bad_touch = Vec.new<u8>()
+    wire_write_f64(mut bad_touch, 0.0)
+    wire_write_i32(mut bad_touch, 0)
+    wire_write_i32(mut bad_touch, 0)
+    wire_write_u8(mut bad_touch, 0u8)
+    wire_write_u8(mut bad_touch, 0u8)
+    wire_write_u8(mut bad_touch, 17u8)
+    let ring = Vec.new<u8>()
+    events_test_push_frame(mut ring, SM_EVENT_TOUCH_REPORT, bad_touch)
+    let bad_batch = events_decode_batch(0u32, 0u32, ring)
+    assert bad_batch.malformed == 1u32
+    assert bad_batch.events.is_empty()
+
+    let truncated: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let short_batch = events_decode_batch(0u32, 0u32, truncated)
+    assert short_batch.malformed == 1u32
+    assert short_batch.events.is_empty()
+}
+
+test "events_decode_batch skips malformed record while preserving sticky, dropped, and siblings" {
+    let ring = Vec.with_capacity_u8(64)
+
+    let first = Vec.new<u8>()
+    wire_write_u32(mut first, 11u32)
+    events_test_push_frame(mut ring, SM_EVENT_HOTKEY, first)
+
+    // Unknown record kind sandwiched between two valid hotkey frames.
+    let bad: [u8; 2] = [0xAAu8, 0xBBu8]
+    events_test_push_frame(mut ring, 0xFFFEu16, bad)
+
+    let last = Vec.new<u8>()
+    wire_write_u32(mut last, 22u32)
+    events_test_push_frame(mut ring, SM_EVENT_HOTKEY, last)
+
+    let batch = events_decode_batch(SM_STICKY_TERMINATE, 5u32, ring)
+    assert batch.sticky.terminate
+    assert batch.dropped == 5u32
+    assert batch.malformed == 1u32
+    assert batch.events.len() == 2
+    assert batch.events[0] is .Hotkey { id: 11u32 }
+    assert batch.events[1] is .Hotkey { id: 22u32 }
+}
+
+test "events_decode_batch preserves sticky and earlier valid record on truncated header or payload" {
+    let first = Vec.new<u8>()
+    wire_write_u32(mut first, 7u32)
+
+    // Truncated 8-byte header after a valid record.
+    let short_header = Vec.with_capacity_u8(32)
+    events_test_push_frame(mut short_header, SM_EVENT_HOTKEY, first)
+    let tail: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 4u8]
+    short_header.push_bytes(tail)
+    let header_batch = events_decode_batch(SM_STICKY_TERMINATE, 3u32, short_header)
+    assert header_batch.sticky.terminate
+    assert header_batch.dropped == 3u32
+    assert header_batch.malformed == 1u32
+    assert header_batch.events.len() == 1
+    assert header_batch.events[0] is .Hotkey { id: 7u32 }
+
+    // Truncated payload (header declares 16 bytes, only 4 follow) after a valid record.
+    let short_payload = Vec.with_capacity_u8(32)
+    events_test_push_frame(mut short_payload, SM_EVENT_HOTKEY, first)
+    wire_write_u16(mut short_payload, SM_EVENT_HOTKEY)
+    wire_write_u16(mut short_payload, 0u16)
+    wire_write_u32(mut short_payload, 16u32)
+    wire_write_u32(mut short_payload, 99u32)
+    let payload_batch = events_decode_batch(SM_STICKY_TERMINATE, 1u32, short_payload)
+    assert payload_batch.sticky.terminate
+    assert payload_batch.dropped == 1u32
+    assert payload_batch.malformed == 1u32
+    assert payload_batch.events.len() == 1
+    assert payload_batch.events[0] is .Hotkey { id: 7u32 }
+}
+
+test "events_decode_batch decodes SM_TOUCH_FLAG_TAP_RESET" {
+    let payload = Vec.new<u8>()
+    wire_write_f64(mut payload, 4.25)
+    wire_write_i32(mut payload, 0)
+    wire_write_i32(mut payload, 0)
+    wire_write_u8(mut payload, SM_TOUCH_FLAG_TAP_RESET)
+    wire_write_u8(mut payload, 0u8)
+    wire_write_u8(mut payload, 0u8)
+    let ring = Vec.new<u8>()
+    events_test_push_frame(mut ring, SM_EVENT_TOUCH_REPORT, payload)
+
+    let batch = events_decode_batch(0u32, 0u32, ring)
+    assert batch.malformed == 0u32
+    assert batch.events.len() == 1
+    match batch.events[0] {
+        .Touch { sample } => {
+            assert sample.tap_reset
+            assert !sample.button_down
+            assert !sample.pointer_pressed
+            assert !sample.pointer_released
+            assert sample.report.is_empty()
+        }
+        _ => assert false
+    }
+}

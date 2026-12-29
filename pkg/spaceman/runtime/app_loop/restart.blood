@@ -1,0 +1,113 @@
+/// Bounded deadline for `ctl restart` and Install & restart window restoration.
+///
+/// Cancelling after `RESTART_RESTORE_DEADLINE_SECS` (45 s) returns Spaceman to normal operation
+/// before the installer's 60 s wait expires instead of quitting later on unlock. Install & restart
+/// (`ExitIntent.Update`) uses the same deadline so a bundle is never swapped while a window is
+/// still parked. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Maximum time a `ctl restart` or Install & restart restore may retry before cancelling cleanly
+/// (seconds).
+priv const RESTART_RESTORE_DEADLINE_SECS: u64 = 45
+
+@derive(Copy, Eq, Show)
+priv struct PendingRestart {
+    priv deadline: std.time.Instant
+    priv resume: ResumePolicy
+}
+
+@derive(Copy, Eq, Show)
+priv struct CancelledRestart {
+    priv resume: ResumePolicy
+}
+
+priv fn pending_restart_new(now: std.time.Instant, resume: ResumePolicy) -> PendingRestart {
+    PendingRestart {
+        deadline: spaceman.instant_add(
+            now,
+            spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+        )
+        resume
+    }
+}
+
+/// Cancels `pending` once `now` reaches its deadline, clearing `exit_intent`,
+/// `next_restore_retry`, and `worker`'s restoration state, and returning the resume policy when
+/// cancelled.
+priv fn app_loop_expire_pending_restart(
+    now: std.time.Instant,
+    mut pending: Option<PendingRestart>,
+    mut exit_intent: Option<ExitIntent>,
+    mut next_restore_retry: Option<std.time.Instant>,
+    mut worker: WorkerDispatch,
+) -> Option<CancelledRestart> {
+    let .Some(active) = pending else {
+        return .None
+    }
+    let is_restart_or_update = match exit_intent {
+        .Some(.Restart) | .Some(.Update) => true
+        _ => false
+    }
+    if !is_restart_or_update {
+        pending = .None
+        return .None
+    }
+    if spaceman.instant_lt(now, active.deadline) {
+        return .None
+    }
+    pending = .None
+    exit_intent = .None
+    next_restore_retry = .None
+    worker_dispatch_cancel_restore(mut worker)
+    .Some(CancelledRestart { resume: active.resume })
+}
+
+priv fn agent_check_restart_deadline(mut agent: AppLoop, now: std.time.Instant) needs { LoopHost } {
+    let pending = agent.pending_restart
+    let exit_intent = agent.exit_intent
+    let was_update = exit_intent == .Some(.Update)
+    let retry = agent.next_restore_retry
+    let worker = agent.worker
+    let outcome = app_loop_expire_pending_restart(
+        now,
+        mut pending,
+        mut exit_intent,
+        mut retry,
+        mut worker,
+    )
+    agent.pending_restart = pending
+    agent.exit_intent = exit_intent
+    agent.next_restore_retry = retry
+    agent.worker = worker
+    let .Some(cancelled) = outcome else {
+        return
+    }
+    let should_resume = cancelled.resume is .Resume
+    if should_resume {
+        agent.pending_automatic_start = true
+    }
+    let target = if should_resume { "automatic tiling" } else { "paused" }
+    let what = if was_update { "update" } else { "restart" }
+    LoopHost.log(
+        "$what cancelled: parked windows did not finish restoring within ${RESTART_RESTORE_DEADLINE_SECS}s; resuming $target",
+    )
+    if was_update {
+        // `pending_automatic_start` already carries the resume.
+        agent.resume_after_update = false
+        let message = "${UPDATE_FAILED_PREFIX}windows did not finish restoring"
+        agent.last_error = .Some(message.clone())
+        LoopHost.set_status_text(message)
+    }
+    agent.ui_dirty = true
+    if !should_resume && !worker_dispatch_is_restoring_or_pending(agent.worker) {
+        LoopHost.set_status_text(agent_paused_status(agent))
+    }
+}
+
+priv fn agent_finish_cancelled_restore(mut agent: AppLoop) needs { LoopHost } {
+    worker_dispatch_finish_restore(mut agent.worker)
+    agent.ui_dirty = true
+    if !agent.pending_automatic_start {
+        LoopHost.set_status_text(agent_paused_status(agent))
+    }
+}

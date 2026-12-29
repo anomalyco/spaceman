@@ -1,0 +1,857 @@
+/// Linux-runnable tests for `spaceman-agent`'s Settings projection helpers, incremental Activity
+/// tailing, controller state transitions, and preview specs.
+namespace spaceman_agent
+
+test "settings_shorten_display_path_handles_home_and_non_home" {
+    assert shorten_display_path(
+        "/Users/alice/Library/Application Support/Spaceman/config.toml",
+        .Some("/Users/alice"),
+    ) == "~/Library/Application Support/Spaceman/config.toml"
+    assert shorten_display_path(
+        "/Users/alice/config.toml",
+        .Some("/Users/alice/"),
+    ) == "~/config.toml"
+    assert shorten_display_path("/Users/alice", .Some("/Users/alice")) == "~"
+    assert shorten_display_path("/Users/alice2/config.toml", .Some("/Users/alice"))
+        == "/Users/alice2/config.toml"
+    assert shorten_display_path("/var/tmp/config.toml", .None) == "/var/tmp/config.toml"
+    assert shorten_display_path("/var/tmp/config.toml", .Some("/")) == "/var/tmp/config.toml"
+}
+
+test "settings_banner_priority_and_window_ops_filter" {
+    assert settings_banner(.Some("ui"), .Some("config"), .Some("agent"))
+        == .Some(spaceman.macos.SettingsWindow.Banner { kind: .Ui, message: "ui" })
+    assert settings_banner(.None, .Some("config"), .Some("agent"))
+        == .Some(spaceman.macos.SettingsWindow.Banner { kind: .Config, message: "config" })
+    assert settings_banner(.None, .None, .Some("Shortcuts not applied: busy"))
+        == .Some(spaceman.macos.SettingsWindow.Banner {
+            kind: .Agent
+            message: "Shortcuts not applied: busy"
+        })
+    assert settings_banner(.None, .None, .Some("1 window operation failed")).is_none()
+    assert settings_banner(.None, .None, .Some("3 window operations failed")).is_none()
+    assert settings_banner(.None, .None, .None).is_none()
+}
+
+test "settings_secure_input_pauses_checks_default_modifier_and_bindings" {
+    // Default `alt` modifier pauses during Secure Input even with zero custom bindings.
+    let default_alt = spaceman.Shortcuts.default()
+    assert settings_secure_input_pauses(default_alt)
+
+    // `ctrl+alt` keeps working during Secure Input when no custom binding pauses.
+    let ctrl_alt = spaceman.Shortcuts {
+        defaults: true
+        modifier: spaceman.Modifiers.parse("ctrl+alt")?
+        option_click_keep_visible: true
+        bindings: []
+        scratchpad: false
+    }
+    assert !settings_secure_input_pauses(ctrl_alt)
+
+    // With defaults disabled and no custom bindings, `alt` modifier does not pause anything.
+    let no_defaults = spaceman.Shortcuts {
+        defaults: false
+        modifier: spaceman.Modifiers.OPTION
+        option_click_keep_visible: true
+        bindings: []
+        scratchpad: false
+    }
+    assert !settings_secure_input_pauses(no_defaults)
+
+    // A custom `alt`-only binding pauses even when the default modifier is `ctrl+alt`.
+    let raw = spaceman.Shortcuts.Raw.default()
+    raw.modifier = .Some("ctrl+alt")
+    let _ = raw.bindings.insert("alt+shift+b", "balance")
+    let with_alt_binding = spaceman.Shortcuts.Raw.parse(raw)?
+    assert settings_secure_input_pauses(with_alt_binding)
+
+    // When a saved `ctrl+alt` table was rejected while plain-Option shortcuts still run, evaluate
+    // Secure Input pause state (and per-row `is_paused_secure`) against `running_shortcuts`.
+    assert settings_effective_secure_input_pauses(ctrl_alt, .Some(default_alt.clone()))
+    assert !settings_effective_secure_input_pauses(default_alt, .Some(ctrl_alt.clone()))
+    assert !settings_effective_secure_input_pauses(ctrl_alt, .None)
+    assert settings_effective_secure_input_pauses(default_alt, .None)
+
+    let empty_named: [spaceman.WorkspaceId; 0] = []
+    let saved_only = settings_build_shortcut_rows(ctrl_alt, .None, empty_named)
+    assert !(saved_only.any { row => row.is_paused_secure })
+    let rolled_back = settings_build_shortcut_rows(ctrl_alt, .Some(default_alt.clone()), empty_named)
+    assert rolled_back.any { row => row.is_paused_secure }
+
+    // Rejected edit that rebinds workspace 1 (splitting 1-10 into 1 and 2-10) and named workspace D
+    // must still evaluate each split row and action row against the running table by identity.
+    let split_raw = spaceman.Shortcuts.Raw.default()
+    let _ = split_raw.bindings.insert("alt+1", "none")
+    let _ = split_raw.bindings.insert("ctrl+alt+1", "switch 1")
+    let _ = split_raw.bindings.insert("alt+d", "none")
+    let _ = split_raw.bindings.insert("ctrl+alt+d", "switch D")
+    let _ = split_raw.bindings.insert("alt+l", "none")
+    let _ = split_raw.bindings.insert("ctrl+alt+l", "focus right")
+    let split_saved = spaceman.Shortcuts.Raw.parse(split_raw)?
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let ws_m = spaceman.WorkspaceId.named('M')?
+    let named = [ws_d, ws_m]
+
+    let split_rows = settings_build_shortcut_rows(split_saved, .Some(default_alt.clone()), named)
+    let saw_ws1 = false
+    let saw_ws2_10 = false
+    let saw_d = false
+    let saw_m = false
+    let saw_focus_right = false
+    for row in split_rows {
+        if row.title == "Switch to workspace 1" {
+            assert row.is_paused_secure
+            saw_ws1 = true
+        } else if row.title == "Switch to workspace 2\u{2013}10" {
+            assert row.is_paused_secure
+            saw_ws2_10 = true
+        } else if row.title == "Switch to workspace D" {
+            assert row.is_paused_secure
+            saw_d = true
+        } else if row.title == "Switch to workspace M" {
+            assert row.is_paused_secure
+            saw_m = true
+        } else if row.command == "focus right" {
+            assert row.is_paused_secure
+            saw_focus_right = true
+        }
+    }
+    assert saw_ws1 && saw_ws2_10 && saw_d && saw_m && saw_focus_right
+
+    // Reverse: running already moved workspace 1, D, and focus right to ctrl+alt while 2-10 and M stay
+    // on plain Option; split saved rows reflect each individual workspace/action's live chord.
+    let mixed_rows = settings_build_shortcut_rows(split_saved, .Some(split_saved.clone()), named)
+    for row in mixed_rows {
+        if row.title == "Switch to workspace 1"
+            || row.title == "Switch to workspace D"
+            || row.command == "focus right"
+        {
+            assert !row.is_paused_secure
+        } else if row.title == "Switch to workspace 2\u{2013}10"
+            || row.title == "Switch to workspace M"
+        {
+            assert row.is_paused_secure
+        }
+    }
+    let grouped_rows = settings_build_shortcut_rows(ctrl_alt, .Some(split_saved), named)
+    let saw_grouped = false
+    for row in grouped_rows {
+        if row.title == "Switch to workspace 1\u{2013}10" {
+            assert row.is_paused_secure
+            saw_grouped = true
+        } else if row.command == "focus right" {
+            assert !row.is_paused_secure
+        }
+    }
+    assert saw_grouped
+
+    // A rejected `defaults = false` table lists workspace keys that still run as unset rows with a
+    // "Still runs ..." subtitle, and omits them when saved matches running or keeps defaults.
+    let off_raw = spaceman.Shortcuts.Raw.default()
+    off_raw.defaults = false
+    let _ = off_raw.bindings.insert("ctrl+alt+d", "switch next")
+    let defaults_off = spaceman.Shortcuts.Raw.parse(off_raw)?
+    let off_same = settings_build_shortcut_rows(defaults_off, .Some(defaults_off.clone()), empty_named)
+    let off_rows = settings_build_shortcut_rows(defaults_off, .Some(default_alt.clone()), empty_named)
+    assert off_rows.len() == off_same.len() + 2
+    assert off_rows[0].title == "Switch to workspace 1\u{2013}10"
+    assert off_rows[0].keycaps.is_empty()
+    assert !off_rows[0].recordable && !off_rows[0].is_custom && off_rows[0].is_paused_secure
+    assert off_rows[0].subtitle == .Some("Still runs ⌥1…9, 0")
+    assert off_rows[1].title == "Move window to workspace 1\u{2013}10"
+    assert off_rows[1].subtitle == .Some("Still runs ⌥⇧1…9, 0")
+    assert !(off_same.any { row =>
+        match row.subtitle {
+            .Some(sub) => sub.starts_with("Still runs ")
+            .None => false
+        }
+    })
+    assert !(rolled_back.any { row =>
+        match row.subtitle {
+            .Some(sub) => sub.starts_with("Still runs ")
+            .None => false
+        }
+    })
+}
+
+test "settings_labs_list_and_supported_gate" {
+    assert settings_supported_lab("window_overlay") == .Some(.WindowOverlay)
+    assert settings_supported_lab("scratchpad") == .Some(.Scratchpad)
+    assert settings_supported_lab("focus_follows_mouse") == .Some(.FocusFollowsMouse)
+    assert settings_supported_lab("activity") == .Some(.Activity)
+    assert settings_supported_lab("focus_border").is_none()
+    assert settings_supported_lab("dim_inactive_displays").is_none()
+    assert settings_supported_lab("command_tab").is_none()
+    assert settings_supported_lab("swipe_scrub").is_none()
+    assert settings_supported_lab("unknown").is_none()
+
+    let rows = settings_build_labs(
+        spaceman.LabsConfig { window_overlay: true },
+        spaceman.Modifiers.OPTION,
+    )
+    assert rows.len() == 7u64
+    assert rows[0].key == "window_overlay" && rows[0].enabled && rows[0].supported
+    assert rows[0].subtitle == "Hold ⌥⇧ over a window to move, float, pin, or swap it"
+    assert rows[1].key == "scratchpad" && !rows[1].enabled && rows[1].supported
+    assert rows[2].key == "focus_follows_mouse" && rows[2].supported
+    for i in 3..7 {
+        assert !rows[i].supported
+        assert rows[i].group == "Not in this build"
+    }
+    for row in rows {
+        let parsed = spaceman.LabFeature.parse(row.key)
+        assert parsed.is_some()
+        assert settings_supported_lab(row.key).is_some() == row.supported
+    }
+}
+
+test "settings_host_state_recording_pane_switch_cancel_and_close" {
+    provide { std.sys.Clock.Live } {
+        let now = monotonic_now()
+        let state = settings_host_state_new("0.3.11", now)
+        state.open = true
+        state.pane = .Shortcuts
+        state.displays_dirty = false
+        state.activity_dirty = false
+
+        // Start recording: engages hold, clears stale feedback, stores command.
+        state.recorder_state = .Refused
+        state.recorder_message = .Some("Used by Focus left")
+        settings_state_set_recording(mut state, .On, "balance")
+        assert state.recording_active
+        assert state.recording_dirty
+        assert state.recorder_state is .Idle
+        assert state.recorder_command == .Some("balance")
+        assert state.recorder_message.is_none()
+
+        // Selecting Shortcuts again keeps the recording hold active.
+        state.recording_dirty = false
+        settings_state_select_pane(mut state, .Shortcuts)
+        assert state.recording_active
+        assert !state.recording_dirty
+
+        // Leaving Shortcuts releases the hold and marks the target pane dirty.
+        settings_state_select_pane(mut state, .Workspaces)
+        assert state.pane is .Workspaces
+        assert !state.recording_active
+        assert state.recording_dirty
+        assert state.displays_dirty
+
+        settings_state_select_pane(mut state, .Activity)
+        assert state.pane is .Activity
+        assert state.activity_dirty
+
+        // Cancel bumps recorder_seq (including wrapping at u32::MAX) and releases hold.
+        settings_state_select_pane(mut state, .Shortcuts)
+        settings_state_set_recording(mut state, .On, "balance")
+        state.recording_dirty = false
+        state.recorder_state = .Refused
+        state.recorder_message = .Some("Needs a modifier")
+        let before_seq = state.recorder_seq
+        settings_state_cancel_recording(mut state)
+        assert !state.recording_active
+        assert state.recording_dirty
+        assert state.recorder_state is .Idle
+        assert state.recorder_message.is_none()
+        assert state.recorder_seq == before_seq + 1u32
+
+        state.recorder_seq = std.u32.MAX
+        settings_state_cancel_recording(mut state)
+        assert state.recorder_seq == 0u32
+
+        // Close resets recorder feedback, clears activity cache & force flag, and releases hold.
+        settings_state_set_recording(mut state, .On, "balance")
+        state.recording_dirty = false
+        state.recorder_state = .Saved
+        state.recorder_message = .Some("Saved")
+        state.force_next_update = true
+        state.activity_cache.loaded = true
+        state.activity_dirty = false
+        settings_state_close(mut state)
+        assert !state.open
+        assert !state.force_next_update
+        assert !state.recording_active
+        assert state.recording_dirty
+        assert state.recorder_state is .Idle
+        assert state.recorder_command.is_none()
+        assert state.recorder_message.is_none()
+        assert !state.activity_cache.loaded
+        assert state.activity_dirty
+        assert state.last_sent.is_none()
+    }
+}
+
+test "settings_project_rules_reports_cap_and_index_overflow" {
+    let overflow_entries: Vec<spaceman.config.RuleEntry> = [
+        spaceman.config.RuleEntry {
+            index: 0u64
+            bundle_id: .Some("com.apple.Safari")
+            exact_title: .None
+            title_contains: .None
+            action: .Float
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: std.u32.MAX.to_u64() + 1u64
+            bundle_id: .Some("com.apple.Preview")
+            exact_title: .None
+            title_contains: .None
+            action: .Float
+            every_window: false
+        },
+    ]
+    let (kept, overflow_note) = settings_project_rules(move overflow_entries)
+    assert kept.len() == 1u64
+    assert overflow_note.is_some()
+
+    let many: Vec<spaceman.config.RuleEntry> = []
+    let limit = spaceman.macos.SETTINGS_WINDOW_MAX_RULES
+    for i in 0..(limit + 2u64) {
+        many.push(spaceman.config.RuleEntry {
+            index: i
+            bundle_id: .Some("com.apple.Safari")
+            exact_title: .None
+            title_contains: .None
+            action: .Float
+            every_window: false
+        })
+    }
+    let (capped, cap_note) = settings_project_rules(move many)
+    assert capped.len() == limit
+    assert cap_note == .Some("Showing the first 512 of 514 rules; edit the rest in config.toml")
+}
+
+test "settings_display_choices_single_and_three_displays" {
+    let single = spaceman.runtime.DisplayOutputs.new([
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-main"
+            name: "Built-in Retina Display"
+            frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+            is_main: true
+        },
+    ])?
+    let one_choices = settings_build_display_choices(.Some(single), .Shared)
+    assert one_choices.len() == 2u64
+    assert one_choices[0].display.selector == "main"
+    assert one_choices[0].display.connected
+    assert one_choices[0].display.is_builtin
+    assert one_choices[0].display.caption.contains(" · Default for 1\u{2013}5")
+    assert one_choices[1].display.selector == "secondary"
+    assert !one_choices[1].display.connected
+    assert one_choices[1].display.caption == "Default for 6\u{2013}10 · main when unplugged"
+
+    let triple = spaceman.runtime.DisplayOutputs.new([
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-main"
+            name: "Built-in Retina Display"
+            frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+            is_main: true
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-right"
+            name: "Studio Display"
+            frame: spaceman.Rect { x: 2560, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-left"
+            name: "Studio Display"
+            frame: spaceman.Rect { x: -2560, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+    ])?
+    let triple_outputs: Option<spaceman.runtime.DisplayOutputs> = .Some(triple)
+    let three_choices = settings_build_display_choices(triple_outputs, .Shared)
+    assert three_choices.len() == 3u64
+    assert three_choices[1].display.selector == "secondary"
+    assert three_choices[1].display.title == "Studio Display 1"
+    assert three_choices[2].display.title == "Studio Display 2"
+    // Shared name resolves to earliest discovery index (uuid-right, discovery 1).
+    let resolved = settings_resolve_display_choice(
+        three_choices.view_of(),
+        triple_outputs,
+        "Studio Display",
+    )
+    assert resolved.is_some()
+    let idx = resolved ?? 99u64
+    assert three_choices[idx].id == .Some("uuid-right")
+}
+
+test "settings_display_choices_per_display_subtitles" {
+    let duplicate = spaceman.runtime.DisplayOutputs.new([
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-main"
+            name: "Pro · Default for X"
+            frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+            is_main: true
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-right"
+            name: "Studio Display"
+            frame: spaceman.Rect { x: 2560, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-left"
+            name: "Studio Display"
+            frame: spaceman.Rect { x: -2560, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+    ])?
+    let duplicate_choices = settings_build_display_choices(.Some(duplicate), .PerDisplay)
+    assert duplicate_choices[0].display.caption == "Pro · Default for X"
+    assert duplicate_choices[1].display.title == "Studio Display 1"
+    assert duplicate_choices[1].display.caption == "Studio Display"
+    assert duplicate_choices[2].display.title == "Studio Display 2"
+    assert duplicate_choices[2].display.caption == "Studio Display"
+
+    let unique = spaceman.runtime.DisplayOutputs.new([
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-main"
+            name: "Built-in Retina Display"
+            frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+            is_main: true
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-sec"
+            name: "Dell U2723QE"
+            frame: spaceman.Rect { x: 1728, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+        spaceman.runtime.DisplayOutput {
+            id: "uuid-third"
+            name: "LG UltraFine"
+            frame: spaceman.Rect { x: 4288, y: 0, width: 2560, height: 1440 }
+            is_main: false
+        },
+    ])?
+    let unique_choices = settings_build_display_choices(.Some(unique), .PerDisplay)
+    assert unique_choices[0].display.caption == "Built-in Retina Display"
+    assert unique_choices[1].display.title == "Dell U2723QE"
+    assert unique_choices[1].display.caption == ""
+    assert unique_choices[2].display.title == "LG UltraFine"
+    assert unique_choices[2].display.caption == "Display 3"
+}
+
+test "settings_build_activity_formats_notable_rows_and_skips_bookkeeping" {
+    let now_ms: u64 = 100_000_000u64
+    let lines: Vec<spaceman.JournalLine> = [
+        spaceman.JournalLine {
+            t: now_ms - 60_000u64
+            event: .Start {
+                version: "0.3.11"
+                pid: 42u32
+                restored_state: true
+                slots: 4u64
+                parked: 2u64
+                remembered_apps: 3u64
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 50_000u64
+            event: .Remembered { bundle_id: "com.apple.Safari", windows: 1u64 }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 40_000u64
+            event: .SecureInput {
+                state: .Begin
+                pid: .Some(100i32)
+                app: .Some("Safari")
+                duration_ms: .None
+            }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 30_000u64
+            event: .Restore { reason: "pause", requested: 1u64, failed: 0u64 }
+        },
+        spaceman.JournalLine {
+            t: now_ms - 10_000u64
+            event: .MarkedWrong
+        },
+    ]
+    let activity = settings_build_activity(lines.view_of(), now_ms)
+    assert activity.total_events == 5u64
+    assert activity.starts == 1u64
+    assert activity.restores == 1u64
+    assert activity.restore_failures == 0u64
+    assert activity.last_snapshot_age.is_some()
+    assert activity.preview_rss_bytes.is_none()
+    assert activity.preview_fd_count.is_none()
+    // Remembered and SecureInput::Begin are skipped; newest first.
+    assert activity.recent.len() == 3u64
+    assert activity.recent[0].title == "Snapshot saved"
+    assert activity.recent[1].title == "Restored 1 parked window"
+    assert activity.recent[1].detail == "Paused automatic tiling"
+    assert activity.recent[1].tone is .Ok
+    assert activity.recent[2].title == "Agent started (v0.3.11)"
+}
+
+test "settings_activity_poll_paths_tails_prunes_and_reloads_on_rotation_or_truncation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-act-tail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let live = std.path.join(tmp.path(), "journal.jsonl")
+        let rotated = std.path.join(tmp.path(), "journal.1.jsonl")
+        let unused_rot = std.path.join(tmp.path(), "unused.jsonl")
+
+        let now_ms: u64 = 200_000_000u64
+        let old_ms = now_ms - SETTINGS_ACTIVITY_WINDOW_MS - 1_000u64
+        let rot_ms = now_ms - 100_000u64
+        let first_ms = now_ms - 50_000u64
+
+        // Seed rotated (one stale >24h line + one fresh line) and live (one fresh line).
+        spaceman.store.append_journal(
+            rotated,
+            unused_rot,
+            spaceman.JournalLine { t: old_ms, event: .Stop },
+        )?
+        spaceman.store.append_journal(
+            rotated,
+            unused_rot,
+            spaceman.JournalLine { t: rot_ms, event: .Stop },
+        )?
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: first_ms, event: .MarkedWrong },
+        )?
+
+        let cache = settings_activity_cache_new()
+        let first = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert first.read_error.is_none()
+        assert first.total_events == 2u64
+        assert cache.lines.len() == 2u64
+        let first_offset = cache.live_offset
+        assert first_offset > 0u64
+
+        // Append a second line to live: tails incrementally and advances live_offset.
+        let second_ms = now_ms - 10_000u64
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine {
+                t: second_ms
+                event: .Restore { reason: "pause", requested: 2u64, failed: 0u64 }
+            },
+        )?
+        let second = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert second.total_events == 3u64
+        assert second.restores == 1u64
+        assert cache.live_offset > first_offset
+
+        // Advance clock past 24h for rot_ms and first_ms while stamps stay unchanged: pruned.
+        let later_ms = second_ms + SETTINGS_ACTIVITY_WINDOW_MS - 1_000u64
+        let pruned = settings_activity_poll_paths(mut cache, live, rotated, later_ms, .IfChanged)
+        assert pruned.total_events == 1u64
+        assert cache.lines.len() == 1u64
+
+        // Rotate live -> rotated and create a brand-new live file (new inode, smaller offset).
+        std.sys.Fs.rename(live, rotated)?
+        let third_ms = later_ms - 500u64
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: third_ms, event: .MarkedWrong },
+        )?
+        let after_rot = settings_activity_poll_paths(mut cache, live, rotated, later_ms, .IfChanged)
+        assert after_rot.total_events == 2u64
+        assert cache.lines.len() == 2u64
+        let rot_offset = cache.live_offset
+        assert rot_offset > 0u64
+
+        // Truncate live in place to empty (same inode, smaller size): reloads cleanly.
+        std.sys.Fs.write(live, std.bytes.of_str(""))?
+        let after_trunc = settings_activity_poll_paths(mut cache, live, rotated, later_ms, .IfChanged)
+        assert after_trunc.total_events == 1u64
+        assert cache.live_offset == 0u64
+    }
+}
+
+test "settings_activity_poll_paths_tracks_skipped_lines_across_read_tail_and_rotation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-act-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let live = std.path.join(tmp.path(), "journal.jsonl")
+        let rotated = std.path.join(tmp.path(), "journal.1.jsonl")
+        let unused_rot = std.path.join(tmp.path(), "unused.jsonl")
+        let now_ms: u64 = 200_000_000u64
+
+        // Initial load: 1 malformed line in rotated + 1 malformed line in live = 2 skipped.
+        std.sys.Fs.write(rotated, std.bytes.of_str("{bad-rotated\n"))?
+        spaceman.store.append_journal(
+            rotated,
+            unused_rot,
+            spaceman.JournalLine { t: now_ms - 50_000u64, event: .Stop },
+        )?
+        std.sys.Fs.write(live, std.bytes.of_str("{bad-live-1\n"))?
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: now_ms - 20_000u64, event: .MarkedWrong },
+        )?
+
+        let cache = settings_activity_cache_new()
+        let first = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert first.read_error.is_none()
+        assert first.total_events == 2u64
+        assert cache.skipped == 2u64
+
+        // Incremental tail (same inode): append 2 malformed lines + 1 valid line -> 4 skipped.
+        {
+            let fd = std.sys.Fs.open(live, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("{bad-tail-1\n{bad-tail-2\n"))?
+        }
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: now_ms - 10_000u64, event: .Stop },
+        )?
+        let second = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert second.total_events == 3u64
+        assert cache.skipped == 4u64
+
+        // Rotate live (3 malformed lines) -> rotated and create a clean live file: resets to 3.
+        std.sys.Fs.rename(live, rotated)?
+        spaceman.store.append_journal(
+            live,
+            rotated,
+            spaceman.JournalLine { t: now_ms - 5_000u64, event: .MarkedWrong },
+        )?
+        let after_rot = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .IfChanged)
+        assert after_rot.total_events == 3u64
+        assert cache.skipped == 3u64
+
+        // Replace rotated with empty and force reload: skipped resets to 0.
+        std.sys.Fs.write(rotated, std.bytes.of_str(""))?
+        let after_reload = settings_activity_poll_paths(mut cache, live, rotated, now_ms, .Force)
+        assert after_reload.total_events == 1u64
+        assert cache.skipped == 0u64
+    }
+}
+
+test "settings_apply_displays_read_preserves_cache_and_bounds_retry_on_failure" {
+    provide { std.sys.Clock.Live } {
+        let t0 = monotonic_now()
+        let t1 = spaceman.instant_add(t0, spaceman.duration_from_ms(1_500u64))
+        let t2 = spaceman.instant_add(t1, spaceman.duration_from_ms(1_500u64))
+        let state = settings_host_state_new("0.3.11", t0)
+        assert settings_displays_refresh_due(state, t0)
+
+        // A failed initial read with an empty cache waits for SETTINGS_DISPLAYS_REFRESH_MS before
+        // retrying instead of polling Host.outputs() on every snapshot update.
+        assert settings_apply_displays_read(mut state, .None, t0).is_none()
+        assert !state.displays_dirty
+        let early = spaceman.instant_add(t0, spaceman.duration_from_ms(100u64))
+        assert !settings_displays_refresh_due(state, early)
+        let later = spaceman.instant_add(t0, spaceman.duration_from_ms(SETTINGS_DISPLAYS_REFRESH_MS))
+        assert settings_displays_refresh_due(state, later)
+
+        let initial = spaceman.runtime.DisplayOutputs.new([
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-main"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+                is_main: true
+            },
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-ext"
+                name: "External Display"
+                frame: spaceman.Rect { x: 1728, y: 0, width: 2560, height: 1440 }
+                is_main: false
+            },
+        ])?
+
+        let applied = settings_apply_displays_read(mut state, .Some(initial.clone()), t1)
+        assert applied.is_some()
+        assert state.cached_outputs.is_some()
+        assert !state.displays_dirty
+        assert state.last_displays_refresh.ns == t1.ns
+
+        // A transient read failure preserves the previous outputs while recording the attempt and
+        // clearing displays_dirty so retries stay bounded by SETTINGS_DISPLAYS_REFRESH_MS.
+        state.displays_dirty = true
+        let retained = settings_apply_displays_read(mut state, .None, t2)
+        assert !state.displays_dirty
+        assert state.last_displays_refresh.ns == t2.ns
+        let .Some(kept) = retained else {
+            assert false
+            return
+        }
+        assert kept.displays().len() == 2u64
+    }
+}
+
+priv fn find_default_float_state(
+    entries: [spaceman.macos.SettingsWindow.DefaultFloat],
+    bundle_id: str,
+) -> Option<spaceman.macos.SettingsWindow.DefaultFloatState> {
+    for entry in entries {
+        if entry.bundle_id == bundle_id {
+            return .Some(entry.state)
+        }
+    }
+    .None
+}
+
+test "settings_build_default_floats_classifies_app_wide_rules" {
+    let rules: Vec<spaceman.config.RuleEntry> = [
+        spaceman.config.RuleEntry {
+            index: 0u64
+            bundle_id: .Some("com.apple.calculator")
+            exact_title: .None
+            title_contains: .None
+            action: .Tile
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: 1u64
+            bundle_id: .Some("com.apple.Dictionary")
+            exact_title: .None
+            title_contains: .None
+            action: .Float
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: 2u64
+            bundle_id: .Some("com.apple.clock")
+            exact_title: .None
+            title_contains: .None
+            action: .Pin
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: 3u64
+            bundle_id: .Some("com.apple.weather")
+            exact_title: .None
+            title_contains: .None
+            action: .Ignore
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: 4u64
+            bundle_id: .Some("com.apple.Passwords")
+            exact_title: .None
+            title_contains: .None
+            action: .Route { workspace: spaceman.WorkspaceId.two() }
+            every_window: false
+        },
+        spaceman.config.RuleEntry {
+            index: 5u64
+            bundle_id: .Some("com.apple.PhotoBooth")
+            exact_title: .None
+            title_contains: .Some("Preferences")
+            action: .Float
+            every_window: false
+        },
+    ]
+    let built = settings_build_default_floats(rules.view_of())
+    let rows = built.view_of()
+    assert find_default_float_state(rows, "com.apple.Stickies") == .Some(.Float)
+    assert find_default_float_state(rows, "com.apple.calculator") == .Some(.Tile)
+    assert find_default_float_state(rows, "com.apple.Dictionary") == .Some(.Other)
+    assert find_default_float_state(rows, "com.apple.clock") == .Some(.Other)
+    assert find_default_float_state(rows, "com.apple.weather") == .Some(.Other)
+    assert find_default_float_state(rows, "com.apple.Passwords") == .Some(.Other)
+    assert find_default_float_state(rows, "com.apple.PhotoBooth") == .Some(.Float)
+}
+
+test "settings_build_workspaces_ignores_custom_workspace_order" {
+    let source = "version = 1\n[settings]\nworkspace_order = [3, 1, 2, \"W\", \"Q\", \"D\"]\n[[workspaces]]\nworkspace = \"W\"\nmonitor = \"main\"\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"route\"\nworkspace = \"D\"\n"
+    let config = spaceman.config.Config.parse(source)?
+    let choices = settings_build_display_choices(.None, .Shared)
+    let active: [spaceman.WorkspaceId; 1] = [spaceman.WorkspaceId.three()]
+    let workspaces = settings_build_workspaces(
+        config,
+        choices.view_of(),
+        .None,
+        active,
+        config.shortcuts(),
+    )
+    let labels = Vec.with_capacity<str>(workspaces.len())
+    for entry in workspaces {
+        labels.push(entry.label.clone())
+    }
+    let expected: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "D", "W"]
+    assert labels == expected
+}
+
+test "settings_named_workspaces_helpers_match_oracle_union_and_fallback" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws_a = spaceman.WorkspaceId.named('A')?
+    let ws_f = spaceman.WorkspaceId.named('F')?
+    let ws_h = spaceman.WorkspaceId.named('H')?
+    let config_named: [spaceman.WorkspaceId; 2] = [ws_h, ws_a]
+    let active: [spaceman.WorkspaceId; 3] = [ws1, ws_f, ws_a]
+
+    let enabled = spaceman.ShortcutRecorder.enabled_named_workspaces(config_named, active)
+    assert enabled == [ws_a, ws_f, ws_h]
+
+    let fallback = settings_running_named_workspaces(config_named, active, .None)
+    assert fallback == [ws_a, ws_f, ws_h]
+
+    let registered: Vec<spaceman.WorkspaceId> = [ws_h, ws1, ws_f, ws_h]
+    let running = settings_running_named_workspaces(config_named, active, .Some(registered))
+    assert running == [ws_f, ws_h]
+}
+
+test "settings_update_detail_extraction_and_banner_independence" {
+    let failed_msg = "${spaceman.runtime.UPDATE_FAILED_PREFIX}bundle signature verification failed"
+    let reopen_msg = "${spaceman.runtime.UPDATE_REOPEN_PREFIX}Spaceman 0.4.0-beta.2 is installed; quit and reopen Spaceman (EAGAIN)"
+    let rejected_msg = "Requires macOS 26.0 or later"
+    assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .Some(rejected_msg.clone()))
+        == .Some(failed_msg.clone())
+    assert settings_update_detail(.Failed, .Some(reopen_msg.clone()), .None).is_none()
+    assert settings_update_detail(
+        .Failed,
+        .Some("Shortcuts not applied: busy"),
+        .Some(rejected_msg.clone()),
+    ) == .Some(rejected_msg.clone())
+    assert settings_update_detail(.Failed, .None, .Some(rejected_msg.clone()))
+        == .Some(rejected_msg.clone())
+    assert settings_update_detail(.Failed, .None, .None).is_none()
+    assert settings_update_detail(
+        .NeedsReopen { version: "0.4.0-beta.2" },
+        .Some(reopen_msg.clone()),
+        .Some(rejected_msg.clone()),
+    ) == .Some(reopen_msg.clone())
+    assert settings_update_detail(
+        .NeedsReopen { version: "0.4.0-beta.2" },
+        .Some(failed_msg.clone()),
+        .None,
+    ).is_none()
+    assert settings_update_detail(.Idle, .Some(failed_msg.clone()), .Some(rejected_msg.clone())).is_none()
+    assert settings_update_detail(
+        .Ready { version: "0.4.0-beta.2" },
+        .Some(reopen_msg.clone()),
+        .Some(rejected_msg),
+    ).is_none()
+
+    // Even when a config error masks `agent_error` in `settings_banner`, `update_detail` stays set.
+    let banner = settings_banner(.None, .Some("bad config"), .Some(failed_msg.clone()))
+    assert banner is .Some(_)
+    if banner is .Some(shown) {
+        assert shown.message == "bad config"
+    }
+    assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .None) == .Some(failed_msg.clone())
+}
+
+test "settings_preview_scenes_all_35_resolve" {
+    assert PREVIEW_SCENE_NAMES.len() == 35u64
+    for name in PREVIEW_SCENE_NAMES {
+        let spec = build_preview_spec(name)
+        assert spec.is_some()
+        if std.text.starts_with(name, "settings-") {
+            if spec is .Some(found) {
+                assert found.width_pt == 860u32
+                assert found.height_pt == 660u32
+            }
+        }
+    }
+}

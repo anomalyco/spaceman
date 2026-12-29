@@ -1,0 +1,1276 @@
+/// Shared domain types, errors, timing constants, display topology, and worker/agent message
+/// contracts for `spaceman.runtime`. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Main-thread timer cadence in milliseconds.
+pub const TICK_INTERVAL_MS: u64 = 25
+/// Prefix on `UiAgentSnapshot.last_error` when installing a staged update fails.
+pub const UPDATE_FAILED_PREFIX: str = "Update failed: "
+/// Prefix on `UiAgentSnapshot.last_error` when an update was swapped in but relaunching failed.
+pub const UPDATE_REOPEN_PREFIX: str = "Update installed: "
+/// Worker commands slower than this (in seconds) are logged by the host worker.
+pub const SLOW_WORKER_COMMAND_SECS: u64 = 2
+/// How long after Accessibility is granted Spaceman waits to return from System Settings.
+pub const RETURN_FROM_SETTINGS_WINDOW_SECS: u64 = 3
+
+/// Retile without an event this often while the user is active (seconds).
+priv const FALLBACK_REFRESH_INTERVAL_SECS: u64 = 1
+/// Retile without an event this often once idle past `RECENT_ACTIVITY_SECS` (seconds).
+priv const IDLE_FALLBACK_REFRESH_INTERVAL_SECS: u64 = 5
+priv const RECENT_ACTIVITY_SECS: u64 = 5
+/// Fallback re-check for a missed `NSWorkspace` activation notification (seconds).
+priv const FRONTMOST_FALLBACK_INTERVAL_SECS: u64 = 2
+priv const APPLICATION_REFRESH_INTERVAL_SECS: u64 = 1
+priv const ACCESSIBILITY_POLL_INTERVAL_MS: u64 = 120
+priv const RESTORE_RETRY_INTERVAL_SECS: u64 = 1
+priv const APPLICATION_ACTIVATION_SETTLE_MS: u64 = 50
+/// How long after macOS changes the active Space background cycles hold layout (ms).
+priv const SPACE_TRANSITION_SETTLE_MS: u64 = 700
+/// How long after three or four fingers last touch the trackpad background cycles hold layout (ms).
+priv const SPACE_GESTURE_SETTLE_MS: u64 = 1500
+/// Recheck cadence while Mission Control, App Expose, or Show Desktop stays open (ms).
+priv const MISSION_CONTROL_RECHECK_MS: u64 = 250
+/// How long after Mission Control leaves the screen background cycles hold layout (ms).
+priv const MISSION_CONTROL_SETTLE_MS: u64 = 350
+/// AX creation and app activation can both precede the first on-screen frame (ms).
+priv const WINDOW_OPENING_SETTLE_MS: u64 = 500
+priv const WINDOW_OPENING_RECHECK_MS: u64 = 40
+/// Retry window after a cancelled cycle so a lagging focus-follow still lands (ms).
+priv const CANCELLED_CYCLE_RETRY_MS: u64 = 500
+
+/// Maximum distance outside a display's visible tiling frame (in points) that a synthetic
+/// `DisplayOutputs.new` still attributes to that display's reserved menu-bar or Dock strip.
+priv const SYNTHETIC_STRIP_MARGIN: i64 = 256
+
+/// `TICK_INTERVAL_MS` as a `std.time.Duration`.
+pub fn tick_interval() -> std.time.Duration {
+    spaceman.duration_from_ms(TICK_INTERVAL_MS)
+}
+
+/// `SLOW_WORKER_COMMAND_SECS` as a `std.time.Duration`.
+pub fn slow_worker_command() -> std.time.Duration {
+    spaceman.duration_from_secs(SLOW_WORKER_COMMAND_SECS)
+}
+
+/// `RETURN_FROM_SETTINGS_WINDOW_SECS` as a `std.time.Duration`.
+pub fn return_from_settings_window() -> std.time.Duration {
+    spaceman.duration_from_secs(RETURN_FROM_SETTINGS_WINDOW_SECS)
+}
+
+/// The menu and `ctl status` text for a cycle that left `failed` window operations failed.
+pub fn window_operations_failed_status(failed: u64) -> str {
+    let suffix = if failed == 1 { "" } else { "s" }
+    "$failed window operation$suffix failed"
+}
+
+priv fn is_all_ascii_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(std.text.byte(text, i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a `UiAgentSnapshot.last_error` is a cycle's transient window-operation failure
+/// (see `window_operations_failed_status`) rather than a lasting agent error.
+pub fn is_window_operations_failed_error(error: str) -> bool {
+    let split: std.Result<std.text.Pair, std.NotFound> = try {
+        .Ok(std.text.split_once(error, " ")?)
+    } catch {
+        missing => .Err(missing)
+    }
+    let .Ok(pair) = split else {
+        return false
+    }
+    is_all_ascii_digits(pair.before)
+        && (pair.after == "window operation failed" || pair.after == "window operations failed")
+}
+
+priv fn opening_recheck(
+    now: std.time.Instant,
+    until: Option<std.time.Instant>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    missing: Option<spaceman.AppInstanceId>,
+) -> Option<std.time.Instant> {
+    let .Some(deadline) = until else { return .None }
+    let .Some(front) = frontmost else { return .None }
+    let .Some(absent) = missing else { return .None }
+    let next = spaceman.instant_add(now, spaceman.duration_from_ms(WINDOW_OPENING_RECHECK_MS))
+    if front == absent && spaceman.instant_le(next, deadline) {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// The next retile while a cancelled cycle's retry window is open.
+priv fn cancelled_cycle_recheck(
+    now: std.time.Instant,
+    until: Option<std.time.Instant>,
+) -> Option<std.time.Instant> {
+    let .Some(deadline) = until else { return .None }
+    let next = spaceman.instant_add(now, spaceman.duration_from_ms(WINDOW_OPENING_RECHECK_MS))
+    if spaceman.instant_le(next, deadline) {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// How long since the last refresh a retile without an event waits.
+priv fn fallback_refresh_interval(since_activity: std.time.Duration) -> std.time.Duration {
+    if spaceman.duration_lt(since_activity, spaceman.duration_from_secs(RECENT_ACTIVITY_SECS)) {
+        spaceman.duration_from_secs(FALLBACK_REFRESH_INTERVAL_SECS)
+    } else {
+        spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS)
+    }
+}
+
+/// Inputs deciding whether the main loop should dispatch a background retile.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RefreshGate {
+    pub window_created: bool = false
+    pub event_dirty: bool = false
+    pub fallback_due: bool = false
+    pub activation_ready: bool = false
+}
+
+priv fn refresh_due(gate: RefreshGate) -> bool {
+    gate.window_created || (gate.activation_ready && (gate.event_dirty || gate.fallback_due))
+}
+
+/// Failure returned by a worker cycle or command: either a routine cancellation triggered by
+/// pause or superseding input, or a genuine operational failure.
+@derive(Eq)
+pub enum Error {
+    Cancelled
+    Message { message: str }
+}
+
+pub fn Error.is_cancelled(error: Error) -> bool {
+    error is .Cancelled
+}
+
+pub fn Error.message(error: Error) -> Option<view str> {
+    match error {
+        .Cancelled => .None
+        .Message(message) => .Some(message)
+    }
+}
+
+pub fn Error.contains(error: Error, needle: str) -> bool {
+    match error {
+        .Cancelled => false
+        .Message(message) => std.text.contains(message, needle)
+    }
+}
+
+pub fn Error.to_str(error: Error) -> str {
+    match error {
+        .Cancelled => "workspace operation cancelled"
+        .Message(message) => message.clone()
+    }
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+/// Category of a `Backend` operation failure.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Backend.Error.Kind {
+    Snapshot
+    Persist
+    Unavailable
+    Cancelled
+    PermissionRequired
+}
+
+/// Failure returned by a fallible `Backend` service operation.
+@derive(Eq)
+pub struct Backend.Error {
+    pub kind: Backend.Error.Kind
+    pub message: str
+}
+
+pub fn Backend.Error.to_str(error: Backend.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Backend.Error {
+    fn show(error: Backend.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Whether a `Backend` read/write or runtime step may stop when cancellation is raised.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CancelPolicy {
+    Interruptible
+    Uninterruptible
+}
+
+/// Which displays this agent instance manages (`SPACEMAN_MANAGED_DISPLAY`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ManagementScope {
+    Both
+    Main
+    Secondary
+}
+
+pub fn ManagementScope.parse(value: str) -> ManagementScope fails { Error } {
+    if value == "main" {
+        .Main
+    } else if value == "secondary" {
+        .Secondary
+    } else if value == "both" {
+        .Both
+    } else {
+        let quoted = spaceman.format_debug_str(value)
+        fail .Message("SPACEMAN_MANAGED_DISPLAY must be main, secondary, or both; got $quoted")
+    }
+}
+
+pub fn ManagementScope.initial_workspaces(scope: ManagementScope) -> Vec<spaceman.WorkspaceId> {
+    match scope {
+        .Both => [spaceman.WorkspaceId.one(), spaceman.WorkspaceId.six()]
+        .Main => [spaceman.WorkspaceId.one()]
+        .Secondary => [spaceman.WorkspaceId.six()]
+    }
+}
+
+pub fn ManagementScope.automatic_status(scope: ManagementScope) -> str {
+    match scope {
+        .Both => "Automatic tiling enabled \u{00b7} Workspaces 1 / 6"
+        .Main => "Automatic tiling enabled \u{00b7} Workspace 1"
+        .Secondary => "Automatic tiling enabled \u{00b7} Workspace 6"
+    }
+}
+
+pub fn ManagementScope.manages_selector(
+    scope: ManagementScope,
+    display: spaceman.DisplaySelector,
+) -> bool {
+    match (scope, display) {
+        (.Both, _) | (.Main, .Main) | (.Secondary, .Secondary) => true
+        _ => false
+    }
+}
+
+/// Why a live display or window snapshot could not be produced.
+@derive(Copy, Eq, Ord, Hash)
+pub enum SnapshotError {
+    AccessibilityPermissionRequired
+    MainThreadRequired
+    MainScreenUnavailable
+    WindowListUnavailable
+    TargetWindowUnavailable
+    /// The caller stopped the snapshot before every app was read.
+    Cancelled
+}
+
+pub fn SnapshotError.format_with_list_name(error: SnapshotError, list_name: str) -> str {
+    match error {
+        .AccessibilityPermissionRequired => "$list_name permission is required for live snapshots"
+        .MainThreadRequired => "snapshot must run on the main thread"
+        .MainScreenUnavailable => "the main display is unavailable"
+        .WindowListUnavailable => "the on-screen window list is unavailable"
+        .TargetWindowUnavailable => "the target window is unavailable on attached displays"
+        .Cancelled => "snapshot cancelled"
+    }
+}
+
+pub fn SnapshotError.to_str(error: SnapshotError) -> str {
+    error.format_with_list_name("Accessibility")
+}
+
+impl std.Show for SnapshotError {
+    fn show(error: SnapshotError, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+/// One connected display's stable ID, product name, usable tiling frame, and main-screen flag.
+@derive(Eq, Show)
+pub struct DisplayOutput {
+    pub id: str
+    pub name: str
+    pub frame: spaceman.Rect
+    pub is_main: bool
+}
+
+/// Summary of connected built-in vs external displays, used for
+/// `settings.pause_on_builtin_display`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DisplayTopology {
+    pub builtin: u64 = 0
+    pub external: u64 = 0
+}
+
+impl std.Default for DisplayTopology {
+    fn default() -> DisplayTopology { DisplayTopology {} }
+}
+
+/// Builds a topology from each connected display's `is_builtin` flag.
+pub fn DisplayTopology.from_builtin_flags(displays: [bool]) -> DisplayTopology {
+    let topology = DisplayTopology {}
+    for is_builtin in displays {
+        if is_builtin {
+            topology.builtin = topology.builtin + 1
+        } else {
+            topology.external = topology.external + 1
+        }
+    }
+    topology
+}
+
+/// True when at least one built-in display is connected and zero external displays are attached.
+/// Desktop Macs (0 built-in displays) return `false`.
+pub fn DisplayTopology.is_builtin_only(topology: DisplayTopology) -> bool {
+    topology.builtin > 0 && topology.external == 0
+}
+
+/// True when at least one external display is connected.
+pub fn DisplayTopology.has_external(topology: DisplayTopology) -> bool {
+    topology.external > 0
+}
+
+/// Connected displays with a guaranteed main display and optional full physical screen bounds.
+@derive(Eq, Show)
+pub struct DisplayOutputs {
+    priv displays: Vec<DisplayOutput>
+    /// Full physical screen bounds (including menu bar, notch, and Dock), parallel to `displays`,
+    /// when discovered from macOS `NSScreen` or supplied via `with_bounds`.
+    priv bounds: Option<Vec<spaceman.Rect>>
+    priv main_index: u64
+}
+
+pub fn DisplayOutputs.new(move displays: Vec<DisplayOutput>) -> DisplayOutputs fails { SnapshotError } {
+    let .Some(index) = (displays.find_index { display => display.is_main }) else {
+        fail .MainScreenUnavailable
+    }
+    DisplayOutputs {
+        displays: move displays
+        bounds: .None
+        main_index: index
+    }
+}
+
+pub fn DisplayOutputs.with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs fails { SnapshotError } {
+    let outputs = DisplayOutputs.new(move displays)?
+    if bounds.len() == outputs.displays.len() {
+        outputs.bounds = .Some(move bounds)
+    }
+    outputs
+}
+
+pub fn DisplayOutputs.displays(outputs: DisplayOutputs) -> [DisplayOutput] {
+    outputs.displays.view_of()
+}
+
+pub fn DisplayOutputs.main(outputs: DisplayOutputs) -> view DisplayOutput {
+    outputs.displays[outputs.main_index]
+}
+
+pub fn DisplayOutputs.secondary(outputs: DisplayOutputs) -> Option<view DisplayOutput> {
+    for i in 0..outputs.displays.len() {
+        if !outputs.displays[i].is_main {
+            return .Some(outputs.displays[i])
+        }
+    }
+    .None
+}
+
+pub fn DisplayOutputs.resolve_exact(
+    outputs: DisplayOutputs,
+    selector: spaceman.DisplaySelector,
+) -> Option<view DisplayOutput> from { outputs } {
+    match selector {
+        .Main => .Some(outputs.displays[outputs.main_index])
+        .Secondary => outputs.secondary()
+        .Preferred(preferred) => {
+            for i in 0..outputs.displays.len() {
+                if outputs.displays[i].id == preferred || outputs.displays[i].name == preferred {
+                    return .Some(outputs.displays[i])
+                }
+            }
+            .None
+        }
+    }
+}
+
+pub fn DisplayOutputs.resolve(
+    outputs: DisplayOutputs,
+    selector: spaceman.DisplaySelector,
+) -> view DisplayOutput from { outputs } {
+    match outputs.resolve_exact(selector) {
+        .Some(display) => display
+        .None => outputs.displays[outputs.main_index]
+    }
+}
+
+/// The canonical `config.toml` selector for `display`: `main`, `secondary` (the first non-main
+/// display), or the display's own ID for every display past those two.
+pub fn DisplayOutputs.selector_for(
+    outputs: DisplayOutputs,
+    display: DisplayOutput,
+) -> spaceman.DisplaySelector {
+    if display.is_main {
+        return .Main
+    }
+    if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+        return .Secondary
+    }
+    .Preferred(display.id.clone())
+}
+
+/// Every display left to right, then top to bottom, ties broken by ID.
+pub fn DisplayOutputs.ordered(outputs: DisplayOutputs) -> Vec<DisplayOutput> {
+    let sorted = outputs.displays.clone()
+    sorted.sort_by { left, right =>
+        std.Ord.cmp(left.frame.x, right.frame.x)
+            .then(std.Ord.cmp(left.frame.y, right.frame.y))
+            .then(std.Ord.cmp(left.id, right.id))
+    }
+    sorted
+}
+
+priv fn DisplayOutputs.product_name(name: str) -> str {
+    let split: std.Result<std.text.Pair, std.NotFound> = try {
+        .Ok(std.text.rsplit_once(name, " (")?)
+    } catch {
+        missing => .Err(missing)
+    }
+    let .Ok(pair) = split else {
+        return name.clone()
+    }
+    let stripped: std.Result<str, std.NotFound> = try {
+        .Ok(std.text.strip_suffix(pair.after, ")")?)
+    } catch {
+        missing => .Err(missing)
+    }
+    let .Ok(digits) = stripped else {
+        return name.clone()
+    }
+    if is_all_ascii_digits(digits) {
+        pair.before
+    } else {
+        name.clone()
+    }
+}
+
+priv fn DisplayOutputs.overlap_horizontally(first: spaceman.Rect, second: spaceman.Rect) -> bool {
+    first.x < second.x + second.width && second.x < first.x + first.width
+}
+
+priv fn DisplayOutputs.are_stacked(twins: [DisplayOutput]) -> bool {
+    for i in 0..twins.len() {
+        for j in (i + 1)..twins.len() {
+            if !DisplayOutputs.overlap_horizontally(twins[i].frame, twins[j].frame) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn DisplayOutputs.rect_axis_distance(rect: spaceman.Rect, x: i32, y: i32) -> (i64, i64) {
+    let min_x = rect.x.to_i64()
+    let width_span = std.i64.saturating_sub(rect.width.to_i64(), 1)
+    let max_x = min_x + (if width_span > 0 { width_span } else { 0 })
+    let min_y = rect.y.to_i64()
+    let height_span = std.i64.saturating_sub(rect.height.to_i64(), 1)
+    let max_y = min_y + (if height_span > 0 { height_span } else { 0 })
+    let px = x.to_i64()
+    let py = y.to_i64()
+    let dx = if px < min_x {
+        min_x - px
+    } else if px > max_x {
+        px - max_x
+    } else {
+        0
+    }
+    let dy = if py < min_y {
+        min_y - py
+    } else if py > max_y {
+        py - max_y
+    } else {
+        0
+    }
+    (dx, dy)
+}
+
+/// `display`'s name for people: its product name, and when another connected display shares that
+/// name, where it sits among them in place of the "(1)" / "(2)" macOS appends.
+pub fn DisplayOutputs.label(outputs: DisplayOutputs, display: DisplayOutput) -> str {
+    let base = DisplayOutputs.product_name(display.name)
+    let ordered = outputs.ordered()
+    let twins: Vec<DisplayOutput> = []
+    for other in move ordered {
+        if DisplayOutputs.product_name(other.name) == base {
+            twins.push(move other)
+        }
+    }
+    if twins.len() < 2 {
+        return display.name.clone()
+    }
+    for other in twins {
+        if other.id == display.id {
+            break
+        }
+    } else {
+        return display.name.clone()
+    }
+    let stacked = DisplayOutputs.are_stacked(twins.view_of())
+    if stacked {
+        twins.sort_by { left, right =>
+            std.Ord.cmp(left.frame.y, right.frame.y)
+                .then(std.Ord.cmp(left.frame.x, right.frame.x))
+                .then(std.Ord.cmp(left.id, right.id))
+        }
+    }
+    let .Some(index) = (twins.find_index { other => other.id == display.id }) else {
+        return display.name.clone()
+    }
+    let position = match (twins.len(), stacked, index) {
+        (2, true, 0) => "top"
+        (2, true, _) => "bottom"
+        (2, false, 0) => "left"
+        (2, false, _) => "right"
+        (_, true, _) => "${index + 1} from top"
+        (_, false, _) => "${index + 1} from left"
+    }
+    "$base ($position)"
+}
+
+pub fn DisplayOutputs.frames(outputs: DisplayOutputs) -> Vec<spaceman.Rect> {
+    [display.frame for display in outputs.displays]
+}
+
+/// Each display's full bounds, menu bar and Dock included, or its visible frame when only those
+/// were provided.
+pub fn DisplayOutputs.screens(outputs: DisplayOutputs) -> Vec<spaceman.Rect> {
+    match outputs.bounds {
+        .Some(bounds) => bounds.clone()
+        .None => outputs.frames()
+    }
+}
+
+pub fn DisplayOutputs.union(outputs: DisplayOutputs) -> spaceman.Rect {
+    let acc = outputs.displays[outputs.main_index].frame
+    for display in outputs.displays {
+        acc = spaceman.Rect.union(acc, display.frame)
+    }
+    acc
+}
+
+/// The smallest rectangle around every display's full bounds, menu bar and Dock strips included.
+pub fn DisplayOutputs.screen_union(outputs: DisplayOutputs) -> spaceman.Rect {
+    let screens = outputs.screens()
+    let acc = screens[outputs.main_index]
+    for screen in screens {
+        acc = spaceman.Rect.union(acc, screen)
+    }
+    acc
+}
+
+priv fn DisplayOutputs.nearest_within_index(
+    outputs: DisplayOutputs,
+    rects: [spaceman.Rect],
+    x: i32,
+    y: i32,
+    max_margin: i64,
+) -> Option<u64> {
+    let best_index: Option<u64> = .None
+    let best_distance: i64 = 0
+    let best_not_main = true
+    for i in 0..outputs.displays.len() {
+        let (dx, dy) = DisplayOutputs.rect_axis_distance(rects[i], x, y)
+        if dx <= max_margin && dy <= max_margin {
+            let distance = dx * dx + dy * dy
+            let not_main = !outputs.displays[i].is_main
+            let better = match best_index {
+                .None => true
+                .Some(_) => distance < best_distance
+                    || (distance == best_distance && !not_main && best_not_main)
+            }
+            if better {
+                best_index = .Some(i)
+                best_distance = distance
+                best_not_main = not_main
+            }
+        }
+    }
+    best_index
+}
+
+/// Physical display containing `point`, including its menu-bar and Dock strips.
+pub fn DisplayOutputs.display_at(
+    outputs: DisplayOutputs,
+    point: (i32, i32),
+) -> Option<view DisplayOutput> from { outputs } {
+    let (x, y) = point
+    if outputs.bounds is .Some(bounds) {
+        for i in 0..bounds.len() {
+            if bounds[i].contains(x, y) {
+                return .Some(outputs.displays[i])
+            }
+        }
+        return match DisplayOutputs.nearest_within_index(outputs, bounds.view_of(), x, y, 1) {
+            .Some(index) => .Some(outputs.displays[index])
+            .None => .None
+        }
+    }
+    for i in 0..outputs.displays.len() {
+        if outputs.displays[i].frame.contains(x, y) {
+            return .Some(outputs.displays[i])
+        }
+    }
+    let frames = outputs.frames()
+    match DisplayOutputs.nearest_within_index(outputs, frames.view_of(), x, y, SYNTHETIC_STRIP_MARGIN) {
+        .Some(index) => .Some(outputs.displays[index])
+        .None => .None
+    }
+}
+
+/// Physical display for `point`, matching menu-bar and Dock strips and falling back to the nearest
+/// display rather than jumping straight to main.
+pub fn DisplayOutputs.display_for_point(
+    outputs: DisplayOutputs,
+    point: (i32, i32),
+) -> view DisplayOutput from { outputs } {
+    if outputs.display_at(point) is .Some(display) {
+        return display
+    }
+    let (x, y) = point
+    let best_index = outputs.main_index
+    let has_best = false
+    let best_distance: i64 = 0
+    let best_not_main = true
+    for i in 0..outputs.displays.len() {
+        let rect = match outputs.bounds {
+            .Some(bounds) => bounds[i]
+            .None => outputs.displays[i].frame
+        }
+        let (dx, dy) = DisplayOutputs.rect_axis_distance(rect, x, y)
+        let distance = dx * dx + dy * dy
+        let not_main = !outputs.displays[i].is_main
+        if !has_best
+            || distance < best_distance
+            || (distance == best_distance && !not_main && best_not_main)
+        {
+            has_best = true
+            best_index = i
+            best_distance = distance
+            best_not_main = not_main
+        }
+    }
+    outputs.displays[best_index]
+}
+
+/// Outcome of writing a single window's frame or position.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ApplyOutcome {
+    Applied
+    Constrained
+    Gone
+    Unavailable
+    Deferred
+}
+
+/// Result of applying one managed placement (64 bytes; `outcome` stays last to fit `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ApplyResult {
+    pub window: spaceman.PhysicalWindowId
+    pub target: spaceman.Rect
+    pub actual: Option<spaceman.Rect>
+    pub outcome: ApplyOutcome
+}
+
+/// Why an Accessibility query on a single window failed.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowAccessError {
+    Gone
+    Unavailable
+}
+
+/// Visible-alpha window-server entry on layer 0, 3, or 8 for off-screen modal rescue.
+@derive(Copy, Eq, Show)
+pub struct ModalWindowCandidate {
+    pub window: spaceman.PhysicalWindowId
+    pub frame: spaceman.Rect
+    pub layer: i64
+}
+
+/// Bundle ID and optional title probed solely for local rule matching on an unobserved window.
+///
+/// Privacy invariant: `std.Show` intentionally omits `title`, and no JSON codec exists.
+@derive(Eq)
+pub struct WindowRuleProbe {
+    pub bundle_id: str
+    pub title: Option<str>
+    pub resolved: bool
+}
+
+impl std.Show for WindowRuleProbe {
+    fn show(probe: WindowRuleProbe, mut out: str) {
+        out.push("WindowRuleProbe { bundle_id: ")
+        std.Show.show(probe.bundle_id, mut out)
+        out.push(", resolved: ")
+        std.Show.show(probe.resolved, mut out)
+        out.push(" }")
+    }
+}
+
+/// Recent user input timing (seconds since last event), for focus-follow diagnostics and
+/// distinguishing a late app handoff from a user-initiated focus change.
+@derive(Copy, Show)
+pub struct RecentInput {
+    pub key_down: f64
+    pub mouse_down: f64
+    pub modifiers_changed: f64
+    pub command_held: bool
+}
+
+pub fn RecentInput.to_str(input: RecentInput) -> str {
+    let key = std.text.fmt_f64_fixed_ties_even(input.key_down, 2)
+    let click = std.text.fmt_f64_fixed_ties_even(input.mouse_down, 2)
+    let modifiers = std.text.fmt_f64_fixed_ties_even(input.modifiers_changed, 2)
+    let command = if input.command_held { "held" } else { "up" }
+    "key ${key}s ago, click ${click}s ago, modifiers ${modifiers}s ago, command $command"
+}
+
+/// Outcome of pressing an app's "Move Tab to New Window" menu item.
+@derive(Eq, Show)
+pub enum TabDetachResult {
+    Detached
+    SingleTabOrUnsupported
+    Error { message: str }
+}
+
+/// Whether a pointer gesture update is an in-flight preview or the mouse-up commit.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GesturePhase {
+    Preview
+    Commit
+}
+
+/// Axis-aligned bounding box of every pointer sample seen during a drag.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PointerBounds {
+    pub min_x: i32
+    pub max_x: i32
+    pub min_y: i32
+    pub max_y: i32
+}
+
+pub fn PointerBounds.point(point: (i32, i32)) -> PointerBounds {
+    let (x, y) = point
+    PointerBounds { min_x: x, max_x: x, min_y: y, max_y: y }
+}
+
+pub fn PointerBounds.extend(mut bounds: PointerBounds, point: (i32, i32)) {
+    let (x, y) = point
+    if x < bounds.min_x { bounds.min_x = x }
+    if x > bounds.max_x { bounds.max_x = x }
+    if y < bounds.min_y { bounds.min_y = y }
+    if y > bounds.max_y { bounds.max_y = y }
+}
+
+pub fn PointerBounds.merge(mut bounds: PointerBounds, other: PointerBounds) {
+    if other.min_x < bounds.min_x { bounds.min_x = other.min_x }
+    if other.max_x > bounds.max_x { bounds.max_x = other.max_x }
+    if other.min_y < bounds.min_y { bounds.min_y = other.min_y }
+    if other.max_y > bounds.max_y { bounds.max_y = other.max_y }
+}
+
+pub fn PointerBounds.entirely_inside(bounds: PointerBounds, rect: spaceman.Rect) -> bool {
+    bounds.min_x >= rect.x
+        && bounds.max_x < rect.x + rect.width
+        && bounds.min_y >= rect.y
+        && bounds.max_y < rect.y + rect.height
+}
+
+/// A classified window drag or resize gesture dispatched to the worker.
+@derive(Copy, Eq, Show)
+pub enum FinalGesture {
+    Drop {
+        window: spaceman.PhysicalWindowId
+        point: (i32, i32)
+        bounds: Option<PointerBounds>
+        /// When the main thread saw the button go down, so a Fullscreen Layout exit the worker ran
+        /// mid-press still owns the drag (#619).
+        pressed_at: Option<std.time.Instant>
+    }
+    Resize {
+        window: spaceman.PhysicalWindowId
+        frame: spaceman.Rect
+    }
+}
+
+pub fn FinalGesture.drop(window: spaceman.PhysicalWindowId, point: (i32, i32)) -> FinalGesture {
+    .Drop { window, point, bounds: .None, pressed_at: .None }
+}
+
+/// Command sent from the main-thread `AppLoop` to the `WorkspaceRuntime` worker.
+@derive(Eq, Show)
+pub enum WorkerCommand {
+    Action { action: spaceman.WorkerAction, outputs: DisplayOutputs }
+    Gesture { gesture: FinalGesture, phase: GesturePhase, outputs: DisplayOutputs }
+    /// Restore every parked window, onto these displays when they are known.
+    RestoreAll { outputs: Option<DisplayOutputs> }
+    /// Restore every parked window, then put back the frames the last arrangement changed.
+    UndoArrangement { outputs: Option<DisplayOutputs> }
+    /// Read the open windows, title-free, for the setup tour's plan.
+    Inventory { outputs: DisplayOutputs }
+    /// On-demand `spaceman ctl debug` snapshot.
+    Debug { outputs: Option<DisplayOutputs> }
+    /// Record a session-lock or display-sleep edge without taking an Accessibility snapshot.
+    NoteSessionLocked { at: std.time.Instant }
+    Stop
+}
+
+pub fn WorkerCommand.label(command: WorkerCommand) -> str {
+    match command {
+        .Action { action: .Retile, .. } => "retile"
+        .Action => "action"
+        .Gesture => "gesture"
+        .RestoreAll(_) => "restore all"
+        .UndoArrangement(_) => "undo arrangement"
+        .Inventory(_) => "inventory"
+        .Debug(_) => "debug"
+        .NoteSessionLocked => "note session locked"
+        .Stop => "stop"
+    }
+}
+
+pub fn WorkerCommand.is_interruptible(command: WorkerCommand) -> bool {
+    match command {
+        .Action { action: .Retile, .. } | .Gesture { phase: .Preview, .. } => true
+        _ => false
+    }
+}
+
+/// Result returned from `WorkspaceRuntime.execute` to the main-thread `AppLoop`.
+@derive(Eq, Show)
+pub enum WorkerResult {
+    Status {
+        result: std.Result<CycleStatus, Error>
+        /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
+        focus_cues: UiFocusCues
+    }
+    Restored { failed: u64 }
+    Inventory { inventory: spaceman.OnboardingPlan.Inventory }
+    Debug { snapshot: Option<DebugSnapshot> }
+    SessionLockNoted
+}
+
+/// Status produced by a completed worker action or gesture.
+@derive(Eq, Show)
+pub struct CycleStatus {
+    pub missing_frontmost_window: Option<spaceman.AppInstanceId>
+    pub close_recheck: Option<std.time.Instant>
+    pub space_hold_until: Option<std.time.Instant>
+    pub active: Vec<spaceman.WorkspaceId>
+    pub layouts: Vec<WorkspaceLayout>
+    pub menu: Vec<DisplayWorkspaces>
+    pub failed: u64
+    pub hud: Option<UiHudEvent>
+    /// What the window overlay shows, when it asked.
+    pub window_overlay: Option<UiWindowOverlay>
+    /// Drop-slot outline for an active tile drag preview, if any.
+    pub drag_outline: Option<UiDragOutline>
+    /// Reserved Ghost Slots on currently visible managed displays.
+    pub ghost_displays: Vec<UiGhostDisplay>
+}
+
+/// One display's menu-bar status-item layout glyph descriptor.
+@derive(Eq, Show)
+pub struct WorkspaceLayout {
+    pub workspace: str
+    pub mode: UiHudEvent.Layout
+    /// On a portrait display, the glyph is tall and `mode`'s tiles use `HUD_PORTRAIT_PREVIEW_RECT`.
+    pub portrait: bool
+    /// The display's label for VoiceOver.
+    pub display: Option<str>
+}
+
+/// One workspace row in the status-item menu.
+@derive(Eq, Show)
+pub struct MenuWorkspace {
+    pub workspace: spaceman.WorkspaceId
+    pub current: bool
+    /// Process IDs of the apps with windows on the workspace, in tile order, without repeats.
+    pub apps: Vec<i32>
+}
+
+/// Workspaces shown for one display, in the order the status-item menu lists them.
+@derive(Eq, Show)
+pub struct DisplayWorkspaces {
+    pub display: str
+    /// Whether numbered workspace rows in this section bind their Option key equivalents.
+    pub bind_number_shortcuts: bool
+    pub workspaces: Vec<MenuWorkspace>
+}
+
+/// Why the agent is restoring windows and exiting.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExitIntent {
+    Quit
+    Restart
+    Update
+    Terminate
+}
+
+pub fn ExitIntent.mode_label(intent: ExitIntent) -> str {
+    match intent {
+        .Quit => "quitting"
+        .Restart => "restarting"
+        .Update => "updating"
+        .Terminate => "terminating"
+    }
+}
+
+/// Status of the macOS `SMAppService` Launch at Login item.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoginItemStatus {
+    Disabled
+    Enabled
+    RequiresApproval
+}
+
+/// Outcome of installing a staged update.
+@derive(Eq, Show)
+pub enum InstallOutcome {
+    Installed { version: str }
+    NeedsReopen { version: str, error: str }
+}
+
+/// Main-thread snapshot of System Settings and Spaceman window focus.
+@derive(Copy, Eq, Show)
+pub struct SettingsFocus {
+    pub settings_frontmost: bool = false
+    pub spaceman_active: bool = false
+}
+
+impl std.Default for SettingsFocus {
+    fn default() -> SettingsFocus { SettingsFocus {} }
+}
+
+/// Brings Spaceman back after the user grants Accessibility in System Settings, only while
+/// System Settings is still frontmost and within `return_from_settings_window()`.
+@derive(Copy, Eq, Show)
+pub struct ReturnFromSettings {
+    priv granted_at: Option<std.time.Instant> = .None
+}
+
+impl std.Default for ReturnFromSettings {
+    fn default() -> ReturnFromSettings { ReturnFromSettings {} }
+}
+
+pub fn ReturnFromSettings.note_granted(mut tracker: ReturnFromSettings, now: std.time.Instant) {
+    tracker.granted_at = .Some(now)
+}
+
+pub fn ReturnFromSettings.is_pending(tracker: ReturnFromSettings) -> bool {
+    tracker.granted_at.is_some()
+}
+
+/// Returns `true` when Spaceman should be brought back to the front now.
+pub fn ReturnFromSettings.poll(
+    mut tracker: ReturnFromSettings,
+    now: std.time.Instant,
+    focus: SettingsFocus,
+) -> bool {
+    let .Some(granted_at) = tracker.granted_at else {
+        return false
+    }
+    let elapsed = spaceman.elapsed_since(granted_at, now)
+    if focus.spaceman_active || !spaceman.duration_le(elapsed, return_from_settings_window()) {
+        tracker.granted_at = .None
+        return false
+    }
+    if focus.settings_frontmost {
+        tracker.granted_at = .None
+        return true
+    }
+    false
+}
+
+/// Actions delivered to the main-thread `AppLoop`.
+@derive(Eq, Show)
+pub enum Action {
+    Worker { action: spaceman.WorkerAction }
+    /// Actions originating from the Settings window, HUD, overlays, or shared menu/CLI actions.
+    Ui { action: UiAction }
+    /// Carbon delivered the hotkey with this ID.
+    Hotkey { id: u32 }
+    /// Event reported by the passive keyboard tap.
+    Key { event: spaceman.KeyEvent }
+    /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
+    ResumeAutomatic
+    OpenTarget { target: spaceman.DeepLink.Target }
+    OpenSetup
+    ToggleHud
+    Terminate
+    Restart
+}
+
+// ---------------------------------------------------------------------------
+// Explicit flag enums and input records (zero trailing/ambiguous bool params)
+// ---------------------------------------------------------------------------
+
+/// Display aspect orientation for HUD and menu-bar preview rectangles.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DisplayOrientation {
+    Landscape
+    Portrait
+}
+
+/// Who asked for a command, which decides whether the pointer follows the focus it moves.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommandOrigin {
+    /// A method called directly, outside `execute_action` (unit tests).
+    Direct
+    /// An explicit keyboard or `ctl` focus-moving action: the pointer follows.
+    Explicit
+    /// A background cycle, gesture, swipe, menu selection, or action that moves no focus.
+    Passive
+}
+
+/// The origin of a worker action dispatched from the app loop.
+pub fn CommandOrigin.from_action(action: spaceman.WorkerAction) -> CommandOrigin {
+    match action {
+        .SwitchWorkspace(_)
+        | .SwitchTarget
+        | .WorkspaceBackAndForth
+        | .MoveWorkspaceToDisplay(_)
+        | .CycleFocus
+        | .CycleFocusPrevious
+        | .FocusRecent
+        | .Focus(_)
+        | .MoveFocused(_)
+        | .MoveFocusedFollow(_)
+        | .StepWorkspace(_)
+        | .MoveFocusedStep
+        | .MoveTab => .Explicit
+        _ => .Passive
+    }
+}
+
+/// Result of attempting to focus a workspace's entry window.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WorkspaceFocusOutcome {
+    Focused { window: spaceman.PhysicalWindowId }
+    Empty
+    Failed
+}
+
+/// Whether switching to the already-visible workspace cycles focus or keeps it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RepeatSwitch {
+    CycleFocus
+    KeepFocus
+}
+
+/// Where a parked window's recovery frame points.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Relocate {
+    /// Where it is now (or its existing recovery frame).
+    Keep
+    /// Moved from `from` onto `to`, same place relative to it.
+    Across { from: spaceman.Rect, to: spaceman.Rect }
+    /// At this frame (position and size).
+    At { frame: spaceman.Rect }
+}
+
+/// Whether parking captures on-screen unmanaged dialogs belonging to the departing app.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DialogCapture {
+    Capture
+    Skip
+}
+
+/// Whether an unconfirmed restore logs a pending message.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PendingLog {
+    Quiet
+    Log
+}
+
+/// Whether restoring a batch includes or skips hidden/minimized (set-aside) windows.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SetAsidePolicy {
+    Include
+    Skip
+}
+
+/// Whether a scratchpad summon retry is allowed now or throttled.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RetryThrottle {
+    Ready
+    Throttled
+}
+
+/// Whether an Accessibility `Gone` outcome was refuted by WindowServer/process state.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GoneRefusal {
+    Unrefuted
+    Refuted
+}
+
+/// Whether startup restored a saved `workspace-state.json`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StartupState {
+    Fresh
+    Restored
+}
+
+/// Whether the reported focused window belongs to the frontmost application.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrontmostMatch {
+    Mismatch
+    Match
+}
+
+/// Whether focus-following is currently suppressed by a departure guard or in-flight request.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FocusSuppression {
+    Allowed
+    Suppressed
+}
+
+/// Whether `focus_workspace_entry` preserves an already-reported focus on the workspace.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReportedFocusPolicy {
+    Replace
+    Keep
+}
+
+/// Whether a window already claimed an affinity before pending-launch bookkeeping.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AffinityClaim {
+    Unclaimed
+    Claimed
+}
+
+/// Whether automatic tiling started on its own or from an explicit user action.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StartOrigin {
+    Automatic
+    Manual
+}
+
+/// Whether automatic tiling should stay paused or resume after a transition.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ResumePolicy {
+    StayPaused
+    Resume
+}
+
+/// Whether `config.toml` changed alongside a published `UiAgentSnapshot`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ConfigChange {
+    Unchanged
+    Changed
+}
+
+/// Whether the agent is running normally or draining toward exit.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExitState {
+    Running
+    Exiting
+}
+
+/// Whether the input queue was empty before an event arrived.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum QueueOccupancy {
+    Empty
+    NonEmpty
+}
+
+/// Whether a prior "shortcuts not applied" error is cleared or retained.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShortcutErrorRetention {
+    Clear
+    Keep
+}
+
+/// Flags recorded when an omitted window settles out of management.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SettledOmissionFlags {
+    pub manual_float: bool = false
+    pub pinned: bool = false
+}
+
+/// Flags describing a relisted window's rule and sibling tile state.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RelistedFloatFlags {
+    pub tile_rule: bool = false
+    pub app_owns_tiled: bool = false
+}
+
+/// Flags describing whether a window is already floating or has a pending recall.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DefaultFloatFlags {
+    pub already_floating: bool = false
+    pub has_recall: bool = false
+}
+
+/// Flags describing an app's existing window ownership during pending-launch resolution.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LaunchOwnershipFlags {
+    pub app_owns_window: bool = false
+    pub app_owns_tiled: bool = false
+    pub app_launch_satisfied: bool = false
+}
+
+/// Pointer and gesture state checked before admitting a trackpad workspace swipe.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SwipePointerState {
+    pub mouse_down: bool = false
+    pub mouse_was_down: bool = false
+    pub gesture_active: bool = false
+}
+
+/// Inputs deciding the desired trackpad swipe monitor mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SwipeMonitorInput {
+    pub automatic: bool = false
+    pub enabled: bool = false
+    pub suppress_scroll: bool = false
+}
+
+/// Inputs for the `pause_on_builtin_display` policy.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BuiltinDisplayInput {
+    pub enabled: bool = false
+    pub automatic: bool = false
+    pub trusted: bool = false
+    pub exiting: bool = false
+}
+
+/// Inputs deciding whether a queued `ctl debug` request may be dispatched.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DebugDispatchGate {
+    pub worker_idle: bool = false
+    pub has_pending: bool = false
+    pub exiting: bool = false
+}
+
+/// Startup options for `TilingStartup` in `app_loop`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TilingStartup.Options {
+    pub trusted: bool = false
+    pub setup_tour_open: bool = false
+    pub paused_after_skip: bool = false
+}

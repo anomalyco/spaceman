@@ -1,0 +1,9 @@
+Package {
+    name: "release"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "semver", source: .Blood }
+    ]
+}

@@ -1,0 +1,2490 @@
+/// Ported oracle tests for macOS Space transitions, Mission Control, cross-desktop activation
+/// holds, sleep/lock-screen inaccessibility grace, multi-window app unhide, and Safari video
+/// fullscreen tile order.
+///
+/// Oracle sources:
+/// - space_transitions.rs
+/// - mission_control.rs
+/// - reported/activation_space_change.rs
+/// - reported/sleep_keeps_inaccessible_tile.rs
+/// - reported/unhide_multi_window_app.rs
+/// - reported/safari_video_fullscreen_order.rs
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct SpaceTransitionSuite {
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceTransitionSlide {
+    None
+    JustSettled
+}
+
+priv fn SpaceTransitionSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn SpaceTransitionSuite.app_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+/// One complete application per window; `focused` is its app's focus.
+priv fn SpaceTransitionSuite.observe_apps(
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (window, rect) in windows {
+        let app_focus: Option<spaceman.PhysicalWindowId> =
+            if focused == .Some(window) { .Some(window) } else { .None }
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: "com.example.App${window.app.pid}"
+            }
+            focused: app_focus
+            windows: [test_observed(window, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn SpaceTransitionSuite.observe_bundled(
+    apps: [(str, spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (bundle_id, window, rect) in apps {
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: bundle_id.clone()
+            }
+            focused: .None
+            windows: [test_observed(window, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn SpaceTransitionSuite.observe(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+/// A Space change long enough ago that its slide has settled.
+priv fn SpaceTransitionSuite.settled_space_change() -> Option<std.time.Instant> needs { Backend } {
+    .Some(spaceman.instant_sub(Backend.now(), spaceman.duration_from_secs(30)))
+}
+
+priv fn SpaceTransitionSuite.instant_eq(left: std.time.Instant, right: std.time.Instant) -> bool {
+    spaceman.instant_le(left, right) && spaceman.instant_ge(left, right)
+}
+
+priv fn SpaceTransitionSuite.main_workspace(
+    runtime: WorkspaceRuntime,
+) -> Option<spaceman.WorkspaceId> {
+    runtime.workspaces.active_for(.Main)
+}
+
+priv fn SpaceTransitionSuite.applied_to(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        match call {
+            .Apply { window: target, .. } | .SetPosition { window: target, .. } => {
+                if target == window {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Every frame Spaceman wrote to `window` via `Apply`.
+priv fn SpaceTransitionSuite.writes_to(
+    window: spaceman.PhysicalWindowId,
+) -> Vec<spaceman.Rect> needs { Backend.TestControl } {
+    let writes: Vec<spaceman.Rect> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window: target, target: rect } {
+            if target == window {
+                writes.push(rect)
+            }
+        }
+    }
+    writes
+}
+
+priv fn SpaceTransitionSuite.all_equal(rects: [spaceman.Rect], expected: spaceman.Rect) -> bool {
+    for rect in rects {
+        if rect != expected {
+            return false
+        }
+    }
+    true
+}
+
+priv fn SpaceTransitionSuite.contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for window in windows {
+        if window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SpaceTransitionSuite.builtin_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "builtin"
+            name: "Built-in"
+            frame: test_rect(0, 39, 2056, 1290)
+            is_main: true
+        },
+    ])
+}
+
+priv fn SpaceTransitionSuite.studio_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "studio-display-id"
+            name: "Studio Display"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+    ])
+}
+
+priv fn SpaceTransitionSuite.studio_column(x: i32, width: i32) -> spaceman.Rect {
+    test_rect(x, 30, width, 1410)
+}
+
+/// A tiled Terminal on workspace 1 and TextEdit hidden on workspace 2.
+priv fn SpaceTransitionSuite.fullscreen_cmd_tab_runtime() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let terminal = SpaceTransitionSuite.app_window(1, 10)
+    let text_edit = SpaceTransitionSuite.app_window(2, 20)
+    let normal = test_frame(100)
+    fake_update_state { mut s =>
+        s.focused = .Some(terminal)
+        s.frontmost = .Some(terminal.app)
+        s.observation = .Some(SpaceTransitionSuite.observe_apps(
+            .Some(terminal),
+            [(terminal, test_frame(50)), (text_edit, normal)],
+        ))
+        s.frames.insert(terminal, test_frame(50))
+        s.frames.insert(text_edit, test_main_parked_frame(normal))
+    }
+    let runtime = test_runtime_with_parked([(text_edit, normal)])
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), terminal)
+    test_bind(mut runtime, test_ws(2), text_edit)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    (move runtime, terminal, text_edit)
+}
+
+/// Two macOS desktops with one full-width window each (#431): `left` is tiled on workspace 1 and
+/// `other` waits on the second desktop at the frame it had there.
+priv fn SpaceTransitionSuite.two_desktops() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let left = SpaceTransitionSuite.app_window(1, 10)
+    let other = SpaceTransitionSuite.app_window(2, 20)
+    fake_update_state { mut s =>
+        s.focused = .Some(left)
+        s.frontmost = .Some(left.app)
+        s.observation = .Some(SpaceTransitionSuite.observe_apps(
+            .Some(left),
+            [(left, test_frame(50))],
+        ))
+        s.frames.insert(left, test_frame(50))
+    }
+    let runtime = test_runtime()
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let full = test_frame_of(left)
+    fake_update_state { mut s =>
+        s.frames.insert(other, full)
+        let _ = s.ordered_out.insert(other.window_id)
+    }
+    (move runtime, left, other)
+}
+
+/// A trackpad swipe from the desktop showing `leaving` to the one showing `arriving`, past the
+/// slide's hold.
+priv fn SpaceTransitionSuite.swipe(
+    leaving: spaceman.PhysicalWindowId,
+    arriving: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let at = test_frame_of(arriving)
+    fake_update_state { mut s =>
+        s.space_changed_at = .Some(s.clock)
+        let _ = s.ordered_out.insert(leaving.window_id)
+        let _ = s.ordered_out.remove(arriving.window_id)
+        s.observation = .Some(SpaceTransitionSuite.observe_apps(
+            .Some(arriving),
+            [(arriving, at)],
+        ))
+        s.focused = .Some(arriving)
+        s.frontmost = .Some(arriving.app)
+        fake_state_advance(mut s, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 5))
+        s.calls.clear()
+    }
+}
+
+/// A browser with `shown` tiled and focused on workspace 1 and `other` parked on workspace 2,
+/// after macOS moved `other` back to its recovery frame (#489).
+priv fn SpaceTransitionSuite.fullscreen_exit_runtime(
+    slide: SpaceTransitionSlide,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let shown = test_window(10)
+    let other = test_window(11)
+    let normal = test_frame(400)
+    fake_update_state { mut s =>
+        s.observation = .Some(test_observation_for_windows(
+            "com.example.Browser",
+            shown,
+            [(shown, test_frame(50)), (other, normal)],
+        ))
+        s.focused = .Some(shown)
+        s.frontmost = .Some(shown.app)
+        s.frames.insert(shown, test_frame(50))
+        s.frames.insert(other, normal)
+        s.server_frames.insert(other, normal)
+    }
+    let runtime = test_runtime_with_parked([(other, normal)])
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), shown)
+    test_bind(mut runtime, test_ws(2), other)
+    if slide is .JustSettled {
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+            fake_state_advance(mut s, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 800))
+        }
+    }
+    (move runtime, shown, other)
+}
+
+priv fn SpaceTransitionSuite.empty_safari_with_companion(
+    safari_app: spaceman.AppInstanceId,
+    companion: spaceman.PhysicalWindowId,
+    companion_frame: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    let obs = SpaceTransitionSuite.observe_bundled([
+        ("com.example.Companion", companion, companion_frame),
+    ])
+    obs.applications.push(.Complete {
+        app: spaceman.ObservedApplication {
+            id: safari_app
+            bundle_id: "com.apple.Safari"
+        }
+        focused: .None
+        windows: []
+    })
+    obs
+}
+
+// ---------------------------------------------------------------------------
+// space_transitions.rs (17 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: restore keeps recovery for a parked window on another desktop" {
+    provide { Backend.Memory } {
+        let elsewhere = test_window(10)
+        let closed = test_window(11)
+        let normal = test_frame(50)
+        let parked_at = test_main_parked_frame(normal)
+        Backend.TestControl.set_server_frame(elsewhere, parked_at)
+        let runtime = test_runtime_with_parked([(elsewhere, normal), (closed, test_frame(100))])
+        let two = test_ws(2)
+        test_bind(mut runtime, two, elsewhere)
+        test_bind(mut runtime, two, closed)
+
+        assert runtime.restore_all() == 1
+        assert park_table_get(runtime.parked, elsewhere) == .Some(normal)
+        assert !park_table_contains(runtime.parked, closed)
+
+        // Long past the Accessibility grace that retires unparked slots.
+        if runtime.inaccessible_since.get_cloned(elsewhere) is .Some(since) {
+            runtime.inaccessible_since.insert(
+                elsewhere,
+                spaceman.instant_sub(since, spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS * 2)),
+            )
+        }
+        assert runtime.restore_all() == 1
+        assert park_table_get(runtime.parked, elsewhere) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(elsewhere) == .Some(normal)
+
+        // The user shows that desktop: Accessibility reaches the window again.
+        Backend.TestControl.set_frame(elsewhere, parked_at)
+        assert runtime.restore_all() == 0
+        assert park_table_is_empty(runtime.parked)
+        assert test_frame_of(elsewhere).x == normal.x
+        assert !runtime.inaccessible_since.contains(elsewhere)
+    }
+}
+
+test "space_transition: a space slide holds layout until it settles" {
+    provide { Backend.Memory } {
+        let outgoing = SpaceTransitionSuite.app_window(1, 10)
+        let arriving = SpaceTransitionSuite.app_window(2, 20)
+        fake_update_state { mut s =>
+            s.focused = .Some(outgoing)
+            s.frontmost = .Some(outgoing.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(outgoing),
+                [(outgoing, test_frame(50))],
+            ))
+            s.frames.insert(outgoing, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(outgoing) == .Some(spaceman.WorkspaceId.one())
+        let tiled = test_frame_of(outgoing)
+
+        // The slide begins: the arriving window is reported alongside it.
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+            s.focused = .Some(arriving)
+            s.frontmost = .Some(arriving.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(arriving),
+                [(outgoing, tiled), (arriving, test_frame(300))],
+            ))
+            s.frames.insert(arriving, test_frame(300))
+            s.calls.clear()
+        }
+        let held = test_cycle_ok(mut runtime, test_outputs())
+
+        assert held.close_recheck.is_some()
+        assert !SpaceTransitionSuite.applied_to(outgoing)
+        assert test_frame_of(outgoing) == tiled
+        assert runtime.workspaces.workspace_of(arriving) == .None
+
+        // Once it settles, the arriving window is adopted and tiled as before.
+        let settled = SpaceTransitionSuite.settled_space_change()
+        fake_update_state { mut s =>
+            s.space_changed_at = settled
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.one())
+        assert SpaceTransitionSuite.applied_to(arriving)
+    }
+}
+
+test "space_transition: cmd tab out of native fullscreen lands on the target workspace" {
+    provide { Backend.Memory } {
+        let (runtime, _, text_edit) = SpaceTransitionSuite.fullscreen_cmd_tab_runtime()
+        let two = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+            s.position_outcome = .Some(.Unavailable)
+            s.focused = .Some(text_edit)
+            s.frontmost = .Some(text_edit.app)
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SpaceTransitionSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(text_edit) == .Some(two)
+        assert park_table_contains(runtime.parked, text_edit)
+
+        let settled = SpaceTransitionSuite.settled_space_change()
+        fake_update_state { mut s =>
+            s.space_changed_at = settled
+            s.position_outcome = .None
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SpaceTransitionSuite.main_workspace(runtime) == .Some(two)
+        assert runtime.workspaces.workspace_of(text_edit) == .Some(two)
+        assert !park_table_contains(runtime.parked, text_edit)
+    }
+}
+
+test "space_transition: a focus follow a space slide interrupts is retried" {
+    provide { Backend.Memory } {
+        let (runtime, _, text_edit) = SpaceTransitionSuite.fullscreen_cmd_tab_runtime()
+        let two = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.space_change_on_position = true
+            s.position_outcome = .Some(.Unavailable)
+            s.focused = .Some(text_edit)
+            s.frontmost = .Some(text_edit.app)
+        }
+        let held = test_cycle_ok(mut runtime, test_outputs())
+        assert held.close_recheck.is_some()
+        assert runtime.workspaces.workspace_of(text_edit) == .Some(two)
+        assert park_table_contains(runtime.parked, text_edit)
+        assert focus_tracker_guarded_window(runtime.focus) == .None
+
+        let settled = SpaceTransitionSuite.settled_space_change()
+        fake_update_state { mut s =>
+            s.space_changed_at = settled
+            s.position_outcome = .None
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SpaceTransitionSuite.main_workspace(runtime) == .Some(two)
+        assert runtime.workspaces.workspace_of(text_edit) == .Some(two)
+    }
+}
+
+test "space_transition: a failed focus follow without a space change stays suppressed" {
+    provide { Backend.Memory } {
+        let (runtime, _, text_edit) = SpaceTransitionSuite.fullscreen_cmd_tab_runtime()
+
+        fake_update_state { mut s =>
+            s.position_outcome = .Some(.Unavailable)
+            s.focused = .Some(text_edit)
+            s.frontmost = .Some(text_edit.app)
+        }
+        let outcome = try cycle_workspace(mut runtime, test_outputs())
+        assert outcome is .Err(_)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(text_edit)
+    }
+}
+
+test "space_transition: a desktop swipe does not tile both desktops windows together" {
+    provide { Backend.Memory } {
+        let outgoing = SpaceTransitionSuite.app_window(1, 10)
+        let arriving = SpaceTransitionSuite.app_window(2, 20)
+        fake_update_state { mut s =>
+            s.focused = .Some(outgoing)
+            s.frontmost = .Some(outgoing.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(outgoing),
+                [(outgoing, test_frame(50))],
+            ))
+            s.frames.insert(outgoing, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let full = test_frame_of(outgoing)
+
+        let settled = SpaceTransitionSuite.settled_space_change()
+        fake_update_state { mut s =>
+            s.space_changed_at = settled
+            s.focused = .Some(arriving)
+            s.frontmost = .Some(arriving.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(arriving),
+                [(arriving, full)],
+            ))
+            s.frames.insert(arriving, full)
+            let _ = s.ordered_out.insert(outgoing.window_id)
+            let _ = s.apps_confirming_no_windows.insert(outgoing.app)
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(outgoing) == .None
+        assert runtime.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(arriving).width == full.width
+        assert test_frame_of(outgoing) == full
+    }
+}
+
+test "space_transition: swiping between desktops never tiles both desktops together" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        let full = test_frame_of(left)
+
+        for (leaving, arriving) in [(left, other), (other, left), (left, other)] {
+            SpaceTransitionSuite.swipe(leaving, arriving)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of(leaving) == .None
+            assert runtime.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.one())
+            assert test_frame_of(arriving) == full
+            let arriving_writes = SpaceTransitionSuite.writes_to(arriving)
+            assert SpaceTransitionSuite.all_equal(arriving_writes.view_of(), full)
+            assert SpaceTransitionSuite.writes_to(leaving).is_empty()
+        }
+    }
+}
+
+test "space_transition: a swipe keeps the slot of an app whose snapshot timed out" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        SpaceTransitionSuite.swipe(left, other)
+        fake_update_state { mut s =>
+            if s.observation.take() is .Some(obs) {
+                obs.applications.push(.Unavailable {
+                    app: left.app
+                    error: "AXWindows timed out"
+                })
+                s.observation = .Some(move obs)
+            }
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "space_transition: an ordered out window without a swipe still settles" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        SpaceTransitionSuite.swipe(left, other)
+        fake_update_state { mut s =>
+            s.space_changed_at = .None
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "space_transition: a long settled swipe no longer releases ordered out windows" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        SpaceTransitionSuite.swipe(left, other)
+        let settled = SpaceTransitionSuite.settled_space_change()
+        fake_update_state { mut s =>
+            s.space_changed_at = settled
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "space_transition: the first cycle after a swipe releases a window adopted mid swipe" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        let full = test_frame_of(left)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(other.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, full), (other, full)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(other).width < full.width
+
+        SpaceTransitionSuite.swipe(left, other)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .None
+        assert test_frame_of(other) == full
+    }
+}
+
+test "space_transition: fingers swiping between desktops hold layout before any space change" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        let full = test_frame_of(left)
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        let _ = Backend.TestControl.take_calls()
+
+        // Fingers down and moving: both desktops' windows are on screen.
+        fake_update_state { mut s =>
+            s.space_gesture_at = .Some(s.clock)
+            let _ = s.ordered_out.remove(other.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, full), (other, full)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS / 2)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(other) == .None
+        assert SpaceTransitionSuite.writes_to(left).is_empty()
+
+        // The swipe is reversed: the other desktop slides away again.
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(other.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(.Some(left), [(left, full)]))
+        }
+        Backend.TestControl.advance_ms(SPACE_GESTURE_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(other) == .None
+        assert test_frame_of(left) == full
+        let left_writes = SpaceTransitionSuite.writes_to(left)
+        assert SpaceTransitionSuite.all_equal(left_writes.view_of(), full)
+    }
+}
+
+test "space_transition: a space change reported a second after the fingers lift is still held" {
+    provide { Backend.Memory } {
+        let (runtime, left, other) = SpaceTransitionSuite.two_desktops()
+        let full = test_frame_of(left)
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        let _ = Backend.TestControl.take_calls()
+
+        fake_update_state { mut s =>
+            s.space_gesture_at = .Some(s.clock)
+            let _ = s.ordered_out.remove(other.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, full), (other, full)],
+            ))
+        }
+        for _ in 0..20 {
+            Backend.TestControl.advance_ms(50)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+        }
+        assert runtime.workspaces.workspace_of(other) == .None
+        assert SpaceTransitionSuite.writes_to(left).is_empty()
+        assert SpaceTransitionSuite.writes_to(other).is_empty()
+
+        SpaceTransitionSuite.swipe(left, other)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .None
+        assert runtime.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(other) == full
+        assert test_frame_of(left) == full
+        assert SpaceTransitionSuite.writes_to(left).is_empty()
+    }
+}
+
+test "space_transition: leaving native fullscreen re-parks the apps windows from other workspaces" {
+    provide { Backend.Memory } {
+        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.JustSettled)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(other) == .Some(test_ws(2))
+        assert park_table_get(runtime.parked, other) == .Some(test_frame(400))
+        assert !test_outputs().union().contains_center(test_frame_of(other))
+    }
+}
+
+test "space_transition: a frontmost apps window back on screen without a slide is still re-homed" {
+    provide { Backend.Memory } {
+        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        Backend.TestControl.set_focused(.Some(other))
+        guard_departure(mut runtime, .Some(other), .Some(other.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, other)
+    }
+}
+
+test "space_transition: an app focused in native fullscreen re-parks its other windows" {
+    provide { Backend.Memory } {
+        let (runtime, shown, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.insert(shown)
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(other) == .Some(test_ws(2))
+        assert park_table_get(runtime.parked, other) == .Some(test_frame(400))
+        let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+        assert SpaceTransitionSuite.contains_window(parked_writes.view_of(), other)
+        assert !test_outputs().union().contains_center(test_frame_of(other))
+        assert !park_table_is_exempt(runtime.parked, other)
+    }
+}
+
+test "space_transition: space_slide_just_settled honors space gesture timestamp" {
+    provide { Backend.Memory } {
+        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        fake_update_state { mut s =>
+            s.space_gesture_at = .Some(s.clock)
+            fake_state_advance(mut s, spaceman.duration_from_ms(SPACE_GESTURE_SETTLE_MS + 500))
+        }
+        assert space_slide_just_settled(mut runtime)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(other) == .Some(test_ws(2))
+        assert park_table_get(runtime.parked, other) == .Some(test_frame(400))
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        assert !space_slide_just_settled(mut runtime)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mission_control.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: mission control holds cycles preserves settled offscreen and settles without space slide" {
+    provide { Backend.Memory } {
+        let left = SpaceTransitionSuite.app_window(1, 10)
+        let right = SpaceTransitionSuite.app_window(2, 20)
+        let hidden = SpaceTransitionSuite.app_window(3, 30)
+        let other_space = SpaceTransitionSuite.app_window(4, 40)
+        let outputs = test_outputs()
+        let parked_hidden = test_main_parked_frame(test_frame(100))
+
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+            s.focused = .Some(left)
+            s.frontmost = .Some(left.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, test_frame(20)), (right, test_frame(520))],
+            ))
+            s.frames.insert(left, test_frame(20))
+            s.frames.insert(right, test_frame(520))
+            s.frames.insert(hidden, parked_hidden)
+            s.server_frames.insert(other_space, test_frame(80))
+            let _ = s.ordered_out.insert(other_space.window_id)
+        }
+
+        let runtime = test_runtime_with_parked([(hidden, test_frame(100))])
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), hidden)
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let left_tiled = test_frame_of(left)
+        let right_tiled = test_frame_of(right)
+        assert settled_offscreen(runtime, other_space.window_id)
+
+        // Mission Control opens: WindowServer shows scaled thumbnails on screen.
+        let snapshots_before = fake_inspect_state { s => s.snapshot_count }
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+            s.server_frames.insert(left, test_rect(80, 80, 320, 220))
+            s.server_frames.insert(right, test_rect(440, 80, 320, 220))
+            s.server_frames.insert(hidden, test_rect(700, 500, 360, 260))
+            let _ = s.ordered_out.remove(other_space.window_id)
+            s.calls.clear()
+        }
+
+        for _ in 0..16 {
+            let status = test_cycle_ok(mut runtime, outputs.clone())
+            assert status.close_recheck.is_some()
+            assert status.space_hold_until.is_some()
+            Backend.TestControl.advance_ms(MISSION_CONTROL_RECHECK_MS)
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert (fake_inspect_state { s => s.snapshot_count }) == snapshots_before
+        assert Backend.TestControl.recorded_calls().is_empty()
+        assert park_table_reparks(runtime.parked, hidden) == 0
+        assert runtime.workspaces.workspace_of(hidden) == .Some(spaceman.WorkspaceId.two())
+        assert settled_offscreen(runtime, other_space.window_id)
+
+        // Mission Control closes, but thumbnails are still zooming back for 350 ms.
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+        }
+        let now = Backend.now()
+        let exiting = test_cycle_ok(mut runtime, outputs.clone())
+        let .Some(hold_until) = exiting.space_hold_until else {
+            assert false
+            return
+        }
+        let expected_until = spaceman.instant_add(
+            now,
+            spaceman.duration_from_ms(MISSION_CONTROL_SETTLE_MS),
+        )
+        assert SpaceTransitionSuite.instant_eq(hold_until, expected_until)
+        assert (fake_inspect_state { s => s.snapshot_count }) == snapshots_before
+
+        // Focused-window commands wait out the exit settle; explicit workspace switches do not.
+        let check_at = spaceman.instant_add(now, spaceman.duration_from_ms(100))
+        let focus_held = held_by_space_change(
+            .Action { action: .Focus { direction: .Right } },
+            .None,
+            .None,
+            .Some(hold_until),
+            check_at,
+        )
+        match focus_held {
+            .Some(until) => assert SpaceTransitionSuite.instant_eq(until, hold_until)
+            .None => assert false
+        }
+        let switch_held = held_by_space_change(
+            .Action { action: .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() } },
+            .None,
+            .None,
+            .Some(hold_until),
+            check_at,
+        )
+        assert switch_held.is_none()
+
+        // Real frames return once the exit zoom finishes; same-desktop dismissal is not a slide.
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(left)
+            let _ = s.server_frames.remove(right)
+            let _ = s.server_frames.remove(hidden)
+            let _ = s.ordered_out.insert(other_space.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, left_tiled), (right, right_tiled)],
+            ))
+        }
+        Backend.TestControl.advance_ms(MISSION_CONTROL_SETTLE_MS)
+
+        assert !space_slide_just_settled(mut runtime)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert (fake_inspect_state { s => s.snapshot_count }) == snapshots_before + 1
+        assert test_frame_of(left) == left_tiled
+        assert test_frame_of(right) == right_tiled
+        assert runtime.workspaces.workspace_of(hidden) == .Some(spaceman.WorkspaceId.two())
+    }
+}
+
+test "space_transition: clicking or dragging thumbnails during mission control or exit settle is ignored" {
+    provide { Backend.Memory } {
+        let left = SpaceTransitionSuite.app_window(1, 10)
+        let right = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(left)
+            s.frontmost = .Some(left.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, test_frame(20)), (right, test_frame(520))],
+            ))
+            s.frames.insert(left, test_frame(20))
+            s.frames.insert(right, test_frame(520))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let left_before = test_frame_of(left)
+        let right_before = test_frame_of(right)
+
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+            s.calls.clear()
+        }
+        let thumbnail_zoom = test_rect(120, 120, 310, 240)
+        let _ = runtime.execute(.Gesture {
+            gesture: .Resize { window: left, frame: thumbnail_zoom }
+            phase: .Commit
+            outputs: outputs.clone()
+        })
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: left
+                point: (500, 8)
+                bounds: .Some(PointerBounds { min_x: 200, max_x: 500, min_y: 8, max_y: 300 })
+                pressed_at: .Some(Backend.now())
+            }
+            phase: .Commit
+            outputs: outputs.clone()
+        })
+        assert Backend.TestControl.recorded_calls().is_empty()
+
+        // Mission Control dismissed 100 ms ago: a mouse-up landing mid-zoom is still ignored.
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+        }
+        Backend.TestControl.advance_ms(100)
+        let _ = runtime.execute(.Gesture {
+            gesture: .Resize { window: left, frame: thumbnail_zoom }
+            phase: .Commit
+            outputs: outputs.clone()
+        })
+        assert Backend.TestControl.recorded_calls().is_empty()
+
+        // After exit settle, split weights and horizontal columns are untouched.
+        Backend.TestControl.set_observation(.Some(SpaceTransitionSuite.observe_apps(
+            .Some(left),
+            [(left, left_before), (right, right_before)],
+        )))
+        Backend.TestControl.advance_ms(MISSION_CONTROL_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let placements = runtime.workspaces
+            .engine(spaceman.WorkspaceId.one())
+            .placements(layout_settings(runtime, outputs.main().frame))
+        assert placements[0].frame == left_before
+        assert placements[1].frame == right_before
+    }
+}
+
+test "space_transition: selecting a parked window in mission control switches cleanly once settled" {
+    provide { Backend.Memory } {
+        let one_tile = SpaceTransitionSuite.app_window(1, 10)
+        let two_tile = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+        let normal = test_rect(50, 50, 400, 300)
+        let parked = test_main_parked_frame(normal)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(one_tile)
+            s.frontmost = .Some(one_tile.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(one_tile),
+                [(one_tile, test_frame(50))],
+            ))
+            s.frames.insert(one_tile, test_frame(50))
+            s.frames.insert(two_tile, parked)
+        }
+        let runtime = test_runtime_with_parked([(two_tile, normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), one_tile)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), two_tile)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        fake_update_state { mut s =>
+            s.mission_control_at = .Some(s.clock)
+            fake_state_advance(mut s, spaceman.duration_from_ms(50))
+            s.focused = .Some(two_tile)
+            s.frontmost = .Some(two_tile.app)
+            s.position_outcome = .Some(.Unavailable)
+        }
+
+        let held = test_cycle_ok(mut runtime, outputs.clone())
+        assert held.space_hold_until.is_some()
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_contains(runtime.parked, two_tile)
+
+        fake_update_state { mut s =>
+            s.position_outcome = .None
+        }
+        Backend.TestControl.advance_ms(MISSION_CONTROL_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(two_tile) == .Some(spaceman.WorkspaceId.two())
+        assert !park_table_contains(runtime.parked, two_tile)
+        assert park_table_contains(runtime.parked, one_tile)
+    }
+}
+
+test "space_transition: focus follows mouse holds during mission control and resumes after settle" {
+    provide { Backend.Memory } {
+        let left = SpaceTransitionSuite.app_window(1, 10)
+        let right = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+        let config = test_parse_config(
+            "version = 1\n[labs]\nfocus_follows_mouse = true\n",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(left)
+            s.frontmost = .Some(left.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, test_frame(20)), (right, test_frame(520))],
+            ))
+            s.frames.insert(left, test_frame(20))
+            s.frames.insert(right, test_frame(520))
+        }
+        let runtime = test_runtime_with_config(move config)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        let hover_point: (i32, i32) = (750, 300)
+        Backend.TestControl.set_pointer(.Some(hover_point))
+
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+            s.calls.clear()
+        }
+        let _ = focus_hovered(mut runtime, right.window_id, hover_point, outputs.clone())
+        assert Backend.focused_window() == .Some(left)
+        assert Backend.TestControl.recorded_calls().is_empty()
+
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+        }
+        Backend.TestControl.advance_ms(100)
+        let _ = focus_hovered(mut runtime, right.window_id, hover_point, outputs.clone())
+        assert Backend.focused_window() == .Some(left)
+
+        Backend.TestControl.advance_ms(MISSION_CONTROL_SETTLE_MS)
+        let _ = focus_hovered(mut runtime, right.window_id, hover_point, outputs)
+        assert Backend.focused_window() == .Some(right)
+    }
+}
+
+test "space_transition: small scaled thumbnails and transient edge pushed tiles are not fought" {
+    provide { Backend.Memory } {
+        let tiled = SpaceTransitionSuite.app_window(1, 10)
+        let small_parked = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+        let small_original = test_rect(100, 100, 400, 300)
+        let parked_pos = test_main_parked_frame(small_original)
+        let lightly_scaled_thumbnail = test_rect(250, 250, 360, 270)
+
+        fake_update_state { mut s =>
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(tiled),
+                [(tiled, test_frame(20))],
+            ))
+            s.frontmost = .Some(tiled.app)
+            s.focused = .Some(tiled)
+            s.frames.insert(tiled, outputs.main().frame)
+            s.frames.insert(small_parked, parked_pos)
+            s.server_frames.insert(small_parked, lightly_scaled_thumbnail)
+            s.server_frames.insert(tiled, test_rect(20, 760, 1000, 800))
+        }
+
+        let runtime = test_runtime_with_parked([(small_parked, small_original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), small_parked)
+
+        for _ in 0..(REPARK_ATTEMPT_LIMIT.to_u64() + 1) {
+            let .Some(server_frames) = Backend.window_server_frames() else {
+                assert false
+                return
+            }
+            let visible = visible_workspaces(runtime, outputs)
+            let failed: u64 = 0
+            let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+            recover_stranded_visible(
+                mut runtime,
+                outputs,
+                visible.view_of(),
+                server_frames,
+                mut failed,
+            )
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        }
+
+        assert park_table_reparks(runtime.parked, small_parked) == 0
+        assert runtime.workspaces.workspace_of(small_parked) == .Some(spaceman.WorkspaceId.two())
+        assert Backend.TestControl.recorded_calls().is_empty()
+    }
+}
+
+test "space_transition: switching macos desktops through mission control preserves and restores departed layout" {
+    provide { Backend.Memory } {
+        let left = SpaceTransitionSuite.app_window(1, 10)
+        let right = SpaceTransitionSuite.app_window(2, 20)
+        let other_desktop = SpaceTransitionSuite.app_window(3, 30)
+        let outputs = test_outputs()
+
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+            s.focused = .Some(left)
+            s.frontmost = .Some(left.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, test_frame(20)), (right, test_frame(520))],
+            ))
+            s.frames.insert(left, test_frame(20))
+            s.frames.insert(right, test_frame(520))
+            s.server_frames.insert(other_desktop, test_frame(80))
+            let _ = s.ordered_out.insert(other_desktop.window_id)
+        }
+
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        // Give Desktop 1 a custom 70/30 split so a fresh adoption would lose it.
+        let widened = test_rect(0, 0, 700, 800)
+        Backend.TestControl.set_frame(left, widened)
+        let resized = try resize_window(mut runtime, left, widened, .Commit, outputs.clone())
+        assert resized is .Ok(_)
+        let custom_left = test_frame_of(left)
+        let custom_right = test_frame_of(right)
+        assert custom_left.width == 700
+
+        // Open Mission Control, then click Desktop 2.
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+            s.space_changed_at = .Some(s.clock)
+            s.focused = .Some(other_desktop)
+            s.frontmost = .Some(other_desktop.app)
+            let _ = s.ordered_out.insert(left.window_id)
+            let _ = s.ordered_out.insert(right.window_id)
+            let _ = s.ordered_out.remove(other_desktop.window_id)
+            s.server_frames.insert(left, custom_left)
+            s.server_frames.insert(right, custom_right)
+            s.frames.insert(other_desktop, test_frame(80))
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(other_desktop),
+                [(other_desktop, test_frame(80))],
+            ))
+        }
+
+        let held = test_cycle_ok(mut runtime, outputs.clone())
+        assert held.space_hold_until.is_some()
+
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(other_desktop) == .Some(spaceman.WorkspaceId.one())
+
+        // Return to Desktop 1 via Mission Control (observing in reverse order).
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+            s.space_changed_at = .Some(s.clock)
+            s.focused = .Some(right)
+            s.frontmost = .Some(right.app)
+            let _ = s.ordered_out.insert(other_desktop.window_id)
+            let _ = s.ordered_out.remove(left.window_id)
+            let _ = s.ordered_out.remove(right.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(right),
+                [(right, custom_right), (left, custom_left)],
+            ))
+        }
+
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let placements = runtime.workspaces
+            .engine(spaceman.WorkspaceId.one())
+            .placements(layout_settings(runtime, outputs.main().frame))
+        assert placements[0].window == .Some(left)
+        assert placements[0].frame.width == 700
+        assert placements[1].window == .Some(right)
+    }
+}
+
+test "space_transition: dragging a tile into mission control does not abandon and layout until mission control closes" {
+    provide { Backend.Memory } {
+        let left = SpaceTransitionSuite.app_window(1, 10)
+        let right = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+
+        fake_update_state { mut s =>
+            s.focused = .Some(left)
+            s.frontmost = .Some(left.app)
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, test_frame(20)), (right, test_frame(520))],
+            ))
+            s.frames.insert(left, test_frame(20))
+            s.frames.insert(right, test_frame(520))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let left_before = test_frame_of(left)
+        let right_before = test_frame_of(right)
+
+        // Begin a real title-bar drag on the desktop.
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: left
+                point: (750, 300)
+                bounds: .Some(PointerBounds { min_x: 250, max_x: 750, min_y: 250, max_y: 300 })
+                pressed_at: .Some(Backend.now())
+            }
+            phase: .Preview
+            outputs: outputs.clone()
+        })
+        assert runtime.gesture.is_some()
+
+        // User carries the drag to the top screen edge, opening Mission Control, and releases.
+        fake_update_state { mut s =>
+            s.mission_control_active = true
+            s.mouse_down = false
+            s.calls.clear()
+        }
+
+        let _ = runtime.execute(.Action { action: .Retile, outputs: outputs.clone() })
+        let _ = runtime.execute(.Action {
+            action: .FocusHovered { window_id: right.window_id, point: (750, 300) }
+            outputs: outputs.clone()
+        })
+        assert Backend.TestControl.recorded_calls().is_empty()
+        assert runtime.gesture.is_some()
+
+        // Once Mission Control closes and exit settle finishes, Retile restores the saved layout.
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+            s.observation = .Some(SpaceTransitionSuite.observe_apps(
+                .Some(left),
+                [(left, left_before), (right, right_before)],
+            ))
+        }
+        Backend.TestControl.advance_ms(MISSION_CONTROL_RECHECK_MS + MISSION_CONTROL_SETTLE_MS)
+        let _ = runtime.execute(.Action { action: .Retile, outputs })
+        assert runtime.gesture.is_none()
+        assert test_frame_of(left) == left_before
+        assert test_frame_of(right) == right_before
+    }
+}
+
+test "space_transition: one pixel hidpi rounding still recovers stranded tiles and reparks drifted windows" {
+    provide { Backend.Memory } {
+        assert is_focused_command(.Action { action: .Focus { direction: .Right } })
+        assert !is_focused_command(.Action {
+            action: .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() }
+        })
+
+        let stranded_tile = SpaceTransitionSuite.app_window(1, 10)
+        let drifted_parked = SpaceTransitionSuite.app_window(2, 20)
+        let outputs = test_outputs()
+
+        let ax_sliver = test_rect(20, 795, 500, 400)
+        let cg_sliver = test_rect(20, 795, 499, 399)
+        let original = test_rect(100, 100, 500, 400)
+        let parked_pos = test_main_parked_frame(original)
+        let cg_drifted = test_rect(120, 120, 499, 399)
+
+        fake_update_state { mut s =>
+            s.frontmost = .Some(stranded_tile.app)
+            s.focused = .Some(stranded_tile)
+            s.frames.insert(stranded_tile, ax_sliver)
+            s.server_frames.insert(stranded_tile, cg_sliver)
+            s.frames.insert(drifted_parked, parked_pos)
+            s.server_frames.insert(drifted_parked, cg_drifted)
+        }
+
+        let runtime = test_runtime_with_parked([(drifted_parked, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), stranded_tile)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), drifted_parked)
+
+        let .Some(server_frames) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+        recover_stranded_visible(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert park_table_reparks(runtime.parked, drifted_parked) == 1
+        assert test_frame_of(stranded_tile) == outputs.main().frame
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/activation_space_change.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: cross desktop activation holds layout before macos reports space change" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let b1 = SpaceTransitionSuite.app_window(2, 21)
+        let b2 = SpaceTransitionSuite.app_window(3, 22)
+        let b3 = SpaceTransitionSuite.app_window(2, 23)
+        let col0 = test_rect(0, 39, 685, 1290)
+        let col1 = test_rect(685, 39, 685, 1290)
+        let col2 = test_rect(1370, 39, 685, 1290)
+
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(b1, col0)
+            s.frames.insert(b2, col1)
+            s.frames.insert(b3, col2)
+            let _ = s.ordered_out.insert(b1.window_id)
+            let _ = s.ordered_out.insert(b2.window_id)
+            let _ = s.ordered_out.insert(b3.window_id)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime_with_config(move config)
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.workspaces.workspace_of(a1) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(a1) == full
+
+        // +50 ms: AppB is frontmost before Dock begins the slide.
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(b3.app)
+            s.focused = .None
+            s.calls.clear()
+        }
+        let pre_slide = test_cycle_ok(mut runtime, displays.clone())
+        assert pre_slide.space_hold_until.is_some()
+        assert pre_slide.close_recheck.is_some()
+
+        // +140 ms: Dock is mid-slide; B3 enters on-screen list alongside A1.
+        Backend.TestControl.advance_ms(90)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(b3.window_id)
+            s.focused = .Some(b3)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, full)]),
+                SpaceTransitionSuite.app_observation("com.example.AppB", b3.app, .Some(b3), [(b3, col2)]),
+            ]))
+        }
+        let mid_slide = test_cycle_ok(mut runtime, displays.clone())
+        assert mid_slide.space_hold_until.is_some()
+        assert SpaceTransitionSuite.writes_to(a1).is_empty()
+        assert test_frame_of(a1) == full
+        assert runtime.workspaces.workspace_of(b3) == .None
+
+        // +320 ms: macOS posts the active Space change notification.
+        Backend.TestControl.advance_ms(180)
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+            let _ = s.ordered_out.insert(a1.window_id)
+            let _ = s.ordered_out.remove(b1.window_id)
+            let _ = s.ordered_out.remove(b2.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppB",
+                    b3.app,
+                    .Some(b3),
+                    [(b3, col2), (b1, col0)],
+                ),
+                SpaceTransitionSuite.app_observation("com.example.AppC", b2.app, .None, [(b2, col1)]),
+            ]))
+        }
+        assert test_cycle_ok(mut runtime, displays.clone()).space_hold_until.is_some()
+
+        // Slide settles: A1 releases cleanly and B1 binds ahead of B3.
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 5)
+        let settled = test_cycle_ok(mut runtime, displays.clone())
+        assert settled.space_hold_until.is_none()
+        assert runtime.workspaces.workspace_of(a1) == .None
+        assert test_frame_of(a1) == full
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [b1, b3, b2]
+
+        // Reverse activation back to Desktop 1 also holds before macOS reports the Space change.
+        let settled_b1 = test_frame_of(b1)
+        let settled_b2 = test_frame_of(b2)
+        let settled_b3 = test_frame_of(b3)
+        Backend.TestControl.advance_ms(130)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(a1.window_id)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppB",
+                    b3.app,
+                    .None,
+                    [(b1, settled_b1), (b3, settled_b3)],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppC",
+                    b2.app,
+                    .None,
+                    [(b2, settled_b2)],
+                ),
+            ]))
+            s.calls.clear()
+        }
+        let reverse_mid = test_cycle_ok(mut runtime, displays)
+        assert reverse_mid.space_hold_until.is_some()
+        assert SpaceTransitionSuite.writes_to(b1).is_empty()
+        assert runtime.workspaces.workspace_of(a1) == .None
+    }
+}
+
+test "space_transition: cross desktop same app window and unmanaged app activations hold layout" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let c1 = SpaceTransitionSuite.app_window(1, 11)
+        let b1 = SpaceTransitionSuite.app_window(2, 20)
+        let own_settings = SpaceTransitionSuite.app_window(99, 90)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(c1, full)
+            s.frames.insert(b1, full)
+            s.frames.insert(own_settings, test_frame(200))
+            let _ = s.ordered_out.insert(c1.window_id)
+            let _ = s.ordered_out.insert(b1.window_id)
+            let _ = s.ordered_out.insert(own_settings.window_id)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Browser",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, full)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        // Focusing another desktop's window of the same browser holds layout.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(c1.window_id)
+            let _ = s.ordered_out.remove(b1.window_id)
+            s.focused = .Some(c1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Browser",
+                    a1.app,
+                    .Some(c1),
+                    [(a1, full), (c1, full)],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Electron",
+                    b1.app,
+                    .None,
+                    [(b1, full)],
+                ),
+            ]))
+            s.calls.clear()
+        }
+        let held_same_app = test_cycle_ok(mut runtime, displays.clone())
+        assert held_same_app.space_hold_until.is_some()
+        assert SpaceTransitionSuite.writes_to(a1).is_empty()
+        assert runtime.workspaces.workspace_of(c1) == .None
+        assert runtime.workspaces.workspace_of(b1) == .None
+
+        // Settle back on Desktop 1 to test unmanaged app activation.
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 10)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(c1.window_id)
+            let _ = s.ordered_out.insert(b1.window_id)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Browser",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, full)],
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(own_settings.app)
+            s.focused = .None
+            let _ = s.ordered_out.remove(b1.window_id)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Browser",
+                    a1.app,
+                    .None,
+                    [(a1, full)],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Electron",
+                    b1.app,
+                    .None,
+                    [(b1, full)],
+                ),
+            ]))
+            s.calls.clear()
+        }
+        let held_own = test_cycle_ok(mut runtime, displays)
+        assert held_own.space_hold_until.is_some()
+        assert SpaceTransitionSuite.writes_to(a1).is_empty()
+        assert runtime.workspaces.workspace_of(b1) == .None
+    }
+}
+
+test "space_transition: normal same desktop activations remain immediate" {
+    provide { Backend.Memory } {
+        let displays = test_outputs()
+        let main_full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let d1 = SpaceTransitionSuite.app_window(2, 20)
+        let d2_tab = SpaceTransitionSuite.app_window(2, 21)
+        let parked = SpaceTransitionSuite.app_window(3, 30)
+        let other_desktop = SpaceTransitionSuite.app_window(4, 40)
+        let stale_closed = SpaceTransitionSuite.app_window(5, 50)
+        let fresh_open = SpaceTransitionSuite.app_window(5, 51)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(20))
+            s.frames.insert(d1, test_frame(500))
+            s.frames.insert(d2_tab, test_frame(500))
+            s.frames.insert(parked, test_main_parked_frame(test_frame(100)))
+            s.frames.insert(other_desktop, main_full)
+            s.frames.insert(stale_closed, test_frame(80))
+            let _ = s.ordered_out.insert(d2_tab.window_id)
+            let _ = s.ordered_out.insert(other_desktop.window_id)
+            let _ = s.ordered_out.insert(stale_closed.window_id)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, test_frame(20))],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppD",
+                    d1.app,
+                    .None,
+                    [(d1, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(parked, test_frame(100))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws1, d1)
+        test_bind(mut runtime, ws2, parked)
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        // 1. Cmd+Tab to visible tile D1 on the same desktop: immediate.
+        let a1_tiled = test_frame_of(a1)
+        let d1_tiled = test_frame_of(d1)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(d1.app)
+            s.focused = .Some(d1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppD",
+                    d1.app,
+                    .Some(d1),
+                    [(d1, d1_tiled)],
+                ),
+            ]))
+        }
+        let same_space = test_cycle_ok(mut runtime, displays.clone())
+        assert same_space.space_hold_until.is_none()
+
+        // 2. Clicking inactive native tab D2 of visible tile D1: immediate slot handoff.
+        Backend.TestControl.set_frontmost(.Some(a1.app))
+        Backend.TestControl.set_focused(.Some(a1))
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        let d1_slot = runtime.workspaces.engine(ws1).slot_for_window(d1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(d1)
+            s.server_frames.insert(d1, d1_tiled)
+            let _ = s.ordered_out.insert(d1.window_id)
+            let _ = s.ordered_out.remove(d2_tab.window_id)
+            s.frames.insert(d2_tab, d1_tiled)
+            s.frontmost = .Some(d2_tab.app)
+            s.focused = .Some(d2_tab)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppD",
+                    d2_tab.app,
+                    .Some(d2_tab),
+                    [(d2_tab, d1_tiled)],
+                ),
+            ]))
+        }
+        let tab_click = test_cycle_ok(mut runtime, displays.clone())
+        assert tab_click.space_hold_until.is_none()
+        assert runtime.workspaces.engine(ws1).slot_for_window(d2_tab) == d1_slot
+
+        // 3. Brand-new window opened by an activated app with a stale ordered-out surface.
+        fake_update_state { mut s =>
+            s.frames.insert(fresh_open, test_frame(200))
+            s.frontmost = .Some(fresh_open.app)
+            s.focused = .Some(fresh_open)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppD",
+                    d2_tab.app,
+                    .None,
+                    [(d2_tab, d1_tiled)],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.AppFresh",
+                    fresh_open.app,
+                    .Some(fresh_open),
+                    [(fresh_open, test_frame(200))],
+                ),
+            ]))
+        }
+        let new_win = test_cycle_ok(mut runtime, displays.clone())
+        assert new_win.space_hold_until.is_none()
+        assert runtime.workspaces.workspace_of(fresh_open) == .Some(ws1)
+
+        // 4. Cmd+Tab to parked window on hidden workspace 2: immediate focus-follow.
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        Backend.TestControl.set_focused(.Some(parked))
+        let follow = test_cycle_ok(mut runtime, displays.clone())
+        assert follow.space_hold_until.is_none()
+        assert is_workspace_visible(runtime, ws2, displays)
+
+        // 5. Unhiding an app on the current desktop via unhidden_at: immediate.
+        Backend.TestControl.advance(spaceman.duration_from_secs(600))
+        fake_update_state { mut s =>
+            s.unhidden_at = .Some(s.clock)
+            let _ = s.ordered_out.remove(other_desktop.window_id)
+            s.frontmost = .Some(other_desktop.app)
+            s.focused = .Some(other_desktop)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Parked",
+                    parked.app,
+                    .None,
+                    [(parked, main_full)],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Unhidden",
+                    other_desktop.app,
+                    .Some(other_desktop),
+                    [(other_desktop, test_frame(300))],
+                ),
+            ]))
+        }
+        let unhidden = test_cycle_ok(mut runtime, displays)
+        assert unhidden.space_hold_until.is_none()
+        assert runtime.workspaces.workspace_of(other_desktop) == .Some(ws2)
+    }
+}
+
+test "space_transition: own process reopen and return to settled unmanaged app do not hold" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let unmanaged = SpaceTransitionSuite.app_window(2, 20)
+        let own_win = SpaceTransitionSuite.app_window(Backend.process_id().to_i32(), 90)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(unmanaged, spaceman.Rect.new(100, 100, 500, 500))
+            s.frames.insert(own_win, spaceman.Rect.new(200, 200, 600, 500))
+            let _ = s.ordered_out.insert(unmanaged.window_id)
+            let _ = s.ordered_out.insert(own_win.window_id)
+            s.frontmost = .Some(unmanaged.app)
+            s.focused = .None
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime()
+        let initial = test_cycle_ok(mut runtime, displays.clone())
+        assert initial.space_hold_until.is_none()
+
+        // Reopening Spaceman's own ordered-out window skips the activation hold and preserves
+        // the previously settled unmanaged frontmost app.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(own_win.window_id)
+            s.frontmost = .Some(own_win.app)
+            s.focused = .Some(own_win)
+        }
+        let reopened = test_cycle_ok(mut runtime, displays.clone())
+        assert reopened.space_hold_until.is_none()
+
+        // Closing Settings back to the already-settled unmanaged app does not fabricate a hold.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(own_win.window_id)
+            s.frontmost = .Some(unmanaged.app)
+            s.focused = .None
+        }
+        let returned = test_cycle_ok(mut runtime, displays)
+        assert returned.space_hold_until.is_none()
+    }
+}
+
+test "space_transition: desktop focus skips and clears unfocused activation hold" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let desktop_app_off = SpaceTransitionSuite.app_window(2, 20)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(desktop_app_off, spaceman.Rect.new(100, 100, 400, 300))
+            let _ = s.ordered_out.insert(desktop_app_off.window_id)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        // Clicking the desktop leaves focused = .None and must not arm a hold.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(desktop_app_off.app)
+            s.focused = .None
+            s.focus_on_desktop = true
+        }
+        let desktop_click = test_cycle_ok(mut runtime, displays.clone())
+        assert desktop_click.space_hold_until.is_none()
+
+        // Settle back on A1, arm an unfocused hold before desktop focus is known, then confirm
+        // it clears early once frontmost_focus_is_desktop turns true.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+            s.focus_on_desktop = false
+        }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(desktop_app_off.app)
+            s.focused = .None
+        }
+        let held = test_cycle_ok(mut runtime, displays.clone())
+        assert held.space_hold_until.is_some()
+
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            s.focus_on_desktop = true
+        }
+        let cleared = test_cycle_ok(mut runtime, displays)
+        assert cleared.space_hold_until.is_none()
+    }
+}
+
+test "space_transition: unfocused probe ignores offscreen surfaces smaller than 100x100" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let strip = SpaceTransitionSuite.app_window(2, 20)
+        let tiny = SpaceTransitionSuite.app_window(2, 21)
+        let boundary = SpaceTransitionSuite.app_window(3, 30)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(strip, spaceman.Rect.new(0, 0, 2560, 30))
+            s.frames.insert(tiny, spaceman.Rect.new(0, 0, 64, 64))
+            let _ = s.ordered_out.insert(strip.window_id)
+            let _ = s.ordered_out.insert(tiny.window_id)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        // Only 2560x30 and 64x64 off-screen: unfocused activation does not hold.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(strip.app)
+            s.focused = .None
+        }
+        let tiny_unfocused = test_cycle_ok(mut runtime, displays.clone())
+        assert tiny_unfocused.space_hold_until.is_none()
+
+        // Directly focusing the 64x64 off-screen window still checks settled_offscreen and holds.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(tiny.app)
+            s.focused = .Some(tiny)
+        }
+        let tiny_focused = test_cycle_ok(mut runtime, displays.clone())
+        assert tiny_focused.space_hold_until.is_some()
+
+        // Add a 100x100 off-screen window for another app and settle back on A1.
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 10)
+        fake_update_state { mut s =>
+            s.frames.insert(boundary, spaceman.Rect.new(0, 0, 100, 100))
+            let _ = s.ordered_out.insert(boundary.window_id)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+        }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+
+        // Strip/tiny app still does not hold even when settled_offscreen_probe is non-empty.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(strip.app)
+            s.focused = .None
+        }
+        let tiny_still_ignored = test_cycle_ok(mut runtime, displays.clone())
+        assert tiny_still_ignored.space_hold_until.is_none()
+
+        // 100x100 meets the minimum extent on both axes and still arms a hold.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(boundary.app)
+            s.focused = .None
+        }
+        let boundary_held = test_cycle_ok(mut runtime, displays)
+        assert boundary_held.space_hold_until.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/sleep_keeps_inaccessible_tile.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: time with every display asleep never retires a listed window" {
+    provide { Backend.Memory } {
+        let live = test_window(10)
+        let closed = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(live, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.server_frames.insert(live, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, live)
+        let outputs = test_outputs()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+        test_bind(mut runtime, workspace, closed)
+
+        // A background wake well past the grace, every display still asleep.
+        fake_update_state { mut s =>
+            s.displays_asleep = true
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS * 20))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+        assert runtime.workspaces.workspace_of(closed) == .None
+
+        // The display wakes: the grace starts over rather than expiring at once.
+        fake_update_state { mut s =>
+            s.displays_asleep = false
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+
+        // Accessibility reaches the same window again: its slot survived.
+        fake_update_state { mut s =>
+            s.frame_outcome = .None
+            s.frames.insert(live, test_frame(50))
+        }
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+        assert runtime.inaccessible_since.is_empty()
+    }
+}
+
+test "space_transition: an awake grace still retires a persistently inaccessible window" {
+    provide { Backend.Memory } {
+        let stuck = test_window(10)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(stuck, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.server_frames.insert(stuck, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, stuck)
+        let outputs = test_outputs()
+
+        fake_update_state { mut s =>
+            s.displays_asleep = true
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        fake_update_state { mut s =>
+            s.displays_asleep = false
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        Backend.TestControl.advance(spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS))
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of(stuck) == .None
+    }
+}
+
+test "space_transition: a grace left from an earlier wake restarts after unchecked sleep" {
+    provide { Backend.Memory } {
+        let live = test_window(10)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(live, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.server_frames.insert(live, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(4)
+        test_bind(mut runtime, workspace, live)
+        let outputs = test_outputs()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        Backend.TestControl.advance(spaceman.duration_from_secs(14 * 60))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+
+        for _ in 0..3 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(10))
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+        }
+        assert runtime.workspaces.workspace_of(live) == .None
+    }
+}
+
+test "space_transition: time on the lock screen never retires a listed window" {
+    provide { Backend.Memory } {
+        let live = test_window(10)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(live, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.screen_locked = true
+            s.server_frames.insert(live, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(4)
+        test_bind(mut runtime, workspace, live)
+        let outputs = test_outputs()
+
+        for _ in 0..12 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            Backend.TestControl.advance(spaceman.duration_from_secs(10))
+        }
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.frame_outcome = .None
+            s.frames.insert(live, test_frame(50))
+        }
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of(live) == .Some(workspace)
+        assert runtime.inaccessible_since.is_empty()
+    }
+}
+
+test "space_transition: locked or asleep cycles defer repark until unlocked and throttle failed reparks" {
+    provide { Backend.Memory } {
+        let active = test_window(10)
+        let parked = test_window(20)
+        let hidden_ws = test_ws(2)
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let drifted = test_rect(
+            main.x - main.width + 6,
+            main.y + main.height - 32,
+            main.width,
+            main.height,
+        )
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, main))
+            s.screen_locked = true
+            s.frames.insert(active, main)
+            s.frames.insert(parked, drifted)
+        }
+        let runtime = test_runtime_with_parked([(parked, main)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), active)
+        test_bind(mut runtime, hidden_ws, parked)
+        runtime.note_outputs(outputs)
+
+        for _ in 0..5 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        }
+        assert (fake_inspect_state { s => s.parked_writes.is_empty() })
+        assert park_table_reparks(runtime.parked, parked) == 0
+
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.displays_asleep = true
+        }
+        for _ in 0..3 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        }
+        assert (fake_inspect_state { s => s.parked_writes.is_empty() })
+
+        fake_update_state { mut s =>
+            s.displays_asleep = false
+            let _ = s.refuses_parking.insert(parked)
+        }
+        for _ in 0..5 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            Backend.TestControl.advance_ms(100)
+        }
+        assert (fake_inspect_state { s => s.parked_writes.len() }) == 1
+        assert park_table_reparks(runtime.parked, parked) == 0
+
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(parked)
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.parked_writes.len() }) == 2
+        let display_frames = outputs.frames()
+        assert !spaceman.Rect.shows_on(
+            test_frame_of(parked),
+            display_frames.view_of(),
+        )
+    }
+}
+
+test "space_transition: display change while locked defers repark until unlocked" {
+    provide { Backend.Memory } {
+        let parked = test_window(20)
+        let hidden_ws = test_ws(2)
+        let initial = test_outputs()
+        let changed = test_outputs_from([
+            DisplayOutput {
+                id: "main"
+                name: "Main"
+                frame: test_rect(0, 0, 1440, 900)
+                is_main: true
+            },
+        ])
+        fake_update_state { mut s =>
+            s.screen_locked = true
+            s.frames.insert(parked, changed.main().frame)
+        }
+        let runtime = test_runtime_with_parked([(parked, initial.main().frame)])
+        test_bind(mut runtime, hidden_ws, parked)
+        runtime.note_outputs(initial)
+
+        follow_displays(mut runtime, changed)
+        assert park_table_awaits_display(runtime.parked, parked)
+        assert (fake_inspect_state { s => s.parked_writes.is_empty() })
+
+        fake_update_state { mut s =>
+            s.screen_locked = false
+        }
+        follow_displays(mut runtime, changed)
+        assert !park_table_awaits_display(runtime.parked, parked)
+        assert (fake_inspect_state { s => s.parked_writes.len() }) == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/unhide_multi_window_app.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: repeated cmd h unhide re-parks hidden workspace sibling without exemption" {
+    provide { Backend.Memory } {
+        let win_a = SpaceTransitionSuite.app_window(1, 10)
+        let win_b = SpaceTransitionSuite.app_window(1, 11)
+        let other = SpaceTransitionSuite.app_window(2, 20)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.frames.insert(win_a, test_main_parked_frame(test_frame(50)))
+            s.frames.insert(win_b, test_frame(50))
+            s.frames.insert(other, test_frame(500))
+            s.focused = .Some(win_b)
+            s.frontmost = .Some(win_b.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Browser",
+                    win_b.app,
+                    .Some(win_b),
+                    [(win_b, test_frame(50))],
+                ),
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Other",
+                    other.app,
+                    .None,
+                    [(other, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(win_a, test_frame(50))])
+        test_bind(mut runtime, ws1, win_a)
+        test_bind(mut runtime, ws2, win_b)
+        test_bind(mut runtime, ws2, other)
+        runtime.workspaces.show_on("main-id", ws2)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(win_a) == .Some(ws1)
+        assert park_table_contains(runtime.parked, win_a)
+
+        for _ in 0..2 {
+            // 1. User hides the browser on workspace 2; focus moves to `other`.
+            fake_update_state { mut s =>
+                let _ = s.set_aside.insert(win_b)
+                let _ = s.set_aside.insert(win_a)
+                let _ = s.ordered_out.insert(win_b.window_id)
+                s.focused = .Some(other)
+                s.frontmost = .Some(other.app)
+                s.observation = .Some(SpaceTransitionSuite.observe([
+                    SpaceTransitionSuite.app_observation(
+                        "com.example.Other",
+                        other.app,
+                        .Some(other),
+                        [(other, test_frame(500))],
+                    ),
+                ]))
+            }
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.workspace_of(win_a) == .Some(ws1)
+
+            // 2. User unhides the browser: win_b takes focus and macOS clamps win_a on screen.
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+            fake_update_state { mut s =>
+                let _ = s.set_aside.remove(win_b)
+                let _ = s.set_aside.remove(win_a)
+                let _ = s.ordered_out.remove(win_b.window_id)
+                s.frames.insert(win_a, test_frame(120))
+                s.frames.insert(win_b, test_frame(50))
+                s.focused = .Some(win_b)
+                s.frontmost = .Some(win_b.app)
+                s.observation = .Some(SpaceTransitionSuite.observe([
+                    SpaceTransitionSuite.app_observation(
+                        "com.example.Browser",
+                        win_b.app,
+                        .Some(win_b),
+                        [(win_b, test_frame(50)), (win_a, test_frame(120))],
+                    ),
+                    SpaceTransitionSuite.app_observation(
+                        "com.example.Other",
+                        other.app,
+                        .None,
+                        [(other, test_frame(500))],
+                    ),
+                ]))
+            }
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of(win_a) == .Some(ws1)
+            assert park_table_contains(runtime.parked, win_a)
+            assert !test_outputs().union().contains_center(test_frame_of(win_a))
+            assert !park_table_is_exempt(runtime.parked, win_a)
+            assert runtime.workspaces.workspace_of(win_b) == .Some(ws2)
+        }
+    }
+}
+
+test "space_transition: bulk unhide of multiple parked siblings re-parks without exemption" {
+    provide { Backend.Memory } {
+        let win_1 = SpaceTransitionSuite.app_window(1, 10)
+        let win_3 = SpaceTransitionSuite.app_window(1, 12)
+        let other = SpaceTransitionSuite.app_window(2, 20)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+
+        fake_update_state { mut s =>
+            s.frames.insert(win_1, test_main_parked_frame(test_frame(50)))
+            s.frames.insert(win_3, test_main_parked_frame(test_frame(200)))
+            s.frames.insert(other, test_frame(500))
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation(
+                    "com.example.Other",
+                    other.app,
+                    .Some(other),
+                    [(other, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(win_1, test_frame(50)), (win_3, test_frame(200))])
+        test_bind(mut runtime, ws1, win_1)
+        test_bind(mut runtime, ws2, other)
+        test_bind(mut runtime, ws3, win_3)
+        runtime.workspaces.show_on("main-id", ws2)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        for _ in 0..4 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+            fake_update_state { mut s =>
+                s.frames.insert(win_1, test_frame(50))
+                s.frames.insert(win_3, test_frame(200))
+                s.focused = .None
+                s.frontmost = .Some(win_1.app)
+                s.observation = .Some(SpaceTransitionSuite.observe([
+                    SpaceTransitionSuite.app_observation(
+                        "com.example.Browser",
+                        win_1.app,
+                        .None,
+                        [(win_1, test_frame(50)), (win_3, test_frame(200))],
+                    ),
+                    SpaceTransitionSuite.app_observation(
+                        "com.example.Other",
+                        other.app,
+                        .None,
+                        [(other, test_frame(500))],
+                    ),
+                ]))
+            }
+            guard_departure(mut runtime, .None, .Some(win_1.app))
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            for (win, owner) in [(win_1, ws1), (win_3, ws3)] {
+                assert runtime.workspaces.workspace_of(win) == .Some(owner)
+                assert park_table_contains(runtime.parked, win)
+                assert !test_outputs().union().contains_center(test_frame_of(win))
+                assert !park_table_is_exempt(runtime.parked, win)
+                assert park_table_reparks(runtime.parked, win) == 0
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/safari_video_fullscreen_order.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "space_transition: separate video fullscreen window keeps browser tile on its original side" {
+    provide { Backend.Memory } {
+        let safari = SpaceTransitionSuite.app_window(10, 100)
+        let video = SpaceTransitionSuite.app_window(10, 200)
+        let companion = SpaceTransitionSuite.app_window(20, 101)
+        let left = SpaceTransitionSuite.studio_column(0, 1280)
+        let right = SpaceTransitionSuite.studio_column(1280, 1280)
+        let full = SpaceTransitionSuite.studio_column(0, 2560)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(safari)
+            s.frames.insert(safari, left)
+            s.frames.insert(companion, right)
+            s.observation = .Some(SpaceTransitionSuite.observe_bundled([
+                ("com.apple.Safari", safari, left),
+                ("com.example.Companion", companion, right),
+            ]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), safari)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), companion)
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+        assert test_frame_of(safari) == left
+        assert test_frame_of(companion) == right
+
+        // Safari spawns a separate fullscreen video window while leaving the browser tile off screen.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(safari)
+            s.server_frames.insert(safari, left)
+            let _ = s.ordered_out.insert(safari.window_id)
+            s.server_frames.insert(video, full)
+            let _ = s.native_fullscreen.insert(video)
+            s.focused = .Some(video)
+            s.observation = .Some(SpaceTransitionSuite.empty_safari_with_companion(
+                safari.app,
+                companion,
+                right,
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+        assert runtime.workspaces.workspace_of(safari) == .None
+        assert test_frame_of(companion) == full
+
+        // Exiting video fullscreen closes the video window and reveals Safari again.
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(video)
+            let _ = s.server_frames.remove(video)
+            let _ = s.server_frames.remove(safari)
+            let _ = s.ordered_out.remove(safari.window_id)
+            s.frames.insert(safari, left)
+            s.focused = .Some(safari)
+            s.observation = .Some(SpaceTransitionSuite.observe_bundled([
+                ("com.apple.Safari", safari, left),
+                ("com.example.Companion", companion, full),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(safari) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(safari) == left
+        assert test_frame_of(companion) == right
+    }
+}
+
+test "space_transition: minimized browser tile is not remembered for separate video fullscreen" {
+    provide { Backend.Memory } {
+        let safari = SpaceTransitionSuite.app_window(10, 100)
+        let video = SpaceTransitionSuite.app_window(10, 200)
+        let companion = SpaceTransitionSuite.app_window(20, 101)
+        let left = SpaceTransitionSuite.studio_column(0, 1280)
+        let right = SpaceTransitionSuite.studio_column(1280, 1280)
+        let full = SpaceTransitionSuite.studio_column(0, 2560)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(safari)
+            s.frames.insert(safari, left)
+            s.frames.insert(companion, right)
+            s.observation = .Some(SpaceTransitionSuite.observe_bundled([
+                ("com.apple.Safari", safari, left),
+                ("com.example.Companion", companion, right),
+            ]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), safari)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), companion)
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+
+        // Browser tile is explicitly minimized while the separate video window is fullscreen.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(safari)
+            s.server_frames.insert(safari, left)
+            let _ = s.ordered_out.insert(safari.window_id)
+            let _ = s.set_aside.insert(safari)
+            s.server_frames.insert(video, full)
+            let _ = s.native_fullscreen.insert(video)
+            s.observation = .Some(SpaceTransitionSuite.empty_safari_with_companion(
+                safari.app,
+                companion,
+                right,
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+        assert runtime.workspaces.workspace_of(safari) == .None
+
+        // Un-minimizing on workspace 2 keeps it on workspace 2 instead of pulling it back.
+        let two = test_ws(2)
+        let switched = try switch_workspace(
+            mut runtime,
+            two,
+            SpaceTransitionSuite.studio_display(),
+            .Direct,
+        )
+        assert switched is .Ok(_)
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(video)
+            let _ = s.set_aside.remove(safari)
+            let _ = s.server_frames.remove(video)
+            let _ = s.server_frames.remove(safari)
+            let _ = s.ordered_out.remove(safari.window_id)
+            s.frames.insert(safari, left)
+            s.observation = .Some(SpaceTransitionSuite.observe_bundled([
+                ("com.apple.Safari", safari, left),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, SpaceTransitionSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(safari) == .Some(two)
+    }
+}
+
+test "space_transition: settled focus drops lagging own focus and clears across own-process Space change" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let own_app = test_app(999)
+        let own_win = test_window_for(own_app, 999)
+        fake_update_state { mut s =>
+            s.pid = 999
+            s.frames.insert(a1, full)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(own_win)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_frontmost == .Some(a1.app)
+        assert runtime.space_transition.settled_focused is .None
+
+        // Settle cleanly on A1, then make own process frontmost on the same Space: keep A1.
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s => s.focused = .Some(a1) }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_focused == .Some(a1)
+
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(own_app)
+            s.focused = .Some(own_win)
+        }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_frontmost == .Some(a1.app)
+        assert runtime.space_transition.settled_focused == .Some(a1)
+
+        // A Space change while own process stays frontmost clears the stale settled focus.
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            let now = s.clock
+            s.space_changed_at = .Some(now)
+        }
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 20)
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_frontmost is .None
+        assert runtime.space_transition.settled_focused is .None
+
+        // Moving the settled focused window off-screen while own process is frontmost also clears it.
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+        }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_focused == .Some(a1)
+
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(a1.window_id)
+            s.frontmost = .Some(own_app)
+            s.focused = .Some(own_win)
+        }
+        let _ = test_cycle_ok(mut runtime, displays)
+        assert runtime.space_transition.settled_frontmost is .None
+        assert runtime.space_transition.settled_focused is .None
+    }
+}
+
+test "space_transition: unfocused probe ignores onscreen surfaces smaller than 100x100" {
+    provide { Backend.Memory } {
+        let displays = SpaceTransitionSuite.builtin_display()
+        let full = displays.main().frame
+        let a1 = SpaceTransitionSuite.app_window(1, 10)
+        let b_off = SpaceTransitionSuite.app_window(2, 20)
+        let b_strip = SpaceTransitionSuite.app_window(2, 21)
+        let c_off = SpaceTransitionSuite.app_window(3, 30)
+        let c_on = SpaceTransitionSuite.app_window(3, 31)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, full)
+            s.frames.insert(b_off, spaceman.Rect.new(0, 0, 200, 200))
+            s.frames.insert(b_strip, spaceman.Rect.new(0, 0, 2560, 30))
+            s.frames.insert(c_off, spaceman.Rect.new(0, 0, 200, 200))
+            s.frames.insert(c_on, spaceman.Rect.new(0, 0, 100, 100))
+            let _ = s.ordered_out.insert(b_off.window_id)
+            let _ = s.ordered_out.insert(c_off.window_id)
+            s.frontmost = .Some(a1.app)
+            s.focused = .Some(a1)
+            s.observation = .Some(SpaceTransitionSuite.observe([
+                SpaceTransitionSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        assert runtime.space_transition.settled_onscreen.contains(b_strip.window_id)
+        assert !runtime.space_transition.settled_onscreen_probe.contains(b_strip.window_id)
+        assert runtime.space_transition.settled_onscreen_probe.contains(c_on.window_id)
+
+        // A 2560x30 on-screen strip does not mask B's off-screen window during unfocused probing.
+        Backend.TestControl.advance_ms(120)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(b_off.app)
+            s.focused = .None
+        }
+        let b_held = test_cycle_ok(mut runtime, displays.clone())
+        assert b_held.space_hold_until.is_some()
+
+        // A 100x100 on-screen window meets the threshold and suppresses the unfocused hold for C.
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 10)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(c_off.app)
+            s.focused = .None
+        }
+        let c_unheld = test_cycle_ok(mut runtime, displays)
+        assert c_unheld.space_hold_until.is_none()
+    }
+}

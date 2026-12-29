@@ -1,0 +1,986 @@
+/// The runtime's side of the focus automaton: every focus Spaceman requests and every departure it
+/// guards goes through here, on the worker's clock.
+namespace spaceman.runtime
+
+/// How `focus_requests_input_since` treats a backend with no recent-input reading.
+@derive(Copy, Eq, Show)
+priv enum FocusUnknownInput {
+    /// While a request is still in flight, assume no input so backends without input timing still
+    /// guard #534/#591.
+    AssumeNone
+    /// For a late handoff after `FOCUS_SETTLE_MS`, assume input so the handoff is followed.
+    AssumeRecent
+}
+
+/// The focused window, trusting a focus command still in flight over the lagging report
+/// Accessibility gives until the target app activates. The window left focused when an empty
+/// workspace was chosen on another display counts as no focus, so commands act on the chosen
+/// workspace.
+priv fn current_focus(
+    mut runtime: WorkspaceRuntime,
+) -> Option<spaceman.PhysicalWindowId> needs { Backend } {
+    let reported = Backend.focused_window()
+    if holds_empty_choice(mut runtime, reported) {
+        return .None
+    }
+    resolve_focus(mut runtime, reported)
+}
+
+/// Resolves `reported` against a focus command still in flight, settling it.
+priv fn resolve_focus(
+    mut runtime: WorkspaceRuntime,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> Option<spaceman.PhysicalWindowId> needs { Backend } {
+    let now = Backend.now()
+    focus_tracker_resolve(mut runtime.focus, now, reported)
+}
+
+/// The effective focus without settling anything (diagnostics, and the focus a switch leaves
+/// behind).
+priv fn effective_focus(
+    runtime: WorkspaceRuntime,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> Option<spaceman.PhysicalWindowId> needs { Backend } {
+    focus_tracker_effective(runtime.focus, Backend.now(), reported)
+}
+
+/// Asks the app to focus `target` and, when it accepts, records the request so lagging reports of
+/// `left` (and of any request it supersedes) stand for `target` until it settles. A tile focused
+/// this way is where Dwindle splits next, even before an observation confirms it (#411).
+priv fn request_focus(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+    left: [Option<spaceman.PhysicalWindowId>],
+) -> bool needs { Backend } {
+    if !Backend.focus_window(target) {
+        return false
+    }
+    let now = Backend.now()
+    focus_tracker_request(mut runtime.focus, now, target, left)
+    note_mru_focus(mut runtime, target)
+    if !stays_on_screen(runtime, target) {
+        if runtime.workspaces.workspace_of_any(target) is .Some(workspace) {
+            focus_tracker_note_shown_focus(mut runtime.focus, target, workspace)
+        }
+    }
+    if runtime.workspaces.workspace_of(target) is .Some(workspace) {
+        runtime.workspaces.with_engine(workspace) { engine =>
+            engine.remember_insertion_focus(target)
+        }
+    }
+    true
+}
+
+/// While Spaceman is focusing a window on a shown workspace, its app may hand focus to another of
+/// its windows on a different workspace as it activates: a hidden one focus follow would switch to
+/// (#534), or one another display already shows, which would leave the keys there (#591). That is
+/// the app's doing, not the user's: focus the requested window again; the request still settles at
+/// its original deadline, so an app that insists is followed after that. A pinned sibling counts
+/// as the workspace its display shows, never its hidden home (#657).
+///
+/// An app can activate late, handing focus over after the request settled (#737). Until
+/// `SIBLING_HANDOFF_MS` has passed with no key press or click since the request, that sibling is
+/// refocused away from once too.
+priv fn reclaim_from_sibling(
+    mut runtime: WorkspaceRuntime,
+    reported: spaceman.PhysicalWindowId,
+    visible: [ResolvedWorkspace],
+) needs { Backend } {
+    let now = Backend.now()
+    let in_flight_sibling: Option<(spaceman.PhysicalWindowId, std.time.Instant)> =
+        match focus_tracker_sibling_target(runtime.focus, now, reported) {
+            .Some(target) => match focus_tracker_in_flight(runtime.focus, now) {
+                .Some(request) => .Some((target, request.issued_at))
+                .None => .None
+            }
+            .None => .None
+        }
+    let (target, late) = match in_flight_sibling {
+        .Some((candidate, issued_at)) => {
+            if focus_requests_input_since(now, issued_at, .AssumeNone) {
+                return
+            }
+            (candidate, false)
+        }
+        .None => match focus_tracker_late_sibling_target(runtime.focus, now, reported) {
+            .Some((candidate, issued_at)) => {
+                if focus_requests_input_since(now, issued_at, .AssumeRecent) {
+                    return
+                }
+                (candidate, true)
+            }
+            .None => return
+        }
+    }
+    let .Some(target_workspace) = runtime.workspaces.workspace_of_any(target) else {
+        return
+    }
+    if !(visible.any { shown => shown.workspace == target_workspace }) {
+        return
+    }
+    // A new, unmanaged, or scratchpad window keeps focus, and so does a pin whose frame is
+    // unreadable or that shares the target's display.
+    let reported_workspace: Option<spaceman.WorkspaceId> =
+        if runtime.workspaces.is_pinned(reported) {
+            match visible_workspace_under(mut runtime, reported, visible) {
+                .Some(shown) => .Some(shown.workspace)
+                .None => .None
+            }
+        } else {
+            runtime.workspaces.workspace_of_any(reported)
+        }
+    let same_or_unknown = match reported_workspace {
+        .Some(workspace) => workspace == target_workspace
+        .None => true
+    }
+    if same_or_unknown || Backend.confirms_set_aside(target) {
+        return
+    }
+    if late {
+        if !Backend.focus_window(target) {
+            return
+        }
+        focus_tracker_reclaim_late(mut runtime.focus, now, reported)
+        Backend.log("focus follow: $reported took focus late from requested $target; focusing it again")
+        return
+    }
+    // Refocus once per sibling; later reports of it are already explained.
+    if !focus_tracker_explain_as_target(mut runtime.focus, reported) {
+        return
+    }
+    Backend.log("focus follow: $reported took focus from requested $target; focusing it again")
+    let _ = Backend.focus_window(target)
+}
+
+/// Whether the user pressed a key or clicked since `since`. When the backend has no reading,
+/// `when_unknown` applies.
+priv fn focus_requests_input_since(
+    now: std.time.Instant,
+    since: std.time.Instant,
+    when_unknown: FocusUnknownInput,
+) -> bool needs { Backend } {
+    let .Some(input) = Backend.recent_input() else {
+        return when_unknown is .AssumeRecent
+    }
+    let elapsed = spaceman.duration_to_secs_f64(spaceman.elapsed_since(since, now))
+    std.f64.min(input.key_down, input.mouse_down) < elapsed
+}
+
+/// #746: minimizing (Cmd+M) or hiding (Cmd+H) the previously focused window on a visible workspace
+/// can make macOS hand focus to a parked sibling of the same app on a hidden workspace; so can
+/// closing it (#876), which the window server proves by no longer listing it (no snapshot proves
+/// nothing closed). Quitting the previously focused app (or the app currently held by
+/// `DepartureGuard`, such as after `move-app` without follow or a prior cross-app quit) can
+/// likewise make macOS hand frontmost activation to another app on a hidden workspace; when a
+/// non-empty window-server snapshot omits the window and every owned window of that app and the
+/// process is no longer running (#735), guard that cross-app handoff too. Guarding keeps the
+/// display on the current workspace and focuses another visible window there when one is available.
+/// Precondition: `focus_workspace` is hidden (not present in `visible`).
+priv fn guard_set_aside_sibling_focus(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focus_workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    if focus_requests_previous_shown_focus(runtime, frontmost, visible, outputs)
+        is .Some((previous, previous_workspace))
+    {
+        let previous_visible = visible.any { resolved => resolved.workspace == previous_workspace }
+        let same_app = frontmost == .Some(previous.app)
+        if previous_workspace != focus_workspace
+            && previous_visible
+            && (same_app || frontmost.is_some())
+            && focused != .Some(previous)
+            && !park_table_contains(runtime.parked, previous)
+        {
+            if same_app {
+                let missing = match server_snapshot {
+                    .Some(frames) if !frames.is_empty() => !frames.contains(previous.window_id)
+                    _ => false
+                }
+                if !missing && !Backend.confirms_set_aside(previous) {
+                    return false
+                }
+                // A window no observation ever listed is transient chrome such as a profile or
+                // account menu: it closes because the user picked an entry, and the focus that
+                // follows is theirs (#970). With no focused window there is no concrete destination
+                // yet, so stay put, quietly since this repeats every cycle, until a focused window
+                // is reported.
+                if missing && !focus_tracker_was_listed(runtime.focus, previous) {
+                    if focused.is_none() {
+                        return true
+                    }
+                    Backend.log(
+                        "focus follow: unobserved $previous closed on workspace $previous_workspace; following $focused",
+                    )
+                    return false
+                }
+                // A closed window comes back from no unhide, so only a set-aside one marks its app
+                // for the unhide grace.
+                if !missing {
+                    note_set_aside_app(mut runtime, previous.app)
+                }
+                let reason = if missing { "closed" } else { "set aside" }
+                Backend.log(
+                    "focus follow: $previous was $reason on workspace $previous_workspace; holding $focused on workspace $focus_workspace",
+                )
+                let departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+                    if focused.is_none() { .Some((previous, previous_workspace)) } else { .None }
+                guard_departure(mut runtime, focused, frontmost)
+                if focused.is_some() {
+                    focus_tracker_forget_shown_focus(mut runtime.focus)
+                } else {
+                    focus_tracker_clear_live_shown_focus(mut runtime.focus)
+                }
+                focus_requests_focus_fallback(
+                    mut runtime,
+                    previous_workspace,
+                    focused,
+                    .Some(previous),
+                    .None,
+                    departed,
+                    outputs,
+                    server_snapshot,
+                )
+                return true
+            }
+            // Cross-app quit handoff: never guard transient unlisted launchers, popups, or menus
+            // (#970), and require a non-empty snapshot plus no remaining owned window so a missing
+            // snapshot or transient incarnation miss (#735) cannot suppress a real activation.
+            if focus_tracker_was_listed(runtime.focus, previous)
+                && focus_requests_app_confirmed_exited(
+                    runtime,
+                    previous.app,
+                    .Some(previous),
+                    server_snapshot,
+                )
+            {
+                Backend.log(
+                    "focus follow: $previous exited on workspace $previous_workspace; holding $focused on workspace $focus_workspace",
+                )
+                let departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+                    if focused.is_none() { .Some((previous, previous_workspace)) } else { .None }
+                guard_departure(mut runtime, focused, frontmost)
+                // For a cross-app exit with no focused window yet, drop `shown_focus` and pin
+                // `departed` onto `guard` (scoped to `guard.app == frontmost`) so a delayed window
+                // report from the same handed-off app stays guarded while activating a third app is
+                // followed immediately.
+                focus_tracker_forget_shown_focus(mut runtime.focus)
+                if departed is .Some(pair) {
+                    focus_tracker_set_guard_departed(mut runtime.focus, pair)
+                }
+                focus_requests_focus_fallback(
+                    mut runtime,
+                    previous_workspace,
+                    focused,
+                    .Some(previous),
+                    .Some(previous.app),
+                    departed,
+                    outputs,
+                    server_snapshot,
+                )
+                return true
+            }
+        }
+    }
+    focus_requests_guard_exited_departure(
+        mut runtime,
+        focused,
+        frontmost,
+        focus_workspace,
+        visible,
+        outputs,
+        server_snapshot,
+    )
+}
+
+/// Holds back a cross-app handoff to a hidden workspace when the app currently held by
+/// `DepartureGuard` has exited (for example, after `move-app` without follow left a workspace
+/// empty, or when a guarded app from an earlier cross-app quit exits in turn), including a delayed
+/// window report from the same handed-off app after a `focused = .None` cycle.
+/// Precondition: `focus_workspace` is hidden (not present in `visible`).
+priv fn focus_requests_guard_exited_departure(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focus_workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    let .Some(next_app) = frontmost else {
+        return false
+    }
+    let exited_target = focus_requests_exited_guard_target(runtime, next_app, server_snapshot)
+    let .Some((guard_app, guard_window, prior_departed)) = exited_target else {
+        return false
+    }
+    Backend.log(
+        "focus follow: guarded $guard_app exited; holding $focused on workspace $focus_workspace",
+    )
+    let fallback_workspace = visible_workspace_for_display(runtime, focus_workspace, visible, outputs)
+    let departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+        if focused.is_none() {
+            match guard_window {
+                .Some(window) => .Some((window, fallback_workspace))
+                .None => prior_departed
+            }
+        } else {
+            .None
+        }
+    guard_departure(mut runtime, focused, frontmost)
+    // Drop any prior `shown_focus` unconditionally (matching the cross-app exit branch above):
+    // `next_app` is now frontmost and guarded, so leaving an older window (for example an unlisted
+    // window of another app that also exited, which `note_listed_focus` would mark listed once
+    // absent) would falsely hold a later unrelated activation. A chosen fallback or landing
+    // in-flight focus re-records `shown_focus`.
+    focus_tracker_forget_shown_focus(mut runtime.focus)
+    if departed is .Some(pair) {
+        focus_tracker_set_guard_departed(mut runtime.focus, pair)
+    }
+    if fallback_workspace != focus_workspace {
+        focus_requests_focus_fallback(
+            mut runtime,
+            fallback_workspace,
+            focused,
+            guard_window,
+            .Some(guard_app),
+            departed,
+            outputs,
+            server_snapshot,
+        )
+    }
+    true
+}
+
+/// Resolves the confirmed-exited `(app, window, prior_departed)` from an active `DepartureGuard`
+/// explaining a cross-app handoff to `next_app`, including a delayed window report from the same
+/// handed-off app after a `focused = .None` cycle.
+priv fn focus_requests_exited_guard_target(
+    runtime: WorkspaceRuntime,
+    next_app: spaceman.AppInstanceId,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<(
+    spaceman.AppInstanceId,
+    Option<spaceman.PhysicalWindowId>,
+    Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+)> needs { Backend } {
+    let .Some(guard) = focus_tracker_guard(runtime.focus) else {
+        return .None
+    }
+    let prior_departed = guard.departed
+    let (guard_app, guard_window): (spaceman.AppInstanceId, Option<spaceman.PhysicalWindowId>) =
+        match prior_departed {
+            .Some((departed_window, _))
+                if guard.window.is_none()
+                    && guard.app == .Some(next_app)
+                    && departed_window.app != next_app =>
+            {
+                (departed_window.app, .Some(departed_window))
+            }
+            _ => {
+                let .Some(app) = departure_guard_held_app(guard) else {
+                    return .None
+                }
+                if app == next_app {
+                    return .None
+                }
+                let app_window: Option<spaceman.PhysicalWindowId> = match guard.window {
+                    .Some(window) if window.app == app => .Some(window)
+                    _ => .None
+                }
+                (app, app_window)
+            }
+        }
+    if !focus_requests_app_confirmed_exited(runtime, guard_app, guard_window, server_snapshot) {
+        return .None
+    }
+    .Some((guard_app, guard_window, prior_departed))
+}
+
+/// Holds back a cross-app quit (or exited `DepartureGuard`) handoff while Accessibility lags and
+/// the newly frontmost app spans multiple workspaces so `focus_workspace` is `.None`. Skips
+/// fallback focus so a delayed report on a visible workspace clears cleanly without stealing focus.
+priv fn guard_ambiguous_exit_handoff(
+    mut runtime: WorkspaceRuntime,
+    frontmost: Option<spaceman.AppInstanceId>,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    let .Some(next_app) = frontmost else {
+        return false
+    }
+    let hidden_workspace =
+        focus_requests_hidden_parked_workspace(runtime, next_app, .None, visible)
+    let .Some(held_workspace) = hidden_workspace else {
+        return false
+    }
+    let exited: Option<(
+        spaceman.AppInstanceId,
+        Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+    )> = .None
+    if focus_requests_previous_shown_focus(runtime, frontmost, visible, outputs)
+        is .Some((previous, previous_workspace))
+    {
+        let previous_visible = visible.any { resolved => resolved.workspace == previous_workspace }
+        if previous_visible
+            && previous.app != next_app
+            && !park_table_contains(runtime.parked, previous)
+            && focus_tracker_was_listed(runtime.focus, previous)
+            && focus_requests_app_confirmed_exited(
+                runtime,
+                previous.app,
+                .Some(previous),
+                server_snapshot,
+            )
+        {
+            exited = .Some((previous.app, .Some((previous, previous_workspace))))
+        }
+    }
+    if exited.is_none() {
+        if focus_requests_exited_guard_target(runtime, next_app, server_snapshot)
+            is .Some((guard_app, guard_window, prior_departed))
+        {
+            let fallback_workspace =
+                visible_workspace_for_display(runtime, held_workspace, visible, outputs)
+            let departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+                match guard_window {
+                    .Some(window) => .Some((window, fallback_workspace))
+                    .None => prior_departed
+                }
+            exited = .Some((guard_app, departed))
+        }
+    }
+    let .Some((exited_app, departed)) = exited else {
+        return false
+    }
+    Backend.log(
+        "focus follow: $exited_app exited; holding ambiguous $next_app on workspace $held_workspace",
+    )
+    guard_departure(mut runtime, .None, .Some(next_app))
+    focus_tracker_forget_shown_focus(mut runtime.focus)
+    if departed is .Some(pair) {
+        focus_tracker_set_guard_departed(mut runtime.focus, pair)
+    }
+    true
+}
+
+/// First hidden workspace owning a parked, non-exempt window of `app` (restricted to `target`
+/// when given).
+priv fn focus_requests_hidden_parked_workspace(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    target: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+) -> Option<spaceman.WorkspaceId> {
+    for window in park_table_keys(runtime.parked) {
+        if window.app != app || stays_on_screen(runtime, window) {
+            continue
+        }
+        if runtime.workspaces.workspace_of_any(window) is .Some(owner) {
+            let owner_visible = visible.any { resolved => resolved.workspace == owner }
+            let matches_target = match target {
+                .Some(expected) => owner == expected
+                .None => true
+            }
+            if !owner_visible && matches_target {
+                return .Some(owner)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `app` has definitely exited: a non-empty WindowServer snapshot omits `window` (when
+/// given) and every window Spaceman still owns for `app`, and the process is no longer running
+/// (#735). `server_snapshot` comes from `Backend.window_server_frames()` (`kCGWindowListOptionAll`,
+/// including off-Space windows), so check it directly without per-window WindowServer copies.
+priv fn focus_requests_app_confirmed_exited(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    window: Option<spaceman.PhysicalWindowId>,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    let .Some(frames) = server_snapshot else {
+        return false
+    }
+    if frames.is_empty() {
+        return false
+    }
+    if window is .Some(target) && frames.contains(target.window_id) {
+        return false
+    }
+    if Backend.is_process_running(app) {
+        return false
+    }
+    let owned = runtime_owned_windows(runtime, app)
+    for owned_window in owned {
+        if frames.contains(owned_window.window_id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn focus_requests_fallback_eligible(
+    runtime: WorkspaceRuntime,
+    candidate: spaceman.PhysicalWindowId,
+    excluded_window: Option<spaceman.PhysicalWindowId>,
+    excluded_app: Option<spaceman.AppInstanceId>,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    excluded_window != .Some(candidate)
+        && excluded_app != .Some(candidate.app)
+        && !Backend.confirms_set_aside(candidate)
+        && !focus_requests_app_confirmed_exited(runtime, candidate.app, .Some(candidate), server_snapshot)
+}
+
+/// Focuses the next visible, live, non-set-aside window on `workspace` (preferring MRU order),
+/// skipping `excluded_window`, every window of `excluded_app`, and apps already confirmed exited.
+priv fn focus_requests_focus_fallback(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    excluded_window: Option<spaceman.PhysicalWindowId>,
+    excluded_app: Option<spaceman.AppInstanceId>,
+    departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+    outputs: DisplayOutputs,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) needs { Backend } {
+    let candidates = shown_focus_candidates(mut runtime, workspace)
+    let mru_entries = runtime.focus.mru.in_workspace(workspace)
+    let mru_fallback: Option<spaceman.PhysicalWindowId> = for entry in mru_entries {
+        let candidate = entry.window
+        if candidates.contains(candidate)
+            && focus_requests_fallback_eligible(
+                runtime,
+                candidate,
+                excluded_window,
+                excluded_app,
+                server_snapshot,
+            )
+        {
+            break .Some(candidate)
+        }
+    } else {
+        .None
+    }
+    let fallback: Option<spaceman.PhysicalWindowId> = match mru_fallback {
+        .Some(candidate) => .Some(candidate)
+        .None => {
+            for candidate in candidates {
+                if focus_requests_fallback_eligible(
+                    runtime,
+                    candidate,
+                    excluded_window,
+                    excluded_app,
+                    server_snapshot,
+                ) {
+                    break .Some(candidate)
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if fallback is .Some(target) {
+        let left: Vec<Option<spaceman.PhysicalWindowId>> = [focused]
+        if request_focus(mut runtime, target, left.view_of()) {
+            let _ = note_requested_shown_focus(mut runtime, target, workspace, outputs)
+            if departed is .Some(pair) {
+                focus_tracker_set_guard_departed(mut runtime.focus, pair)
+            }
+        }
+    }
+}
+
+/// Notes whether `observation` lists the shown focus (and a guarded departure) as a window. A live
+/// app whose observation is incomplete or absent proves nothing, so its windows count as listed and
+/// stay guarded as before; an absent app whose process has already exited does not.
+priv fn note_listed_focus(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    for window in focus_tracker_unlisted_focus(mut runtime.focus) {
+        if focus_requests_observation_lists(observation, window) {
+            focus_tracker_mark_listed_focus(mut runtime.focus, window)
+        }
+    }
+}
+
+priv fn focus_requests_observation_lists(
+    observation: spaceman.NativeObservation,
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend } {
+    for app in observation.applications {
+        if app.app_id() == window.app {
+            return match app {
+                .Complete { windows, .. } => windows.any { observed => observed.id == window }
+                _ => true
+            }
+        }
+    }
+    Backend.is_process_running(window.app)
+}
+
+/// Records `window` as the live shown focus on the workspace currently showing it (resolving
+/// pinned or parking-exempt windows by their live frame first so a pin dragged onto another
+/// display records that display's visible workspace).
+priv fn note_requested_shown_focus(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    fallback: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId needs { Backend } {
+    let workspace = if stays_on_screen(runtime, window) {
+        let visible = visible_workspaces(runtime, outputs)
+        match visible_workspace_under(mut runtime, window, visible.view_of()) {
+            .Some(resolved) => resolved.workspace
+            .None => visible_workspace_for_display(runtime, fallback, visible.view_of(), outputs)
+        }
+    } else {
+        fallback
+    }
+    focus_tracker_note_shown_focus(mut runtime.focus, window, workspace)
+    workspace
+}
+
+/// Maps `workspace` to the workspace currently visible on its display, or returns `workspace`
+/// itself when it is already visible or its display shows none.
+priv fn visible_workspace_for_display(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> spaceman.WorkspaceId {
+    if (visible.any { resolved => resolved.workspace == workspace }) {
+        return workspace
+    }
+    let display = outputs.resolve(runtime.workspaces.assignment(workspace))
+    for resolved in visible {
+        if resolved.display_id == display.id {
+            return resolved.workspace
+        }
+    }
+    workspace
+}
+
+/// The window focus left and the shown workspace it sat on: the last accepted focus, managed or
+/// not (#906), where the model still places it when it follows a workspace (keeping the recorded
+/// shown workspace when it stays on screen across switches, mapped to that display's currently
+/// visible workspace if the display switched away while focus was held).
+priv fn focus_requests_previous_shown_focus(
+    runtime: WorkspaceRuntime,
+    frontmost: Option<spaceman.AppInstanceId>,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> {
+    let from_guard: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> =
+        match focus_tracker_guard(runtime.focus) {
+            .Some(guard) => match guard.departed {
+                .Some((window, workspace))
+                    if focus_requests_matches_frontmost(window, frontmost)
+                        || (frontmost.is_some() && guard.app == frontmost) =>
+                {
+                    .Some((window, workspace))
+                }
+                _ => .None
+            }
+            .None => .None
+        }
+    let chosen: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = match from_guard {
+        .Some(pair) => .Some(pair)
+        .None => focus_tracker_shown_focus(runtime.focus)
+    }
+    let .Some((window, recorded)) = chosen else {
+        return .None
+    }
+    let workspace = if stays_on_screen(runtime, window) {
+        visible_workspace_for_display(runtime, recorded, visible, outputs)
+    } else {
+        match runtime.workspaces.workspace_of_any(window) {
+            .Some(owner) => owner
+            .None => visible_workspace_for_display(runtime, recorded, visible, outputs)
+        }
+    }
+    .Some((window, workspace))
+}
+
+priv fn focus_requests_matches_frontmost(
+    window: spaceman.PhysicalWindowId,
+    frontmost: Option<spaceman.AppInstanceId>,
+) -> bool {
+    match frontmost {
+        .Some(app) => window.app == app
+        .None => true
+    }
+}
+
+/// Records an accepted focus on a shown workspace: the workspace focus resolved to when it shows,
+/// or for a window no workspace owns (a pinned or ignored one) the shown workspace on the display
+/// it sits on. With no focused window, the record lasts only while its app stays frontmost (macOS
+/// handing focus on), so a later activation is followed as before.
+priv fn note_shown_focus(
+    mut runtime: WorkspaceRuntime,
+    window: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) needs { Backend } {
+    let .Some(focused) = window else {
+        if focus_tracker_in_flight(runtime.focus, Backend.now()).is_some() {
+            return
+        }
+        let different_app = match focus_tracker_shown_focus(runtime.focus) {
+            .Some((shown, _)) => frontmost != .Some(shown.app)
+            .None => false
+        }
+        if different_app {
+            focus_tracker_forget_shown_focus(mut runtime.focus)
+        } else {
+            focus_tracker_clear_live_shown_focus(mut runtime.focus)
+        }
+        return
+    }
+    let shown: Option<spaceman.WorkspaceId> = match focus_workspace {
+        .Some(workspace) => {
+            if (visible.any { resolved => resolved.workspace == workspace }) {
+                .Some(workspace)
+            } else {
+                .None
+            }
+        }
+        .None => {
+            let screens = Vec.with_capacity<spaceman.Rect>(visible.len())
+            for resolved in visible {
+                screens.push(resolved.screen)
+            }
+            let on: Option<spaceman.Rect> = match server_snapshot {
+                .Some(frames) => match frames.get_cloned(focused.window_id) {
+                    .Some(frame) => frame.owning_display(screens.view_of(), 0)
+                    .None => .None
+                }
+                .None => .None
+            }
+            match on {
+                .Some(screen) => {
+                    for resolved in visible {
+                        if resolved.screen == screen {
+                            break .Some(resolved.workspace)
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .None => if visible.len() == 1 { .Some(visible[0].workspace) } else { .None }
+            }
+        }
+    }
+    if shown is .Some(workspace) {
+        focus_tracker_note_shown_focus(mut runtime.focus, focused, workspace)
+    } else {
+        let different_window = match focus_tracker_shown_focus(runtime.focus) {
+            .Some((previous, _)) => previous != focused
+            .None => false
+        }
+        if different_window {
+            focus_tracker_forget_shown_focus(mut runtime.focus)
+        }
+    }
+}
+
+/// Disarms a resumed-restart `PendingWindow` upgrade window once `RESUMED_GUARD_PENDING_MS` passes
+/// or fresh user input arrives, returning whether it was disarmed. The app-only `DepartureGuard`
+/// installed alongside it intentionally stays intact (matching `focus_workspace_entry`) so an idle
+/// restart on an empty workspace with an AX-unavailable frontmost app does not snap back to its
+/// parked workspace, while any later window-level `.Match` report bypasses the empty guarded window
+/// and is followed.
+priv fn expire_resumed_pending_window(mut runtime: WorkspaceRuntime) -> bool needs { Backend } {
+    let .PendingWindow { since, .. } = runtime.focus.resumed_guard else {
+        return false
+    }
+    let now = Backend.now()
+    let expired = spaceman.duration_ge(
+        spaceman.elapsed_since(since, now),
+        spaceman.duration_from_ms(RESUMED_GUARD_PENDING_MS),
+    )
+    if expired || focus_requests_input_since(now, since, .AssumeNone) {
+        runtime.focus.resumed_guard = .Done
+        return true
+    }
+    false
+}
+
+/// Holds back a parked window (or its frontmost app while Accessibility lags, including an app
+/// spanning multiple workspaces where `focus_workspace` is `.None`) that macOS left focused across
+/// a restart with saved workspace state, rebuilding the in-memory `DepartureGuard` once on the first
+/// observed focus report.
+priv fn guard_resumed_parked_focus(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    frontmost_match: FrontmostMatch,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+) -> bool needs { Backend } {
+    let state = runtime.focus.resumed_guard
+    if state is .Done {
+        return false
+    }
+    // Spaceman's own process (such as Settings reopened across a restart) is neutral: keep the
+    // guard armed without disarming it or recording a departure against ourselves.
+    if (frontmost is .Some(own) && is_own_process(own.pid))
+        || (frontmost_match is .Match && focused is .Some(own_window) && is_own_process(own_window.app.pid))
+    {
+        return true
+    }
+    if expire_resumed_pending_window(mut runtime) {
+        return false
+    }
+    let now = Backend.now()
+    if frontmost_match is .Match {
+        runtime.focus.resumed_guard = .Done
+        let .Some(window) = focused else {
+            return false
+        }
+        let .Some(workspace) = focus_workspace else {
+            return false
+        }
+        if (visible.any { resolved => resolved.workspace == workspace }) {
+            return false
+        }
+        if state is .PendingWindow { app, .. } && window.app != app {
+            return false
+        }
+        if !park_table_contains(runtime.parked, window) {
+            return false
+        }
+        Backend.log("focus follow: holding resumed parked $window on workspace $workspace")
+        guard_departure(mut runtime, .Some(window), .Some(window.app))
+        return true
+    }
+    let .Some(app) = frontmost else {
+        return false
+    }
+    if state is .PendingWindow { app: pending_app, .. } && pending_app != app {
+        runtime.focus.resumed_guard = .Done
+        return false
+    }
+    if focused.is_none() && Backend.frontmost_focus_is_desktop() {
+        runtime.focus.resumed_guard = .Done
+        return false
+    }
+    let hidden_parked_workspace =
+        focus_requests_hidden_parked_workspace(runtime, app, focus_workspace, visible)
+    let .Some(held_workspace) = hidden_parked_workspace else {
+        runtime.focus.resumed_guard = .Done
+        return false
+    }
+    let pending_since = match state {
+        .PendingWindow { since, .. } => since
+        _ => now
+    }
+    Backend.log("focus follow: holding resumed parked app $app on workspace $held_workspace")
+    guard_departure(mut runtime, .None, .Some(app))
+    runtime.focus.resumed_guard = .PendingWindow { app, since: pending_since }
+    true
+}
+
+/// Guards the focus left behind so focus follow does not chase it.
+priv fn guard_departure(
+    mut runtime: WorkspaceRuntime,
+    window: Option<spaceman.PhysicalWindowId>,
+    app: Option<spaceman.AppInstanceId>,
+) {
+    focus_tracker_guard_departure(
+        mut runtime.focus,
+        DepartureGuard {
+            window
+            app
+            modal_rescue_pending: false
+            departed: .None
+        },
+    )
+}
+
+/// Guards `window` and `app`, treating Spaceman's own process as neutral: own-process or missing
+/// values fall back to `fallback_window`/`fallback_app` and then any active `DepartureGuard`.
+/// Leaves the tracker untouched when an own-process report keeps the prior guard unchanged (or when
+/// both resulting values are `.None`) so `departed`, `modal_rescue_pending`, and a `.Pending`
+/// `resumed_guard` survive.
+priv fn guard_departure_ignoring_own(
+    mut runtime: WorkspaceRuntime,
+    window: Option<spaceman.PhysicalWindowId>,
+    app: Option<spaceman.AppInstanceId>,
+    fallback_window: Option<spaceman.PhysicalWindowId>,
+    fallback_app: Option<spaceman.AppInstanceId>,
+) needs { Backend } {
+    let own_window = match window {
+        .Some(candidate) => is_own_process(candidate.app.pid)
+        .None => false
+    }
+    let own_app = match app {
+        .Some(candidate) => is_own_process(candidate.pid)
+        .None => false
+    }
+    let (prior_window, prior_app): (
+        Option<spaceman.PhysicalWindowId>,
+        Option<spaceman.AppInstanceId>,
+    ) = match focus_tracker_guard(runtime.focus) {
+        .Some(guard) => (guard.window, guard.app)
+        .None => (.None, .None)
+    }
+    let chosen_window: Option<spaceman.PhysicalWindowId> =
+        if own_window || window.is_none() { fallback_window } else { window }
+    let chosen_app: Option<spaceman.AppInstanceId> =
+        if own_app || app.is_none() { fallback_app } else { app }
+    let next_window: Option<spaceman.PhysicalWindowId> = match chosen_window {
+        .Some(candidate) => .Some(candidate)
+        .None => prior_window
+    }
+    let next_app: Option<spaceman.AppInstanceId> = match chosen_app {
+        .Some(candidate) => .Some(candidate)
+        .None => prior_app
+    }
+    let neutral = own_window || own_app || chosen_window.is_none() || chosen_app.is_none()
+    if (next_window.is_none() && next_app.is_none())
+        || (neutral && next_window == prior_window && next_app == prior_app)
+    {
+        return
+    }
+    guard_departure(mut runtime, next_window, next_app)
+}
+
+/// Guards whatever Accessibility reports now (a rollback leaves it behind), ignoring Spaceman's own
+/// process so a prior `DepartureGuard` or `.Pending` `resumed_guard` stays intact.
+priv fn guard_reported_focus(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let window = Backend.focused_window()
+    let app = Backend.frontmost_application()
+    guard_departure_ignoring_own(mut runtime, window, app, .None, .None)
+}
+
+priv fn clear_suppressed_focus(mut runtime: WorkspaceRuntime) {
+    focus_tracker_clear_guard(mut runtime.focus)
+}
+
+/// Remember the workspace that just took focus. The first record after a launch seeds the previous
+/// workspace from the focused display's persisted lane history, so Option+Tab works straight away
+/// as it did before.
+priv fn record_focused_workspace(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) needs { Backend } {
+    focus_tracker_note_focus_at(mut runtime.focus, Backend.now())
+    let seed: Option<spaceman.WorkspaceId> =
+        if focus_tracker_history(runtime.focus).current.is_none() {
+            runtime.workspaces.previous_for(runtime.workspaces.assignment(workspace))
+        } else {
+            .None
+        }
+    focus_tracker_record_workspace(mut runtime.focus, workspace, seed)
+}

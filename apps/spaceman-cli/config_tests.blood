@@ -1,0 +1,934 @@
+/// CLI parity tests for `config`, `[labs]`, and built-in display settings
+/// (oracle: `src/cli/tests/{config,labs,builtin_display}.rs`).
+namespace spaceman_cli
+
+priv fn run_command_at(
+    config_path: str,
+    command: str,
+    rest: [str],
+) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let override_path: Option<str> = .Some(config_path.clone())
+    match dispatch_at("spaceman", command, rest, override_path, VERSION) {
+        .Some(outcome) => outcome
+        .None => fail Error { message: "command was not handled by cli: $command" }
+    }
+}
+
+priv fn write_test_config(
+    dir: str,
+    config_path: str,
+    source: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(config_path, std.bytes.of_str(source))?
+}
+
+priv fn read_test_config(
+    config_path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(config_path)?
+}
+
+priv fn require_stdout(outcome: Outcome) -> str fails { Error } {
+    match outcome.stdout {
+        .Some(text) => text.clone()
+        .None => {
+            let code = outcome.exit_code
+            fail Error { message: "expected stdout (exit_code=$code)" }
+        }
+    }
+}
+
+priv fn require_stderr(outcome: Outcome) -> str fails { Error } {
+    match outcome.stderr {
+        .Some(text) => text.clone()
+        .None => {
+            let code = outcome.exit_code
+            fail Error { message: "expected stderr (exit_code=$code)" }
+        }
+    }
+}
+
+priv fn parse_stdout_json(outcome: Outcome) -> std.json.Value fails { Error, std.json.Bad } {
+    let text = require_stdout(outcome)?
+    std.json.Value.parse(text)?
+}
+
+priv fn json_has_key(value: std.json.Value, key: str) -> bool {
+    (try value.get(key)).is_ok()
+}
+
+priv fn json_str_list(value: std.json.Value) -> Vec<str> fails { std.NotFound, Error } {
+    if !value.is_array() {
+        fail Error { message: "expected JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    for index in 0..value.len() {
+        let item = value.at(index)?
+        let .Some(text) = item.as_str() else {
+            fail Error { message: "expected JSON string element at index $index" }
+        }
+        out.push(text)
+    }
+    out
+}
+
+priv fn find_workspace_entry(
+    workspaces: std.json.Value,
+    name: str,
+) -> std.json.Value fails { std.NotFound, Error } {
+    let list = workspaces.get("workspaces")?
+    if !list.is_array() {
+        fail Error { message: "expected workspaces JSON array" }
+    }
+    for index in 0..list.len() {
+        let entry = list.at(index)?
+        let ws = entry.get("workspace")?
+        if ws.as_str() == .Some(name.clone()) {
+            return entry
+        }
+    }
+    fail Error { message: "workspace $name not found in workspaces list" }
+}
+
+priv fn sample_observed_window(title: Option<str>) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 42, launched_at: 1 }
+            window_id: 99
+        }
+        frame: spaceman.Rect {}
+        resizable: true
+        title: title.clone()
+        document: .None
+    }
+}
+
+priv fn config_get_value(
+    config_path: str,
+    key: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let got = run_command_at(config_path, "config", ["get", key.clone()])?
+    if got.exit_code != 0 {
+        let code = got.exit_code
+        match got.stderr {
+            .Some(detail) => fail Error { message: "config get $key failed (exit $code): $detail" }
+            .None => fail Error { message: "config get $key failed (exit $code)" }
+        }
+    }
+    require_stdout(got)?
+}
+
+priv fn config_set_value(
+    config_path: str,
+    key: str,
+    value: str,
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let updated = run_command_at(config_path, "config", ["set", key.clone(), value.clone()])?
+    if updated.exit_code != 0 {
+        let code = updated.exit_code
+        match updated.stderr {
+            .Some(detail) => fail Error { message: "config set $key $value failed (exit $code): $detail" }
+            .None => fail Error { message: "config set $key $value failed (exit $code)" }
+        }
+    }
+    let observed = config_get_value(config_path, key)?
+    if observed != value {
+        fail Error { message: "config get $key returned $observed, expected $value" }
+    }
+}
+
+priv fn written_gaps_map(
+    config_path: str,
+) -> std.BTreeMap<str, i64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error, Error } {
+    let source = read_test_config(config_path)?
+    let root = toml.parse_with(source, spaceman.config.TOML_SPEC)?
+    let .Some(settings) = root.get_table("settings") else {
+        fail Error { message: "missing [settings] table in:\n$source" }
+    }
+    let .Some(gaps) = settings.get_table("gaps") else {
+        fail Error { message: "missing [settings.gaps] table in:\n$source" }
+    }
+    let .Table { entries } = gaps else {
+        fail Error { message: "expected [settings.gaps] to be a table" }
+    }
+    let out = std.BTreeMap.new<str, i64>()
+    for entry in entries {
+        let .Int { v } = entry.value else {
+            let key = entry.key.clone()
+            fail Error { message: "expected integer gap value for $key" }
+        }
+        out.insert(entry.key.clone(), v)
+    }
+    out
+}
+
+priv fn expected_gaps_map(entries: [(str, i64)]) -> std.BTreeMap<str, i64> {
+    let out = std.BTreeMap.new<str, i64>()
+    for (key, value) in entries {
+        out.insert(key.clone(), value)
+    }
+    out
+}
+
+priv fn read_edge_values(
+    config_path: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    [
+        config_get_value(config_path, "gaps.top")?,
+        config_get_value(config_path, "gaps.bottom")?,
+        config_get_value(config_path, "gaps.left")?,
+        config_get_value(config_path, "gaps.right")?,
+    ]
+}
+
+// --- oracle: src/cli/tests/config.rs (11 tests) ---
+
+test "config_path_show_get_set_and_check_round_trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let path_out = run_command_at(path, "config", ["path"])?
+        assert path_out.exit_code == 0
+        assert require_stdout(path_out)? == path
+
+        let path_json = parse_stdout_json(run_command_at(path, "config", ["path", "--json"])?)?
+        assert path_json.get("exists")?.as_bool() == .Some(false)
+
+        // Defaults when config file does not exist yet.
+        assert run_command_at(path, "config", ["get", "hud"])?.stdout == .Some("true")
+        assert run_command_at(path, "config", ["get", "hud_style"])?.stdout == .Some("icons")
+        assert run_command_at(path, "config", ["get", "settings.hud_style"])?.stdout == .Some("icons")
+
+        let check_default = run_command_at(path, "config", ["check", "--json"])?
+        assert check_default.exit_code == 0
+        let check_json = parse_stdout_json(check_default)?
+        assert check_json.get("valid")?.as_bool() == .Some(true)
+        assert check_json.get("exists")?.as_bool() == .Some(false)
+
+        // Mutate hud and hud_style atomically.
+        let set_hud = run_command_at(path, "config", ["set", "hud", "false", "--json"])?
+        assert set_hud.exit_code == 0
+        let set_hud_json = parse_stdout_json(set_hud)?
+        assert set_hud_json.get("key")?.as_str() == .Some("hud")
+        assert set_hud_json.get("value")?.as_bool() == .Some(false)
+
+        let set_style = run_command_at(path, "config", ["set", "hud_style", "layouts"])?
+        assert set_style.exit_code == 0
+        assert set_style.stdout == .Some("set hud_style = layouts")
+
+        // Verify strict Config.parse accepts what we wrote.
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert !parsed.hud()
+        assert parsed.hud_style() == .Layouts
+
+        // Verify get and show reflect changes.
+        let get_hud_json = parse_stdout_json(run_command_at(path, "config", ["get", "hud", "--json"])?)?
+        assert get_hud_json.get("value")?.as_bool() == .Some(false)
+
+        let show_toml = run_command_at(path, "config", ["show"])?
+        assert show_toml.exit_code == 0
+        let show_parsed = spaceman.config.Config.parse(require_stdout(show_toml)?)?
+        assert !show_parsed.hud()
+        assert show_parsed.hud_style() == .Layouts
+
+        let show_json = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show_json.get("version")?.as_i64() == .Some(1)
+        assert show_json.get("exists")?.as_bool() == .Some(true)
+        let settings = show_json.get("settings")?
+        assert settings.get("hud")?.as_bool() == .Some(false)
+        assert settings.get("hud_style")?.as_str() == .Some("layouts")
+
+        let check_explicit = run_command_at(path, "config", ["check", path.clone()])?
+        assert check_explicit.exit_code == 0
+        assert check_explicit.stdout == .Some("configuration is valid")
+    }
+}
+
+test "config_gets_sets_and_shows_mouse_follows_focus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-mff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "config", ["get", "mouse_follows_focus"])?.stdout == .Some("off")
+        assert run_command_at(path, "config", ["get", "settings.mouse_follows_focus"])?.stdout == .Some("off")
+
+        let set_display = run_command_at(path, "config", ["set", "mouse_follows_focus", "display"])?
+        assert set_display.exit_code == 0
+        assert set_display.stdout == .Some("set mouse_follows_focus = display")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.mouse_follows_focus() == .Display
+        assert run_command_at(path, "config", ["get", "mouse_follows_focus"])?.stdout == .Some("display")
+
+        let set_window = run_command_at(
+            path,
+            "config",
+            ["set", "settings.mouse_follows_focus", "window", "--json"],
+        )?
+        assert set_window.exit_code == 0
+        let set_json = parse_stdout_json(set_window)?
+        assert set_json.get("key")?.as_str() == .Some("mouse_follows_focus")
+        assert set_json.get("value")?.as_str() == .Some("window")
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("mouse_follows_focus")?.as_str() == .Some("window")
+
+        let bad = run_command_at(path, "config", ["set", "mouse_follows_focus", "monitor"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'off', 'display', or 'window'")
+    }
+}
+
+test "config_gets_sets_and_resets_hud_position" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-hud-position")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "# Mine.\nversion = 1\n[settings]\nhud_style = \"layouts\"\n")?
+        assert run_command_at(path, "config", ["get", "hud_position"])?.stdout == .Some("bottom")
+        assert run_command_at(path, "config", ["get", "settings.hud_position"])?.stdout == .Some("bottom")
+
+        let set_top = run_command_at(path, "config", ["set", "settings.hud_position", "top"])?
+        assert set_top.exit_code == 0
+        assert set_top.stdout == .Some("set hud_position = top")
+        let after_set = read_test_config(path)?
+        assert spaceman.config.Config.parse(after_set)?.hud_position() == .Top
+        assert after_set.contains("hud_style = \"layouts\"")
+
+        assert run_command_at(path, "config", ["get", "hud_position"])?.stdout == .Some("top")
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("hud_position")?.as_str() == .Some("top")
+        assert show.get("settings")?.get("hud_style")?.as_str() == .Some("layouts")
+
+        let reset = run_command_at(path, "config", ["reset", "hud_position"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset hud_position = bottom")
+        let source = read_test_config(path)?
+        assert !source.contains("hud_position")
+        assert source.contains("hud_style = \"layouts\"")
+        assert spaceman.config.Config.parse(source)?.hud_position() == .Bottom
+
+        // Resetting the only key also removes the table it emptied.
+        write_test_config(dir, path, "version = 1\n[settings]\nhud_position = \"top\"\n")?
+        let reset_json = parse_stdout_json(
+            run_command_at(path, "config", ["reset", "settings.hud_position", "--json"])?,
+        )?
+        assert reset_json.get("key")?.as_str() == .Some("hud_position")
+        assert reset_json.get("value")?.as_str() == .Some("bottom")
+        assert !read_test_config(path)?.contains("[settings]")
+
+        let bad = run_command_at(path, "config", ["set", "hud_position", "center"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'bottom' or 'top'")
+    }
+}
+
+test "config_gets_sets_and_shows_spacing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-spacing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "# Mine.\nversion = 1\n[settings]\nhud = false\n")?
+        assert run_command_at(path, "config", ["get", "gaps.inner"])?.stdout == .Some("0")
+        let updates = [
+            ("gaps.inner", "8"),
+            ("settings.gaps.top", "32"),
+            ("gaps.right", "12"),
+            ("single_window_max_width", "1600"),
+            ("single_window_max_height", "1050"),
+        ]
+        for (key, value) in updates {
+            let set = run_command_at(path, "config", ["set", key.clone(), value.clone()])?
+            assert set.exit_code == 0
+        }
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        let spacing = parsed.spacing()
+        assert spacing.inner == 8
+        assert spacing.top == 32
+        assert spacing.right == 12
+        assert spacing.bottom == 0
+        assert spacing.single_window_max_width == 1600
+        assert spacing.single_window_max_height == 1050
+        assert !parsed.hud()
+        assert run_command_at(path, "config", ["get", "gaps.top"])?.stdout == .Some("32")
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        let show_settings = show.get("settings")?
+        assert show_settings.get("gaps")?.get("inner")?.as_i64() == .Some(8)
+        assert show_settings.get("gaps")?.get("left")?.as_i64() == .Some(0)
+        assert show_settings.get("single_window_max_width")?.as_i64() == .Some(1600)
+        assert show_settings.get("single_window_max_height")?.as_i64() == .Some(1050)
+        let shown = require_stdout(run_command_at(path, "config", ["show"])?)?
+        assert spaceman.config.Config.parse(shown)?.spacing() == spacing
+
+        // Zero is the default and leaves the file.
+        assert run_command_at(path, "config", ["set", "gaps.inner", "0"])?.exit_code == 0
+        assert !read_test_config(path)?.contains("inner")
+
+        let too_big = run_command_at(path, "config", ["set", "gaps.inner", "49"])?
+        assert too_big.exit_code == 1
+        assert require_stderr(too_big)?.contains("settings.gaps.inner must be between 0 and 48 px, got 49")
+        let not_a_number = run_command_at(path, "config", ["set", "gaps.left", "wide"])?
+        assert not_a_number.exit_code == 1
+        assert require_stderr(not_a_number)?.contains("whole number")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.spacing().right == 12
+    }
+}
+
+test "config_sets_outer_around_explicit_edges_and_reports_resolved_ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-outer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert config_get_value(path, "gaps.outer")? == "0"
+        config_set_value(path, "gaps.outer", "8")?
+        assert written_gaps_map(path)? == expected_gaps_map([("outer", 8)])
+        config_set_value(path, "gaps.inner", "6")?
+        config_set_value(path, "gaps.top", "32")?
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("outer", 8), ("top", 32)])
+        assert config_get_value(path, "gaps.top")? == "32"
+        assert config_get_value(path, "settings.gaps.left")? == "8"
+
+        // A zero edge stays in the file: without it, `outer` would pad that edge again.
+        config_set_value(path, "gaps.top", "0")?
+        config_set_value(path, "gaps.outer", "12")?
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("outer", 12), ("top", 0)])
+        let expected_first: Vec<str> = ["0", "12", "12", "12"]
+        assert read_edge_values(path)? == expected_first
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        let show_gaps = show.get("settings")?.get("gaps")?
+        assert show_gaps.is_object()
+        assert show_gaps.len() == 5
+        assert show_gaps.get("inner")?.as_i64() == .Some(6)
+        assert show_gaps.get("top")?.as_i64() == .Some(0)
+        assert show_gaps.get("bottom")?.as_i64() == .Some(12)
+        assert show_gaps.get("left")?.as_i64() == .Some(12)
+        assert show_gaps.get("right")?.as_i64() == .Some(12)
+        let shown = require_stdout(run_command_at(path, "config", ["show"])?)?
+        assert spaceman.config.Config.parse(shown)?.spacing()
+            == spaceman.config.Config.parse(read_test_config(path)?)?.spacing()
+
+        // An unrelated setting keeps the shorthand, and an edge can match `outer` on its own.
+        config_set_value(path, "hud", "false")?
+        config_set_value(path, "gaps.left", "12")?
+        config_set_value(path, "gaps.outer", "20")?
+        assert written_gaps_map(path)? == expected_gaps_map([
+            ("inner", 6),
+            ("outer", 20),
+            ("top", 0),
+            ("left", 12),
+        ])
+
+        // Resetting an explicit edge drops its key so it follows `outer` again.
+        let reset_top = run_command_at(path, "config", ["reset", "gaps.top"])?
+        assert reset_top.exit_code == 0
+        assert reset_top.stdout == .Some("reset gaps.top = 20")
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("outer", 20), ("left", 12)])
+        let expected_second: Vec<str> = ["20", "20", "12", "20"]
+        assert read_edge_values(path)? == expected_second
+
+        // Back at its default, `outer` leaves the file and every explicit edge stays.
+        config_set_value(path, "gaps.outer", "0")?
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("left", 12)])
+        let expected_third: Vec<str> = ["0", "0", "12", "0"]
+        assert read_edge_values(path)? == expected_third
+
+        // Resetting `gaps.outer` also removes it without touching explicit edges.
+        config_set_value(path, "gaps.outer", "8")?
+        let reset_outer = run_command_at(path, "config", ["reset", "gaps.outer"])?
+        assert reset_outer.exit_code == 0
+        assert reset_outer.stdout == .Some("reset gaps.outer = 0")
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("left", 12)])
+    }
+}
+
+test "config_outer_reports_the_fallback_and_never_one_inferred_from_the_edges" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-outer-get")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[settings.gaps]\ntop = 9\nbottom = 9\nleft = 9\nright = 9\n")?
+        assert config_get_value(path, "gaps.outer")? == "0"
+        let get_json = parse_stdout_json(
+            run_command_at(path, "config", ["get", "settings.gaps.outer", "--json"])?,
+        )?
+        assert get_json.is_object()
+        assert get_json.len() == 2
+        assert get_json.get("key")?.as_str() == .Some("gaps.outer")
+        assert get_json.get("value")?.as_i64() == .Some(0)
+
+        let set_json = parse_stdout_json(
+            run_command_at(path, "config", ["set", "gaps.outer", "4", "--json"])?,
+        )?
+        assert set_json.get("key")?.as_str() == .Some("gaps.outer")
+        assert set_json.get("value")?.as_i64() == .Some(4)
+        assert config_get_value(path, "gaps.outer")? == "4"
+        assert config_get_value(path, "gaps.right")? == "9"
+    }
+}
+
+test "config_refuses_an_invalid_outer_and_leaves_the_file_alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-outer-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[settings.gaps]\nouter = 8\ntop = 0\n")?
+        let before = read_test_config(path)?
+        let cases = [
+            ("129", "settings.gaps.outer must be between 0 and 128 px, got 129"),
+            ("wide", "invalid value for gaps.outer: expected a whole number of points"),
+            ("1.5", "invalid value for gaps.outer: expected a whole number of points"),
+        ]
+        for (value, message) in cases {
+            let refused = run_command_at(path, "config", ["set", "gaps.outer", value.clone()])?
+            assert refused.exit_code == 1
+            let error = require_stderr(refused)?
+            assert error.contains(message)
+        }
+        assert read_test_config(path)? == before
+
+        let unknown = require_stderr(run_command_at(path, "config", ["get", "gaps.outside"])?)?
+        assert unknown.contains("gaps.inner, gaps.outer, gaps.top")
+        let help = require_stdout(run_command_at(path, "config", ["--help"])?)?
+        assert help.contains("gaps.outer")
+    }
+}
+
+test "config_without_outer_still_drops_a_zero_edge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-no-outer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[settings.gaps]\ninner = 6\ntop = 32\nleft = 0\n")?
+        config_set_value(path, "gaps.top", "0")?
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6), ("left", 0)])
+        config_set_value(path, "gaps.left", "0")?
+        assert written_gaps_map(path)? == expected_gaps_map([("inner", 6)])
+    }
+}
+
+test "config_rejects_unknown_keys_invalid_values_and_corrupt_existing_file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-config-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let bad_key = run_command_at(path, "config", ["get", "gap"])?
+        assert bad_key.exit_code == 1
+        assert require_stderr(bad_key)?.contains("valid keys: hud, hud_style")
+
+        let bad_bool = run_command_at(path, "config", ["set", "hud", "maybe"])?
+        assert bad_bool.exit_code == 1
+        assert require_stderr(bad_bool)?.contains("expected 'true' or 'false'")
+        assert !std.sys.Fs.exists(path)?
+
+        let bad_style = run_command_at(path, "config", ["set", "hud_style", "grid"])?
+        assert bad_style.exit_code == 1
+        assert require_stderr(bad_style)?.contains("expected 'icons' or 'layouts'")
+        assert !std.sys.Fs.exists(path)?
+
+        // Refuse to overwrite an existing invalid config file.
+        write_test_config(dir, path, "version = 2\n")?
+        let refused = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert refused.exit_code == 1
+        assert require_stderr(refused)?.contains("unsupported config version")
+        assert read_test_config(path)? == "version = 2\n"
+    }
+}
+
+test "config_commands_accept_and_preserve_shortcuts_base_modifier" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-shortcuts-modifier")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")?
+
+        let explicit_check = run_command_at(path, "config", ["check", path.clone()])?
+        assert explicit_check.exit_code == 0
+        assert explicit_check.stdout == .Some("configuration is valid")
+
+        let implicit_check = run_command_at(path, "config", ["check"])?
+        assert implicit_check.exit_code == 0
+        assert implicit_check.stdout == .Some("configuration is valid")
+
+        let hud = run_command_at(path, "config", ["get", "hud"])?
+        assert hud.exit_code == 0
+        assert hud.stdout == .Some("true")
+
+        let set_gap = run_command_at(path, "config", ["set", "gaps.inner", "8"])?
+        assert set_gap.exit_code == 0
+        assert set_gap.stdout == .Some("set gaps.inner = 8")
+
+        let gap = run_command_at(path, "config", ["get", "gaps.inner"])?
+        assert gap.exit_code == 0
+        assert gap.stdout == .Some("8")
+
+        let recheck = run_command_at(path, "config", ["check"])?
+        assert recheck.exit_code == 0
+
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert parsed.spacing().inner == 8
+        let modifier = parsed.shortcuts().modifier
+        assert modifier.control
+        assert modifier.option
+        assert !modifier.command
+        assert !modifier.shift
+    }
+}
+
+test "config_gets_sets_resets_and_validates_trackpad_swipe_threshold" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-swipe-threshold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert config_get_value(path, "trackpad_swipe_threshold")? == "15"
+        assert config_get_value(path, "settings.trackpad_swipe_threshold")? == "15"
+
+        let valid_values = ["3", "6", "15", "25", "40"]
+        for valid in valid_values {
+            config_set_value(path, "trackpad_swipe_threshold", valid)?
+            let percent = spaceman.config.Config.parse(read_test_config(path)?)?
+                .trackpad_swipe_threshold()
+                .percent()
+            assert "$percent" == valid
+        }
+
+        let set_json = parse_stdout_json(
+            run_command_at(path, "config", ["set", "settings.trackpad_swipe_threshold", "6", "--json"])?,
+        )?
+        assert set_json.get("key")?.as_str() == .Some("trackpad_swipe_threshold")
+        assert set_json.get("value")?.as_i64() == .Some(6)
+
+        let show_json = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show_json.get("settings")?.get("trackpad_swipe_threshold")?.as_i64() == .Some(6)
+        let show_toml = require_stdout(run_command_at(path, "config", ["show"])?)?
+        assert spaceman.config.Config.parse(show_toml)?.trackpad_swipe_threshold().percent() == 6
+
+        let invalid_cases = [
+            ("2", "settings.trackpad_swipe_threshold must be between 3 and 40%, got 2"),
+            ("41", "settings.trackpad_swipe_threshold must be between 3 and 40%, got 41"),
+            ("15.5", "invalid value for trackpad_swipe_threshold: expected a whole number between 3 and 40"),
+            ("short", "invalid value for trackpad_swipe_threshold: expected a whole number between 3 and 40"),
+        ]
+        for (invalid, message) in invalid_cases {
+            let refused = run_command_at(path, "config", ["set", "trackpad_swipe_threshold", invalid.clone()])?
+            assert refused.exit_code == 1
+            assert require_stderr(refused)?.contains(message)
+        }
+        assert config_get_value(path, "trackpad_swipe_threshold")? == "6"
+
+        let reset = run_command_at(path, "config", ["reset", "trackpad_swipe_threshold"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_threshold = 15")
+        let after_reset = read_test_config(path)?
+        assert !after_reset.contains("trackpad_swipe_threshold")
+        assert !after_reset.contains("[settings]")
+        assert config_get_value(path, "trackpad_swipe_threshold")? == "15"
+
+        let help = require_stdout(run_command_at(path, "config", ["--help"])?)?
+        assert help.contains("trackpad_swipe_threshold")
+    }
+}
+
+// --- oracle: src/cli/tests/labs.rs (4 tests) ---
+
+test "config_gets_sets_and_resets_labs_activity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-labs-activity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "# Mine.\nversion = 1\n[settings]\nhud = false\n")?
+        assert run_command_at(path, "config", ["get", "labs.activity"])?.stdout == .Some("false")
+
+        // On writes the switch beside the tables the file already has.
+        let set = run_command_at(path, "config", ["set", "labs.activity", "true"])?
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set labs.activity = true")
+        let source = read_test_config(path)?
+        assert source.contains("[labs]")
+        assert source.contains("activity = true")
+        assert source.contains("hud = false")
+        assert spaceman.config.Config.parse(source)?.labs().activity
+
+        assert run_command_at(path, "config", ["get", "labs.activity"])?.stdout == .Some("true")
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        let labs = show.get("labs")?
+        assert labs.get("activity")?.as_bool() == .Some(true)
+        // Unset switches stay out of the JSON instead of printing null.
+        assert !json_has_key(labs, "window_overlay")
+        assert !json_has_key(labs, "scratchpad")
+        let shown = spaceman.config.Config.parse(require_stdout(run_command_at(path, "config", ["show"])?)?)?
+        assert shown.labs().activity
+
+        // Reset removes the switch and the table it emptied.
+        let reset = run_command_at(path, "config", ["reset", "labs.activity"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset labs.activity = false")
+        let after_reset = read_test_config(path)?
+        assert !after_reset.contains("[labs]")
+        assert !spaceman.config.Config.parse(after_reset)?.labs().activity
+
+        // Off removes only its own key; other switches keep the table.
+        write_test_config(dir, path, "version = 1\n[labs]\nscratchpad = true\nactivity = true\n")?
+        let off = run_command_at(path, "config", ["set", "labs.activity", "false"])?
+        assert off.exit_code == 0
+        let after_off = read_test_config(path)?
+        assert !after_off.contains("activity")
+        assert after_off.contains("scratchpad = true")
+        assert !spaceman.config.Config.parse(after_off)?.labs().activity
+
+        // Every Lab switch shares the same path.
+        assert run_command_at(path, "config", ["get", "labs.scratchpad"])?.stdout == .Some("true")
+
+        let bad = run_command_at(path, "config", ["set", "labs.activity", "yes"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'true' or 'false'")
+        let unknown = run_command_at(path, "config", ["get", "labs.warp_drive"])?
+        assert unknown.exit_code == 1
+        assert require_stderr(unknown)?.contains("unknown Lab")
+    }
+}
+
+test "config_show_lists_only_the_lab_switches_the_file_sets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-labs-show-unset")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n")?
+        let set = run_command_at(path, "config", ["set", "labs.scratchpad", "true"])?
+        assert set.exit_code == 0
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        let labs = show.get("labs")?
+        assert labs.is_object()
+        assert labs.get("scratchpad")?.as_bool() == .Some(true)
+        let unset_keys = ["activity", "focus_follows_mouse", "window_overlay", "command_tab"]
+        for unset in unset_keys {
+            assert !json_has_key(labs, unset)
+        }
+        let text = require_stdout(run_command_at(path, "config", ["show"])?)?
+        assert !text.contains("window_overlay")
+    }
+}
+
+test "rules_add_windows_flag_writes_the_route_key_and_keeps_it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-rules-windows-key")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let refused_cases: Vec<Vec<str>> = [
+            ["add", "--app", "com.google.Chrome", "--workspace", "4", "--windows", "every"],
+            ["add", "--app", "com.google.Chrome", "--pin", "--windows", "all"],
+            ["add", "--app", "com.google.Chrome", "--workspace", "4", "--windows=all", "--windows=first"],
+        ]
+        for args in refused_cases {
+            assert run_command_at(path, "rules", args)?.exit_code == 1
+        }
+
+        let route = run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.google.Chrome", "--workspace=4", "--windows=all"],
+        )?
+        assert route.exit_code == 0
+        assert require_stdout(route)?.ends_with("[windows=all]")
+
+        // Later edits through the CLI rewrite the file; the key must come through them.
+        assert run_command_at(path, "config", ["set", "layout", "columns"])?.exit_code == 0
+        assert run_command_at(path, "rules", ["add", "--app", "com.example.Notes", "--tile"])?.exit_code == 0
+
+        let listed = parse_stdout_json(run_command_at(path, "rules", ["list", "--json"])?)?
+        let rules = listed.get("rules")?
+        assert rules.at(0)?.get("windows")?.as_str() == .Some("all")
+        assert !json_has_key(rules.at(1)?, "windows")
+        assert (try spaceman.config.Config.parse(read_test_config(path)?)).is_ok()
+    }
+}
+
+test "config_gets_sets_and_resets_menu_bar_icon" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-menu-bar-icon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n")?
+        assert run_command_at(path, "config", ["get", "menu_bar_icon"])?.stdout == .Some("full")
+        let set = run_command_at(path, "config", ["set", "settings.menu_bar_icon", "compact"])?
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set menu_bar_icon = compact")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.menu_bar_icon() == .Compact
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("menu_bar_icon")?.as_str() == .Some("compact")
+
+        let bad = run_command_at(path, "config", ["set", "menu_bar_icon", "tiny"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'full', 'compact', or 'off'")
+        let reset = run_command_at(path, "config", ["reset", "menu_bar_icon"])?
+        assert reset.exit_code == 0
+        assert !read_test_config(path)?.contains("menu_bar_icon =")
+    }
+}
+
+// --- oracle: src/cli/tests/builtin_display.rs (4 tests) ---
+
+test "parses_pause_on_builtin_display_with_false_default_and_preserves_on_workspace_save" {
+    assert !spaceman.config.Config.default().pause_on_builtin_display()
+    assert !spaceman.config.Config.parse("version = 1")?.pause_on_builtin_display()
+    assert !spaceman.config.Config.parse("version = 1\n[settings]\npause_on_builtin_display = false\n")?
+        .pause_on_builtin_display()
+    assert spaceman.config.Config.parse("version = 1\n[settings]\npause_on_builtin_display = true\n")?
+        .pause_on_builtin_display()
+    assert (try spaceman.config.Config.parse("version = 1\n[settings]\npause_on_builtin_display = \"yes\"\n")).is_err()
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-builtin-preserve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[settings]\npause_on_builtin_display = true\n")?
+        let saved = spaceman.store.save_workspace_monitor_at(
+            path,
+            spaceman.WorkspaceId.new(9)?,
+            .Main,
+        )?
+        assert saved.pause_on_builtin_display()
+        assert read_test_config(path)?.contains("pause_on_builtin_display = true")
+    }
+}
+
+test "config_gets_sets_shows_and_resets_pause_on_builtin_display" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-pause-builtin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "config", ["get", "pause_on_builtin_display"])?.stdout == .Some("false")
+        assert run_command_at(path, "config", ["get", "settings.pause_on_builtin_display"])?.stdout == .Some("false")
+
+        let set_true = run_command_at(path, "config", ["set", "pause_on_builtin_display", "true"])?
+        assert set_true.exit_code == 0
+        assert set_true.stdout == .Some("set pause_on_builtin_display = true")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.pause_on_builtin_display()
+        assert run_command_at(path, "config", ["get", "pause_on_builtin_display"])?.stdout == .Some("true")
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("pause_on_builtin_display")?.as_bool() == .Some(true)
+
+        let set_false = run_command_at(
+            path,
+            "config",
+            ["set", "settings.pause_on_builtin_display", "false", "--json"],
+        )?
+        assert set_false.exit_code == 0
+        let set_json = parse_stdout_json(set_false)?
+        assert set_json.get("key")?.as_str() == .Some("pause_on_builtin_display")
+        assert set_json.get("value")?.as_bool() == .Some(false)
+        assert !spaceman.config.Config.parse(read_test_config(path)?)?.pause_on_builtin_display()
+
+        let bad = run_command_at(path, "config", ["set", "pause_on_builtin_display", "yes"])?
+        assert bad.exit_code == 1
+        assert require_stderr(bad)?.contains("expected 'true' or 'false'")
+
+        let reset = run_command_at(path, "config", ["reset", "pause_on_builtin_display"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset pause_on_builtin_display = false")
+        assert !read_test_config(path)?.contains("pause_on_builtin_display")
+    }
+}
+
+test "config_gets_sets_shows_and_resets_per_display_workspaces" {
+    assert !spaceman.config.Config.default().per_display_workspaces()
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-per-display")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "config", ["get", "per_display_workspaces"])?.stdout == .Some("false")
+        let set_true = run_command_at(path, "config", ["set", "per_display_workspaces", "true"])?
+        assert set_true.exit_code == 0
+        assert set_true.stdout == .Some("set per_display_workspaces = true")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.per_display_workspaces()
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("per_display_workspaces")?.as_bool() == .Some(true)
+
+        let saved = spaceman.store.save_workspace_monitor_at(
+            path,
+            spaceman.WorkspaceId.named('M')?,
+            .Secondary,
+        )?
+        assert saved.per_display_workspaces()
+
+        let reset = run_command_at(path, "config", ["reset", "per_display_workspaces"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset per_display_workspaces = false")
+        assert !read_test_config(path)?.contains("per_display_workspaces")
+    }
+}
+
+test "config_gets_sets_shows_and_resets_float_new_windows" {
+    assert !spaceman.config.Config.default().float_new_windows()
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-float-new-windows")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "config", ["get", "float_new_windows"])?.stdout == .Some("false")
+
+        let set_true = run_command_at(path, "config", ["set", "float_new_windows", "true"])?
+        assert set_true.exit_code == 0
+        assert set_true.stdout == .Some("set float_new_windows = true")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.float_new_windows()
+
+        let show = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        assert show.get("settings")?.get("float_new_windows")?.as_bool() == .Some(true)
+
+        let saved = spaceman.store.save_workspace_monitor_at(
+            path,
+            spaceman.WorkspaceId.named('M')?,
+            .Secondary,
+        )?
+        assert saved.float_new_windows()
+
+        let bad = run_command_at(path, "config", ["set", "float_new_windows", "maybe"])?
+        assert bad.exit_code != 0
+
+        let reset = run_command_at(path, "config", ["reset", "settings.float_new_windows"])?
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset float_new_windows = false")
+        assert !read_test_config(path)?.contains("float_new_windows")
+    }
+}

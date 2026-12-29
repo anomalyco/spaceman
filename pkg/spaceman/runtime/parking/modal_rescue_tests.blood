@@ -1,0 +1,2041 @@
+/// Ported frozen-oracle off-screen modal rescue, rollback, departure guard recovery, pinned float,
+/// and parking-exempt tests from:
+/// - `src/app/tests/shutdown_modal_rescue.rs` (12 tests)
+/// - `src/app/tests/modal_rescue_rollbacks.rs` (8 tests)
+/// - `src/app/tests/departure_modal_guards.rs` (6 tests)
+/// - `src/app/tests/modal_rescue_edge_cases.rs` (6 tests)
+/// - `src/app/tests/pinned_modal_rescue.rs` (6 tests)
+/// - `src/app/tests/exempt_modal_rescue.rs` (6 tests)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ModalRescueSuite {
+}
+
+priv fn ModalRescueSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn ModalRescueSuite.main_workspace(runtime: WorkspaceRuntime) -> Option<spaceman.WorkspaceId> {
+    runtime.workspaces.active_for(.Main)
+}
+
+priv fn ModalRescueSuite.secondary_frame(outputs: DisplayOutputs) -> spaceman.Rect {
+    match outputs.secondary() {
+        .Some(display) => display.frame
+        .None => {
+            assert false
+            spaceman.Rect.new(0, 0, 0, 0)
+        }
+    }
+}
+
+priv fn ModalRescueSuite.empty_observation() -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: []
+    }
+}
+
+priv fn ModalRescueSuite.cycle(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try cycle_workspace(mut runtime, move outputs)
+}
+
+priv fn ModalRescueSuite.switch(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)
+}
+
+priv fn ModalRescueSuite.focused_window() -> Option<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.focused }
+}
+
+priv fn ModalRescueSuite.recent_display(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) -> Option<spaceman.Rect> {
+    match runtime.recently_restored_apps.get_cloned(app) {
+        .Some((rect, _)) => .Some(rect)
+        .None => .None
+    }
+}
+
+priv fn ModalRescueSuite.count_set_position_for(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> u64 {
+    let count: u64 = 0
+    for call in calls {
+        if call is .SetPosition { window, .. } && window == expected {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn ModalRescueSuite.has_focus_for(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Focus { window } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn ModalRescueSuite.mark_exempt(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) needs { Backend } {
+    let now = Backend.now()
+    assert !park_table_note_heal(mut runtime.parked, window, now)
+    assert park_table_note_heal(mut runtime.parked, window, now)
+    assert park_table_is_exempt(runtime.parked, window)
+}
+
+// ---------------------------------------------------------------------------
+// shutdown_modal_rescue.rs (12 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: offscreen focused modal of parked app follows workspace and rescues modal onto screen" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let intellij_main = ModalRescueSuite.app_window(2, 20)
+        let intellij_modal = ModalRescueSuite.app_window(2, 21)
+        let two = spaceman.WorkspaceId.two()
+        let main_frame = test_rect(50, 20, 900, 700)
+        // IntelliJ JDialog runs at NSFloatingWindowLevel (layer 3) centered over its parked parent.
+        let offscreen_modal_frame = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(intellij_main, main_frame)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), intellij_main)
+        test_bind(mut runtime, two, other)
+
+        assert ModalRescueSuite.switch(mut runtime, two, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(two)
+        assert park_table_contains(runtime.parked, intellij_main)
+
+        fake_update_state { mut s =>
+            s.frames.insert(intellij_modal, offscreen_modal_frame)
+            s.window_layers.insert(intellij_modal.window_id, 3i64)
+            s.focused = .Some(intellij_modal)
+            s.frontmost = .Some(intellij_main.app)
+            s.calls = []
+        }
+
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, intellij_main)
+        let rescued_modal = test_frame_of(intellij_modal)
+        assert test_outputs().main().frame.contains_center(rescued_modal)
+        assert ModalRescueSuite.focused_window() == .Some(intellij_modal)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !ModalRescueSuite.has_focus_for(calls.view_of(), intellij_main)
+    }
+}
+
+test "modal_rescue: layer 8 appkit modal is rescued while non-dialog layer 3 overlay is untouched" {
+    provide { Backend.Memory } {
+        let main_win = ModalRescueSuite.app_window(2, 20)
+        let alert_layer8 = ModalRescueSuite.app_window(2, 21)
+        let pip_layer3 = ModalRescueSuite.app_window(2, 22)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let alert_frame = test_rect(2999, 2039, 420, 180)
+        let pip_frame = test_rect(2999, 2039, 320, 200)
+
+        fake_update_state { mut s =>
+            s.frames.insert(main_win, test_main_parked_frame(main_frame))
+            s.frames.insert(alert_layer8, alert_frame)
+            s.window_layers.insert(alert_layer8.window_id, 8i64)
+            s.frames.insert(pip_layer3, pip_frame)
+            s.window_layers.insert(pip_layer3.window_id, 3i64)
+            let _ = s.ignored_offscreen.insert(pip_layer3)
+        }
+        let runtime = test_runtime_with_parked([(main_win, main_frame)])
+        runtime.note_outputs(test_outputs())
+
+        assert runtime.restore_all() == 0
+        assert test_outputs().main().frame.contains_center(test_frame_of(alert_layer8))
+        assert Backend.TestControl.frame_of(pip_layer3) == .Some(pip_frame)
+    }
+}
+
+test "modal_rescue: multi-workspace nearest live parked skips closed parked sibling and rescues modal" {
+    provide { Backend.Memory } {
+        let project_a = ModalRescueSuite.app_window(2, 20)
+        let project_c_closed = ModalRescueSuite.app_window(2, 23)
+        let project_b = ModalRescueSuite.app_window(2, 22)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let two = spaceman.WorkspaceId.two()
+        let three = test_ws(3)
+        let frame_a = test_rect(50, 20, 900, 700)
+        let frame_b = test_rect(60, 30, 900, 700)
+        let frame_c = test_rect(80, 40, 900, 700)
+        let offscreen_modal = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.jetbrains.intellij",
+            project_b,
+            [(project_b, frame_b)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(project_b)
+            s.frontmost = .Some(project_a.app)
+            s.frames.insert(project_a, frame_a)
+            s.frames.insert(project_b, frame_b)
+            s.frames.insert(project_c_closed, frame_c)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), project_a)
+        test_bind(mut runtime, three, project_c_closed)
+        test_bind(mut runtime, two, project_b)
+
+        // Park Workspace 1 and Workspace 3, ending on Workspace 2.
+        assert ModalRescueSuite.switch(mut runtime, three, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.switch(mut runtime, two, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert park_table_contains(runtime.parked, project_a)
+        assert park_table_contains(runtime.parked, project_c_closed)
+
+        // During Shut Down, Project B and parked Project C close cleanly; Project A spawns a modal.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(project_b)
+            let _ = s.frames.remove(project_c_closed)
+            s.frames.insert(modal, offscreen_modal)
+            s.window_layers.insert(modal.window_id, 3i64)
+            s.focused = .Some(modal)
+            s.frontmost = .Some(project_a.app)
+            s.calls = []
+        }
+
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        // Must choose Workspace 1 (live parked Project A), never Workspace 3 (closed Project C).
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, project_a)
+        assert test_outputs().main().frame.contains_center(test_frame_of(modal))
+    }
+}
+
+test "modal_rescue: restore_all retries transient position failure and unresolved title rules" {
+    provide { Backend.Memory } {
+        let intellij_main = ModalRescueSuite.app_window(2, 20)
+        let intellij_modal = ModalRescueSuite.app_window(2, 21)
+        let unrelated = ModalRescueSuite.app_window(9, 99)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen_modal_frame = test_rect(2999, 2039, 420, 180)
+        let unrelated_frame = test_rect(3100, 2100, 300, 200)
+
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\ntitle = \"Picture in Picture\"\naction = \"ignore\"\n",
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(intellij_main, test_main_parked_frame(main_frame))
+            s.frames.insert(intellij_modal, offscreen_modal_frame)
+            s.frames.insert(unrelated, unrelated_frame)
+            // Pass 1: AXTitle transiently times out while global title rule exists.
+            s.rule_probes.insert(
+                intellij_modal.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.jetbrains.intellij"
+                    title: .None
+                    resolved: false
+                },
+            )
+        }
+        let runtime = test_runtime_with_parked([(intellij_main, main_frame)])
+        runtime.replace_config(move config)
+        runtime.note_outputs(test_outputs())
+
+        // Pass 1: main window restores, unresolved title rule counts as failed == 1 so Exit retries.
+        assert runtime.restore_all() == 1
+        assert !park_table_contains(runtime.parked, intellij_main)
+        assert Backend.TestControl.frame_of(intellij_modal) == .Some(offscreen_modal_frame)
+
+        // Pass 2: title resolves (not ignored), but set_position transiently fails -> still 1.
+        fake_update_state { mut s =>
+            s.rule_probes.insert(
+                intellij_modal.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.jetbrains.intellij"
+                    title: .Some("Confirm Exit")
+                    resolved: true
+                },
+            )
+            s.refuses_position = .Some(.WidthEquals { width: 420 })
+        }
+        assert runtime.restore_all() == 1
+        assert Backend.TestControl.frame_of(intellij_modal) == .Some(offscreen_modal_frame)
+
+        // Pass 3: set_position succeeds -> recently_restored_apps kept IntelliJ eligible.
+        fake_update_state { mut s =>
+            s.refuses_position = .None
+        }
+        assert runtime.restore_all() == 0
+        assert test_outputs().main().frame.contains_center(test_frame_of(intellij_modal))
+        assert Backend.TestControl.frame_of(unrelated) == .Some(unrelated_frame)
+    }
+}
+
+test "modal_rescue: offscreen ignored or minimized focused window never triggers workspace switch" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let app_main = ModalRescueSuite.app_window(2, 20)
+        let ignored_popup = ModalRescueSuite.app_window(2, 21)
+        let two = spaceman.WorkspaceId.two()
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(app_main, test_frame(100))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), app_main)
+        test_bind(mut runtime, two, other)
+
+        assert ModalRescueSuite.switch(mut runtime, two, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(two)
+
+        // Off-screen ignored chrome becomes focused: must NOT switch to ws 1.
+        let offscreen = test_rect(2999, 2039, 300, 200)
+        fake_update_state { mut s =>
+            s.frames.insert(ignored_popup, offscreen)
+            let _ = s.ignored_offscreen.insert(ignored_popup)
+            s.focused = .Some(ignored_popup)
+            s.frontmost = .Some(app_main.app)
+        }
+
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(two)
+        assert Backend.TestControl.frame_of(ignored_popup) == .Some(offscreen)
+
+        // Same if minimized / set_aside.
+        fake_update_state { mut s =>
+            let _ = s.ignored_offscreen.remove(ignored_popup)
+            let _ = s.set_aside.insert(ignored_popup)
+        }
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(two)
+        assert Backend.TestControl.frame_of(ignored_popup) == .Some(offscreen)
+    }
+}
+
+test "modal_rescue: recently restored app rescues delayed unfocused modal in cycle and expires after ttl" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let intellij_main = ModalRescueSuite.app_window(2, 20)
+        let delayed_modal = ModalRescueSuite.app_window(2, 21)
+        let late_modal = ModalRescueSuite.app_window(2, 22)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(intellij_main, test_main_parked_frame(main_frame))
+        }
+        let runtime = test_runtime_with_parked([(intellij_main, main_frame)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), intellij_main)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), other)
+
+        // Cycle 1: intellij_main restores on Workspace 1 (leaving parked empty).
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert park_table_is_empty(runtime.parked)
+
+        // 50ms later, IntelliJ spawns its modal off-screen while other still holds focus.
+        Backend.TestControl.advance_ms(50)
+        Backend.TestControl.set_frame(delayed_modal, offscreen)
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(delayed_modal))
+
+        // After the 5s TTL expires, an off-screen window of that app is no longer rescued.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RECENT_RESTORE_WINDOW_SECS))
+        Backend.TestControl.set_frame(late_modal, offscreen)
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(late_modal) == .Some(offscreen)
+    }
+}
+
+test "modal_rescue: restore_visible rescues offscreen modal without double writing in same cycle" {
+    provide { Backend.Memory } {
+        let intellij_main = ModalRescueSuite.app_window(2, 20)
+        let intellij_modal = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen_modal_frame = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.jetbrains.intellij",
+            intellij_main,
+            [(intellij_main, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(intellij_modal)
+            s.frontmost = .Some(intellij_main.app)
+            s.frames.insert(intellij_main, test_main_parked_frame(main_frame))
+            s.frames.insert(intellij_modal, offscreen_modal_frame)
+        }
+        let runtime = test_runtime_with_parked([(intellij_main, main_frame)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), intellij_main)
+
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert !park_table_contains(runtime.parked, intellij_main)
+        assert test_outputs().main().frame.contains_center(test_frame_of(intellij_modal))
+        let calls = Backend.TestControl.recorded_calls()
+        assert ModalRescueSuite.count_set_position_for(calls.view_of(), intellij_modal) == 1
+    }
+}
+
+test "modal_rescue: restore_all skips tiny minimized ordered-out and partial windows" {
+    provide { Backend.Memory } {
+        let main_win = ModalRescueSuite.app_window(2, 20)
+        let tiny = ModalRescueSuite.app_window(2, 21)
+        let minimized = ModalRescueSuite.app_window(2, 22)
+        let ordered_out = ModalRescueSuite.app_window(2, 23)
+        let ignored_chrome = ModalRescueSuite.app_window(2, 24)
+        let partial = ModalRescueSuite.app_window(2, 25)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let tiny_frame = test_rect(2999, 2039, 20, 20)
+        let min_frame = test_rect(2999, 2039, 400, 200)
+        let ord_frame = test_rect(2999, 2039, 400, 200)
+        let ign_frame = test_rect(2999, 2039, 400, 200)
+        let partial_frame = test_rect(1900, 100, 400, 300)
+
+        fake_update_state { mut s =>
+            s.frames.insert(main_win, test_main_parked_frame(main_frame))
+            s.frames.insert(tiny, tiny_frame)
+            s.frames.insert(minimized, min_frame)
+            let _ = s.set_aside.insert(minimized)
+            s.frames.insert(ordered_out, ord_frame)
+            let _ = s.ordered_out.insert(ordered_out.window_id)
+            s.frames.insert(ignored_chrome, ign_frame)
+            let _ = s.ignored_offscreen.insert(ignored_chrome)
+            s.frames.insert(partial, partial_frame)
+        }
+
+        let runtime = test_runtime_with_parked([(main_win, main_frame)])
+        runtime.note_outputs(test_outputs())
+        assert runtime.restore_all() == 0
+
+        assert Backend.TestControl.frame_of(tiny) == .Some(tiny_frame)
+        assert Backend.TestControl.frame_of(minimized) == .Some(min_frame)
+        assert Backend.TestControl.frame_of(ordered_out) == .Some(ord_frame)
+        assert Backend.TestControl.frame_of(ignored_chrome) == .Some(ign_frame)
+        assert Backend.TestControl.frame_of(partial) == .Some(partial_frame)
+    }
+}
+
+test "modal_rescue: offscreen modal focus failure falls through to workspace entry window" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let app_main = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let two = spaceman.WorkspaceId.two()
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen_modal_frame = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(app_main, main_frame)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), app_main)
+        test_bind(mut runtime, two, other)
+
+        assert ModalRescueSuite.switch(mut runtime, two, test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            s.frames.insert(modal, offscreen_modal_frame)
+            s.focused = .Some(modal)
+            s.frontmost = .Some(app_main.app)
+            // Modal rejects focus_window -> must fall through to focus_workspace_entry on app_main.
+            s.focus_succeeds = false
+            s.calls = []
+        }
+
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert ModalRescueSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.one())
+        assert test_outputs().main().frame.contains_center(test_frame_of(modal))
+        let calls = Backend.TestControl.recorded_calls()
+        assert ModalRescueSuite.has_focus_for(calls.view_of(), app_main)
+    }
+}
+
+test "modal_rescue: ordered-out option-all window with global title ignore rule does not stall restore_all" {
+    provide { Backend.Memory } {
+        let main_win = ModalRescueSuite.app_window(2, 20)
+        let ordered_out_tab = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen_tab_frame = test_rect(2999, 2039, 900, 700)
+
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\ntitle = \"Picture in Picture\"\naction = \"ignore\"\n",
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(main_win, test_main_parked_frame(main_frame))
+            s.frames.insert(ordered_out_tab, offscreen_tab_frame)
+            let _ = s.ordered_out.insert(ordered_out_tab.window_id)
+            s.rule_probes.insert(
+                ordered_out_tab.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.apple.Safari"
+                    title: .None
+                    resolved: false
+                },
+            )
+        }
+        let runtime = test_runtime_with_parked([(main_win, main_frame)])
+        runtime.replace_config(move config)
+        runtime.note_outputs(test_outputs())
+
+        assert runtime.restore_all() == 0
+        assert Backend.TestControl.frame_of(ordered_out_tab) == .Some(offscreen_tab_frame)
+    }
+}
+
+test "modal_rescue: restore_all refreshes retry window past five seconds until modal recovers" {
+    provide { Backend.Memory } {
+        let main_win = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        fake_update_state { mut s =>
+            s.frames.insert(main_win, test_main_parked_frame(main_frame))
+            s.frames.insert(modal, offscreen)
+            s.refuses_position = .Some(.WidthEquals { width: 420 })
+        }
+        let runtime = test_runtime_with_parked([(main_win, main_frame)])
+        runtime.note_outputs(test_outputs())
+
+        // Pass 1 (t=0s): main_win unparks; modal transiently fails.
+        assert runtime.restore_all() == 1
+        assert park_table_is_empty(runtime.parked)
+
+        // Retries at t=2s, t=4s, t=6s (past 5s RECENT_RESTORE_WINDOW) must NOT drop the app.
+        for _ in 0..3 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(2))
+            assert runtime.restore_all() == 1
+        }
+
+        // At t=8s, app accepts set_position -> modal rescued cleanly.
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        fake_update_state { mut s =>
+            s.refuses_position = .None
+        }
+        assert runtime.restore_all() == 0
+        assert test_outputs().main().frame.contains_center(test_frame_of(modal))
+    }
+}
+
+test "modal_rescue: reparking app prunes recently_restored_apps so cycle does not yank unfocused window" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let app_main = ModalRescueSuite.app_window(2, 20)
+        let app_offscreen = ModalRescueSuite.app_window(2, 21)
+        let two = spaceman.WorkspaceId.two()
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.App",
+            app_main,
+            [(app_main, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .None
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(app_main, test_main_parked_frame(main_frame))
+        }
+        let runtime = test_runtime_with_parked([(app_main, main_frame)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), app_main)
+        test_bind(mut runtime, two, other)
+
+        // Cycle 1 restores app_main on Workspace 1 (recording recently_restored_apps).
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.recently_restored_apps.contains(app_main.app)
+
+        // Switch to Workspace 2 (re-parks app_main): must prune recently_restored_apps.
+        assert ModalRescueSuite.switch(mut runtime, two, test_outputs()) is .Ok(_)
+        assert !runtime.recently_restored_apps.contains(app_main.app)
+
+        // Unfocused off-screen window of the re-parked app must NOT be yanked onto Workspace 2.
+        Backend.TestControl.set_frame(app_offscreen, offscreen)
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(app_offscreen) == .Some(offscreen)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// modal_rescue_rollbacks.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: switch layout blocked and parks stopped rollbacks rescue blocking modals" {
+    let other = test_window(10)
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: layout.blocked rollback on direct switch rescues blocking unfocused modal.
+    provide { Backend.Memory } {
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        fake_update_state { mut s =>
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(parent, main_frame)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), parent)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), other)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            s.frames.insert(modal, offscreen)
+            // Restore succeeds (width 900), but layout_workspace apply_managed fails.
+            s.managed_outcome = .Some(.Unavailable)
+        }
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.one(), test_outputs()) is .Err(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(modal))
+    }
+
+    // Case B: parks.stopped rollback during switch_for_offscreen_modal rescues focused modal.
+    provide { Backend.Memory } {
+        let parent_b = ModalRescueSuite.app_window(3, 30)
+        let modal_b = ModalRescueSuite.app_window(3, 31)
+        let stuck_out = ModalRescueSuite.app_window(4, 40)
+        let stuck_frame = test_rect(20, 20, 500, 500)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            stuck_out,
+            [(stuck_out, stuck_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(stuck_out)
+            s.frontmost = .Some(stuck_out.app)
+            s.frames.insert(stuck_out, stuck_frame)
+            s.frames.insert(parent_b, main_frame)
+        }
+        let rt_b = test_runtime()
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), parent_b)
+        test_bind(mut rt_b, spaceman.WorkspaceId.two(), stuck_out)
+        assert ModalRescueSuite.switch(mut rt_b, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        let main_bounds = test_outputs().main().frame
+        fake_update_state { mut s =>
+            s.frames.insert(modal_b, offscreen)
+            s.focused = .Some(modal_b)
+            s.frontmost = .Some(parent_b.app)
+            // Outgoing window refuses off-screen park while on-screen restore/rescue succeed.
+            s.refuses_position = .Some(.CenterOutside { bounds: main_bounds })
+        }
+        let .Err(error) = ModalRescueSuite.cycle(mut rt_b, test_outputs()) else {
+            assert false
+            return
+        }
+        assert error.contains("could not be parked")
+        assert main_bounds.contains_center(test_frame_of(modal_b))
+    }
+}
+
+test "modal_rescue: move workspace phase 1 rollback and restored moved floating rescue modals" {
+    let outputs = test_outputs()
+    let main_rect = outputs.main().frame
+    let secondary_rect = ModalRescueSuite.secondary_frame(outputs)
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: Phase 1 restore_window Unavailable on source_replacement rescues blocking modal
+    // onto source_output (Main) even though move_workspace_to_display rolls back.
+    provide { Backend.Memory } {
+        let ws1_win = ModalRescueSuite.app_window(2, 20)
+        let repl_parent = ModalRescueSuite.app_window(3, 30)
+        let repl_modal = ModalRescueSuite.app_window(3, 31)
+        fake_update_state { mut s =>
+            s.frames.insert(ws1_win, test_frame(50))
+            s.frames.insert(repl_parent, test_main_parked_frame(main_frame))
+            s.frames.insert(repl_modal, offscreen)
+            s.refuses_position = .Some(.WidthEquals { width: 900 })
+        }
+        let rt = test_runtime_with_parked([(repl_parent, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), ws1_win)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), repl_parent)
+        let moved = try move_workspace_to_display(mut rt, .Next, test_outputs())
+        assert moved is .Err(_)
+        assert main_rect.contains_center(test_frame_of(repl_modal))
+    }
+
+    // Case B: Parked float on moved_ws gets unparked in Phase 4 -> rescues its off-screen modal
+    // onto target_output (Secondary).
+    provide { Backend.Memory } {
+        let moved_tile = ModalRescueSuite.app_window(4, 40)
+        let parked_float = ModalRescueSuite.app_window(5, 50)
+        let float_modal = ModalRescueSuite.app_window(5, 51)
+        let float_frame = test_rect(80, 40, 500, 400)
+        fake_update_state { mut s =>
+            s.frames.insert(moved_tile, test_frame(50))
+            s.frames.insert(parked_float, test_main_parked_frame(float_frame))
+            s.frames.insert(float_modal, offscreen)
+        }
+        let rt_b = test_runtime_with_parked([(parked_float, float_frame)])
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), moved_tile)
+        rt_b.workspaces.float(parked_float, spaceman.WorkspaceId.one(), .Manual)
+        let moved = try move_workspace_to_display(mut rt_b, .Next, test_outputs())
+        assert moved is .Ok(_)
+        assert secondary_rect.contains_center(test_frame_of(float_modal))
+    }
+}
+
+test "modal_rescue: failed park rollback and gone or set-aside incoming do not pollute or yank modals" {
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: failed park_inactive rollback must NOT add app to recently_restored_apps.
+    provide { Backend.Memory } {
+        let app_inact = ModalRescueSuite.app_window(2, 20)
+        let other = test_window(10)
+        let main_bounds = test_outputs().main().frame
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(app_inact, main_frame)
+            s.refuses_position = .Some(.CenterOutside { bounds: main_bounds })
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), app_inact)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), other)
+        rt.workspaces.switch_on(
+            "main-id",
+            spaceman.WorkspaceId.two(),
+            .Some(spaceman.WorkspaceId.one()),
+        )
+        let .Ok(status) = ModalRescueSuite.cycle(mut rt, test_outputs()) else {
+            assert false
+            return
+        }
+        assert status.failed > 0
+        assert !park_table_contains(rt.parked, app_inact)
+        assert !rt.recently_restored_apps.contains(app_inact.app)
+    }
+
+    // Case B: Gone incoming window on switch must NOT yank modal of sibling parked on ws 3.
+    provide { Backend.Memory } {
+        let gone_ws1 = ModalRescueSuite.app_window(3, 30)
+        let parked_ws3 = ModalRescueSuite.app_window(3, 31)
+        let modal_ws3 = ModalRescueSuite.app_window(3, 32)
+        let other_ws2 = test_window(11)
+        fake_update_state { mut s =>
+            s.frames.insert(other_ws2, test_frame(50))
+            s.frames.insert(gone_ws1, main_frame)
+            s.frames.insert(parked_ws3, main_frame)
+        }
+        let rt_b = test_runtime()
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), gone_ws1)
+        test_bind(mut rt_b, test_ws(3), parked_ws3)
+        test_bind(mut rt_b, spaceman.WorkspaceId.two(), other_ws2)
+        assert ModalRescueSuite.switch(mut rt_b, test_ws(3), test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.switch(mut rt_b, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(gone_ws1)
+            s.frames.insert(modal_ws3, offscreen)
+        }
+        assert ModalRescueSuite.switch(mut rt_b, spaceman.WorkspaceId.one(), test_outputs()) is .Ok(_)
+        assert !rt_b.recently_restored_apps.contains(gone_ws1.app)
+        assert Backend.TestControl.frame_of(modal_ws3) == .Some(offscreen)
+    }
+}
+
+test "modal_rescue: unrescued focused modal falls through focus to visible parent" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let dialog = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other,
+            [(other, test_frame(50))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(parent, main_frame)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), parent)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), other)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+
+        // Parent restores cleanly (width 900), while dialog's rescue set_position fails (width 420).
+        fake_update_state { mut s =>
+            s.frames.insert(dialog, offscreen)
+            s.focused = .Some(dialog)
+            s.frontmost = .Some(parent.app)
+            s.refuses_position = .Some(.WidthEquals { width: 420 })
+        }
+
+        let .Ok(status) = ModalRescueSuite.cycle(mut rt, test_outputs()) else {
+            assert false
+            return
+        }
+        assert status.failed == 1
+        assert Backend.TestControl.frame_of(dialog) == .Some(offscreen)
+        assert ModalRescueSuite.focused_window() == .Some(parent)
+    }
+}
+
+test "modal_rescue: blocked layout with gone or healthy sibling does not yank unrelated modal" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let app2_ws1 = ModalRescueSuite.app_window(2, 20)
+        let app2_ws3 = ModalRescueSuite.app_window(2, 21)
+        let app2_modal = ModalRescueSuite.app_window(2, 22)
+        fake_update_state { mut s =>
+            s.frames.insert(other, test_frame(50))
+            s.frames.insert(app2_ws1, main_frame)
+            s.frames.insert(app2_ws3, main_frame)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), app2_ws1)
+        test_bind(mut rt, test_ws(3), app2_ws3)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), other)
+        assert ModalRescueSuite.switch(mut rt, test_ws(3), test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            s.frames.insert(app2_modal, offscreen)
+            // Restore succeeds, then layout_workspace reports Gone (triggers layout.blocked).
+            s.managed_outcome = .Some(.Gone)
+        }
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.one(), test_outputs()) is .Err(_)
+        assert Backend.TestControl.frame_of(app2_modal) == .Some(offscreen)
+    }
+}
+
+test "modal_rescue: set-aside window in restore_visible and blocking rollback does not yank hidden modal" {
+    provide { Backend.Memory } {
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let min_ws1 = ModalRescueSuite.app_window(2, 20)
+        let parked_ws2 = ModalRescueSuite.app_window(2, 21)
+        let modal_ws2 = ModalRescueSuite.app_window(2, 22)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(min_ws1, test_main_parked_frame(main_frame))
+            s.frames.insert(parked_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(modal_ws2, offscreen)
+            let _ = s.set_aside.insert(min_ws1)
+            s.refuses_position = .Some(.WidthEquals { width: 900 })
+        }
+        let rt = test_runtime_with_parked([
+            (min_ws1, main_frame),
+            (parked_ws2, main_frame),
+        ])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), min_ws1)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), parked_ws2)
+
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert !rt.recently_restored_apps.contains(min_ws1.app)
+        assert Backend.TestControl.frame_of(modal_ws2) == .Some(offscreen)
+
+        // Same window passed to rescue_blocking_modals must also be skipped.
+        let outputs = test_outputs()
+        let targets: Vec<spaceman.PhysicalWindowId> = [min_ws1]
+        let excluded: Vec<spaceman.PhysicalWindowId> = []
+        rescue_blocking_modals(
+            mut rt,
+            targets.view_of(),
+            .None,
+            excluded.view_of(),
+            .None,
+            outputs.main().frame,
+            outputs,
+        )
+        assert Backend.TestControl.frame_of(modal_ws2) == .Some(offscreen)
+    }
+}
+
+test "modal_rescue: stale parked recovery runs after modal rescue and centers on parent display once" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_rect = outputs.main().frame
+        let secondary_rect = ModalRescueSuite.secondary_frame(outputs)
+        let displays = outputs.frames()
+        let main_frame = test_rect(50, 20, 900, 700)
+
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let modal_at_secondary_park = spaceman.Rect.parked_frame(
+            secondary_rect,
+            displays.view_of(),
+            test_rect(0, 0, 420, 180),
+        )
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(parent, test_main_parked_frame(main_frame))
+            s.frames.insert(modal, modal_at_secondary_park)
+        }
+        let rt = test_runtime_with_parked([(parent, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), parent)
+
+        let _ = Backend.TestControl.take_calls()
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert main_rect.contains_center(test_frame_of(modal))
+        let calls = Backend.TestControl.recorded_calls()
+        assert ModalRescueSuite.count_set_position_for(calls.view_of(), modal) == 1
+    }
+}
+
+test "modal_rescue: cancelled restore_visible skips stale parked recovery for modal at parking spot" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let secondary_rect = ModalRescueSuite.secondary_frame(outputs)
+        let displays = outputs.frames()
+        let main_frame = test_rect(50, 20, 900, 700)
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let modal_at_secondary_park = spaceman.Rect.parked_frame(
+            secondary_rect,
+            displays.view_of(),
+            test_rect(0, 0, 420, 180),
+        )
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.cancel_on_position = true
+            s.frames.insert(parent, test_main_parked_frame(main_frame))
+            s.frames.insert(modal, modal_at_secondary_park)
+        }
+        let rt = test_runtime_with_parked([(parent, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), parent)
+
+        // Restoring parent triggers cancellation inside restore_visible, so cycle must abort
+        // with Cancelled BEFORE recover_stale_parked_windows can move modal onto Secondary.
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) == .Err(.Cancelled)
+        assert Backend.TestControl.frame_of(modal) == .Some(modal_at_secondary_park)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// departure_modal_guards.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: preserve_rescued_dialog_focus handles already-onscreen valid ignored and set-aside dialogs" {
+    provide { Backend.Memory } {
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let dialog = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let onscreen_dialog = test_rect(200, 200, 420, 180)
+        let empty_rescued = std.BTreeSet.new<u32>()
+        let incoming: Vec<spaceman.PhysicalWindowId> = [parent]
+        let outputs = test_outputs()
+
+        // Case 1: Owned child dialog already carried onto screen by macOS during restore_incoming.
+        fake_update_state { mut s =>
+            s.frames.insert(parent, main_frame)
+            s.frames.insert(dialog, onscreen_dialog)
+        }
+        let rt = test_runtime()
+        let outcome = preserve_rescued_dialog_focus(
+            mut rt,
+            .Some(dialog),
+            empty_rescued,
+            incoming.view_of(),
+            spaceman.WorkspaceId.one(),
+            outputs,
+        )
+        assert outcome == .Some(.Focused { window: dialog })
+
+        // Case 2: Same on-screen dialog matches a title ignore rule -> rejected (returns None).
+        rt.config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle = \"Find\"\naction = \"ignore\"\n",
+        )
+        fake_update_state { mut s =>
+            s.rule_probes.insert(
+                dialog.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.App"
+                    title: .Some("Find")
+                    resolved: true
+                },
+            )
+        }
+        let ignored_outcome = preserve_rescued_dialog_focus(
+            mut rt,
+            .Some(dialog),
+            empty_rescued,
+            incoming.view_of(),
+            spaceman.WorkspaceId.one(),
+            outputs,
+        )
+        assert ignored_outcome.is_none()
+        let probe_calls = fake_inspect_state { s => s.rule_probe_calls.clone() }
+        let probed_dialog = probe_calls.any { id => id == dialog.window_id }
+        assert probed_dialog
+
+        // Case 3a: Minimized / set-aside on-screen dialog -> rejected.
+        rt.config = spaceman.config.Config.default()
+        fake_update_state { mut s =>
+            s.rule_probes = std.BTreeMap.new()
+            let _ = s.set_aside.insert(dialog)
+        }
+        assert preserve_rescued_dialog_focus(
+            mut rt,
+            .Some(dialog),
+            empty_rescued,
+            incoming.view_of(),
+            spaceman.WorkspaceId.one(),
+            outputs,
+        ).is_none()
+
+        // Case 3b: Minimized / set-aside parent -> has_live_parent is false -> rejected.
+        fake_update_state { mut s =>
+            s.set_aside = std.BTreeSet.new()
+            let _ = s.set_aside.insert(parent)
+        }
+        assert preserve_rescued_dialog_focus(
+            mut rt,
+            .Some(dialog),
+            empty_rescued,
+            incoming.view_of(),
+            spaceman.WorkspaceId.one(),
+            outputs,
+        ).is_none()
+    }
+}
+
+test "modal_rescue: switch with same app on both workspaces does not yank departing child dialog" {
+    provide { Backend.Memory } {
+        let win_1 = ModalRescueSuite.app_window(2, 20)
+        let dialog_1 = ModalRescueSuite.app_window(2, 21)
+        let win_2 = ModalRescueSuite.app_window(2, 22)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.App",
+            win_2,
+            [(win_2, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(win_1)
+            s.frontmost = .Some(win_1.app)
+            s.frames.insert(win_1, main_frame)
+            s.frames.insert(dialog_1, test_rect(100, 100, 420, 180))
+            s.frames.insert(win_2, test_main_parked_frame(main_frame))
+        }
+        let rt = test_runtime_with_parked([(win_2, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), win_1)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), win_2)
+
+        // Switch ws 1 -> ws 2: win_2 restores and win_1 parks (dialog_1 moves off-screen with win_1).
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            s.frames.insert(dialog_1, offscreen)
+            s.focused = .Some(win_2)
+        }
+        Backend.TestControl.advance_ms(400)
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(dialog_1) == .Some(offscreen)
+
+        // Switching back to ws 1 unparks win_1, clearing parked_app_dialogs and rescuing dialog_1.
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.one(), test_outputs()) is .Ok(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(dialog_1))
+    }
+}
+
+test "modal_rescue: multi-workspace transient modal rescue failure does not ping-pong between workspaces" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let proj_1 = ModalRescueSuite.app_window(2, 20)
+        let proj_3 = ModalRescueSuite.app_window(2, 21)
+        let dialog = ModalRescueSuite.app_window(2, 22)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen_near_ws1 = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.App",
+            proj_1,
+            [(proj_1, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other)
+            s.frontmost = .Some(other.app)
+            s.frames.insert(other, test_frame(40))
+            s.frames.insert(proj_1, main_frame)
+            s.frames.insert(proj_3, main_frame)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), proj_1)
+        test_bind(mut rt, test_ws(3), proj_3)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), other)
+        assert ModalRescueSuite.switch(mut rt, test_ws(3), test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+
+        fake_update_state { mut s =>
+            s.frames.insert(dialog, offscreen_near_ws1)
+            s.focused = .Some(dialog)
+            s.frontmost = .Some(proj_1.app)
+            s.refuses_position = .Some(.WidthEquals { width: 420 })
+        }
+
+        // Cycle 1: switches ws 2 -> ws 1, unparks proj_1, dialog rescue fails transiently.
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(rt) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(rt.parked, proj_1)
+        assert park_table_contains(rt.parked, proj_3)
+
+        // Cycle 2: dialog becomes responsive while still focused off-screen -> stays on ws 1.
+        fake_update_state { mut s =>
+            s.focused = .Some(dialog)
+            s.refuses_position = .None
+        }
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(rt) == .Some(spaceman.WorkspaceId.one())
+        assert test_outputs().main().frame.contains_center(test_frame_of(dialog))
+    }
+}
+
+test "modal_rescue: single-window park then new sibling and partial gone outgoing batch attribute dialogs" {
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: Single-window app parks win_1 + dialog_1 on ws 1 -> later opens win_2 on ws 2 ->
+    // win_2 parks and restores (ws 2 -> ws 3 -> ws 2) -> must NOT yank win_1's dialog_1.
+    provide { Backend.Memory } {
+        let win_1 = ModalRescueSuite.app_window(2, 20)
+        let dialog_1 = ModalRescueSuite.app_window(2, 21)
+        let win_2 = ModalRescueSuite.app_window(2, 22)
+        let other_ws3 = test_window(10)
+        fake_update_state { mut s =>
+            s.frames.insert(win_1, main_frame)
+            s.frames.insert(dialog_1, test_rect(100, 100, 420, 180))
+            s.frames.insert(other_ws3, test_frame(40))
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), win_1)
+        test_bind(mut rt, test_ws(3), other_ws3)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        Backend.TestControl.set_frame(dialog_1, offscreen)
+        assert rt.parked_app_dialogs.get_cloned(dialog_1.window_id) == .Some(win_1)
+
+        Backend.TestControl.set_frame(win_2, main_frame)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), win_2)
+        assert ModalRescueSuite.switch(mut rt, test_ws(3), test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(dialog_1) == .Some(offscreen)
+    }
+
+    // Case B: Outgoing batch [w1 (Gone), w2 (Applied)] of same app must still bind dialog to w2.
+    provide { Backend.Memory } {
+        let w1_gone = ModalRescueSuite.app_window(3, 30)
+        let w2_live = ModalRescueSuite.app_window(3, 31)
+        let w2_dialog = ModalRescueSuite.app_window(3, 32)
+        fake_update_state { mut s =>
+            // w1_gone is absent from frames -> plan_park returns Gone; w2_live parks cleanly.
+            s.frames.insert(w2_live, main_frame)
+            s.frames.insert(w2_dialog, test_rect(100, 100, 420, 180))
+        }
+        let rt_b = test_runtime()
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), w1_gone)
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), w2_live)
+        assert ModalRescueSuite.switch(mut rt_b, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert rt_b.parked_app_dialogs.get_cloned(w2_dialog.window_id) == .Some(w2_live)
+    }
+}
+
+test "modal_rescue: batched park_inactive and visible sibling preserve closest dialog parent attribution" {
+    let main_frame_left = test_rect(50, 20, 400, 600)
+    let main_frame_right = test_rect(550, 20, 400, 600)
+    let dlg_over_left = test_rect(100, 200, 300, 180)
+
+    // Case A: park_inactive parks win_a (left, ws 2) and win_b (right, ws 3) in one cycle ->
+    // dlg_a stays attributed to closer win_a.
+    provide { Backend.Memory } {
+        let win_a = ModalRescueSuite.app_window(2, 20)
+        let win_b = ModalRescueSuite.app_window(2, 21)
+        let dlg_a = ModalRescueSuite.app_window(2, 22)
+        let other_ws1 = test_window(10)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other_ws1,
+            [(other_ws1, test_frame(40))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other_ws1)
+            s.frontmost = .Some(other_ws1.app)
+            s.frames.insert(other_ws1, test_frame(40))
+            s.frames.insert(win_a, main_frame_left)
+            s.frames.insert(win_b, main_frame_right)
+            s.frames.insert(dlg_a, dlg_over_left)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), other_ws1)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), win_a)
+        test_bind(mut rt, test_ws(3), win_b)
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert rt.parked_app_dialogs.get_cloned(dlg_a.window_id) == .Some(win_a)
+    }
+
+    // Case B: win_left stays visible on ws 1; moving win_right to inactive ws 2 must NOT steal
+    // dlg_left from strictly closer visible win_left.
+    provide { Backend.Memory } {
+        let win_left = ModalRescueSuite.app_window(3, 30)
+        let win_right = ModalRescueSuite.app_window(3, 31)
+        let dlg_left = ModalRescueSuite.app_window(3, 32)
+        fake_update_state { mut s =>
+            s.frames.insert(win_left, main_frame_left)
+            s.frames.insert(win_right, main_frame_right)
+            s.frames.insert(dlg_left, dlg_over_left)
+        }
+        let rt_b = test_runtime()
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), win_left)
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), win_right)
+        let moved = try move_window(mut rt_b, win_right, spaceman.WorkspaceId.two(), test_outputs())
+        assert moved is .Ok(_)
+        assert rt_b.parked_app_dialogs.get_cloned(dlg_left.window_id) == .None
+    }
+}
+
+test "modal_rescue: pinned float cross-display dragged resolves actual display in modal helpers" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_rect = outputs.main().frame
+        let sec_rect = ModalRescueSuite.secondary_frame(outputs)
+        let main_frame = test_rect(50, 20, 600, 500)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let pinned_dragged = ModalRescueSuite.app_window(2, 20)
+        let sib_ws3 = ModalRescueSuite.app_window(2, 21)
+        let modal = ModalRescueSuite.app_window(2, 22)
+        let dragged_on_sec = test_rect(1150, 80, 500, 400)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.focused = .Some(modal)
+            s.frontmost = .Some(pinned_dragged.app)
+            s.frames.insert(pinned_dragged, dragged_on_sec)
+            s.frames.insert(sib_ws3, test_main_parked_frame(main_frame))
+            s.frames.insert(modal, offscreen)
+        }
+        let rt = test_runtime_with_parked([(sib_ws3, main_frame)])
+        rt.workspaces.float(pinned_dragged, spaceman.WorkspaceId.two(), .Manual)
+        let _ = rt.workspaces.pin(pinned_dragged)
+        test_bind(mut rt, test_ws(3), sib_ws3)
+        note_restored_app(mut rt, pinned_dragged.app, sec_rect)
+
+        let visible = visible_workspaces(rt, outputs)
+        let snap = Backend.window_server_frames()
+        let snap_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = match snap {
+            .Some(frames) => .Some(frames)
+            .None => .None
+        }
+        assert workspace_for_offscreen_modal(
+            mut rt,
+            modal,
+            offscreen,
+            visible.view_of(),
+            snap_view,
+            outputs,
+        ) == .Some(test_ws(6))
+        assert has_visible_unhidden_window_of_app_on_display(
+            mut rt,
+            pinned_dragged.app,
+            .None,
+            sec_rect,
+            outputs,
+        )
+        assert !has_visible_unhidden_window_of_app_on_display(
+            mut rt,
+            pinned_dragged.app,
+            .None,
+            main_rect,
+            outputs,
+        )
+        // clear_recently_restored_if_hidden keeps Secondary (not home Main).
+        clear_recently_restored_if_hidden(mut rt, pinned_dragged.app, outputs)
+        assert ModalRescueSuite.recent_display(rt, pinned_dragged.app) == .Some(sec_rect)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// modal_rescue_edge_cases.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: rescue_focused_modal attempts once per cycle and refreshes ttl past five seconds" {
+    provide { Backend.Memory } {
+        let app_main = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.jetbrains.intellij",
+            app_main,
+            [(app_main, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(modal)
+            s.frontmost = .Some(app_main.app)
+            s.frames.insert(app_main, main_frame)
+            s.frames.insert(modal, offscreen)
+            s.refuses_position = .Some(.WidthEquals { width: 420 })
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), app_main)
+        note_restored_app(mut runtime, app_main.app, test_outputs().main().frame)
+
+        // Run 3 failing cycles spaced 2s apart (6s total > 5s RECENT_RESTORE_WINDOW).
+        for _ in 0..3 {
+            let _ = Backend.TestControl.take_calls()
+            let .Ok(status) = ModalRescueSuite.cycle(mut runtime, test_outputs()) else {
+                assert false
+                return
+            }
+            assert status.failed == 1
+            let calls = Backend.TestControl.recorded_calls()
+            assert ModalRescueSuite.count_set_position_for(calls.view_of(), modal) == 1
+            Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        }
+
+        // At t=6s, modal becomes responsive -> TTL was refreshed so it rescues cleanly.
+        fake_update_state { mut s =>
+            s.refuses_position = .None
+        }
+        let .Ok(final_status) = ModalRescueSuite.cycle(mut runtime, test_outputs()) else {
+            assert false
+            return
+        }
+        assert final_status.failed == 0
+        assert test_outputs().main().frame.contains_center(test_frame_of(modal))
+    }
+}
+
+test "modal_rescue: nearest_parked_workspace skips pinned and unmanaged scope windows including fallback" {
+    provide { Backend.Memory } {
+        let pinned_win = ModalRescueSuite.app_window(2, 20)
+        let secondary_win = ModalRescueSuite.app_window(2, 21)
+        let modal = ModalRescueSuite.app_window(2, 22)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        fake_update_state { mut s =>
+            s.frames.insert(pinned_win, test_main_parked_frame(test_frame(50)))
+            s.frames.insert(secondary_win, test_rect(2999, 2039, 800, 600))
+            s.frames.insert(modal, offscreen)
+        }
+        let runtime = test_runtime_with_parked([
+            (pinned_win, test_frame(50)),
+            (secondary_win, test_rect(1100, 50, 800, 600)),
+        ])
+        // Scope manages Main ONLY (Secondary / Workspace 6 is outside scope).
+        runtime.scope = .Main
+        runtime.workspaces.float(pinned_win, spaceman.WorkspaceId.one(), .Automatic)
+        runtime.workspaces.set_rule_pinned(pinned_win, .Pinned)
+        test_bind(mut runtime, test_ws(6), secondary_win)
+
+        let snapshot = Backend.window_server_frames()
+        let snap_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = match snapshot {
+            .Some(frames) => .Some(frames)
+            .None => .None
+        }
+        assert nearest_parked_workspace_for_modal(runtime, pinned_win.app, offscreen, snap_view) == .None
+
+        // Even when secondary_win is unparked (fallback path via workspace_for_live_app),
+        // unmanaged scope must still return None.
+        let _ = park_table_remove(mut runtime.parked, secondary_win)
+        let _ = park_table_remove(mut runtime.parked, pinned_win)
+        assert nearest_parked_workspace_for_modal(runtime, pinned_win.app, offscreen, snap_view) == .None
+    }
+}
+
+test "modal_rescue: partial repark retargets display and inactive minimized float does not block pruning" {
+    provide { Backend.Memory } {
+        let app_ws1 = ModalRescueSuite.app_window(2, 20)
+        let app_ws6 = ModalRescueSuite.app_window(2, 21)
+        let app_hidden_min = ModalRescueSuite.app_window(2, 22)
+        let other_ws7 = test_window(30)
+        let other_ws2 = test_window(31)
+
+        fake_update_state { mut s =>
+            s.frames.insert(app_ws1, test_frame(50))
+            s.frames.insert(app_ws6, test_rect(1050, 20, 400, 300))
+            s.frames.insert(app_hidden_min, test_frame(80))
+            let _ = s.set_aside.insert(app_hidden_min)
+            s.frames.insert(other_ws7, test_rect(1100, 40, 400, 300))
+            s.frames.insert(other_ws2, test_frame(90))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), app_ws1)
+        test_bind(mut runtime, test_ws(6), app_ws6)
+        // Minimized unparked float sitting on inactive Workspace 3.
+        runtime.workspaces.float(app_hidden_min, test_ws(3), .Manual)
+        let seven = test_ws(7)
+        test_bind(mut runtime, seven, other_ws7)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), other_ws2)
+
+        let outputs = test_outputs()
+        let secondary_rect = ModalRescueSuite.secondary_frame(outputs)
+        let main_rect = outputs.main().frame
+        note_restored_app(mut runtime, app_ws1.app, secondary_rect)
+
+        // Switch Secondary to ws 7 (parks app_ws6): app_ws1 stays visible on Main -> retarget.
+        assert ModalRescueSuite.switch(mut runtime, seven, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.recent_display(runtime, app_ws1.app) == .Some(main_rect)
+
+        // Switch Main to ws 2 (parks app_ws1): only minimized float on inactive ws 3 remains.
+        assert ModalRescueSuite.switch(mut runtime, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert !runtime.recently_restored_apps.contains(app_ws1.app)
+    }
+}
+
+test "modal_rescue: recover_unowned_parked and modal-blocked visible parent still rescue offscreen modal" {
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: recover_unowned_parked unparks orphan at top of run_cycle -> modal rescued.
+    provide { Backend.Memory } {
+        let orphan = ModalRescueSuite.app_window(2, 20)
+        let orphan_modal = ModalRescueSuite.app_window(2, 21)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, test_main_parked_frame(main_frame))
+            s.frames.insert(orphan_modal, offscreen)
+        }
+        let runtime = test_runtime_with_parked([(orphan, main_frame)])
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert !park_table_contains(runtime.parked, orphan)
+        assert test_outputs().main().frame.contains_center(test_frame_of(orphan_modal))
+    }
+
+    // Case B: visible parked parent fails restore with Unavailable (blocked by unfocused modal) ->
+    // restore_visible must still rescue the modal in the same cycle.
+    provide { Backend.Memory } {
+        let parent = ModalRescueSuite.app_window(3, 30)
+        let blocking_modal = ModalRescueSuite.app_window(3, 31)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(parent, test_main_parked_frame(main_frame))
+            s.frames.insert(blocking_modal, offscreen)
+            // Parent (width 900) refuses position while modal (width 420) accepts it.
+            s.refuses_position = .Some(.WidthEquals { width: 900 })
+        }
+        let runtime2 = test_runtime_with_parked([(parent, main_frame)])
+        test_bind(mut runtime2, spaceman.WorkspaceId.one(), parent)
+        assert ModalRescueSuite.cycle(mut runtime2, test_outputs()) is .Ok(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(blocking_modal))
+    }
+}
+
+test "modal_rescue: async restoring window keeps recently_restored alive when inactive sibling parks" {
+    provide { Backend.Memory } {
+        let win_vis = ModalRescueSuite.app_window(2, 20)
+        let win_inact = ModalRescueSuite.app_window(2, 21)
+        let delayed_modal = ModalRescueSuite.app_window(2, 22)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(win_vis, test_main_parked_frame(main_frame))
+            s.frames.insert(win_inact, test_frame(60))
+        }
+        let runtime = test_runtime_with_parked([(win_vis, main_frame)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win_vis)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), win_inact)
+        let now = Backend.now()
+        note_restored_app(mut runtime, win_vis.app, test_outputs().main().frame)
+        park_table_restore_written(mut runtime.parked, win_vis, now)
+        assert park_table_is_restoring(runtime.parked, win_vis)
+
+        // Cycle 1: park_inactive parks win_inact on inactive ws 2 -> must NOT prune win_vis.app.
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert park_table_contains(runtime.parked, win_inact)
+        assert runtime.recently_restored_apps.contains(win_vis.app)
+
+        // 50ms later, delayed unfocused modal spawns off-screen -> Cycle 2 rescues it cleanly.
+        Backend.TestControl.advance_ms(50)
+        Backend.TestControl.set_frame(delayed_modal, offscreen)
+        assert ModalRescueSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(delayed_modal))
+    }
+}
+
+test "modal_rescue: cross-space inaccessible restoring window does not keep recently_restored alive" {
+    provide { Backend.Memory } {
+        let win_main = ModalRescueSuite.app_window(2, 20)
+        let win_cross_space = ModalRescueSuite.app_window(2, 21)
+        let other = test_window(10)
+        let cross_frame = test_rect(1050, 20, 600, 400)
+
+        fake_update_state { mut s =>
+            s.frames.insert(win_main, test_frame(50))
+            s.frames.insert(win_cross_space, test_main_parked_frame(cross_frame))
+            s.frames.insert(other, test_frame(90))
+        }
+        let runtime = test_runtime_with_parked([(win_cross_space, cross_frame)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win_main)
+        test_bind(mut runtime, test_ws(6), win_cross_space)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), other)
+        let now = Backend.now()
+        park_table_restore_written(mut runtime.parked, win_cross_space, now)
+        runtime.inaccessible_since.insert(win_cross_space, now)
+        note_restored_app(mut runtime, win_main.app, test_outputs().main().frame)
+
+        // Switching ws 1 -> ws 2 parks win_main; win_cross_space on ws 6 is Restoring BUT in
+        // inaccessible_since (another Space), so recently_restored_apps must be pruned.
+        assert ModalRescueSuite.switch(mut runtime, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert !runtime.recently_restored_apps.contains(win_main.app)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pinned_modal_rescue.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: closed unretired recently restored window does not strand parked shutdown sibling" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_rect = outputs.main().frame
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let project_a = ModalRescueSuite.app_window(2, 20)
+        let project_b = ModalRescueSuite.app_window(2, 21)
+        let confirm_modal = ModalRescueSuite.app_window(2, 22)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.focused = .Some(confirm_modal)
+            s.frontmost = .Some(project_a.app)
+            s.frames.insert(project_a, test_main_parked_frame(main_frame))
+            // project_b is intentionally absent from frames (just closed on Cmd+Q).
+            s.frames.insert(confirm_modal, offscreen)
+        }
+        let rt = test_runtime_with_parked([(project_a, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), project_a)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), project_b)
+        rt.workspaces.switch_on(
+            "main-id",
+            spaceman.WorkspaceId.two(),
+            .Some(spaceman.WorkspaceId.one()),
+        )
+        note_restored_app(mut rt, project_a.app, main_rect)
+
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(rt) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(rt.parked, project_a)
+        assert main_rect.contains_center(test_frame_of(confirm_modal))
+    }
+}
+
+test "modal_rescue: hung app with many offscreen candidates is probed at most once per rescue pass" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_rect = outputs.main().frame
+        let offscreen = test_rect(2999, 2039, 420, 180)
+        let app = ModalRescueSuite.app_window(2, 20).app
+        let window_ids: [u32; 5] = [20u32, 21u32, 22u32, 23u32, 24u32]
+
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(app)
+            for wid in [20u32, 21u32, 22u32, 23u32, 24u32] {
+                s.frames.insert(ModalRescueSuite.app_window(2, wid), offscreen)
+            }
+        }
+        let rt = test_runtime()
+        let rescue_apps = std.BTreeMap.new<spaceman.AppInstanceId, spaceman.Rect>()
+        rescue_apps.insert(app, main_rect)
+        let already_rescued = std.BTreeSet.new<u32>()
+
+        let failed = rescue_offscreen_app_windows(mut rt, rescue_apps, outputs, mut already_rescued)
+        let probes = fake_inspect_state { s => s.rescuable_probes }
+        assert probes == 1
+        assert failed == 1
+        for wid in window_ids {
+            assert already_rescued.contains(wid)
+        }
+    }
+}
+
+test "modal_rescue: rollback switch does not attribute active workspace dialog to rolled-back window" {
+    provide { Backend.Memory } {
+        let main_frame_right = test_rect(550, 20, 400, 600)
+        let centered_frame = test_rect(250, 150, 500, 400)
+        let centered_dialog = test_rect(350, 260, 300, 180)
+
+        let active_right = ModalRescueSuite.app_window(2, 20)
+        let dlg_center = ModalRescueSuite.app_window(2, 21)
+        let rolled_back_ws2 = ModalRescueSuite.app_window(2, 22)
+        let blocker_ws1 = ModalRescueSuite.app_window(9, 90)
+        fake_update_state { mut s =>
+            s.frames.insert(active_right, main_frame_right)
+            s.frames.insert(dlg_center, centered_dialog)
+            s.frames.insert(rolled_back_ws2, test_main_parked_frame(centered_frame))
+            s.frames.insert(blocker_ws1, test_rect(50, 20, 300, 300))
+            s.refuses_position = .Some(.WidthEquals { width: 300 })
+        }
+        let rt = test_runtime_with_parked([(rolled_back_ws2, centered_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.one(), active_right)
+        test_bind(mut rt, spaceman.WorkspaceId.one(), blocker_ws1)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), rolled_back_ws2)
+
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Err(_)
+        assert rt.parked_app_dialogs.get_cloned(dlg_center.window_id) == .None
+    }
+}
+
+test "modal_rescue: closed unretired window of unanswering app uses window server liveness without ax misclassification" {
+    let outputs = test_outputs()
+    let main_rect = outputs.main().frame
+    let sec_rect = ModalRescueSuite.secondary_frame(outputs)
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+
+    // Case A: sole window closed in WindowServer while app is momentarily unanswering ->
+    // keep recently_restored_apps[app].
+    provide { Backend.Memory } {
+        let sole = ModalRescueSuite.app_window(2, 20)
+        let exit_modal = ModalRescueSuite.app_window(2, 21)
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(sole.app)
+            s.frames.insert(exit_modal, offscreen)
+        }
+        let rt_a = test_runtime()
+        test_bind(mut rt_a, spaceman.WorkspaceId.two(), sole)
+        note_restored_app(mut rt_a, sole.app, main_rect)
+        reconcile_recently_restored_for_outputs(mut rt_a, outputs)
+        assert rt_a.recently_restored_apps.contains(sole.app)
+    }
+
+    // Case B: clean window on Secondary closed in WindowServer while dirty sibling remains parked
+    // on Main and app is momentarily unanswering -> prune recently_restored_apps[app].
+    provide { Backend.Memory } {
+        let clean_sec = ModalRescueSuite.app_window(3, 30)
+        let dirty_main = ModalRescueSuite.app_window(3, 31)
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(clean_sec.app)
+            s.frames.insert(dirty_main, test_main_parked_frame(main_frame))
+        }
+        let rt_b = test_runtime_with_parked([(dirty_main, main_frame)])
+        test_bind(mut rt_b, test_ws(6), clean_sec)
+        test_bind(mut rt_b, spaceman.WorkspaceId.two(), dirty_main)
+        note_restored_app(mut rt_b, clean_sec.app, sec_rect)
+        reconcile_recently_restored_for_outputs(mut rt_b, outputs)
+        assert !rt_b.recently_restored_apps.contains(clean_sec.app)
+    }
+}
+
+test "modal_rescue: stale parked recovery skips departing layer-0 child dialogs at parking corner" {
+    let main_frame = test_rect(50, 20, 900, 700)
+    let dialog_size = test_rect(100, 100, 420, 180)
+    let parked_dialog_at_corner = test_main_parked_frame(dialog_size)
+
+    // Case A (parked_app_dialogs): parent on ws 1 owns layer-0 child dialog landing right at
+    // main_parked_frame(dialog_size) when switching 1 -> 2.
+    provide { Backend.Memory } {
+        let parent = ModalRescueSuite.app_window(2, 20)
+        let dlg = ModalRescueSuite.app_window(2, 21)
+        let other_ws2 = test_window(10)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Other",
+            other_ws2,
+            [(other_ws2, test_frame(40))],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(other_ws2)
+            s.frontmost = .Some(other_ws2.app)
+            s.frames.insert(parent, main_frame)
+            s.frames.insert(dlg, dialog_size)
+            s.frames.insert(other_ws2, test_frame(40))
+        }
+        let rt_a = test_runtime()
+        test_bind(mut rt_a, spaceman.WorkspaceId.one(), parent)
+        test_bind(mut rt_a, spaceman.WorkspaceId.two(), other_ws2)
+        assert ModalRescueSuite.switch(mut rt_a, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert rt_a.parked_app_dialogs.get_cloned(dlg.window_id) == .Some(parent)
+        Backend.TestControl.set_frame(dlg, parked_dialog_at_corner)
+        assert ModalRescueSuite.cycle(mut rt_a, test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(dlg) == .Some(parked_dialog_at_corner)
+    }
+
+    // Case B (DepartureGuard): focused departing child dialog at parking corner is skipped
+    // without poisoning unmovable_stale.ignored.
+    provide { Backend.Memory } {
+        let guarded_dlg = ModalRescueSuite.app_window(3, 31)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.focused = .Some(guarded_dlg)
+            s.frontmost = .Some(guarded_dlg.app)
+            s.frames.insert(guarded_dlg, parked_dialog_at_corner)
+        }
+        let rt_b = test_runtime()
+        guard_departure(mut rt_b, .Some(guarded_dlg), .Some(guarded_dlg.app))
+        assert ModalRescueSuite.cycle(mut rt_b, test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(guarded_dlg) == .Some(parked_dialog_at_corner)
+
+        // Once focus moves away (clearing DepartureGuard), the next cycle recovers it onto Main.
+        let other_b = test_window(99)
+        fake_update_state { mut s =>
+            s.frames.insert(other_b, test_frame(40))
+            s.focused = .Some(other_b)
+            s.frontmost = .Some(other_b.app)
+        }
+        assert ModalRescueSuite.cycle(mut rt_b, test_outputs()) is .Ok(_)
+        assert test_outputs().main().frame.contains_center(test_frame_of(guarded_dlg))
+    }
+}
+
+test "modal_rescue: unowned orphan in parked table preserves recently_restored_apps across cycle" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_rect = outputs.main().frame
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let orphan = ModalRescueSuite.app_window(2, 20)
+        let modal = ModalRescueSuite.app_window(2, 21)
+        let parked_orphan = test_main_parked_frame(main_frame)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, parked_orphan)
+            s.server_frames.insert(orphan, parked_orphan)
+            s.frozen_server_frames = true
+            s.frames.insert(modal, offscreen)
+        }
+        let rt = test_runtime_with_parked([(orphan, main_frame)])
+        let now = Backend.now()
+        park_table_restore_written(mut rt.parked, orphan, now)
+        note_restored_app(mut rt, orphan.app, main_rect)
+
+        reconcile_recently_restored_for_outputs(mut rt, outputs)
+        assert rt.recently_restored_apps.contains(orphan.app)
+
+        // Same for an unowned cross-Space inaccessible_since entry still present in WindowServer.
+        rt.inaccessible_since.insert(orphan, now)
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert rt.recently_restored_apps.contains(orphan.app)
+        assert main_rect.contains_center(test_frame_of(modal))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// exempt_modal_rescue.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "modal_rescue: switch rollback preserves incoming parked_app_dialogs and ignores revealed incoming dialogs" {
+    let main_frame = test_rect(50, 20, 900, 700)
+    let offscreen = test_rect(2999, 2039, 420, 180)
+    let on_screen_dlg = test_rect(200, 200, 420, 180)
+
+    // Case A: rollback preserves incoming parked_app_dialogs.
+    provide { Backend.Memory } {
+        let blocker_ws1 = ModalRescueSuite.app_window(9, 90)
+        let incoming_ws2 = ModalRescueSuite.app_window(2, 20)
+        let dlg_ws2 = ModalRescueSuite.app_window(2, 21)
+        fake_update_state { mut s =>
+            s.frames.insert(blocker_ws1, test_rect(50, 20, 300, 300))
+            s.frames.insert(incoming_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(dlg_ws2, offscreen)
+            let _ = s.refuses_parking.insert(blocker_ws1)
+        }
+        let rt_a = test_runtime_with_parked([(incoming_ws2, main_frame)])
+        test_bind(mut rt_a, spaceman.WorkspaceId.one(), blocker_ws1)
+        test_bind(mut rt_a, spaceman.WorkspaceId.two(), incoming_ws2)
+        rt_a.parked_app_dialogs.insert(dlg_ws2.window_id, incoming_ws2)
+
+        assert ModalRescueSuite.switch(mut rt_a, spaceman.WorkspaceId.two(), test_outputs()) is .Err(_)
+        assert rt_a.parked_app_dialogs.get_cloned(dlg_ws2.window_id) == .Some(incoming_ws2)
+    }
+
+    // Case B: incoming dialog carried on-screen during reveal is NOT attributed to outgoing.
+    provide { Backend.Memory } {
+        let out_ws1 = ModalRescueSuite.app_window(3, 30)
+        let in_ws2 = ModalRescueSuite.app_window(3, 31)
+        let in_dlg = ModalRescueSuite.app_window(3, 32)
+        fake_update_state { mut s =>
+            s.frames.insert(out_ws1, main_frame)
+            s.frames.insert(in_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(in_dlg, offscreen)
+            s.coupled_position.insert(in_ws2, (in_dlg, on_screen_dlg))
+        }
+        let rt_b = test_runtime_with_parked([(in_ws2, main_frame)])
+        test_bind(mut rt_b, spaceman.WorkspaceId.one(), out_ws1)
+        test_bind(mut rt_b, spaceman.WorkspaceId.two(), in_ws2)
+        rt_b.parked_app_dialogs.insert(in_dlg.window_id, in_ws2)
+
+        assert ModalRescueSuite.switch(mut rt_b, spaceman.WorkspaceId.two(), test_outputs()) is .Ok(_)
+        assert rt_b.parked_app_dialogs.get_cloned(in_dlg.window_id) == .None
+    }
+}
+
+test "modal_rescue: parking-exempt window never triggers focus follow or nearest parked switch" {
+    provide { Backend.Memory } {
+        let main_frame = test_rect(50, 20, 400, 600)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let exempt_win = ModalRescueSuite.app_window(5, 50)
+        let other_ws1 = test_window(15)
+        let modal = ModalRescueSuite.app_window(5, 51)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.ExemptFollow",
+            exempt_win,
+            [(exempt_win, main_frame)],
+        )))
+        fake_update_state { mut s =>
+            s.focused = .Some(exempt_win)
+            s.frontmost = .Some(exempt_win.app)
+            s.frames.insert(exempt_win, main_frame)
+            s.frames.insert(other_ws1, test_frame(40))
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), exempt_win)
+        test_bind(mut rt, spaceman.WorkspaceId.one(), other_ws1)
+        ModalRescueSuite.mark_exempt(mut rt, exempt_win)
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        fake_update_state { mut s =>
+            s.focused = .Some(exempt_win)
+            s.frontmost = .Some(exempt_win.app)
+        }
+        let moved = try move_app(
+            mut rt,
+            "com.example.ExemptFollow",
+            spaceman.WorkspaceId.two(),
+            test_outputs(),
+        )
+        assert moved is .Ok(_)
+        assert ModalRescueSuite.focused_window() == .Some(exempt_win)
+
+        // Next cycle with direct focus on exempt_win (owned by inactive ws 2) must stay on ws 1.
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(rt) == .Some(spaceman.WorkspaceId.one())
+
+        // Next cycle with focused = None, frontmost = Some(exempt_win.app) must also stay on ws 1.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .Some(exempt_win.app)
+        }
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert ModalRescueSuite.main_workspace(rt) == .Some(spaceman.WorkspaceId.one())
+
+        // nearest_parked_workspace_for_modal must return None when sole live window is exempt.
+        Backend.TestControl.set_frame(modal, offscreen)
+        let snap = Backend.window_server_frames()
+        let snap_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = match snap {
+            .Some(frames) => .Some(frames)
+            .None => .None
+        }
+        assert nearest_parked_workspace_for_modal(rt, exempt_win.app, offscreen, snap_view) == .None
+    }
+}
+
+test "modal_rescue: move workspace phase 3 rollback preserves displaced recently_restored_apps" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let sec_rect = ModalRescueSuite.secondary_frame(outputs)
+        let main_frame = test_rect(50, 20, 900, 700)
+        let sec_frame = test_rect(1050, 20, 700, 500)
+
+        let moved_w = ModalRescueSuite.app_window(1, 10)
+        let disp_solo = ModalRescueSuite.app_window(2, 20)
+        let disp_multi = ModalRescueSuite.app_window(3, 30)
+        let sib_main = ModalRescueSuite.app_window(3, 31)
+        let blocker = ModalRescueSuite.app_window(9, 90)
+        fake_update_state { mut s =>
+            s.focused = .Some(moved_w)
+            s.frontmost = .Some(moved_w.app)
+            s.frames.insert(moved_w, main_frame)
+            s.frames.insert(sib_main, main_frame)
+            s.frames.insert(disp_solo, sec_frame)
+            s.frames.insert(disp_multi, sec_frame)
+            s.frames.insert(blocker, sec_frame)
+            let _ = s.refuses_parking.insert(blocker)
+        }
+        let rt = test_runtime()
+        test_bind(mut rt, spaceman.WorkspaceId.one(), moved_w)
+        test_bind(mut rt, spaceman.WorkspaceId.one(), sib_main)
+        test_bind(mut rt, test_ws(6), disp_solo)
+        test_bind(mut rt, test_ws(6), disp_multi)
+        test_bind(mut rt, test_ws(6), blocker)
+        note_restored_app(mut rt, disp_solo.app, sec_rect)
+        note_restored_app(mut rt, disp_multi.app, sec_rect)
+
+        let moved = try move_workspace_to_display(mut rt, .Next, test_outputs())
+        assert moved is .Err(_)
+        assert ModalRescueSuite.recent_display(rt, disp_solo.app) == .Some(sec_rect)
+        assert ModalRescueSuite.recent_display(rt, disp_multi.app) == .Some(sec_rect)
+    }
+}
+
+test "modal_rescue: explicit switch rollback and long transient failure keep retrying focused modal rescue" {
+    provide { Backend.Memory } {
+        let main_rect = test_outputs().main().frame
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+
+        let incoming_ws2 = ModalRescueSuite.app_window(2, 20)
+        let dlg = ModalRescueSuite.app_window(2, 21)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.focused = .Some(dlg)
+            s.frontmost = .Some(incoming_ws2.app)
+            s.frames.insert(incoming_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(dlg, offscreen)
+            let _ = s.unanswering.insert(incoming_ws2.app)
+        }
+        let rt = test_runtime_with_parked([(incoming_ws2, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.two(), incoming_ws2)
+
+        assert ModalRescueSuite.switch(mut rt, spaceman.WorkspaceId.two(), test_outputs()) is .Err(_)
+        assert focus_tracker_modal_rescue_pending(rt.focus)
+
+        // Advance 2s twice (4s total > 3s FAILED_FOLLOW_RETRY_WINDOW) while app 2 stays slow;
+        // modal_rescue_pending stays armed across cycles so focus is never stranded.
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert focus_tracker_modal_rescue_pending(rt.focus)
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert focus_tracker_modal_rescue_pending(rt.focus)
+
+        // App 2 recovers: next cycle rescues dlg onto Main in place.
+        fake_update_state { mut s =>
+            let _ = s.unanswering.remove(incoming_ws2.app)
+        }
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert main_rect.contains_center(test_frame_of(dlg))
+    }
+}
+
+test "modal_rescue: switch_for_offscreen_modal does not focus dialog that landed on other display" {
+    provide { Backend.Memory } {
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+        let landed_on_sec = test_rect(1150, 120, 420, 180)
+
+        let in_ws2 = ModalRescueSuite.app_window(2, 20)
+        let dlg = ModalRescueSuite.app_window(2, 21)
+        let entry_ws2 = ModalRescueSuite.app_window(8, 80)
+        fake_update_state { mut s =>
+            s.focused = .Some(dlg)
+            s.frontmost = .Some(in_ws2.app)
+            s.frames.insert(in_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(entry_ws2, test_main_parked_frame(main_frame))
+            s.frames.insert(dlg, offscreen)
+            s.coupled_position.insert(in_ws2, (dlg, landed_on_sec))
+        }
+        let rt = test_runtime_with_parked([
+            (in_ws2, main_frame),
+            (entry_ws2, main_frame),
+        ])
+        test_bind(mut rt, spaceman.WorkspaceId.two(), entry_ws2)
+        test_bind(mut rt, spaceman.WorkspaceId.two(), in_ws2)
+        rt.workspaces.remember_focus(spaceman.WorkspaceId.two(), entry_ws2)
+
+        let switched = try switch_for_offscreen_modal(
+            mut rt,
+            spaceman.WorkspaceId.two(),
+            test_outputs(),
+            dlg,
+        )
+        assert switched is .Ok(_)
+        assert ModalRescueSuite.focused_window() != .Some(dlg)
+        assert ModalRescueSuite.focused_window() == .Some(entry_ws2)
+    }
+}
+
+test "modal_rescue: unresolved title ignore rule promotes to modal_rescue_pending without refreshing failed_follow" {
+    provide { Backend.Memory } {
+        let main_rect = test_outputs().main().frame
+        let main_frame = test_rect(50, 20, 900, 700)
+        let offscreen = test_rect(2999, 2039, 420, 180)
+        let parent = ModalRescueSuite.app_window(4, 40)
+        let dlg = ModalRescueSuite.app_window(4, 41)
+        Backend.TestControl.set_observation(.Some(ModalRescueSuite.empty_observation()))
+        fake_update_state { mut s =>
+            s.focused = .Some(dlg)
+            s.frontmost = .Some(dlg.app)
+            s.frames.insert(parent, test_main_parked_frame(main_frame))
+            s.frames.insert(dlg, offscreen)
+            s.rule_probes.insert(
+                dlg.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.App"
+                    title: .None
+                    resolved: false
+                },
+            )
+        }
+        let rt = test_runtime_with_parked([(parent, main_frame)])
+        test_bind(mut rt, spaceman.WorkspaceId.two(), parent)
+        rt.config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle = \"Find\"\naction = \"ignore\"\n",
+        )
+        let t0 = Backend.now()
+        guard_departure(mut rt, .Some(dlg), .Some(dlg.app))
+        focus_tracker_follow_failed(mut rt.focus, t0)
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert focus_tracker_failed_follow_at(rt.focus) == .Some(t0)
+        assert focus_tracker_modal_rescue_pending(rt.focus)
+        Backend.TestControl.advance(spaceman.duration_from_secs(4))
+        fake_update_state { mut s =>
+            s.rule_probes.insert(
+                dlg.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.App"
+                    title: .Some("Save")
+                    resolved: true
+                },
+            )
+        }
+        assert ModalRescueSuite.cycle(mut rt, test_outputs()) is .Ok(_)
+        assert focus_tracker_failed_follow_at(rt.focus).is_none()
+        assert main_rect.contains_center(test_frame_of(dlg))
+    }
+}

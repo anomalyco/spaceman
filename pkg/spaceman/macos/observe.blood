@@ -1,0 +1,308 @@
+/// SMW1 decoders for C-to-Blood observation, display, window-server, keyboard-layout, and
+/// Secure Input payloads. Reuses `spaceman` and `spaceman.runtime` DTOs directly (SSOT).
+///
+/// Privacy invariant: `observe_decode_observation` and `observe_decode_window_rule_probe` decode
+/// sensitive `title` / `document` fields solely into `ObservedWindow` / `WindowRuleProbe`; callers
+/// wipe their scratch slices with `wire_wipe_slice` (`std.mem.volatile_zero`) immediately after.
+namespace spaceman.macos
+
+/// Live Secure Event Input reading returned by `Platform.secure_input`.
+@derive(Eq, Show)
+pub struct SecureInputState {
+    pub enabled: bool
+    pub holder: Option<spaceman.SecureInputHolder>
+}
+
+/// Decodes `SM_WIRE_DISPLAYS` into `spaceman.runtime.DisplayOutputs` with full screen bounds.
+priv fn observe_decode_displays(data: [u8]) -> spaceman.runtime.DisplayOutputs fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_DISPLAYS)?
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    // Each entry is at least 48 bytes (8 fixed + 2*16 rects + 2*4 str lengths).
+    if count > wire_remaining(data, cursor) / 48 {
+        fail Error.wire("truncated SMW1 displays array")
+    }
+    let displays = Vec.with_capacity<spaceman.runtime.DisplayOutput>(count)
+    let bounds = Vec.with_capacity<spaceman.Rect>(count)
+    for _ in 0..count {
+        let _cg_id = wire_read_u32(data, mut cursor)?
+        let is_main = wire_read_bool(data, mut cursor)?
+        let _is_builtin = wire_read_bool(data, mut cursor)?
+        let _pad = wire_read_u16(data, mut cursor)?
+        let visible = wire_read_rect(data, mut cursor)?
+        let full = wire_read_rect(data, mut cursor)?
+        let uuid = wire_read_str(data, mut cursor)?
+        let name = wire_read_str(data, mut cursor)?
+        displays.push(spaceman.runtime.DisplayOutput {
+            id: uuid
+            name
+            frame: visible
+            is_main
+        })
+        bounds.push(full)
+    }
+    wire_expect_end(data, cursor)?
+    match try spaceman.runtime.DisplayOutputs.with_bounds(move displays, move bounds) {
+        .Ok(outputs) => outputs
+        .Err(err) => fail Error.new(.Unavailable, err.to_str())
+    }
+}
+
+/// Decodes `SM_WIRE_OBSERVATION` (sensitive) into `spaceman.NativeObservation`.
+priv fn observe_decode_observation(data: [u8]) -> spaceman.NativeObservation fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_OBSERVATION)?
+    let cycle = wire_read_u64(data, mut cursor)?
+    let mouse_down = wire_read_bool(data, mut cursor)?
+    let app_count = wire_read_u32(data, mut cursor)?.to_u64()
+    // Each app entry is at least 13 bytes (1 tag + 12 app_id).
+    if app_count > wire_remaining(data, cursor) / 13 {
+        fail Error.wire("truncated SMW1 observation app list")
+    }
+    let applications = Vec.with_capacity<spaceman.AppObservation>(app_count)
+    for _ in 0..app_count {
+        let tag = wire_read_u8(data, mut cursor)?
+        let app_id = wire_read_app_id(data, mut cursor)?
+        if tag == SM_APP_OBS_COMPLETE {
+            let bundle_id = wire_read_str(data, mut cursor)?
+            let has_focused = wire_read_bool(data, mut cursor)?
+            let focused: Option<spaceman.PhysicalWindowId> = if has_focused {
+                .Some(wire_read_window_id(data, mut cursor)?)
+            } else {
+                .None
+            }
+            let win_count = wire_read_u32(data, mut cursor)?.to_u64()
+            // Each window is at least 35 bytes (16 win_id + 16 rect + 1 resizable + 2 opt_str tags).
+            if win_count > wire_remaining(data, cursor) / 35 {
+                fail Error.wire("truncated SMW1 observation window list")
+            }
+            let windows = Vec.with_capacity<spaceman.ObservedWindow>(win_count)
+            for _ in 0..win_count {
+                let id = wire_read_window_id(data, mut cursor)?
+                let frame = wire_read_rect(data, mut cursor)?
+                let resizable = wire_read_bool(data, mut cursor)?
+                let title = wire_read_optional_str(data, mut cursor)?
+                let document = wire_read_optional_str(data, mut cursor)?
+                windows.push(spaceman.ObservedWindow {
+                    id
+                    frame
+                    resizable
+                    title
+                    document
+                })
+            }
+            applications.push(.Complete {
+                app: spaceman.ObservedApplication { id: app_id, bundle_id }
+                focused
+                windows
+            })
+        } else if tag == SM_APP_OBS_UNAVAILABLE {
+            let error = wire_read_str(data, mut cursor)?
+            applications.push(.Unavailable { app: app_id, error })
+        } else if tag == SM_APP_OBS_TERMINATED {
+            applications.push(.Terminated { app: app_id })
+        } else {
+            fail Error.wire("unknown SMW1 app observation tag $tag")
+        }
+    }
+    wire_expect_end(data, cursor)?
+    spaceman.NativeObservation { cycle, mouse_down, applications }
+}
+
+/// Decodes `SM_WIRE_WINDOW_FRAMES` into a deterministic `BTreeMap<u32, Rect>`.
+priv fn observe_decode_window_frames(
+    data: [u8],
+) -> std.BTreeMap<u32, spaceman.Rect> fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_WINDOW_FRAMES)?
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    if count > wire_remaining(data, cursor) / 24 {
+        fail Error.wire("truncated SMW1 window frames list")
+    }
+    let frames = std.BTreeMap.new<u32, spaceman.Rect>()
+    for _ in 0..count {
+        let window_id = wire_read_u32(data, mut cursor)?
+        let _layer = wire_read_i32(data, mut cursor)?
+        let frame = wire_read_rect(data, mut cursor)?
+        frames.insert(window_id, frame)
+    }
+    wire_expect_end(data, cursor)?
+    frames
+}
+
+/// Decodes `SM_WIRE_MODAL_CANDIDATES` into `Vec<ModalWindowCandidate>`.
+priv fn observe_decode_modal_candidates(
+    data: [u8],
+) -> Vec<spaceman.runtime.ModalWindowCandidate> fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_MODAL_CANDIDATES)?
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    if count > wire_remaining(data, cursor) / 40 {
+        fail Error.wire("truncated SMW1 modal candidates list")
+    }
+    let out = Vec.with_capacity<spaceman.runtime.ModalWindowCandidate>(count)
+    for _ in 0..count {
+        let window = wire_read_window_id(data, mut cursor)?
+        let frame = wire_read_rect(data, mut cursor)?
+        let layer = wire_read_i64(data, mut cursor)?
+        out.push(spaceman.runtime.ModalWindowCandidate { window, frame, layer })
+    }
+    wire_expect_end(data, cursor)?
+    out
+}
+
+/// Decodes `SM_WIRE_WINDOWS_AT_POINT` into `Vec<(PhysicalWindowId, Rect)>`.
+priv fn observe_decode_windows_at_point(
+    data: [u8],
+) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_WINDOWS_AT_POINT)?
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    if count > wire_remaining(data, cursor) / 32 {
+        fail Error.wire("truncated SMW1 windows-at-point list")
+    }
+    let out = Vec.with_capacity<(spaceman.PhysicalWindowId, spaceman.Rect)>(count)
+    for _ in 0..count {
+        let window = wire_read_window_id(data, mut cursor)?
+        let frame = wire_read_rect(data, mut cursor)?
+        out.push((window, frame))
+    }
+    wire_expect_end(data, cursor)?
+    out
+}
+
+/// Decodes `SM_WIRE_WINDOW_OWNERS` into `spaceman.runtime.WindowOwners`.
+priv fn observe_decode_window_owners(
+    data: [u8],
+) -> spaceman.runtime.WindowOwners fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_WINDOW_OWNERS)?
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    if count > wire_remaining(data, cursor) / 16 {
+        fail Error.wire("truncated SMW1 window owners list")
+    }
+    let owners = std.BTreeMap.new<u32, spaceman.AppInstanceId>()
+    for _ in 0..count {
+        let window_id = wire_read_u32(data, mut cursor)?
+        let app = wire_read_app_id(data, mut cursor)?
+        owners.insert(window_id, app)
+    }
+    let unresolved_count = wire_read_u32(data, mut cursor)?.to_u64()
+    if unresolved_count > wire_remaining(data, cursor) / 4 {
+        fail Error.wire("truncated SMW1 unresolved window owners list")
+    }
+    let unresolved = std.BTreeSet.new<u32>()
+    for _ in 0..unresolved_count {
+        let window_id = wire_read_u32(data, mut cursor)?
+        let _ = unresolved.insert(window_id)
+    }
+    wire_expect_end(data, cursor)?
+    spaceman.runtime.WindowOwners { owners, unresolved }
+}
+
+/// Decodes `SM_WIRE_WINDOW_RULE_PROBE` (sensitive) into `spaceman.runtime.WindowRuleProbe`.
+priv fn observe_decode_window_rule_probe(
+    data: [u8],
+) -> spaceman.runtime.WindowRuleProbe fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_WINDOW_RULE_PROBE)?
+    let bundle_id = wire_read_str(data, mut cursor)?
+    let resolved = wire_read_bool(data, mut cursor)?
+    let title = wire_read_optional_str(data, mut cursor)?
+    wire_expect_end(data, cursor)?
+    spaceman.runtime.WindowRuleProbe { bundle_id, title, resolved }
+}
+
+priv fn observe_decode_key_table(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> Vec<spaceman.KeyboardLayout.KeyOutput> fails { Error } {
+    let count = wire_read_u16(data, mut cursor)?.to_u64()
+    if count > wire_remaining(data, cursor) / 7 {
+        fail Error.wire("truncated SMW1 keyboard layout table")
+    }
+    let out = Vec.with_capacity<spaceman.KeyboardLayout.KeyOutput>(count)
+    for _ in 0..count {
+        let key_code = wire_read_u16(data, mut cursor)?
+        let flags = wire_read_u8(data, mut cursor)?
+        let scalar = wire_read_u32(data, mut cursor)?
+        if !(scalar < 1_114_112u32 && (scalar < 55_296u32 || scalar > 57_343u32)) {
+            fail Error.wire("invalid Unicode scalar in SMW1 keyboard layout")
+        }
+        out.push(spaceman.KeyboardLayout.KeyOutput {
+            key_code
+            character: std.text.Char(scalar)
+            shift: (flags & SM_KEY_FLAG_SHIFT) != 0
+            dead: (flags & SM_KEY_FLAG_DEAD) != 0
+        })
+    }
+    out
+}
+
+priv fn observe_read_layout_fingerprint(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> spaceman.KeyboardLayout.Fingerprint fails { Error } {
+    let selected_source = wire_read_str(data, mut cursor)?
+    let layout_source = wire_read_str(data, mut cursor)?
+    let ascii_source = wire_read_str(data, mut cursor)?
+    let primary_layout_hash = wire_read_u64(data, mut cursor)?
+    let ascii_layout_hash = wire_read_u64(data, mut cursor)?
+    spaceman.KeyboardLayout.Fingerprint {
+        selected_source
+        layout_source
+        ascii_source
+        primary_layout_hash
+        ascii_layout_hash
+    }
+}
+
+/// Decodes `SM_WIRE_KEYBOARD_LAYOUT` (fingerprint-only) into `KeyboardLayout.Fingerprint`.
+priv fn observe_decode_layout_fingerprint(
+    data: [u8],
+) -> spaceman.KeyboardLayout.Fingerprint fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_KEYBOARD_LAYOUT)?
+    let fingerprint = observe_read_layout_fingerprint(data, mut cursor)?
+    let fingerprint_only = wire_read_bool(data, mut cursor)?
+    if !fingerprint_only {
+        fail Error.wire("expected fingerprint-only SMW1 keyboard layout")
+    }
+    wire_expect_end(data, cursor)?
+    fingerprint
+}
+
+/// Decodes `SM_WIRE_KEYBOARD_LAYOUT` (full tables: primary, option, ascii_fallback).
+priv fn observe_decode_keyboard_layout(
+    data: [u8],
+) -> spaceman.KeyboardLayout fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_KEYBOARD_LAYOUT)?
+    let fingerprint = observe_read_layout_fingerprint(data, mut cursor)?
+    let fingerprint_only = wire_read_bool(data, mut cursor)?
+    if fingerprint_only {
+        fail Error.wire("expected full SMW1 keyboard layout tables")
+    }
+    let primary = observe_decode_key_table(data, mut cursor)?
+    let option = observe_decode_key_table(data, mut cursor)?
+    let ascii_fallback = observe_decode_key_table(data, mut cursor)?
+    wire_expect_end(data, cursor)?
+    spaceman.KeyboardLayout.new(move fingerprint, move primary, move ascii_fallback, move option)
+}
+
+/// Decodes `SM_WIRE_SECURE_INPUT` into `SecureInputState`.
+priv fn observe_decode_secure_input(data: [u8]) -> SecureInputState fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_SECURE_INPUT)?
+    let enabled = wire_read_bool(data, mut cursor)?
+    let has_holder = wire_read_bool(data, mut cursor)?
+    let pid = wire_read_i32(data, mut cursor)?
+    let name = wire_read_optional_str(data, mut cursor)?
+    wire_expect_end(data, cursor)?
+    let holder: Option<spaceman.SecureInputHolder> = if has_holder {
+        .Some(spaceman.SecureInputHolder { pid, name })
+    } else {
+        .None
+    }
+    SecureInputState { enabled, holder }
+}

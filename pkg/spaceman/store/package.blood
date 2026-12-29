@@ -1,0 +1,17 @@
+/// Durable persistence for Spaceman state, parked-window recovery/salvage, config locking/paths,
+/// window memory, and rotating arrangement journals. Owner-only (0600) files: window memory,
+/// quarantine files, first-run markers, seeded first-run config, journal, and agent log.
+/// KeepExisting files (config updates, parked-windows.json, workspace-state.json) use umask-default
+/// 0666 on create and preserve the exact 07777 mode on replace. Zero FFI, zero unsafe.
+Package {
+    name: "spaceman.store"
+    version: "0.3.11"
+    caps: [.Fs, .Env, .Clock]
+    deps: [
+        Dep { name: "spaceman" }
+        Dep { name: "spaceman.config" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

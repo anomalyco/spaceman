@@ -1,0 +1,219 @@
+/// Pure `DisplayOutputs` and `DisplayTopology` parity tests ported from oracle
+/// `src/macos/displays.rs`.
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum DisplaysParityRole {
+    Main,
+    Extra,
+}
+
+@derive(Copy)
+priv struct DisplaysParitySuite {
+}
+
+priv fn DisplaysParitySuite.display(
+    id: str,
+    name: str,
+    x: i32,
+    y: i32,
+    role: DisplaysParityRole,
+) -> DisplayOutput {
+    DisplayOutput {
+        id: id.clone()
+        name: name.clone()
+        frame: spaceman.Rect.new(x, y, 100, 100)
+        is_main: role is .Main
+    }
+}
+
+priv fn DisplaysParitySuite.build(move displays: Vec<DisplayOutput>) -> DisplayOutputs {
+    match (try DisplayOutputs.new(move displays)) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn DisplaysParitySuite.build_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn DisplaysParitySuite.three_displays() -> DisplayOutputs {
+    DisplaysParitySuite.build([
+        DisplaysParitySuite.display("built-in", "Built-in Retina Display", 0, 0, .Main),
+        DisplaysParitySuite.display("studio-a", "Studio Display", 100, 0, .Extra),
+        DisplaysParitySuite.display("studio-b", "Studio Display", -100, 0, .Extra),
+    ])
+}
+
+priv fn DisplaysParitySuite.id_at(outputs: DisplayOutputs, point: (i32, i32)) -> Option<str> {
+    match outputs.display_at(point) {
+        .Some(display) => .Some(display.id.clone())
+        .None => .None
+    }
+}
+
+test "selector_for_names_main_secondary_and_every_further_display_by_id" {
+    let outputs = DisplaysParitySuite.three_displays()
+    let selectors: Vec<str> = []
+    for display in outputs.displays() {
+        selectors.push(outputs.selector_for(display).to_str())
+    }
+    let expected: Vec<str> = ["main", "secondary", "studio-b"]
+    assert selectors == expected
+}
+
+test "label_tells_same_named_displays_apart_by_position" {
+    let outputs = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("built-in", "Built-in Retina Display", 0, 0, .Main),
+        DisplaysParitySuite.display("dell-a", "DELL U2720Q (1)", -100, 0, .Extra),
+        DisplaysParitySuite.display("dell-b", "DELL U2720Q (2)", 100, 0, .Extra),
+    ])
+    let labels: Vec<str> = []
+    for display in outputs.displays() {
+        labels.push(outputs.label(display))
+    }
+    let expected: Vec<str> = [
+        "Built-in Retina Display",
+        "DELL U2720Q (left)",
+        "DELL U2720Q (right)",
+    ]
+    assert labels == expected
+
+    let stacked = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("upper", "Studio Display", 0, 0, .Main),
+        DisplaysParitySuite.display("lower", "Studio Display", 0, 100, .Extra),
+    ])
+    assert stacked.label(stacked.displays()[1u64]) == "Studio Display (bottom)"
+
+    // Offset sideways but still above one another: a stack, not left and right.
+    let offset = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("upper", "Studio Display", 0, 0, .Main),
+        DisplaysParitySuite.display("lower", "Studio Display", 40, 100, .Extra),
+    ])
+    assert offset.label(offset.displays()[0u64]) == "Studio Display (top)"
+    assert offset.label(offset.displays()[1u64]) == "Studio Display (bottom)"
+
+    let tower = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("t0", "LG (1)", 0, 0, .Main),
+        DisplaysParitySuite.display("t1", "LG (2)", 10, 100, .Extra),
+        DisplaysParitySuite.display("t2", "LG (3)", -10, 200, .Extra),
+    ])
+    assert tower.label(tower.displays()[2u64]) == "LG (3 from top)"
+
+    let three = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("a", "LG (1)", 0, 0, .Main),
+        DisplaysParitySuite.display("b", "LG (2)", 100, 0, .Extra),
+        DisplaysParitySuite.display("c", "LG (3)", 200, 0, .Extra),
+    ])
+    assert three.label(three.displays()[1u64]) == "LG (2 from left)"
+
+    // `DisplayOutputs.product_name` is file-local in `types.blood`; verify via `label` that a
+    // non-numeric parenthetical like "Display (Work)" is preserved verbatim as the base name.
+    let work_distinct = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("w", "Display (Work)", 0, 0, .Main),
+        DisplaysParitySuite.display("h", "Display (1)", 100, 0, .Extra),
+    ])
+    assert work_distinct.label(work_distinct.displays()[0u64]) == "Display (Work)"
+    let work_twins = DisplaysParitySuite.build([
+        DisplaysParitySuite.display("w1", "Display (Work)", 0, 0, .Main),
+        DisplaysParitySuite.display("w2", "Display (Work)", 100, 0, .Extra),
+    ])
+    assert work_twins.label(work_twins.displays()[0u64]) == "Display (Work) (left)"
+}
+
+test "ordered_lists_displays_left_to_right" {
+    let outputs = DisplaysParitySuite.three_displays()
+    let ids: Vec<str> = []
+    for display in outputs.ordered() {
+        ids.push(display.id.clone())
+    }
+    let expected: Vec<str> = ["studio-b", "built-in", "studio-a"]
+    assert ids == expected
+}
+
+test "display_at_matches_reserved_strips_with_bounds_and_synthetic_frames" {
+    let visible = spaceman.Rect.new(0, 25, 1000, 750)
+    let second_visible = spaceman.Rect.new(1000, 25, 1000, 750)
+    let synthetic = DisplaysParitySuite.build([
+        DisplayOutput { id: "main", name: "Main", frame: visible, is_main: true },
+        DisplayOutput { id: "second", name: "Second", frame: second_visible, is_main: false },
+    ])
+    let p_main_top: (i32, i32) = (500, 10)
+    let p_main_bottom: (i32, i32) = (500, 790)
+    let p_second_top: (i32, i32) = (1500, 10)
+    let p_second_bottom: (i32, i32) = (1500, 790)
+    let p_far: (i32, i32) = (5000, 5000)
+    assert DisplaysParitySuite.id_at(synthetic, p_main_top) == .Some("main")
+    assert DisplaysParitySuite.id_at(synthetic, p_main_bottom) == .Some("main")
+    assert DisplaysParitySuite.id_at(synthetic, p_second_top) == .Some("second")
+    assert DisplaysParitySuite.id_at(synthetic, p_second_bottom) == .Some("second")
+    assert DisplaysParitySuite.id_at(synthetic, p_far) is .None
+    assert synthetic.display_for_point(p_second_top).id == "second"
+
+    // Full physical bounds also resolve asymmetric Docks unambiguously.
+    let with_bounds = DisplaysParitySuite.build_with_bounds(
+        [
+            DisplayOutput {
+                id: "main"
+                name: "Main"
+                frame: spaceman.Rect.new(0, 25, 1000, 700)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "second"
+                name: "Second"
+                frame: spaceman.Rect.new(1000, 25, 1000, 775)
+                is_main: false
+            },
+        ],
+        [
+            spaceman.Rect.new(0, 0, 1000, 800),
+            spaceman.Rect.new(1000, 0, 1000, 800),
+        ],
+    )
+    let p_dock: (i32, i32) = (990, 750)
+    let p_seam: (i32, i32) = (1000, 10)
+    let p_corner: (i32, i32) = (2000, 800)
+    let p_outside: (i32, i32) = (2010, 800)
+    assert DisplaysParitySuite.id_at(with_bounds, p_dock) == .Some("main")
+    assert DisplaysParitySuite.id_at(with_bounds, p_seam) == .Some("second")
+    assert DisplaysParitySuite.id_at(with_bounds, p_corner) == .Some("second")
+    assert DisplaysParitySuite.id_at(with_bounds, p_outside) is .None
+}
+
+test "display_topology_distinguishes_laptop_builtin_clamshell_and_desktop_macs" {
+    let laptop_only = DisplayTopology.from_builtin_flags([true])
+    assert laptop_only.is_builtin_only()
+    assert !laptop_only.has_external()
+
+    let laptop_docked = DisplayTopology.from_builtin_flags([true, false])
+    assert !laptop_docked.is_builtin_only()
+    assert laptop_docked.has_external()
+
+    let clamshell = DisplayTopology.from_builtin_flags([false])
+    assert !clamshell.is_builtin_only()
+    assert clamshell.has_external()
+
+    let studio_single = DisplayTopology.from_builtin_flags([false])
+    let studio_dual = DisplayTopology.from_builtin_flags([false, false])
+    assert !studio_single.is_builtin_only()
+    assert !studio_dual.is_builtin_only()
+
+    let no_displays: Vec<bool> = []
+    let empty = DisplayTopology.from_builtin_flags(no_displays.view_of())
+    assert !empty.is_builtin_only()
+    assert !empty.has_external()
+}

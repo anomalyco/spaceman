@@ -1,0 +1,124 @@
+/// `[labs] window_overlay`, the main thread's half: `spaceman.InputSupervisor` samples the chord
+/// each tick and hides it on any key or hotkey; `OverlayLatch` asks the worker for what the
+/// overlay shows once ahead of the reveal (60 ms warm) and again whenever a result may have moved
+/// its windows. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Eq, Show)
+priv struct OverlayLatch {
+    /// A snapshot is queued or in flight for the current hold and has not come back.
+    priv snapshot_pending: bool
+    /// What the worker read while the chord was held and the overlay had yet to show.
+    priv warm: Option<UiWindowOverlay>
+    /// Bumped whenever an active hold ends or resets so a snapshot dispatched for a prior hold is
+    /// ignored if a new hold begins before it returns.
+    priv generation: u64
+    /// The `generation` of the `.WindowOverlay` command currently running on the worker, if any.
+    priv in_flight_generation: Option<u64>
+}
+
+priv fn overlay_latch_default() -> OverlayLatch {
+    OverlayLatch {
+        snapshot_pending: false
+        warm: .None
+        generation: 0
+        in_flight_generation: .None
+    }
+}
+
+/// A worker result while tiling: shows what it carries for the overlay (or keeps it for the reveal
+/// while the chord is still being held), or asks for a fresh reading, since the result may have
+/// moved the overlay's windows.
+priv fn agent_window_overlay_result(
+    mut agent: AppLoop,
+    move result: std.Result<Option<UiWindowOverlay>, ()>,
+) needs { LoopHost } {
+    let stale = match agent.window_overlay.in_flight_generation.take() {
+        .Some(sent_generation) => sent_generation != agent.window_overlay.generation
+        .None => false
+    }
+    let .Ok(overlay) = move result else {
+        agent.window_overlay.snapshot_pending =
+            input_queue_has_window_overlay_snapshot(agent.pending_inputs)
+        return
+    }
+    let hold = agent.input.overlay_hold()
+    match move overlay {
+        .Some(snapshot) => {
+            agent.window_overlay.snapshot_pending =
+                input_queue_has_window_overlay_snapshot(agent.pending_inputs)
+            if stale {
+                return
+            }
+            if hold.is_shown() {
+                LoopHost.publish_window_overlay(.Show { overlay: move snapshot })
+            } else if hold.is_armed() {
+                agent.window_overlay.warm = .Some(move snapshot)
+            }
+        }
+        .None => {
+            if hold.is_shown() {
+                agent_request_window_overlay(mut agent)
+            } else if agent.window_overlay.warm.take().is_some() {
+                agent_request_window_overlay(mut agent)
+            }
+        }
+    }
+}
+
+/// What the supervisor's sample or interruption changed.
+priv fn agent_window_overlay_changed(
+    mut agent: AppLoop,
+    change: Option<spaceman.OverlayHold.Change>,
+) needs { LoopHost } {
+    match change {
+        .Some(.Warm) => agent_request_window_overlay(mut agent)
+        .Some(.Show) => match agent.window_overlay.warm.take() {
+            .Some(overlay) => LoopHost.publish_window_overlay(.Show { overlay: move overlay })
+            .None => agent_request_window_overlay(mut agent)
+        }
+        .Some(.Hide) => {
+            agent_discard_window_overlay(mut agent)
+            LoopHost.publish_window_overlay(.Hide)
+        }
+        .None => {}
+    }
+    let hold = agent.input.overlay_hold()
+    if !hold.is_armed() && !hold.is_shown() {
+        // The hold went to a shortcut or was let go: what was read for it is stale.
+        agent_discard_window_overlay(mut agent)
+    }
+    agent_sync_focus_cues(mut agent)
+}
+
+priv fn agent_discard_window_overlay(mut agent: AppLoop) {
+    let had_active = agent.window_overlay.snapshot_pending
+        || agent.window_overlay.warm.is_some()
+        || agent.window_overlay.in_flight_generation == .Some(agent.window_overlay.generation)
+    agent.window_overlay.snapshot_pending = false
+    agent.window_overlay.warm = .None
+    input_queue_drop_window_overlay_snapshots(mut agent.pending_inputs)
+    if had_active {
+        agent.window_overlay.generation = agent.window_overlay.generation + 1
+    }
+}
+
+priv fn agent_reset_window_overlay(mut agent: AppLoop) needs { LoopHost } {
+    agent_discard_window_overlay(mut agent)
+    if agent.input.overlay_hold().is_shown() {
+        LoopHost.publish_window_overlay(.Hide)
+    }
+}
+
+priv fn agent_request_window_overlay(mut agent: AppLoop) needs { LoopHost } {
+    let was_pending = std.mem.replace(mut agent.window_overlay.snapshot_pending, true)
+    if !was_pending {
+        let admitted = agent_admit_worker_input(
+            mut agent,
+            .Action { action: .WindowOverlay { command: .Snapshot } },
+        )
+        if admitted.is_err() {
+            agent.window_overlay.snapshot_pending = false
+        }
+    }
+}

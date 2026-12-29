@@ -1,0 +1,572 @@
+/// Differential CLI harness comparing the frozen Rust 611e2519 oracle to Blood `spaceman`.
+///
+/// Runs both binaries inside isolated per-case `HOME`, `SPACEMAN_APPLICATION_SUPPORT`, and
+/// `SPACEMAN_CONFIG` directories with an identical `argv[0]` (default `"spaceman"`) so neither
+/// binary ever touches real user state.
+namespace spaceman_dev
+
+priv const CLI_CASE_TIMEOUT_NS: u64 = 30_000_000_000
+priv const CLI_EPIPE_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// `std.sys.Command` in Blood v0.0.26 has no separate `argv0` field and `std.sys.ProcSys` is a
+/// foreign service requiring `Cap.Ffi` (unavailable under `caps: [.Env, .Fs, .Stdio, .Process,
+/// .Clock]`), so `exec -a` via `/bin/bash` sets `argv[0]` and replaces the shell directly.
+priv const CLI_EXEC_ARGV0_SCRIPT: str =
+    "a=\x241; b=\x242; shift 2; exec -a \"\x24a\" \"\x24b\" \"\x24@\""
+
+priv struct CliRunner {
+    priv root: str
+    priv self_test: bool
+    priv positional: Vec<str>
+}
+
+priv struct CliSuiteSummary {
+    priv passed: u64 = 0
+    priv total: u64 = 0
+    priv exact: u64 = 0
+    priv json_total: u64 = 0
+    priv json_exact: u64 = 0
+    priv config_total: u64 = 0
+    priv config_exact: u64 = 0
+    priv config_ws: u64 = 0
+    priv failures: Vec<str> = Vec.new()
+    priv non_exact_passes: Vec<str> = Vec.new()
+}
+
+priv fn CliRunner.write_line(text: str) -> bool needs { std.sys.Stdio } {
+    let line = "$text\n"
+    match try std.sys.Stdio.write_out_or_broken_pipe(line) {
+        .Ok(_) => true
+        .Err(err) => {
+            std.sys.Stdio.eprintln("parity-cli: failed to write stdout: $err")
+            false
+        }
+    }
+}
+
+priv fn CliRunner.parse_args(args: [str]) -> std.Result<CliRunner, str> {
+    let root: str = "."
+    let self_test = false
+    let positional = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--root" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --root")
+            }
+            root = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--self-test" {
+            self_test = true
+            i = i + 1
+        } else {
+            positional.push(arg.clone())
+            i = i + 1
+        }
+    }
+    .Ok(CliRunner { root, self_test, positional })
+}
+
+priv fn CliRunner.build_env(env_root: str) -> Vec<str> {
+    let support = std.path.join(env_root, "support")
+    let config_dir = std.path.join(env_root, "cfg")
+    let config_path = std.path.join(config_dir, "config.toml")
+    [
+        "PATH=/usr/bin:/bin",
+        "HOME=$env_root",
+        "LC_ALL=C",
+        "SPACEMAN_APPLICATION_SUPPORT=$support",
+        "SPACEMAN_CONFIG=$config_path",
+    ]
+}
+
+
+priv fn CliRunner.pad_index(index: u64) -> str {
+    if index < 10 {
+        "00$index"
+    } else if index < 100 {
+        "0$index"
+    } else {
+        "$index"
+    }
+}
+
+priv fn CliRunner.prepare_env(
+    item: CliCase,
+    env_root: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let support_dir = std.path.join(env_root, "support")
+    let config_dir = std.path.join(env_root, "cfg")
+    std.sys.Fs.make_dir_all(support_dir)?
+    std.sys.Fs.make_dir_all(config_dir)?
+    let config_path = std.path.join(config_dir, "config.toml")
+
+    if item.symlink_config {
+        let target_path = std.path.join(config_dir, "dotfiles.toml")
+        if item.initial_config is .Some(data) {
+            std.sys.Fs.write(target_path, data)?
+        }
+        std.sys.Fs.symlink("dotfiles.toml", config_path)?
+    } else if item.initial_config is .Some(data) {
+        std.sys.Fs.write(config_path, data)?
+    }
+
+    for extra in item.extra_files {
+        let full = std.path.join(env_root, extra.path)
+        if (try std.path.parent(full)) is .Ok(parent) {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write(full, extra.content)?
+    }
+
+    match item.setup {
+        .None => {}
+        .Journal { now_ms } => cli_write_journal_fixture(env_root, now_ms)?
+    }
+
+    config_path
+}
+
+priv fn CliRunner.spawn_with_argv0(
+    binary: str,
+    argv0: str,
+    args: [str],
+    env_root: str,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let command_args = Vec.with_capacity<str>(args.len() + 5)
+    command_args.push("-c")
+    command_args.push(CLI_EXEC_ARGV0_SCRIPT.clone())
+    command_args.push("_")
+    command_args.push(argv0.clone())
+    command_args.push(binary.clone())
+    for arg in args {
+        command_args.push(arg.clone())
+    }
+    let command = std.sys.Command {
+        program: "/bin/bash",
+        args: command_args,
+        cwd: "",
+        env: .Some(CliRunner.build_env(env_root)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: CLI_CASE_TIMEOUT_NS,
+    }
+    std.sys.run_bytes(command, 0)?
+}
+
+priv fn CliRunner.run_case_bin(
+    binary: str,
+    item: CliCase,
+    env_root: str,
+) -> CliRunResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config_path = CliRunner.prepare_env(item, env_root)?
+    let config_dir = std.path.join(env_root, "cfg")
+    let resolved_args = Vec.with_capacity<str>(item.args.len())
+    for arg in item.args {
+        resolved_args.push(std.text.replace(arg, "{ROOT}", env_root))
+    }
+    let output = CliRunner.spawn_with_argv0(
+        binary,
+        item.argv0,
+        resolved_args.view_of(),
+        env_root,
+    )?
+    let is_link = match try std.sys.Fs.lstat(config_path) {
+        .Ok(meta) => meta.kind is .Symlink
+        .Err(_) => false
+    }
+    let config_bytes: Option<Vec<u8>> = match try std.sys.Fs.read(config_path) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(err) => if err.kind is .NotFound { .None } else { fail err }
+    }
+    let listed = std.sys.Fs.list(config_dir)?
+    let entries = Vec.with_capacity<str>(listed.len())
+    for entry in listed {
+        entries.push(entry.name.clone())
+    }
+    entries.sort()
+    CliRunResult {
+        returncode: exit_to_code(output.status),
+        stdout: cli_normalize_root(output.stdout.view_of(), env_root),
+        stderr: cli_normalize_root(output.stderr.view_of(), env_root),
+        config_bytes,
+        config_is_symlink: is_link,
+        config_dir_entries: entries,
+    }
+}
+
+priv fn CliRunner.join_os_bytes(dir: str, leaf: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1 + leaf.len())
+    out.push_str(dir)
+    out.push_byte('/')
+    out.push_bytes(leaf)
+    out
+}
+
+/// Non-UTF-8 `OsPath` check for `config-check` (Linux only; APFS rejects invalid UTF-8 names).
+/// Rust `env::args()` panics on non-UTF-8, so verify Blood's lossless `OsPath` contract directly.
+priv fn CliRunner.run_non_utf8_check(
+    mut summary: CliSuiteSummary,
+    blood_bin: str,
+    tmp_dir: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    summary.total = summary.total + 1
+    let env_root = std.path.join(tmp_dir, "non-utf8")
+    std.sys.Fs.make_dir_all(std.path.join(env_root, "support"))?
+    std.sys.Fs.make_dir_all(std.path.join(env_root, "cfg"))?
+
+    let bad_valid_leaf: [u8; 10] = ['b', 'a', 'd', '-', 0xffu8, '.', 't', 'o', 'm', 'l']
+    let bad_invalid_leaf: [u8; 18] = [
+        'b', 'a', 'd', '-', 'i', 'n', 'v', 'a', 'l', 'i', 'd', '-',
+        0xffu8, '.', 't', 'o', 'm', 'l',
+    ]
+    let fffd_leaf: [u8] = "bad-\u{fffd}.toml"
+
+    let bad_valid_bytes = CliRunner.join_os_bytes(env_root, bad_valid_leaf)
+    let fffd_invalid_bytes = CliRunner.join_os_bytes(env_root, fffd_leaf)
+    let bad_invalid_bytes = CliRunner.join_os_bytes(env_root, bad_invalid_leaf)
+
+    let bad_valid_path = std.path.OsPath.from_bytes(bad_valid_bytes.view_of())
+    let fffd_invalid_path = std.path.OsPath.from_bytes(fffd_invalid_bytes.view_of())
+    let bad_invalid_path = std.path.OsPath.from_bytes(bad_invalid_bytes.view_of())
+
+    std.sys.Fs.write_os(bad_valid_path, std.bytes.of_str("version = 1\n"))?
+    defer remove_os_best_effort(bad_valid_path)
+    std.sys.Fs.write_os(fffd_invalid_path, std.bytes.of_str("version = 99\n"))?
+    std.sys.Fs.write_os(bad_invalid_path, std.bytes.of_str("version = 99\n"))?
+    defer remove_os_best_effort(bad_invalid_path)
+
+    let out_ok = match try run_raw_arg_timed(
+        blood_bin,
+        "config-check",
+        bad_valid_bytes.view_of(),
+        CliRunner.build_env(env_root),
+        CLI_EPIPE_TIMEOUT_NS,
+    ) {
+        .Ok(output) => output
+        .Err(err) => {
+            summary.failures.push("FAIL config_check_non_utf8_ospath: bad-valid run failed: $err")
+            return
+        }
+    }
+    let out_fffd = match try run_raw_arg_timed(
+        blood_bin,
+        "config-check",
+        fffd_invalid_bytes.view_of(),
+        CliRunner.build_env(env_root),
+        CLI_EPIPE_TIMEOUT_NS,
+    ) {
+        .Ok(output) => output
+        .Err(err) => {
+            summary.failures.push("FAIL config_check_non_utf8_ospath: fffd-invalid run failed: $err")
+            return
+        }
+    }
+    let out_bad = match try run_raw_arg_timed(
+        blood_bin,
+        "config-check",
+        bad_invalid_bytes.view_of(),
+        CliRunner.build_env(env_root),
+        CLI_EPIPE_TIMEOUT_NS,
+    ) {
+        .Ok(output) => output
+        .Err(err) => {
+            summary.failures.push("FAIL config_check_non_utf8_ospath: bad-invalid run failed: $err")
+            return
+        }
+    }
+
+    let rc_ok = exit_to_code(out_ok.status)
+    let rc_fffd = exit_to_code(out_fffd.status)
+    let rc_bad = exit_to_code(out_bad.status)
+    let expected_stdout: [u8] = "configuration is valid\n"
+    if rc_ok == 0
+        && std.bytes.eq(out_ok.stdout.view_of(), expected_stdout)
+        && rc_fffd == 1
+        && rc_bad == 1
+    {
+        summary.passed = summary.passed + 1
+        summary.exact = summary.exact + 1
+    } else {
+        let out_fmt = cli_format_bytes(out_ok.stdout.view_of())
+        let err_fmt = cli_format_bytes(out_ok.stderr.view_of())
+        summary.failures.push(
+            "FAIL config_check_non_utf8_ospath: expected (0, 1, 1), got ($rc_ok, $rc_fffd, $rc_bad) stdout=$out_fmt stderr=$err_fmt",
+        )
+    }
+}
+
+/// Runs `binary` with stdout connected to a pipe whose read end is already closed and `SIGPIPE`
+/// reset to `SIG_DFL`.
+priv fn CliRunner.run_epipe_check(
+    binary: str,
+    args: [str],
+    env_root: str,
+    tag: str,
+) -> EpipeResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let spec = EpipeSpec {
+        binary: binary.clone(),
+        argv0: "spaceman",
+        mode: .PreClosed,
+        scratch_dir: env_root.clone(),
+        tag: tag.clone(),
+        timeout_ns: CLI_EPIPE_TIMEOUT_NS,
+    }
+    run_epipe_timed(spec, args, CliRunner.build_env(env_root))?
+}
+
+priv fn CliRunner.validate_catalog(cases: [CliCase]) -> Option<str> {
+    let names = std.BTreeSet.new<str>()
+    for item in cases {
+        if !names.insert(item.name.clone()) {
+            return .Some("duplicate case name: ${item.name}")
+        }
+    }
+    let unknown = Vec.new<str>()
+    for entry in CLI_ALLOWED_NON_EXACT {
+        let (key, reason) = entry
+        if !names.contains(key) {
+            unknown.push(key.clone())
+        }
+        if std.text.trim(reason).is_empty() {
+            return .Some("empty ALLOWED_NON_EXACT reason for $key")
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let formatted = cli_format_str_list(unknown.view_of())
+        return .Some("ALLOWED_NON_EXACT references unknown cases: $formatted")
+    }
+    .None
+}
+
+priv fn CliRunner.run_suite(
+    oracle_bin: str,
+    blood_bin: str,
+    cases: [CliCase],
+    now_ms: i64,
+    tmp_dir: str,
+) -> CliSuiteSummary needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let summary = CliSuiteSummary {}
+    for idx in 0..cases.len() {
+        let item = cases[idx]
+        summary.total = summary.total + 1
+        let padded = CliRunner.pad_index(idx)
+        let o_root = std.path.join(tmp_dir, "c$padded-o")
+        let b_root = std.path.join(tmp_dir, "c$padded-b")
+        let o_res = CliRunner.run_case_bin(oracle_bin, item, o_root)?
+        let b_res = CliRunner.run_case_bin(blood_bin, item, b_root)?
+        let outcome = cli_compare_case(item, o_res, b_res)
+        if outcome.json_checked {
+            summary.json_total = summary.json_total + 1
+            if outcome.json_exact {
+                summary.json_exact = summary.json_exact + 1
+            }
+        }
+        if outcome.config_written {
+            summary.config_total = summary.config_total + 1
+            if outcome.config_exact {
+                summary.config_exact = summary.config_exact + 1
+            } else if outcome.config_ws_only {
+                summary.config_ws = summary.config_ws + 1
+            }
+        }
+        if outcome.ok {
+            summary.passed = summary.passed + 1
+            if outcome.exact {
+                summary.exact = summary.exact + 1
+            } else {
+                summary.non_exact_passes.push(outcome.diff)
+            }
+        } else {
+            summary.failures.push(outcome.diff)
+        }
+    }
+
+    if std.os.target() is .Linux {
+        CliRunner.run_non_utf8_check(mut summary, blood_bin, tmp_dir)?
+    }
+
+    // EPIPE checks: read end closed before spawning.
+    let epipe_root = std.path.join(tmp_dir, "epipe")
+    std.sys.Fs.make_dir_all(std.path.join(epipe_root, "support"))?
+    let epipe_config_dir = std.path.join(epipe_root, "cfg")
+    std.sys.Fs.make_dir_all(epipe_config_dir)?
+    std.sys.write_text(std.path.join(epipe_config_dir, "config.toml"), cli_populated_config())?
+    cli_write_journal_fixture(epipe_root, now_ms)?
+
+    let epipe_cases: Vec<(str, Vec<str>)> = [
+        ("epipe_help", ["--help"]),
+        ("epipe_config_show", ["config", "show"]),
+        ("epipe_doctor", ["doctor"]),
+    ]
+    for entry in epipe_cases {
+        let (label, epipe_arg_list) = entry
+        let epipe_args = epipe_arg_list.view_of()
+        summary.total = summary.total + 1
+        let o_res = CliRunner.run_epipe_check(oracle_bin, epipe_args, epipe_root, "$label-o")?
+        let b_res = CliRunner.run_epipe_check(blood_bin, epipe_args, epipe_root, "$label-b")?
+        if b_res.returncode == 0
+            && b_res.stderr.is_empty()
+            && o_res.returncode == 0
+            && o_res.stderr.is_empty()
+        {
+            summary.passed = summary.passed + 1
+            summary.exact = summary.exact + 1
+        } else {
+            let o_err = cli_format_bytes(o_res.stderr.view_of())
+            let b_err = cli_format_bytes(b_res.stderr.view_of())
+            summary.failures.push(
+                "FAIL $label: oracle=(${o_res.returncode}, $o_err) blood=(${b_res.returncode}, $b_err)",
+            )
+        }
+    }
+
+    summary
+}
+
+priv fn CliRunner.read_example_config(root: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let fixtures_dir = std.path.join(root, "fixtures")
+    let example_path = std.path.join(fixtures_dir, "config.example.toml")
+    try {
+        .Ok(std.sys.Fs.read_text(example_path)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed to read $path: $kind")
+        std.Malformed { at } => .Err("invalid UTF-8 in $example_path at byte $at")
+    }
+}
+
+/// Entry point for `spaceman-dev parity-cli [--root <dir>] (--self-test | <oracle-bin> <blood-bin>)`.
+priv fn run_parity_cli(
+    args: [str],
+) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let parsed = match CliRunner.parse_args(args) {
+        .Ok(value) => value
+        .Err(message) => {
+            std.sys.Stdio.eprintln("parity-cli: $message")
+            std.sys.Stdio.eprintln("usage: parity-cli [--root <dir>] <oracle-bin> <blood-bin>")
+            return 2
+        }
+    }
+
+    if parsed.self_test {
+        if !parsed.positional.is_empty() {
+            std.sys.Stdio.eprintln("usage: parity-cli [--root <dir>] --self-test")
+            return 2
+        }
+        if cli_verify_red_witness() is .Some(message) {
+            std.sys.Stdio.eprintln("parity-cli: $message")
+            return 1
+        }
+        let example_config = match CliRunner.read_example_config(parsed.root) {
+            .Ok(text) => text
+            .Err(message) => {
+                std.sys.Stdio.eprintln("parity-cli: $message")
+                return 1
+            }
+        }
+        let now_ms = std.time.wall_ns() / 1_000_000
+        let cases = cli_build_cases(example_config, now_ms)
+        if CliRunner.validate_catalog(cases.view_of()) is .Some(message) {
+            std.sys.Stdio.eprintln("parity-cli: $message")
+            return 1
+        }
+        let line = "parity-cli: self-test ok (${cases.len()} differential cases, red-witness verified)"
+        return if CliRunner.write_line(line) { 0 } else { 1 }
+    }
+
+    if parsed.positional.len() != 2 {
+        std.sys.Stdio.eprintln("usage: parity-cli [--root <dir>] <oracle-bin> <blood-bin>")
+        return 2
+    }
+
+    let oracle_bin = match try std.sys.Fs.resolve(parsed.positional[0]) {
+        .Ok(path) => path
+        .Err(err) => {
+            std.sys.Stdio.eprintln("parity-cli: failed to resolve oracle binary: $err")
+            return 2
+        }
+    }
+    let blood_bin = match try std.sys.Fs.resolve(parsed.positional[1]) {
+        .Ok(path) => path
+        .Err(err) => {
+            std.sys.Stdio.eprintln("parity-cli: failed to resolve blood binary: $err")
+            return 2
+        }
+    }
+
+    if cli_verify_red_witness() is .Some(message) {
+        std.sys.Stdio.eprintln("parity-cli: $message")
+        return 1
+    }
+
+    let example_config = match CliRunner.read_example_config(parsed.root) {
+        .Ok(text) => text
+        .Err(message) => {
+            std.sys.Stdio.eprintln("parity-cli: $message")
+            return 1
+        }
+    }
+
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let cases = cli_build_cases(example_config, now_ms)
+
+    let tmp_dir_guard = match try std.r#test.TempDir.with_prefix("spaceman-parity-cli") {
+        .Ok(dir) => dir
+        .Err(err) => {
+            std.sys.Stdio.eprintln("parity-cli: failed to create temp dir: $err")
+            return 1
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp_dir_guard)
+    let tmp_dir = tmp_dir_guard.path()
+
+    let suite_result = try CliRunner.run_suite(
+        oracle_bin,
+        blood_bin,
+        cases.view_of(),
+        now_ms,
+        tmp_dir,
+    )
+
+    let summary = match suite_result {
+        .Ok(value) => value
+        .Err(err) => {
+            std.sys.Stdio.eprintln("parity-cli: I/O error: $err")
+            return 1
+        }
+    }
+
+    if !summary.non_exact_passes.is_empty() {
+        let count = summary.non_exact_passes.len()
+        if !CliRunner.write_line("parity-cli: $count allowlisted non-exact passing case(s):") {
+            return 1
+        }
+        for item in summary.non_exact_passes {
+            if !CliRunner.write_line(item) {
+                return 1
+            }
+        }
+    }
+
+    if !summary.failures.is_empty() {
+        let fail_count = summary.failures.len()
+        let shown = if fail_count < CLI_MAX_FAILURES_SHOWN {
+            fail_count
+        } else {
+            CLI_MAX_FAILURES_SHOWN
+        }
+        std.sys.Stdio.eprintln(
+            "parity-cli: FAILED (${summary.passed}/${summary.total} passed, $fail_count failed; showing first $shown)",
+        )
+        for i in 0..shown {
+            std.sys.Stdio.eprintln(summary.failures[i])
+        }
+        return 1
+    }
+
+    let non_exact_count = summary.non_exact_passes.len()
+    let report = "parity-cli: ${summary.passed}/${summary.total} passed (${summary.exact} byte-identical, $non_exact_count allowlisted non-exact, json ${summary.json_exact}/${summary.json_total} exact, config-writes ${summary.config_exact}/${summary.config_total} exact/${summary.config_ws} ws-only, red-witness verified)"
+    if CliRunner.write_line(report) { 0 } else { 1 }
+}

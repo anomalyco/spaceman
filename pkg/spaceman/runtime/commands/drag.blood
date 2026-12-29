@@ -1,0 +1,836 @@
+/// Pointer tile-drag preview and drop commit.
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum DragDropTarget {
+    /// Dock into a full-height half-width column on the display's left or right edge, or a
+    /// full-width half-height row on a portrait display's top or bottom.
+    DisplayEdge { direction: spaceman.Direction }
+    /// Swap with or nest beside another tile on the same workspace.
+    LocalTile { target: spaceman.PhysicalWindowId, direction: Option<spaceman.Direction> }
+    /// Move to another display's active workspace.
+    OtherWorkspace { workspace: spaceman.WorkspaceId, drop: CrossDisplayDrop }
+    /// The drag started in Fullscreen Layout; toggling Split mid-drag must not turn its release
+    /// into an accidental drop.
+    IgnoredFullscreen
+    /// Return to the pre-drag layout without editing it.
+    None
+}
+
+priv struct DragOverlayState {
+    priv layout: spaceman.LayoutTree
+    priv pointer_bounds: Option<PointerBounds>
+    priv shown: Option<((i32, i32), DragDropTarget)>
+    priv target_snapshot: Option<(spaceman.WorkspaceId, spaceman.DeckMode, spaceman.LayoutTree)>
+    priv previewed_target: Option<spaceman.WorkspaceId>
+    priv restored_failed: u64
+}
+
+priv struct LocalDropPlan {
+    priv source: spaceman.WorkspaceId
+    priv window: spaceman.PhysicalWindowId
+    priv pre_drag_layout: spaceman.LayoutTree
+    priv effective_bounds: Option<PointerBounds>
+    priv shown: ((i32, i32), DragDropTarget)
+    priv started_in_fullscreen: bool
+    priv candidate: Option<spaceman.LayoutTree>
+    priv phase: GesturePhase
+    priv restored_failed: u64
+    priv source_output: spaceman.Rect
+    priv source_settings: spaceman.Settings
+}
+
+priv fn DragDropTarget.merge_bounds(
+    existing: Option<PointerBounds>,
+    incoming: Option<PointerBounds>,
+) -> Option<PointerBounds> {
+    match (existing, incoming) {
+        (.Some(current), .Some(added)) => {
+            let merged = current
+            merged.merge(added)
+            .Some(merged)
+        }
+        (.None, .Some(added)) => .Some(added)
+        (current, .None) => current
+    }
+}
+
+priv fn drop_window_tracked(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+    bounds: Option<PointerBounds>,
+    pressed_at: Option<std.time.Instant>,
+    phase: GesturePhase,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let .Some(source) = runtime.workspaces.workspace_of(window) else {
+        let failed = take_and_restore_superseded_gesture(mut runtime, .None, phase, outputs)
+        if phase is .Preview {
+            return runtime_status(runtime, failed, outputs)
+        }
+        let dropped = drop_floating_window(mut runtime, window, outputs.clone())?
+        match move dropped {
+            .Some(moved) => return moved
+            .None => {}
+        }
+        return cycle_workspace(mut runtime, move outputs)?
+    }
+    if !is_workspace_visible(runtime, source, outputs)
+        || !runtime.scope.manages_selector(runtime.workspaces.assignment(source))
+        || park_table_contains(runtime.parked, window)
+    {
+        let failed = take_and_restore_superseded_gesture(mut runtime, .None, phase, outputs)
+        return runtime_status(runtime, failed, outputs)
+    }
+    let source_output = output_for(runtime.workspaces, source, outputs)
+    let gesture_started_fullscreen = match runtime.gesture {
+        .Some(overlay) => if overlay.window == window && overlay.workspace == source {
+            match overlay.kind {
+                .Drag { started_in_fullscreen, .. } => started_in_fullscreen
+                .Resize => false
+            }
+        } else {
+            false
+        }
+        .None => false
+    }
+    // Fullscreen Layout left after the button went down, possibly before the worker saw any preview
+    // of this drag (#619).
+    let left_fullscreen_after_press = match (pressed_at, runtime.fullscreen_left_at.get_cloned(source)) {
+        (.Some(pressed), .Some(left)) => spaceman.instant_le(pressed, left)
+        _ => false
+    }
+    let source_is_monocle = runtime.workspaces.deck(source).is_monocle()
+    let started_in_fullscreen =
+        source_is_monocle || gesture_started_fullscreen || left_fullscreen_after_press
+    let cross_display_from_monocle = source_is_monocle
+        && match shown_at(runtime, point, outputs) {
+            .Some(target) => target != source
+            .None => false
+        }
+    if (source_is_monocle && !cross_display_from_monocle)
+        || (!source_is_monocle && started_in_fullscreen)
+    {
+        // Same-display Fullscreen Layout ignores pointer drags, and leaving Fullscreen mid-drag
+        // never commits an accidental drop (#392, #619).
+        let (merged_bounds, failed) =
+            DragDropTarget.take_fullscreen_state(mut runtime, window, source, bounds, phase, outputs)
+        if phase is .Preview {
+            let layout = runtime.workspaces.engine(source).layout().to_owned()
+            runtime.gesture = .Some(GestureOverlay {
+                window
+                workspace: source
+                kind: .Drag {
+                    layout: move layout
+                    pointer_bounds: merged_bounds
+                    shown: .Some((point, .IgnoredFullscreen))
+                    target_snapshot: .None
+                    previewed_target: .None
+                    drop_outline: .None
+                    started_in_fullscreen: true
+                }
+            })
+            return runtime_status(runtime, failed, outputs)
+        }
+        forget_readback(mut runtime, source, window)
+        // A tile let go a point or two from its frame is still inside the write tolerance, so
+        // restore it exactly (#613).
+        let _ = runtime.exact_spacing_workspaces.insert(source)
+        let layout = layout_workspace(mut runtime, source, source_output)
+        return runtime_status(runtime, failed + layout.failed, outputs)
+    }
+    forget_readback(mut runtime, source, window)
+    if DragDropTarget.moved_mid_drag(runtime, window, source, point, bounds) is .Some(left) {
+        return DragDropTarget.settle_moved_mid_drag(
+            mut runtime,
+            window,
+            left,
+            source,
+            phase,
+            outputs,
+        )?
+    }
+
+    let overlay_state =
+        DragDropTarget.take_overlay(mut runtime, window, source, bounds, phase, outputs)
+    let DragOverlayState {
+        layout: pre_drag_layout,
+        pointer_bounds: effective_bounds,
+        shown,
+        target_snapshot,
+        previewed_target: prev_target,
+        restored_failed,
+    } = move overlay_state
+    let source_settings = layout_settings(runtime, source_output)
+    // Released where the last preview was shown, with the pointer nowhere new since, the drop is
+    // what that preview showed, even if settings changed in between (#390). A destination workspace
+    // that stopped being shown on the display under the pointer while the button was held no longer
+    // stands, whether it was hidden (#550), moved to another display (#605), or changed
+    // deck/layout/tile bindings.
+    let valid_shown: Option<DragDropTarget> = match shown {
+        .Some((at, candidate_target)) => if at == point
+            && DragDropTarget.shown_still_valid(
+                runtime,
+                point,
+                candidate_target,
+                target_snapshot,
+                source_is_monocle,
+                outputs,
+            )
+        {
+            .Some(candidate_target)
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let target = match valid_shown {
+        .Some(kept) => kept
+        .None => DragDropTarget.resolve(
+            runtime,
+            window,
+            source,
+            point,
+            source_output,
+            source_settings.usable(),
+            effective_bounds,
+            outputs,
+        )
+    }
+    let next_other_workspace: Option<spaceman.WorkspaceId> = match target {
+        .OtherWorkspace { workspace, .. } => .Some(workspace)
+        _ => .None
+    }
+    let failed_so_far = restored_failed
+    if prev_target is .Some(prev) {
+        if prev != source {
+            let switched_away = next_other_workspace != .Some(prev)
+                || (phase is .Preview && runtime.workspaces.deck(prev).is_monocle())
+            if switched_away {
+                failed_so_far = failed_so_far
+                    + restore_previewed_workspace(mut runtime, prev, window, phase, outputs)
+            }
+        }
+    }
+
+    match target {
+        .OtherWorkspace { workspace: target_ws, drop } => {
+            if phase is .Preview {
+                let snapshot = (
+                    target_ws,
+                    runtime.workspaces.deck(target_ws),
+                    runtime.workspaces.engine(target_ws).layout().to_owned(),
+                )
+                let (preview_failed, previewed_target, drop_outline) =
+                    drag_preview_cross_display_drop(
+                        mut runtime,
+                        window,
+                        source,
+                        source_settings,
+                        target_ws,
+                        drop,
+                        outputs,
+                    )
+                runtime.gesture = .Some(GestureOverlay {
+                    window
+                    workspace: source
+                    kind: .Drag {
+                        layout: move pre_drag_layout
+                        pointer_bounds: effective_bounds
+                        shown: .Some((point, .OtherWorkspace { workspace: target_ws, drop }))
+                        target_snapshot: .Some(move snapshot)
+                        previewed_target
+                        drop_outline: move drop_outline
+                        started_in_fullscreen
+                    }
+                })
+                return runtime_status(runtime, failed_so_far + preview_failed, outputs)
+            }
+            let status =
+                move_window_with_drop(mut runtime, window, target_ws, .Some(drop), move outputs)?
+            status.failed = status.failed + failed_so_far
+            status
+        }
+        .DisplayEdge { direction } => {
+            let candidate = pre_drag_layout.clone()
+            let changed = match runtime.workspaces.engine(source).slot_for_window(window) {
+                .Some(slot) => candidate.create_implicit_split(slot, direction)
+                .None => false
+            }
+            let next_candidate: Option<spaceman.LayoutTree> = if changed {
+                .Some(move candidate)
+            } else {
+                .None
+            }
+            DragDropTarget.finish_local(
+                mut runtime,
+                LocalDropPlan {
+                    source
+                    window
+                    pre_drag_layout: move pre_drag_layout
+                    effective_bounds
+                    shown: (point, .DisplayEdge { direction })
+                    started_in_fullscreen
+                    candidate: move next_candidate
+                    phase
+                    restored_failed: failed_so_far
+                    source_output
+                    source_settings
+                },
+                outputs,
+            )?
+        }
+        .LocalTile { target: tile_target, direction } => {
+            let candidate = pre_drag_layout.clone()
+            let moved_slot = runtime.workspaces.engine(source).slot_for_window(window)
+            let target_slot = runtime.workspaces.engine(source).slot_for_window(tile_target)
+            let changed = match (moved_slot, target_slot) {
+                (.Some(moved), .Some(dest)) => match direction {
+                    .Some(dir) => candidate.move_relative(moved, dest, dir)
+                    .None => candidate.swap(moved, dest)
+                }
+                _ => false
+            }
+            let next_candidate: Option<spaceman.LayoutTree> = if changed {
+                .Some(move candidate)
+            } else {
+                .None
+            }
+            DragDropTarget.finish_local(
+                mut runtime,
+                LocalDropPlan {
+                    source
+                    window
+                    pre_drag_layout: move pre_drag_layout
+                    effective_bounds
+                    shown: (point, .LocalTile { target: tile_target, direction })
+                    started_in_fullscreen
+                    candidate: move next_candidate
+                    phase
+                    restored_failed: failed_so_far
+                    source_output
+                    source_settings
+                },
+                outputs,
+            )?
+        }
+        .None | .IgnoredFullscreen => DragDropTarget.finish_local(
+            mut runtime,
+            LocalDropPlan {
+                source
+                window
+                pre_drag_layout: move pre_drag_layout
+                effective_bounds
+                shown: (point, .None)
+                started_in_fullscreen
+                candidate: .None
+                phase
+                restored_failed: failed_so_far
+                source_output
+                source_settings
+            },
+            outputs,
+        )?
+    }
+}
+
+priv fn DragDropTarget.shown_still_valid(
+    runtime: WorkspaceRuntime,
+    point: (i32, i32),
+    target: DragDropTarget,
+    target_snapshot: Option<(spaceman.WorkspaceId, spaceman.DeckMode, spaceman.LayoutTree)>,
+    source_is_monocle: bool,
+    outputs: DisplayOutputs,
+) -> bool {
+    match target {
+        .OtherWorkspace { workspace, drop } => {
+            if shown_at(runtime, point, outputs) != .Some(workspace) {
+                return false
+            }
+            let snapshot_matches = match target_snapshot {
+                .Some((snap_ws, snap_deck, snap_layout)) => snap_ws == workspace
+                    && snap_deck == runtime.workspaces.deck(workspace)
+                    && runtime.workspaces.engine(workspace).layout() == snap_layout
+                .None => false
+            }
+            if !snapshot_matches {
+                return false
+            }
+            match drop {
+                .Tile { target: tile_target, .. } =>
+                    runtime.workspaces.engine(workspace).slot_for_window(tile_target).is_some()
+                .DisplayEdge | .Default => true
+            }
+        }
+        .IgnoredFullscreen => false
+        .DisplayEdge | .LocalTile | .None => !source_is_monocle
+    }
+}
+
+priv fn DragDropTarget.take_fullscreen_state(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    bounds: Option<PointerBounds>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> (Option<PointerBounds>, u64) needs { Backend } {
+    let taken = runtime.gesture.take()
+    let .Some(overlay) = move taken else {
+        return (bounds, 0)
+    }
+    let current_source: Option<spaceman.WorkspaceId> = match phase {
+        .Preview => .None
+        .Commit => .Some(source)
+    }
+    let GestureOverlay { window: dragged, workspace, kind } = move overlay
+    if dragged == window && workspace == source {
+        match move kind {
+            .Drag { pointer_bounds, previewed_target, .. } => {
+                let merged = DragDropTarget.merge_bounds(pointer_bounds, bounds)
+                let failed: u64 = match previewed_target {
+                    .Some(prev) => if prev != source {
+                        restore_previewed_workspace(mut runtime, prev, window, phase, outputs)
+                    } else {
+                        0
+                    }
+                    .None => 0
+                }
+                return (merged, failed)
+            }
+            .Resize => {
+                let other = GestureOverlay { window: dragged, workspace, kind: .Resize }
+                let failed =
+                    restore_superseded_overlay(mut runtime, move other, current_source, phase, outputs)
+                return (bounds, failed)
+            }
+        }
+    }
+    let other = GestureOverlay { window: dragged, workspace, kind: move kind }
+    let failed =
+        restore_superseded_overlay(mut runtime, move other, current_source, phase, outputs)
+    (bounds, failed)
+}
+
+/// The workspace the dragged window was previewed on, when a command moved it to `source` while the
+/// button was held and the pointer has gone nowhere new since that preview. Its old target belongs
+/// to the workspace it left, so it must not be classified afresh into a move back (#528).
+priv fn DragDropTarget.moved_mid_drag(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    point: (i32, i32),
+    bounds: Option<PointerBounds>,
+) -> Option<spaceman.WorkspaceId> {
+    let .Some(overlay) = runtime.gesture else {
+        return .None
+    }
+    let .Drag { pointer_bounds, shown, .. } = overlay.kind else {
+        return .None
+    }
+    let .Some((at, _)) = shown else {
+        return .None
+    }
+    let merged = DragDropTarget.merge_bounds(pointer_bounds, bounds)
+    if overlay.window == window
+        && overlay.workspace != source
+        && at == point
+        && merged == pointer_bounds
+    {
+        .Some(overlay.workspace)
+    } else {
+        .None
+    }
+}
+
+/// Keep the command's move: a preview waits, and the release lays out the workspace the window left
+/// and the one it joined.
+priv fn DragDropTarget.settle_moved_mid_drag(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    left: spaceman.WorkspaceId,
+    source: spaceman.WorkspaceId,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    if phase is .Preview {
+        let stale_target: Option<spaceman.WorkspaceId> = .None
+        let taken = runtime.gesture.take()
+        match move taken {
+            .Some(overlay) => {
+                let GestureOverlay { window: dragged, workspace, kind } = move overlay
+                match move kind {
+                    .Drag {
+                        layout,
+                        pointer_bounds,
+                        shown,
+                        target_snapshot,
+                        previewed_target,
+                        started_in_fullscreen,
+                        ..
+                    } => {
+                        if previewed_target is .Some(prev) {
+                            if prev != left && prev != source {
+                                stale_target = .Some(prev)
+                            }
+                        }
+                        runtime.gesture = .Some(GestureOverlay {
+                            window: dragged
+                            workspace
+                            kind: .Drag {
+                                layout: move layout
+                                pointer_bounds
+                                shown
+                                target_snapshot: move target_snapshot
+                                previewed_target: .None
+                                drop_outline: .None
+                                started_in_fullscreen
+                            }
+                        })
+                    }
+                    .Resize => {
+                        runtime.gesture = .Some(GestureOverlay {
+                            window: dragged
+                            workspace
+                            kind: .Resize
+                        })
+                    }
+                }
+            }
+            .None => {}
+        }
+        let failed: u64 = match stale_target {
+            .Some(prev) => restore_previewed_workspace(mut runtime, prev, window, .Preview, outputs)
+            .None => 0
+        }
+        return runtime_status(runtime, failed, outputs)
+    }
+    let taken = runtime.gesture.take()
+    let prev_target: Option<spaceman.WorkspaceId> = match move taken {
+        .Some(overlay) => {
+            let GestureOverlay { kind, .. } = move overlay
+            match move kind {
+                .Drag { previewed_target, .. } => match previewed_target {
+                    .Some(prev) => if prev != left && prev != source { .Some(prev) } else { .None }
+                    .None => .None
+                }
+                .Resize => .None
+            }
+        }
+        .None => .None
+    }
+    let failed: u64 = 0
+    if prev_target is .Some(prev) {
+        failed = failed + restore_previewed_workspace(mut runtime, prev, window, .Commit, outputs)
+    }
+    if is_workspace_visible(runtime, left, outputs) {
+        let left_output = output_for(runtime.workspaces, left, outputs)
+        failed = failed + layout_workspace(mut runtime, left, left_output).failed
+    }
+    let source_output = output_for(runtime.workspaces, source, outputs)
+    failed = failed + layout_workspace(mut runtime, source, source_output).failed
+    persist_workspace_state_if_changed(mut runtime)?
+    runtime_status(runtime, failed, outputs)
+}
+
+/// The drag's layout at its start, the pointer's extent so far, the target its last preview showed,
+/// and any destination workspace whose siblings were previewed. A drag of another window starts
+/// over, and so does one whose workspace layout an earlier command already edited (#524).
+priv fn DragDropTarget.take_overlay(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    bounds: Option<PointerBounds>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> DragOverlayState needs { Backend } {
+    let taken = runtime.gesture.take()
+    let .Some(overlay) = move taken else {
+        return DragOverlayState {
+            layout: runtime.workspaces.engine(source).layout().to_owned()
+            pointer_bounds: bounds
+            shown: .None
+            target_snapshot: .None
+            previewed_target: .None
+            restored_failed: 0
+        }
+    }
+    let GestureOverlay { window: dragged, workspace, kind } = move overlay
+    if dragged == window && workspace == source {
+        match move kind {
+            .Drag {
+                layout,
+                pointer_bounds,
+                shown,
+                target_snapshot,
+                previewed_target,
+                ..
+            } => {
+                let shown_with = pointer_bounds
+                let merged = DragDropTarget.merge_bounds(pointer_bounds, bounds)
+                // A pointer that has been somewhere new since that preview (out of an edge band and
+                // back while the worker was busy) may have armed a different target, so the shown
+                // one no longer stands (#495).
+                let kept_shown: Option<((i32, i32), DragDropTarget)> = if merged == shown_with { shown } else { .None }
+                let current = runtime.workspaces.engine(source).layout()
+                if current != layout {
+                    return DragOverlayState {
+                        layout: current.to_owned()
+                        pointer_bounds: merged
+                        shown: .None
+                        target_snapshot: .None
+                        previewed_target
+                        restored_failed: 0
+                    }
+                }
+                return DragOverlayState {
+                    layout: move layout
+                    pointer_bounds: merged
+                    shown: kept_shown
+                    target_snapshot: move target_snapshot
+                    previewed_target
+                    restored_failed: 0
+                }
+            }
+            .Resize => {
+                let other = GestureOverlay { window: dragged, workspace, kind: .Resize }
+                let failed =
+                    restore_superseded_overlay(mut runtime, move other, .Some(source), phase, outputs)
+                return DragOverlayState {
+                    layout: runtime.workspaces.engine(source).layout().to_owned()
+                    pointer_bounds: bounds
+                    shown: .None
+                    target_snapshot: .None
+                    previewed_target: .None
+                    restored_failed: failed
+                }
+            }
+        }
+    }
+    let other = GestureOverlay { window: dragged, workspace, kind: move kind }
+    let failed =
+        restore_superseded_overlay(mut runtime, move other, .Some(source), phase, outputs)
+    DragOverlayState {
+        layout: runtime.workspaces.engine(source).layout().to_owned()
+        pointer_bounds: bounds
+        shown: .None
+        target_snapshot: .None
+        previewed_target: .None
+        restored_failed: failed
+    }
+}
+
+priv fn DragDropTarget.resolve(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    point: (i32, i32),
+    source_output: spaceman.Rect,
+    usable: spaceman.Rect,
+    bounds: Option<PointerBounds>,
+    outputs: DisplayOutputs,
+) -> DragDropTarget {
+    let source_is_monocle = runtime.workspaces.deck(source).is_monocle()
+    if !source_is_monocle {
+        let edge_drop = drag_display_edge_or_row_drop(point, source_output, usable, bounds, outputs)
+        if edge_drop is .Some(direction) {
+            return .DisplayEdge { direction }
+        }
+    }
+    let tiles = navigation_tiles(runtime, outputs)
+    if !source_is_monocle {
+        for tile in tiles {
+            if tile.workspace == source
+                && tile.window != window
+                && tile.frame.contains(point.0, point.1)
+            {
+                return .LocalTile {
+                    target: tile.window
+                    direction: drag_drop_direction(point, tile.frame)
+                }
+            }
+        }
+    }
+    let shown_other: Option<spaceman.WorkspaceId> = match shown_at(runtime, point, outputs) {
+        .Some(workspace) => if workspace != source { .Some(workspace) } else { .None }
+        .None => .None
+    }
+    let other: Option<spaceman.WorkspaceId> = match shown_other {
+        .Some(workspace) => .Some(workspace)
+        .None => for tile in tiles {
+            if tile.workspace != source
+                && tile.window != window
+                && runtime.scope.manages_selector(runtime.workspaces.assignment(tile.workspace))
+                && tile.frame.contains(point.0, point.1)
+            {
+                break .Some(tile.workspace)
+            }
+        } else {
+            .None
+        }
+    }
+    if other is .Some(target) {
+        let drop = drag_resolve_cross_display_drop(
+            runtime,
+            window,
+            target,
+            point,
+            bounds,
+            tiles.view_of(),
+            outputs,
+        )
+        return .OtherWorkspace { workspace: target, drop }
+    }
+    .None
+}
+
+/// The managed workspace shown on the display under `point`, if any.
+priv fn shown_at(
+    runtime: WorkspaceRuntime,
+    point: (i32, i32),
+    outputs: DisplayOutputs,
+) -> Option<spaceman.WorkspaceId> {
+    let .Some(display) = outputs.display_at(point) else {
+        return .None
+    }
+    for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == display.id && runtime.scope.manages_selector(resolved.selector) {
+            return .Some(resolved.workspace)
+        }
+    }
+    .None
+}
+
+priv fn DragDropTarget.finish_local(
+    mut runtime: WorkspaceRuntime,
+    move plan: LocalDropPlan,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let LocalDropPlan {
+        source,
+        window,
+        pre_drag_layout,
+        effective_bounds,
+        shown,
+        started_in_fullscreen,
+        candidate,
+        phase,
+        restored_failed,
+        source_output,
+        source_settings,
+    } = move plan
+    if phase is .Preview {
+        let (failed, drop_outline): (u64, Option<UiDragOutline>) = match move candidate {
+            .Some(tree) => {
+                let placements = runtime.workspaces.engine(source).placements_for_tree(
+                    tree,
+                    source_settings,
+                    runtime.minimum_sizes,
+                )
+                let visible = visible_workspaces(runtime, outputs)
+                let source_index: Option<u64> = for index in 0..visible.len() {
+                    if visible[index].workspace == source {
+                        break .Some(index)
+                    }
+                } else {
+                    .None
+                }
+                let window_frame: Option<spaceman.Rect> = for placement in placements {
+                    if placement.window == .Some(window) {
+                        break .Some(placement.frame)
+                    }
+                } else {
+                    .None
+                }
+                let outline: Option<UiDragOutline> = match (source_index, window_frame) {
+                    (.Some(idx), .Some(frame)) => .Some(UiDragOutline {
+                        display_id: visible[idx].display_id.clone()
+                        screen: visible[idx].screen
+                        frame
+                    })
+                    _ => .None
+                }
+                let preview_failed = apply_gesture_preview(
+                    mut runtime,
+                    move placements,
+                    source,
+                    source_settings,
+                    window,
+                )
+                (preview_failed, move outline)
+            }
+            .None => (preview_saved_layout(mut runtime, source, source_settings, window), .None)
+        }
+        runtime.gesture = .Some(GestureOverlay {
+            window
+            workspace: source
+            kind: .Drag {
+                layout: move pre_drag_layout
+                pointer_bounds: effective_bounds
+                shown: .Some(shown)
+                target_snapshot: .None
+                previewed_target: .None
+                drop_outline: move drop_outline
+                started_in_fullscreen
+            }
+        })
+        return runtime_status(runtime, restored_failed + failed, outputs)
+    }
+    match move candidate {
+        .Some(tree) => {
+            runtime.workspaces.with_engine(source) { engine =>
+                engine.commit_layout_tree(tree.clone())
+            }
+            departed_spaces_forget_active_return(
+                mut runtime.space_transition.departed_layouts,
+                source,
+            )
+        }
+        .None => {}
+    }
+    DragDropTarget.note_tab_selected_mid_drag(mut runtime, source, window)
+    let layout = layout_workspace(mut runtime, source, source_output)
+    persist_workspace_state_if_changed(mut runtime)?
+    runtime_status(runtime, restored_failed + layout.failed, outputs)
+}
+
+/// A native tab selected while the button was held: the incoming tab is where the drag left the
+/// group, and no cycle ran to see the outgoing one there. Remember that frame as the dragged tile's
+/// last observed one, so the next cycle hands the incoming tab the tile and its committed size
+/// instead of a new equal split (#750).
+priv fn DragDropTarget.note_tab_selected_mid_drag(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    dragged: spaceman.PhysicalWindowId,
+) needs { Backend } {
+    let .Some(incoming) = Backend.focused_window() else {
+        return
+    }
+    if incoming.app != dragged.app
+        || incoming == dragged
+        || runtime.workspaces.workspace_of_any(incoming).is_some()
+    {
+        return
+    }
+    let .Some(frame) = Backend.window_server_frame(incoming) else {
+        return
+    }
+    runtime.workspaces.with_engine(workspace) { engine =>
+        if engine.slot_for_window(dragged) is .Some(slot) {
+            engine.record_observed_frame(slot, frame)
+        }
+    }
+}
+
+/// Show the siblings where the saved layout puts them, a minimum-size fit and any resize of it
+/// included (#388).
+priv fn preview_saved_layout(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    settings: spaceman.Settings,
+    dragged: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend } {
+    let placements = runtime.workspaces.engine(workspace).placements(settings)
+    apply_gesture_preview(mut runtime, move placements, workspace, settings, dragged)
+}

@@ -1,0 +1,556 @@
+/// Exhaustive `verify.Model` check, mutation break gates, and stateful `verify.property`
+/// tests for window residency invariants and `WorkspaceState` persistence.
+namespace spaceman
+
+/// Per-window residency stored with independent fields so mutated models can represent
+/// illegal overlapping states and prove the invariants catch them.
+@derive(Copy, Eq, Hash, Show)
+priv struct WindowSlotState {
+    /// `0` = not tiled, `1` = workspace 1, `2` = workspace 2.
+    priv tiled: u8 = 0
+    /// `0` = not floating, `1` = workspace 1, `2` = workspace 2.
+    priv floating: u8 = 0
+    /// `0` = none, `1` = manual, `2` = automatic.
+    priv float_cause: u8 = 0
+    /// `0` = not in scratchpad, `1` = hidden, `2` = shown on ws 1, `3` = shown on ws 2.
+    priv scratch: u8 = 0
+    priv hand_pin: bool = false
+    priv rule_pin: bool = false
+}
+
+/// Abstract state for 2 windows across 2 workspaces (plus scratchpad relative order).
+/// Sound reachable space is `22 * 22 + 9 = 493` states.
+@derive(Copy, Eq, Hash, Show)
+priv struct ResState {
+    priv first: WindowSlotState
+    priv second: WindowSlotState
+    /// True only when both windows are in the scratchpad and `second` precedes `first`.
+    priv second_before_first: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ResAct {
+    Tile { win: u8, ws: u8 }
+    Float { win: u8, ws: u8, cause: FloatCause }
+    Pin { win: u8 }
+    Unpin { win: u8 }
+    RulePin { win: u8 }
+    RuleUnpin { win: u8 }
+    Stash { win: u8 }
+    ShowScratchpad { win: u8, ws: u8 }
+    HideScratchpad { win: u8 }
+    LeaveScratchpad { win: u8 }
+    Forget { win: u8 }
+    Move { win: u8, ws: u8 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResVariant {
+    Sound
+    /// Stashing a window forgets to clear its floating residency.
+    DoubleResidencyBug
+    /// Tiling a floating window forgets to clear its pins.
+    PinnedTileBug
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResModel {
+    priv variant: ResVariant
+}
+
+priv fn model_workspace_id(code: u8) -> WorkspaceId {
+    if code == 1 { WorkspaceId.one() } else { WorkspaceId.two() }
+}
+
+priv fn model_window_id(index: u8) -> PhysicalWindowId {
+    PhysicalWindowId.new(AppInstanceId.new(7, 42), (index + 1).to_u32())
+}
+
+priv fn model_step_window(
+    variant: ResVariant,
+    cur: WindowSlotState,
+    act: ResAct,
+) -> (WindowSlotState, bool) {
+    // Second tuple element is true when the window was just pushed to the back of the scratchpad.
+    let next = cur
+    let sent_to_back = false
+    match act {
+        .Tile { ws, .. } => {
+            if cur.tiled == 0 {
+                next.tiled = ws
+                next.floating = 0
+                next.float_cause = 0
+                next.scratch = 0
+                if !(variant is .PinnedTileBug) {
+                    next.hand_pin = false
+                    next.rule_pin = false
+                }
+            }
+        }
+        .Float { ws, cause, .. } => {
+            if cur.tiled == 0 {
+                let keep_hand = if cur.floating != 0 { cur.hand_pin } else { false }
+                let keep_rule = if cur.floating != 0 { cur.rule_pin } else { false }
+                next.floating = ws
+                next.float_cause = if cause is .Manual { 1 } else { 2 }
+                next.scratch = 0
+                next.hand_pin = keep_hand
+                next.rule_pin = keep_rule
+            }
+        }
+        .Pin(_) => {
+            if cur.floating != 0 {
+                next.hand_pin = true
+            } else if cur.scratch >= 2 {
+                // Pinning a summoned scratchpad window promotes it to a manual float.
+                next.floating = cur.scratch - 1
+                next.float_cause = 1
+                next.scratch = 0
+                next.hand_pin = true
+                next.rule_pin = false
+            }
+        }
+        .Unpin(_) => {
+            if cur.floating != 0 {
+                next.hand_pin = false
+            }
+        }
+        .RulePin(_) => {
+            if cur.floating != 0 {
+                next.rule_pin = true
+            }
+        }
+        .RuleUnpin(_) => {
+            if cur.floating != 0 {
+                next.rule_pin = false
+            }
+        }
+        .Stash(_) => {
+            if cur.tiled == 0 && cur.scratch == 0 {
+                if !(variant is .DoubleResidencyBug) {
+                    next.floating = 0
+                    next.float_cause = 0
+                }
+                next.hand_pin = false
+                next.rule_pin = false
+                next.scratch = 1
+                sent_to_back = true
+            }
+        }
+        .ShowScratchpad { ws, .. } => {
+            if cur.scratch != 0 {
+                next.scratch = ws + 1
+            }
+        }
+        .HideScratchpad(_) => {
+            if cur.scratch != 0 {
+                next.scratch = 1
+                sent_to_back = true
+            }
+        }
+        .LeaveScratchpad(_) => {
+            if cur.scratch == 1 {
+                next.scratch = 0
+            } else if cur.scratch >= 2 {
+                next.floating = cur.scratch - 1
+                next.float_cause = 1
+                next.scratch = 0
+                next.hand_pin = false
+                next.rule_pin = false
+            }
+        }
+        .Forget(_) => {
+            if cur.tiled != 0 {
+                next.tiled = 0
+            } else if cur.floating != 0 || cur.scratch >= 2 {
+                next.floating = 0
+                next.float_cause = 0
+                next.scratch = 0
+                next.hand_pin = false
+                next.rule_pin = false
+            }
+        }
+        .Move { ws, .. } => {
+            if cur.tiled != 0 && cur.tiled != ws {
+                next.tiled = ws
+            }
+        }
+    }
+    (next, sent_to_back)
+}
+
+priv fn model_action_window(act: ResAct) -> u8 {
+    match act {
+        .Tile { win, .. } => win
+        .Float { win, .. } => win
+        .Pin(win) => win
+        .Unpin(win) => win
+        .RulePin(win) => win
+        .RuleUnpin(win) => win
+        .Stash(win) => win
+        .ShowScratchpad { win, .. } => win
+        .HideScratchpad(win) => win
+        .LeaveScratchpad(win) => win
+        .Forget(win) => win
+        .Move { win, .. } => win
+    }
+}
+
+priv fn model_check_window(slot: WindowSlotState, mut broken: Vec<verify.FailureId>) {
+    let count: u8 = 0
+    if slot.tiled != 0 { count += 1 }
+    if slot.floating != 0 { count += 1 }
+    if slot.scratch != 0 { count += 1 }
+    if count > 1 {
+        broken.push(verify.FailureId.invariant("residency", .Custom("double_residency")))
+    }
+    if (slot.hand_pin || slot.rule_pin) && (slot.floating == 0 || slot.tiled != 0 || slot.scratch != 0) {
+        broken.push(verify.FailureId.invariant("pin", .Custom("pinned_non_float")))
+    }
+}
+
+priv fn model_apply_window(mut ws: Workspaces, win: PhysicalWindowId, slot: WindowSlotState) {
+    if slot.tiled != 0 {
+        ws.adopt_tile(win, model_workspace_id(slot.tiled), .Columns, Rect {}, .None)
+    } else if slot.floating != 0 {
+        let cause: FloatCause = if slot.float_cause == 1 { .Manual } else { .Automatic }
+        ws.float(win, model_workspace_id(slot.floating), cause)
+        if slot.hand_pin {
+            let _ = ws.pin(win)
+        }
+        if slot.rule_pin {
+            ws.set_rule_pinned(win, .Pinned)
+        }
+    } else if slot.scratch != 0 {
+        let _ = ws.stash(win, .None)
+        if slot.scratch >= 2 {
+            ws.show_scratchpad(win, model_workspace_id(slot.scratch - 1))
+        }
+    }
+}
+
+priv fn model_matches_restored(
+    restored: Workspaces,
+    win: PhysicalWindowId,
+    slot: WindowSlotState,
+) -> bool {
+    if slot.tiled != 0 {
+        return restored.residency(win) == .Some(.Tiled(model_workspace_id(slot.tiled)))
+            && !restored.is_pinned(win)
+    }
+    if slot.floating != 0 {
+        let expected = Residency.Floating {
+            workspace: model_workspace_id(slot.floating)
+            cause: .Restored
+            pin: Pin { by_hand: slot.hand_pin, by_rule: false }
+        }
+        return restored.residency(win) == .Some(expected)
+    }
+    if slot.scratch >= 2 {
+        // A summoned scratchpad window is listed in `floating_entries()`, so restore brings it
+        // back as an unpinned `Restored` float on the workspace where it was shown.
+        let expected = Residency.Floating {
+            workspace: model_workspace_id(slot.scratch - 1)
+            cause: .Restored
+            pin: Pin.default()
+        }
+        return restored.residency(win) == .Some(expected)
+    }
+    // Hidden scratchpad entries and unmanaged windows are not persisted.
+    restored.residency(win).is_none()
+}
+
+impl verify.Model<ResState, ResAct> for ResModel {
+    fn init(_m: Self, mut out: Vec<ResState>) {
+        out.push(ResState {
+            first: WindowSlotState {}
+            second: WindowSlotState {}
+            second_before_first: false
+        })
+    }
+
+    fn actions(_m: Self, _s: ResState, mut out: Vec<ResAct>) {
+        for win in [0u8, 1u8] {
+            for ws in [1u8, 2u8] {
+                out.push(.Tile { win, ws })
+                out.push(.Float { win, ws, cause: .Manual })
+                out.push(.Float { win, ws, cause: .Automatic })
+                out.push(.ShowScratchpad { win, ws })
+                out.push(.Move { win, ws })
+            }
+            out.push(.Pin(win))
+            out.push(.Unpin(win))
+            out.push(.RulePin(win))
+            out.push(.RuleUnpin(win))
+            out.push(.Stash(win))
+            out.push(.HideScratchpad(win))
+            out.push(.LeaveScratchpad(win))
+            out.push(.Forget(win))
+        }
+    }
+
+    fn step(m: Self, s: ResState, a: ResAct) -> Option<ResState> {
+        let win = model_action_window(a)
+        let first = s.first
+        let second = s.second
+        let order = s.second_before_first
+        if win == 0 {
+            let (updated, to_back) = model_step_window(m.variant, first, a)
+            first = updated
+            if to_back && second.scratch != 0 {
+                order = true
+            }
+        } else {
+            let (updated, to_back) = model_step_window(m.variant, second, a)
+            second = updated
+            if to_back && first.scratch != 0 {
+                order = false
+            }
+        }
+        if first.scratch == 0 || second.scratch == 0 {
+            order = false
+        }
+        .Some(ResState { first, second, second_before_first: order })
+    }
+
+    fn check(_m: Self, s: ResState, mut broken: Vec<verify.FailureId>) {
+        model_check_window(s.first, mut broken)
+        model_check_window(s.second, mut broken)
+        if !broken.is_empty() {
+            return
+        }
+        let w0 = model_window_id(0)
+        let w1 = model_window_id(1)
+        let ws = Workspaces.default()
+        if s.second_before_first {
+            model_apply_window(mut ws, w1, s.second)
+            model_apply_window(mut ws, w0, s.first)
+        } else {
+            model_apply_window(mut ws, w0, s.first)
+            model_apply_window(mut ws, w1, s.second)
+        }
+        let saved = ws.state()
+        if (try saved.validate()).is_err() {
+            broken.push(verify.FailureId.invariant("state", .Custom("invalid_state")))
+            return
+        }
+        let restored = Workspaces.default()
+        restored.restore(saved.clone())
+        if restored.state() != saved
+            || !model_matches_restored(restored, w0, s.first)
+            || !model_matches_restored(restored, w1, s.second)
+        {
+            broken.push(verify.FailureId.invariant("state", .Custom("restore_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ResAct> for ResModel {
+    fn action_name(_m: Self, a: ResAct) -> str {
+        match a {
+            .Tile => "tile"
+            .Float => "float"
+            .Pin(_) => "pin"
+            .Unpin(_) => "unpin"
+            .RulePin(_) => "rule_pin"
+            .RuleUnpin(_) => "rule_unpin"
+            .Stash(_) => "stash"
+            .ShowScratchpad => "show_scratchpad"
+            .HideScratchpad(_) => "hide_scratchpad"
+            .LeaveScratchpad(_) => "leave_scratchpad"
+            .Forget(_) => "forget"
+            .Move => "move"
+        }
+    }
+}
+
+test "model: residency transitions preserve disjointness, pin law, and state restore" {
+    let explored = verify.spec<ResModel, ResState, ResAct>(ResModel { variant: .Sound })
+        .try_explore(verify.ExploreOptions {
+            name: "workspace_residency"
+            max_states: .Some(5_000u64)
+        })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() == 493
+}
+
+test "model: break gates catch double residency and pinned tile mutants" {
+    let double_proof = verify.spec<ResModel, ResState, ResAct>(
+        ResModel { variant: .DoubleResidencyBug },
+    ).try_explore(verify.ExploreOptions {
+        name: "workspace_residency_double_bug"
+        max_states: .Some(5_000u64)
+    }).verdict
+    verify.breaks(
+        "DoubleResidencyBug",
+        double_proof,
+        verify.BreakOptions {
+            op: .Some("residency")
+            kind: .Some(.Custom("double_residency"))
+        },
+    ).assert_caught()
+
+    let pinned_proof = verify.spec<ResModel, ResState, ResAct>(
+        ResModel { variant: .PinnedTileBug },
+    ).try_explore(verify.ExploreOptions {
+        name: "workspace_residency_pinned_tile_bug"
+        max_states: .Some(5_000u64)
+    }).verdict
+    verify.breaks(
+        "PinnedTileBug",
+        pinned_proof,
+        verify.BreakOptions {
+            op: .Some("pin")
+            kind: .Some(.Custom("pinned_non_float"))
+        },
+    ).assert_caught()
+}
+
+priv fn prop_pick_workspace(mut tape: std.Tape, ws: Workspaces) -> WorkspaceId {
+    if ws.is_per_display() {
+        let pick = tape.pick(5)
+        if pick == 0 { return WorkspaceId.one() }
+        if pick == 1 { return WorkspaceId.two() }
+        if pick == 2 { return WorkspaceId.six() }
+        if pick == 3 { return WorkspaceId.for_pool(1, 1) ?? WorkspaceId.one() }
+        return WorkspaceId.for_pool(1, 2) ?? WorkspaceId.two()
+    }
+    let pick = tape.pick(3)
+    if pick == 0 { WorkspaceId.one() }
+    else if pick == 1 { WorkspaceId.two() }
+    else { WorkspaceId.six() }
+}
+
+priv fn prop_check_workspaces(ws: Workspaces, windows: [PhysicalWindowId]) -> bool {
+    let pad = ws.scratchpad()
+    for win in windows {
+        let tiled_count: u64 = 0
+        for id in WorkspaceId.all_slots() {
+            if (ws.engine(id).slots().any { slot => slot.identity_window() == win }) {
+                tiled_count += 1
+            }
+        }
+        if tiled_count > 1 {
+            return false
+        }
+        let in_pad = pad.contains(win)
+        let float_ws = ws.floating_workspace_of(win)
+        let pinned = ws.is_pinned(win)
+        match ws.residency(win) {
+            .Some(.Tiled(_)) => {
+                if tiled_count != 1 || in_pad || float_ws.is_some() || pinned {
+                    return false
+                }
+            }
+            .Some(.Floating { workspace, .. }) => {
+                if tiled_count != 0 || in_pad || float_ws != .Some(workspace) {
+                    return false
+                }
+            }
+            .Some(.Scratchpad { shown_on, .. }) => {
+                if tiled_count != 0 || !in_pad || float_ws != shown_on || pinned {
+                    return false
+                }
+            }
+            .None => {
+                if tiled_count != 0 || in_pad || float_ws.is_some() || pinned {
+                    return false
+                }
+            }
+        }
+    }
+    let state = ws.state()
+    if (try state.validate()).is_err() {
+        return false
+    }
+    let encoded = state.to_json_str()
+    let decoded: Option<WorkspaceState> = try {
+        .Some(WorkspaceState.from_json_str(encoded)?)
+    } catch {
+        JsonError { .. } => .None
+    }
+    decoded == .Some(move state)
+}
+
+priv fn prop_run_residency_trial(mut tape: std.Tape) -> bool {
+    let app = AppInstanceId.new(11, 99)
+    let windows = [
+        PhysicalWindowId.new(app, 1),
+        PhysicalWindowId.new(app, 2),
+        PhysicalWindowId.new(app, 3),
+    ]
+    let ws = Workspaces.default()
+    let steps = tape.uint_span(1, 20)
+    for _ in 0..steps {
+        let win = windows[tape.pick(3)]
+        let target = prop_pick_workspace(mut tape, ws)
+        let op = tape.pick(14)
+        if op == 0 {
+            let mode: LayoutMode = if tape.bool() { .Columns } else { .Dwindle }
+            ws.adopt_tile(win, target, mode, Rect.new(0, 0, 1200, 800), .None)
+        } else if op == 1 {
+            let cause: FloatCause = if tape.bool() { .Manual } else { .Automatic }
+            ws.float(win, target, cause)
+        } else if op == 2 {
+            let _ = ws.pin(win)
+        } else if op == 3 {
+            let _ = ws.unpin(win)
+        } else if op == 4 {
+            let rule: RulePin = if tape.bool() { .Pinned } else { .Unpinned }
+            ws.set_rule_pinned(win, rule)
+        } else if op == 5 {
+            let size: Option<(i32, i32)> = if tape.bool() { .Some((640, 480)) } else { .None }
+            let _ = ws.stash(win, size)
+        } else if op == 6 {
+            ws.show_scratchpad(win, target)
+        } else if op == 7 {
+            let size: Option<(i32, i32)> = if tape.bool() { .Some((800, 600)) } else { .None }
+            ws.hide_scratchpad(win, size)
+        } else if op == 8 {
+            let _ = ws.leave_scratchpad(win)
+        } else if op == 9 {
+            let _ = ws.move_window(win, target)
+        } else if op == 10 {
+            let _ = ws.switch(target)
+        } else if op == 11 {
+            let mode: WorkspacePoolMode = if tape.bool() { .PerDisplay } else { .Shared }
+            ws.set_pool_mode(mode)
+        } else if op == 12 {
+            ws.forget_window(target, win)
+        } else {
+            ws.forget_floating(win)
+        }
+        if !prop_check_workspaces(ws, windows) {
+            return false
+        }
+    }
+    true
+}
+
+test "property: Workspaces preserves disjoint residency, valid state, and JSON round-trip" {
+    verify.property(verify.TrialOptions {
+        name: "Workspaces.residency_and_state"
+        seed: 0x50AC_E1B0u64
+        trials: 150u64
+    }) { tape => prop_run_residency_trial(mut tape) }
+}
+
+test "Workspaces.hand_float_to preserves last_focused_float on tab replacement" {
+    let app = AppInstanceId.new(11, 99)
+    let first = PhysicalWindowId.new(app, 1)
+    let second = PhysicalWindowId.new(app, 2)
+    let other = PhysicalWindowId.new(app, 3)
+    let one = WorkspaceId.one()
+    let ws = Workspaces.default()
+    ws.float(first, one, .Manual)
+    ws.float(other, one, .Manual)
+    ws.remember_focus(one, first)
+    assert ws.preferred_float_focus(one) == .Some(first)
+
+    assert ws.hand_float_to(first, second)
+    assert ws.preferred_float_focus(one) == .Some(second)
+
+    assert ws.hand_float_to(other, first)
+    assert ws.preferred_float_focus(one) == .Some(second)
+}

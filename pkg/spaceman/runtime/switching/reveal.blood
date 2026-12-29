@@ -1,0 +1,153 @@
+/// Waiting for a switch's incoming windows to arrive: confirmation-only polling against the window
+/// server, with restore writes re-issued for windows that lag, and floats that never arrive let
+/// through (#1023).
+namespace spaceman.runtime
+
+priv const REVEAL_SETTLE_LIMIT_MS: u64 = 300
+/// Poll interval while waiting for incoming windows to arrive. Each poll reads the on-screen
+/// window list from the window server, which is busy moving those same windows; polling every few
+/// frames keeps the wait short without competing with the moves (#628).
+priv const REVEAL_POLL_INTERVAL_MS: u64 = 8
+/// How long a pending reveal waits before the restore write is re-issued.
+priv const REVEAL_REWRITE_INTERVAL_MS: u64 = 100
+
+/// After `wait_for_reveal` gave up: when every window still arriving is a float, move them from
+/// `incoming` to `late` and let the switch go ahead (#1023). They keep their recovery frames and
+/// restore once their apps answer. Any tile still arriving fails the switch.
+priv fn let_late_floats_arrive(
+    mut runtime: WorkspaceRuntime,
+    mut incoming: Vec<spaceman.PhysicalWindowId>,
+    mut late: Vec<spaceman.PhysicalWindowId>,
+) -> bool needs { Backend } {
+    if runtime_is_cancelled(runtime) {
+        return false
+    }
+    let pending: Vec<spaceman.PhysicalWindowId> = []
+    for window in incoming {
+        if park_table_contains(runtime.parked, window) {
+            pending.push(window)
+        }
+    }
+    if (pending.any { window => runtime.workspaces.floating_workspace_of(window).is_none() }) {
+        return false
+    }
+    for window in pending {
+        Backend.log(
+            "switch: going ahead without $window; its restore has not arrived, recovery kept",
+        )
+    }
+    incoming.retain { window => !pending.contains(window) }
+    for window in pending {
+        late.push(window)
+    }
+    true
+}
+
+/// Bounded wait until every incoming window's restore is confirmed by the window server (pending
+/// restores keep their recovery frames). Slow applications apply moves asynchronously; hiding the
+/// outgoing workspace before they arrive would flash the bare desktop. Polling is
+/// confirmation-only and starts immediately, so apps that move synchronously finish without a
+/// sleep; the restore write is re-issued only for windows that still have not arrived after
+/// `REVEAL_REWRITE_INTERVAL_MS`.
+priv fn wait_for_reveal(
+    mut runtime: WorkspaceRuntime,
+    incoming: [spaceman.PhysicalWindowId],
+    outputs: DisplayOutputs,
+) -> bool needs { Backend } {
+    let settle_limit = spaceman.duration_from_ms(REVEAL_SETTLE_LIMIT_MS)
+    let poll_interval = spaceman.duration_from_ms(REVEAL_POLL_INTERVAL_MS)
+    let rewrite_interval = spaceman.duration_from_ms(REVEAL_REWRITE_INTERVAL_MS)
+    let started = Backend.now()
+    let last_rewrite = started
+    loop {
+        let pending: Vec<spaceman.PhysicalWindowId> = []
+        for window in incoming {
+            if park_table_contains(runtime.parked, window) {
+                pending.push(window)
+            }
+        }
+        if pending.is_empty() {
+            return !runtime_is_cancelled(runtime)
+        }
+        if runtime_is_cancelled(runtime) {
+            Backend.log("reveal cancelled: ${pending.len()} window(s) still arriving ($pending)")
+            return false
+        }
+        let timed_out =
+            spaceman.duration_ge(spaceman.elapsed_since(started, Backend.now()), settle_limit)
+        let .Some(frames) = reveal_frames(mut runtime, pending.view_of()) else {
+            if timed_out {
+                Backend.log(
+                    "reveal timed out: ${pending.len()} window(s) still arriving ($pending)",
+                )
+                return false
+            }
+            Backend.pause(poll_interval)
+            continue
+        }
+        let removed = confirm_restored_from_frames(
+            mut runtime,
+            pending.view_of(),
+            .Some(frames),
+            outputs,
+            .Quiet,
+        )
+        if !timed_out {
+            let now = Backend.now()
+            if spaceman.duration_ge(spaceman.elapsed_since(last_rewrite, now), rewrite_interval) {
+                last_rewrite = now
+                for window in pending {
+                    if !park_table_contains(runtime.parked, window) {
+                        continue
+                    }
+                    let .Some(target) = incoming_recovery_target(runtime, window, outputs) else {
+                        continue
+                    }
+                    let (_outcome, staged) = write_recovery_frame(mut runtime, window, target)
+                    match move staged {
+                        .Some(entry) => removed.push(move entry)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        commit_unparks(mut runtime, move removed)
+        let still_pending: Vec<spaceman.PhysicalWindowId> = []
+        for window in incoming {
+            if park_table_contains(runtime.parked, window) {
+                still_pending.push(window)
+            }
+        }
+        if still_pending.is_empty() {
+            return !runtime_is_cancelled(runtime)
+        }
+        if timed_out {
+            Backend.log(
+                "reveal timed out: ${still_pending.len()} window(s) still arriving ($still_pending)",
+            )
+            return false
+        }
+        if !spaceman.duration_ge(spaceman.elapsed_since(started, Backend.now()), settle_limit) {
+            Backend.pause(poll_interval)
+        }
+    }
+}
+
+/// Window-server frames to confirm pending reveals against. A revealed window is on screen, so the
+/// on-screen list (about 5x cheaper than the full one) settles every window it contains; the full
+/// list is read only when a pending window is missing from it (another Space, ordered out), so
+/// such windows confirm exactly as before.
+priv fn reveal_frames(
+    mut _runtime: WorkspaceRuntime,
+    pending: [spaceman.PhysicalWindowId],
+) -> Option<std.BTreeMap<u32, spaceman.Rect>> needs { Backend } {
+    match Backend.onscreen_window_frames() {
+        .Some(frames) => {
+            if (pending.all { window => frames.contains(window.window_id) }) {
+                return .Some(move frames)
+            }
+        }
+        .None => {}
+    }
+    Backend.window_server_frames()
+}

@@ -1,0 +1,815 @@
+namespace spaceman
+
+priv fn sample_workspace_window(id: u32) -> PhysicalWindowId {
+    PhysicalWindowId.new(AppInstanceId.new(1, 1), id)
+}
+
+test "unresolved affinity reserves candidates without owning them" {
+    let old = sample_workspace_window(10)
+    let replacement = sample_workspace_window(11)
+    let other = sample_workspace_window(20)
+    let workspaces = Workspaces.default()
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot {
+            id: SlotId.new(1)
+            binding: .Unresolved {
+                previous: old
+                candidates: [replacement]
+                since: 1
+            }
+        })
+    }
+    assert workspaces.workspace_for_app(old.app) == .Some(WorkspaceId.one())
+    assert workspaces.workspace_of(replacement) == .None
+    assert workspaces.replacement_workspaces(replacement) == [WorkspaceId.one()]
+    workspaces.with_engine(WorkspaceId.six()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), other))
+    }
+    assert workspaces.workspace_for_app(old.app) == .None
+    workspaces.state().validate()?
+}
+
+test "workspace range and default assignment match aerospace" {
+    assert (try WorkspaceId.new(0)).is_err()
+    assert (try WorkspaceId.new(11)).is_err()
+    assert WorkspaceId.parse("d")? == WorkspaceId.named('D')?
+    assert Workspaces.default().assignment(WorkspaceId.new(5)?) == .Main
+    assert Workspaces.default().assignment(WorkspaceId.new(6)?) == .Secondary
+    assert !Workspaces.default().is_enabled(WorkspaceId.named('D')?)
+    assert Workspaces.default().state().slots.len() == WORKSPACE_NUMBERED_COUNT
+}
+
+test "workspace identity serializes numbers compatibly and names as letters" {
+    let d = WorkspaceId.named('D')?
+    assert WorkspaceId.one().to_json_str() == "1"
+    assert d.to_json_str() == "\"D\""
+    assert WorkspaceId.from_json_str("\"D\"")? == d
+}
+
+test "switching one display preserves the other" {
+    let workspaces = Workspaces.default()
+    let third = WorkspaceId.new(3)?
+    let _ = workspaces.switch(third)
+    assert workspaces.active_for(.Main) == .Some(third)
+    assert workspaces.active_for(.Secondary) == .Some(WorkspaceId.six())
+}
+
+test "switching to a named workspace preserves the other display" {
+    let workspaces = Workspaces.default()
+    let named = WorkspaceId.named('D')?
+    workspaces.enable(named)
+
+    let _ = workspaces.switch(named)
+
+    assert workspaces.active_for(.Main) == .Some(named)
+    assert workspaces.active_for(.Secondary) == .Some(WorkspaceId.six())
+}
+
+test "unconfigured named workspaces are not display fallbacks" {
+    let workspaces = Workspaces.default()
+    for number in 1u64..=5u64 {
+        workspaces.set_assignment(WorkspaceId.new(number.to_u8())?, .Secondary)
+    }
+
+    assert workspaces.active_for(.Main) == .None
+}
+
+/// Each display keeps its own previous workspace for moving a workspace off
+/// it and for the HUD; Option+Tab uses the runtime's global focus history.
+test "per display previous history is independent for moves" {
+    let workspaces = Workspaces.default()
+    let main_target = WorkspaceId.new(3)?
+    let secondary_target = WorkspaceId.new(8)?
+
+    let _ = workspaces.switch(main_target)
+    let _ = workspaces.switch(secondary_target)
+
+    assert workspaces.previous_for(.Main) == .Some(WorkspaceId.one())
+    assert workspaces.previous_for(.Secondary) == .Some(WorkspaceId.six())
+    let _ = workspaces.switch(WorkspaceId.one())
+    assert workspaces.previous_for(.Main) == .Some(main_target)
+    assert workspaces.previous_for(.Secondary) == .Some(WorkspaceId.six())
+}
+
+test "switching to the active workspace preserves history" {
+    let workspaces = Workspaces.default()
+    let target = WorkspaceId.new(3)?
+    let _ = workspaces.switch(target)
+
+    let _ = workspaces.switch(target)
+
+    assert workspaces.previous_for(.Main) == .Some(WorkspaceId.one())
+}
+
+test "persisted state restores active workspaces and tile order" {
+    let first = sample_workspace_window(10)
+    let second = sample_workspace_window(20)
+    let workspaces = Workspaces.default()
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), first))
+        engine.insert_slot(Slot.bound(SlotId.new(2), second))
+        engine.toggle_axis()
+    }
+    let third = WorkspaceId.new(3)?
+    let _ = workspaces.switch(third)
+
+    let encoded = workspaces.state().to_json_str()
+    let state = WorkspaceState.from_json_str(encoded)?
+    let restored = Workspaces.default()
+    restored.restore(move state)
+
+    assert restored.active_for(.Main) == .Some(third)
+    assert restored.previous_for(.Main) == .Some(WorkspaceId.one())
+    assert restored.engine(WorkspaceId.one()).layout().root_axis() == .Vertical
+    assert restored.engine(WorkspaceId.one()).bound_windows() == [first, second]
+    assert restored.workspace_of(first) == .Some(WorkspaceId.one())
+}
+
+test "persisted state restores focus and fullscreen layout" {
+    let first = sample_workspace_window(10)
+    let second = sample_workspace_window(20)
+    let workspaces = Workspaces.default()
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), first))
+        engine.insert_slot(Slot.bound(SlotId.new(2), second))
+    }
+    workspaces.remember_focus(WorkspaceId.one(), second)
+    workspaces.set_deck(WorkspaceId.one(), .Monocle)
+
+    let encoded = workspaces.state().to_json_str()
+    assert encoded.contains("\"fullscreen_layout\":[true]")
+    assert !encoded.contains("\"maximized\"")
+    let state = WorkspaceState.from_json_str(encoded)?
+    state.validate()?
+    let restored = Workspaces.default()
+    restored.restore(move state)
+
+    assert restored.preferred_focus(WorkspaceId.one()) == .Some(second)
+    assert restored.deck(WorkspaceId.one()).is_monocle()
+}
+
+test "persisted empty workspace cannot restore fullscreen layout" {
+    let state = Workspaces.default().state()
+    state.fullscreen_layout = [true]
+    let restored = Workspaces.default()
+
+    restored.restore(move state)
+
+    assert !restored.deck(WorkspaceId.one()).is_monocle()
+}
+
+test "fullscreen layout survives until the final slot is removed" {
+    let first = sample_workspace_window(10)
+    let second = sample_workspace_window(20)
+    let workspaces = Workspaces.default()
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), first))
+        engine.insert_slot(Slot.bound(SlotId.new(2), second))
+    }
+    workspaces.set_deck(WorkspaceId.one(), .Monocle)
+
+    workspaces.forget_window(WorkspaceId.one(), first)
+    assert workspaces.deck(WorkspaceId.one()).is_monocle()
+    workspaces.forget_window(WorkspaceId.one(), second)
+
+    assert !workspaces.deck(WorkspaceId.one()).is_monocle()
+}
+
+test "legacy maximize intent migrates to fullscreen layout" {
+    let first = sample_workspace_window(10)
+    let raw = "{\"active\":[],\"slots\":[[{\"id\":7,\"weight\":1,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":10}},{\"id\":8,\"weight\":1,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":20}}]],\"last_focused\":[8],\"maximized\":[7]}"
+    let workspaces = Workspaces.default()
+
+    workspaces.restore(WorkspaceState.from_json_str(raw)?)
+
+    assert workspaces.deck(WorkspaceId.one()).is_monocle()
+    assert workspaces.preferred_focus(WorkspaceId.one()) == .Some(first)
+}
+
+test "persisted state round trips a named workspace" {
+    let named = WorkspaceId.named('D')?
+    let owned = sample_workspace_window(40)
+    let workspaces = Workspaces.default()
+    workspaces.enable(named)
+    workspaces.with_engine(named) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), owned))
+    }
+    let _ = workspaces.switch(named)
+
+    let encoded = workspaces.state().to_json_str()
+    let state = WorkspaceState.from_json_str(encoded)?
+    state.validate()?
+    let restored = Workspaces.default()
+    restored.restore(move state)
+
+    assert restored.active_for(.Main) == .Some(named)
+    assert restored.workspace_of(owned) == .Some(named)
+    assert restored.is_enabled(named)
+}
+
+test "persisted state restores floating window ownership" {
+    let floating = sample_workspace_window(30)
+    let workspace = WorkspaceId.new(3)?
+    let workspaces = Workspaces.default()
+    workspaces.own_floating(floating, workspace)
+
+    let encoded = workspaces.state().to_json_str()
+    let state = WorkspaceState.from_json_str(encoded)?
+    state.validate()?
+    let restored = Workspaces.default()
+    restored.restore(move state)
+
+    assert restored.floating_workspace_of(floating) == .Some(workspace)
+    assert restored.workspace_of(floating) == .None
+}
+
+test "nested layout round trips without flattening" {
+    let first = sample_workspace_window(10)
+    let second = sample_workspace_window(20)
+    let third = sample_workspace_window(30)
+    let workspaces = Workspaces.default()
+    let split_ok = workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), first))
+        engine.insert_slot(Slot.bound(SlotId.new(2), second))
+        engine.insert_slot(Slot.bound(SlotId.new(3), third))
+        engine.create_implicit_split(second, .Up)
+    }
+    assert split_ok
+
+    let output = Rect.new(0, 0, 1200, 800)
+    let expected = workspaces.engine(WorkspaceId.one()).preview(output)
+    let encoded = workspaces.state().to_json_str()
+    assert encoded.contains("\"layouts\":")
+    assert !encoded.contains("\"axes\":")
+    let restored = Workspaces.default()
+    restored.restore(WorkspaceState.from_json_str(encoded)?)
+
+    assert restored.engine(WorkspaceId.one()).preview(output) == expected
+}
+
+test "persisted state rejects layout with wrong slot membership" {
+    let state = Workspaces.default().state()
+    state.slots[0].push(WorkspaceState.Slot {
+        id: SlotId.new(1)
+        weight: 1
+        binding: .Bound(sample_workspace_window(10))
+    })
+
+    assert (try state.validate()).is_err()
+}
+
+test "persisted state rejects zero weight slots" {
+    let state = Workspaces.default().state()
+    state.slots[0].push(WorkspaceState.Slot {
+        id: SlotId.new(1)
+        weight: 0
+        binding: .Bound(sample_workspace_window(10))
+    })
+    state.layouts[0] = LayoutTree.flat(.Horizontal, [SlotId.new(1)])
+
+    assert (try state.validate()).is_err()
+}
+
+test "persisted state rejects a window owned by multiple workspaces" {
+    let state = Workspaces.default().state()
+    state.slots[0].push(WorkspaceState.Slot {
+        id: SlotId.new(1)
+        weight: 1
+        binding: .Bound(sample_workspace_window(10))
+    })
+    state.slots[1].push(WorkspaceState.Slot {
+        id: SlotId.new(1)
+        weight: 1
+        binding: .Unresolved {
+            previous: sample_workspace_window(10)
+            candidates: [sample_workspace_window(20)]
+            since: 1
+        }
+    })
+    state.layouts[0] = LayoutTree.flat(.Horizontal, [SlotId.new(1)])
+    state.layouts[1] = LayoutTree.flat(.Horizontal, [SlotId.new(1)])
+
+    assert (try state.validate()).err()
+        == .Some(WorkspaceState.Error { message: "tiled window is owned by multiple workspaces" })
+}
+
+test "restoring unresolved state restarts its settling window" {
+    let state = Workspaces.default().state()
+    state.slots[0].push(WorkspaceState.Slot {
+        id: SlotId.new(1)
+        weight: 1
+        binding: .Unresolved {
+            previous: sample_workspace_window(10)
+            candidates: [sample_workspace_window(20)]
+            since: 10_000
+        }
+    })
+    state.layouts[0] = LayoutTree.flat(.Horizontal, [SlotId.new(1)])
+    let workspaces = Workspaces.default()
+
+    workspaces.restore(move state)
+
+    assert workspaces.engine(WorkspaceId.one()).slots()[0].binding is .Unresolved { since: 0, .. }
+}
+
+test "persisted state rejects intent for a missing slot" {
+    let state = Workspaces.default().state()
+    state.maximized = [.Some(SlotId.new(99))]
+
+    assert (try state.validate()).is_err()
+}
+
+test "legacy flat state migrates to a root split" {
+    let first = sample_workspace_window(10)
+    let raw = "{\"active\":[],\"axes\":[\"vertical\"],\"slots\":[[{\"id\":7,\"weight\":3,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":10}}]]}"
+    let workspaces = Workspaces.default()
+
+    workspaces.restore(WorkspaceState.from_json_str(raw)?)
+
+    assert workspaces.engine(WorkspaceId.one()).root_axis() == .Vertical
+    assert workspaces.engine(WorkspaceId.one()).bound_windows() == [first]
+}
+
+test "preferred monitor creates an independent active lane" {
+    let workspaces = Workspaces.default()
+    let ninth = WorkspaceId.new(9)?
+    let third = DisplaySelector.Preferred("third-id")
+
+    workspaces.set_assignment(ninth, third)
+
+    assert workspaces.active_for(.Main) == .Some(WorkspaceId.one())
+    assert workspaces.active_for(.Secondary) == .Some(WorkspaceId.six())
+    assert workspaces.active_for(third) == .Some(ninth)
+}
+
+test "moving preserves the logical slot" {
+    let workspaces = Workspaces.default()
+    let win = sample_workspace_window(10)
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(7), win))
+    }
+    workspaces.set_deck(WorkspaceId.one(), .Monocle)
+
+    let third = WorkspaceId.new(3)?
+    assert workspaces.move_window(win, third) == .Some(WorkspaceId.one())
+    assert workspaces.engine(WorkspaceId.one()).is_empty()
+    assert !workspaces.deck(WorkspaceId.one()).is_monocle()
+    let slots = workspaces.engine(third).slots()
+    assert slots[0].id == SlotId.new(7)
+    assert slots[0].bound_window() == .Some(win)
+}
+
+test "move to display activates on target and promotes source previous" {
+    let workspaces = Workspaces.default()
+    let _ = workspaces.switch(WorkspaceId.three())
+    let _ = workspaces.switch(WorkspaceId.one())
+
+    workspaces.move_to_display(WorkspaceId.one(), .Secondary, .Some(WorkspaceId.three()))
+
+    assert workspaces.assignment(WorkspaceId.one()) == .Secondary
+    assert workspaces.active_for(.Secondary) == .Some(WorkspaceId.one())
+    assert workspaces.previous_for(.Secondary) == .Some(WorkspaceId.six())
+    assert workspaces.active_for(.Main) == .Some(WorkspaceId.three())
+    assert workspaces.previous_for(.Main) == .None
+    workspaces.state().validate()?
+}
+
+test "moving into a populated workspace avoids slot id collisions" {
+    let workspaces = Workspaces.default()
+    let source = sample_workspace_window(10)
+    let existing = sample_workspace_window(20)
+    workspaces.with_engine(WorkspaceId.one()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), source))
+    }
+    let target = WorkspaceId.new(2)?
+    workspaces.with_engine(target) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), existing))
+    }
+
+    assert workspaces.move_window(source, target).is_some()
+    let ids = std.BTreeSet.new<SlotId>()
+    for slot in workspaces.engine(target).slots() {
+        let _ = ids.insert(slot.id)
+    }
+    assert ids.len() == 2
+    workspaces.engine(target).model().validate()?
+}
+
+test "hand pins persist for floating windows and rule pins do not" {
+    let note = sample_workspace_window(30)
+    let ruled = sample_workspace_window(31)
+    let workspaces = Workspaces.default()
+    assert !workspaces.pin(note)
+    workspaces.own_floating(note, WorkspaceId.two())
+    workspaces.own_floating(ruled, WorkspaceId.one())
+    assert workspaces.pin(note)
+    workspaces.set_rule_pinned(ruled, .Pinned)
+    assert workspaces.is_pinned(ruled)
+
+    let state = workspaces.state()
+    state.validate()?
+    assert state.pinned == [note]
+    let json = state.to_json_str()
+    let restored = Workspaces.default()
+    restored.restore(WorkspaceState.from_json_str(json)?)
+    assert restored.is_pinned_by_hand(note)
+    assert !restored.is_pinned(ruled)
+
+    // Tiling or forgetting the float drops its pin.
+    restored.forget_floating(note)
+    assert !restored.is_pinned(note)
+    assert restored.state().pinned.is_empty()
+
+    let orphaned = move state
+    orphaned.floating.clear()
+    assert (try orphaned.validate()).err()
+        == .Some(WorkspaceState.Error { message: "pinned window is not floating" })
+    // State with no pins (as written before pins existed) has no `pinned` key and still loads.
+    let older_json = Workspaces.default().state().to_json_str()
+    assert !older_json.contains("pinned")
+    let older = WorkspaceState.from_json_str(older_json)?
+    older.validate()?
+}
+
+test "workspace steps stop at either end of the list" {
+    let one = WorkspaceId.new(1)?
+    let two = WorkspaceId.new(2)?
+    let three = WorkspaceId.new(3)?
+    let five = WorkspaceId.new(5)?
+    let listed = [one, three, five]
+    assert WorkspaceStep.Next.target(listed, one) == .Some(three)
+    assert WorkspaceStep.Next.target(listed, three) == .Some(five)
+    assert WorkspaceStep.Next.target(listed, five) == .None
+    assert WorkspaceStep.Prev.target(listed, five) == .Some(three)
+    assert WorkspaceStep.Prev.target(listed, one) == .None
+    assert WorkspaceStep.Next.target(listed, two) == .None
+    assert WorkspaceStep.parse("next") == .Some(.Next)
+    assert WorkspaceStep.parse("prev") == .Some(.Prev)
+    assert WorkspaceStep.parse("previous") == .None
+}
+
+test "pinned floats do not place their app on a workspace" {
+    let pinned = sample_workspace_window(40)
+    let workspaces = Workspaces.default()
+    workspaces.own_floating(pinned, WorkspaceId.two())
+    assert workspaces.workspace_for_app(pinned.app) == .Some(WorkspaceId.two())
+    // A pinned window shows on every workspace, so activating its app never
+    // follows it to its home workspace (#465).
+    workspaces.set_rule_pinned(pinned, .Pinned)
+    assert workspaces.workspace_for_app(pinned.app) == .None
+
+    // The app's other, unpinned windows still place it.
+    let tiled = PhysicalWindowId.new(pinned.app, 41)
+    workspaces.with_engine(WorkspaceId.six()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), tiled))
+    }
+    assert workspaces.workspace_for_app(pinned.app) == .Some(WorkspaceId.six())
+}
+
+test "per display workspace pools format and persist cleanly" {
+    for pool in 0u64..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+        for n in 1u64..=10u64 {
+            let num = n.to_u8()
+            let ws = WorkspaceId.for_pool(pool, num).get()?
+            assert ws.pool() == .Some(pool)
+            assert ws.number() == .Some(num)
+            assert ws.letter() == .None
+            assert ws.canonical() == WorkspaceId.new(num)?
+            assert ws.to_str() == "$num"
+        }
+    }
+    let named = WorkspaceId.named('D')?
+    assert named.pool() == .None
+    assert named.canonical() == named
+
+    // Default mode emits no display_pools key (100% byte-for-byte compatible).
+    let default_json = Workspaces.default().state().to_json_str()
+    assert !default_json.contains("display_pools")
+
+    // Per-display mode persists extra display pools and validates cleanly.
+    let workspaces = Workspaces.default()
+    workspaces.set_pool_mode(.PerDisplay)
+    let ext = DisplaySelector.Preferred("ext-uuid")
+    workspaces.upgrade_pool_selector(1, .Secondary, ext)
+    let main_win = sample_workspace_window(101)
+    let ext_win = sample_workspace_window(202)
+    let ext_float = sample_workspace_window(203)
+    workspaces.with_engine(WorkspaceId.two()) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), main_win))
+    }
+    let ext_ws2 = WorkspaceId.for_pool(1, 2).get()?
+    let ext_ws4 = WorkspaceId.for_pool(1, 4).get()?
+    workspaces.with_engine(ext_ws2) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), ext_win))
+    }
+    workspaces.own_floating(ext_float, ext_ws4)
+    let _ = workspaces.switch(ext_ws2)
+
+    let state = workspaces.state()
+    state.validate()?
+    let json = state.to_json_str()
+    assert json.contains("display_pools")
+
+    let restored = Workspaces.default()
+    restored.set_pool_mode(.PerDisplay)
+    restored.restore(WorkspaceState.from_json_str(json)?)
+    assert restored.workspace_of(main_win) == .Some(WorkspaceId.two())
+    assert restored.workspace_of(ext_win) == .Some(ext_ws2)
+    assert restored.floating_workspace_of(ext_float) == .Some(ext_ws4)
+    assert restored.active_for(ext) == .Some(ext_ws2)
+
+    // If per_display_workspaces was turned off while stopped, saved pool windows merge into
+    // Main's 1..=10 so no parked window is ever left unowned.
+    let merged = Workspaces.default()
+    merged.restore(WorkspaceState.from_json_str(json)?)
+    assert merged.workspace_of(main_win) == .Some(WorkspaceId.two())
+    assert merged.workspace_of(ext_win) == .Some(WorkspaceId.two())
+    assert merged.floating_workspace_of(ext_float) == .Some(WorkspaceId.four())
+    merged.state().validate()?
+}
+
+test "per display named workspace lane survives restart" {
+    let ext = DisplaySelector.Preferred("ext-display")
+    let named_a = WorkspaceId.named('A')?
+    let workspaces = Workspaces.default()
+    workspaces.set_pool_mode(.PerDisplay)
+    workspaces.bind_pool_selector(1, ext)
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext)
+    let _ = workspaces.switch(named_a)
+    assert workspaces.active_for(ext) == .Some(named_a)
+
+    let state = workspaces.state()
+    state.validate()?
+    let json = state.to_json_str()
+
+    let restored = Workspaces.default()
+    restored.set_pool_mode(.PerDisplay)
+    restored.enable(named_a)
+    restored.set_assignment(named_a, ext)
+    restored.restore(WorkspaceState.from_json_str(json)?)
+    assert restored.active_for(ext) == .Some(named_a)
+    assert restored.previous_for(ext) == WorkspaceId.for_pool(1, 1)
+}
+
+test "retain named clears layout deck and assignment when disabling empty workspace" {
+    let ext = DisplaySelector.Preferred("ext-display")
+    let named_a = WorkspaceId.named('A')?
+    let workspaces = Workspaces.default()
+    workspaces.set_assignment(WorkspaceId.two(), ext)
+    workspaces.set_assignment(WorkspaceId.three(), ext)
+    let _ = workspaces.switch(WorkspaceId.two())
+    let _ = workspaces.switch(WorkspaceId.three())
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext)
+    let tile = sample_workspace_window(90)
+    workspaces.with_engine(named_a) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), tile))
+    }
+    workspaces.set_deck(named_a, .Monocle)
+    assert workspaces.deck(named_a).is_monocle()
+    workspaces.forget_window(named_a, tile)
+    // Simulate a persisted/pre-existing monocle deck on an emptied named workspace.
+    workspaces.set_deck(named_a, .Monocle)
+    workspaces.retain_named { _ => false }
+    assert !workspaces.is_enabled(named_a)
+    assert !workspaces.deck(named_a).is_monocle()
+    assert workspaces.assignment(named_a) == Workspaces.default_assignment(named_a)
+}
+
+test "per display named previous survives restart and disable pool resets empty layout" {
+    let ext = DisplaySelector.Preferred("ext-display")
+    let named_a = WorkspaceId.named('A')?
+    let pool1_ws3 = WorkspaceId.for_pool(1, 3).get()?
+
+    let workspaces = Workspaces.default()
+    workspaces.set_pool_mode(.PerDisplay)
+    workspaces.bind_pool_selector(1, ext)
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext)
+    let _ = workspaces.switch(named_a)
+    let _ = workspaces.switch(pool1_ws3)
+    assert workspaces.active_for(ext) == .Some(pool1_ws3)
+    assert workspaces.previous_for(ext) == .Some(named_a)
+
+    let state = workspaces.state()
+    state.validate()?
+    let restored = Workspaces.default()
+    restored.set_pool_mode(.PerDisplay)
+    restored.enable(named_a)
+    restored.set_assignment(named_a, ext)
+    restored.restore(move state)
+    assert restored.active_for(ext) == .Some(pool1_ws3)
+    assert restored.previous_for(ext) == .Some(named_a)
+
+    // Empty pool workspace with non-default layout resets to default when disabled.
+    restored.with_engine(pool1_ws3) { engine =>
+        engine.restore_layout(LayoutTree.flat(.Vertical, []))
+    }
+    restored.disable_pool(1)
+    assert restored.engine(pool1_ws3).layout() == LayoutTree.default()
+    assert restored.previous_for(ext) != .Some(named_a)
+}
+
+test "display map invariants drop absent lane and self referential previous" {
+    let ext = DisplaySelector.Preferred("ext-display")
+    let named_a = WorkspaceId.named('A')?
+    let named_b = WorkspaceId.named('B')?
+    let pool1_ws1 = WorkspaceId.for_pool(1, 1).get()?
+    let pool1_ws2 = WorkspaceId.for_pool(1, 2).get()?
+
+    // (a) Restoring a state with per_display=false drops previous on absent pool lane and lets retain_named disable A.
+    let per_disp = Workspaces.default()
+    per_disp.set_pool_mode(.PerDisplay)
+    per_disp.bind_pool_selector(1, ext)
+    per_disp.enable(named_a)
+    per_disp.set_previous(ext, named_a)
+    assert per_disp.previous_for(ext) == .Some(named_a)
+    let saved = per_disp.state()
+
+    let plain = Workspaces.default()
+    plain.restore(move saved)
+    plain.retain_named { _ => false }
+    assert plain.previous_for(ext) == .None
+    assert !plain.is_enabled(named_a)
+
+    // (b) Removing the last workspace on a lane via set_assignment / move_to_display clears cross-selector previous.
+    let moved = Workspaces.default()
+    moved.enable(named_a)
+    moved.enable(named_b)
+    moved.set_assignment(named_a, ext)
+    moved.set_previous(ext, named_b)
+    assert moved.previous_for(ext) == .Some(named_b)
+    moved.move_to_display(named_a, .Main, .None)
+    assert moved.active_for(ext) == .None
+    assert moved.previous_for(ext) == .None
+
+    // (c) upgrade_pool_selector preserves front recency order (renaming before remove_lane)
+    //     and never orphans non-pool previous(from) or sets previous[to] == lanes[to].
+    let upgraded = Workspaces.default()
+    upgraded.set_pool_mode(.PerDisplay)
+    upgraded.enable(named_a)
+    upgraded.set_previous(.Secondary, named_a)
+    upgraded.seed_display_front("ext-id", .Secondary)
+    upgraded.seed_display_front("main-id", .Main)
+    upgraded.upgrade_pool_selector(1, .Secondary, ext)
+    assert upgraded.previous_for(.Secondary) == .None
+    assert upgraded.previous_for(ext) != upgraded.active_for(ext)
+    let expected_fronts: Vec<(str, DisplaySelector)> = [
+        ("ext-id", ext.clone()),
+        ("main-id", .Main),
+    ]
+    assert upgraded.state().fronts == expected_fronts
+
+    let self_ref = Workspaces.default()
+    self_ref.set_pool_mode(.PerDisplay)
+    let _ = self_ref.switch(pool1_ws2)
+    let _ = self_ref.switch(pool1_ws1)
+    let _ = self_ref.switch(pool1_ws2)
+    assert self_ref.previous_for(.Secondary) == .Some(pool1_ws1)
+    // Put named_a on Secondary so upgrade takes the !moved_pool_lane branch (setting to = pool1_ws1).
+    self_ref.enable(named_a)
+    self_ref.set_assignment(named_a, .Secondary)
+    let _ = self_ref.switch(named_a)
+    self_ref.set_previous(.Secondary, pool1_ws1)
+    self_ref.upgrade_pool_selector(1, .Secondary, ext)
+    assert self_ref.active_for(ext) == .Some(pool1_ws1)
+    assert self_ref.previous_for(ext) == .None
+
+    // (d) Ordinary per_display=false state round-trip preserves Secondary named workspace even when Main is fronted.
+    let single = Workspaces.default()
+    single.enable(named_a)
+    single.set_assignment(named_a, .Secondary)
+    single.switch_on("main-id", named_a, .Some(WorkspaceId.one()))
+    single.switch_on("main-id", WorkspaceId.one(), .Some(named_a))
+    let saved_single = single.state()
+    let restored_single = Workspaces.default()
+    restored_single.enable(named_a)
+    restored_single.set_assignment(named_a, .Secondary)
+    restored_single.restore(saved_single.clone())
+    assert restored_single.active_for(.Secondary) == .Some(named_a)
+    assert restored_single.state() == saved_single
+
+    // (e) retain_named in per_display mode cleans disabled named lanes and previous entries
+    //     (restoring pool_ws1 on pool lanes and removing non-pool lanes).
+    let named_c = WorkspaceId.named('C')?
+    let rt_clean = Workspaces.default()
+    rt_clean.set_pool_mode(.PerDisplay)
+    rt_clean.bind_pool_selector(1, ext)
+    rt_clean.enable(named_a)
+    rt_clean.enable(named_b)
+    rt_clean.enable(named_c)
+    rt_clean.set_assignment(named_a, .Secondary)
+    rt_clean.set_assignment(named_b, .Secondary)
+    rt_clean.set_assignment(named_c, ext)
+    rt_clean.switch_on("ext-id", named_b, .None)
+    rt_clean.switch_on("ext-id", named_a, .Some(named_b))
+    rt_clean.switch_on("ext-id", pool1_ws2, .Some(named_a))
+    rt_clean.switch_on("ext-id", pool1_ws1, .Some(pool1_ws2))
+    // Now lanes[Secondary] = A, previous[Secondary] = B, fronts[ext-id] = ext.
+    rt_clean.retain_named { ws => ws == named_c }
+    assert rt_clean.active_for(.Secondary) == .None
+    assert rt_clean.previous_for(.Secondary) == .None
+
+    // Pool lane holding a now-disabled named workspace falls back to pool1_ws1.
+    rt_clean.switch_on("ext-id", named_c, .None)
+    rt_clean.enable(named_a)
+    rt_clean.enable(named_b)
+    rt_clean.set_assignment(named_a, .Secondary)
+    rt_clean.set_assignment(named_b, .Secondary)
+    rt_clean.switch_on("ext-id", named_b, .Some(named_c))
+    rt_clean.switch_on("ext-id", named_a, .Some(named_b))
+    rt_clean.retain_named { ws => ws == named_a || ws == named_b }
+    assert rt_clean.active_for(ext) == .Some(pool1_ws1)
+}
+
+test "pool_mode reports shared and per-display transitions" {
+    let ws = Workspaces.default()
+    assert ws.pool_mode() == .Shared
+    assert !ws.is_per_display()
+    ws.set_pool_mode(.PerDisplay)
+    assert ws.pool_mode() == .PerDisplay
+    assert ws.is_per_display()
+    ws.set_pool_mode(.Shared)
+    assert ws.pool_mode() == .Shared
+    assert !ws.is_per_display()
+}
+
+test "JSON unknown variant errors match serde OneOf wording" {
+    assert json_unknown_variant("x", ["only"]) == "unknown variant `x`, expected `only`"
+    assert json_unknown_variant("x", ["a", "b"]) == "unknown variant `x`, expected `a` or `b`"
+    assert json_unknown_variant("x", ["a", "b", "c"]) == "unknown variant `x`, expected one of `a`, `b`, `c`"
+
+    let str_bytes = std.bytes.of_str("\"Other\"")
+    let str_cursor = parse_root_cursor(str_bytes)?
+    let str_err = match try DisplaySelector.from_json_cursor(str_cursor) {
+        .Err(error) => error.message
+        .Ok(_) => ""
+    }
+    assert str_err == "unknown variant `Other`, expected one of `Main`, `Secondary`, `Preferred`"
+
+    let obj_bytes = std.bytes.of_str("{\"Other\":\"x\"}")
+    let obj_cursor = parse_root_cursor(obj_bytes)?
+    let obj_err = match try DisplaySelector.from_json_cursor(obj_cursor) {
+        .Err(error) => error.message
+        .Ok(_) => ""
+    }
+    assert obj_err == "unknown variant `Other`, expected one of `Main`, `Secondary`, `Preferred`"
+
+    let obs_bytes = std.bytes.of_str("{\"status\":\"bogus\"}")
+    let obs_cursor = parse_root_cursor(obs_bytes)?
+    let obs_err = match try decode_app_observation(obs_cursor) {
+        .Err(error) => error.message
+        .Ok(_) => ""
+    }
+    assert obs_err == "unknown variant `bogus`, expected one of `complete`, `unavailable`, `terminated`"
+}
+
+test "restore_focus_intent drops retired tile and departed float while keeping live and pinned" {
+    let one = WorkspaceId.one()
+    let six = WorkspaceId.six()
+    let tile = sample_workspace_window(1)
+    let kept_tile = sample_workspace_window(2)
+    let floated = sample_workspace_window(3)
+    let pinned = sample_workspace_window(4)
+    let workspaces = Workspaces.default()
+    workspaces.with_engine(one) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), tile))
+        engine.insert_slot(Slot.bound(SlotId.new(2), kept_tile))
+    }
+    workspaces.own_floating(floated, one)
+    workspaces.own_floating(pinned, six)
+    assert workspaces.pin(pinned)
+
+    workspaces.remember_focus(one, tile)
+    workspaces.remember_focus(one, floated)
+    let saved = workspaces.focus_intent(one)
+    assert saved.tile == .Some(SlotId.new(1))
+    assert saved.float == .Some(floated)
+
+    // Live tile and owned float restore verbatim.
+    workspaces.remember_focus(one, kept_tile)
+    workspaces.restore_focus_intent(one, saved)
+    assert workspaces.last_focused_tile(one) == .Some(SlotId.new(1))
+    assert workspaces.focus_intent(one).float == .Some(floated)
+
+    // Retired tile and departed float are filtered out so state stays valid.
+    workspaces.forget_window(one, tile)
+    workspaces.forget_floating(floated)
+    workspaces.restore_focus_intent(one, saved)
+    assert workspaces.last_focused_tile(one) == .None
+    assert workspaces.focus_intent(one).float == .None
+    workspaces.state().validate()?
+
+    // A pinned float from another workspace remains valid while pinned, then drops once unpinned.
+    workspaces.remember_shown_focus(one, pinned)
+    let pinned_intent = workspaces.focus_intent(one)
+    workspaces.remember_focus(one, kept_tile)
+    workspaces.restore_focus_intent(one, pinned_intent)
+    assert workspaces.focus_intent(one).float == .Some(pinned)
+    assert workspaces.unpin(pinned)
+    assert workspaces.floating_workspace_of(pinned) == .Some(six)
+    workspaces.restore_focus_intent(one, pinned_intent)
+    assert workspaces.focus_intent(one).float == .None
+    workspaces.state().validate()?
+}

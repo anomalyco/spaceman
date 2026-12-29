@@ -1,0 +1,100 @@
+/// Pairs key presses the passive keyboard tap saw with the hotkeys Carbon delivered, so a press
+/// macOS never delivered is noticed instead of silently doing nothing.
+///
+/// The tap and Carbon report the same press separately, in either order, both on the main thread.
+/// A delivery matches at most one press. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// How long a key press the keyboard tap saw may wait for Carbon to deliver it.
+priv const DELIVERY_DEADLINE_MS: i64 = 750
+/// Upper age bound for a pending press; older entries (for example across sleep or a stall) are
+/// dropped instead of replayed.
+priv const DELIVERY_MAX_AGE_MS: i64 = 3_000
+/// How far a Carbon delivery may come before the tap reports the same press.
+priv const DELIVERY_LEAD_MS: i64 = 250
+/// Maximum in-flight presses or early deliveries kept at once.
+priv const MAX_WATCHED_PRESSES: u64 = 8
+
+@derive(Eq, Show)
+priv struct DeliveryWatch {
+    priv pending: Vec<(u32, std.time.Instant)>
+    priv delivered: Vec<(u32, std.time.Instant)>
+}
+
+priv fn delivery_watch_new() -> DeliveryWatch {
+    DeliveryWatch {
+        pending: []
+        delivered: []
+    }
+}
+
+priv fn delivery_watch_pressed(mut watch: DeliveryWatch, id: u32, now: std.time.Instant) {
+    let lead = std.time.millis(DELIVERY_LEAD_MS)
+    watch.delivered.retain { entry => elapsed_since(entry.1, now) <= lead }
+    if DeliveryWatch.find_id(watch.delivered.view_of(), id) is .Some(index) {
+        let _ = DeliveryWatch.remove_at(mut watch.delivered, index)
+        return
+    }
+    DeliveryWatch.push_bounded(mut watch.pending, (id, now))
+}
+
+priv fn delivery_watch_delivered(mut watch: DeliveryWatch, id: u32, now: std.time.Instant) {
+    if DeliveryWatch.find_id(watch.pending.view_of(), id) is .Some(index) {
+        let _ = DeliveryWatch.remove_at(mut watch.pending, index)
+        return
+    }
+    let lead = std.time.millis(DELIVERY_LEAD_MS)
+    watch.delivered.retain { entry => elapsed_since(entry.1, now) <= lead }
+    DeliveryWatch.push_bounded(mut watch.delivered, (id, now))
+}
+
+/// The oldest hotkey whose press went undelivered past the deadline, if any.
+priv fn delivery_watch_missed(mut watch: DeliveryWatch, now: std.time.Instant) -> Option<u32> {
+    let max_age = std.time.millis(DELIVERY_MAX_AGE_MS)
+    watch.pending.retain { entry => elapsed_since(entry.1, now) <= max_age }
+    let deadline = std.time.millis(DELIVERY_DEADLINE_MS)
+    for index in 0..watch.pending.len() {
+        let entry = watch.pending[index]
+        if elapsed_since(entry.1, now) >= deadline {
+            return match DeliveryWatch.remove_at(mut watch.pending, index) {
+                .Some((id, _)) => .Some(id)
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn delivery_watch_clear(mut watch: DeliveryWatch) {
+    watch.pending.clear()
+    watch.delivered.clear()
+}
+
+priv fn DeliveryWatch.find_id(queue: [(u32, std.time.Instant)], id: u32) -> Option<u64> {
+    for index in 0..queue.len() {
+        if queue[index].0 == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn DeliveryWatch.remove_at(
+    mut queue: Vec<(u32, std.time.Instant)>,
+    index: u64,
+) -> Option<(u32, std.time.Instant)> {
+    match (try queue.remove(index)) {
+        .Ok(item) => .Some(item)
+        .Err(_) => .None
+    }
+}
+
+priv fn DeliveryWatch.push_bounded(
+    mut queue: Vec<(u32, std.time.Instant)>,
+    item: (u32, std.time.Instant),
+) {
+    if queue.len() >= MAX_WATCHED_PRESSES {
+        let _ = DeliveryWatch.remove_at(mut queue, 0)
+    }
+    queue.push(item)
+}

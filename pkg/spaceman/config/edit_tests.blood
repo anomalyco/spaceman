@@ -1,0 +1,917 @@
+/// Tests for pure, comment-preserving TOML editing in `spaceman.config`.
+/// Ports all tests from oracle `src/config/toml_comments.rs` (4) and `src/config/write.rs` (7),
+/// plus coverage for `insert_array_table`, `remove_array_table`, `remove_table_if_empty`,
+/// `remove_path`, `launch` preservation, invalid-config rejection, inline arrays, and CRLF.
+namespace spaceman.config
+
+priv const SAMPLE_EDIT_COMMENTED: str = "# My Spaceman config.\nversion = 1\n\n[settings]\n# Columns on this Mac.\nlayout = \"columns\"\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"\n# action = \"float\"\n"
+priv const SAMPLE_EDIT_CONFIG_EXAMPLE: str = "# Spaceman configuration schema version. Only version 1 is accepted.\nversion = 1\n\n# Optional UI preferences. The non-activating Workspace HUD capsule is on by default.\n# hud_style is \"icons\" (each workspace's number and its apps' icons, the default) or\n# \"layouts\" (each workspace's layout with app icons). hud_position is \"bottom\" (just above\n# the Dock, the default) or \"top\" (just below the menu bar). update_channel is \"stable\"\n# (releases, the default) or \"dev\" (a build of every change merged to dev).\n[settings]\nhud = true\nhud_style = \"icons\"\nhud_position = \"bottom\"\n# How new windows split the workspace: \"dwindle\" (default, binary space partition along each\n# tile's longer side) or \"columns\" (side-by-side siblings).\nlayout = \"dwindle\"\nupdate_channel = \"stable\"\n# Whether explicit keyboard/ctl focus actions move the mouse pointer: \"off\" (default) leaves\n# it alone, \"display\" warps it when it is not on the target's display, and \"window\" warps it\n# when it is outside the newly focused window (on an empty target workspace, the display).\n# mouse_follows_focus = \"off\"\n# Whether a horizontal trackpad swipe steps through workspaces (default: true). Set to false\n# to leave the gesture to macOS.\n# trackpad_swipe = true\n# How many fingers trigger the workspace swipe: 3 (default) or 4 (for Accessibility \"Three\n# Finger Drag\", leaving three-finger gestures to macOS).\n# trackpad_swipe_fingers = 3\n# How far a horizontal workspace swipe must travel across the trackpad, as a whole percentage\n# of its width from 3 to 40 (default: 15). Covers both three- and four-finger swipes.\n# trackpad_swipe_threshold = 15\n# Suppress application scrolling and post-swipe momentum during recognized workspace swipes\n# while tiling (default: true). Set to false to let swipes also scroll the window underneath.\n# trackpad_swipe_suppress_scroll = true\n# How the menu bar icon looks: \"full\" (default) draws a glyph for each display, \"compact\"\n# one glyph for the focused workspace, and \"off\" hides it (open Spaceman again for Settings).\n# menu_bar_icon = \"full\"\n# Automatically pause tiling (and restore windows) when only a built-in laptop display is\n# connected, and resume automatically when an external display reconnects (default: false).\n# Desktop Macs with no built-in display are never auto-paused.\npause_on_builtin_display = false\n# Give each connected display its own independent workspaces 1-10 (default: false, which\n# shares 1-10 across displays with 1-5 on main and 6-10 on secondary).\nper_display_workspaces = false\n# Open unrecognized new windows floating at their native size without resizing existing tiles\n# (default: false). Explicit rules and remembered relaunch placements take precedence; press\n# Option+Shift+Space to tile any floating window into the chosen layout.\nfloat_new_windows = false\n# Center a window that is alone on its display (or in Fullscreen Layout) at this width;\n# 0 (the default) lets it fill the display. 320 through 16384 points.\nsingle_window_max_width = 0\n# The same for its height; with both, the window is centered on both axes.\n# 0 (the default) or 320 through 16384 points.\nsingle_window_max_height = 0\n# The order the Workspace HUD, the menu bar menu and three-finger swipes list workspaces in.\n# Listed workspaces come first; the rest follow as 1-10, then A-Z. It never enables a letter.\n# workspace_order = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, \"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\"]\n\n# Optional spacing in points, all 0 by default: inner (0-48) between tiled windows, and\n# outer (0-128) as padding at every screen edge. top, bottom, left and right (0-128) each\n# override outer for their edge, a 0 included, so leave out the edges that should follow it.\n[settings.gaps]\ninner = 0\nouter = 0\n# top = 0\n# bottom = 0\n# left = 0\n# right = 0\n\n# Rules are optional, ordered, and first-match wins. Every matcher present in a\n# rule must match: bundle_id and title exactly, title_contains as a\n# case-insensitive part of the title. Valid actions are \"float\", \"pin\",\n# \"tile\", \"route\", and \"ignore\". \"tile\" tiles a window Spaceman would otherwise\n# float as a dialog or a built-in floating utility; \"pin\" floats a window and\n# shows it on every workspace.\n#\n# Without a rule, a short list of utilities (Stickies, Calculator, System\n# Settings, 1Password and others in src/defaults.rs) floats at its own size.\n[[rules]]\nbundle_id = \"com.apple.Stickies\"\naction = \"tile\"\n\n[[rules]]\nbundle_id = \"pl.maketheweb.cleanshotx\"\naction = \"pin\"\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work \u{2014}\"\naction = \"route\"\nworkspace = 3\n\n# Applications that insist on positioning their own windows are best ignored:\n# never tiled, never owned by a workspace, never moved or parked.\n[[rules]]\nbundle_id = \"com.granola.app\"\naction = \"ignore\"\n\n[[rules]]\nbundle_id = \"com.example.Application\"\ntitle = \"Preferences\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.tinyspeck.slackmacgap\"\naction = \"route\"\nworkspace = 2\n# windows = \"all\" routes every new Slack window here, not only the first one.\n\n# Named workspaces A-Z are opt-in. Configuring one registers Option+letter to\n# switch and Option+Shift+letter to move the focused window there.\n[[rules]]\nbundle_id = \"ai.opencode.desktop\"\naction = \"route\"\nworkspace = \"D\"\n\n# Workspace entries are optional and set monitor, launch, or both.\n# monitor accepts \"main\", \"secondary\", a display UUID, or an exact display name\n# from `spaceman displays`. launch accepts a macOS bundle ID or an ordered array\n# of bundle IDs: switching to that workspace focuses live configured apps there\n# or opens closed ones, reserving Ghost Slots while tiled apps finish starting.\n[[workspaces]]\nworkspace = 9\nmonitor = \"main\"\n\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"main\"\n\n# Shortcuts are optional and left commented out, so copying this file keeps every\n# built-in shortcut. Bindings use `spaceman ctl` commands and replace the built-in\n# shortcut on the same chord; \"none\" unbinds one. Set defaults = false to register\n# only these bindings. Changes register live without a restart. Every chord needs alt, cmd,\n# or ctrl, so a plain letter can never be hijacked. Avoid a bare-Option chord such\n# as \"alt+left\": it replaces macOS's Option+arrow word jump in every text field.\n#\n# [shortcuts]\n# defaults = true\n# modifier = \"alt\"\n# option_click_keep_visible = true\n#\n# [shortcuts.bindings]\n# \"alt+shift+ctrl+left\" = \"focus left\"\n# \"alt+shift+ctrl+right\" = \"focus right\"\n# \"alt+shift+b\" = \"balance\"\n# \"ctrl+alt+w\" = \"resize width 1200\"\n\n# Labs are experimental features, each off by default. scratchpad = true adds an\n# i3/sway-style Scratchpad: Option+Shift+\\ hides the focused window in it and\n# Option+\\ summons it centred on the focused display (or hides it again).\n# activity = true adds Settings › Activity, the live arrangement log and\n# doctor diagnostics; with it off the pane stays out of Settings.\n# focus_follows_mouse = true focuses the tile the pointer comes to rest on,\n# without a click; floats, the Scratchpad and the menu bar are never hovered.\n# window_overlay = true dims the window under the pointer while Option+Shift is\n# held on its own and shows a card on it: float, pin, Fullscreen Layout, swap and\n# send-to-workspace buttons that act on that window without focusing it.\n# command_tab = true gives Command+Tab to Spaceman while tiling runs: a quick press\n# goes to the previous window on any workspace; native Command+Tab comes back the\n# moment Spaceman pauses, quits or crashes (spaceman ctl restore-command-tab, too).\n# swipe_scrub = true turns trackpad workspace swipes into an interactive Workspace\n# HUD picker: glide across multiple workspaces (or back to cancel) while fingers\n# stay down, and commit one workspace switch when you lift.\n#\n# [labs]\n# scratchpad = false\n# activity = false\n# focus_follows_mouse = false\n# window_overlay = false\n# command_tab = false\n# swipe_scrub = false\n# focus_border = false\n# dim_inactive_displays = false\n"
+
+priv fn sample_edit_apply(
+    source: str,
+    steps: [(spaceman.WorkspaceId, spaceman.DisplaySelector)],
+) -> Vec<str> fails { Error } {
+    let current = source.clone()
+    let saved: Vec<str> = []
+    for i in 0..steps.len() {
+        let edited = apply_edit(current, .SetWorkspaceMonitor { workspace: steps[i].0, selector: steps[i].1.clone() })?
+        let next = edited.source.clone()
+        current = next.clone()
+        saved.push(move next)
+    }
+    saved
+}
+
+priv fn sample_edit_lost_comments(source: str, saved: str) -> Vec<str> {
+    let lost: Vec<str> = []
+    let lines = std.text.lines(source)
+    for line in lines {
+        let trimmed_start = std.text.trim_start(line)
+        if std.text.starts_with(trimmed_start, "#") {
+            let trimmed = spaceman.trimmed_unicode(line)
+            if !std.text.contains(saved, trimmed) {
+                lost.push(move trimmed)
+            }
+        }
+    }
+    lost
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `src/config/toml_comments.rs` (4 tests)
+// ---------------------------------------------------------------------------
+
+test "detached_comments handles CRLF and ignores attached comments" {
+    assert detached_comments("# attached\r\n") == .None
+    assert detached_comments("# heading\r\n\r\n# attached\r\n") == .Some("# heading\r\n")
+    assert detached_comments("\n# section\n\n  ") == .Some("\n# section\n")
+    assert detached_comments("  \n  ") == .None
+    assert trimmed_trailing_blank_lines("# a\r\n\r\n  \r\n") == "# a\r\n"
+    assert join_comment_prefix("# a\n", "") == "# a\n\n"
+    assert join_comment_prefix("# a\n", "\n# b\n") == "# a\n\n# b\n"
+    assert join_comment_prefix("# a\r\n", "\r\n# b\r\n") == "# a\r\n\r\n# b\r\n"
+    assert join_comment_prefix("# a\n", "# b\n") == "# a\n\n# b\n"
+    assert join_comment_trailing("# a\n", "") == "# a\n"
+    assert join_comment_trailing("# a\n", "\n# b\n") == "# a\n\n# b\n"
+    assert join_comment_trailing("# a\n", "# b\n") == "# a\n\n# b\n"
+    assert merge_detached_comments(.Some("# a\n"), .Some("# b\n")) == .Some("# a\n\n# b\n")
+    assert merge_detached_comments(.Some("# a\n"), .None) == .Some("# a\n")
+    assert merge_detached_comments(.None, .Some("# b\n")) == .Some("# b\n")
+    assert merge_detached_comments(.None, .None) == .None
+}
+
+test "dotted subtable detached comment stays before next section when table is removed" {
+    let source = "version = 1\n\n[settings]\n\n# Gap notes\n\ngaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let rendered = remove_path(source, "settings", .V1_1)?
+    assert !std.text.contains(rendered, "[settings]")
+    assert !std.text.contains(rendered, "gaps.inner")
+    let note_pos = std.text.find(rendered, "# Gap notes")?
+    let shortcuts_pos = std.text.find(rendered, "[shortcuts]")?
+    assert note_pos < shortcuts_pos
+}
+
+test "root dotted key detached comment stays before first following table" {
+    let source = "version = 1\n\n# Root gap note\n\nsettings.gaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let rendered = remove_path(source, "settings", .V1_1)?
+    assert !std.text.contains(rendered, "settings.gaps.inner")
+    let note_pos = std.text.find(rendered, "# Root gap note")?
+    let shortcuts_pos = std.text.find(rendered, "[shortcuts]")?
+    assert note_pos < shortcuts_pos
+}
+
+test "removing a table preserves blank line between detached comment and EOF comment" {
+    let source = "version = 1\n\n# Detached\n\n[labs]\nscratchpad = true\n# Footer\n"
+    let rendered = remove_path(source, "labs", .V1_1)?
+    assert !std.text.contains(rendered, "[labs]")
+    assert !std.text.contains(rendered, "scratchpad")
+    assert std.text.contains(rendered, "# Detached\n\n# Footer\n")
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `src/config/write.rs` (7 tests)
+// ---------------------------------------------------------------------------
+
+test "moving a workspace and back keeps comments" {
+    let steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
+        (spaceman.WorkspaceId.one(), .Secondary),
+        (spaceman.WorkspaceId.one(), .Main),
+    ]
+    let saved = sample_edit_apply(SAMPLE_EDIT_COMMENTED, steps.view_of())?
+    assert sample_edit_lost_comments(SAMPLE_EDIT_COMMENTED, saved[0]).is_empty()
+    assert std.text.contains(saved[0], "[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n")
+    assert saved[1] == SAMPLE_EDIT_COMMENTED
+}
+
+test "editing an existing entry keeps its comments and removes attached ones on clear" {
+    let source = "version = 1\n\n# Office layout.\n\n# Left desk.\n[[workspaces]]\n# Left screen.\nworkspace = 2\nmonitor = \"secondary\" # for now\n\n# Notes.\n[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\n"
+    let edit_steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
+        (spaceman.WorkspaceId.two(), spaceman.DisplaySelector.parse("left")),
+    ]
+    let edited = sample_edit_apply(source, edit_steps.view_of())?
+    assert std.text.contains(edited[0], "monitor = \"left\" # for now")
+    assert sample_edit_lost_comments(source, edited[0]).is_empty()
+
+    let remove_steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
+        (spaceman.WorkspaceId.two(), .Main),
+        (spaceman.WorkspaceId.three(), .Main),
+    ]
+    let removed = sample_edit_apply(source, remove_steps.view_of())?
+    assert std.text.contains(removed[0], "# Office layout.")
+    assert std.text.contains(removed[0], "# Notes.")
+    assert !std.text.contains(removed[0], "# Left desk.")
+    assert !std.text.contains(removed[0], "# Left screen.")
+    let _ = Config.parse(removed[0])?
+    assert removed[1] == "version = 1\n\n# Office layout.\n"
+}
+
+test "inline workspaces keep their form" {
+    let source = "version = 1\nworkspaces = [\n  # desks\n\n  # left desk\n  { workspace = 2, monitor = \"secondary\" },\n]\n"
+    let steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
+        (spaceman.WorkspaceId.three(), .Secondary),
+        (spaceman.WorkspaceId.two(), .Main),
+    ]
+    let saved = sample_edit_apply(source, steps.view_of())?
+    assert std.text.contains(saved[0], "{ workspace = 3, monitor = \"secondary\" }")
+    assert sample_edit_lost_comments(source, saved[0]).is_empty()
+    assert !std.text.contains(saved[1], "workspace = 2")
+    assert std.text.contains(saved[1], "# desks")
+    assert !std.text.contains(saved[1], "# left desk")
+    for text in saved {
+        let _ = Config.parse(text)?
+    }
+}
+
+test "removing the last inline entry keeps comments set off from it" {
+    let source = "version = 1\n\n# Display note.\n\nworkspaces = [\n  { workspace = 1, monitor = \"secondary\" },\n]\n"
+    let saved = apply_edit(source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?.source
+    assert saved == "version = 1\n\n# Display note.\n"
+    let _ = Config.parse(saved)?
+
+    let with_inside = "version = 1\n\n# Display note.\n\nworkspaces = [\n  # spare\n\n  # desk\n  { workspace = 1, monitor = \"secondary\" },\n  # later\n]\n\n[settings]\nlayout = \"columns\"\n"
+    let hoisted = apply_edit(with_inside, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?.source
+    assert !std.text.contains(hoisted, "workspaces")
+    assert !std.text.contains(hoisted, "# desk")
+    assert std.text.contains(hoisted, "# Display note.\n")
+    assert std.text.contains(hoisted, "# spare\n")
+    assert std.text.contains(hoisted, "# later\n")
+    let later_pos = std.text.find(hoisted, "# later")?
+    let settings_pos = std.text.find(hoisted, "[settings]")?
+    assert later_pos < settings_pos
+    let _ = Config.parse(hoisted)?
+    let parsed_toml = toml.parse_with(hoisted, .V1_1)?
+    let settings_tbl = parsed_toml.get_table("settings")
+    assert settings_tbl is .Some(_)
+    if settings_tbl is .Some(tbl) {
+        assert tbl.get_str("layout") == .Some("columns")
+    }
+}
+
+test "a named workspace without a route keeps its entry" {
+    let a = spaceman.WorkspaceId.parse("A")?
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"secondary\"\n"
+    let kept = apply_edit(source, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
+    assert std.text.contains(kept, "workspace = \"A\"\nmonitor = \"main\"")
+
+    let routed = "$source\n[[rules]]\nbundle_id = \"com.example.x\"\naction = \"route\"\nworkspace = \"A\"\n"
+    let cleared = apply_edit(routed, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
+    assert !std.text.contains(cleared, "[[workspaces]]")
+}
+
+test "saving a workspace monitor keeps title_contains rules" {
+    let source = "version = 1\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work\"\naction = \"float\"\n"
+    let saved = apply_edit(source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?.source
+    assert std.text.contains(saved, "title_contains = \"Work\"")
+    assert std.text.contains(saved, "monitor = \"secondary\"")
+
+    let from_example = apply_edit(SAMPLE_EDIT_CONFIG_EXAMPLE, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?.source
+    assert std.text.contains(from_example, "title_contains = \"Work \u{2014}\"")
+}
+
+test "config.example.toml round-trips keeping every comment and commented rules" {
+    let steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
+        (spaceman.WorkspaceId.one(), .Secondary),
+        (spaceman.WorkspaceId.one(), .Main),
+    ]
+    let saved = sample_edit_apply(SAMPLE_EDIT_CONFIG_EXAMPLE, steps.view_of())?
+    for text in saved {
+        assert sample_edit_lost_comments(SAMPLE_EDIT_CONFIG_EXAMPLE, text).is_empty()
+        assert std.text.contains(text, "# [shortcuts]")
+        assert std.text.contains(text, "# [labs]")
+        let _ = Config.parse(text)?
+    }
+    assert std.text.contains(saved[0], "workspace = 1\nmonitor = \"secondary\"\n")
+    assert !std.text.contains(saved[1], "workspace = 1\nmonitor = \"secondary\"")
+    assert saved[1] == SAMPLE_EDIT_CONFIG_EXAMPLE
+}
+
+// ---------------------------------------------------------------------------
+// Additional coverage: launch preservation, validation, insert/remove, CRLF
+// ---------------------------------------------------------------------------
+
+test "clearing monitor preserves launch in both array-of-tables and inline form" {
+    let a = spaceman.WorkspaceId.parse("A")?
+    let aot = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = \"com.example.app\"\nmonitor = \"secondary\"\n"
+    let aot_cleared = apply_edit(aot, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
+    assert std.text.contains(aot_cleared, "[[workspaces]]")
+    assert std.text.contains(aot_cleared, "launch = \"com.example.app\"")
+    assert !std.text.contains(aot_cleared, "monitor")
+    let aot_set = apply_edit(aot_cleared, .SetWorkspaceMonitor { workspace: a, selector: .Secondary })?.source
+    assert std.text.contains(aot_set, "launch = \"com.example.app\"")
+    assert std.text.contains(aot_set, "monitor = \"secondary\"")
+
+    let inline = "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\", launch = \"com.example.app\" }]\n"
+    let inline_cleared = apply_edit(inline, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.two(), selector: .Main })?.source
+    assert inline_cleared == "version = 1\nworkspaces = [{ workspace = 2, launch = \"com.example.app\" }]\n"
+    let inline_set = apply_edit(inline_cleared, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.two(), selector: .Secondary })?.source
+    assert std.text.contains(inline_set, "launch = \"com.example.app\"")
+    assert std.text.contains(inline_set, "monitor = \"secondary\"")
+
+    // Default for workspace 6 is secondary.
+    let ws6 = spaceman.WorkspaceId.six()
+    let six_src = "version = 1\n\n[[workspaces]]\nworkspace = 6\nmonitor = \"main\"\n"
+    let six_cleared = apply_edit(six_src, .SetWorkspaceMonitor { workspace: ws6, selector: .Secondary })?.source
+    assert six_cleared == "version = 1\n"
+}
+
+test "apply_edit SetWorkspaceMonitor refuses invalid input and invalid rendered config.toml" {
+    let bad = "version = 99\n"
+    let res = try apply_edit(bad, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })
+    assert res.is_err()
+    if res.err() is .Some(error) {
+        assert error.kind == .Invalid
+    }
+
+    let blank_selector = spaceman.DisplaySelector.parse("   ")
+    let rendered_res = try apply_edit("version = 1\n", .SetWorkspaceMonitor {
+        workspace: spaceman.WorkspaceId.one()
+        selector: blank_selector
+    })
+    assert rendered_res.is_err()
+    if rendered_res.err() is .Some(error) {
+        assert error.kind == .Invalid
+        assert std.text.starts_with(error.to_str(), "refusing to write invalid config.toml: ")
+    }
+}
+
+test "insert_array_table inserts at start, middle, and end while keeping comments" {
+    let source = "version = 1\n\n# Rules heading\n\n# First rule\n[[rules]]\nbundle_id = \"com.one\"\naction = \"float\"\n\n# Second rule\n[[rules]]\nbundle_id = \"com.two\"\naction = \"float\"\n\n# Trailing note\n"
+    let f0: Vec<(str, str)> = [("bundle_id", "\"com.zero\""), ("action", "\"float\"")]
+    let at_start = insert_array_table(source, "rules", 0, f0.view_of(), .V1_1)?
+    assert std.text.find(at_start, "# Rules heading")? < std.text.find(at_start, "com.zero")?
+    assert std.text.find(at_start, "com.zero")? < std.text.find(at_start, "# First rule")?
+    assert std.text.find(at_start, "# First rule")? < std.text.find(at_start, "com.one")?
+    assert remove_array_table(at_start, "rules", 0, .V1_1)? == source
+
+    let fm: Vec<(str, str)> = [("bundle_id", "\"com.mid\""), ("action", "\"float\"")]
+    let at_mid = insert_array_table(source, "rules", 1, fm.view_of(), .V1_1)?
+    assert std.text.find(at_mid, "com.one")? < std.text.find(at_mid, "com.mid")?
+    assert std.text.find(at_mid, "com.mid")? < std.text.find(at_mid, "# Second rule")?
+    assert remove_array_table(at_mid, "rules", 1, .V1_1)? == source
+
+    let fe: Vec<(str, str)> = [("bundle_id", "\"com.end\""), ("action", "\"float\"")]
+    let at_end = insert_array_table(source, "rules", 2, fe.view_of(), .V1_1)?
+    assert std.text.find(at_end, "com.two")? < std.text.find(at_end, "com.end")?
+    assert std.text.find(at_end, "com.end")? < std.text.find(at_end, "# Trailing note")?
+    assert remove_array_table(at_end, "rules", 2, .V1_1)? == source
+
+    assert (try insert_array_table(source, "rules", 3, fe.view_of(), .V1_1)).is_err()
+    assert (try remove_array_table(source, "rules", 2, .V1_1)).is_err()
+}
+
+test "insert_array_table handles empty, comment-only, and no-trailing-newline files" {
+    let fields: Vec<(str, str)> = [("workspace", "1"), ("monitor", "\"secondary\"")]
+    let from_empty = insert_array_table("", "workspaces", 0, fields.view_of(), .V1_1)?
+    assert from_empty == "[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n"
+    assert remove_array_table(from_empty, "workspaces", 0, .V1_1)? == ""
+
+    let from_comment = insert_array_table("# Header only\n", "workspaces", 0, fields.view_of(), .V1_1)?
+    assert from_comment == "# Header only\n\n[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n"
+    assert remove_array_table(from_comment, "workspaces", 0, .V1_1)? == "# Header only\n"
+
+    let no_nl = insert_array_table("version = 1", "workspaces", 0, fields.view_of(), .V1_1)?
+    assert no_nl == "version = 1\n\n[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n"
+}
+
+test "insert_array_table and remove_array_table handle inline array variants" {
+    let f1: Vec<(str, str)> = [("workspace", "1"), ("monitor", "\"secondary\"")]
+    let f2: Vec<(str, str)> = [("workspace", "2"), ("monitor", "\"secondary\"")]
+    let f3: Vec<(str, str)> = [("workspace", "3"), ("monitor", "\"secondary\"")]
+
+    let empty_inline = "version = 1\nworkspaces = []\n"
+    let one = insert_array_table(empty_inline, "workspaces", 0, f2.view_of(), .V1_1)?
+    assert one == "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\" }]\n"
+    let two = insert_array_table(one, "workspaces", 0, f1.view_of(), .V1_1)?
+    assert two == "version = 1\nworkspaces = [{ workspace = 1, monitor = \"secondary\" }, { workspace = 2, monitor = \"secondary\" }]\n"
+    let three = insert_array_table(two, "workspaces", 2, f3.view_of(), .V1_1)?
+    assert three == "version = 1\nworkspaces = [{ workspace = 1, monitor = \"secondary\" }, { workspace = 2, monitor = \"secondary\" }, { workspace = 3, monitor = \"secondary\" }]\n"
+    let dropped_mid = remove_array_table(three, "workspaces", 1, .V1_1)?
+    assert dropped_mid == "version = 1\nworkspaces = [{ workspace = 1, monitor = \"secondary\" }, { workspace = 3, monitor = \"secondary\" }]\n"
+
+    // Multiline without trailing comma on last item, plus inserting at index 0 before attached comment.
+    let multi = "version = 1\nworkspaces = [ # open\n  # section\n\n  # attached\n  { workspace = 2, monitor = \"secondary\" }\n]\n"
+    let multi_head = insert_array_table(multi, "workspaces", 0, f1.view_of(), .V1_1)?
+    assert std.text.find(multi_head, "# section")? < std.text.find(multi_head, "workspace = 1")?
+    assert std.text.find(multi_head, "workspace = 1")? < std.text.find(multi_head, "# attached")?
+    let multi_tail = insert_array_table(multi, "workspaces", 1, f3.view_of(), .V1_1)?
+    assert std.text.contains(multi_tail, "{ workspace = 2, monitor = \"secondary\" },\n  { workspace = 3, monitor = \"secondary\" },\n")
+
+    // Removing first item keeps `# open` on the `[` line.
+    let open_only = "version = 1\nworkspaces = [ # open\n  { workspace = 1, monitor = \"secondary\" },\n  { workspace = 2, monitor = \"secondary\" },\n]\n"
+    let after_open = remove_array_table(open_only, "workspaces", 0, .V1_1)?
+    assert std.text.contains(after_open, "workspaces = [ # open\n")
+    assert !std.text.contains(after_open, "workspace = 1")
+    assert std.text.contains(after_open, "workspace = 2")
+}
+
+test "array-table and empty-table edits preserve CRLF line endings" {
+    let source = "version = 1\r\n\r\n# Section\r\n\r\n# Attached\r\n[[rules]]\r\nbundle_id = \"com.one\"\r\naction = \"float\"\r\n"
+    let f2: Vec<(str, str)> = [("bundle_id", "\"com.two\""), ("action", "\"float\"")]
+    let added = insert_array_table(source, "rules", 1, f2.view_of(), .V1_1)?
+    assert std.text.contains(added, "action = \"float\"\r\n\r\n[[rules]]\r\nbundle_id = \"com.two\"\r\naction = \"float\"\r\n")
+    let back = remove_array_table(added, "rules", 1, .V1_1)?
+    assert back == source
+    let cleared = remove_array_table(back, "rules", 0, .V1_1)?
+    assert cleared == "version = 1\r\n\r\n# Section\r\n"
+
+    let empty_tbl = "version = 1\r\n\r\n# Keep\r\n\r\n# Drop\r\n[labs]\r\n"
+    assert remove_table_if_empty(empty_tbl, "labs", .V1_1)? == "version = 1\r\n\r\n# Keep\r\n"
+
+    let inline_crlf = "version = 1\r\nworkspaces = [\r\n  { workspace = 1, monitor = \"secondary\" },\r\n]\r\n"
+    let f_ws: Vec<(str, str)> = [("workspace", "2"), ("monitor", "\"secondary\"")]
+    let inline_added = insert_array_table(inline_crlf, "workspaces", 1, f_ws.view_of(), .V1_1)?
+    assert std.text.contains(inline_added, "  { workspace = 2, monitor = \"secondary\" },\r\n")
+}
+
+test "remove_table_if_empty preserves detached comments and keeps non-empty tables" {
+    let empty_with_notes = "version = 1\n\n# Section note\n\n# Attached\n[settings]\n\n# Inside note\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let pruned = remove_table_if_empty(empty_with_notes, "settings", .V1_1)?
+    assert pruned == "version = 1\n\n# Section note\n\n# Inside note\n\n[shortcuts]\nmodifier = \"control\"\n"
+
+    let non_empty = "version = 1\n\n[settings]\nhud = true\n"
+    assert remove_table_if_empty(non_empty, "settings", .V1_1)? == non_empty
+
+    let with_subtable = "version = 1\n\n[settings]\n\n[settings.gaps]\ninner = 8\n"
+    assert remove_table_if_empty(with_subtable, "settings", .V1_1)? == with_subtable
+
+    let empty_sub = "version = 1\n\n[settings]\n\n[settings.gaps]\n"
+    let no_sub = remove_table_if_empty(empty_sub, "settings.gaps", .V1_1)?
+    assert no_sub == "version = 1\n\n[settings]\n"
+    assert remove_table_if_empty(no_sub, "settings", .V1_1)? == "version = 1\n"
+
+    let inline_empty = "version = 1\n\n# Keep\n\n# Drop\nlabs = {}\n"
+    assert remove_table_if_empty(inline_empty, "labs", .V1_1)? == "version = 1\n\n# Keep\n"
+
+    assert remove_table_if_empty("version = 1\n", "missing", .V1_1)? == "version = 1\n"
+}
+
+test "format helpers render workspace literals, string arrays, inline tables, and keys" {
+    assert format_workspace_literal(spaceman.WorkspaceId.one()) == "1"
+    assert format_workspace_literal(spaceman.WorkspaceId.new(10)?) == "10"
+    assert format_workspace_literal(spaceman.WorkspaceId.parse("a")?) == "\"A\""
+
+    let empty: Vec<str> = []
+    assert format_string_array(empty.view_of()) == "[]"
+    let apps: Vec<str> = ["com.apple.Safari", "a \"quoted\" app"]
+    assert format_string_array(apps.view_of()) == "[\"com.apple.Safari\", \"a \\\"quoted\\\" app\"]"
+
+    let no_fields: Vec<(str, str)> = []
+    assert format_inline_table(no_fields.view_of()) == "{}"
+    let fields: Vec<(str, str)> = [("workspace", "1"), ("alt+1", "\"focus\"")]
+    assert format_inline_table(fields.view_of()) == "{ workspace = 1, \"alt+1\" = \"focus\" }"
+
+    assert format_toml_key("bundle_id") == "bundle_id"
+    assert format_toml_key("alt+shift+1") == "\"alt+shift+1\""
+}
+
+test "inserting the first [[workspaces]] block keeps trailing detached EOF comments at EOF" {
+    let edited = apply_edit(SAMPLE_EDIT_COMMENTED, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?
+    assert edited.config.workspace_monitor(spaceman.WorkspaceId.one()) == .Secondary
+    let ws_pos = std.text.find(edited.source, "[[workspaces]]")?
+    let footer_pos = std.text.find(edited.source, "# Disabled for now:")?
+    assert ws_pos < footer_pos
+    assert std.text.contains(
+        edited.source,
+        "layout = \"columns\"\n\n[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n\n# Disabled for now:\n",
+    )
+    let reverted = apply_edit(edited.source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?
+    assert reverted.source == SAMPLE_EDIT_COMMENTED
+
+    let root_only = "version = 1\n\n# Trailing footer\n"
+    let root_edited = apply_edit(root_only, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?
+    assert root_edited.source == "version = 1\n\n[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n\n# Trailing footer\n"
+    let root_reverted = apply_edit(root_edited.source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?
+    assert root_reverted.source == root_only
+}
+
+priv const REALISTIC_CONFIG: str = "# Top-level user comment.\nversion = 1\n\n[settings]\n# Keep columns.\nlayout = \"columns\"\nhud_style = \"layouts\"\n\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\n\n# Exact-title Brave rule must stay ahead of Brave's app-wide rule.\n[[rules]]\nbundle_id = \"com.brave.Browser\"\ntitle = \"Picture in Picture\"\naction = \"float\"\n\n# Brave default workspace.\n[[rules]]\nbundle_id = \"com.brave.Browser\"\naction = \"route\"\nworkspace = 1\nwindows = \"all\"\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\noption_click_keep_visible = false\n\n[shortcuts.bindings]\n\"ctrl+alt+h\" = \"none\"\n\"ctrl+alt+left\" = \"focus left\"\n"
+
+test "source_revision is deterministic FNV-1a and returns zero for empty input" {
+    assert source_revision("") == MISSING_CONFIG_REVISION
+    assert source_revision("a") == 0xaf63dc4c8601ec8cu64
+    assert source_revision("version = 1\n") == source_revision("version = 1\n")
+    assert source_revision("version = 1\n") != source_revision("version = 1\n\n")
+}
+
+test "scalar settings and labs unset on default and prune emptied tables" {
+    let base = "version = 1\n"
+    let s1 = apply_edit(base, .SetHudMode { mode: .Layouts })?
+    assert s1.config.hud()
+    assert s1.config.hud_style() == .Layouts
+    assert s1.source.contains("hud_style = \"layouts\"")
+    assert !s1.source.contains("hud =")
+
+    // Turning HUD off sets hud = false while keeping hud_style.
+    let s2 = apply_edit(s1.source, .SetHudMode { mode: .Off })?
+    assert !s2.config.hud()
+    assert s2.config.hud_style() == .Layouts
+    assert s2.source.contains("hud = false")
+
+    // Turning HUD back to Icons clears both and drops [settings].
+    let s3 = apply_edit(s2.source, .SetHudMode { mode: .Icons })?
+    assert s3.config.hud()
+    assert s3.config.hud_style() == .Icons
+    assert !s3.source.contains("[settings]")
+
+    // SetHud toggle.
+    let off = apply_edit(base, .SetHud { state: .Off })?
+    assert !off.config.hud()
+    let on = apply_edit(off.source, .SetHud { state: .On })?
+    assert on.config.hud()
+    assert !on.source.contains("[settings]")
+
+    // Remaining scalar settings round-trip and prune.
+    let pos = apply_edit(base, .SetHudPosition { position: .Top })?
+    assert pos.config.hud_position() == .Top
+    assert !apply_edit(pos.source, .SetHudPosition { position: .Bottom })?.source.contains("[settings]")
+
+    let icon = apply_edit(base, .SetMenuBarIcon { icon: .Compact })?
+    assert icon.config.menu_bar_icon() == .Compact
+    assert !apply_edit(icon.source, .SetMenuBarIcon { icon: .Full })?.source.contains("[settings]")
+
+    let mff = apply_edit(base, .SetMouseFollowsFocus { mode: .Window })?
+    assert mff.config.mouse_follows_focus() == .Window
+    assert !apply_edit(mff.source, .SetMouseFollowsFocus { mode: .Off })?.source.contains("[settings]")
+
+    let pause = apply_edit(base, .SetPauseOnBuiltinDisplay { state: .On })?
+    assert pause.config.pause_on_builtin_display()
+    assert !apply_edit(pause.source, .SetPauseOnBuiltinDisplay { state: .Off })?.source.contains("[settings]")
+
+    let layout = apply_edit(base, .SetLayout { mode: .Columns })?
+    assert layout.config.layout() == .Columns
+    assert !apply_edit(layout.source, .SetLayout { mode: .Dwindle })?.source.contains("[settings]")
+
+    let per_disp = apply_edit(base, .SetPerDisplayWorkspaces { state: .On })?
+    assert per_disp.config.per_display_workspaces()
+    assert !apply_edit(per_disp.source, .SetPerDisplayWorkspaces { state: .Off })?.source.contains("[settings]")
+
+    let lab_on = apply_edit(base, .SetLab { feature: .Scratchpad, state: .On })?
+    assert lab_on.config.labs().scratchpad
+    let lab_off = apply_edit(lab_on.source, .SetLab { feature: .Scratchpad, state: .Off })?
+    assert !lab_off.config.labs().scratchpad
+    assert !lab_off.source.contains("[labs]")
+}
+
+test "swipe mode clears retired four_finger_swipe lab and prunes empty tables" {
+    let legacy = "version = 1\n\n[labs]\nfour_finger_swipe = true\n"
+    let three = apply_edit(legacy, .SetSwipeMode { fingers: .Some(.Three) })?
+    assert three.config.trackpad_swipe()
+    assert three.config.swipe_fingers() == .Three
+    assert !three.source.contains("[labs]")
+    assert !three.source.contains("[settings]")
+
+    let four = apply_edit(legacy, .SetSwipeMode { fingers: .Some(.Four) })?
+    assert four.config.trackpad_swipe()
+    assert four.config.swipe_fingers() == .Four
+    assert four.source.contains("trackpad_swipe_fingers = 4")
+    assert !four.source.contains("four_finger_swipe")
+
+    let off = apply_edit(legacy, .SetSwipeMode { fingers: .None })?
+    assert !off.config.trackpad_swipe()
+    assert !off.source.contains("[labs]")
+
+    let short = apply_edit("version = 1\n", .SetSwipeThreshold { threshold: spaceman.Swipe.Threshold.short() })?
+    assert short.config.trackpad_swipe_threshold() == spaceman.Swipe.Threshold.short()
+    let normal = apply_edit(short.source, .SetSwipeThreshold { threshold: spaceman.Swipe.Threshold.normal() })?
+    assert !normal.source.contains("[settings]")
+}
+
+test "spacing edits respect existing gaps.outer, validate bounds, and prune empty tables" {
+    let with_outer = "version = 1\n\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\n"
+    let target = spaceman.Spacing {
+        inner: 0
+        top: 0
+        bottom: 0
+        left: 8
+        right: 12
+        single_window_max_width: 1440
+        single_window_max_height: 0
+    }
+    let edited = apply_edit(with_outer, .SetSpacing { spacing: target })?
+    assert edited.config.spacing() == target
+    assert edited.source.contains("outer = 8")
+    assert edited.source.contains("bottom = 0")
+    assert edited.source.contains("right = 12")
+    assert !edited.source.contains("inner =")
+    assert !edited.source.contains("left =")
+
+    // Without outer, clearing back to zero removes [settings.gaps] and [settings].
+    let plain = apply_edit("version = 1\n", .SetSpacing {
+        spacing: spaceman.Spacing { inner: 8, top: 4 }
+    })?
+    let cleared = apply_edit(plain.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert cleared.config.spacing() == spaceman.Spacing.none()
+    assert !cleared.source.contains("[settings.gaps]")
+    assert !cleared.source.contains("[settings]")
+
+    // Out-of-range spacing is rejected.
+    let invalid = try apply_edit("version = 1\n", .SetSpacing {
+        spacing: spaceman.Spacing { inner: 999 }
+    })
+    assert invalid is .Err(_)
+}
+
+test "toggle workspace launch handles string, array, monitor preservation, and sole named workspace" {
+    let ws2 = spaceman.WorkspaceId.two()
+    let one = apply_edit("version = 1\n", .ToggleWorkspaceLaunch {
+        workspace: ws2
+        bundle_id: .Some("com.tinyspeck.slackmacgap")
+    })?
+    assert one.source.contains("launch = \"com.tinyspeck.slackmacgap\"")
+
+    let two = apply_edit(one.source, .ToggleWorkspaceLaunch {
+        workspace: ws2
+        bundle_id: .Some("com.apple.Notes")
+    })?
+    assert two.source.contains("launch = [\"com.tinyspeck.slackmacgap\", \"com.apple.Notes\"]")
+
+    // Case-insensitive toggle off returns to a single plain string.
+    let back_one = apply_edit(two.source, .ToggleWorkspaceLaunch {
+        workspace: ws2
+        bundle_id: .Some("COM.TINYSPECK.SLACKMACGAP")
+    })?
+    assert back_one.source.contains("launch = \"com.apple.Notes\"")
+
+    // Clearing the last launch on a numbered workspace without monitor drops the entry.
+    let cleared = apply_edit(back_one.source, .ToggleWorkspaceLaunch {
+        workspace: ws2
+        bundle_id: .None
+    })?
+    assert !cleared.source.contains("[[workspaces]]")
+
+    // Clearing the last launch on a solely-declared named workspace preserves it on main.
+    let ws_m = spaceman.WorkspaceId.named('M')?
+    let named_src = "version = 1\n\n[[workspaces]]\nworkspace = \"M\"\nlaunch = \"com.apple.mail\"\n"
+    let kept = apply_edit(named_src, .ToggleWorkspaceLaunch {
+        workspace: ws_m
+        bundle_id: .Some("com.apple.mail")
+    })?
+    assert !kept.source.contains("launch")
+    assert kept.source.contains("monitor = \"main\"")
+    assert kept.config.named_workspaces() == [ws_m]
+}
+
+test "rule inspection and edits preserve case, comments, windows, and filtered-before-wide order" {
+    assert inspect_rules("version = 1\n")?.is_empty()
+
+    let initial = inspect_rules(REALISTIC_CONFIG)?
+    assert initial.len() == 2
+    assert initial[0].exact_title == .Some("Picture in Picture")
+    assert initial[1].every_window
+    assert read_app_wide_rule(REALISTIC_CONFIG, "COM.BRAVE.BROWSER")
+        == .Some(.Route { workspace: spaceman.WorkspaceId.one() })
+
+    // Adding a filtered rule places it strictly before Brave's app-wide rule and keeps casing.
+    let added = apply_edit(REALISTIC_CONFIG, .AddRule {
+        bundle_id: "com.brave.Browser"
+        title_contains: .Some("  Work Docs  ")
+        action: .Route { workspace: spaceman.WorkspaceId.three() }
+    })?
+    let after_add = inspect_rules(added.source)?
+    assert after_add.len() == 3
+    assert after_add[0].exact_title == .Some("Picture in Picture")
+    assert after_add[1].title_contains == .Some("Work Docs")
+    assert after_add[2].exact_title == .None && after_add[2].title_contains == .None
+    assert after_add[2].every_window
+    assert added.source.contains("# Top-level user comment.")
+    assert added.source.contains("# Brave default workspace.")
+
+    // Duplicate AddRule (case-insensitive) updates in place instead of doubling.
+    let dedup = apply_edit(added.source, .AddRule {
+        bundle_id: "COM.BRAVE.BROWSER"
+        title_contains: .Some("work docs")
+        action: .Pin
+    })?
+    let after_dedup = inspect_rules(dedup.source)?
+    assert after_dedup.len() == 3
+    assert after_dedup[1].action == .Pin
+
+    // Stale revision is rejected with the exact conflict message.
+    let stale = try apply_edit(dedup.source, .RemoveRule { index: 0, revision: 12345u64 })
+    match stale {
+        .Err(error) => {
+            assert error.kind == .Edit
+            assert error.message == "config.toml changed externally while editing this rule; reloaded current settings"
+        }
+        .Ok(_) => assert false
+    }
+
+    // Modifying title_filter on an exact-title rule is refused.
+    let exact_refused = try apply_edit(dedup.source, .UpdateRule {
+        index: 0
+        revision: dedup.revision
+        title_filter: .Set { value: .Some("Other") }
+        action: .Float
+    })
+    assert exact_refused is .Err(_)
+
+    // Changing a filtered rule to collide with the existing app-wide rule is refused.
+    let dup_refused = try apply_edit(dedup.source, .UpdateRule {
+        index: 1
+        revision: dedup.revision
+        title_filter: .Set { value: .Some("   ") }
+        action: .Float
+    })
+    assert dup_refused is .Err(_)
+
+    // Changing a route rule away from route strips both workspace and windows = "all".
+    let floated = apply_edit(dedup.source, .UpdateRule {
+        index: 2
+        revision: dedup.revision
+        title_filter: .Keep
+        action: .Float
+    })?
+    let after_float = inspect_rules(floated.source)?
+    assert after_float[2].action == .Float
+    assert !after_float[2].every_window
+    assert !floated.source.contains("windows =")
+
+    // Clearing app-wide rule leaves exact-title and title_contains rules intact.
+    let no_wide = apply_edit(floated.source, .SetAppWideRule {
+        bundle_id: "com.brave.Browser"
+        action: .None
+    })?
+    assert inspect_rules(no_wide.source)?.len() == 2
+    assert read_app_wide_rule(no_wide.source, "com.brave.Browser") == .None
+
+    // Turning an earlier filtered rule into an app-wide rule settles it behind a later filtered rule.
+    let two_filtered = "version = 1\n\n# First\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle_contains = \"Alpha\"\naction = \"float\"\n\n# Second\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle_contains = \"Beta\"\naction = \"pin\"\n"
+    let settled = apply_edit(two_filtered, .UpdateRule {
+        index: 0
+        revision: source_revision(two_filtered)
+        title_filter: .Set { value: .None }
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let settled_rules = inspect_rules(settled.source)?
+    assert settled_rules.len() == 2
+    assert settled_rules[0].title_contains == .Some("Beta")
+    assert settled_rules[1].title_contains == .None
+    assert settled.source.contains("# First")
+    assert settled.source.contains("# Second")
+
+    // SetDefaultFloat maps Tile/Pin to app-wide rules and Float to removing the override.
+    let tiled = apply_edit("version = 1\n", .SetDefaultFloat {
+        bundle_id: "com.apple.calculator"
+        mode: .Tile
+    })?
+    assert read_app_wide_rule(tiled.source, "com.apple.calculator") == .Some(.Tile)
+    let restored = apply_edit(tiled.source, .SetDefaultFloat {
+        bundle_id: "com.apple.calculator"
+        mode: .Float
+    })?
+    assert read_app_wide_rule(restored.source, "com.apple.calculator") == .None
+}
+
+test "shortcut edits rebind, move home, migrate modifier, and reset preserving option_click_keep_visible" {
+    assert !has_custom_shortcuts("version = 1\n")
+    assert !has_custom_shortcuts("version = 1\n[shortcuts]\noption_click_keep_visible = false\n")
+    assert has_custom_shortcuts("version = 1\n[shortcuts]\noption_click_keep_visible = false\n[shortcuts.bindings]\n")
+    assert has_custom_shortcuts("version = 1\n[shortcuts.bindings]\n")
+    assert has_custom_shortcuts(REALISTIC_CONFIG)
+
+    // Rebinding a built-in leaves "none" on its old default; moving it home removes both.
+    let moved = apply_edit("version = 1\n", .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("ctrl+alt+left")?)
+    })?
+    assert moved.config.shortcuts().binding(spaceman.Chord.parse("alt+h")?) == .Disabled
+    assert moved.config.shortcuts().binding(spaceman.Chord.parse("ctrl+alt+left")?)
+        == .Bound(.Focus(.Left))
+
+    let home = apply_edit(moved.source, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("alt+h")?)
+    })?
+    assert !has_custom_shortcuts(home.source)
+    assert !home.source.contains("[shortcuts")
+
+    // Changing modifier migrates unbound built-ins to the new modifier and leaves fixed chords put.
+    let with_fixed = "version = 1\n\n[labs]\nscratchpad = true\n\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n\"alt+\\\\\" = \"none\"\n"
+    let hyper = spaceman.Modifiers.parse("ctrl+alt+cmd")?
+    let migrated = apply_edit(with_fixed, .SetShortcutModifier { modifier: hyper })?
+    assert migrated.config.shortcuts().modifier == hyper
+    assert migrated.config.shortcuts().binding(spaceman.Chord.parse("alt+h")?) == .Unset
+    assert migrated.config.shortcuts().binding(spaceman.Chord.parse("ctrl+alt+cmd+h")?) == .Disabled
+    assert migrated.config.shortcuts().binding(spaceman.Chord.parse("alt+\\")?) == .Disabled
+
+    // ResetShortcuts keeps option_click_keep_visible on REALISTIC_CONFIG and preserves other tables.
+    let reset = apply_edit(REALISTIC_CONFIG, .ResetShortcuts)?
+    assert !has_custom_shortcuts(reset.source)
+    assert !reset.config.shortcuts().option_click_keep_visible
+    assert reset.config.shortcuts().modifier == spaceman.Modifiers.OPTION
+    assert reset.source.contains("option_click_keep_visible = false")
+    assert !reset.source.contains("[shortcuts.bindings]")
+    assert !reset.source.contains("modifier =")
+    // Also verify workspace launch removal on REALISTIC_CONFIG keeps monitor = "secondary".
+    let cleared_launch = apply_edit(reset.source, .ToggleWorkspaceLaunch {
+        workspace: spaceman.WorkspaceId.two()
+        bundle_id: .None
+    })?
+    assert cleared_launch.source.contains("monitor = \"secondary\"")
+    assert !cleared_launch.source.contains("launch =")
+
+    // ResetShortcuts without option_click_keep_visible removes [shortcuts] completely.
+    let full_reset = apply_edit(moved.source, .ResetShortcuts)?
+    assert !full_reset.source.contains("[shortcuts")
+}
+
+test "app_wide_rule matches case-insensitively and skips filtered rules" {
+    let rules = inspect_rules(REALISTIC_CONFIG)?
+    assert app_wide_rule(rules.view_of(), "COM.BRAVE.BROWSER")
+        == .Some(.Route { workspace: spaceman.WorkspaceId.one() })
+    assert app_wide_rule(rules.view_of(), "com.example.Missing") == .None
+
+    let filtered_only = "version = 1\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle_contains = \"Work\"\naction = \"float\"\n"
+    let filtered_rules = inspect_rules(filtered_only)?
+    assert app_wide_rule(filtered_rules.view_of(), "com.example.App") == .None
+}
+
+test "UpdateRule sorts keys when inserting title_contains and preserves comments" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\n# Action note.\naction = \"route\" # inline\nworkspace = 2\nwindows = \"all\"\n"
+    let updated = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Set { value: .Some("Work") }
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    assert updated.source == "version = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle_contains = \"Work\"\n# Action note.\naction = \"route\" # inline\nworkspace = 2\nwindows = \"all\"\n"
+
+    let inline = "version = 1\nrules = [{ bundle_id = \"com.example.App\", action = \"route\", workspace = 2 }]\n"
+    let inline_updated = apply_edit(inline, .UpdateRule {
+        index: 0
+        revision: source_revision(inline)
+        title_filter: .Set { value: .Some("Work") }
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    assert inline_updated.source == "version = 1\nrules = [{ bundle_id = \"com.example.App\", title_contains = \"Work\", action = \"route\", workspace = 2 }]\n"
+}
+
+test "UpdateRule settles rule order inside an inline rules array" {
+    let source = "version = 1\nrules = [\n  { bundle_id = \"com.example.App\", title_contains = \"Alpha\", action = \"float\" },\n  { bundle_id = \"com.example.App\", title_contains = \"Beta\", action = \"pin\" },\n]\n"
+    let settled = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Set { value: .None }
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let rules = inspect_rules(settled.source)?
+    assert rules.len() == 2
+    assert rules[0].title_contains == .Some("Beta")
+    assert rules[0].action == .Pin
+    assert rules[1].title_contains == .None
+    assert rules[1].action == .Route { workspace: spaceman.WorkspaceId.two() }
+    assert settled.source.contains("rules = [")
+}
+
+test "SetShortcut quotes and round-trips backslash, quote, and plus keys" {
+    let chords: [str; 4] = ["alt+\\", "alt+shift+\\", "alt+\"", "alt++"]
+    for raw in chords {
+        let chord = spaceman.Chord.parse(raw)?
+        let bound = apply_edit("version = 1\n", .SetShortcut {
+            command: "balance"
+            chord: .Some(chord)
+        })?
+        assert bound.config.shortcuts().binding(chord) == .Bound(.Balance)
+        let cleared = apply_edit(bound.source, .SetShortcut {
+            command: "balance"
+            chord: .None
+        })?
+        assert cleared.config.shortcuts().binding(chord) == .Unset
+        assert !has_custom_shortcuts(cleared.source)
+    }
+}
+
+test "action-only rule edits preserve order and AddRule appends before settling" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"route\"\nworkspace = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle_contains = \"Alpha\"\naction = \"float\"\n"
+
+    let kept_update = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Keep
+        action: .Pin
+    })?
+    let kept_rules = inspect_rules(kept_update.source)?
+    assert kept_rules.len() == 2
+    assert kept_rules[0].title_contains == .None && kept_rules[0].action == .Pin
+    assert kept_rules[1].title_contains == .Some("Alpha") && kept_rules[1].action == .Float
+
+    let wide_update = apply_edit(source, .SetAppWideRule {
+        bundle_id: "com.example.App"
+        action: .Some(.Ignore)
+    })?
+    let wide_rules = inspect_rules(wide_update.source)?
+    assert wide_rules.len() == 2
+    assert wide_rules[0].title_contains == .None && wide_rules[0].action == .Ignore
+    assert wide_rules[1].title_contains == .Some("Alpha")
+
+    let dedup_add = apply_edit(source, .AddRule {
+        bundle_id: "com.example.App"
+        title_contains: .Some("alpha")
+        action: .Pin
+    })?
+    let dedup_rules = inspect_rules(dedup_add.source)?
+    assert dedup_rules.len() == 2
+    assert dedup_rules[0].title_contains == .None
+    assert dedup_rules[1].title_contains == .Some("Alpha") && dedup_rules[1].action == .Pin
+
+    let added = apply_edit(source, .AddRule {
+        bundle_id: "com.example.App"
+        title_contains: .Some("Beta")
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let added_rules = inspect_rules(added.source)?
+    assert added_rules.len() == 3
+    assert added_rules[0].title_contains == .Some("Alpha")
+    assert added_rules[1].title_contains == .Some("Beta")
+    assert added_rules[2].title_contains == .None
+
+    // Submitting .Set with an unchanged title filter matches oracle map/filter.rs and does not
+    // reorder a hand-ordered file.
+    let unchanged_filter = apply_edit(source, .UpdateRule {
+        index: 1
+        revision: source_revision(source)
+        title_filter: .Set { value: .Some("Alpha") }
+        action: .Float
+    })?
+    let unchanged_rules = inspect_rules(unchanged_filter.source)?
+    assert unchanged_rules.len() == 2
+    assert unchanged_rules[0].title_contains == .None
+    assert unchanged_rules[1].title_contains == .Some("Alpha")
+
+    let filter_update = apply_edit(source, .UpdateRule {
+        index: 1
+        revision: source_revision(source)
+        title_filter: .Set { value: .Some("Gamma") }
+        action: .Float
+    })?
+    let filter_rules = inspect_rules(filter_update.source)?
+    assert filter_rules.len() == 2
+    assert filter_rules[0].title_contains == .Some("Gamma")
+    assert filter_rules[1].title_contains == .None
+}
+
+test "shortcut edits carry detached body comments onto replacement keys or past table" {
+    let source = "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\n\"ctrl+alt+h\" = \"focus left\"\n"
+
+    let cleared = apply_edit(source, .SetShortcut {
+        command: "focus left"
+        chord: .None
+    })?
+    assert cleared.source == "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n"
+
+    let rebound = apply_edit(source, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("ctrl+cmd+h")?)
+    })?
+    assert rebound.source == "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\n\"ctrl+cmd+h\" = \"focus left\"\n\"alt+h\" = \"none\"\n"
+
+    let restore_source = "version = 1\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n\n[settings]\nhud = false\n"
+    let restored = apply_edit(restore_source, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("alt+h")?)
+    })?
+    assert restored.source == "version = 1\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Navigation actions.\n\n[settings]\nhud = false\n"
+
+    let sole_source = "version = 1\n\n[shortcuts.bindings]\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n"
+    let sole_restored = apply_edit(sole_source, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("alt+h")?)
+    })?
+    assert sole_restored.source == "version = 1\n\n# Navigation actions.\n"
+
+    let migrate_source = "version = 1\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n"
+    let migrated = apply_edit(migrate_source, .SetShortcutModifier {
+        modifier: spaceman.Modifiers.parse("ctrl+alt")?
+    })?
+    let heading_pos = std.text.find(migrated.source, "# Navigation actions.")?
+    let moved_pos = std.text.find(migrated.source, "\"ctrl+alt+h\" = \"none\"")?
+    assert heading_pos < moved_pos
+    assert !migrated.source.contains("\"alt+h\"")
+
+    let attached_source = "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\"ctrl+alt+h\" = \"focus left\"\n"
+    let attached = apply_edit(attached_source, .SetShortcut {
+        command: "focus left"
+        chord: .None
+    })?
+    assert attached.source.contains("# Unrelated binding.")
+    assert !attached.source.contains("# Navigation actions.")
+}

@@ -1,0 +1,740 @@
+/// The saved form of every workspace (`workspace-state.json`). In memory a
+/// layout tree alone holds each workspace's split axis and tile weights; saving
+/// projects them back out per slot so files written by earlier builds still load.
+namespace spaceman
+
+/// Why a `WorkspaceState` failed structural validation.
+@derive(Eq)
+pub struct WorkspaceState.Error {
+    pub message: str
+}
+
+pub fn WorkspaceState.Error.to_str(error: WorkspaceState.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for WorkspaceState.Error {
+    fn show(error: WorkspaceState.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+priv fn WorkspaceState.error(message: str) -> WorkspaceState.Error {
+    WorkspaceState.Error { message: message.clone() }
+}
+
+/// A slot as saved: its tile's weight in its parent split rides along, so a
+/// file with no layout tree (written before trees were saved) still restores
+/// each tile's share.
+@derive(Eq, Show)
+pub struct WorkspaceState.Slot {
+    pub id: SlotId
+    pub weight: u32
+    pub binding: BindingState
+}
+
+pub fn WorkspaceState.Slot.new(slot: Slot, layout: LayoutTree) -> WorkspaceState.Slot {
+    WorkspaceState.Slot {
+        id: slot.id
+        weight: layout.weight(slot.id) ?? 1
+        binding: slot.binding.clone()
+    }
+}
+
+pub fn WorkspaceState.Slot.slot(saved: WorkspaceState.Slot) -> Slot {
+    Slot {
+        id: saved.id
+        binding: saved.binding.clone()
+    }
+}
+
+priv fn WorkspaceState.Slot.identity_window(saved: WorkspaceState.Slot) -> PhysicalWindowId {
+    match saved.binding {
+        .Bound(window) => window
+        .Unresolved { previous, .. } => previous
+    }
+}
+
+pub fn WorkspaceState.Slot.write_json(saved: WorkspaceState.Slot, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("id", saved.id.raw)
+        w.field_u64("weight", saved.weight.to_u64())
+        w.key("binding")
+        saved.binding.write_json(mut w)
+    }
+}
+
+pub fn WorkspaceState.Slot.from_json_cursor(cursor: std.json.Cursor) -> WorkspaceState.Slot fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    WorkspaceState.Slot {
+        id: SlotId.new(read_u64(read_field(cursor, "id")?)?)
+        weight: read_u32(read_field(cursor, "weight")?)?
+        binding: BindingState.from_json_cursor(read_field(cursor, "binding")?)?
+    }
+}
+
+/// Saved workspaces `1..=10` for one non-main display when `settings.per_display_workspaces` is on.
+@derive(Eq, Show)
+pub struct WorkspaceState.DisplayPool {
+    pub selector: DisplaySelector
+    pub active: WorkspaceId
+    pub previous: Option<WorkspaceId> = .None
+    pub layouts: Vec<LayoutTree> = []
+    pub slots: Vec<Vec<WorkspaceState.Slot>>
+    pub floating: Vec<(PhysicalWindowId, WorkspaceId)> = []
+    pub last_focused: Vec<Option<SlotId>> = []
+    pub fullscreen_layout: Vec<bool> = []
+}
+
+pub fn WorkspaceState.DisplayPool.write_json(pool: WorkspaceState.DisplayPool, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("selector")
+        pool.selector.write_json(mut w)
+        w.key("active")
+        pool.active.write_json(mut w)
+        if pool.previous is .Some(previous) {
+            w.key("previous")
+            previous.write_json(mut w)
+        }
+        if !pool.layouts.is_empty() {
+            WorkspaceState.write_layouts(mut w, pool.layouts)
+        }
+        WorkspaceState.write_slot_lists(mut w, pool.slots)
+        if !pool.floating.is_empty() {
+            WorkspaceState.write_floating_pairs(mut w, pool.floating)
+        }
+        if !pool.last_focused.is_empty() {
+            WorkspaceState.write_optional_slots(mut w, "last_focused", pool.last_focused)
+        }
+        if !pool.fullscreen_layout.is_empty() {
+            WorkspaceState.write_bools(mut w, "fullscreen_layout", pool.fullscreen_layout)
+        }
+    }
+}
+
+pub fn WorkspaceState.DisplayPool.from_json_cursor(
+    cursor: std.json.Cursor,
+) -> WorkspaceState.DisplayPool fails { JsonError } {
+    WorkspaceState.decode_display_pool(cursor, 0)?
+}
+
+priv fn WorkspaceState.decode_display_pool(
+    cursor: std.json.Cursor,
+    outer_depth: u64,
+) -> WorkspaceState.DisplayPool fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let selector = DisplaySelector.from_json_cursor(read_field(cursor, "selector")?)?
+    let active = WorkspaceId.from_json_cursor(read_field(cursor, "active")?)?
+    let previous = WorkspaceState.decode_optional_workspace(cursor, "previous")?
+    let layouts = match find_field(cursor, "layouts")? {
+        // +2 for the DisplayPool object and its layouts array.
+        .Some(field) => WorkspaceState.decode_layouts(field, outer_depth + 2)?
+        .None => []
+    }
+    let slots = WorkspaceState.decode_slot_lists(read_field(cursor, "slots")?)?
+    let floating = match find_field(cursor, "floating")? {
+        .Some(field) => WorkspaceState.decode_floating_pairs(field)?
+        .None => []
+    }
+    let last_focused = match find_field(cursor, "last_focused")? {
+        .Some(field) => WorkspaceState.decode_optional_slots(field)?
+        .None => []
+    }
+    let fullscreen_layout = match find_field(cursor, "fullscreen_layout")? {
+        .Some(field) => WorkspaceState.decode_bools(field)?
+        .None => []
+    }
+    WorkspaceState.DisplayPool {
+        selector: move selector
+        active
+        previous
+        layouts: move layouts
+        slots: move slots
+        floating: move floating
+        last_focused: move last_focused
+        fullscreen_layout: move fullscreen_layout
+    }
+}
+
+/// Persisted snapshot of every workspace (`workspace-state.json`).
+@derive(Eq, Show)
+pub struct WorkspaceState {
+    pub active: Vec<(DisplaySelector, WorkspaceId)> = []
+    pub previous: Vec<(DisplaySelector, WorkspaceId)> = []
+    /// Per physical display ID, the lane it showed last, oldest first: which of
+    /// two selectors naming one display is in front, across restarts (#386).
+    pub fronts: Vec<(str, DisplaySelector)> = []
+    pub axes: Vec<Axis> = []
+    pub layouts: Vec<LayoutTree> = []
+    pub slots: Vec<Vec<WorkspaceState.Slot>> = []
+    pub floating: Vec<(PhysicalWindowId, WorkspaceId)> = []
+    /// Floating windows pinned by hand (`spaceman ctl pin`) to show on every workspace.
+    pub pinned: Vec<PhysicalWindowId> = []
+    pub last_focused: Vec<Option<SlotId>> = []
+    pub fullscreen_layout: Vec<bool> = []
+    /// Legacy per-window maximize intent. A populated entry migrates the
+    /// workspace into fullscreen layout mode.
+    pub maximized: Vec<Option<SlotId>> = []
+    /// Extra per-display workspace sets `1..=10` when `settings.per_display_workspaces` is on.
+    pub display_pools: Vec<WorkspaceState.DisplayPool> = []
+}
+
+pub fn WorkspaceState.default() -> WorkspaceState {
+    WorkspaceState {}
+}
+
+impl std.Default for WorkspaceState {
+    fn default() -> WorkspaceState { WorkspaceState.default() }
+}
+
+pub fn WorkspaceState.validate(state: WorkspaceState) fails { WorkspaceState.Error } {
+    if state.slots.len() > WORKSPACE_COUNT
+        || state.layouts.len() > WORKSPACE_COUNT
+        || state.axes.len() > WORKSPACE_COUNT
+        || state.last_focused.len() > WORKSPACE_COUNT
+        || state.fullscreen_layout.len() > WORKSPACE_COUNT
+        || state.maximized.len() > WORKSPACE_COUNT
+    {
+        fail WorkspaceState.error("workspace state contains more than 36 workspaces")
+    }
+    WorkspaceState.validate_lists("workspace", state.slots, state.layouts)?
+    WorkspaceState.validate_intent("workspace", state.slots, "last-focused", state.last_focused)?
+    WorkspaceState.validate_intent("workspace", state.slots, "maximized", state.maximized)?
+
+    if state.display_pools.len() > WORKSPACE_EXTRA_DISPLAY_POOLS {
+        fail WorkspaceState.error("workspace state contains too many display workspace pools")
+    }
+    let selectors = std.BTreeSet.new<DisplaySelector>()
+    for pool in state.display_pools {
+        if pool.selector == .Main {
+            fail WorkspaceState.error("main display cannot use an extra workspace pool")
+        }
+        if !selectors.insert(pool.selector.clone()) {
+            fail WorkspaceState.error("duplicate display workspace pool selector")
+        }
+        if pool.active.number().is_none() {
+            fail WorkspaceState.error("display pool active workspace must be 1 through 10")
+        }
+        if pool.previous is .Some(ws) && ws.number().is_none() {
+            fail WorkspaceState.error("display pool previous workspace must be 1 through 10")
+        }
+        if pool.slots.len() > WORKSPACE_NUMBERED_COUNT
+            || pool.layouts.len() > WORKSPACE_NUMBERED_COUNT
+            || pool.last_focused.len() > WORKSPACE_NUMBERED_COUNT
+            || pool.fullscreen_layout.len() > WORKSPACE_NUMBERED_COUNT
+        {
+            fail WorkspaceState.error("display pool contains more than 10 workspaces")
+        }
+        WorkspaceState.validate_lists("display pool workspace", pool.slots, pool.layouts)?
+        WorkspaceState.validate_intent(
+            "display pool workspace",
+            pool.slots,
+            "last-focused",
+            pool.last_focused,
+        )?
+        if (pool.floating.any { entry => entry.1.number().is_none() }) {
+            fail WorkspaceState.error("display pool floating workspace must be 1 through 10")
+        }
+    }
+
+    let tiled = std.BTreeSet.new<PhysicalWindowId>()
+    WorkspaceState.record_tiled(state.slots, mut tiled)?
+    for pool in state.display_pools {
+        WorkspaceState.record_tiled(pool.slots, mut tiled)?
+    }
+
+    let floating = std.BTreeSet.new<PhysicalWindowId>()
+    WorkspaceState.record_floating(state.floating, tiled, mut floating)?
+    for pool in state.display_pools {
+        WorkspaceState.record_floating(pool.floating, tiled, mut floating)?
+    }
+
+    let pinned = std.BTreeSet.new<PhysicalWindowId>()
+    for window in state.pinned {
+        if !floating.contains(window) {
+            fail WorkspaceState.error("pinned window is not floating")
+        }
+        if !pinned.insert(window) {
+            fail WorkspaceState.error("pinned window is listed more than once")
+        }
+    }
+}
+
+pub fn WorkspaceState.named_workspaces_in_use(state: WorkspaceState) -> std.BTreeSet<WorkspaceId> {
+    let used = std.BTreeSet.new<WorkspaceId>()
+    for (_, workspace) in state.active {
+        if workspace.letter().is_some() {
+            let _ = used.insert(workspace)
+        }
+    }
+    for (_, workspace) in state.previous {
+        if workspace.letter().is_some() {
+            let _ = used.insert(workspace)
+        }
+    }
+    for (_, workspace) in state.floating {
+        if workspace.letter().is_some() {
+            let _ = used.insert(workspace)
+        }
+    }
+    for index in 0..state.slots.len() {
+        let workspace = WorkspaceId.from_index(index)
+        if workspace.letter().is_some() && !state.slots[index].is_empty() {
+            let _ = used.insert(workspace)
+        }
+    }
+    used
+}
+
+priv fn WorkspaceState.validate_lists(
+    label: str,
+    slots_list: [Vec<WorkspaceState.Slot>],
+    layouts: [LayoutTree],
+) fails { WorkspaceState.Error } {
+    let index: u64 = 0
+    for saved_slots in slots_list {
+        let max_id: u64 = 0
+        for saved in saved_slots {
+            if saved.id.raw > max_id {
+                max_id = saved.id.raw
+            }
+        }
+        let next_slot_id = try {
+            std.u64.checked_add(max_id, 1)?
+        } catch {
+            std.Overflow { .. } => {
+                fail WorkspaceState.error("workspace slot ID cannot be incremented")
+            }
+        }
+        for saved in saved_slots {
+            if saved.weight == 0 {
+                fail WorkspaceState.error("$label ${index + 1}: slot ${saved.id.raw} has zero weight")
+            }
+        }
+        let slots = [saved.slot() for saved in saved_slots]
+        let model = Model {
+            workspace: Workspace { slots: move slots }
+            continuity: std.BTreeMap.new()
+            next_slot_id
+        }
+        try {
+            model.validate()?
+        } catch {
+            error => fail WorkspaceState.error("$label ${index + 1}: $error")
+        }
+        if index < layouts.len() {
+            try {
+                layouts[index].validate(model.workspace.slots)?
+            } catch {
+                error => fail WorkspaceState.error("$label ${index + 1}: $error")
+            }
+        }
+        index += 1
+    }
+    if layouts.len() > slots_list.len() {
+        fail WorkspaceState.error("workspace layouts have no matching slot state")
+    }
+}
+
+priv fn WorkspaceState.validate_intent(
+    label: str,
+    slots_list: [Vec<WorkspaceState.Slot>],
+    name: str,
+    list: [Option<SlotId>],
+) fails { WorkspaceState.Error } {
+    for index in 0..list.len() {
+        if list[index] is .Some(slot) {
+            let exists = index < slots_list.len()
+                && (slots_list[index].any { candidate => candidate.id == slot })
+            if !exists {
+                fail WorkspaceState.error("$label ${index + 1} $name slot ${slot.raw} does not exist")
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.record_tiled(
+    slots_list: [Vec<WorkspaceState.Slot>],
+    mut tiled: std.BTreeSet<PhysicalWindowId>,
+) fails { WorkspaceState.Error } {
+    for slots in slots_list {
+        for saved in slots {
+            if !tiled.insert(saved.identity_window()) {
+                fail WorkspaceState.error("tiled window is owned by multiple workspaces")
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.record_floating(
+    entries: [(PhysicalWindowId, WorkspaceId)],
+    tiled: std.BTreeSet<PhysicalWindowId>,
+    mut floating: std.BTreeSet<PhysicalWindowId>,
+) fails { WorkspaceState.Error } {
+    for (window, _) in entries {
+        if tiled.contains(window) {
+            fail WorkspaceState.error("window is both tiled and floating")
+        }
+        if !floating.insert(window) {
+            fail WorkspaceState.error("floating window is owned by multiple workspaces")
+        }
+    }
+}
+
+// --- JSON codec (exact serde parity with `src/workspace/state.rs`) ---
+
+pub fn WorkspaceState.write_json(state: WorkspaceState, mut w: std.json.Writer) {
+    w.object { w =>
+        WorkspaceState.write_selector_pairs(mut w, "active", state.active)
+        if !state.previous.is_empty() {
+            WorkspaceState.write_selector_pairs(mut w, "previous", state.previous)
+        }
+        if !state.fronts.is_empty() {
+            w.field_array("fronts") { w =>
+                for (display, selector) in state.fronts {
+                    w.array { w =>
+                        w.str(display)
+                        selector.write_json(mut w)
+                    }
+                }
+            }
+        }
+        if !state.axes.is_empty() {
+            w.field_array("axes") { w =>
+                for axis in state.axes {
+                    axis.write_json(mut w)
+                }
+            }
+        }
+        if !state.layouts.is_empty() {
+            WorkspaceState.write_layouts(mut w, state.layouts)
+        }
+        WorkspaceState.write_slot_lists(mut w, state.slots)
+        if !state.floating.is_empty() {
+            WorkspaceState.write_floating_pairs(mut w, state.floating)
+        }
+        if !state.pinned.is_empty() {
+            w.field_array("pinned") { w =>
+                for window in state.pinned {
+                    window.write_json(mut w)
+                }
+            }
+        }
+        if !state.last_focused.is_empty() {
+            WorkspaceState.write_optional_slots(mut w, "last_focused", state.last_focused)
+        }
+        if !state.fullscreen_layout.is_empty() {
+            WorkspaceState.write_bools(mut w, "fullscreen_layout", state.fullscreen_layout)
+        }
+        if !state.maximized.is_empty() {
+            WorkspaceState.write_optional_slots(mut w, "maximized", state.maximized)
+        }
+        if !state.display_pools.is_empty() {
+            w.field_array("display_pools") { w =>
+                for pool in state.display_pools {
+                    pool.write_json(mut w)
+                }
+            }
+        }
+    }
+}
+
+pub fn WorkspaceState.to_json_str(state: WorkspaceState) -> str {
+    let w = std.json.Writer.new()
+    state.write_json(mut w)
+    w.finish()
+}
+
+pub fn WorkspaceState.to_json_pretty(state: WorkspaceState) -> str fails { JsonError } {
+    format_json_pretty(state.to_json_str())?
+}
+
+pub fn WorkspaceState.from_json_cursor(
+    cursor: std.json.Cursor,
+) -> WorkspaceState fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let active = WorkspaceState.decode_selector_pairs(read_field(cursor, "active")?)?
+    let previous = match find_field(cursor, "previous")? {
+        .Some(field) => WorkspaceState.decode_selector_pairs(field)?
+        .None => []
+    }
+    let fronts = match find_field(cursor, "fronts")? {
+        .Some(field) => WorkspaceState.decode_fronts(field)?
+        .None => []
+    }
+    let axes = match find_field(cursor, "axes")? {
+        .Some(field) => WorkspaceState.decode_axes(field)?
+        .None => []
+    }
+    let layouts = match find_field(cursor, "layouts")? {
+        // 2 enclosing containers: WorkspaceState object and layouts array.
+        .Some(field) => WorkspaceState.decode_layouts(field, 2)?
+        .None => []
+    }
+    let slots = WorkspaceState.decode_slot_lists(read_field(cursor, "slots")?)?
+    let floating = match find_field(cursor, "floating")? {
+        .Some(field) => WorkspaceState.decode_floating_pairs(field)?
+        .None => []
+    }
+    let pinned = match find_field(cursor, "pinned")? {
+        .Some(field) => WorkspaceState.decode_windows(field)?
+        .None => []
+    }
+    let last_focused = match find_field(cursor, "last_focused")? {
+        .Some(field) => WorkspaceState.decode_optional_slots(field)?
+        .None => []
+    }
+    let fullscreen_layout = match find_field(cursor, "fullscreen_layout")? {
+        .Some(field) => WorkspaceState.decode_bools(field)?
+        .None => []
+    }
+    let maximized = match find_field(cursor, "maximized")? {
+        .Some(field) => WorkspaceState.decode_optional_slots(field)?
+        .None => []
+    }
+    let display_pools = match find_field(cursor, "display_pools")? {
+        .Some(field) => WorkspaceState.decode_display_pools(field)?
+        .None => []
+    }
+    WorkspaceState {
+        active: move active
+        previous: move previous
+        fronts: move fronts
+        axes: move axes
+        layouts: move layouts
+        slots: move slots
+        floating: move floating
+        pinned: move pinned
+        last_focused: move last_focused
+        fullscreen_layout: move fullscreen_layout
+        maximized: move maximized
+        display_pools: move display_pools
+    }
+}
+
+pub fn WorkspaceState.from_json_str(text: str) -> WorkspaceState fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    WorkspaceState.from_json_cursor(root)?
+}
+
+priv fn WorkspaceState.write_selector_pairs(
+    mut w: std.json.Writer,
+    name: str,
+    pairs: [(DisplaySelector, WorkspaceId)],
+) {
+    w.field_array(name) { w =>
+        for (selector, workspace) in pairs {
+            w.array { w =>
+                selector.write_json(mut w)
+                workspace.write_json(mut w)
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.write_layouts(mut w: std.json.Writer, layouts: [LayoutTree]) {
+    w.field_array("layouts") { w =>
+        for layout in layouts {
+            layout.write_json(mut w)
+        }
+    }
+}
+
+priv fn WorkspaceState.write_slot_lists(mut w: std.json.Writer, slot_lists: [Vec<WorkspaceState.Slot>]) {
+    w.field_array("slots") { w =>
+        for slots in slot_lists {
+            w.array { w =>
+                for saved in slots {
+                    saved.write_json(mut w)
+                }
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.write_floating_pairs(
+    mut w: std.json.Writer,
+    pairs: [(PhysicalWindowId, WorkspaceId)],
+) {
+    w.field_array("floating") { w =>
+        for (window, workspace) in pairs {
+            w.array { w =>
+                window.write_json(mut w)
+                workspace.write_json(mut w)
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.write_optional_slots(
+    mut w: std.json.Writer,
+    name: str,
+    items: [Option<SlotId>],
+) {
+    w.field_array(name) { w =>
+        for item in items {
+            match item {
+                .Some(slot) => w.u64(slot.raw)
+                .None => w.null()
+            }
+        }
+    }
+}
+
+priv fn WorkspaceState.write_bools(mut w: std.json.Writer, name: str, items: [bool]) {
+    w.field_array(name) { w =>
+        for item in items {
+            w.bool(item)
+        }
+    }
+}
+
+priv fn WorkspaceState.decode_optional_workspace(
+    cursor: std.json.Cursor,
+    key: str,
+) -> Option<WorkspaceId> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null {
+        .None
+    } else {
+        .Some(WorkspaceId.from_json_cursor(field)?)
+    }
+}
+
+priv fn WorkspaceState.decode_selector_pairs(
+    cursor: std.json.Cursor,
+) -> Vec<(DisplaySelector, WorkspaceId)> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<(DisplaySelector, WorkspaceId)> = []
+    while step_elem(mut iter)? is .Some(item) {
+        let (first, second) = read_pair(item)?
+        let selector = DisplaySelector.from_json_cursor(first)?
+        let workspace = WorkspaceId.from_json_cursor(second)?
+        out.push((move selector, workspace))
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_fronts(
+    cursor: std.json.Cursor,
+) -> Vec<(str, DisplaySelector)> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<(str, DisplaySelector)> = []
+    while step_elem(mut iter)? is .Some(item) {
+        let (first, second) = read_pair(item)?
+        let display = read_str(first)?
+        let selector = DisplaySelector.from_json_cursor(second)?
+        out.push((move display, move selector))
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_axes(cursor: std.json.Cursor) -> Vec<Axis> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<Axis> = []
+    while step_elem(mut iter)? is .Some(item) {
+        out.push(Axis.from_json_cursor(item)?)
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_layouts(
+    cursor: std.json.Cursor,
+    outer_depth: u64,
+) -> Vec<LayoutTree> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<LayoutTree> = []
+    while step_elem(mut iter)? is .Some(item) {
+        out.push(layout_decode_tree_json(item, outer_depth)?)
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_slot_lists(
+    cursor: std.json.Cursor,
+) -> Vec<Vec<WorkspaceState.Slot>> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<Vec<WorkspaceState.Slot>> = []
+    while step_elem(mut iter)? is .Some(group) {
+        expect_array(group)?
+        let group_iter = group
+        let slots: Vec<WorkspaceState.Slot> = []
+        while step_elem(mut group_iter)? is .Some(item) {
+            slots.push(WorkspaceState.Slot.from_json_cursor(item)?)
+        }
+        out.push(move slots)
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_floating_pairs(
+    cursor: std.json.Cursor,
+) -> Vec<(PhysicalWindowId, WorkspaceId)> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<(PhysicalWindowId, WorkspaceId)> = []
+    while step_elem(mut iter)? is .Some(item) {
+        let (first, second) = read_pair(item)?
+        let window = PhysicalWindowId.from_json_cursor(first)?
+        let workspace = WorkspaceId.from_json_cursor(second)?
+        out.push((window, workspace))
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_windows(
+    cursor: std.json.Cursor,
+) -> Vec<PhysicalWindowId> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<PhysicalWindowId> = []
+    while step_elem(mut iter)? is .Some(item) {
+        out.push(PhysicalWindowId.from_json_cursor(item)?)
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_optional_slots(
+    cursor: std.json.Cursor,
+) -> Vec<Option<SlotId>> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<Option<SlotId>> = []
+    while step_elem(mut iter)? is .Some(item) {
+        if read_kind(item)? is .Null {
+            out.push(.None)
+        } else {
+            out.push(.Some(SlotId.new(read_u64(item)?)))
+        }
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_bools(cursor: std.json.Cursor) -> Vec<bool> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<bool> = []
+    while step_elem(mut iter)? is .Some(item) {
+        out.push(read_bool(item)?)
+    }
+    out
+}
+
+priv fn WorkspaceState.decode_display_pools(
+    cursor: std.json.Cursor,
+) -> Vec<WorkspaceState.DisplayPool> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out: Vec<WorkspaceState.DisplayPool> = []
+    while step_elem(mut iter)? is .Some(item) {
+        // 2 enclosing containers: WorkspaceState object and display_pools array (4 total at layouts).
+        out.push(WorkspaceState.decode_display_pool(item, 2)?)
+    }
+    out
+}

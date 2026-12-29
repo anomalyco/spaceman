@@ -1,0 +1,268 @@
+/// Pure in-memory layout reservation for active `PendingLaunch` ghost slots.
+///
+/// Ghost slot IDs live in a disjoint high bit-space (`GHOST_SLOT_BIT`) and never enter
+/// `Engine.model` or `Engine.layout` (`WorkspaceState`), so `workspace-state.json` and
+/// `parked-windows.json` stay 100% free of placeholder entries while live tiles lay out directly
+/// into their final split frames alongside launching siblings.
+namespace spaceman
+
+/// High bit (`1 << 62`) partitioning in-memory ghost slot IDs away from real slot IDs.
+pub const GHOST_SLOT_BIT: u64 = 0x4000_0000_0000_0000
+
+pub fn ghost_slot_id(seq: u64) -> SlotId {
+    SlotId.new(GHOST_SLOT_BIT | seq)
+}
+
+pub fn ghost_slot_key(id: SlotId) -> u64 {
+    id.raw & ~GHOST_SLOT_BIT
+}
+
+pub fn is_ghost_slot(id: SlotId) -> bool {
+    (id.raw & GHOST_SLOT_BIT) != 0
+}
+
+@derive(Eq, Show)
+priv struct GhostStage {
+    priv slots: Vec<SlotId>
+    priv layout: LayoutTree
+    priv fit: Option<DisplayFit>
+    priv mode: LayoutMode
+    priv canvas: Rect
+}
+
+pub fn Engine.has_ghost_stage(engine: Engine) -> bool {
+    engine.ghost_stage.is_some()
+}
+
+pub fn Engine.clear_ghost_stage(mut engine: Engine) -> bool {
+    if engine.ghost_stage.take().is_some() {
+        engine.invalidate()
+        true
+    } else {
+        false
+    }
+}
+
+/// Reserved ghost-slot frames in `settings`'s display space, matching real tile spacing and
+/// minimum-size fitting to the point.
+pub fn Engine.ghost_placements(engine: Engine, settings: Settings) -> Vec<(SlotId, Rect)> {
+    let .Some(stage) = engine.ghost_stage else {
+        return []
+    }
+    if stage.slots.is_empty() {
+        return []
+    }
+    let cells = engine_with_display_layout(engine) { tree => tree.placements(settings.canvas()) }
+    let placed = settings.spacing.place(settings.usable(), cells)
+    [pair for pair in placed if is_ghost_slot(pair.0) && stage.slots.contains(pair.0)]
+}
+
+/// Synchronizes active `ghost_slots` and any newly satisfied `(ghost_id, real_id)` `claims`
+/// into this workspace's layout, keeping `engine.layout` strictly ghost-free for persistence.
+pub fn Engine.sync_ghost_slots(
+    mut engine: Engine,
+    ghost_slots: [SlotId],
+    claims: [(SlotId, SlotId)],
+    mode: LayoutMode,
+    canvas: Rect,
+    anchor: Option<SlotId>,
+) -> bool {
+    engine_sync_ghost_slots(mut engine, ghost_slots, claims, mode, canvas, anchor)
+}
+
+// --- In-package helpers (free functions in `namespace spaceman` for `GhostStage` home access) ---
+
+priv fn engine_to_staged_layout(engine: Engine) -> Option<LayoutTree> {
+    match engine.ghost_stage {
+        .Some(stage) => .Some(stage.layout.clone())
+        .None => .None
+    }
+}
+
+priv fn engine_ghost_stage_meta(engine: Engine) -> Option<(Vec<SlotId>, LayoutMode, Rect)> {
+    match engine.ghost_stage {
+        .Some(stage) => .Some((stage.slots.clone(), stage.mode, stage.canvas))
+        .None => .None
+    }
+}
+
+priv fn engine_ghost_stage_set_fit_tree(mut engine: Engine, move tree: LayoutTree) {
+    if engine.ghost_stage.take() is .Some(stage) {
+        engine_display_fit_set_tree(mut stage.fit, move tree)
+        engine.ghost_stage = .Some(move stage)
+    }
+}
+
+/// Projects `tree` down to only real slots currently in `engine.model.workspace.slots`.
+priv fn engine_retain_real_layout(
+    engine: Engine,
+    tree: LayoutTree,
+    mode: LayoutMode,
+    canvas: Rect,
+) -> LayoutTree {
+    let real_ids = std.BTreeSet.new<SlotId>()
+    for slot in engine.model.workspace.slots {
+        let _ = real_ids.insert(slot.id)
+    }
+    let reorient = layout_reorient_for(mode, canvas)
+    let projected = tree.retained_for(real_ids, tree.root_axis(), canvas, reorient)
+    let axis = projected.root_axis()
+    let _ = projected.sync_near(
+        axis,
+        engine.model.workspace.slots,
+        engine.insertion_focus,
+        mode,
+        canvas,
+    )
+    projected
+}
+
+/// Commits an edited staged layout tree and re-projects the ghost-free `engine.layout` using
+/// the stage's recorded `(mode, canvas)`, keeping persisted state aligned with `sync_ghost_slots`.
+priv fn engine_commit_ghost_stage_layout(mut engine: Engine, move layout: LayoutTree) {
+    let .Some((mode, canvas)) = (match engine.ghost_stage {
+        .Some(stage) => .Some((stage.mode, stage.canvas))
+        .None => .None
+    }) else {
+        return
+    }
+    let real = engine_retain_real_layout(engine, layout, mode, canvas)
+    if engine.ghost_stage.take() is .Some(stage) {
+        stage.layout = move layout
+        stage.fit = .None
+        engine.ghost_stage = .Some(move stage)
+    }
+    engine.layout = move real
+    engine_commit_layout(mut engine)
+}
+
+/// Prunes any removed real slots from `ghost_stage` when a tile leaves outside a cycle
+/// (`take_slot_with`, `take_all_slots`, `forget_app_with`).
+priv fn engine_prune_ghost_stage_real_slots(mut engine: Engine, mode: LayoutMode, canvas: Rect) {
+    let .Some(stage) = engine.ghost_stage.take() else {
+        return
+    }
+    stage.mode = mode
+    stage.canvas = canvas
+    let desired = [slot.id for slot in engine.model.workspace.slots]
+    desired.append_copy(stage.slots)
+    let shown = engine_shown_fit_tree(stage.fit)
+    let axis = stage.layout.root_axis()
+    if stage.layout.sync_ids(axis, desired, engine.insertion_focus, mode, canvas, shown) {
+        stage.fit = .None
+    }
+    engine.ghost_stage = .Some(move stage)
+}
+
+priv fn engine_sync_ghost_slots(
+    mut engine: Engine,
+    ghost_slots: [SlotId],
+    claims: [(SlotId, SlotId)],
+    mode: LayoutMode,
+    canvas: Rect,
+    anchor: Option<SlotId>,
+) -> bool {
+    if engine.ghost_stage.is_none() && ghost_slots.is_empty() && claims.is_empty() {
+        return false
+    }
+    let prev_layout = engine_to_display_layout(engine)
+    let prev_slots: Vec<SlotId> = match engine.ghost_stage {
+        .Some(stage) => stage.slots.clone()
+        .None => []
+    }
+
+    let stage = match engine.ghost_stage.take() {
+        .Some(existing) => existing
+        .None => GhostStage {
+            slots: []
+            layout: engine.layout.clone()
+            fit: .None
+            mode
+            canvas
+        }
+    }
+    stage.mode = mode
+    stage.canvas = canvas
+
+    let claimed_any = false
+    for claim in claims {
+        let (ghost_id, real_id) = claim
+        if engine.model.slot_index(real_id).is_some() && stage.layout.replace_slot(ghost_id, real_id) {
+            claimed_any = true
+        }
+    }
+    if claimed_any {
+        stage.fit = .None
+    }
+
+    let desired = [slot.id for slot in engine.model.workspace.slots]
+    for ghost_id in ghost_slots {
+        if is_ghost_slot(ghost_id) && !desired.contains(ghost_id) {
+            desired.push(ghost_id)
+        }
+    }
+
+    let shown = engine_shown_fit_tree(stage.fit)
+    let effective_anchor: Option<SlotId> = match anchor {
+        .Some(id) => .Some(id)
+        .None => engine.insertion_focus
+    }
+    let axis = stage.layout.root_axis()
+    if stage.layout.sync_ids(axis, desired, effective_anchor, mode, canvas, shown) {
+        stage.fit = .None
+    }
+
+    let real_only = engine_retain_real_layout(engine, stage.layout, mode, canvas)
+    if engine.layout != real_only {
+        engine.layout = move real_only
+        engine.fit = .None
+    }
+
+    if ghost_slots.is_empty() {
+        engine.ghost_stage = .None
+    } else {
+        stage.slots = [id for id in ghost_slots if is_ghost_slot(id)]
+        engine.ghost_stage = .Some(move stage)
+    }
+
+    let slots_changed = match engine.ghost_stage {
+        .Some(current) => prev_slots != current.slots
+        .None => !prev_slots.is_empty()
+    }
+    let layout_changed = engine_with_display_layout(engine) { tree => tree != prev_layout }
+    let changed = claimed_any || slots_changed || layout_changed
+    if changed {
+        engine.invalidate()
+    }
+    changed
+}
+
+priv fn engine_fit_ghost_minimums(
+    mut engine: Engine,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+) -> Option<bool> {
+    if engine.ghost_stage.is_none() {
+        return .None
+    }
+    let output = settings.canvas()
+    let slots = engine_slot_minimums(engine, settings, minimums)
+    let .Some(stage) = engine.ghost_stage.take() else {
+        return .None
+    }
+    if slots.is_empty() {
+        let prev = stage.fit.take()
+        let had_tree = engine_display_fit_has_tree(prev)
+        engine.ghost_stage = .Some(move stage)
+        return .Some(had_tree)
+    }
+    if engine_display_fit_matches(stage.fit, output, slots) {
+        engine.ghost_stage = .Some(move stage)
+        return .Some(false)
+    }
+    let tree = stage.layout.fitted(output, slots)
+    let changed = !engine_display_fit_tree_eq(stage.fit, tree)
+    stage.fit = .Some(engine_display_fit_new(output, move slots, move tree))
+    engine.ghost_stage = .Some(move stage)
+    .Some(changed)
+}

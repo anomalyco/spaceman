@@ -1,0 +1,239 @@
+/// Live visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays` (#886).
+///
+/// Computes the focused window's live on-screen frame and the set of inactive displays using only
+/// display IDs and window-server geometry (never window titles). Returns empty cues with zero
+/// native queries whenever both Labs are off.
+namespace spaceman.runtime
+
+/// Minimum window dimension in points eligible for a focus border; excludes tiny helper strips or
+/// invisible 1 px surfaces.
+priv const FOCUS_CUES_MIN_BORDER_EXTENT: i32 = 40
+
+/// Attributes a fresh click on an empty desktop / Finder wallpaper (when `focused` is `.None`) to
+/// the clicked display's visible managed workspace, without clearing any active `DepartureGuard`
+/// holding back a hidden-workspace app (#886).
+priv fn settle_empty_desktop_click(
+    mut runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    // `focused_window()` returns `.None` for Spaceman's own PID to avoid AX self-queries, so a
+    // click inside Settings must not be treated as an empty-desktop click.
+    if Backend.frontmost_application() is .Some(app) && is_own_process(app.pid) {
+        return
+    }
+    let now = Backend.now()
+    if empty_choice_stands(runtime, .None)
+        || focus_tracker_in_flight(runtime.focus, now).is_some()
+    {
+        return
+    }
+    let clicked_since = Backend.mouse_down() || match Backend.recent_input() {
+        .Some(input) => {
+            input.mouse_down <= input.key_down && match focus_tracker_last_focus_at(runtime.focus) {
+                .Some(since) => {
+                    input.mouse_down
+                        < spaceman.duration_to_secs_f64(spaceman.elapsed_since(since, now))
+                }
+                .None => true
+            }
+        }
+        .None => false
+    }
+    if clicked_since && Backend.pointer_location() is .Some(point) {
+        focus_tracker_note_focus_at(mut runtime.focus, now)
+        let clicked_display = outputs.display_for_point(point)
+        let target: Option<spaceman.WorkspaceId> = for resolved in visible {
+            if resolved.display_id == clicked_display.id
+                && runtime.scope.manages_selector(resolved.selector)
+            {
+                break .Some(resolved.workspace)
+            }
+        } else {
+            .None
+        }
+        if target is .Some(workspace) {
+            let resumed = runtime.focus.resumed_guard
+            record_focused_workspace(mut runtime, workspace)
+            runtime.focus.resumed_guard = resumed
+        }
+    }
+}
+
+/// Computes the current `UiFocusCues` for `outputs` and the reported/effective focus.
+///
+/// Returns `UiFocusCues.default()` immediately when both focus Labs are disabled, during Mission
+/// Control / App Expose / Show Desktop, or when no active display can be determined.
+priv fn focus_cues_with(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    reported: Option<spaceman.PhysicalWindowId>,
+    focused: Option<spaceman.PhysicalWindowId>,
+    cache: Option<view CycleCuesCache>,
+) -> UiFocusCues needs { Backend } {
+    let labs = runtime.config.labs()
+    if !labs.focus_border && !labs.dim_inactive_displays {
+        return UiFocusCues.default()
+    }
+    let mission_control_clear = match cache {
+        .Some(entry) => entry.mission_control_clear
+        .None => false
+    }
+    if !mission_control_clear && Backend.mission_control_active(outputs) {
+        return UiFocusCues.default()
+    }
+    let screens = outputs.screens()
+    let all_displays = outputs.displays()
+    let pair_count = if all_displays.len() < screens.len() {
+        all_displays.len()
+    } else {
+        screens.len()
+    }
+    let visible = visible_workspaces(runtime, outputs)
+
+    let (active_display_id, border): (Option<str>, Option<UiFocusBorder>) =
+        if empty_choice_stands(runtime, reported) {
+            let chosen_display: Option<str> = match focus_tracker_empty_choice(runtime.focus) {
+                .Some(choice) => focus_cues_display_for_workspace(visible.view_of(), choice.workspace)
+                .None => .None
+            }
+            let display_id: Option<str> = match move chosen_display {
+                .Some(id) => .Some(move id)
+                .None => focus_cues_history_display(runtime, visible.view_of())
+            }
+            (move display_id, .None)
+        } else if focused is .Some(window) {
+            if park_table_contains(runtime.parked, window)
+                || focus_tracker_guarded_window(runtime.focus) == .Some(window)
+            {
+                (focus_cues_history_display(runtime, visible.view_of()), .None)
+            } else {
+                let frame: Option<spaceman.Rect> = match cache {
+                    .Some(entry) => match entry.onscreen_frames {
+                        .Some(frames) => frames.get_cloned(window.window_id)
+                        .None => focus_cues_live_onscreen_frame(window.window_id)
+                    }
+                    .None => focus_cues_live_onscreen_frame(window.window_id)
+                }
+                let matched: Option<(u64, spaceman.Rect, spaceman.Rect)> = match frame {
+                    .Some(rect) => {
+                        match focus_cues_display_index(screens.view_of(), pair_count, rect) {
+                            .Some(index) => .Some((index, screens[index], rect))
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+                match matched {
+                    .Some((index, screen, rect)) => {
+                        let display = all_displays[index]
+                        let managed = runtime.scope.manages_selector(outputs.selector_for(display))
+                        let own_process = labs.focus_border
+                            && managed
+                            && is_own_process(window.app.pid)
+                        let native_fullscreen = labs.focus_border
+                            && managed
+                            && !own_process
+                            && Backend.confirms_native_fullscreen(window)
+                        let next_border: Option<UiFocusBorder> = if labs.focus_border
+                            && managed
+                            && !own_process
+                            && !native_fullscreen
+                            && focus_cues_eligible_border_frame(rect, screen)
+                        {
+                            .Some(UiFocusBorder {
+                                display_id: display.id.clone()
+                                screen
+                                frame: rect
+                            })
+                        } else {
+                            .None
+                        }
+                        (.Some(display.id.clone()), move next_border)
+                    }
+                    .None => (focus_cues_history_display(runtime, visible.view_of()), .None)
+                }
+            }
+        } else {
+            (focus_cues_history_display(runtime, visible.view_of()), .None)
+        }
+
+    let managed_display_ids: Vec<str> = []
+    for display in all_displays {
+        if runtime.scope.manages_selector(outputs.selector_for(display)) {
+            managed_display_ids.push(display.id.clone())
+        }
+    }
+    let dimmed_displays: Vec<str> = []
+    if labs.dim_inactive_displays && managed_display_ids.len() >= 2 {
+        if active_display_id is .Some(active) {
+            for id in move managed_display_ids {
+                if id != active {
+                    dimmed_displays.push(move id)
+                }
+            }
+        }
+    }
+
+    UiFocusCues {
+        border: move border
+        dimmed_displays: move dimmed_displays
+    }
+}
+
+priv fn focus_cues_live_onscreen_frame(window_id: u32) -> Option<spaceman.Rect> needs { Backend } {
+    match Backend.onscreen_window_frames() {
+        .Some(frames) => frames.get_cloned(window_id)
+        .None => .None
+    }
+}
+
+priv fn focus_cues_display_for_workspace(
+    visible: [ResolvedWorkspace],
+    workspace: spaceman.WorkspaceId,
+) -> Option<str> {
+    for resolved in visible {
+        if resolved.workspace == workspace {
+            return .Some(resolved.display_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn focus_cues_history_display(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+) -> Option<str> {
+    match focus_tracker_history(runtime.focus).current {
+        .Some(workspace) => focus_cues_display_for_workspace(visible, workspace)
+        .None => .None
+    }
+}
+
+/// Finds the index of the display owning `frame`: the one containing its center, else the display
+/// with the greatest overlapping area.
+priv fn focus_cues_display_index(
+    screens: [spaceman.Rect],
+    pair_count: u64,
+    frame: spaceman.Rect,
+) -> Option<u64> {
+    let paired = Vec.with_capacity<spaceman.Rect>(pair_count)
+    for i in 0..pair_count {
+        paired.push(screens[i])
+    }
+    let .Some(owner) = frame.owning_display(paired.view_of(), 0) else {
+        return .None
+    }
+    for i in 0..pair_count {
+        if paired[i] == owner {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn focus_cues_eligible_border_frame(frame: spaceman.Rect, screen: spaceman.Rect) -> bool {
+    frame.width >= FOCUS_CUES_MIN_BORDER_EXTENT
+        && frame.height >= FOCUS_CUES_MIN_BORDER_EXTENT
+        && screen.contains_center(frame)
+}

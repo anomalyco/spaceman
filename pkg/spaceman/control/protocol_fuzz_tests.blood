@@ -1,0 +1,553 @@
+/// Deterministic `pkg/verify` property fuzzers for `spaceman.control`: command and response wire
+/// round-trips across every reachable `ControlCommand` and `WorkerAction`, and 4 KiB framing plus
+/// parser robustness on malformed, boundary-length, and non-UTF-8 byte slices.
+namespace spaceman.control
+
+@derive(Copy)
+priv struct ProtocolFuzz {
+}
+
+priv fn ProtocolFuzz.draw_workspace(mut tape: std.Tape) -> (str, spaceman.WorkspaceId) {
+    if tape.bool() {
+        let number = tape.uint_span(1, 10).to_u8()
+        let id = match try spaceman.WorkspaceId.new(number) {
+            .Ok(value) => value
+            .Err(_) => spaceman.WorkspaceId.one()
+        }
+        ("$number", id)
+    } else {
+        let offset = tape.uint_span(0, 25).to_u8()
+        let upper = 'A' + offset
+        let id = match try spaceman.WorkspaceId.named(upper) {
+            .Ok(value) => value
+            .Err(_) => spaceman.WorkspaceId.one()
+        }
+        let wire_byte = if tape.bool() { upper } else { 'a' + offset }
+        let wire = std.text.from_scalar(wire_byte.to_u32())
+        (wire, id)
+    }
+}
+
+priv fn ProtocolFuzz.draw_direction(mut tape: std.Tape) -> spaceman.Direction {
+    match tape.pick(4) {
+        0 => .Left
+        1 => .Down
+        2 => .Up
+        _ => .Right
+    }
+}
+
+priv fn ProtocolFuzz.draw_step(mut tape: std.Tape) -> spaceman.WorkspaceStep {
+    if tape.bool() { .Next } else { .Prev }
+}
+
+priv fn ProtocolFuzz.draw_u64(mut tape: std.Tape) -> u64 {
+    match tape.pick(7) {
+        0 => 0u64
+        1 => 1u64
+        2 => std.u32.MAX.to_u64()
+        3 => std.u32.MAX.to_u64() + 1
+        4 => std.u64.MAX - 1
+        5 => std.u64.MAX
+        _ => tape.uint_span(0, 1_000_000_000)
+    }
+}
+
+priv fn ProtocolFuzz.draw_u32(mut tape: std.Tape) -> u32 {
+    match tape.pick(5) {
+        0 => 0u32
+        1 => 1u32
+        2 => std.u32.MAX - 1
+        3 => std.u32.MAX
+        _ => tape.uint_span(0, 1_000_000).to_u32()
+    }
+}
+
+priv fn ProtocolFuzz.draw_slug(mut tape: std.Tape) -> str {
+    match tape.pick(4) {
+        0 => "swipe-scrub"
+        1 => "gaps"
+        2 => "custom-1"
+        _ => "alpha"
+    }
+}
+
+priv fn ProtocolFuzz.draw_deep_link(mut tape: std.Tape) -> spaceman.DeepLink {
+    match tape.pick(5) {
+        0 => .Settings { pane: .None, unknown_pane: .None, focus: .None }
+        1 => {
+            let pane: spaceman.DeepLink.Pane = match tape.pick(7) {
+                0 => .General
+                1 => .Rules
+                2 => .Workspaces
+                3 => .Shortcuts
+                4 => .Labs
+                5 => .Layout
+                _ => .Activity
+            }
+            let focus: Option<str> = if tape.bool() { .Some(ProtocolFuzz.draw_slug(mut tape)) } else { .None }
+            .Settings { pane: .Some(pane), unknown_pane: .None, focus }
+        }
+        2 => {
+            let focus: Option<str> = if tape.bool() { .Some(ProtocolFuzz.draw_slug(mut tape)) } else { .None }
+            .Settings { pane: .None, unknown_pane: .Some("future-pane"), focus }
+        }
+        3 => {
+            let slug: Option<str> = if tape.bool() { .Some(ProtocolFuzz.draw_slug(mut tape)) } else { .None }
+            .Labs(slug)
+        }
+        _ => {
+            if tape.bool() {
+                .Feature(ProtocolFuzz.draw_slug(mut tape))
+            } else {
+                .UnknownHost("future-host")
+            }
+        }
+    }
+}
+
+priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlCommand) {
+    match tape.pick(39) {
+        0 => ("status", .Status)
+        1 => ("debug", .Debug)
+        2 => ("settings", .Settings)
+        3 => ("open-settings", .App(.OpenSettings))
+        4 => ("open-accessibility", .App(.OpenAccessibility))
+        5 => ("check-for-updates", .App(.CheckForUpdates))
+        6 => ("toggle-launch-at-login", .App(.ToggleLaunchAtLogin))
+        7 => ("pause", .Pause)
+        8 => ("resume", .Resume)
+        9 => ("restart", .Restart)
+        10 => (join_command_arguments(["restart", "--keep-parked"]), .RestartKeepParked)
+        11 => ("quit", .Quit)
+        12 => ("restore-command-tab", .RestoreCommandTab)
+        13 => {
+            let link = ProtocolFuzz.draw_deep_link(mut tape)
+            let url = link.canonical_url()
+            (join_command_arguments(["open", url]), .Open(move link))
+        }
+        14 => ("retile", .Queue(.Retile))
+        15 => ("back-and-forth", .Queue(.WorkspaceBackAndForth))
+        16 => ("layout", .Queue(.ToggleLayout))
+        17 => ("fullscreen", .Queue(.ToggleFullscreenLayout))
+        18 => ("float", .Queue(.ToggleFloat))
+        19 => ("pin", .Queue(.TogglePin))
+        20 => ("balance", .Queue(.Balance))
+        21 => ("wrong", .Queue(.MarkWrong(.None)))
+        22 => ("focus next", .Queue(.CycleFocus))
+        23 => ("focus prev", .Queue(.CycleFocusPrevious))
+        24 => ("focus recent", .Queue(.FocusRecent))
+        25 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            (join_command_arguments(["switch", ws_wire]), .Queue(.SwitchWorkspace(workspace)))
+        }
+        26 => {
+            let step = ProtocolFuzz.draw_step(mut tape)
+            (join_command_arguments(["switch", step.to_str()]), .Queue(.StepWorkspace(step)))
+        }
+        27 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            let prefix = if tape.bool() { "+" } else { "" }
+            match tape.pick(3) {
+                0 => (
+                    join_command_arguments(["switch-target", ws_wire]),
+                    .Queue(.SwitchTarget { workspace, target: .None, origin: .Control }),
+                )
+                1 => {
+                    let slot = ProtocolFuzz.draw_u64(mut tape)
+                    (
+                        join_command_arguments(["switch-target", ws_wire, "--slot", "$prefix$slot"]),
+                        .Queue(.SwitchTarget {
+                            workspace
+                            target: .Some(.Slot(spaceman.SlotId.new(slot)))
+                            origin: .Control
+                        }),
+                    )
+                }
+                _ => {
+                    let window = ProtocolFuzz.draw_u32(mut tape)
+                    (
+                        join_command_arguments(["switch-target", ws_wire, "--window", "$prefix$window"]),
+                        .Queue(.SwitchTarget {
+                            workspace
+                            target: .Some(.Window(window))
+                            origin: .Control
+                        }),
+                    )
+                }
+            }
+        }
+        28 => match tape.pick(6) {
+            0 => ("move-workspace", .Queue(.MoveWorkspaceToDisplay(.Next)))
+            1 => ("move-workspace next", .Queue(.MoveWorkspaceToDisplay(.Next)))
+            2 => ("move-workspace prev", .Queue(.MoveWorkspaceToDisplay(.Prev)))
+            3 => ("move-workspace main", .Queue(.MoveWorkspaceToDisplay(.Selector(.Main))))
+            4 => ("move-workspace secondary", .Queue(.MoveWorkspaceToDisplay(.Selector(.Secondary))))
+            _ => {
+                let name = if tape.bool() { "Example Display 2" } else { "Monitor \u{00E9}" }
+                (
+                    "move-workspace $name",
+                    .Queue(.MoveWorkspaceToDisplay(.Selector(.Preferred(name)))),
+                )
+            }
+        }
+        29 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            (join_command_arguments(["move", ws_wire]), .Queue(.MoveFocused(workspace)))
+        }
+        30 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            let wire = if tape.bool() {
+                join_command_arguments(["move", ws_wire, "--follow"])
+            } else {
+                join_command_arguments(["move", "--follow", ws_wire])
+            }
+            (wire, .Queue(.MoveFocusedFollow(workspace)))
+        }
+        31 => {
+            let step = ProtocolFuzz.draw_step(mut tape)
+            let follow: spaceman.FollowMode = if tape.bool() { .Follow } else { .Stay }
+            let wire = match follow {
+                .Stay => join_command_arguments(["move", step.to_str()])
+                .Follow => if tape.bool() {
+                    join_command_arguments(["move", step.to_str(), "--follow"])
+                } else {
+                    join_command_arguments(["move", "--follow", step.to_str()])
+                }
+            }
+            (wire, .Queue(.MoveFocusedStep { step, follow }))
+        }
+        32 => {
+            let (ws_wire, target) = ProtocolFuzz.draw_workspace(mut tape)
+            let follow: spaceman.FollowMode = if tape.bool() { .Follow } else { .Stay }
+            let wire = match follow {
+                .Stay => join_command_arguments(["move-tab", ws_wire])
+                .Follow => if tape.bool() {
+                    join_command_arguments(["move-tab", ws_wire, "--follow"])
+                } else {
+                    join_command_arguments(["move-tab", "--follow", ws_wire])
+                }
+            }
+            (wire, .Queue(.MoveTab { target, follow }))
+        }
+        33 => {
+            let (ws_wire, workspace) = ProtocolFuzz.draw_workspace(mut tape)
+            let bundle_id = if tape.bool() { "com.example.alpha" } else { "com.example.beta-2" }
+            (
+                join_command_arguments(["move-app", bundle_id.clone(), ws_wire]),
+                .Queue(.MoveApp { bundle_id, workspace }),
+            )
+        }
+        34 => {
+            let direction = ProtocolFuzz.draw_direction(mut tape)
+            (join_command_arguments(["focus", direction.to_str()]), .Queue(.Focus(direction)))
+        }
+        35 => {
+            let direction = ProtocolFuzz.draw_direction(mut tape)
+            (
+                join_command_arguments(["move-direction", direction.to_str()]),
+                .Queue(.Reorder(direction)),
+            )
+        }
+        36 => {
+            if tape.bool() {
+                ("resize shrink", .Queue(.Resize(.Shrink)))
+            } else {
+                ("resize grow", .Queue(.Resize(.Grow)))
+            }
+        }
+        37 => {
+            let axis: spaceman.Axis = if tape.bool() { .Horizontal } else { .Vertical }
+            let label = match axis {
+                .Horizontal => "width"
+                .Vertical => "height"
+            }
+            let points: i32 = match tape.pick(3) {
+                0 => 1i32
+                1 => spaceman.MAX_RESIZE_POINTS
+                _ => tape.int_span(1, spaceman.MAX_RESIZE_POINTS.to_i64()).to_i32()
+            }
+            (join_command_arguments(["resize", label, "$points"]), .Queue(.ResizeTo { axis, points }))
+        }
+        _ => {
+            let command: spaceman.Scratchpad.Command = if tape.bool() { .Toggle } else { .Mark }
+            (join_command_arguments(["scratchpad", command.to_str()]), .Queue(.Scratchpad(command)))
+        }
+    }
+}
+
+priv fn ProtocolFuzz.draw_response_payload(mut tape: std.Tape) -> str {
+    let base = match tape.pick(7) {
+        0 => ""
+        1 => "queued"
+        2 => "line one\nline two\n\tline three"
+        3 => "caf\u{00E9} \u{2713} \u{1F680}"
+        4 => BUSY_MESSAGE
+        5 => READ_TIMEOUT_MESSAGE
+        _ => RESPONSE_TIMEOUT_MESSAGE
+    }
+    let suffix = match tape.pick(4) {
+        0 => ""
+        1 => "   "
+        2 => "\r\n\t"
+        _ => "\u{00A0}\n"
+    }
+    "$base$suffix"
+}
+
+priv fn ProtocolFuzz.roundtrip_trial(mut tape: std.Tape) -> bool {
+    let (wire, expected) = ProtocolFuzz.draw_command(mut tape)
+    let pad_left = match tape.pick(3) {
+        0 => ""
+        1 => " \t"
+        _ => "\u{00A0}"
+    }
+    let pad_right = match tape.pick(3) {
+        0 => ""
+        1 => " \r"
+        _ => "\u{00A0}"
+    }
+    let line = "$pad_left$wire$pad_right\n"
+    let frame_buffer = std.bytes.Bytes.new()
+    frame_buffer.push_str(line)
+    if tape.bool() {
+        // Trailing bytes after the first newline (even invalid UTF-8) must be ignored.
+        frame_buffer.push_bytes([0xFFu8, 'x', '\n'])
+    }
+    let .Ok(decoded) = try decode_request_frame(frame_buffer.view_of()) else {
+        tape.show("wire", wire)
+        tape.show("failure", "decode_request_frame rejected valid command")
+        return false
+    }
+    if decoded != line {
+        tape.show("wire", wire)
+        tape.show("failure", "decode_request_frame altered frame")
+        return false
+    }
+    let .Ok(parsed) = try parse_command(decoded) else {
+        tape.show("wire", wire)
+        tape.show("failure", "parse_command rejected valid command")
+        return false
+    }
+    if parsed != expected {
+        tape.show("wire", wire)
+        tape.show("failure", "parse_command round-trip mismatch")
+        return false
+    }
+
+    let payload = ProtocolFuzz.draw_response_payload(mut tape)
+    let trimmed = spaceman.trimmed_unicode_end(payload)
+    if tape.bool() {
+        let encoded = format_response(.Ok(payload))
+        let .Ok(actual) = try parse_response(encoded) else {
+            tape.show("failure", "ok response failed to parse")
+            return false
+        }
+        if actual != trimmed {
+            tape.show("failure", "ok response round-trip mismatch")
+            return false
+        }
+    } else {
+        let encoded = format_response(.Err(payload))
+        let expected_kind: Error.Kind = if trimmed == BUSY_MESSAGE {
+            .Busy
+        } else if trimmed == READ_TIMEOUT_MESSAGE || trimmed == RESPONSE_TIMEOUT_MESSAGE {
+            .Timeout
+        } else {
+            .Io
+        }
+        let .Err(actual_error) = try parse_response(encoded) else {
+            tape.show("failure", "error response parsed as ok")
+            return false
+        }
+        if actual_error != (Error { kind: expected_kind, message: trimmed }) {
+            tape.show("failure", "error response round-trip mismatch")
+            return false
+        }
+    }
+    true
+}
+
+priv fn ProtocolFuzz.draw_malformed_bytes(mut tape: std.Tape) -> Vec<u8> {
+    match tape.pick(6) {
+        0 => {
+            // Boundary lengths around the 4 KiB cap (4094..4098) and up to 4200.
+            let len = if tape.bool() {
+                tape.uint_span(4094, 4098)
+            } else {
+                tape.uint_span(0, 4200)
+            }
+            let fill: u8 = match tape.pick(4) {
+                0 => 'x'
+                1 => ' '
+                2 => '\r'
+                _ => 0x00u8
+            }
+            let bytes = std.Vec.filled<u8>(len, fill)
+            if !bytes.is_empty() && tape.bool() {
+                let nl_at = match tape.pick(3) {
+                    0 => bytes.len() - 1
+                    1 => std.num.min(bytes.len() - 1, MAX_REQUEST_BYTES - 1)
+                    _ => tape.uint_span(0, bytes.len() - 1)
+                }
+                bytes[nl_at] = '\n'
+            }
+            if !bytes.is_empty() && tape.bool() {
+                let bad_at = tape.uint_span(0, bytes.len() - 1)
+                if bytes[bad_at] != '\n' {
+                    bytes[bad_at] = 0xFFu8
+                }
+            }
+            bytes
+        }
+        1 => {
+            let count = tape.uint_span(0, 96)
+            let bytes = Vec.with_capacity<u8>(count)
+            for _ in 0..count {
+                bytes.push(tape.uint_span(0, 255).to_u8())
+            }
+            bytes
+        }
+        2 => {
+            let (wire, _) = ProtocolFuzz.draw_command(mut tape)
+            let buffer = std.bytes.Bytes.new()
+            buffer.push_str(wire)
+            if tape.bool() { buffer.push_str(" extra-token") }
+            if tape.bool() { buffer.push_str("\n") }
+            let bytes = std.bytes.Bytes.into_vec(move buffer)
+            if !bytes.is_empty() {
+                let index = tape.uint_span(0, bytes.len() - 1)
+                bytes[index] = match tape.pick(5) {
+                    0 => 0x00u8
+                    1 => '\r'
+                    2 => '\n'
+                    3 => 0xC3u8
+                    _ => bytes[index] ^ tape.uint_span(1, 255).to_u8()
+                }
+            }
+            bytes
+        }
+        3 => {
+            let number = match tape.pick(7) {
+                0 => "0"
+                1 => "-1"
+                2 => "11"
+                3 => "16385"
+                4 => "4294967296"
+                5 => "18446744073709551616"
+                _ => "99999999999999999999999999999999"
+            }
+            let text = match tape.pick(5) {
+                0 => "switch $number\n"
+                1 => "switch-target 1 --slot $number\n"
+                2 => "switch-target 1 --window $number\n"
+                3 => "resize width $number\n"
+                _ => "move-tab $number --follow extra\n"
+            }
+            std.bytes.Bytes.into_vec(bytes_from_str(text))
+        }
+        4 => {
+            let text = match tape.pick(8) {
+                0 => ""
+                1 => "   \t\r\u{00A0}\n"
+                2 => "move-workspace-extra\n"
+                3 => "move-workspace\u{0000}display\n"
+                4 => "open http://example.com\n"
+                5 => "open spaceman://a/b/c/d?q=1#f\n"
+                6 => "ok\r\nhello\n"
+                _ => "error\r\nboom\n"
+            }
+            std.bytes.Bytes.into_vec(bytes_from_str(text))
+        }
+        _ => {
+            // Overlong / surrogate / truncated UTF-8 sequences with optional newline.
+            let bytes: Vec<u8> = match tape.pick(3) {
+                0 => [0xEDu8, 0xA0u8, 0x80u8, '\n']
+                1 => [0xF4u8, 0x90u8, 0x80u8, 0x80u8, '\n']
+                _ => [0xC0u8, 0xAFu8]
+            }
+            bytes
+        }
+    }
+}
+
+priv fn ProtocolFuzz.malformed_trial(mut tape: std.Tape) -> bool {
+    let bytes = ProtocolFuzz.draw_malformed_bytes(mut tape)
+    let raw = bytes.view_of()
+    let first_nl = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    let framed = try decode_request_frame(raw)
+
+    if first_nl < raw.len() && first_nl < MAX_REQUEST_BYTES {
+        let prefix = raw[0..(first_nl + 1)]
+        match try std.text.from_utf8_slice(prefix) {
+            .Ok(expected_text) => {
+                let .Ok(actual_text) = framed else {
+                    tape.show("failure", "decode_request_frame rejected valid bounded frame")
+                    return false
+                }
+                if actual_text != expected_text || actual_text.len() > MAX_REQUEST_BYTES {
+                    tape.show("failure", "decode_request_frame altered valid bounded frame")
+                    return false
+                }
+                if (try parse_command(actual_text)) is .Err(error) {
+                    if !(error.kind is .Parse) {
+                        tape.show("failure", "parse_command returned non-Parse error kind")
+                        return false
+                    }
+                }
+            }
+            .Err(_) => {
+                if framed.err() != .Some(Error { kind: .Framing, message: "control command is not valid UTF-8" }) {
+                    tape.show("failure", "decode_request_frame did not reject invalid UTF-8")
+                    return false
+                }
+            }
+        }
+    } else if raw.len() > MAX_REQUEST_BYTES {
+        if framed.err() != .Some(Error { kind: .Framing, message: "control command is too large" }) {
+            tape.show("len", raw.len())
+            tape.show("first_nl", first_nl)
+            tape.show("failure", "decode_request_frame accepted frame exceeding 4 KiB")
+            return false
+        }
+    } else {
+        if framed.err() != .Some(Error { kind: .Framing, message: "control command must end with a newline" }) {
+            tape.show("failure", "decode_request_frame did not require newline")
+            return false
+        }
+    }
+
+    let lossy = std.text.from_utf8_lossy(raw)
+    if (try parse_command(lossy)) is .Err(error) {
+        if !(error.kind is .Parse) {
+            tape.show("failure", "parse_command returned non-Parse error kind on lossy input")
+            return false
+        }
+    }
+    let response = try parse_response(lossy)
+    if !lossy.starts_with("ok\n") && !lossy.starts_with("error\n") {
+        if response.err() != .Some(Error { kind: .Framing, message: "Spaceman returned an invalid control response" }) {
+            tape.show("failure", "parse_response accepted invalid response header")
+            return false
+        }
+    }
+    true
+}
+
+test "property: control command and response wire round-trip" {
+    verify.property(verify.TrialOptions {
+        name: "Control.command_roundtrip"
+        seed: 0x50AC_5201u64
+        trials: 200u64
+        shrink_replays: 64u64
+    }) { tape => ProtocolFuzz.roundtrip_trial(mut tape) }
+}
+
+test "property: control malformed and boundary frames never panic" {
+    verify.property(verify.TrialOptions {
+        name: "Control.malformed_frames_never_panic"
+        seed: 0x50AC_5202u64
+        trials: 200u64
+        shrink_replays: 64u64
+    }) { tape => ProtocolFuzz.malformed_trial(mut tape) }
+}

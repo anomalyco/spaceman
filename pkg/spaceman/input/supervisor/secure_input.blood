@@ -1,0 +1,507 @@
+/// When Secure Event Input pauses Spaceman's shortcuts, and what to say about it.
+///
+/// macOS skips every hotkey without Command or Control while any process holds Secure Input, and
+/// the key reaches the focused app. Apps also hold it briefly during routine work, so nothing here
+/// speaks up on its own for a blip: a toast answers an Option press the pause swallowed, and the
+/// menu bar notes a pause only once it has lasted `secure_input_long()`. Key tap shutdowns are
+/// reported here too. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// The least time between two toasts, in milliseconds.
+priv const SECURE_INPUT_TOAST_COOLDOWN_MS: i64 = 5_000
+
+/// The least time between two journaled tap shutdowns, in milliseconds: a stalled main thread can
+/// trip the timeout over and over.
+priv const TAP_REPORT_INTERVAL_MS: i64 = 60_000
+
+/// Apps macOS names when it cannot tell who holds Secure Input.
+priv const UNRELIABLE_HOLDERS: [str; 2] = ["loginwindow", "Finder"]
+
+/// A Secure Input episode this long shows in the menu bar and is journaled.
+pub fn secure_input_indicator_after() -> std.time.Duration {
+    secure_input_long()
+}
+
+/// The least time between two toasts, so repeated presses do not flash one after another.
+pub fn secure_input_toast_cooldown() -> std.time.Duration {
+    std.time.millis(SECURE_INPUT_TOAST_COOLDOWN_MS)
+}
+
+/// Live Secure Event Input attribution shown in Settings and status copy.
+@derive(Eq, Show)
+pub enum UiSecureInput {
+    /// macOS attributed Secure Input to a specific app (such as `"1Password"`).
+    App { name: str }
+    /// macOS named an unreliable session fallback (`"loginwindow"` or `"Finder"`).
+    Reported { name: str }
+    /// Secure Input is active without a reported process name.
+    Unknown
+}
+
+/// One reading of `IsSecureEventInputEnabled`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SecureInputReading {
+    Inactive
+    Active
+}
+
+/// Whether any currently registered shortcut pauses while Secure Event Input is held.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SecureInputSensitivity {
+    Immune
+    Pauses
+}
+
+@derive(Eq, Show)
+priv struct SecureInputEpisode {
+    priv began: std.time.Instant
+    priv holder: Option<SecureInputHolder>
+    /// It has lasted `secure_input_indicator_after()`.
+    priv long: bool
+    /// An Option press during it was journaled.
+    priv blocked: bool
+}
+
+/// Tracks Secure Event Input episodes, sustained-hold reporting, and toast cooldowns.
+@derive(Eq, Show)
+pub struct SecureInputWatch {
+    priv episode: Option<SecureInputEpisode>
+    priv last_toast: Option<std.time.Instant>
+}
+
+/// A change worth logging and journaling. Blips that end before `secure_input_indicator_after()`
+/// produce none.
+@derive(Eq, Show)
+pub enum SecureInputWatch.Change {
+    /// Held for `secure_input_indicator_after()`: `held` so far.
+    Long {
+        holder: Option<SecureInputHolder>
+        held: std.time.Duration
+    }
+    /// A long episode ended after `held`.
+    Ended {
+        holder: Option<SecureInputHolder>
+        held: std.time.Duration
+    }
+}
+
+/// An Option press Secure Input swallowed.
+@derive(Eq, Show)
+pub struct SecureInputWatch.Blocked {
+    pub holder: Option<SecureInputHolder>
+    /// Show the toast now (outside `secure_input_toast_cooldown()`).
+    pub toast: bool
+    /// The first in its episode, so worth a journal line.
+    pub journal: bool
+}
+
+pub fn SecureInputWatch.new() -> SecureInputWatch {
+    SecureInputWatch {
+        episode: .None
+        last_toast: .None
+    }
+}
+
+pub fn SecureInputWatch.default() -> SecureInputWatch {
+    SecureInputWatch.new()
+}
+
+impl std.Default for SecureInputWatch {
+    fn default() -> SecureInputWatch { SecureInputWatch.new() }
+}
+
+/// Whether `apply_poll` for `reading` at `now` wants a fresh holder lookup. True only when an
+/// episode starts and when it becomes long: the first reading may have named whoever was frontmost
+/// as it started.
+///
+/// Split from `apply_poll` because Blood `v0.0.22` closure types cannot carry `needs { InputPort }`.
+pub fn SecureInputWatch.needs_holder_on_poll(
+    watch: SecureInputWatch,
+    now: std.time.Instant,
+    reading: SecureInputReading,
+) -> bool {
+    if reading is .Inactive {
+        return false
+    }
+    match watch.episode {
+        .None => true
+        .Some(episode) => {
+            !episode.long
+                && elapsed_since(episode.began, now) >= secure_input_indicator_after()
+        }
+    }
+}
+
+/// Applies one reading of `IsSecureEventInputEnabled`, paired with `needs_holder_on_poll`.
+pub fn SecureInputWatch.apply_poll(
+    mut watch: SecureInputWatch,
+    now: std.time.Instant,
+    reading: SecureInputReading,
+    move resolved: Option<SecureInputHolder>,
+) -> Option<SecureInputWatch.Change> {
+    if reading is .Inactive {
+        let .Some(episode) = watch.episode.take() else {
+            return .None
+        }
+        if episode.long {
+            let held = elapsed_since(episode.began, now)
+            return .Some(.Ended {
+                holder: move episode.holder
+                held
+            })
+        }
+        return .None
+    }
+    let current = watch.episode.take()
+    let episode = match move current {
+        .Some(existing) => move existing
+        .None => {
+            watch.episode = .Some(SecureInputEpisode {
+                began: now
+                holder: move resolved
+                long: false
+                blocked: false
+            })
+            return .None
+        }
+    }
+    let held = elapsed_since(episode.began, now)
+    if episode.long || held < secure_input_indicator_after() {
+        watch.episode = .Some(move episode)
+        return .None
+    }
+    let began = episode.began
+    let blocked = episode.blocked
+    let holder: Option<SecureInputHolder> = match move resolved {
+        .Some(next_holder) => .Some(move next_holder)
+        .None => move episode.holder
+    }
+    let reported = holder.clone()
+    watch.episode = .Some(SecureInputEpisode {
+        began
+        holder: move holder
+        long: true
+        blocked
+    })
+    .Some(.Long { holder: move reported, held })
+}
+
+/// Whether `apply_option_pressed` for this press wants a fresh holder lookup.
+pub fn SecureInputWatch.needs_holder_on_option(
+    watch: SecureInputWatch,
+    reading: SecureInputReading,
+    modifiers: u32,
+    sensitivity: SecureInputSensitivity,
+) -> bool {
+    SecureInputWatch.swallows_option(reading, modifiers, sensitivity) && watch.episode.is_none()
+}
+
+/// Applies an Option press with `modifiers` held, paired with `needs_holder_on_option`. Reports a
+/// press Secure Input swallowed when Secure Input is active, the chord has neither Command nor
+/// Control, and `sensitivity` is `.Pauses`.
+pub fn SecureInputWatch.apply_option_pressed(
+    mut watch: SecureInputWatch,
+    now: std.time.Instant,
+    reading: SecureInputReading,
+    modifiers: u32,
+    sensitivity: SecureInputSensitivity,
+    move resolved: Option<SecureInputHolder>,
+) -> Option<SecureInputWatch.Blocked> {
+    if !SecureInputWatch.swallows_option(reading, modifiers, sensitivity) {
+        return .None
+    }
+    // The press can land before the next tick notices the episode.
+    let current = watch.episode.take()
+    let episode = match move current {
+        .Some(existing) => move existing
+        .None => SecureInputEpisode {
+            began: now
+            holder: move resolved
+            long: false
+            blocked: false
+        }
+    }
+    let began = episode.began
+    let long = episode.long
+    let journal = !episode.blocked
+    let reported = episode.holder.clone()
+    watch.episode = .Some(SecureInputEpisode {
+        began
+        holder: move episode.holder
+        long
+        blocked: true
+    })
+    let cooldown = secure_input_toast_cooldown()
+    let toast = match watch.last_toast {
+        .Some(last) => elapsed_since(last, now) >= cooldown
+        .None => true
+    }
+    if toast {
+        watch.last_toast = .Some(now)
+    }
+    .Some(SecureInputWatch.Blocked {
+        holder: move reported
+        toast
+        journal
+    })
+}
+
+priv fn SecureInputWatch.swallows_option(
+    reading: SecureInputReading,
+    modifiers: u32,
+    sensitivity: SecureInputSensitivity,
+) -> bool {
+    reading is .Active && sensitivity is .Pauses && pauses_under_secure_input(modifiers)
+}
+
+/// Whether Secure Input is held, as last read.
+pub fn SecureInputWatch.is_active(watch: SecureInputWatch) -> bool {
+    watch.episode.is_some()
+}
+
+/// Whether the current episode has lasted `secure_input_indicator_after()`, without cloning its
+/// holder.
+priv fn SecureInputWatch.is_long(watch: SecureInputWatch) -> bool {
+    match watch.episode {
+        .Some(episode) => episode.long
+        .None => false
+    }
+}
+
+/// The holder of an episode that has lasted `secure_input_indicator_after()`, while it lasts.
+pub fn SecureInputWatch.long_holder(
+    watch: SecureInputWatch,
+) -> Option<Option<SecureInputHolder>> {
+    match watch.episode {
+        .Some(episode) => {
+            if episode.long {
+                .Some(episode.holder.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Live Secure Input state once an episode has lasted `secure_input_indicator_after()` or
+/// swallowed an Option press; `.None` while off or during a brief routine blip.
+pub fn SecureInputWatch.ui_state(watch: SecureInputWatch) -> Option<UiSecureInput> {
+    match watch.episode {
+        .Some(episode) => {
+            if episode.long || episode.blocked {
+                .Some(ui_secure_input_from_holder(episode.holder))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Key tap shutdowns since the last one reported.
+@derive(Copy, Eq, Show)
+priv struct TapReports {
+    priv last: Option<std.time.Instant>
+    priv unreported: u64
+}
+
+priv fn tap_reports_new() -> TapReports {
+    TapReports {
+        last: .None
+        unreported: 0
+    }
+}
+
+/// Reads Secure Input and keeps the menu bar line in step with it.
+priv fn supervisor_poll_secure_input(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+) needs { InputPort } {
+    let reading: SecureInputReading = if InputPort.secure_input() { .Active } else { .Inactive }
+    if reading is .Active && !supervisor.secure.is_active() {
+        delivery_watch_clear(mut supervisor.delivery)
+    }
+    let resolved: Option<SecureInputHolder> =
+        if supervisor.secure.needs_holder_on_poll(now, reading) {
+            InputPort.secure_input_holder()
+        } else {
+            .None
+        }
+    let change = supervisor.secure.apply_poll(now, reading, move resolved)
+    let changed = change.is_some()
+    match move change {
+        .Some(.Long { holder, held }) => {
+            let held_ms = duration_to_ms(held)
+            InputPort.log(
+                "secure input: held by ${secure_input_describe(holder)} for $held_ms ms; shortcuts without ⌃ or ⌘ are paused",
+            )
+            supervisor_journal_secure_input(.Begin, holder, .Some(held))
+        }
+        .Some(.Ended { holder, held }) => {
+            let held_text = human_duration(duration_to_ms(held))
+            InputPort.log(
+                "secure input: released by ${secure_input_describe(holder)} after $held_text",
+            )
+            supervisor_journal_secure_input(.End, holder, .Some(held))
+        }
+        .None => ()
+    }
+    let should_show = supervisor_pauses_under_secure_input(supervisor) && supervisor.secure.is_long()
+    if !should_show {
+        if supervisor.menu_line.is_some() {
+            InputPort.menu_line(.None)
+            supervisor.menu_line = .None
+        }
+        return
+    }
+    // Neither `apply_poll` (when returning `.None`) nor `apply_option_pressed` mutates the holder
+    // of an already-long episode, so skip cloning the holder and formatting the status line on
+    // steady-state ticks while `menu_line` is already populated.
+    if !changed && supervisor.menu_line.is_some() {
+        return
+    }
+    let line: Option<str> = match supervisor.secure.long_holder() {
+        .Some(holder) => .Some(secure_input_status_line(holder))
+        .None => .None
+    }
+    if line != supervisor.menu_line {
+        InputPort.menu_line(line)
+        supervisor.menu_line = move line
+    }
+}
+
+/// Option went down: when Secure Input swallows the shortcut it starts, say so at once.
+priv fn supervisor_option_down(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    modifiers: u32,
+) needs { InputPort } {
+    let reading: SecureInputReading = if InputPort.secure_input() { .Active } else { .Inactive }
+    if reading is .Active && !supervisor.secure.is_active() {
+        delivery_watch_clear(mut supervisor.delivery)
+    }
+    let sensitivity: SecureInputSensitivity =
+        if supervisor_pauses_under_secure_input(supervisor) { .Pauses } else { .Immune }
+    let resolved: Option<SecureInputHolder> =
+        if supervisor.secure.needs_holder_on_option(reading, modifiers, sensitivity) {
+            InputPort.secure_input_holder()
+        } else {
+            .None
+        }
+    let .Some(blocked) = supervisor.secure.apply_option_pressed(
+        now,
+        reading,
+        modifiers,
+        sensitivity,
+        move resolved,
+    ) else {
+        return
+    }
+    if blocked.toast {
+        InputPort.toast(secure_input_toast_message(blocked.holder))
+    }
+    if blocked.journal {
+        InputPort.log(
+            "secure input: a ⌥ press reached the focused app instead of a shortcut; held by ${secure_input_describe(blocked.holder)}",
+        )
+        supervisor_journal_secure_input(.Blocked, blocked.holder, .None)
+    }
+}
+
+/// macOS turned the key tap off; it is already back on. Reported at most once a minute.
+priv fn supervisor_tap_disabled(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    reason: TapDisabledReason,
+) needs { InputPort } {
+    // The tap missed presses while it was off, so a pending one proves nothing.
+    delivery_watch_clear(mut supervisor.delivery)
+    let interval = std.time.millis(TAP_REPORT_INTERVAL_MS)
+    if supervisor.taps.last is .Some(last) {
+        if elapsed_since(last, now) < interval {
+            supervisor.taps.unreported += 1
+            return
+        }
+    }
+    supervisor.taps.last = .Some(now)
+    let earlier = supervisor.taps.unreported
+    supervisor.taps.unreported = 0
+    if earlier > 0 {
+        InputPort.log(
+            "key tap: macOS turned it off (${reason.label()}), $earlier more times since the last report; turned back on",
+        )
+    } else {
+        InputPort.log("key tap: macOS turned it off (${reason.label()}); turned back on")
+    }
+    InputPort.journal(.EventTapDisabled { reason })
+}
+
+priv fn supervisor_journal_secure_input(
+    state: SecureInputState,
+    holder: Option<SecureInputHolder>,
+    held: Option<std.time.Duration>,
+) needs { InputPort } {
+    let pid: Option<i32> = match holder {
+        .Some(entry) => .Some(entry.pid)
+        .None => .None
+    }
+    let app: Option<str> = match holder {
+        .Some(entry) => entry.name.clone()
+        .None => .None
+    }
+    let duration_ms: Option<u64> = match held {
+        .Some(duration) => .Some(duration_to_ms(duration))
+        .None => .None
+    }
+    InputPort.journal(.SecureInput {
+        state
+        pid
+        app: move app
+        duration_ms
+    })
+}
+
+/// The toast for a swallowed press (uses U+2014 em dash for exact oracle copy).
+pub fn secure_input_toast_message(holder: Option<SecureInputHolder>) -> str {
+    match ui_secure_input_from_holder(holder) {
+        .App { name } => "⌥ shortcuts paused \u{2014} Secure Input active ($name)"
+        .Reported { name } => "⌥ shortcuts paused \u{2014} Secure Input active (reported: $name)"
+        .Unknown => "⌥ shortcuts paused \u{2014} Secure Input active"
+    }
+}
+
+/// The menu bar status line, for example `Shortcuts paused by 1Password (Secure Input)`.
+pub fn secure_input_status_line(holder: Option<SecureInputHolder>) -> str {
+    match ui_secure_input_from_holder(holder) {
+        .App { name } => "Shortcuts paused by $name (Secure Input)"
+        .Reported { name } => "Shortcuts paused by Secure Input (reported: $name)"
+        .Unknown => "Shortcuts paused by Secure Input"
+    }
+}
+
+priv fn ui_secure_input_from_holder(holder: Option<SecureInputHolder>) -> UiSecureInput {
+    let .Some(entry) = holder else {
+        return .Unknown
+    }
+    let .Some(name) = entry.name else {
+        return .Unknown
+    }
+    for unreliable in UNRELIABLE_HOLDERS {
+        if name == unreliable {
+            return .Reported { name: name.clone() }
+        }
+    }
+    .App { name: name.clone() }
+}
+
+/// The holder for logs and the journal, for example `1Password (pid 812)`.
+pub fn secure_input_describe(holder: Option<SecureInputHolder>) -> str {
+    match holder {
+        .Some(entry) => match entry.name {
+            .Some(name) => "$name (pid ${entry.pid})"
+            .None => "pid ${entry.pid}"
+        }
+        .None => "an unreported process"
+    }
+}

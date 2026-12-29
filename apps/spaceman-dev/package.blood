@@ -1,0 +1,35 @@
+/// Pure-Blood development tooling for Blood Spaceman: canon gate, lint JSON filter, atomic
+/// directory exchange, and differential replay and CLI parity harnesses against the frozen oracle.
+/// Intentionally has zero `spaceman.*` dependencies so parity harnesses stay independent of the
+/// code under test.
+Package {
+    name: "spaceman-dev"
+    version: "0.3.11"
+    entry: "spaceman_dev.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Clock, .Random]
+    deps: [
+        // Only pure `release.is_version` is called; Blood v0.0.26 requires granting the dep's declared caps.
+        Dep { name: "release", caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        // `pkg/diff` declares `ffi` only for its exported C11 cdylib ABI and contains no foreign
+        // bindings or unsafe capability.
+        Dep {
+            name: "diff",
+            source: .Blood,
+            allow_ffi: true,
+            allow_callbacks: [
+                "blood_diff_abi_version",
+                "blood_diff_lines",
+                "blood_diff_patch",
+                "blood_diff_unified",
+                "blood_differ_free",
+                "blood_differ_lines",
+                "blood_differ_new",
+                "blood_differ_unified",
+                "blood_edit_find",
+                "blood_edit_replace",
+            ],
+        }
+    ]
+}

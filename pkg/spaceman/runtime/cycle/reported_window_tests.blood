@@ -1,0 +1,3329 @@
+/// Ported frozen-oracle regression tests from `src/app/tests/reported/`:
+/// - `closed_aux_window_sibling.rs` (10)
+/// - `closed_resident_float.rs` (5)
+/// - `step_dragged_pin.rs` (5)
+/// - `chrome_extension_popup.rs` (3)
+/// - `minimize_focused_tile_sibling.rs` (3)
+/// - `reproduce_resize_reveals_sibling_minimum.rs` (3)
+/// - `app_moves_tile_once.rs` (2)
+/// - `close_all_frontmost.rs` (2)
+/// - `route_all_capped_reopen.rs` (2)
+/// - `route_menu_strip.rs` (2)
+/// - `verify_resize_previews.rs` (2)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ReportedWindowSuite {
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.AuxRule {
+    Float
+    Ignore
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.Departure {
+    Close
+    Hide
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.PinMode {
+    Pinned
+    Unpinned
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.PreviewMode {
+    Skip
+    Preview
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.ReleaseMode {
+    Hold
+    Release
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.LearnMode {
+    Fresh
+    Known
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.TitleUi {
+    Absent
+    Present
+}
+
+@derive(Copy, Eq)
+priv enum ReportedWindowSuite.MysteryMode {
+    Absent
+    Present
+}
+
+priv const REPORTED_ONE_PASSWORD: str = "com.1password.1password"
+priv const REPORTED_CHROME: str = "com.google.Chrome"
+priv const REPORTED_BRAVE: str = "com.brave.Browser"
+priv const REPORTED_BITWARDEN_TITLE: str =
+    "Extension: (Bitwarden Password Manager) - Bitwarden \u{2014} Google Chrome"
+priv const REPORTED_BITWARDEN_DOCUMENT: str =
+    "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout"
+priv const REPORTED_PIN_ID: u32 = 40
+priv const REPORTED_PIN_RULE: str =
+    "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Pin'\naction = 'pin'\n"
+priv const REPORTED_STEP_CONFIG: str =
+    "version = 1\n[settings]\nlayout = 'columns'\nworkspace_order = [6, 4, 5, 8, 7, 9]\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 5\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 8\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+priv const REPORTED_ROUTE_ALL_RULE: str =
+    "version = 1\n[settings]\nlayout = 'columns'\n[[rules]]\nbundle_id = 'com.example.AppA'\naction = 'route'\nworkspace = 5\nwindows = 'all'\n[[workspaces]]\nworkspace = 5\nmonitor = 'Left'\n[[workspaces]]\nworkspace = 8\nmonitor = 'Right'\n"
+priv const REPORTED_MENU_STRIP_RULE: str =
+    "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2"
+
+/// Test-only tolerance recorder used to verify `settings.frame_tolerance` across
+/// `Backend.apply_managed` minimum-refit passes without altering `Backend.Memory`.
+priv service ReportedToleranceLog {
+    fn record(tolerance: i32)
+    fn clear()
+    fn snapshot() -> Vec<i32>
+}
+
+priv layer ReportedToleranceLog.Memory: ReportedToleranceLog {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<i32>>> =
+        std.sync.Shared.new_mutex<Vec<i32>>(ReportedWindowSuite.empty_tolerances())
+
+    fn record(tolerance: i32) {
+        entries.with_mutex { mut list => list.push(tolerance) }
+    }
+
+    fn clear() {
+        entries.with_mutex { mut list => list.clear() }
+    }
+
+    fn snapshot() -> Vec<i32> {
+        entries.with_mutex { list => list.clone() }
+    }
+}
+
+priv layer Backend.RecordTolerance: Backend needs { Backend, ReportedToleranceLog } {
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult> {
+        ReportedToleranceLog.record(settings.frame_tolerance)
+        Backend.apply_managed(placements, settings, cancel)
+    }
+    ..
+}
+
+// ---------------------------------------------------------------------------
+// Shared file-local helpers
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.empty_tolerances() -> Vec<i32> {
+    []
+}
+
+priv fn ReportedWindowSuite.app_window(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), id)
+}
+
+priv fn ReportedWindowSuite.distinct_window(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(id.to_i32()), id)
+}
+
+priv fn ReportedWindowSuite.running_one(
+    app: spaceman.AppInstanceId,
+) -> std.BTreeSet<spaceman.AppInstanceId> {
+    let set = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let _ = set.insert(app)
+    set
+}
+
+priv fn ReportedWindowSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.has_apply_for(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window, .. } {
+            if window == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ReportedWindowSuite.empty_observation() -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: []
+    }
+}
+
+priv fn ReportedWindowSuite.observation(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn ReportedWindowSuite.app_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+priv fn ReportedWindowSuite.titled_app_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect, str)],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect, title) in windows {
+        observed.push(spaceman.ObservedWindow {
+            id: window
+            frame: rect
+            resizable: true
+            title: .Some(title.clone())
+            document: .None
+        })
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+priv fn ReportedWindowSuite.single_app_windows(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    move windows: Vec<spaceman.ObservedWindow>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: app
+                    bundle_id: bundle_id.clone()
+                }
+                focused
+                windows: move windows
+            },
+        ]
+    }
+}
+
+priv fn ReportedWindowSuite.switch_to(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.move_focused_ok(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try move_focused(mut runtime, target, move outputs)) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.toggle_float_ok(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try toggle_float(mut runtime, move outputs)) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+    fallback: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result: .Ok(status), .. }) => move status
+        _ => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.retile(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let _ = ReportedWindowSuite.run_action(mut runtime, .Retile, test_outputs())
+}
+
+priv fn ReportedWindowSuite.act(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) needs { Backend } {
+    let _ = ReportedWindowSuite.run_action(mut runtime, move action, test_outputs())
+}
+
+priv fn ReportedWindowSuite.execute_clean(
+    mut runtime: WorkspaceRuntime,
+    displays: DisplayOutputs,
+    move action: spaceman.WorkerAction,
+) needs { Backend } {
+    let status = ReportedWindowSuite.run_action(mut runtime, move action, displays.clone())
+    assert status.failed == 0
+}
+
+priv fn ReportedWindowSuite.visible_sorted(
+    runtime: WorkspaceRuntime,
+    displays: DisplayOutputs,
+) -> Vec<u8> {
+    let shown: Vec<u8> = []
+    for resolved in visible_workspaces(runtime, displays) {
+        if resolved.workspace.number() is .Some(number) {
+            shown.push(number)
+        }
+    }
+    shown.sort()
+    shown
+}
+
+priv fn ReportedWindowSuite.mru_front_window(
+    runtime: WorkspaceRuntime,
+) -> Option<spaceman.PhysicalWindowId> {
+    match runtime.focus.mru.front() {
+        .Some(entry) => .Some(entry.window)
+        .None => .None
+    }
+}
+
+priv fn ReportedWindowSuite.is_off_desktop(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    match runtime.omitted_windows.get_cloned(window) {
+        .Some(omission) => omission_is_off_desktop(omission)
+        .None => false
+    }
+}
+
+priv fn ReportedWindowSuite.center_rect() -> spaceman.Rect {
+    test_rect(0, 30, 2560, 1410)
+}
+
+priv fn ReportedWindowSuite.left_portrait_rect() -> spaceman.Rect {
+    test_rect(-1440, -583, 1440, 2530)
+}
+
+priv fn ReportedWindowSuite.right_portrait_rect() -> spaceman.Rect {
+    test_rect(2560, -539, 1440, 2530)
+}
+
+// ---------------------------------------------------------------------------
+// reported/closed_aux_window_sibling.rs (10 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.aux_observation(
+    aux: spaceman.PhysicalWindowId,
+    other: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    aux_frame: Option<spaceman.Rect>,
+    other_frame: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    let aux_windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if aux_frame is .Some(rect) {
+        aux_windows.push((aux, rect, "Aux"))
+    }
+    ReportedWindowSuite.observation([
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.AppA",
+            aux.app,
+            focused,
+            aux_windows.view_of(),
+        ),
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.AppB",
+            other.app,
+            .None,
+            [(other, other_frame, "Other")],
+        ),
+    ])
+}
+
+priv fn ReportedWindowSuite.closing_aux_window_stays_on_its_workspace(
+    rule: ReportedWindowSuite.AuxRule,
+) needs { Backend, Backend.TestControl } {
+    let action_name = match rule {
+        .Float => "float"
+        .Ignore => "ignore"
+    }
+    let aux = ReportedWindowSuite.app_window(1, 10)
+    let main = ReportedWindowSuite.app_window(1, 11)
+    let other = ReportedWindowSuite.app_window(2, 20)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+
+    fake_update_state { mut s =>
+        s.frames.insert(aux, test_frame(50))
+        s.frames.insert(other, test_frame(500))
+        s.frames.insert(main, test_main_parked_frame(test_frame(50)))
+        s.focused = .Some(aux)
+        s.frontmost = .Some(aux.app)
+        s.observation = .Some(ReportedWindowSuite.aux_observation(
+            aux,
+            other,
+            .Some(aux),
+            .Some(test_frame(50)),
+            test_frame(500),
+        ))
+    }
+    let runtime = test_runtime_with_parked([(main, test_frame(50))])
+    runtime.replace_config(test_parse_config(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Aux'\naction = '$action_name'\n",
+    ))
+    test_bind(mut runtime, ws1, other)
+    test_bind(mut runtime, ws2, main)
+
+    for _ in 0..2 {
+        let aux_frame = test_frame_of(aux)
+        let other_frame = test_frame_of(other)
+        Backend.TestControl.set_observation(.Some(ReportedWindowSuite.aux_observation(
+            aux,
+            other,
+            .Some(aux),
+            .Some(aux_frame),
+            other_frame,
+        )))
+        ReportedWindowSuite.retile(mut runtime)
+    }
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+    assert !is_workspace_visible(runtime, ws2, test_outputs())
+    assert runtime.workspaces.workspace_of(aux) == .None
+    let expected_float: Option<spaceman.WorkspaceId> = match rule {
+        .Float => .Some(ws1)
+        .Ignore => .None
+    }
+    assert runtime.workspaces.floating_workspace_of(aux) == expected_float
+
+    // The user closes the auxiliary window: it is gone everywhere while its app stays frontmost
+    // with no focused window. A float leaves the focus history here.
+    let other_frame = test_frame_of(other)
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(aux)
+        let _ = s.server_frames.remove(aux)
+        s.focused = .None
+        s.frontmost = .Some(aux.app)
+        s.observation = .Some(ReportedWindowSuite.aux_observation(
+            aux,
+            other,
+            .None,
+            .None,
+            other_frame,
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+    assert !is_workspace_visible(runtime, ws2, test_outputs())
+    assert runtime.workspaces.floating_workspace_of(aux) == .None
+
+    // Then macOS makes the parked main window key.
+    let other_after = test_frame_of(other)
+    fake_update_state { mut s =>
+        s.focused = .Some(main)
+        s.frontmost = .Some(main.app)
+        s.observation = .Some(ReportedWindowSuite.aux_observation(
+            aux,
+            other,
+            .None,
+            .None,
+            other_after,
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+    assert !is_workspace_visible(runtime, ws2, test_outputs())
+    assert runtime.workspaces.workspace_of(main) == .Some(ws2)
+    assert park_table_contains(runtime.parked, main)
+    assert test_focused() == .Some(other)
+
+    // An explicit later activation of the main window still reveals workspace 2.
+    Backend.TestControl.set_focused(.Some(other))
+    Backend.TestControl.set_frontmost(.Some(other.app))
+    ReportedWindowSuite.retile(mut runtime)
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+
+    Backend.TestControl.set_focused(.Some(main))
+    Backend.TestControl.set_frontmost(.Some(main.app))
+    ReportedWindowSuite.retile(mut runtime)
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+}
+
+test "reported: closing_floating_aux_window_does_not_switch_to_parked_main_windows_workspace" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.closing_aux_window_stays_on_its_workspace(.Float)
+    }
+}
+
+test "reported: closing_ignored_aux_window_does_not_switch_to_parked_main_windows_workspace" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.closing_aux_window_stays_on_its_workspace(.Ignore)
+    }
+}
+
+priv fn ReportedWindowSuite.pin_sibling_other_observation(
+    pin: spaceman.PhysicalWindowId,
+    sibling: spaceman.PhysicalWindowId,
+    other: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    pin_frame: Option<spaceman.Rect>,
+    sibling_frame: Option<spaceman.Rect>,
+    other_frame: Option<spaceman.Rect>,
+) -> spaceman.NativeObservation {
+    let app_a: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_frame is .Some(rect) {
+        app_a.push((pin, rect, "Pin"))
+    }
+    if sibling_frame is .Some(rect) {
+        app_a.push((sibling, rect, "Main"))
+    }
+    let app_b: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if other_frame is .Some(rect) {
+        app_b.push((other, rect, "Other"))
+    }
+    ReportedWindowSuite.observation([
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.AppA",
+            pin.app,
+            focused,
+            app_a.view_of(),
+        ),
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.AppB",
+            other.app,
+            .None,
+            app_b.view_of(),
+        ),
+    ])
+}
+
+priv fn ReportedWindowSuite.departing_pinned_float_on_other_workspace_stays_put(
+    departure: ReportedWindowSuite.Departure,
+) needs { Backend, Backend.TestControl } {
+    let pin = ReportedWindowSuite.app_window(1, 10)
+    let sibling = ReportedWindowSuite.app_window(1, 11)
+    let other = ReportedWindowSuite.app_window(2, 20)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let pin_rect = test_frame(50)
+
+    fake_update_state { mut s =>
+        s.frames.insert(pin, pin_rect)
+        s.frames.insert(sibling, test_frame(50))
+        s.frames.insert(other, test_main_parked_frame(test_frame(500)))
+        s.focused = .Some(pin)
+        s.frontmost = .Some(pin.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_other_observation(
+            pin,
+            sibling,
+            other,
+            .Some(pin),
+            .Some(pin_rect),
+            .Some(test_frame(50)),
+            .None,
+        ))
+    }
+    let runtime = test_runtime_with_parked([(other, test_frame(500))])
+    runtime.replace_config(test_parse_config(REPORTED_PIN_RULE))
+    test_bind(mut runtime, ws1, sibling)
+    test_bind(mut runtime, ws2, other)
+
+    ReportedWindowSuite.retile(mut runtime)
+    assert runtime.workspaces.is_pinned(pin)
+    assert runtime.workspaces.floating_workspace_of(pin) == .Some(ws1)
+
+    // Switch to workspace 2: sibling parks on workspace 1, pin stays visible.
+    let _ = ReportedWindowSuite.switch_to(mut runtime, ws2, test_outputs())
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+    assert !is_workspace_visible(runtime, ws1, test_outputs())
+    assert park_table_contains(runtime.parked, sibling)
+    assert !park_table_contains(runtime.parked, pin)
+
+    // Settle workspace 2's focus request on other, then focus the pinned float on ws2.
+    let other_rect = test_frame_of(other)
+    fake_update_state { mut s =>
+        s.focused = .Some(other)
+        s.frontmost = .Some(other.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_other_observation(
+            pin,
+            sibling,
+            other,
+            .None,
+            .Some(pin_rect),
+            .None,
+            .Some(other_rect),
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+
+    fake_update_state { mut s =>
+        s.focused = .Some(pin)
+        s.frontmost = .Some(pin.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_other_observation(
+            pin,
+            sibling,
+            other,
+            .Some(pin),
+            .Some(pin_rect),
+            .None,
+            .Some(other_rect),
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+    assert runtime.workspaces.floating_workspace_of(pin) == .Some(ws1)
+    assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, ws2))
+
+    // Close or minimize/hide the pin while macOS hands focus to the parked sibling on ws1.
+    fake_update_state { mut s =>
+        match departure {
+            .Close => {
+                let _ = s.frames.remove(pin)
+                let _ = s.server_frames.remove(pin)
+            }
+            .Hide => {
+                let _ = s.set_aside.insert(pin)
+            }
+        }
+        s.focused = .Some(sibling)
+        s.frontmost = .Some(sibling.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_other_observation(
+            pin,
+            sibling,
+            other,
+            .None,
+            .None,
+            .None,
+            .Some(other_rect),
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+    assert !is_workspace_visible(runtime, ws1, test_outputs())
+    assert park_table_contains(runtime.parked, sibling)
+    assert test_focused() == .Some(other)
+}
+
+test "reported: closing_pinned_float_on_other_workspace_does_not_switch_to_parked_sibling" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.departing_pinned_float_on_other_workspace_stays_put(.Close)
+    }
+}
+
+test "reported: hiding_pinned_float_on_other_workspace_does_not_switch_to_parked_sibling" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.departing_pinned_float_on_other_workspace_stays_put(.Hide)
+    }
+}
+
+priv fn ReportedWindowSuite.pin_sibling_observation(
+    pin: spaceman.PhysicalWindowId,
+    sibling: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    pin_frame: Option<spaceman.Rect>,
+    sibling_frame: Option<spaceman.Rect>,
+) -> spaceman.NativeObservation {
+    let app_a: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_frame is .Some(rect) {
+        app_a.push((pin, rect, "Pin"))
+    }
+    if sibling_frame is .Some(rect) {
+        app_a.push((sibling, rect, "Main"))
+    }
+    ReportedWindowSuite.observation([
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.AppA",
+            pin.app,
+            focused,
+            app_a.view_of(),
+        ),
+    ])
+}
+
+priv fn ReportedWindowSuite.departing_pinned_float_after_switch_to_empty_workspace(
+    departure: ReportedWindowSuite.Departure,
+) needs { Backend, Backend.TestControl } {
+    let pin = ReportedWindowSuite.app_window(1, 10)
+    let sibling = ReportedWindowSuite.app_window(1, 11)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let pin_rect = test_frame(50)
+
+    fake_update_state { mut s =>
+        s.frames.insert(pin, pin_rect)
+        s.frames.insert(sibling, test_frame(50))
+        s.focused = .Some(pin)
+        s.frontmost = .Some(pin.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_observation(
+            pin,
+            sibling,
+            .Some(pin),
+            .Some(pin_rect),
+            .Some(test_frame(50)),
+        ))
+    }
+    let runtime = test_runtime()
+    runtime.replace_config(test_parse_config(REPORTED_PIN_RULE))
+    test_bind(mut runtime, ws1, sibling)
+
+    ReportedWindowSuite.retile(mut runtime)
+    assert runtime.workspaces.is_pinned(pin)
+    assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, ws1))
+
+    // Switch to empty ws2: sibling parks on ws1, pin stays focused under DepartureGuard.
+    let _ = ReportedWindowSuite.switch_to(mut runtime, ws2, test_outputs())
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+    assert !is_workspace_visible(runtime, ws1, test_outputs())
+    assert park_table_contains(runtime.parked, sibling)
+    assert !park_table_contains(runtime.parked, pin)
+
+    Backend.TestControl.set_observation(.Some(ReportedWindowSuite.pin_sibling_observation(
+        pin,
+        sibling,
+        .Some(pin),
+        .Some(pin_rect),
+        .None,
+    )))
+    ReportedWindowSuite.retile(mut runtime)
+    assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, ws1))
+
+    // Close or hide the pin while macOS hands focus to the parked sibling on ws1.
+    match departure {
+        .Close => {
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(pin)
+                let _ = s.server_frames.remove(pin)
+                s.focused = .None
+                s.frontmost = .Some(pin.app)
+                s.observation = .Some(ReportedWindowSuite.pin_sibling_observation(
+                    pin,
+                    sibling,
+                    .None,
+                    .None,
+                    .None,
+                ))
+            }
+            ReportedWindowSuite.retile(mut runtime)
+            assert runtime.workspaces.workspace_of_any(pin) == .None
+        }
+        .Hide => {
+            fake_update_state { mut s =>
+                let _ = s.set_aside.insert(pin)
+            }
+        }
+    }
+    fake_update_state { mut s =>
+        s.focused = .Some(sibling)
+        s.frontmost = .Some(sibling.app)
+        s.observation = .Some(ReportedWindowSuite.pin_sibling_observation(
+            pin,
+            sibling,
+            .None,
+            .None,
+            .None,
+        ))
+    }
+    ReportedWindowSuite.retile(mut runtime)
+
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+    assert !is_workspace_visible(runtime, ws1, test_outputs())
+    assert park_table_contains(runtime.parked, sibling)
+}
+
+test "reported: closing_pinned_float_after_switch_to_empty_workspace_stays_put" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.departing_pinned_float_after_switch_to_empty_workspace(.Close)
+    }
+}
+
+test "reported: hiding_pinned_float_after_switch_to_empty_workspace_stays_put" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.departing_pinned_float_after_switch_to_empty_workspace(.Hide)
+    }
+}
+
+test "reported: picking_second_parked_sibling_after_guarding_first_follows_focus" {
+    provide { Backend.Memory } {
+        let pin = ReportedWindowSuite.app_window(1, 10)
+        let sibling1 = ReportedWindowSuite.app_window(1, 11)
+        let sibling2 = ReportedWindowSuite.app_window(1, 12)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let pin_rect = test_frame(50)
+
+        fake_update_state { mut s =>
+            s.frames.insert(pin, pin_rect)
+            s.frames.insert(sibling1, test_frame(50))
+            s.frames.insert(sibling2, test_frame(500))
+            s.focused = .Some(pin)
+            s.frontmost = .Some(pin.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.titled_app_observation(
+                    "com.example.AppA",
+                    pin.app,
+                    .Some(pin),
+                    [
+                        (pin, pin_rect, "Pin"),
+                        (sibling1, test_frame(50), "Main 1"),
+                        (sibling2, test_frame(500), "Main 2"),
+                    ],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        runtime.replace_config(test_parse_config(REPORTED_PIN_RULE))
+        test_bind(mut runtime, ws1, sibling1)
+        test_bind(mut runtime, ws1, sibling2)
+
+        ReportedWindowSuite.retile(mut runtime)
+        let _ = ReportedWindowSuite.switch_to(mut runtime, ws2, test_outputs())
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert park_table_contains(runtime.parked, sibling1)
+        assert park_table_contains(runtime.parked, sibling2)
+
+        // Minimize pin: a transient (None, Some(app)) cycle keeps shown_focus intact.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(pin)
+            s.focused = .None
+            s.frontmost = .Some(pin.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.titled_app_observation(
+                    "com.example.AppA",
+                    pin.app,
+                    .None,
+                    [],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, ws1))
+
+        // Follow-up handoff to sibling1 is guarded and forgets shown_focus.
+        Backend.TestControl.set_focused(.Some(sibling1))
+        Backend.TestControl.set_frontmost(.Some(sibling1.app))
+        ReportedWindowSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert park_table_contains(runtime.parked, sibling1)
+        assert focus_tracker_shown_focus(runtime.focus) == .None
+
+        // Explicitly picking a second parked sibling follows focus to workspace 1.
+        Backend.TestControl.set_focused(.Some(sibling2))
+        Backend.TestControl.set_frontmost(.Some(sibling2.app))
+        ReportedWindowSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !park_table_contains(runtime.parked, sibling2)
+    }
+}
+
+test "reported: activating_app_in_dock_after_minimizing_pin_and_clicking_desktop_follows_focus" {
+    provide { Backend.Memory } {
+        let pin = ReportedWindowSuite.app_window(1, 10)
+        let sibling = ReportedWindowSuite.app_window(1, 11)
+        let finder = test_app(99)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let pin_rect = test_frame(50)
+
+        fake_update_state { mut s =>
+            s.frames.insert(pin, pin_rect)
+            s.frames.insert(sibling, test_frame(50))
+            s.focused = .Some(pin)
+            s.frontmost = .Some(pin.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.titled_app_observation(
+                    "com.example.AppA",
+                    pin.app,
+                    .Some(pin),
+                    [(pin, pin_rect, "Pin"), (sibling, test_frame(50), "Main")],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        runtime.replace_config(test_parse_config(REPORTED_PIN_RULE))
+        test_bind(mut runtime, ws1, sibling)
+
+        for _ in 0..2 {
+            ReportedWindowSuite.retile(mut runtime)
+        }
+        assert ReportedWindowSuite.mru_front_window(runtime) == .Some(pin)
+        let _ = ReportedWindowSuite.switch_to(mut runtime, ws2, test_outputs())
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert park_table_contains(runtime.parked, sibling)
+
+        // Minimize pin and click desktop (Finder frontmost, no focused window): shown_focus clears
+        // even though the minimized pinned float remains at the front of MRU.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(pin)
+            s.focused = .None
+            s.frontmost = .Some(finder)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.titled_app_observation(
+                    "com.example.AppA",
+                    pin.app,
+                    .None,
+                    [],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.retile(mut runtime)
+        assert focus_tracker_shown_focus(runtime.focus) == .None
+        assert ReportedWindowSuite.mru_front_window(runtime) == .Some(pin)
+
+        // Activating the app in the Dock follows focus to workspace 1 instead of falling back to
+        // MRU.
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(pin.app))
+        ReportedWindowSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !park_table_contains(runtime.parked, sibling)
+    }
+}
+
+test "reported: per_display_newly_opened_secondary_window_moves_menu_shortcuts" {
+    provide { Backend.Memory } {
+        let .Some(sec_ws) = spaceman.WorkspaceId.for_pool(1, 1) else {
+            assert false
+            return
+        }
+        for float_new in [false, true] {
+            Backend.TestControl.reset_state()
+            let main_tile = ReportedWindowSuite.app_window(1, 10)
+            let new_win = ReportedWindowSuite.app_window(2, 11)
+            let on_sec = test_frame(1150)
+            let rule = if float_new {
+                "[[rules]]\nbundle_id = 'com.example.AppB'\naction = 'float'\n"
+            } else {
+                ""
+            }
+            let config = test_parse_config(
+                "version = 1\n[settings]\nper_display_workspaces = true\n$rule",
+            )
+            fake_update_state { mut s =>
+                s.frames.insert(main_tile, test_frame(50))
+                s.focused = .Some(main_tile)
+                s.frontmost = .Some(main_tile.app)
+                s.observation = .Some(ReportedWindowSuite.observation([
+                    ReportedWindowSuite.titled_app_observation(
+                        "com.example.AppA",
+                        main_tile.app,
+                        .Some(main_tile),
+                        [(main_tile, test_frame(50), "Main")],
+                    ),
+                ]))
+            }
+            let runtime = test_runtime_with_config(move config)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            let main_rect = test_frame_of(main_tile)
+            Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+                cycle: 1
+                mouse_down: false
+                applications: [
+                    ReportedWindowSuite.titled_app_observation(
+                        "com.example.AppA",
+                        main_tile.app,
+                        .Some(main_tile),
+                        [(main_tile, main_rect, "Main")],
+                    ),
+                ]
+            }))
+            let initial_status = test_cycle_ok(mut runtime, test_outputs())
+            assert focus_tracker_history(runtime.focus).current == .Some(spaceman.WorkspaceId.one())
+            assert initial_status.menu[0].bind_number_shortcuts
+            assert !initial_status.menu[1].bind_number_shortcuts
+
+            // Open a focused tile or unpinned float on Secondary: shortcuts move on the first
+            // cycle.
+            fake_update_state { mut s =>
+                s.frames.insert(new_win, on_sec)
+                s.focused = .Some(new_win)
+                s.frontmost = .Some(new_win.app)
+                s.observation = .Some(spaceman.NativeObservation {
+                    cycle: 2
+                    mouse_down: false
+                    applications: [
+                        ReportedWindowSuite.titled_app_observation(
+                            "com.example.AppA",
+                            main_tile.app,
+                            .None,
+                            [(main_tile, main_rect, "Main")],
+                        ),
+                        ReportedWindowSuite.titled_app_observation(
+                            "com.example.AppB",
+                            new_win.app,
+                            .Some(new_win),
+                            [(new_win, on_sec, "New")],
+                        ),
+                    ]
+                })
+            }
+            let status = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.workspace_of_any(new_win) == .Some(sec_ws)
+            assert runtime.workspaces.floating_workspace_of(new_win).is_some() == float_new
+            assert focus_tracker_history(runtime.focus).current == .Some(spaceman.WorkspaceId.one())
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+priv fn ReportedWindowSuite.per_display_fallback_observation(
+    main_tile: spaceman.PhysicalWindowId,
+    main_rect: spaceman.Rect,
+    pin: spaceman.PhysicalWindowId,
+    pin_rect: Option<spaceman.Rect>,
+    fallback: spaceman.PhysicalWindowId,
+    fallback_rect: spaceman.Rect,
+    mystery: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    mystery_mode: ReportedWindowSuite.MysteryMode,
+) -> spaceman.NativeObservation {
+    let pin_wins: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_rect is .Some(rect) {
+        pin_wins.push((pin, rect, "Pin"))
+    }
+    let main_focus: Option<spaceman.PhysicalWindowId> =
+        if focused == .Some(main_tile) { .Some(main_tile) } else { .None }
+    let pin_focus: Option<spaceman.PhysicalWindowId> =
+        if focused == .Some(pin) { .Some(pin) } else { .None }
+    let fallback_focus: Option<spaceman.PhysicalWindowId> =
+        if focused == .Some(fallback) { .Some(fallback) } else { .None }
+    let apps: Vec<spaceman.AppObservation> = [
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.Main",
+            main_tile.app,
+            main_focus,
+            [(main_tile, main_rect, "Main")],
+        ),
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.PinApp",
+            pin.app,
+            pin_focus,
+            pin_wins.view_of(),
+        ),
+        ReportedWindowSuite.titled_app_observation(
+            "com.example.Fallback",
+            fallback.app,
+            fallback_focus,
+            [(fallback, fallback_rect, "Fallback")],
+        ),
+    ]
+    if mystery_mode is .Present {
+        let mystery_focus: Option<spaceman.PhysicalWindowId> =
+            if focused == .Some(mystery) { .Some(mystery) } else { .None }
+        apps.push(ReportedWindowSuite.titled_app_observation(
+            "com.example.Mystery",
+            mystery.app,
+            mystery_focus,
+            [(mystery, test_frame(80), "Mystery")],
+        ))
+    }
+    ReportedWindowSuite.observation(move apps)
+}
+
+test "reported: per_display_fallback_and_in_flight_none_keep_secondary_shortcuts_until_unknown_focus" {
+    provide { Backend.Memory } {
+        let .Some(sec_ws) = spaceman.WorkspaceId.for_pool(1, 1) else {
+            assert false
+            return
+        }
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let main_tile = ReportedWindowSuite.app_window(1, 10)
+        let pin = ReportedWindowSuite.app_window(2, 11)
+        let sibling = ReportedWindowSuite.app_window(2, 12)
+        let fallback = ReportedWindowSuite.app_window(3, 13)
+        let mystery = ReportedWindowSuite.app_window(4, 14)
+        let on_sec = test_frame(1150)
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = 'com.example.PinApp'\ntitle = 'Pin'\naction = 'pin'\n[[rules]]\nbundle_id = 'com.example.Mystery'\naction = 'ignore'\n",
+        )
+
+        fake_update_state { mut s =>
+            s.frames.insert(main_tile, test_frame(50))
+            s.frames.insert(pin, on_sec)
+            s.frames.insert(sibling, test_frame(50))
+            s.frames.insert(fallback, test_frame(1300))
+            s.focused = .Some(main_tile)
+            s.frontmost = .Some(main_tile.app)
+            s.observation = .Some(ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                test_frame(50),
+                pin,
+                .Some(on_sec),
+                fallback,
+                test_frame(1300),
+                mystery,
+                .Some(main_tile),
+                .Absent,
+            ))
+        }
+        let runtime = test_runtime_with_parked([(sibling, test_frame(50))])
+        runtime.replace_config(move config)
+        test_bind(mut runtime, ws2, sibling)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let main_rect = test_frame_of(main_tile)
+        let fallback_rect = test_frame_of(fallback)
+
+        // Establish history on Main, then focus pin on Secondary.
+        Backend.TestControl.set_observation(.Some(
+            ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                main_rect,
+                pin,
+                .Some(on_sec),
+                fallback,
+                fallback_rect,
+                mystery,
+                .Some(main_tile),
+                .Absent,
+            ),
+        ))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(ws1)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(pin)
+            s.frontmost = .Some(pin.app)
+            s.observation = .Some(ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                main_rect,
+                pin,
+                .Some(on_sec),
+                fallback,
+                fallback_rect,
+                mystery,
+                .Some(pin),
+                .Absent,
+            ))
+        }
+        let pin_status = test_cycle_ok(mut runtime, test_outputs())
+        assert !pin_status.menu[0].bind_number_shortcuts && pin_status.menu[1].bind_number_shortcuts
+
+        // Minimize pin with focused = None while its app stays frontmost: guard focuses `fallback`
+        // on Secondary and keeps `live_shown_focus` on `fallback` instead of restoring `pin`.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(pin)
+            s.focused = .None
+            s.frontmost = .Some(pin.app)
+            s.observation = .Some(ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                main_rect,
+                pin,
+                .None,
+                fallback,
+                fallback_rect,
+                mystery,
+                .None,
+                .Absent,
+            ))
+        }
+        let guard_status = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_live_shown_focus(runtime.focus) == .Some((fallback, sec_ws))
+        assert !guard_status.menu[0].bind_number_shortcuts
+        assert guard_status.menu[1].bind_number_shortcuts
+
+        // A lagging focused = None cycle during FOCUS_SETTLE must not clear shown_focus or
+        // shortcuts even when frontmost is an unowned app.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .Some(mystery.app)
+            s.observation = .Some(ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                main_rect,
+                pin,
+                .None,
+                fallback,
+                fallback_rect,
+                mystery,
+                .None,
+                .Absent,
+            ))
+        }
+        let lag_status = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_in_flight(runtime.focus, Backend.now()).is_some()
+        assert focus_tracker_history(runtime.focus).current == .Some(ws1)
+        assert focus_tracker_live_shown_focus(runtime.focus) == .Some((fallback, sec_ws))
+        assert !lag_status.menu[0].bind_number_shortcuts && lag_status.menu[1].bind_number_shortcuts
+
+        // Focusing a different unmanaged window absent from server_snapshot clears stale
+        // shown_focus.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+            s.focused = .Some(mystery)
+            s.frontmost = .Some(mystery.app)
+            s.observation = .Some(ReportedWindowSuite.per_display_fallback_observation(
+                main_tile,
+                main_rect,
+                pin,
+                .None,
+                fallback,
+                fallback_rect,
+                mystery,
+                .Some(mystery),
+                .Present,
+            ))
+        }
+        let unknown_status = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_shown_focus(runtime.focus) == .None
+        assert focus_tracker_live_shown_focus(runtime.focus) == .None
+        assert unknown_status.menu[0].bind_number_shortcuts
+        assert !unknown_status.menu[1].bind_number_shortcuts
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/closed_resident_float.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "reported: closed_floating_window_of_resident_app_schedules_recheck_and_retires_from_workspace_and_hud" {
+    provide { Backend.Memory } {
+        let vault = ReportedWindowSuite.app_window(41, 410)
+        let vault_frame = test_frame(120)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let config = test_parse_config(
+            "version = 1\n[labs]\ncommand_tab = true\n[[rules]]\nbundle_id = 'com.1password.1password'\naction = 'route'\nworkspace = 2\n",
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(vault, vault_frame)
+            s.focused = .Some(vault)
+            s.frontmost = .Some(vault.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(vault.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    REPORTED_ONE_PASSWORD,
+                    vault.app,
+                    .Some(vault),
+                    [(vault, vault_frame)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_config(move config)
+
+        ReportedWindowSuite.act(mut runtime, .SwitchWorkspace { workspace: ws2 })
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(vault) == .Some(ws2)
+        let hud_before = hud_for(runtime, ws2, .Workspace, .None, test_outputs())
+        let expected_floating: Vec<str> = [REPORTED_ONE_PASSWORD.clone()]
+        let found_ws2 = for entry in hud_before.displays[0].workspaces {
+            if entry.workspace == ws2 {
+                assert entry.floating == expected_floating
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_ws2
+
+        // Step 1: AX drops the closing window while WindowServer still animates it on screen.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(REPORTED_ONE_PASSWORD, vault.app, .None, []),
+            ]))
+        }
+        let before = Backend.now()
+        let closing = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(vault) == .Some(ws2)
+        let .Some(recheck) = closing.close_recheck else {
+            assert false
+            return
+        }
+        assert spaceman.instant_le(
+            recheck,
+            spaceman.instant_add(before, spaceman.duration_from_ms(200)),
+        )
+
+        // Step 2: WindowServer destroys the closed window; the resident app stays running with 0
+        // on-screen windows, so `snapshot` no longer includes it in `applications`.
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(vault)
+            let _ = s.server_frames.remove(vault)
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        let settled = ReportedWindowSuite.run_action(mut runtime, .Retile, test_outputs())
+        assert settled.close_recheck == .None
+        assert runtime.workspaces.floating_workspace_of(vault) == .None
+        assert runtime.workspaces.windows(ws2).is_empty()
+        assert !runtime.omitted_windows.contains(vault)
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        let restored = spaceman.Workspaces.default()
+        restored.restore(move saved)
+        assert restored.floating_entries().is_empty()
+
+        // Switching back to Workspace 1 leaves Workspace 2 absent from the HUD.
+        // Note: `WorkerResult.Status.switcher` (Desk Switcher snapshot for `[labs] command_tab`)
+        // is deferred and not yet present on `WorkerResult.Status`.
+        ReportedWindowSuite.act(mut runtime, .SwitchWorkspace { workspace: ws1 })
+        let hud_after = hud_for(runtime, ws1, .Workspace, .None, test_outputs())
+        let has_ghost = for entry in hud_after.displays[0].workspaces {
+            if entry.workspace == ws2 || !entry.floating.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        assert !has_ghost
+
+        // Reopening a new window on Workspace 1 fires its first-window route to Workspace 2 again
+        // because no ghost window keeps `app_owns_windows` true.
+        let reopened = ReportedWindowSuite.app_window(41, 411)
+        fake_update_state { mut s =>
+            s.frames.insert(reopened, vault_frame)
+            s.focused = .Some(reopened)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    REPORTED_ONE_PASSWORD,
+                    reopened.app,
+                    .Some(reopened),
+                    [(reopened, vault_frame)],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(reopened) == .Some(ws2)
+    }
+}
+
+test "reported: closed_pinned_or_shown_scratchpad_float_of_resident_app_is_retired" {
+    provide { Backend.Memory } {
+        // Hand-pinned float closed while its home workspace (1) is hidden and Workspace 2 shows.
+        let pinned = ReportedWindowSuite.app_window(51, 510)
+        let pinned_frame = test_frame(140)
+        fake_update_state { mut s =>
+            s.frames.insert(pinned, pinned_frame)
+            s.focused = .Some(pinned)
+            s.frontmost = .Some(pinned.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(pinned.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    REPORTED_ONE_PASSWORD,
+                    pinned.app,
+                    .Some(pinned),
+                    [(pinned, pinned_frame)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        ReportedWindowSuite.act(mut runtime, .TogglePin)
+        assert runtime.workspaces.is_pinned(pinned)
+        ReportedWindowSuite.act(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        assert !park_table_contains(runtime.parked, pinned)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(pinned)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(pinned) == .None
+        assert !runtime.workspaces.is_pinned(pinned)
+
+        // Shown Scratchpad window of a resident app closed while shown.
+        Backend.TestControl.reset_state()
+        let pad_win = ReportedWindowSuite.app_window(52, 520)
+        let config = test_parse_config("version = 1\n[labs]\nscratchpad = true\n")
+        fake_update_state { mut s =>
+            s.frames.insert(pad_win, pinned_frame)
+            s.focused = .Some(pad_win)
+            s.frontmost = .Some(pad_win.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(pad_win.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    REPORTED_ONE_PASSWORD,
+                    pad_win.app,
+                    .Some(pad_win),
+                    [(pad_win, pinned_frame)],
+                ),
+            ]))
+        }
+        let pad_runtime = test_runtime_with_config(move config)
+        ReportedWindowSuite.act(mut pad_runtime, .Retile)
+        ReportedWindowSuite.act(mut pad_runtime, .Scratchpad { command: .Mark })
+        ReportedWindowSuite.act(mut pad_runtime, .Scratchpad { command: .Toggle })
+        assert pad_runtime.workspaces.floating_workspace_of(pad_win) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(pad_runtime.parked, pad_win)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(pad_win)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut pad_runtime, .Retile)
+        assert !pad_runtime.workspaces.scratchpad().contains(pad_win)
+        assert pad_runtime.workspaces.floating_workspace_of(pad_win) == .None
+    }
+}
+
+priv fn ReportedWindowSuite.resident_float_runtime(
+    floated: spaceman.PhysicalWindowId,
+    float_frame: spaceman.Rect,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.frames.insert(floated, float_frame)
+        s.focused = .Some(floated)
+        s.frontmost = .Some(floated.app)
+        s.running_apps = .Some(ReportedWindowSuite.running_one(floated.app))
+        s.observation = .Some(ReportedWindowSuite.observation([
+            ReportedWindowSuite.app_observation(
+                REPORTED_ONE_PASSWORD,
+                floated.app,
+                .Some(floated),
+                [(floated, float_frame)],
+            ),
+        ]))
+    }
+    let config = test_parse_config(
+        "version = 1\n[[rules]]\nbundle_id = 'com.1password.1password'\naction = 'float'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    ReportedWindowSuite.act(mut runtime, .Retile)
+    assert runtime.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.one())
+    runtime
+}
+
+test "reported: live_absent_or_unverified_floats_keep_residency" {
+    provide { Backend.Memory } {
+        let floated = ReportedWindowSuite.app_window(61, 610)
+        let float_frame = test_frame(160)
+        let ws1 = spaceman.WorkspaceId.one()
+        let long_settle = spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 5)
+
+        // 1. Minimized or hidden solo float: absent from observation, still in OptionAll.
+        let minimized = ReportedWindowSuite.resident_float_runtime(floated, float_frame)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(floated)
+            s.server_frames.insert(floated, float_frame)
+            let _ = s.ordered_out.insert(floated.window_id)
+            let _ = s.set_aside.insert(floated)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        Backend.TestControl.advance(long_settle)
+        ReportedWindowSuite.act(mut minimized, .Retile)
+        assert minimized.workspaces.floating_workspace_of(floated) == .Some(ws1)
+
+        // 2. Solo float on another macOS Space (#768): absent from observation, still in
+        //    OptionAll.
+        let other_space = ReportedWindowSuite.resident_float_runtime(floated, float_frame)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(floated)
+            s.server_frames.insert(floated, float_frame)
+            let _ = s.ordered_out.insert(floated.window_id)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        Backend.TestControl.advance(long_settle)
+        ReportedWindowSuite.act(mut other_space, .Retile)
+        assert other_space.workspaces.floating_workspace_of(floated) == .Some(ws1)
+
+        // 3. Parked float on a hidden workspace still listed by WindowServer.
+        let parked = ReportedWindowSuite.resident_float_runtime(floated, float_frame)
+        ReportedWindowSuite.act(
+            mut parked,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        assert park_table_contains(parked.parked, floated)
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut parked, .Retile)
+        assert park_table_contains(parked.parked, floated)
+        assert parked.workspaces.floating_workspace_of(floated) == .Some(ws1)
+
+        // 4. Failed WindowServer snapshot (`window_server_frames() == None`) never retires a
+        //    float, whether the app is absent from `observation.applications` or observed with
+        //    `windows: []`.
+        let unavailable = ReportedWindowSuite.resident_float_runtime(floated, float_frame)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(floated)
+            s.server_snapshot_unavailable = true
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        Backend.TestControl.advance(long_settle)
+        ReportedWindowSuite.act(mut unavailable, .Retile)
+        assert unavailable.workspaces.floating_workspace_of(floated) == .Some(ws1)
+
+        Backend.TestControl.set_observation(.Some(ReportedWindowSuite.observation([
+            ReportedWindowSuite.app_observation(REPORTED_ONE_PASSWORD, floated.app, .None, []),
+        ])))
+        ReportedWindowSuite.act(mut unavailable, .Retile)
+        assert unavailable.workspaces.floating_workspace_of(floated) == .Some(ws1)
+    }
+}
+
+test "reported: off_desktop_float_survives_absent_cycles_and_new_window_on_arriving_desktop" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+
+        // Case A: sibling on Desktop 2 keeps the app observed at the slide, then closes after
+        // SLIDE_ARRIVAL_WINDOW, then a new window opens on Desktop 2.
+        let w1 = ReportedWindowSuite.app_window(71, 710)
+        let w2 = ReportedWindowSuite.app_window(71, 711)
+        let w3 = ReportedWindowSuite.app_window(71, 712)
+        fake_update_state { mut s =>
+            s.frames.insert(w1, test_frame(100))
+            s.frames.insert(w2, test_frame(500))
+            s.focused = .Some(w1)
+            s.frontmost = .Some(w1.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(w1.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.Notes",
+                    w1.app,
+                    .Some(w1),
+                    [(w1, test_frame(100)), (w2, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        ReportedWindowSuite.act(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.floating_workspace_of(w1) == .Some(ws1)
+
+        // Slide to Desktop 2: `w1` stays on Desktop 1 (ordered out in OptionAll), `w2` is on
+        // Desktop 2.
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(spaceman.instant_sub(s.clock, spaceman.duration_from_secs(1)))
+            let _ = s.frames.remove(w1)
+            s.server_frames.insert(w1, test_frame(100))
+            let _ = s.ordered_out.insert(w1.window_id)
+            s.focused = .Some(w2)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.Notes",
+                    w1.app,
+                    .Some(w2),
+                    [(w2, test_frame(500))],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert ReportedWindowSuite.is_off_desktop(runtime, w1)
+
+        // Advance well past SLIDE_ARRIVAL_WINDOW (2 s), then close Desktop 2's `w2`.
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(w2)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w1) == .Some(ws1)
+        assert ReportedWindowSuite.is_off_desktop(runtime, w1)
+
+        // Open a new window `w3` of the same app on Desktop 2 long after the slide settled.
+        fake_update_state { mut s =>
+            s.frames.insert(w3, test_frame(300))
+            s.focused = .Some(w3)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.Notes",
+                    w1.app,
+                    .Some(w3),
+                    [(w3, test_frame(300))],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w1) == .Some(ws1)
+        assert runtime.workspaces.workspace_of(w3) == .Some(ws1)
+
+        // Case B: solo float `solo` on Desktop 1 from the start -> slide to empty Desktop 2 ->
+        // advance past SLIDE_ARRIVAL_WINDOW -> open `later` of the same app on Desktop 2.
+        Backend.TestControl.reset_state()
+        let solo = ReportedWindowSuite.app_window(72, 720)
+        let later = ReportedWindowSuite.app_window(72, 721)
+        fake_update_state { mut s =>
+            s.frames.insert(solo, test_frame(120))
+            s.focused = .Some(solo)
+            s.frontmost = .Some(solo.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(solo.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.Solo",
+                    solo.app,
+                    .Some(solo),
+                    [(solo, test_frame(120))],
+                ),
+            ]))
+        }
+        let solo_runtime = test_runtime()
+        ReportedWindowSuite.act(mut solo_runtime, .Retile)
+        ReportedWindowSuite.act(mut solo_runtime, .ToggleFloat)
+        assert solo_runtime.workspaces.floating_workspace_of(solo) == .Some(ws1)
+
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(spaceman.instant_sub(s.clock, spaceman.duration_from_secs(1)))
+            let _ = s.frames.remove(solo)
+            s.server_frames.insert(solo, test_frame(120))
+            let _ = s.ordered_out.insert(solo.window_id)
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut solo_runtime, .Retile)
+        assert ReportedWindowSuite.is_off_desktop(solo_runtime, solo)
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        ReportedWindowSuite.act(mut solo_runtime, .Retile)
+
+        fake_update_state { mut s =>
+            s.frames.insert(later, test_frame(400))
+            s.focused = .Some(later)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.Solo",
+                    solo.app,
+                    .Some(later),
+                    [(later, test_frame(400))],
+                ),
+            ]))
+        }
+        ReportedWindowSuite.act(mut solo_runtime, .Retile)
+        assert solo_runtime.workspaces.floating_workspace_of(solo) == .Some(ws1)
+        assert solo_runtime.workspaces.workspace_of(later) == .Some(ws1)
+    }
+}
+
+test "reported: incarnation_glitch_keeps_floats_and_real_exit_cleans_parked_and_float_frames_in_same_cycle" {
+    provide { Backend.Memory } {
+        let visible_float = ReportedWindowSuite.app_window(81, 810)
+        let parked_float = ReportedWindowSuite.app_window(81, 811)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        fake_update_state { mut s =>
+            s.frames.insert(visible_float, test_frame(100))
+            s.frames.insert(parked_float, test_frame(500))
+            s.focused = .Some(visible_float)
+            s.frontmost = .Some(visible_float.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(visible_float.app))
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.App",
+                    visible_float.app,
+                    .Some(visible_float),
+                    [(visible_float, test_frame(100)), (parked_float, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        ReportedWindowSuite.act(mut runtime, .ToggleFloat)
+        assert runtime.float_frames.contains(visible_float)
+
+        Backend.TestControl.set_focused(.Some(parked_float))
+        ReportedWindowSuite.act(mut runtime, .ToggleFloat)
+        ReportedWindowSuite.act(mut runtime, .MoveFocused { workspace: ws2 })
+        assert park_table_contains(runtime.parked, parked_float)
+        assert Backend.TestControl.persisted_parked().contains(parked_float)
+
+        // Step 1: Incarnation lookup transiently misses (`running_apps` empty), while WindowServer
+        // still lists both floats.
+        fake_update_state { mut s =>
+            s.running_apps = .Some(std.BTreeSet.new())
+            s.focused = .None
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(visible_float) == .Some(ws1)
+        assert runtime.workspaces.floating_workspace_of(parked_float) == .Some(ws2)
+        assert park_table_contains(runtime.parked, parked_float)
+        assert runtime.float_frames.contains(visible_float)
+
+        // Step 2: Real process exit: WindowServer no longer lists either window.
+        fake_update_state { mut s =>
+            s.frames.clear()
+            s.server_frames.clear()
+        }
+        ReportedWindowSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(visible_float) == .None
+        assert runtime.workspaces.floating_workspace_of(parked_float) == .None
+        assert !park_table_contains(runtime.parked, parked_float)
+        assert !Backend.TestControl.persisted_parked().contains(parked_float)
+        assert !runtime.float_frames.contains(visible_float)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/step_dragged_pin.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.portraits() -> DisplayOutputs {
+    let center = ReportedWindowSuite.center_rect()
+    let left = ReportedWindowSuite.left_portrait_rect()
+    let right = ReportedWindowSuite.right_portrait_rect()
+    ReportedWindowSuite.outputs_with_bounds(
+        [
+            DisplayOutput { id: "main-id", name: "Main", frame: center, is_main: true },
+            DisplayOutput { id: "secondary-id", name: "Secondary", frame: left, is_main: false },
+            DisplayOutput { id: "third-id", name: "Projector", frame: right, is_main: false },
+        ],
+        [
+            test_rect(center.x, center.y - 30, center.width, center.height + 30),
+            test_rect(left.x, left.y - 30, left.width, left.height + 30),
+            test_rect(right.x, right.y - 30, right.width, right.height + 30),
+        ],
+    )
+}
+
+priv fn ReportedWindowSuite.observe_placed(
+    placed: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) needs { Backend.TestControl } {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (window, rect) in placed {
+        let wid = window.window_id
+        let bundle = "com.example.Test$wid"
+        applications.push(ReportedWindowSuite.app_observation(
+            bundle,
+            window.app,
+            .Some(window),
+            [(window, rect)],
+        ))
+    }
+    Backend.TestControl.set_observation(.Some(ReportedWindowSuite.observation(move applications)))
+}
+
+priv fn ReportedWindowSuite.dragged_float(
+    pin_frame: spaceman.Rect,
+    pin_mode: ReportedWindowSuite.PinMode,
+) -> (WorkspaceRuntime, DisplayOutputs) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let displays = ReportedWindowSuite.portraits()
+    let runtime = test_runtime_with_config(test_parse_config(REPORTED_STEP_CONFIG))
+    let specs: Vec<(u32, u8)> = [(10, 1), (50, 5), (80, 8), (90, 9), (REPORTED_PIN_ID, 4)]
+    let placed: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for (id, workspace) in specs {
+        let window = ReportedWindowSuite.distinct_window(id)
+        let display_index: u64 = if workspace >= 4 && workspace <= 6 {
+            1
+        } else if workspace >= 7 && workspace <= 9 {
+            2
+        } else {
+            0
+        }
+        let output = displays.displays()[display_index].frame
+        let rect = test_rect(output.x + 200, output.y + 800, 500, 340)
+        Backend.TestControl.set_frame(window, rect)
+        if id == REPORTED_PIN_ID {
+            runtime.workspaces.float(window, test_ws(4), .Manual)
+            if pin_mode is .Pinned {
+                assert runtime.workspaces.pin(window)
+            }
+        } else {
+            test_bind(mut runtime, test_ws(workspace), window)
+        }
+        placed.push((window, rect))
+    }
+    ReportedWindowSuite.observe_placed(placed.view_of())
+    let first = ReportedWindowSuite.distinct_window(10)
+    Backend.TestControl.set_focused(.Some(first))
+    Backend.TestControl.set_frontmost(.Some(first.app))
+    ReportedWindowSuite.execute_clean(mut runtime, displays, .Retile)
+    let switch_order: Vec<u8> = [7, 4]
+    for workspace in switch_order {
+        ReportedWindowSuite.execute_clean(
+            mut runtime,
+            displays,
+            .SwitchWorkspace { workspace: test_ws(workspace) },
+        )
+    }
+    let expected_start: Vec<u8> = [1, 4, 7]
+    assert ReportedWindowSuite.visible_sorted(runtime, displays) == expected_start
+
+    // The pin, dragged and still key.
+    let pin = ReportedWindowSuite.distinct_window(REPORTED_PIN_ID)
+    Backend.TestControl.set_frame(pin, pin_frame)
+    Backend.TestControl.set_server_frame(pin, pin_frame)
+    for i in 0..placed.len() {
+        if placed[i].0 == pin {
+            placed[i] = (pin, pin_frame)
+        }
+    }
+    ReportedWindowSuite.observe_placed(placed.view_of())
+    Backend.TestControl.set_focused(.Some(pin))
+    Backend.TestControl.set_frontmost(.Some(pin.app))
+    (move runtime, move displays)
+}
+
+test "reported: switch_next_from_a_pin_dragged_right_steps_the_right_display" {
+    provide { Backend.Memory } {
+        let (runtime, displays) =
+            ReportedWindowSuite.dragged_float(test_rect(2820, 100, 600, 400), .Pinned)
+        ReportedWindowSuite.execute_clean(mut runtime, displays, .StepWorkspace { step: .Next })
+        let expected: Vec<u8> = [1, 4, 9]
+        assert ReportedWindowSuite.visible_sorted(runtime, displays) == expected
+        let pin = ReportedWindowSuite.distinct_window(REPORTED_PIN_ID)
+        assert runtime.workspaces.workspace_of_any(pin) == .Some(test_ws(4))
+    }
+}
+
+test "reported: switch_next_from_a_pin_on_its_home_display_steps_that_display" {
+    provide { Backend.Memory } {
+        let (runtime, displays) =
+            ReportedWindowSuite.dragged_float(test_rect(-1150, 100, 600, 400), .Pinned)
+        ReportedWindowSuite.execute_clean(mut runtime, displays, .StepWorkspace { step: .Next })
+        let expected: Vec<u8> = [1, 5, 7]
+        assert ReportedWindowSuite.visible_sorted(runtime, displays) == expected
+    }
+}
+
+test "reported: move_workspace_from_a_dragged_pin_still_moves_its_home" {
+    provide { Backend.Memory } {
+        let (runtime, displays) =
+            ReportedWindowSuite.dragged_float(test_rect(2820, 100, 600, 400), .Pinned)
+        let main = displays.selector_for(displays.displays()[0])
+        ReportedWindowSuite.execute_clean(
+            mut runtime,
+            displays,
+            .MoveWorkspaceToDisplay { target: .Selector { selector: main } },
+        )
+        let monitors = Backend.TestControl.persisted_workspace_monitors()
+        let moved: Option<spaceman.WorkspaceId> =
+            if monitors.is_empty() { .None } else { .Some(monitors[0].0) }
+        assert moved == .Some(test_ws(4))
+    }
+}
+
+test "reported: switch_next_from_a_pin_centered_in_a_menu_strip_steps_that_display" {
+    provide { Backend.Memory } {
+        // Centers 11 points above and 29 points below the right portrait's usable top (y = -539).
+        let ys: Vec<i32> = [-660, -620]
+        let expected: Vec<u8> = [1, 4, 9]
+        let pin = ReportedWindowSuite.distinct_window(REPORTED_PIN_ID)
+        for y in ys {
+            let (runtime, displays) =
+                ReportedWindowSuite.dragged_float(test_rect(2930, y, 420, 220), .Pinned)
+            ReportedWindowSuite.execute_clean(mut runtime, displays, .StepWorkspace { step: .Next })
+            assert ReportedWindowSuite.visible_sorted(runtime, displays) == expected
+            assert runtime.workspaces.workspace_of_any(pin) == .Some(test_ws(4))
+        }
+    }
+}
+
+test "reported: switch_next_from_an_unpinned_float_dragged_right_steps_the_right_display" {
+    provide { Backend.Memory } {
+        let pin = ReportedWindowSuite.distinct_window(REPORTED_PIN_ID)
+        let (runtime, displays) =
+            ReportedWindowSuite.dragged_float(test_rect(2815, 103, 500, 340), .Unpinned)
+        assert !runtime.workspaces.is_pinned(pin)
+        ReportedWindowSuite.execute_clean(mut runtime, displays, .StepWorkspace { step: .Next })
+        let expected: Vec<u8> = [1, 4, 9]
+        assert ReportedWindowSuite.visible_sorted(runtime, displays) == expected
+        assert runtime.workspaces.workspace_of_any(pin) == .Some(test_ws(4))
+
+        let (move_runtime, move_displays) =
+            ReportedWindowSuite.dragged_float(test_rect(2815, 103, 500, 340), .Unpinned)
+        let main = move_displays.selector_for(move_displays.displays()[0])
+        ReportedWindowSuite.execute_clean(
+            mut move_runtime,
+            move_displays,
+            .MoveWorkspaceToDisplay { target: .Selector { selector: main } },
+        )
+        let monitors = Backend.TestControl.persisted_workspace_monitors()
+        let moved: Option<spaceman.WorkspaceId> =
+            if monitors.is_empty() { .None } else { .Some(monitors[0].0) }
+        assert moved == .Some(test_ws(4))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/chrome_extension_popup.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+/// Mirrors the `ObservedWindow` produced by `sm_is_chromium_popup` + `sm_is_dialog` in
+/// `pkg/spaceman/macos/mac/observe.m` (verified directly in
+/// `pkg/spaceman/macos/native_tests.blood`, since `spaceman.runtime` stays free of `macos` deps).
+priv fn ReportedWindowSuite.chromium_window(
+    bundle_id: str,
+    id: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    title_ui: ReportedWindowSuite.TitleUi,
+    move title: Option<str>,
+    move document: Option<str>,
+) -> spaceman.ObservedWindow {
+    let is_chromium = bundle_id == REPORTED_CHROME || bundle_id == REPORTED_BRAVE
+    let is_devtools = match document {
+        .Some(url) => url.starts_with("devtools://")
+        .None => false
+    }
+    let dialog = is_chromium && title_ui is .Present && !is_devtools
+    spaceman.ObservedWindow {
+        id
+        frame
+        resizable: !dialog
+        title: move title
+        document: move document
+    }
+}
+
+test "reported: bitwarden_extension_popup_floats_by_default_leaving_main_browser_tiled" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let popup_win = test_window(11)
+        let main_initial = test_frame(40)
+        let popup_frame = test_rect(420, 120, 480, 570)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+
+        // Step 1: One normal Chrome window tiled alone on Workspace 1.
+        let main_obs = ReportedWindowSuite.chromium_window(
+            REPORTED_CHROME,
+            main_win,
+            main_initial,
+            .Absent,
+            .Some("Login \u{2014} Example - Google Chrome"),
+            .Some("https://example.com/login"),
+        )
+        assert main_obs.resizable
+        fake_update_state { mut s =>
+            s.frames.insert(main_win, main_initial)
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.running_apps = .Some(ReportedWindowSuite.running_one(main_win.app))
+            s.observation = .Some(ReportedWindowSuite.single_app_windows(
+                REPORTED_CHROME,
+                main_win.app,
+                .Some(main_win),
+                [main_obs.clone()],
+            ))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        let full_screen = test_outputs().main().frame
+        assert runtime.workspaces.workspace_of(main_win) == .Some(ws1)
+        assert test_frame_of(main_win) == full_screen
+
+        // Step 2: Bitwarden triggers its 480x570 extension popup window in Chrome.
+        let main_tiled_obs = ReportedWindowSuite.chromium_window(
+            REPORTED_CHROME,
+            main_win,
+            full_screen,
+            .Absent,
+            .Some("Login \u{2014} Example - Google Chrome"),
+            .Some("https://example.com/login"),
+        )
+        let popup_obs = ReportedWindowSuite.chromium_window(
+            REPORTED_CHROME,
+            popup_win,
+            popup_frame,
+            .Present,
+            .Some(REPORTED_BITWARDEN_TITLE.clone()),
+            .Some(REPORTED_BITWARDEN_DOCUMENT.clone()),
+        )
+        assert !popup_obs.resizable
+        let snapshot = ReportedWindowSuite.single_app_windows(
+            REPORTED_CHROME,
+            main_win.app,
+            .Some(popup_win),
+            [main_tiled_obs.clone(), popup_obs.clone()],
+        )
+        let _ = Backend.TestControl.take_calls()
+        fake_update_state { mut s =>
+            s.frames.insert(popup_win, popup_frame)
+            s.focused = .Some(popup_win)
+            s.observation = .Some(snapshot.clone())
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Main Chrome window remains tiled at full display size; popup floats untouched at 480x570.
+        assert runtime.workspaces.workspace_of(main_win) == .Some(ws1)
+        assert runtime.workspaces.floating_workspace_of(main_win) == .None
+        assert test_frame_of(main_win) == full_screen
+        assert runtime.workspaces.workspace_of(popup_win) == .None
+        assert runtime.workspaces.floating_workspace_of(popup_win) == .Some(ws1)
+        assert test_frame_of(popup_win) == popup_frame
+        assert !ReportedWindowSuite.has_apply_for(popup_win)
+
+        // Step 3: Switching workspaces parks and restores both windows cleanly, keeping popup size.
+        let _ = ReportedWindowSuite.switch_to(mut runtime, ws2, test_outputs())
+        assert park_table_contains(runtime.parked, main_win)
+        assert park_table_contains(runtime.parked, popup_win)
+
+        // Privacy check: neither title nor `chrome-extension://` document leaks into debug,
+        // serialized observations, workspace state, or parked-window recovery metadata.
+        let artifacts: Vec<str> = [
+            "$popup_obs",
+            "$snapshot",
+            popup_obs.to_json_str(),
+            snapshot.to_json_str(),
+        ]
+        if Backend.TestControl.persisted_workspace_state() is .Some(ws_state) {
+            artifacts.push(ws_state.to_json_str())
+        }
+        let persisted = Backend.TestControl.persisted_parked()
+        let persisted_entries: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+        persisted.for_each { window, rect =>
+            persisted_entries.push((window, rect))
+        }
+        for (window, rect) in persisted_entries {
+            let id_writer = std.json.Writer.new()
+            window.write_json(mut id_writer)
+            artifacts.push(id_writer.finish())
+            let rect_writer = std.json.Writer.new()
+            rect.write_json(mut rect_writer)
+            artifacts.push(rect_writer.finish())
+        }
+        artifacts.push("$persisted_entries")
+        for artifact in artifacts {
+            assert !std.text.contains(artifact, "Bitwarden")
+            assert !std.text.contains(artifact, "nngceckbapebfimnlniiiahkandclblb")
+            assert !std.text.contains(artifact, "chrome-extension://")
+        }
+        let debug: Option<DebugSnapshot> = .Some(runtime_debug_state(mut runtime, test_outputs()))
+        test_assert_privacy("Bitwarden", debug)
+        test_assert_privacy("nngceckbapebfimnlniiiahkandclblb", debug)
+        test_assert_privacy("chrome-extension://", debug)
+
+        let _ = ReportedWindowSuite.switch_to(mut runtime, ws1, test_outputs())
+        assert !park_table_contains(runtime.parked, popup_win)
+        assert test_frame_of(popup_win) == popup_frame
+        assert test_frame_of(main_win) == full_screen
+
+        // Step 4: Popup closes ~8 seconds later; float retires cleanly with zero layout churn.
+        Backend.TestControl.advance(spaceman.duration_from_secs(8))
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(popup_win)
+            s.focused = .Some(main_win)
+            s.observation = .Some(ReportedWindowSuite.single_app_windows(
+                REPORTED_CHROME,
+                main_win.app,
+                .Some(main_win),
+                [main_tiled_obs.clone()],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(popup_win) == .None
+        assert test_frame_of(main_win) == full_screen
+    }
+}
+
+test "reported: normal_chrome_and_brave_windows_and_extension_tabs_still_tile_cleanly" {
+    provide { Backend.Memory } {
+        let bundles: Vec<str> = [REPORTED_CHROME.clone(), REPORTED_BRAVE.clone()]
+        for bundle_id in bundles {
+            Backend.TestControl.reset_state()
+            let first = test_window(20)
+            let second = test_window(21)
+            let devtools = test_window(22)
+
+            let obs_first = ReportedWindowSuite.chromium_window(
+                bundle_id,
+                first,
+                test_frame(40),
+                .Absent,
+                .Some("Docs"),
+                .Some("https://example.com/docs"),
+            )
+            let obs_second = ReportedWindowSuite.chromium_window(
+                bundle_id,
+                second,
+                test_frame(520),
+                .Absent,
+                .Some("Bitwarden Vault Tab"),
+                .Some(REPORTED_BITWARDEN_DOCUMENT.clone()),
+            )
+            let obs_devtools = ReportedWindowSuite.chromium_window(
+                bundle_id,
+                devtools,
+                test_frame(760),
+                .Present,
+                .Some("DevTools - example.com/docs"),
+                .Some("devtools://devtools/bundled/devtools_app.html"),
+            )
+            let snapshot = ReportedWindowSuite.single_app_windows(
+                bundle_id,
+                first.app,
+                .Some(devtools),
+                [move obs_first, move obs_second, move obs_devtools],
+            )
+            fake_update_state { mut s =>
+                s.frames.insert(first, test_frame(40))
+                s.frames.insert(second, test_frame(520))
+                s.frames.insert(devtools, test_frame(760))
+                s.focused = .Some(devtools)
+                s.frontmost = .Some(first.app)
+                s.observation = .Some(snapshot.clone())
+            }
+            let runtime = test_runtime()
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            for tiled_win in [first, second, devtools] {
+                assert runtime.workspaces.workspace_of(tiled_win) == .Some(spaceman.WorkspaceId.one())
+                assert runtime.workspaces.floating_workspace_of(tiled_win) == .None
+            }
+        }
+    }
+}
+
+test "reported: explicit_tile_rule_overrides_default_popup_float" {
+    provide { Backend.Memory } {
+        let main_win = test_window(30)
+        let popup_win = test_window(31)
+        let popup_frame = test_rect(420, 120, 480, 570)
+        let ws1 = spaceman.WorkspaceId.one()
+        let rules: Vec<str> = [
+            "version = 1\n[[rules]]\nbundle_id = 'com.google.Chrome'\ntitle_contains = 'Bitwarden'\naction = 'tile'\n",
+            "version = 1\n[[rules]]\nbundle_id = 'com.google.Chrome'\naction = 'tile'\n",
+        ]
+        for rule_toml in rules {
+            Backend.TestControl.reset_state()
+            let obs_main = ReportedWindowSuite.chromium_window(
+                REPORTED_CHROME,
+                main_win,
+                test_frame(40),
+                .Absent,
+                .Some("Main - Google Chrome"),
+                .Some("https://example.com"),
+            )
+            let obs_popup = ReportedWindowSuite.chromium_window(
+                REPORTED_CHROME,
+                popup_win,
+                popup_frame,
+                .Present,
+                .Some(REPORTED_BITWARDEN_TITLE.clone()),
+                .Some(REPORTED_BITWARDEN_DOCUMENT.clone()),
+            )
+            assert !obs_popup.resizable
+            let snapshot = ReportedWindowSuite.single_app_windows(
+                REPORTED_CHROME,
+                main_win.app,
+                .Some(popup_win),
+                [move obs_main, move obs_popup],
+            )
+            fake_update_state { mut s =>
+                s.frames.insert(main_win, test_frame(40))
+                s.frames.insert(popup_win, popup_frame)
+                s.focused = .Some(popup_win)
+                s.frontmost = .Some(popup_win.app)
+                s.observation = .Some(snapshot.clone())
+            }
+            let runtime = test_runtime_with_config(test_parse_config(rule_toml))
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of(main_win) == .Some(ws1)
+            assert runtime.workspaces.workspace_of(popup_win) == .Some(ws1)
+            assert runtime.workspaces.floating_workspace_of(popup_win) == .None
+            assert ReportedWindowSuite.has_apply_for(popup_win)
+
+            // Toggle Float still floats it by hand when requested.
+            let _ = ReportedWindowSuite.toggle_float_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.workspace_of(popup_win) == .None
+            assert runtime.workspaces.floating_workspace_of(popup_win) == .Some(ws1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/minimize_focused_tile_sibling.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "reported: minimizing_focused_tile_does_not_switch_to_parked_siblings_workspace" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let b1 = ReportedWindowSuite.app_window(2, 20)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(b1, test_frame(500))
+            s.frames.insert(a2, test_main_parked_frame(test_frame(50)))
+            s.server_frames.insert(a1, test_frame(50))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, test_frame(50))],
+                ),
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .None,
+                    [(b1, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(a2, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws1, b1)
+        test_bind(mut runtime, ws2, a2)
+
+        // Steady state on workspace 1 with A1 focused.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !is_workspace_visible(runtime, ws2, test_outputs())
+
+        // User minimizes A1; macOS immediately shifts app focus to parked sibling A2.
+        let a1_frame = test_frame_of(a1)
+        let b1_frame = test_frame_of(b1)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(a1)
+            let _ = s.ordered_out.insert(a1.window_id)
+            s.server_frames.insert(a1, a1_frame)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .None,
+                    [(b1, b1_frame)],
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        let main_frame = test_outputs().main().frame
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !is_workspace_visible(runtime, ws2, test_outputs())
+        assert runtime.workspaces.workspace_of(a1) == .None
+        assert runtime.workspaces.workspace_of(a2) == .Some(ws2)
+        assert park_table_contains(runtime.parked, a2)
+        assert test_frame_of(b1) == main_frame
+        assert test_focused() == .Some(b1)
+
+        // Next cycle settles focus on B1 and clears the departure guard.
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(b1.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .Some(b1),
+                    [(b1, main_frame)],
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+
+        // Later, an explicit activation of A2 still reveals workspace 2.
+        Backend.TestControl.set_focused(.Some(a2))
+        Backend.TestControl.set_frontmost(.Some(a2.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert !park_table_contains(runtime.parked, a2)
+    }
+}
+
+test "reported: minimizing_the_lone_tile_still_stays_on_its_workspace" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(a2, test_main_parked_frame(test_frame(50)))
+            s.server_frames.insert(a1, test_frame(50))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, test_frame(50))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(a2, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws2, a2)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+
+        // Minimize lone tile A1; macOS shifts focus to parked A2 on ws 2.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(a1)
+            let _ = s.ordered_out.insert(a1.window_id)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !is_workspace_visible(runtime, ws2, test_outputs())
+        assert runtime.workspaces.workspace_of(a1) == .None
+        assert park_table_contains(runtime.parked, a2)
+
+        // Subsequent cycle with A2 still guarded also stays on workspace 1.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert park_table_contains(runtime.parked, a2)
+    }
+}
+
+test "reported: closing_focused_tile_does_not_switch_to_parked_siblings_workspace" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let b1 = ReportedWindowSuite.app_window(2, 20)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(b1, test_frame(500))
+            s.frames.insert(a2, test_main_parked_frame(test_frame(50)))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, test_frame(50))],
+                ),
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .None,
+                    [(b1, test_frame(500))],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(a2, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws1, b1)
+        test_bind(mut runtime, ws2, a2)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+
+        // User closes A1; macOS shifts app focus to parked sibling A2.
+        let b1_frame = test_frame_of(b1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .None,
+                    [(b1, b1_frame)],
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert !is_workspace_visible(runtime, ws2, test_outputs())
+        assert runtime.workspaces.workspace_of(a1) == .None
+        assert runtime.workspaces.workspace_of(a2) == .Some(ws2)
+        assert park_table_contains(runtime.parked, a2)
+        assert test_focused() == .Some(b1)
+
+        // An explicit later activation of A2 still reveals workspace 2.
+        Backend.TestControl.set_focused(.Some(b1))
+        Backend.TestControl.set_frontmost(.Some(b1.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+
+        Backend.TestControl.set_focused(.Some(a2))
+        Backend.TestControl.set_frontmost(.Some(a2.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/reproduce_resize_reveals_sibling_minimum.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.resize_displays() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "center"
+            name: "center"
+            frame: ReportedWindowSuite.center_rect()
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "left"
+            frame: ReportedWindowSuite.left_portrait_rect()
+            is_main: false
+        },
+        DisplayOutput {
+            id: "right"
+            name: "right"
+            frame: ReportedWindowSuite.right_portrait_rect()
+            is_main: false
+        },
+    ])
+}
+
+priv fn ReportedWindowSuite.resize_command(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    ReportedWindowSuite.run_action(mut runtime, move action, ReportedWindowSuite.resize_displays())
+}
+
+priv fn ReportedWindowSuite.new_resize_rig(
+    layout: str,
+    gap: i32,
+    side: u8,
+    count: u32,
+    third_minimum: i32,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let output = if side == 6 {
+        ReportedWindowSuite.left_portrait_rect()
+    } else if side == 9 {
+        ReportedWindowSuite.right_portrait_rect()
+    } else {
+        ReportedWindowSuite.center_rect()
+    }
+    let initial = test_rect(output.x + 100, output.y + 100, 800, 400)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for i in 1u32..(count + 1) {
+        windows.push((test_window(i), initial))
+    }
+    let obs = test_observation_for_windows("com.example.Test", test_window(1), windows.view_of())
+    fake_update_state { mut s =>
+        for (window, rect) in windows {
+            s.frames.insert(window, rect)
+            if window.window_id == 3 && third_minimum > 0 {
+                s.minimum_widths.insert(window, third_minimum)
+            }
+        }
+        s.focused = .Some(test_window(1))
+        s.observation = .Some(obs.clone())
+    }
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = '$layout'\n[settings.gaps]\ninner = $gap\n[[workspaces]]\nworkspace = 6\nmonitor = 'left'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    assert ReportedWindowSuite.resize_command(mut runtime, .Retile).failed == 0
+    for i in 1u32..(count + 1) {
+        assert runtime.workspaces.workspace_of(test_window(i)) == .Some(test_ws(side))
+    }
+    runtime
+}
+
+priv fn ReportedWindowSuite.three_frames() -> Vec<spaceman.Rect> needs { Backend.TestControl } {
+    [
+        test_frame_of(test_window(1)),
+        test_frame_of(test_window(2)),
+        test_frame_of(test_window(3)),
+    ]
+}
+
+priv fn ReportedWindowSuite.widths_of(frames: [spaceman.Rect]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for rect in frames {
+        out.push(rect.width)
+    }
+    out
+}
+
+priv fn ReportedWindowSuite.run_relative_grow(
+    learn: ReportedWindowSuite.LearnMode,
+) -> Vec<spaceman.Rect> needs { Backend, Backend.TestControl } {
+    let runtime = ReportedWindowSuite.new_resize_rig("columns", 0, 9, 3, 460)
+    let even: Vec<i32> = [480, 480, 480]
+    let start_frames = ReportedWindowSuite.three_frames()
+    assert ReportedWindowSuite.widths_of(start_frames.view_of()) == even
+    match learn {
+        .Known => {
+            Backend.TestControl.set_focused(.Some(test_window(3)))
+            let _ = ReportedWindowSuite.resize_command(
+                mut runtime,
+                .ResizeTo { axis: .Horizontal, points: 370 },
+            )
+            let _ = ReportedWindowSuite.resize_command(mut runtime, .Balance)
+            let balanced = ReportedWindowSuite.three_frames()
+            assert ReportedWindowSuite.widths_of(balanced.view_of()) == even
+            assert !runtime.minimum_sizes.is_empty()
+        }
+        .Fresh => {
+            assert runtime.minimum_sizes.is_empty()
+        }
+    }
+    Backend.TestControl.set_focused(.Some(test_window(2)))
+    let status = ReportedWindowSuite.resize_command(mut runtime, .Resize { direction: .Grow })
+    assert status.failed == 0
+    ReportedWindowSuite.three_frames()
+}
+
+test "reported: an_absolute_resize_lands_when_a_sibling_first_reveals_its_minimum" {
+    provide { Backend.Memory } {
+        let runtime = ReportedWindowSuite.new_resize_rig("columns", 7, 9, 3, 460)
+        let before = ReportedWindowSuite.three_frames()
+        // The last window has never had to refuse its width, so its minimum is still unknown.
+        assert before[2].width >= 460
+        assert runtime.minimum_sizes.is_empty()
+
+        let status = ReportedWindowSuite.resize_command(
+            mut runtime,
+            .ResizeTo { axis: .Horizontal, points: 700 },
+        )
+
+        assert status.failed == 0
+        let after = ReportedWindowSuite.three_frames()
+        let expected: Vec<i32> = [700, 266, 460]
+        assert ReportedWindowSuite.widths_of(after.view_of()) == expected
+    }
+}
+
+test "reported: a_relative_grow_keeps_the_other_seam_when_a_sibling_first_reveals_its_minimum" {
+    provide { Backend.Memory } {
+        let known = ReportedWindowSuite.run_relative_grow(.Known)
+        let first = ReportedWindowSuite.run_relative_grow(.Fresh)
+        let expected_widths: Vec<i32> = [480, 500, 460]
+        let right = ReportedWindowSuite.right_portrait_rect()
+        assert ReportedWindowSuite.widths_of(known.view_of()) == expected_widths
+        assert first == known
+        assert first[1].x == 3040
+        assert first[2].x + first[2].width == right.x + right.width
+    }
+}
+
+test "reported: exact_spacing_stays_zero_through_minimum_refit_passes" {
+    provide { Backend.Memory } {
+        provide { ReportedToleranceLog.Memory } {
+            provide { Backend.RecordTolerance } {
+                let right = ReportedWindowSuite.right_portrait_rect()
+                let initial = test_rect(right.x + 100, right.y + 100, 800, 400)
+                let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+                    (test_window(1), initial),
+                    (test_window(2), initial),
+                    (test_window(3), initial),
+                ]
+                let obs = test_observation_for_windows(
+                    "com.example.Test",
+                    test_window(1),
+                    windows.view_of(),
+                )
+                fake_update_state { mut s =>
+                    for (window, rect) in windows {
+                        s.frames.insert(window, rect)
+                    }
+                    s.minimum_widths.insert(test_window(3), 460)
+                    s.focused = .Some(test_window(1))
+                    s.observation = .Some(obs.clone())
+                }
+                let config = test_parse_config(
+                    "version = 1\n[settings]\nlayout = 'columns'\n[settings.gaps]\ninner = 7\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+                )
+                let runtime = test_runtime_with_config(move config)
+                assert ReportedWindowSuite.resize_command(mut runtime, .Retile).failed == 0
+                ReportedToleranceLog.clear()
+
+                let status = ReportedWindowSuite.resize_command(
+                    mut runtime,
+                    .ResizeTo { axis: .Horizontal, points: 700 },
+                )
+                assert status.failed == 0
+                let tolerances = ReportedToleranceLog.snapshot()
+                // Both the initial apply and every minimum-refit pass keep frame_tolerance == 0.
+                assert tolerances.len() >= 2
+                for tolerance in tolerances {
+                    assert tolerance == 0
+                }
+                assert !runtime.exact_spacing_workspaces.contains(test_ws(9))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/app_moves_tile_once.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "reported: a_one_shot_app_move_after_a_write_is_written_back" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        let initial: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (left, test_frame(50)),
+            (right, test_frame(450)),
+        ]
+        let obs = test_observation_for_windows("com.example.AppKit", left, initial.view_of())
+        fake_update_state { mut s =>
+            s.frames.insert(left, test_frame(50))
+            s.frames.insert(right, test_frame(450))
+            s.observation = .Some(obs.clone())
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let target = test_frame_of(left)
+        let neighbor = test_frame_of(right)
+        assert runtime.frame_state[ws].applied.contains(left)
+        let writes = fake_inspect_state { s => s.observed_apply_count }
+
+        // Within the bounce window the app places the window itself, once: moved and larger, over
+        // its neighbor.
+        let displaced = test_rect(
+            target.x + 48,
+            target.y + 60,
+            target.width + 40,
+            target.height - 120,
+        )
+        Backend.TestControl.set_frame(left, displaced)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        let after_writes = fake_inspect_state { s => s.observed_apply_count }
+        assert after_writes == writes + 1
+        assert test_frame_of(left) == target
+        assert test_frame_of(right) == neighbor
+        assert !runtime.frame_state[ws].constrained.contains(left)
+
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(left) == target
+        assert !runtime.frame_state[ws].constrained.contains(left)
+    }
+}
+
+test "reported: an_app_that_keeps_moving_its_tile_settles_at_the_attempt_limit" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        let initial: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (left, test_frame(50)),
+            (right, test_frame(450)),
+        ]
+        let obs = test_observation_for_windows("com.example.AppKit", left, initial.view_of())
+        fake_update_state { mut s =>
+            s.frames.insert(left, test_frame(50))
+            s.frames.insert(right, test_frame(450))
+            s.observation = .Some(obs.clone())
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let target = test_frame_of(left)
+        let first = fake_inspect_state { s => s.observed_apply_count }
+        let displaced = test_rect(target.x + 48, target.y + 60, target.width + 40, target.height)
+        for _ in 0..8 {
+            Backend.TestControl.set_frame(left, displaced)
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+        }
+        let limit = APPLY_ATTEMPT_LIMIT.to_u64()
+        let total = fake_inspect_state { s => s.observed_apply_count }
+        assert total - first < limit
+        assert runtime.frame_state[ws].constrained.contains(left)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/close_all_frontmost.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "reported: frontmost_app_whose_windows_all_closed_does_not_pull_a_switch" {
+    provide { Backend.Memory } {
+        // The parked slot is not yet retired, but the window server no longer lists it, so there
+        // is nothing on workspace 2 to follow.
+        let closed = test_window(20)
+        let ws2 = test_ws(2)
+        fake_update_state { mut s =>
+            s.frontmost = .Some(closed.app)
+            s.observation = .Some(ReportedWindowSuite.empty_observation())
+        }
+        let runtime = test_runtime_with_parked([(closed, test_frame(50))])
+        test_bind(mut runtime, ws2, closed)
+
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        let expected_active: Vec<spaceman.WorkspaceId> = [
+            spaceman.WorkspaceId.one(),
+            spaceman.WorkspaceId.six(),
+        ]
+        assert status.active == expected_active
+        assert runtime.workspaces.workspace_of_any(closed) == .Some(ws2)
+    }
+}
+
+test "reported: unresolved_slot_with_no_live_candidates_does_not_pull_a_switch" {
+    let gone_original = test_window(20)
+    let gone_candidate = test_window(21)
+    let workspaces = spaceman.Workspaces.default()
+    let ws2 = test_ws(2)
+    workspaces.with_engine(ws2) { engine =>
+        engine.insert_slot(spaceman.Slot {
+            id: spaceman.SlotId.new(1)
+            binding: .Unresolved {
+                previous: gone_original
+                candidates: [gone_candidate]
+                since: 1
+            }
+        })
+    }
+
+    assert workspaces.workspace_for_live_app(gone_original.app, { _ => false }) == .None
+    assert workspaces.workspace_for_live_app(
+        gone_original.app,
+        { window => window == gone_candidate },
+    ) == .Some(ws2)
+}
+
+// ---------------------------------------------------------------------------
+// reported/route_all_capped_reopen.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.three_portrait_landscape_displays() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main"
+            name: "Main"
+            frame: ReportedWindowSuite.center_rect()
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "Left"
+            frame: ReportedWindowSuite.left_portrait_rect()
+            is_main: false
+        },
+        DisplayOutput {
+            id: "right"
+            name: "Right"
+            frame: ReportedWindowSuite.right_portrait_rect()
+            is_main: false
+        },
+    ])
+}
+
+priv fn ReportedWindowSuite.capped_tile_on_eight(
+    inactive_tab: Option<spaceman.PhysicalWindowId>,
+) -> (
+    WorkspaceRuntime,
+    DisplayOutputs,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.Rect,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let displays = ReportedWindowSuite.three_portrait_landscape_displays()
+    let ws5 = test_ws(5)
+    let ws8 = test_ws(8)
+    let a1 = ReportedWindowSuite.app_window(1, 10)
+    let b1 = ReportedWindowSuite.app_window(2, 20)
+    let left_spawn = test_rect(-1200, -400, 600, 450)
+    let b_initial = test_rect(2600, -400, 720, 2530)
+    let capped_right = test_rect(3280, -539, 600, 450)
+
+    fake_update_state { mut s =>
+        s.tracks_all_window_ids = true
+        s.frames.insert(a1, left_spawn)
+        s.frames.insert(b1, b_initial)
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.observation = .Some(ReportedWindowSuite.observation([
+            ReportedWindowSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, left_spawn)],
+            ),
+            ReportedWindowSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, b_initial)],
+            ),
+        ]))
+        if inactive_tab is .Some(tab) {
+            s.server_frames.insert(tab, capped_right)
+            let _ = s.ordered_out.insert(tab.window_id)
+        }
+    }
+
+    let runtime =
+        test_runtime_with_config(test_parse_config(REPORTED_ROUTE_ALL_RULE))
+    runtime.workspaces.show_on("left", ws5)
+    runtime.workspaces.show_on("right", ws8)
+    let _ = test_cycle_ok(mut runtime, displays.clone())
+    assert runtime.workspaces.workspace_of(a1) == .Some(ws5)
+    assert runtime.workspaces.workspace_of(b1) == .Some(ws8)
+
+    // Focus A1 and move to workspace 8; AppA caps A1's size to 600 x 450.
+    Backend.TestControl.set_focused(.Some(a1))
+    Backend.TestControl.set_frontmost(.Some(a1.app))
+    let _ = ReportedWindowSuite.move_focused_ok(mut runtime, ws8, displays.clone())
+    Backend.TestControl.set_frame(a1, capped_right)
+    let b1_half = test_frame_of(b1)
+    assert b1_half == test_rect(2560, -539, 720, 2530)
+    Backend.TestControl.set_observation(.Some(ReportedWindowSuite.observation([
+        ReportedWindowSuite.app_observation(
+            "com.example.AppA",
+            a1.app,
+            .Some(a1),
+            [(a1, capped_right)],
+        ),
+        ReportedWindowSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_half)]),
+    ])))
+    let _ = test_cycle_ok(mut runtime, displays.clone())
+    assert runtime.workspaces.workspace_of(a1) == .Some(ws8)
+
+    (move runtime, move displays, a1, b1, capped_right)
+}
+
+test "reported: reopened_standalone_window_at_capped_tile_frame_follows_route_all_rule" {
+    provide { Backend.Memory } {
+        let ws5 = test_ws(5)
+        let ws8 = test_ws(8)
+        let full_right = ReportedWindowSuite.right_portrait_rect()
+
+        for old_surface_lingers in [false, true] {
+            let (runtime, displays, a1, b1, capped_right) =
+                ReportedWindowSuite.capped_tile_on_eight(.None)
+            let a2 = ReportedWindowSuite.app_window(1, 11)
+            let b1_half = test_frame_of(b1)
+
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(a1)
+                if old_surface_lingers {
+                    s.server_frames.insert(a1, capped_right)
+                    let _ = s.ordered_out.insert(a1.window_id)
+                }
+                s.frames.insert(a2, capped_right)
+                s.focused = .Some(a2)
+                s.frontmost = .Some(a2.app)
+                s.observation = .Some(ReportedWindowSuite.observation([
+                    ReportedWindowSuite.app_observation(
+                        "com.example.AppA",
+                        a2.app,
+                        .Some(a2),
+                        [(a2, capped_right)],
+                    ),
+                    ReportedWindowSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .None,
+                        [(b1, b1_half)],
+                    ),
+                ]))
+            }
+
+            let status = test_cycle_ok(mut runtime, move displays)
+            assert status.close_recheck.is_none()
+            assert runtime.workspaces.workspace_of(a1) == .None
+            assert runtime.workspaces.workspace_of(a2) == .Some(ws5)
+            assert runtime.workspaces.workspace_of(b1) == .Some(ws8)
+            assert test_frame_of(b1) == full_right
+        }
+    }
+}
+
+test "reported: real_native_tabs_at_capped_tile_frame_still_keep_their_slot_under_route_all" {
+    provide { Backend.Memory } {
+        let ws8 = test_ws(8)
+
+        // 1. Pre-existing inactive tab A2: both tab switch (A1 ordered out) and selected-tab close
+        //    (A1 destroyed, A2 sole survivor with 1 tab left).
+        for selected_tab_closed in [false, true] {
+            let a2 = ReportedWindowSuite.app_window(1, 11)
+            let (runtime, displays, a1, b1, capped_right) =
+                ReportedWindowSuite.capped_tile_on_eight(.Some(a2))
+            let slot = runtime.workspaces.engine(ws8).slot_for_window(a1)
+            let b1_half = test_frame_of(b1)
+
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(a1)
+                if !selected_tab_closed {
+                    s.server_frames.insert(a1, capped_right)
+                    let _ = s.ordered_out.insert(a1.window_id)
+                }
+                let _ = s.ordered_out.remove(a2.window_id)
+                s.frames.insert(a2, capped_right)
+                s.focused = .Some(a2)
+                s.observation = .Some(ReportedWindowSuite.observation([
+                    ReportedWindowSuite.app_observation(
+                        "com.example.AppA",
+                        a2.app,
+                        .Some(a2),
+                        [(a2, capped_right)],
+                    ),
+                    ReportedWindowSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .None,
+                        [(b1, b1_half)],
+                    ),
+                ]))
+            }
+
+            let _ = test_cycle_ok(mut runtime, move displays)
+            assert runtime.workspaces.workspace_of(a2) == .Some(ws8)
+            assert runtime.workspaces.engine(ws8).slot_for_window(a2) == slot
+            assert test_frame_of(b1).width == 720
+        }
+
+        // 2. New Tab on single-tab A1: A2 is a brand-new window ID, and the key window now holds
+        //    multiple native tabs.
+        let (runtime, displays, a1, b1, capped_right) =
+            ReportedWindowSuite.capped_tile_on_eight(.None)
+        let slot = runtime.workspaces.engine(ws8).slot_for_window(a1)
+        let b1_half = test_frame_of(b1)
+        let a2_new_tab = ReportedWindowSuite.app_window(1, 12)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            s.server_frames.insert(a1, capped_right)
+            let _ = s.ordered_out.insert(a1.window_id)
+            s.frames.insert(a2_new_tab, capped_right)
+            let _ = s.multi_tab_windows.insert(a2_new_tab)
+            s.focused = .Some(a2_new_tab)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppA",
+                    a2_new_tab.app,
+                    .Some(a2_new_tab),
+                    [(a2_new_tab, capped_right)],
+                ),
+                ReportedWindowSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .None,
+                    [(b1, b1_half)],
+                ),
+            ]))
+        }
+
+        let _ = test_cycle_ok(mut runtime, move displays)
+        assert runtime.workspaces.workspace_of(a2_new_tab) == .Some(ws8)
+        assert runtime.workspaces.engine(ws8).slot_for_window(a2_new_tab) == slot
+        assert test_frame_of(b1).width == 720
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/route_menu_strip.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.menu_strip_display() -> DisplayOutputs {
+    ReportedWindowSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 30, 1000, 770)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(1000, 0, 1000, 800)
+                is_main: false
+            },
+        ],
+        [test_rect(0, 0, 1000, 800), test_rect(1000, 0, 1000, 800)],
+    )
+}
+
+test "reported: route_rule_owns_a_new_window_centered_in_the_menu_strip" {
+    provide { Backend.Memory } {
+        let target = test_ws(2)
+        // Centers 8 points above and below the usable top.
+        let ys: Vec<i32> = [-10, 6]
+        for y in ys {
+            Backend.TestControl.reset_state()
+            let created = test_window(10)
+            let rect = test_rect(200, y, 420, 64)
+            let outputs = ReportedWindowSuite.menu_strip_display()
+            assert outputs.screens()[0].contains_center(rect)
+            fake_update_state { mut s =>
+                s.observation = .Some(test_observation(created, rect))
+                s.frames.insert(created, rect)
+            }
+            let runtime = test_runtime_with_config(
+                test_parse_config(REPORTED_MENU_STRIP_RULE),
+            )
+
+            let _ = test_cycle_ok(mut runtime, move outputs)
+
+            assert runtime.workspaces.workspace_of(created) == .Some(target)
+            assert park_table_contains(runtime.parked, created)
+            assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().is_empty()
+        }
+    }
+}
+
+test "reported: route_rule_owns_a_new_window_centered_in_the_topmost_menu_strip" {
+    provide { Backend.Memory } {
+        let outputs = ReportedWindowSuite.outputs_with_bounds(
+            [
+                DisplayOutput {
+                    id: "main-id"
+                    name: "Main"
+                    frame: ReportedWindowSuite.center_rect()
+                    is_main: true
+                },
+                DisplayOutput {
+                    id: "left-id"
+                    name: "Left"
+                    frame: ReportedWindowSuite.left_portrait_rect()
+                    is_main: false
+                },
+                DisplayOutput {
+                    id: "right-id"
+                    name: "Right"
+                    frame: ReportedWindowSuite.right_portrait_rect()
+                    is_main: false
+                },
+            ],
+            [
+                test_rect(0, 0, 2560, 1440),
+                test_rect(-1440, -613, 1440, 2560),
+                test_rect(2560, -569, 1440, 2560),
+            ],
+        )
+        let target = test_ws(9)
+        let config_source =
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 5\nmonitor = 'left-id'\n[[workspaces]]\nworkspace = 8\nmonitor = 'right-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right-id'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 9"
+        // Centers 8 points above and below the left portrait's usable top.
+        let ys: Vec<i32> = [-623, -607]
+        for y in ys {
+            Backend.TestControl.reset_state()
+            let created = test_window(10)
+            let rect = test_rect(-930, y, 420, 64)
+            fake_update_state { mut s =>
+                s.observation = .Some(test_observation(created, rect))
+                s.frames.insert(created, rect)
+            }
+            let runtime = test_runtime_with_config(test_parse_config(config_source))
+
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+            assert runtime.workspaces.workspace_of(created) == .Some(target)
+            assert park_table_contains(runtime.parked, created)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/verify_resize_previews.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+priv fn ReportedWindowSuite.resize_pair(
+    minimum: i32,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let a = test_window(10)
+    let b = test_window(20)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a, test_rect(0, 0, 500, 800)),
+        (b, test_rect(500, 0, 500, 800)),
+    ]
+    let obs = test_observation_for_windows("com.example.Tiles", a, frames.view_of())
+    fake_update_state { mut s =>
+        for (window, rect) in frames {
+            s.frames.insert(window, rect)
+        }
+        if minimum > 0 {
+            s.minimum_widths.insert(a, minimum)
+            s.minimum_widths.insert(b, minimum)
+        }
+        s.focused = .Some(a)
+        s.observation = .Some(obs.clone())
+    }
+    let runtime = test_runtime()
+    let ws1 = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, ws1, a)
+    test_bind(mut runtime, ws1, b)
+    for _ in 0..2 {
+        let _ = layout_workspace(mut runtime, ws1, test_single_output().main().frame)
+    }
+    let _ = ReportedWindowSuite.run_action(mut runtime, .Retile, test_single_output())
+    runtime
+}
+
+priv fn ReportedWindowSuite.resize_pause(
+    preview_mode: ReportedWindowSuite.PreviewMode,
+    release_mode: ReportedWindowSuite.ReleaseMode,
+) -> (i32, bool) needs { Backend, Backend.TestControl } {
+    let runtime = ReportedWindowSuite.resize_pair(0)
+    let a = test_window(10)
+    let b = test_window(20)
+    let start = test_frame_of(a)
+    let saved_state = runtime.persisted_workspace_state.clone()
+    let tracker = gesture_tracker_default()
+    let start_point: (i32, i32) = (499, 350)
+    let end_point: (i32, i32) = (619, 350)
+    gesture_tracker_begin_at(mut tracker, [(a, start)], .Some(start_point))
+    Backend.TestControl.set_mouse_down(.On)
+    let current = test_rect(start.x, start.y, 620, start.height)
+    Backend.TestControl.set_frame(a, current)
+    if preview_mode is .Preview {
+        let .Some(gesture) = gesture_tracker_preview(
+            mut tracker,
+            { _ => .Some(current) },
+            .Some(end_point),
+        ) else {
+            assert false
+            return (0, false)
+        }
+        let _ = ReportedWindowSuite.run_command(
+            mut runtime,
+            .Gesture { gesture, phase: .Preview, outputs: test_single_output() },
+            test_single_output(),
+        )
+        assert test_frame_of(b).x == 620
+    }
+    let was_saved_at_preview = runtime.persisted_workspace_state != saved_state
+    assert !was_saved_at_preview
+    match release_mode {
+        .Release => {
+            Backend.TestControl.set_mouse_down(.Off)
+            let .Some(gesture) = gesture_tracker_finish(
+                mut tracker,
+                { _ => .Some(current) },
+                .Some(end_point),
+            ) else {
+                assert false
+                return (0, false)
+            }
+            let _ = ReportedWindowSuite.run_command(
+                mut runtime,
+                .Gesture { gesture, phase: .Commit, outputs: test_single_output() },
+                test_single_output(),
+            )
+        }
+        .Hold => {
+            gesture_tracker_clear(mut tracker)
+        }
+    }
+    match runtime.execute(.RestoreAll { outputs: .Some(test_single_output()) }) {
+        .Some(.Restored { failed }) => assert failed == 0
+        _ => assert false
+    }
+    Backend.TestControl.set_mouse_down(.Off)
+    let _ = ReportedWindowSuite.run_action(mut runtime, .Retile, test_single_output())
+    (
+        test_frame_of(b).x,
+        runtime.persisted_workspace_state != saved_state,
+    )
+}
+
+test "reported: verify_resize_previews_pause_discards_unreleased_resize" {
+    provide { Backend.Memory } {
+        let no_preview = ReportedWindowSuite.resize_pause(.Skip, .Hold)
+        let release = ReportedWindowSuite.resize_pause(.Preview, .Release)
+        let paused = ReportedWindowSuite.resize_pause(.Preview, .Hold)
+        let expected_kept: (i32, bool) = (500, false)
+        let expected_released: (i32, bool) = (620, true)
+        assert no_preview == expected_kept
+        assert release == expected_released
+        assert paused == expected_kept
+    }
+}
+
+priv fn ReportedWindowSuite.resize_three(
+    final_width: i32,
+    preview_width: Option<i32>,
+) -> (Vec<i32>, Vec<i32>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let a = test_window(10)
+    let b = test_window(20)
+    let c = test_window(30)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a, test_rect(0, 0, 333, 800)),
+        (b, test_rect(333, 0, 334, 800)),
+        (c, test_rect(667, 0, 333, 800)),
+    ]
+    let obs = test_observation_for_windows("com.example.Tiles", a, frames.view_of())
+    fake_update_state { mut s =>
+        for (window, rect) in frames {
+            s.frames.insert(window, rect)
+        }
+        s.minimum_widths.insert(b, 300)
+        s.focused = .Some(a)
+        s.observation = .Some(obs.clone())
+    }
+    let runtime = test_runtime()
+    let ws1 = spaceman.WorkspaceId.one()
+    for (window, _) in frames {
+        test_bind(mut runtime, ws1, window)
+    }
+    let _ = ReportedWindowSuite.run_action(
+        mut runtime,
+        .Resize { direction: .Grow },
+        test_single_output(),
+    )
+    let .Some(b_min) = runtime.minimum_sizes.get_cloned(b) else {
+        assert false
+        return ([], [])
+    }
+    assert b_min.0 == 300
+    let _ = ReportedWindowSuite.run_action(mut runtime, .Balance, test_single_output())
+    assert test_frame_of(a).width == 334
+
+    let start = test_frame_of(a)
+    let tracker = gesture_tracker_default()
+    let start_point: (i32, i32) = (333, 350)
+    gesture_tracker_begin_at(mut tracker, [(a, start)], .Some(start_point))
+    if preview_width is .Some(width) {
+        let base = test_frame_of(a)
+        let preview = test_rect(base.x, base.y, width, base.height)
+        let preview_point: (i32, i32) = (width - 1, 350)
+        Backend.TestControl.set_mouse_down(.On)
+        Backend.TestControl.set_frame(a, preview)
+        let .Some(gesture) = gesture_tracker_preview(
+            mut tracker,
+            { _ => .Some(preview) },
+            .Some(preview_point),
+        ) else {
+            assert false
+            return ([], [])
+        }
+        let _ = ReportedWindowSuite.run_command(
+            mut runtime,
+            .Gesture { gesture, phase: .Preview, outputs: test_single_output() },
+            test_single_output(),
+        )
+    }
+    let before_release = test_frame_of(a)
+    let current = test_rect(before_release.x, before_release.y, final_width, before_release.height)
+    let final_point: (i32, i32) = (final_width - 1, 350)
+    Backend.TestControl.set_mouse_down(.Off)
+    Backend.TestControl.set_frame(a, current)
+    let .Some(gesture) = gesture_tracker_finish(
+        mut tracker,
+        { _ => .Some(current) },
+        .Some(final_point),
+    ) else {
+        assert false
+        return ([], [])
+    }
+    let _ = ReportedWindowSuite.run_command(
+        mut runtime,
+        .Gesture { gesture, phase: .Commit, outputs: test_single_output() },
+        test_single_output(),
+    )
+    let _ = ReportedWindowSuite.run_action(mut runtime, .Retile, test_single_output())
+    let final_frames: Vec<i32> = [
+        test_frame_of(a).width,
+        test_frame_of(b).width,
+        test_frame_of(c).width,
+    ]
+    let main_frame = test_single_output().main().frame
+    let canvas = test_rect(main_frame.x, main_frame.y, 1400, main_frame.height)
+    let _ = layout_workspace(mut runtime, ws1, canvas)
+    let wider_frames: Vec<i32> = [
+        test_frame_of(a).width,
+        test_frame_of(b).width,
+        test_frame_of(c).width,
+    ]
+    (move final_frames, move wider_frames)
+}
+
+test "reported: verify_resize_previews_release_uses_starting_layout" {
+    provide { Backend.Memory } {
+        let direct = ReportedWindowSuite.resize_three(343, .None)
+        let path = ReportedWindowSuite.resize_three(343, .Some(490))
+        assert direct == path
+    }
+}

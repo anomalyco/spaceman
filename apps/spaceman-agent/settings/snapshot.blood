@@ -1,0 +1,404 @@
+/// Stamp-cached `config.toml` loading and live `SettingsWindow.Snapshot` assembly.
+namespace spaceman_agent
+
+priv struct SettingsReadout {
+    priv pane: spaceman.DeepLink.Pane
+    priv agent_snapshot: Option<spaceman.runtime.UiAgentSnapshot>
+    priv ui_error: Option<str>
+    priv recorder_state: spaceman.macos.SettingsWindow.RecorderState
+    priv recorder_seq: u32
+    priv recorder_command: Option<str>
+    priv recorder_message: Option<str>
+    priv build_version: str
+    priv update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel>
+    priv update_rejection: Option<str>
+    priv fallback_login: Option<std.Result<spaceman.runtime.LoginItemStatus, str>>
+    priv fallback_update: spaceman.runtime.UiUpdateStatus
+    priv fallback_automatic: bool
+    priv fallback_hud: bool
+}
+
+priv struct SettingsAgentFields {
+    priv accessibility: bool
+    priv automatic: bool
+    priv hud_enabled: bool
+    priv login_status: spaceman.runtime.UiLaunchAtLogin
+    priv update_status: spaceman.runtime.UiUpdateStatus
+    priv active_workspaces: Vec<spaceman.WorkspaceId>
+    priv agent_error: Option<str>
+    priv secure_input: Option<spaceman.UiSecureInput>
+    priv running_shortcuts: Option<spaceman.Shortcuts>
+    priv shortcut_workspaces: Option<Vec<spaceman.WorkspaceId>>
+}
+
+/// Extracts the updater-specific detail line from `agent_error` before `settings_banner` priority
+/// masking, matching oracle `agent/src/updates.rs`.
+priv fn settings_update_detail(
+    update_status: spaceman.runtime.UiUpdateStatus,
+    agent_error: Option<str>,
+    update_rejection: Option<str>,
+) -> Option<str> {
+    match update_status {
+        .Failed => {
+            if agent_error is .Some(text)
+                && std.text.starts_with(text, spaceman.runtime.UPDATE_FAILED_PREFIX)
+            {
+                return .Some(text.clone())
+            }
+            update_rejection.clone()
+        }
+        .NeedsReopen => {
+            if agent_error is .Some(text)
+                && std.text.starts_with(text, spaceman.runtime.UPDATE_REOPEN_PREFIX)
+            {
+                return .Some(text.clone())
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn read_settings_config_uncached(
+    config_path: str,
+) -> SettingsConfigRead needs { std.sys.Fs } {
+    match try spaceman.store.read_config_source_at(config_path) {
+        .Ok(.None) => SettingsConfigRead {
+            config: spaceman.config.Config.default()
+            rules: []
+            has_custom_shortcuts: false
+            revision: spaceman.config.MISSING_CONFIG_REVISION
+            parse_error: .None
+        }
+        .Ok(.Some(source)) => {
+            let revision = spaceman.config.source_revision(source)
+            match try spaceman.config.Config.parse_at(config_path, source) {
+                .Ok(config) => {
+                    let rules = match try spaceman.config.inspect_rules(source) {
+                        .Ok(entries) => entries
+                        .Err(_) => []
+                    }
+                    let has_custom_shortcuts = spaceman.config.has_custom_shortcuts(source)
+                    SettingsConfigRead {
+                        config
+                        rules
+                        has_custom_shortcuts
+                        revision
+                        parse_error: .None
+                    }
+                }
+                .Err(failure) => SettingsConfigRead {
+                    config: spaceman.config.Config.default()
+                    rules: []
+                    has_custom_shortcuts: false
+                    revision
+                    parse_error: .Some(failure.to_str())
+                }
+            }
+        }
+        .Err(failure) => SettingsConfigRead {
+            config: spaceman.config.Config.default()
+            rules: []
+            has_custom_shortcuts: false
+            revision: spaceman.config.MISSING_CONFIG_REVISION
+            parse_error: .Some(failure.to_str())
+        }
+    }
+}
+
+/// Returns the parsed `config.toml` and inspected rules, performing zero TOML parses when the
+/// `(file_id, modified, size)` stat stamp is unchanged.
+priv fn read_settings_config_cached(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    config_path: str,
+) -> SettingsConfigRead needs { std.sys.Fs } {
+    let stamp = settings_file_stamp(config_path)
+    let hit: Option<SettingsConfigRead> = state.with_mutex { s =>
+        let found: Option<SettingsConfigRead> = match s.settings.config_cache {
+            .Some(entry) if entry.stamp == stamp => .Some(entry.data.clone())
+            _ => .None
+        }
+        found
+    }
+    if move hit is .Some(cached) {
+        return cached
+    }
+    let fresh = read_settings_config_uncached(config_path)
+    let entry_slot: Option<SettingsConfigCache> = .Some(SettingsConfigCache {
+        stamp
+        data: fresh.clone()
+    })
+    state.with_mutex { mut s =>
+        s.settings.config_cache = entry_slot.take()
+    }
+    fresh
+}
+
+/// Evaluates whether Secure Input pauses the currently running shortcut table (falling back to the
+/// saved `config.toml` shortcuts when no rollback table is active), matching oracle
+/// `agent/src/panes/shortcuts.rs`.
+priv fn settings_effective_secure_input_pauses(
+    saved: spaceman.Shortcuts,
+    running: Option<spaceman.Shortcuts>,
+) -> bool {
+    match running {
+        .Some(previous) => settings_secure_input_pauses(previous)
+        .None => settings_secure_input_pauses(saved)
+    }
+}
+
+priv fn settings_project_rules(
+    move entries: Vec<spaceman.config.RuleEntry>,
+) -> (Vec<spaceman.macos.SettingsWindow.Rule>, Option<str>) {
+    let total = entries.len()
+    let max_rules = spaceman.macos.SETTINGS_WINDOW_MAX_RULES
+    let rules = Vec.with_capacity<spaceman.macos.SettingsWindow.Rule>(
+        std.num.min(total, max_rules),
+    )
+    let overflow_index_count: u64 = 0u64
+    for entry in move entries {
+        if entry.index > std.u32.MAX.to_u64() {
+            overflow_index_count = overflow_index_count + 1u64
+            continue
+        }
+        if rules.len() >= max_rules {
+            continue
+        }
+        rules.push(spaceman.macos.SettingsWindow.Rule {
+            index: entry.index.to_u32()
+            bundle_id: move entry.bundle_id
+            exact_title: move entry.exact_title
+            title_contains: move entry.title_contains
+            action: entry.action
+            every_window: entry.every_window
+        })
+    }
+    let note: Option<str> = if total > max_rules {
+        .Some("Showing the first ${rules.len()} of $total rules; edit the rest in config.toml")
+    } else if overflow_index_count > 0u64 {
+        let suffix = settings_plural_suffix(overflow_index_count)
+        .Some("$overflow_index_count rule$suffix omitted because the index exceeds the display limit")
+    } else {
+        .None
+    }
+    (move rules, note)
+}
+
+priv fn build_live_settings_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    activity_mode: ActivityReload,
+) -> spaceman.macos.SettingsWindow.Snapshot needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let now = monotonic_now()
+    let loaded = read_settings_config_cached(state, paths.config)
+    let SettingsConfigRead {
+        config,
+        rules: parsed_rules,
+        has_custom_shortcuts,
+        revision: rules_revision,
+        parse_error: config_error,
+    } = move loaded
+
+    let readout = state.with_mutex { s =>
+        SettingsReadout {
+            pane: s.settings.pane
+            agent_snapshot: s.settings.last_snapshot.clone()
+            ui_error: s.settings.ui_error.clone()
+            recorder_state: s.settings.recorder_state
+            recorder_seq: s.settings.recorder_seq
+            recorder_command: s.settings.recorder_command.clone()
+            recorder_message: s.settings.recorder_message.clone()
+            build_version: s.settings.build_version.clone()
+            update_channel: s.settings.update_channel
+            update_rejection: s.settings.update_rejection.clone()
+            fallback_login: s.last_login_status.clone()
+            fallback_update: s.update_status.clone()
+            fallback_automatic: s.status.automatic
+            fallback_hud: s.hud_enabled
+        }
+    }
+    let SettingsReadout {
+        pane,
+        agent_snapshot,
+        ui_error,
+        recorder_state,
+        recorder_seq,
+        recorder_command,
+        recorder_message,
+        build_version,
+        update_channel,
+        update_rejection,
+        fallback_login,
+        fallback_update,
+        fallback_automatic,
+        fallback_hud,
+    } = move readout
+
+    let outputs = refresh_settings_displays_if_due(state, now)
+    let has_builtin_display = match spaceman.macos.Platform.display_topology() {
+        .Some(topology) => topology.builtin > 0u64
+        .None => false
+    }
+    let reduce_motion = spaceman.macos.Host.motion_policy().is_reduced()
+    let permission_list_name = spaceman.macos.Platform.permission_list_name()
+
+    let agent_fields = match move agent_snapshot {
+        .Some(agent) => SettingsAgentFields {
+            accessibility: agent.accessibility
+            automatic: agent.automatic
+            hud_enabled: config.hud()
+            login_status: move agent.launch_at_login
+            update_status: move agent.update
+            active_workspaces: move agent.active_workspaces
+            agent_error: move agent.last_error
+            secure_input: move agent.secure_input
+            running_shortcuts: move agent.running_shortcuts
+            shortcut_workspaces: move agent.shortcut_workspaces
+        }
+        .None => {
+            let login: spaceman.runtime.UiLaunchAtLogin = match fallback_login {
+                .Some(result) => spaceman.runtime.UiLaunchAtLogin.from_result(result)
+                .None => .Off
+            }
+            SettingsAgentFields {
+                accessibility: spaceman.macos.Platform.accessibility_trusted()
+                automatic: fallback_automatic
+                hud_enabled: fallback_hud
+                login_status: move login
+                update_status: move fallback_update
+                active_workspaces: []
+                agent_error: .None
+                secure_input: .None
+                running_shortcuts: .None
+                shortcut_workspaces: .None
+            }
+        }
+    }
+    let SettingsAgentFields {
+        accessibility,
+        automatic,
+        hud_enabled,
+        login_status,
+        update_status,
+        active_workspaces,
+        agent_error,
+        secure_input,
+        running_shortcuts,
+        shortcut_workspaces,
+    } = move agent_fields
+
+    let default_floats = settings_build_default_floats(parsed_rules.view_of())
+    let (rules, rules_note) = settings_project_rules(move parsed_rules)
+    let effective_config_error: Option<str> = if config_error.is_some() {
+        config_error
+    } else {
+        rules_note
+    }
+    let update_detail = settings_update_detail(update_status, agent_error, update_rejection)
+    let banner = settings_banner(ui_error, effective_config_error, agent_error)
+
+    let shortcuts = config.shortcuts()
+    let config_named = config.named_workspaces()
+    let named_for_shortcuts = settings_running_named_workspaces(
+        config_named.view_of(),
+        active_workspaces.view_of(),
+        shortcut_workspaces,
+    )
+    let previous_shortcuts_running = running_shortcuts.is_some()
+    let running_modifier: Option<str> = match running_shortcuts {
+        .Some(previous) => .Some(previous.modifier.source())
+        .None => .None
+    }
+    let secure_input_label = settings_secure_input_label(secure_input)
+    let secure_input_pauses = secure_input_label.is_some()
+        && settings_effective_secure_input_pauses(shortcuts, running_shortcuts)
+
+    let pool_mode: spaceman.WorkspacePoolMode = if config.per_display_workspaces() {
+        .PerDisplay
+    } else {
+        .Shared
+    }
+    let choices = settings_build_display_choices(outputs, pool_mode)
+    let workspaces = settings_build_workspaces(
+        config,
+        choices.view_of(),
+        outputs,
+        active_workspaces.view_of(),
+        shortcuts,
+    )
+    let displays = Vec.with_capacity<spaceman.macos.SettingsWindow.Display>(choices.len())
+    for choice in move choices {
+        displays.push(move choice.display)
+    }
+
+    let shortcut_rows =
+        settings_build_shortcut_rows(shortcuts, running_shortcuts, named_for_shortcuts.view_of())
+    let labs = settings_build_labs(config.labs(), shortcuts.modifier)
+
+    let activity: Option<spaceman.macos.SettingsWindow.Activity> =
+        if pane is .Activity || activity_mode is .Force {
+            refresh_settings_activity(state, paths, now, activity_mode)
+        } else {
+            .None
+        }
+
+    spaceman.macos.SettingsWindow.Snapshot {
+        appearance: .System
+        reduce_motion
+        accessibility
+        automatic
+        has_builtin_display
+        pause_on_builtin_display: config.pause_on_builtin_display()
+        hud_enabled
+        per_display_workspaces: config.per_display_workspaces()
+        float_new_windows: config.float_new_windows()
+        trackpad_swipe: config.trackpad_swipe()
+        trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll()
+        shortcuts_defaults: shortcuts.defaults
+        has_custom_shortcuts
+        previous_shortcuts_running
+        option_click_keep_visible: shortcuts.option_click_keep_visible
+        has_custom_workspace_order: !config.workspace_order().is_empty()
+        preview_overlay: .None
+        version: build_version
+        config_path: paths.config.clone()
+        config_display_path: shorten_display_path(paths.config, paths.home_dir)
+        journal_display_path: shorten_display_path(paths.journal, paths.home_dir)
+        permission_list_name
+        banner
+        login_status
+        hud_style: config.hud_style()
+        hud_position: config.hud_position()
+        menu_bar_icon: config.menu_bar_icon()
+        mouse_follows_focus: config.mouse_follows_focus()
+        layout_mode: config.layout()
+        swipe_fingers: config.swipe_fingers()
+        swipe_threshold: config.trackpad_swipe_threshold()
+        update_status
+        update_channel
+        update_detail
+        spacing: config.spacing()
+        rules_revision
+        shortcut_modifier: shortcuts.modifier.source()
+        running_modifier
+        secure_input_label
+        secure_input_pauses
+        recorder_state
+        recorder_seq
+        recorder_command
+        recorder_message
+        active_workspaces
+        displays
+        workspaces
+        rules
+        default_floats
+        shortcuts: shortcut_rows
+        labs
+        activity
+    }
+}

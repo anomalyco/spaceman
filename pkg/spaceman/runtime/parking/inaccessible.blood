@@ -1,0 +1,113 @@
+/// Accessibility-gone confirmation against WindowServer and process liveness.
+namespace spaceman.runtime
+
+/// Whether an Accessibility "gone" for `window` is real: the window server no
+/// longer lists it, its process exited, or Accessibility has failed to find it
+/// for `INACCESSIBLE_GRACE_SECS` of continuous checks while a display is awake
+/// and the screen is unlocked. Time with every display asleep (#739) or on the
+/// lock screen never counts, and neither does a gap longer than the grace
+/// between two checks: background retiles pause while the displays sleep, so a
+/// grace started during a brief wake must not run out on the first check after
+/// the next one (#961). A parked window never times out: Accessibility cannot
+/// reach a window on another macOS desktop, and dropping its recovery frame
+/// would strand it off screen (#328), so only the window server or its process
+/// may retire it.
+priv fn confirm_gone(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend } {
+    confirm_gone_with(mut runtime, window, .None)
+}
+
+priv fn confirm_gone_with(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    if !Backend.is_process_running(window.app) {
+        let _ = runtime.inaccessible_since.remove(window)
+        let _ = runtime.inaccessible_checked.remove(window)
+        return true
+    }
+    let session_unavailable = Backend.displays_asleep() || Backend.screen_locked()
+    let server_unreadable = false
+    let missing_from_server = match server_frames {
+        .Some(frames) if !frames.is_empty() => !frames.contains(window.window_id)
+        // An empty map may stand in for an unreadable snapshot (as in `run_cycle`), so verify
+        // against the same live fallback as `.None` before treating a window as absent.
+        _ => {
+            if session_unavailable || Backend.window_server_frame(window).is_some() {
+                false
+            } else {
+                match Backend.window_server_frames() {
+                    .Some(frames) => !frames.contains(window.window_id)
+                    .None => {
+                        server_unreadable = true
+                        false
+                    }
+                }
+            }
+        }
+    }
+    if missing_from_server {
+        let _ = runtime.inaccessible_since.remove(window)
+        let _ = runtime.inaccessible_checked.remove(window)
+        return true
+    }
+    if park_table_contains(runtime.parked, window) {
+        if session_unavailable || server_unreadable {
+            return false
+        }
+        if !runtime.inaccessible_since.contains(window) {
+            Backend.log(
+                "keeping recovery for $window: Accessibility cannot reach it but the window server lists it (another macOS desktop?); it restores once that desktop is shown",
+            )
+            let now = Backend.now()
+            runtime.inaccessible_since.insert(window, now)
+        }
+        return false
+    }
+    let now = Backend.now()
+    let since = match runtime.inaccessible_since.get_cloned(window) {
+        .Some(at) => at
+        .None => {
+            Backend.log(
+                "keeping $window: Accessibility cannot find it but the window server still lists it",
+            )
+            runtime.inaccessible_since.insert(window, now)
+            now
+        }
+    }
+    let stale_checked: Vec<spaceman.PhysicalWindowId> = []
+    runtime.inaccessible_checked.for_each { checked, _ =>
+        if !runtime.inaccessible_since.contains(checked) {
+            stale_checked.push(checked)
+        }
+    }
+    for checked in stale_checked {
+        let _ = runtime.inaccessible_checked.remove(checked)
+    }
+    let grace = spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS)
+    let last_checked = runtime.inaccessible_checked.replace(window, now)
+    let unchecked_gap = match last_checked {
+        .Some(at) => !spaceman.duration_le(spaceman.elapsed_since(at, now), grace)
+        .None => false
+    }
+    if unchecked_gap || session_unavailable || server_unreadable {
+        // Asleep or locked, Accessibility misses windows that are still there;
+        // a background wake must not run out the grace (#739), nor a grace left
+        // over from a brief earlier wake (#961). It restarts once a display is
+        // awake and unlocked to recheck.
+        runtime.inaccessible_since.insert(window, now)
+        return false
+    }
+    if spaceman.duration_lt(spaceman.elapsed_since(since, now), grace) {
+        return false
+    }
+    Backend.log(
+        "forgetting $window: inaccessible for ${INACCESSIBLE_GRACE_SECS}s although the window server lists it",
+    )
+    let _ = runtime.inaccessible_since.remove(window)
+    let _ = runtime.inaccessible_checked.remove(window)
+    true
+}

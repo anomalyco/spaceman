@@ -1,0 +1,634 @@
+/// Pure policy, eligibility classification, Release v1 configuration, OS version parsing,
+/// backoff schedule, and subprocess line-protocol codec for the in-app auto-updater.
+namespace spaceman_agent
+
+priv const UPDATER_BASE_URL: str = "https://anoma.ly/release"
+priv const UPDATER_ORIGIN: str = "https://anoma.ly"
+priv const UPDATER_BASE_PATH: str = "/release"
+priv const UPDATER_APP: str = "spaceman"
+priv const UPDATER_ARTIFACT: str = "desktop"
+priv const UPDATER_BUNDLE_NAME: str = "Spaceman.app"
+priv const UPDATER_TEAM_ID: str = "5NZ4Q7NXJ4"
+priv const UPDATER_DISTRIBUTION: str = "direct"
+priv const UPDATER_DOWNLOAD_URL_PREFIX: str = "https://anoma.ly/release/spaceman/files/"
+priv const UPDATER_STAGE_PREFIX: str = ".spaceman-update-"
+priv const UPDATER_LEGACY_STAGE_PREFIX: str = ".Spaceman-update-"
+priv const UPDATER_FETCH_PREFIX: str = ".spaceman-fetch-"
+priv const UPDATER_RELEASE_CHANNEL_KEY: str = "SpacemanReleaseChannel"
+priv const UPDATER_SHORT_VERSION_KEY: str = "CFBundleShortVersionString"
+
+priv const UPDATER_MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
+priv const UPDATER_MAX_EXE_BYTES: u64 = 134_217_728u64
+priv const UPDATER_MAX_OUT_BYTES: u64 = 16_384u64
+priv const UPDATER_MAX_ERR_BYTES: u64 = 4_096u64
+priv const UPDATER_MAX_COMMAND_BYTES: u64 = 64u64
+
+priv const UPDATER_STARTUP_DELAY_SECS: u64 = 10u64
+priv const UPDATER_CHECK_INTERVAL_SECS: u64 = 3_600u64
+priv const UPDATER_DEV_CHECK_INTERVAL_SECS: u64 = 900u64
+priv const UPDATER_RETRY_INTERVAL_SECS: u64 = 300u64
+
+priv const UPDATER_CHECK_TIMEOUT_MS: u64 = 75_000u64
+priv const UPDATER_STAGE_TIMEOUT_MS: u64 = 480_000u64
+priv const UPDATER_APPLY_TIMEOUT_MS: u64 = 60_000u64
+priv const UPDATER_QUIT_APPLY_TIMEOUT_MS: u64 = 15_000u64
+priv const UPDATER_DISCARD_TIMEOUT_MS: u64 = 250u64
+priv const UPDATER_ACTIVE_POLL_MS: u64 = 100u64
+priv const UPDATER_STAGED_POLL_MS: u64 = 1_000u64
+priv const UPDATER_RANDOM_HEX_LEN: u64 = 24u64
+
+/// Stamped release channel read from `SpacemanReleaseChannel` in `Contents/Info.plist`.
+/// Distinct from `spaceman.UpdateChannel` so `beta` is never written to `config.toml`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Updater.Channel {
+    Beta
+    Stable
+    Dev
+}
+
+pub fn Updater.Channel.parse(raw: str) -> Option<Updater.Channel> {
+    if raw == "beta" {
+        .Some(.Beta)
+    } else if raw == "stable" {
+        .Some(.Stable)
+    } else if raw == "dev" {
+        .Some(.Dev)
+    } else {
+        .None
+    }
+}
+
+pub fn Updater.Channel.to_str(channel: Updater.Channel) -> str {
+    match channel {
+        .Beta => "beta"
+        .Stable => "stable"
+        .Dev => "dev"
+    }
+}
+
+pub fn Updater.Channel.to_settings_channel(
+    channel: Updater.Channel,
+) -> spaceman.macos.SettingsWindow.UpdateChannel {
+    match channel {
+        .Beta => .Beta
+        .Stable => .Stable
+        .Dev => .Dev
+    }
+}
+
+pub fn Updater.Channel.check_interval_secs(channel: Updater.Channel) -> u64 {
+    match channel {
+        .Beta | .Stable => UPDATER_CHECK_INTERVAL_SECS
+        .Dev => UPDATER_DEV_CHECK_INTERVAL_SECS
+    }
+}
+
+/// Writability of the installed bundle or its parent directory.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Updater.Access {
+    Writable
+    ReadOnly
+}
+
+/// How an eligible copy receives updates.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Updater.Method {
+    Direct
+    DownloadOnly
+}
+
+/// Whether `--internal-update-check` runs stale staging and fetch cleanup.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Updater.CleanupMode {
+    Skip
+    Run
+}
+
+/// Startup bundle facts gathered before classifying updater eligibility.
+@derive(Eq, Show)
+pub struct Updater.BundleProbe {
+    priv updates_disabled: bool
+    priv bundle_id: str
+    priv release_channel: Option<str>
+    priv raw_bundle_path: str
+    priv bundle_path: str
+    priv executable_path: str
+    priv has_info_plist: bool
+    priv bundle_version: str
+    priv parent_access: Updater.Access
+    priv bundle_access: Updater.Access
+}
+
+/// Result of classifying a running `spaceman-agent` copy for in-app updates.
+@derive(Eq, Show)
+pub enum Updater.Eligibility {
+    Disabled { status: spaceman.runtime.UiUpdateStatus }
+    Enabled { method: Updater.Method, channel: Updater.Channel }
+}
+
+pub fn Updater.Eligibility.initial_status(
+    eligibility: Updater.Eligibility,
+) -> spaceman.runtime.UiUpdateStatus {
+    match eligibility {
+        .Disabled { status } => status.clone()
+        .Enabled => .Idle
+    }
+}
+
+pub fn Updater.Eligibility.settings_channel(
+    eligibility: Updater.Eligibility,
+) -> Option<spaceman.macos.SettingsWindow.UpdateChannel> {
+    match eligibility {
+        .Disabled => .None
+        .Enabled { channel, .. } => .Some(channel.to_settings_channel())
+    }
+}
+
+/// CLI options accepted by the hidden `--internal-update-check` subprocess.
+@derive(Eq, Show)
+pub struct Updater.CheckOptions {
+    priv cleanup: Updater.CleanupMode
+    priv keep_name: Option<str>
+}
+
+/// Resolved inputs for `run_internal_update_check_with`.
+@derive(Eq, Show)
+pub struct Updater.CheckArgs {
+    priv method: Updater.Method = .Direct
+    priv bundle_path: str
+    priv exe_path: str
+    priv updates_dir: str
+    priv cleanup: Updater.CleanupMode
+    priv keep_name: Option<str>
+}
+
+/// Resolved inputs for `run_internal_update_stage_with`.
+@derive(Eq, Show)
+pub struct Updater.StageArgs {
+    priv bundle_path: str
+    priv exe_path: str
+    priv updates_dir: str
+    priv host_os_version: str
+}
+
+/// Parsed tab-separated event emitted by `--internal-update-{check,stage}`.
+@derive(Eq, Show)
+pub enum Updater.Event {
+    UpToDate
+    Available { version: str, sha256: str, url: str }
+    Staged { version: str, sha256: str, exe_sha256: str, stage_dir: str }
+    Applied { version: str }
+    Rollback { stage_dir: str }
+    Rejected { sha256: str, message: str }
+    Error { message: str }
+}
+
+priv fn has_path_segment(path: str, target: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    for segment in path.split("/") {
+        if segment == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safe_abs_path(path: str) -> bool {
+    !path.is_empty() && path.starts_with("/") && !path.contains("\0")
+}
+
+priv fn has_ascii_control_or_space(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte <= 32u8 || byte == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ascii_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 32u8 || byte == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates the 10-row updater eligibility matrix in strict top-to-bottom order.
+/// Stamped builds are always pinned to their stamped `SpacemanReleaseChannel`.
+pub fn Updater.classify(probe: Updater.BundleProbe) -> Updater.Eligibility {
+    if probe.updates_disabled {
+        return .Disabled { status: .Unavailable }
+    }
+    if probe.bundle_id == spaceman.store.DEV_BUNDLE_ID {
+        return .Disabled { status: .SourceBuild }
+    }
+    let raw_channel = match probe.release_channel {
+        .None => return .Disabled { status: .SourceBuild }
+        .Some(value) => {
+            if value.is_empty() {
+                return .Disabled { status: .SourceBuild }
+            }
+            value
+        }
+    }
+    let .Some(channel) = Updater.Channel.parse(raw_channel) else {
+        return .Disabled { status: .Unavailable }
+    }
+    if probe.bundle_id != spaceman.store.RELEASE_BUNDLE_ID {
+        return .Disabled { status: .Unavailable }
+    }
+    if !is_safe_abs_path(probe.bundle_path)
+        || !probe.bundle_path.ends_with("/Spaceman.app")
+        || !probe.has_info_plist
+    {
+        return .Disabled { status: .Unavailable }
+    }
+    let expected_exe = "${probe.bundle_path}/Contents/MacOS/spaceman-agent"
+    if probe.executable_path != expected_exe {
+        return .Disabled { status: .Unavailable }
+    }
+    if !release.is_version(probe.bundle_version) {
+        return .Disabled { status: .Unavailable }
+    }
+    if has_path_segment(probe.raw_bundle_path, "AppTranslocation")
+        || has_path_segment(probe.bundle_path, "AppTranslocation")
+        || probe.bundle_path.starts_with("/System/")
+        || probe.parent_access is .ReadOnly
+        || probe.bundle_access is .ReadOnly
+    {
+        return .Enabled { method: .DownloadOnly, channel }
+    }
+    .Enabled { method: .Direct, channel }
+}
+
+/// Builds the hardcoded production Release v1 configuration (never sourced from argv or env).
+priv fn updater_config(channel: Updater.Channel, version: str) -> release.Config {
+    release.Config {
+        base_url: UPDATER_BASE_URL
+        app: UPDATER_APP
+        artifact: UPDATER_ARTIFACT
+        channel: channel.to_str()
+        version: version.clone()
+        target: release.current_target()
+        signing: .Notarized {
+            bundle_id: spaceman.store.RELEASE_BUNDLE_ID
+            team_id: UPDATER_TEAM_ID
+        }
+        bundle_name: UPDATER_BUNDLE_NAME
+        allow_insecure_loopback: false
+        max_archive_bytes: UPDATER_MAX_ARCHIVE_BYTES
+    }
+}
+
+/// Minimal sanitized environment passed to updater child tools and the relaunch shell.
+priv fn updater_stripped_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"]
+}
+
+/// Builds the detached relaunch command with `pid` and `bundle_path` strictly as positional argv.
+priv fn updater_relaunch_command(pid: u32, bundle_path: str) -> std.sys.Command {
+    let command = std.sys.command("/bin/sh")
+    command.args = [
+        "-c",
+        "while kill -0 \"$$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$$2\"",
+        "spaceman-relaunch",
+        "$pid",
+        bundle_path.clone(),
+    ]
+    command.env = .Some(updater_stripped_env())
+    command
+}
+
+/// Exponential retry backoff: `min(300 * 2^(min(failures, 4) - 1), interval)` seconds.
+priv fn updater_retry_delay_secs(failures: u32, channel: Updater.Channel) -> u64 {
+    let clamped = if failures == 0u32 {
+        1u32
+    } else if failures > 4u32 {
+        4u32
+    } else {
+        failures
+    }
+    let shift = (clamped - 1u32).to_u64()
+    let delay = UPDATER_RETRY_INTERVAL_SECS * (1u64 << shift)
+    let interval = channel.check_interval_secs()
+    if delay < interval { delay } else { interval }
+}
+
+
+priv fn parse_os_component(part: str) -> Option<u32> {
+    if part.is_empty() || part.len() > 10u64 {
+        return .None
+    }
+    if part.len() > 1u64 && part.byte(0u64) == '0' {
+        return .None
+    }
+    for i in 0..part.len() {
+        if !std.text.is_ascii_digit(part.byte(i)) {
+            return .None
+        }
+    }
+    let value = std.num.parse_u64(part) ?? return .None
+    if value > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+/// Parses `major.minor` (patch `0`) or `major.minor.patch` with strict ASCII digits and no
+/// leading zeros (except `"0"`).
+priv fn parse_os_version(raw: str) -> Option<spaceman.macos.OsVersion> {
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(".")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(major) = parse_os_component(parts[0u64]) else { return .None }
+    let .Some(minor) = parse_os_component(parts[1u64]) else { return .None }
+    let patch = if parts.len() == 3u64 {
+        let .Some(value) = parse_os_component(parts[2u64]) else { return .None }
+        value
+    } else {
+        0u32
+    }
+    .Some(spaceman.macos.OsVersion { major, minor, patch })
+}
+
+priv fn format_os_version(version: spaceman.macos.OsVersion) -> str {
+    "${version.major}.${version.minor}.${version.patch}"
+}
+
+/// Checks that `url` is a content-addressed HTTPS download URL on `anoma.ly/release/spaceman/files/`
+/// matching `sha256` with no control characters or whitespace.
+priv fn is_allowed_download_url_for(url: str, sha256: str) -> bool {
+    if !release.is_sha256(sha256) || has_ascii_control_or_space(url) {
+        return false
+    }
+    if !url.starts_with(UPDATER_DOWNLOAD_URL_PREFIX) {
+        return false
+    }
+    let path = url[UPDATER_ORIGIN.len()..url.len()].clone()
+    release.target_url_at(path, UPDATER_BASE_PATH, UPDATER_APP, sha256)
+}
+
+/// Checks that `url` is a valid content-addressed HTTPS download URL for `spaceman`.
+priv fn is_allowed_download_url(url: str) -> bool {
+    let prefix_len = UPDATER_DOWNLOAD_URL_PREFIX.len()
+    if !url.starts_with(UPDATER_DOWNLOAD_URL_PREFIX) || url.len() <= prefix_len + 65u64 {
+        return false
+    }
+    let sha256 = url[prefix_len..prefix_len + 64u64].clone()
+    is_allowed_download_url_for(url, sha256)
+}
+
+priv fn is_lower_hex_len(text: str, expected: u64) -> bool {
+    if text.len() != expected {
+        return false
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if !std.text.is_ascii_digit(byte) && (byte < 'a' || byte > 'f') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_positive_decimal(text: str) -> bool {
+    if text.is_empty() || text.len() > 20u64 || text.byte(0u64) == '0' {
+        return false
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches Blood `.spaceman-update-<semver>-<24hex>` and legacy Rust
+/// `.Spaceman-update-<semver>` or `.Spaceman-update-<semver>-<pid>-<attempt>` directory names.
+priv fn is_staging_dir_name(name: str) -> bool {
+    if name.starts_with(UPDATER_STAGE_PREFIX) {
+        let rest = name[UPDATER_STAGE_PREFIX.len()..name.len()]
+        let .Some(dash) = std.bytes.rfind_byte(rest, '-') else { return false }
+        let version = rest[0u64..dash]
+        let suffix = rest[dash + 1u64..rest.len()]
+        return is_lower_hex_len(suffix, UPDATER_RANDOM_HEX_LEN) && release.is_version(version)
+    }
+    if name.starts_with(UPDATER_LEGACY_STAGE_PREFIX) {
+        let rest = name[UPDATER_LEGACY_STAGE_PREFIX.len()..name.len()]
+        if release.is_version(rest) {
+            return true
+        }
+        let .Some(last_dash) = std.bytes.rfind_byte(rest, '-') else { return false }
+        let attempt = rest[last_dash + 1u64..rest.len()]
+        let head = rest[0u64..last_dash]
+        let .Some(prev_dash) = std.bytes.rfind_byte(head, '-') else { return false }
+        let pid = head[prev_dash + 1u64..head.len()]
+        let version = head[0u64..prev_dash]
+        return is_positive_decimal(pid)
+            && is_positive_decimal(attempt)
+            && release.is_version(version)
+    }
+    false
+}
+
+/// Matches `.spaceman-fetch-<24hex>` directory names created by `vendor/release`.
+priv fn is_fetch_dir_name(name: str) -> bool {
+    if !name.starts_with(UPDATER_FETCH_PREFIX) {
+        return false
+    }
+    is_lower_hex_len(name[UPDATER_FETCH_PREFIX.len()..name.len()], UPDATER_RANDOM_HEX_LEN)
+}
+
+/// Validates one line of `updates/retained-recovery`: either a bare staging directory basename or
+/// a normalized absolute path whose final component is a valid staging directory name.
+priv fn is_valid_retained_entry(line: str) -> bool {
+    if line.is_empty() || has_ascii_control(line) {
+        return false
+    }
+    if !line.contains("/") {
+        return is_staging_dir_name(line)
+    }
+    if !line.starts_with("/") || line.ends_with("/") {
+        return false
+    }
+    let tail = line[1u64..line.len()].clone()
+    let parts = tail.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    for segment in parts {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false
+        }
+    }
+    is_staging_dir_name(parts[parts.len() - 1u64])
+}
+
+/// Checks that `stage_dir` is a direct child of `parent(bundle_path)` with a valid Blood
+/// `.spaceman-update-<semver>-<24hex>` basename and no control characters or traversal segments.
+priv fn is_valid_stage_dir(stage_dir: str, bundle_path: str) -> bool {
+    if !is_safe_abs_path(stage_dir) || stage_dir.ends_with("/") || has_ascii_control(stage_dir) {
+        return false
+    }
+    let .Ok(expected_parent) = try std.path.parent(bundle_path) else { return false }
+    let .Ok(actual_parent) = try std.path.parent(stage_dir) else { return false }
+    if actual_parent != expected_parent {
+        return false
+    }
+    let .Ok(name) = try std.path.file_name(stage_dir) else { return false }
+    if !name.starts_with(UPDATER_STAGE_PREFIX) || !is_staging_dir_name(name) {
+        return false
+    }
+    std.path.join(expected_parent, name) == stage_dir
+}
+
+/// Replaces line/field delimiters (`\t`, `\r`, `\n`, `\0`) with spaces before emitting on stdout.
+priv fn sanitize_event_field(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == '\t' || byte == '\r' || byte == '\n' || byte == 0u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn Updater.Event.encode(event: Updater.Event) -> str {
+    match event {
+        .UpToDate => "UP_TO_DATE"
+        .Available { version, sha256, url } => "AVAILABLE\t$version\t$sha256\t$url"
+        .Staged { version, sha256, exe_sha256, stage_dir } =>
+            "STAGED\t$version\t$sha256\t$exe_sha256\t$stage_dir"
+        .Applied { version } => "APPLIED\t$version"
+        .Rollback { stage_dir } => "ROLLBACK\t$stage_dir"
+        .Rejected { sha256, message } => {
+            let clean = sanitize_event_field(message)
+            let body = if clean.is_empty() { "update was rejected" } else { clean }
+            "REJECTED\t$sha256\t$body"
+        }
+        .Error { message } => {
+            let clean = sanitize_event_field(message)
+            let body = if clean.is_empty() { "unknown updater error" } else { clean }
+            "ERROR\t$body"
+        }
+    }
+}
+
+pub fn Updater.Event.parse(line: str, bundle_path: str) -> Option<Updater.Event> {
+    if line.is_empty() || line.contains("\n") || line.contains("\r") || line.contains("\0") {
+        return .None
+    }
+    let parts = line.split("\t")
+    if parts.is_empty() {
+        return .None
+    }
+    let tag = parts[0u64]
+    if tag == "UP_TO_DATE" {
+        if parts.len() != 1u64 { return .None }
+        .Some(.UpToDate)
+    } else if tag == "AVAILABLE" {
+        if parts.len() != 4u64 { return .None }
+        let version = parts[1u64]
+        let sha256 = parts[2u64]
+        let url = parts[3u64]
+        if !release.is_version(version) || !is_allowed_download_url_for(url, sha256) {
+            return .None
+        }
+        .Some(.Available {
+            version: version.clone()
+            sha256: sha256.clone()
+            url: url.clone()
+        })
+    } else if tag == "REJECTED" {
+        if parts.len() != 3u64 { return .None }
+        let sha256 = parts[1u64]
+        let message = parts[2u64]
+        if !release.is_sha256(sha256) || message.is_empty() || has_ascii_control(message) {
+            return .None
+        }
+        .Some(.Rejected {
+            sha256: sha256.clone()
+            message: message.clone()
+        })
+    } else if tag == "STAGED" {
+        if parts.len() != 5u64 { return .None }
+        let version = parts[1u64]
+        let sha256 = parts[2u64]
+        let exe_sha256 = parts[3u64]
+        let stage_dir = parts[4u64]
+        if !release.is_version(version)
+            || !release.is_sha256(sha256)
+            || !release.is_sha256(exe_sha256)
+            || !is_valid_stage_dir(stage_dir, bundle_path)
+        {
+            return .None
+        }
+        .Some(.Staged {
+            version: version.clone()
+            sha256: sha256.clone()
+            exe_sha256: exe_sha256.clone()
+            stage_dir: stage_dir.clone()
+        })
+    } else if tag == "APPLIED" {
+        if parts.len() != 2u64 { return .None }
+        let version = parts[1u64]
+        if !release.is_version(version) { return .None }
+        .Some(.Applied { version: version.clone() })
+    } else if tag == "ROLLBACK" {
+        if parts.len() != 2u64 { return .None }
+        let stage_dir = parts[1u64]
+        if !is_valid_stage_dir(stage_dir, bundle_path) { return .None }
+        .Some(.Rollback { stage_dir: stage_dir.clone() })
+    } else if tag == "ERROR" {
+        if parts.len() != 2u64 { return .None }
+        let message = parts[1u64]
+        if message.is_empty() || has_ascii_control(message) { return .None }
+        .Some(.Error { message: message.clone() })
+    } else {
+        .None
+    }
+}
+
+/// Parses `--internal-update-check` arguments (including `decoded[0]`).
+/// Accepts only optional `--cleanup` and optional `--keep <staging-basename>`.
+priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOptions, str> {
+    let cleanup: Updater.CleanupMode = .Skip
+    let keep_name: Option<str> = .None
+    let i: u64 = 1u64
+    while i < decoded.len() {
+        let arg = decoded[i]
+        if arg == "--cleanup" {
+            if cleanup is .Run {
+                return .Err("--internal-update-check received duplicate --cleanup")
+            }
+            cleanup = .Run
+            i += 1u64
+        } else if arg == "--keep" {
+            if keep_name.is_some() || i + 1u64 >= decoded.len() {
+                return .Err("--internal-update-check --keep requires one staging directory name")
+            }
+            let raw_keep = decoded[i + 1u64]
+            if !is_staging_dir_name(raw_keep) {
+                return .Err("--internal-update-check keep name is invalid")
+            }
+            keep_name = .Some(raw_keep.clone())
+            i += 2u64
+        } else {
+            return .Err("--internal-update-check does not accept argument: $arg")
+        }
+    }
+    .Ok(Updater.CheckOptions { cleanup, keep_name })
+}

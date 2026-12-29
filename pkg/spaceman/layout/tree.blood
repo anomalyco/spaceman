@@ -1,0 +1,968 @@
+/// Recursive weighted split tree for a workspace's tiled slots.
+namespace spaceman
+
+/// The smallest cell a split gives a tile, before the inner gap.
+pub const MIN_TILE_EXTENT: i32 = 50
+
+/// Whether pruning a `LayoutTree` re-orients auto-chosen Dwindle splits to match their new shape.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LayoutTree.Reorient {
+    Keep
+    Auto
+}
+
+/// Structural validation failure for a `LayoutTree`.
+@derive(Eq)
+pub struct LayoutTree.Error {
+    pub message: str
+}
+
+pub fn LayoutTree.Error.to_str(error: LayoutTree.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for LayoutTree.Error {
+    fn show(error: LayoutTree.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Whether `layout_insert_dwindle` may consult the caller's `shown` fit layout.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum LayoutShownUse {
+    Ignore
+    Use
+}
+
+/// Whether a node being validated is the tree root or nested under a split.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum LayoutNodeRole {
+    Root
+    Nested
+}
+
+@derive(Eq, Show)
+priv enum LayoutNode {
+    Leaf { slot: SlotId }
+    Split {
+        axis: Axis
+        /// True when Dwindle picked this split's axis from the container's shape.
+        /// Missing in state saved by earlier builds, which defaults to false so
+        /// saved layouts keep their existing split directions.
+        auto_axis: bool
+        children: Vec<LayoutChild>
+    }
+}
+
+@derive(Eq, Show)
+priv struct LayoutChild {
+    priv weight: u32
+    priv node: LayoutNode
+}
+
+/// Persistent split tree for one workspace's tiled windows.
+@derive(Eq, Show)
+pub struct LayoutTree {
+    priv root: LayoutNode
+}
+
+pub fn LayoutTree.default() -> LayoutTree {
+    let empty: Vec<SlotId> = []
+    LayoutTree.flat(.Horizontal, empty)
+}
+
+impl std.Default for LayoutTree {
+    fn default() -> LayoutTree {
+        LayoutTree.default()
+    }
+}
+
+// --- In-package constructors and root/child accessors ---
+
+priv fn layout_empty_split(axis: Axis) -> LayoutNode {
+    .Split { axis, auto_axis: false, children: [] }
+}
+
+priv fn layout_tree_from_root(move root: LayoutNode) -> LayoutTree {
+    LayoutTree { root: move root }
+}
+
+priv fn layout_take_root(mut tree: LayoutTree, fallback_axis: Axis) -> LayoutNode {
+    std.mem.replace(mut tree.root, layout_empty_split(fallback_axis))
+}
+
+priv fn layout_set_root(mut tree: LayoutTree, move root: LayoutNode) {
+    tree.root = move root
+}
+
+priv fn layout_child(weight: u32, move node: LayoutNode) -> LayoutChild {
+    LayoutChild { weight, node: move node }
+}
+
+priv fn layout_child_into_parts(move child: LayoutChild) -> (u32, LayoutNode) {
+    let LayoutChild { weight, node } = move child
+    (weight, move node)
+}
+
+priv fn layout_child_set_weight(mut child: LayoutChild, weight: u32) {
+    child.weight = weight
+}
+
+priv fn layout_reorient_for(mode: LayoutMode, output: Rect) -> LayoutTree.Reorient {
+    if mode == .Dwindle && output.width > 0 && output.height > 0 {
+        .Auto
+    } else {
+        .Keep
+    }
+}
+
+priv fn layout_set_is_subset(
+    subset: std.BTreeSet<SlotId>,
+    superset: std.BTreeSet<SlotId>,
+) -> bool {
+    let all_in = true
+    subset.for_each { id =>
+        if !superset.contains(id) {
+            all_in = false
+        }
+    }
+    all_in
+}
+
+priv fn layout_longer_axis(rect: Rect) -> Axis {
+    if rect.height > rect.width {
+        .Vertical
+    } else {
+        .Horizontal
+    }
+}
+
+priv fn layout_node_contains(node: LayoutNode, slot: SlotId) -> bool {
+    match node {
+        .Leaf(existing) => existing == slot
+        .Split { children, .. } => children.any { child => layout_node_contains(child.node, slot) }
+    }
+}
+
+priv fn layout_node_is_leaf(node: LayoutNode, slot: SlotId) -> bool {
+    match node {
+        .Leaf(existing) => existing == slot
+        .Split => false
+    }
+}
+
+priv fn layout_collect_slots(node: LayoutNode, mut slots: Vec<SlotId>) {
+    match node {
+        .Leaf(slot) => slots.push(slot)
+        .Split { children, .. } => {
+            for child in children {
+                layout_collect_slots(child.node, mut slots)
+            }
+        }
+    }
+}
+
+priv fn layout_partition_children(frame: Rect, axis: Axis, children: [LayoutChild]) -> Vec<Rect> {
+    let weights = Vec.with_capacity<u32>(children.len())
+    for child in children {
+        weights.push(child.weight)
+    }
+    frame.partition_weights(axis, weights)
+}
+
+priv fn layout_average_weight(children: [LayoutChild]) -> u32 {
+    let total: u64 = 0
+    for child in children {
+        total = std.u64.saturating_add(total, child.weight.to_u64())
+    }
+    let count = std.num.max(children.len(), 1u64)
+    let avg = total / count
+    if avg > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        std.num.max(avg.to_u32(), 1u32)
+    }
+}
+
+priv fn layout_unwrap_single_split_node(move node: LayoutNode) -> LayoutNode {
+    loop (current: LayoutNode = move node) {
+        match move current {
+            .Split { axis, auto_axis, children } => {
+                if children.len() == 1 && children[0].node is .Split {
+                    let only = layout_take_only_child(move children)
+                    let (_, inner) = layout_child_into_parts(move only)
+                    continue(move inner)
+                }
+                return .Split { axis, auto_axis, children: move children }
+            }
+            .Leaf(slot) => return .Leaf(slot)
+        }
+    }
+}
+
+priv fn layout_take_only_child(move children: Vec<LayoutChild>) -> LayoutChild {
+    let found: Option<LayoutChild> = .None
+    for child in move children {
+        if found.is_none() {
+            found = .Some(move child)
+        }
+    }
+    match move found {
+        .Some(child) => child
+        .None => LayoutChild { weight: 1, node: layout_empty_split(.Horizontal) }
+    }
+}
+
+priv fn layout_unwrap_single_split_root(mut tree: LayoutTree) {
+    let root = layout_take_root(mut tree, .Horizontal)
+    layout_set_root(mut tree, layout_unwrap_single_split_node(move root))
+}
+
+/// Computes `min((a * b + denom / 2) / denom, u64.MAX)` in exact 128-bit arithmetic.
+priv fn layout_mul_div_round(a: u64, b: u64, denom: u64) -> u64 {
+    let prod = std.u64.mul_wide(a, b)
+    try {
+        let (quot, rem) = std.u64.div_rem_wide(prod, denom)?
+        if rem >= denom - denom / 2 {
+            std.u64.saturating_add(quot, 1)
+        } else {
+            quot
+        }
+    } catch {
+        std.DivByZero { .. } => 0
+        std.Overflow { .. } => std.u64.MAX
+    }
+}
+
+// --- Public API ---
+
+pub fn LayoutTree.flat(axis: Axis, slots: [SlotId]) -> LayoutTree {
+    let children = Vec.with_capacity<LayoutChild>(slots.len())
+    for slot in slots {
+        children.push(LayoutChild { weight: 1, node: .Leaf(slot) })
+    }
+    LayoutTree {
+        root: .Split { axis, auto_axis: false, children: move children }
+    }
+}
+
+pub fn LayoutTree.weighted_flat(axis: Axis, slots: [(SlotId, u32)]) -> LayoutTree {
+    let children = Vec.with_capacity<LayoutChild>(slots.len())
+    for entry in slots {
+        let (slot, weight) = entry
+        children.push(LayoutChild {
+            weight: std.num.max(weight, 1u32)
+            node: .Leaf(slot)
+        })
+    }
+    LayoutTree {
+        root: .Split { axis, auto_axis: false, children: move children }
+    }
+}
+
+pub fn LayoutTree.root_axis(tree: LayoutTree) -> Axis {
+    match tree.root {
+        .Split { axis, .. } => axis
+        .Leaf(_) => .Horizontal
+    }
+}
+
+pub fn LayoutTree.sync(mut tree: LayoutTree, fallback_axis: Axis, slots: [Slot]) {
+    let _ = tree.sync_near(fallback_axis, slots, .None, .Columns, Rect {})
+}
+
+pub fn LayoutTree.sync_near(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    slots: [Slot],
+    anchor: Option<SlotId>,
+    mode: LayoutMode,
+    output: Rect,
+) -> bool {
+    let no_shown: Option<LayoutTree> = .None
+    tree.sync_shown(fallback_axis, slots, anchor, mode, output, no_shown)
+}
+
+/// Like `sync_near`, where `shown` is the layout on display when it differs
+/// from this requested one (a minimum-size fit): Dwindle splits the anchor
+/// tile along the longer side of the frame it actually has (#410), unless
+/// a tile also left in this change, which makes that fit stale (#599).
+pub fn LayoutTree.sync_shown(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    slots: [Slot],
+    anchor: Option<SlotId>,
+    mode: LayoutMode,
+    output: Rect,
+    shown: Option<LayoutTree>,
+) -> bool {
+    let recalled = std.BTreeMap.new<SlotId, RememberedTile>()
+    let slot_bundles = std.BTreeMap.new<SlotId, str>()
+    tree.sync_shown_with_recalled(
+        fallback_axis,
+        slots,
+        anchor,
+        mode,
+        output,
+        shown,
+        recalled,
+        slot_bundles,
+    )
+}
+
+pub fn LayoutTree.sync_shown_with_recalled(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    slots: [Slot],
+    anchor: Option<SlotId>,
+    mode: LayoutMode,
+    output: Rect,
+    shown: Option<LayoutTree>,
+    recalled: std.BTreeMap<SlotId, RememberedTile>,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    let retained = std.BTreeSet.new<SlotId>()
+    for slot in slots {
+        let _ = retained.insert(slot.id)
+    }
+    let existing = std.BTreeSet.new<SlotId>()
+    for id in tree.slots() {
+        let _ = existing.insert(id)
+    }
+    if existing == retained && existing.len() == slots.len() {
+        return false
+    }
+    // A tile leaving in this same change reshapes its neighbors, so the
+    // fit on display no longer shows the frame the anchor will have (#599).
+    let shown_use: LayoutShownUse = if shown.is_some() && layout_set_is_subset(existing, retained) {
+        .Use
+    } else {
+        .Ignore
+    }
+    let reorient = layout_reorient_for(mode, output)
+    let root = layout_take_root(mut tree, fallback_axis)
+    layout_set_root(mut tree, layout_retain_root(move root, retained, fallback_axis, output, reorient))
+    if reorient == .Auto {
+        layout_unwrap_single_split_root(mut tree)
+    }
+
+    let live_bundles = std.BTreeMap.new<SlotId, str>()
+    if !recalled.is_empty() {
+        existing.for_each { id =>
+            if slot_bundles.get_cloned(id) is .Some(bundle) {
+                live_bundles.insert(id, move bundle)
+            }
+        }
+    }
+
+    let queue: Vec<SlotId> = []
+    if recalled.is_empty() {
+        for slot in slots {
+            if !existing.contains(slot.id) {
+                queue.push(slot.id)
+            }
+        }
+    } else {
+        // Stable partition: recalled slots first, matching `sort_by_key(|s| !recalled.contains_key(&s.id))`.
+        for slot in slots {
+            if !existing.contains(slot.id) && recalled.contains(slot.id) {
+                queue.push(slot.id)
+            }
+        }
+        for slot in slots {
+            if !existing.contains(slot.id) && !recalled.contains(slot.id) {
+                queue.push(slot.id)
+            }
+        }
+    }
+
+    let current_anchor = anchor
+    let deferred = std.BTreeSet.new<SlotId>()
+    let head: u64 = 0
+    while head < queue.len() {
+        let slot_id = queue[head]
+        head += 1
+        let placed_recalled = false
+        let should_defer = false
+        if recalled.get_cloned(slot_id) is .Some(tile) {
+            if layout_insert_remembered(mut tree, slot_id, tile, live_bundles, reorient, output) {
+                shown_use = .Ignore
+                placed_recalled = true
+            } else if deferred.insert(slot_id)
+                && LayoutTree.queue_mentions_tile(queue, head, tile, slot_bundles)
+            {
+                // Its remembered neighbors arrive later in this same change
+                // (both windows of a pair returning together, #947): place
+                // them first so it can return beside them.
+                should_defer = true
+            }
+        }
+        if should_defer {
+            queue.push(slot_id)
+            continue
+        }
+        if !placed_recalled {
+            let (next_anchor, next_shown_use) = layout_insert_by_mode(
+                mut tree,
+                fallback_axis,
+                slot_id,
+                current_anchor,
+                mode,
+                output,
+                shown,
+                shown_use,
+            )
+            current_anchor = next_anchor
+            shown_use = next_shown_use
+        }
+        if !recalled.is_empty() {
+            if slot_bundles.get_cloned(slot_id) is .Some(bundle) {
+                live_bundles.insert(slot_id, move bundle)
+            }
+        }
+    }
+    true
+}
+
+priv fn LayoutTree.queue_mentions_tile(
+    queue: [SlotId],
+    start: u64,
+    tile: RememberedTile,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    for idx in start..queue.len() {
+        if slot_bundles.get_cloned(queue[idx]) is .Some(bundle) {
+            if layout_tile_mentions(tile, bundle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn layout_insert_by_mode(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    slot_id: SlotId,
+    anchor: Option<SlotId>,
+    mode: LayoutMode,
+    output: Rect,
+    shown: Option<LayoutTree>,
+    shown_use: LayoutShownUse,
+) -> (Option<SlotId>, LayoutShownUse) {
+    match mode {
+        .Dwindle => {
+            let inserted = layout_insert_dwindle(mut tree, slot_id, anchor, output, shown, shown_use)
+            (.Some(inserted), .Ignore)
+        }
+        .Columns => {
+            if anchor is .Some(previous) {
+                if layout_insert_sibling_in_tree(mut tree, previous, slot_id) {
+                    return (.Some(slot_id), shown_use)
+                }
+            }
+            layout_append(mut tree, fallback_axis, slot_id, 1)
+            (anchor, shown_use)
+        }
+    }
+}
+
+pub fn LayoutTree.slots(tree: LayoutTree) -> Vec<SlotId> {
+    let slots: Vec<SlotId> = []
+    layout_collect_slots(tree.root, mut slots)
+    slots
+}
+
+pub fn LayoutTree.validate(tree: LayoutTree, slots: [Slot]) fails { LayoutTree.Error } {
+    let expected = std.BTreeSet.new<SlotId>()
+    for slot in slots {
+        let _ = expected.insert(slot.id)
+    }
+    if expected.len() != slots.len() {
+        fail LayoutTree.Error { message: "layout slots contain duplicate IDs" }
+    }
+    let leaves = std.BTreeSet.new<SlotId>()
+    LayoutNode.validate(tree.root, .Root, mut leaves)?
+    if leaves != expected {
+        fail LayoutTree.Error { message: "layout leaves do not exactly match workspace slots" }
+    }
+}
+
+pub fn LayoutTree.weight(tree: LayoutTree, slot: SlotId) -> Option<u32> {
+    LayoutNode.leaf_weight(tree.root, slot)
+}
+
+pub fn LayoutTree.placements(tree: LayoutTree, output: Rect) -> Vec<(SlotId, Rect)> {
+    let placements: Vec<(SlotId, Rect)> = []
+    LayoutNode.place(tree.root, output, mut placements)
+    placements
+}
+
+pub fn LayoutTree.swap(mut tree: LayoutTree, first: SlotId, second: SlotId) -> bool {
+    if first == second
+        || !layout_node_contains(tree.root, first)
+        || !layout_node_contains(tree.root, second)
+    {
+        return false
+    }
+    let root = layout_take_root(mut tree, .Horizontal)
+    layout_set_root(mut tree, LayoutNode.swap_slots(move root, first, second))
+    true
+}
+
+pub fn LayoutTree.create_implicit_split(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    direction: Direction,
+) -> bool {
+    let .Some((remaining, moved)) = tree.take_slot(slot) else {
+        return false
+    }
+    tree.root = LayoutNode.split_pair(direction, move moved, move remaining)
+    true
+}
+
+pub fn LayoutTree.move_relative(
+    mut tree: LayoutTree,
+    moved: SlotId,
+    target: SlotId,
+    direction: Direction,
+) -> bool {
+    if moved == target || !layout_node_contains(tree.root, target) {
+        return false
+    }
+    let .Some((remaining, extracted)) = tree.take_slot(moved) else {
+        return false
+    }
+    let (updated, inserted) = LayoutNode.insert_relative(move remaining, target, move extracted, direction)
+    if !inserted {
+        return false
+    }
+    tree.root = move updated
+    true
+}
+
+pub fn LayoutTree.toggle_root_axis(mut tree: LayoutTree) {
+    layout_unwrap_single_split_root(mut tree)
+    let root = layout_take_root(mut tree, .Horizontal)
+    let next: LayoutNode = match move root {
+        .Split { axis, children, .. } => .Split {
+            axis: axis.flipped()
+            auto_axis: false
+            children: move children
+        }
+        .Leaf(slot) => .Leaf(slot)
+    }
+    layout_set_root(mut tree, move next)
+}
+
+// --- Internal insertion and traversal helpers ---
+
+priv fn LayoutTree.take_slot(tree: LayoutTree, slot: SlotId) -> Option<(LayoutNode, LayoutNode)> {
+    let (remaining, moved) = layout_extract(tree.root.clone(), slot)
+    let .Some(rem) = move remaining else { return .None }
+    let .Some(taken) = move moved else { return .None }
+    .Some((move rem, move taken))
+}
+
+/// Insert `slot` by splitting the focused (or last) leaf along that tile's longer side.
+priv fn layout_insert_dwindle(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    anchor: Option<SlotId>,
+    output: Rect,
+    shown: Option<LayoutTree>,
+    shown_use: LayoutShownUse,
+) -> SlotId {
+    let chosen: Option<SlotId> = match anchor {
+        .Some(id) => if layout_node_contains(tree.root, id) { .Some(id) } else { .None }
+        .None => .None
+    }
+    let target_opt: Option<SlotId> = match chosen {
+        .Some(id) => .Some(id)
+        .None => {
+            let existing = tree.slots()
+            if existing.is_empty() {
+                .None
+            } else {
+                .Some(existing[existing.len() - 1])
+            }
+        }
+    }
+    let .Some(target) = target_opt else {
+        tree.root = .Split {
+            axis: layout_longer_axis(output)
+            auto_axis: true
+            children: [LayoutChild { weight: 1, node: .Leaf(slot) }]
+        }
+        return slot
+    }
+    // A user-arranged split, root (#507) or nested (#611), left holding
+    // just this tile keeps its direction for the next tile; only
+    // auto-chosen splits follow the shape.
+    let root = layout_take_root(mut tree, .Horizontal)
+    let (joined_root, joined) = LayoutNode.join_lone_manual_split(move root, target, slot)
+    layout_set_root(mut tree, move joined_root)
+    if joined {
+        return slot
+    }
+    let shown_frame: Option<Rect> = if shown_use == .Use {
+        match shown {
+            .Some(fit) => LayoutNode.tile_frame(fit.root, target, output)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let frame = match shown_frame {
+        .Some(found) => found
+        .None => LayoutNode.tile_frame(tree.root, target, output) ?? output
+    }
+    let axis = layout_longer_axis(frame)
+    let current = layout_take_root(mut tree, .Horizontal)
+    let (split_root, _) = LayoutNode.split_leaf(move current, target, slot, axis)
+    layout_set_root(mut tree, move split_root)
+    layout_unwrap_single_split_root(mut tree)
+    slot
+}
+
+priv fn layout_insert_sibling_in_tree(mut tree: LayoutTree, anchor: SlotId, slot: SlotId) -> bool {
+    let root = layout_take_root(mut tree, .Horizontal)
+    let (next, inserted) = LayoutNode.insert_sibling(move root, anchor, slot)
+    layout_set_root(mut tree, move next)
+    inserted
+}
+
+priv fn layout_append(mut tree: LayoutTree, axis: Axis, slot: SlotId, weight: u32) {
+    let root = layout_take_root(mut tree, axis)
+    let next: LayoutNode = match move root {
+        .Split { axis: root_axis, auto_axis, children } => {
+            let child_weight = if children.is_empty() {
+                std.num.max(weight, 1u32)
+            } else {
+                layout_average_weight(children)
+            }
+            let updated = move children
+            updated.push(LayoutChild { weight: child_weight, node: .Leaf(slot) })
+            .Split { axis: root_axis, auto_axis, children: move updated }
+        }
+        .Leaf(previous) => .Split {
+            axis
+            auto_axis: false
+            children: [
+                LayoutChild { weight: 1, node: .Leaf(previous) },
+                LayoutChild { weight, node: .Leaf(slot) },
+            ]
+        }
+    }
+    layout_set_root(mut tree, move next)
+}
+
+priv fn LayoutNode.tile_frame(node: LayoutNode, target: SlotId, frame: Rect) -> Option<Rect> {
+    match node {
+        .Leaf(slot) => if slot == target { .Some(frame) } else { .None }
+        .Split { axis, children, .. } => {
+            let frames = layout_partition_children(frame, axis, children)
+            let count = std.num.min(children.len(), frames.len())
+            for index in 0..count {
+                if LayoutNode.tile_frame(children[index].node, target, frames[index]) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn LayoutNode.split_leaf(
+    move node: LayoutNode,
+    target: SlotId,
+    inserted: SlotId,
+    axis: Axis,
+) -> (LayoutNode, bool) {
+    match move node {
+        .Leaf(existing) => {
+            if existing == target {
+                let split = LayoutNode.Split {
+                    axis
+                    auto_axis: true
+                    children: [
+                        LayoutChild { weight: 1, node: .Leaf(target) },
+                        LayoutChild { weight: 1, node: .Leaf(inserted) },
+                    ]
+                }
+                (move split, true)
+            } else {
+                (.Leaf(existing), false)
+            }
+        }
+        .Split { axis: split_axis, auto_axis, children } => {
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let done = false
+            for child in move children {
+                if done {
+                    out.push(move child)
+                } else {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (next_node, did_split) = LayoutNode.split_leaf(move child_node, target, inserted, axis)
+                    if did_split {
+                        done = true
+                    }
+                    out.push(LayoutChild { weight, node: move next_node })
+                }
+            }
+            (.Split { axis: split_axis, auto_axis, children: move out }, done)
+        }
+    }
+}
+
+/// Add `inserted` beside `target` when `target` is the only tile left in a
+/// user-arranged split, so the pair keeps that split's direction.
+priv fn LayoutNode.join_lone_manual_split(
+    move node: LayoutNode,
+    target: SlotId,
+    inserted: SlotId,
+) -> (LayoutNode, bool) {
+    match move node {
+        .Leaf(existing) => (.Leaf(existing), false)
+        .Split { axis, auto_axis, children } => {
+            if !auto_axis && children.len() == 1 && layout_node_is_leaf(children[0].node, target) {
+                let sibling_weight = children[0].weight
+                let updated = move children
+                updated.push(LayoutChild { weight: sibling_weight, node: .Leaf(inserted) })
+                return (.Split { axis, auto_axis, children: move updated }, true)
+            }
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let done = false
+            for child in move children {
+                if done {
+                    out.push(move child)
+                } else {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (next_node, joined) = LayoutNode.join_lone_manual_split(move child_node, target, inserted)
+                    if joined {
+                        done = true
+                    }
+                    out.push(LayoutChild { weight, node: move next_node })
+                }
+            }
+            (.Split { axis, auto_axis, children: move out }, done)
+        }
+    }
+}
+
+/// Insert in the same container without changing its share of the parent.
+priv fn LayoutNode.insert_sibling(
+    move node: LayoutNode,
+    anchor: SlotId,
+    slot: SlotId,
+) -> (LayoutNode, bool) {
+    match move node {
+        .Leaf(existing) => (.Leaf(existing), false)
+        .Split { axis, auto_axis, children } => {
+            let pos = children.find_index { child => layout_node_is_leaf(child.node, anchor) }
+            if pos is .Some(target_index) {
+                let weight = layout_average_weight(children)
+                let out = Vec.with_capacity<LayoutChild>(children.len() + 1)
+                let index: u64 = 0
+                for child in move children {
+                    out.push(move child)
+                    if index == target_index {
+                        out.push(LayoutChild { weight, node: .Leaf(slot) })
+                    }
+                    index += 1
+                }
+                return (.Split { axis, auto_axis, children: move out }, true)
+            }
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let done = false
+            for child in move children {
+                if done {
+                    out.push(move child)
+                } else {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (next_node, inserted) = LayoutNode.insert_sibling(move child_node, anchor, slot)
+                    if inserted {
+                        done = true
+                    }
+                    out.push(LayoutChild { weight, node: move next_node })
+                }
+            }
+            (.Split { axis, auto_axis, children: move out }, done)
+        }
+    }
+}
+
+priv fn LayoutNode.validate(
+    node: LayoutNode,
+    role: LayoutNodeRole,
+    mut leaves: std.BTreeSet<SlotId>,
+) fails { LayoutTree.Error } {
+    match node {
+        .Leaf(slot) => {
+            if role == .Root {
+                fail LayoutTree.Error { message: "layout root must be a split" }
+            }
+            if !leaves.insert(slot) {
+                fail LayoutTree.Error { message: "layout contains duplicate leaf ${slot.raw}" }
+            }
+        }
+        .Split { children, .. } => {
+            if role == .Nested && children.is_empty() {
+                fail LayoutTree.Error { message: "layout contains an empty nested split" }
+            }
+            for child in children {
+                if child.weight == 0 {
+                    fail LayoutTree.Error { message: "layout contains a zero-weight child" }
+                }
+                LayoutNode.validate(child.node, .Nested, mut leaves)?
+            }
+        }
+    }
+}
+
+priv fn LayoutNode.direction_axis(direction: Direction) -> Axis {
+    match direction {
+        .Left | .Right => .Horizontal
+        .Down | .Up => .Vertical
+    }
+}
+
+priv fn LayoutNode.direction_is_before(direction: Direction) -> bool {
+    direction is .Left | .Up
+}
+
+priv fn LayoutNode.split_pair(
+    direction: Direction,
+    move moved: LayoutNode,
+    move anchor: LayoutNode,
+) -> LayoutNode {
+    let moved_child = LayoutChild { weight: 1, node: move moved }
+    let anchor_child = LayoutChild { weight: 1, node: move anchor }
+    let children: Vec<LayoutChild> = if LayoutNode.direction_is_before(direction) {
+        [move moved_child, move anchor_child]
+    } else {
+        [move anchor_child, move moved_child]
+    }
+    .Split {
+        axis: LayoutNode.direction_axis(direction)
+        auto_axis: false
+        children: move children
+    }
+}
+
+priv fn LayoutNode.insert_relative(
+    move node: LayoutNode,
+    target: SlotId,
+    move moved: LayoutNode,
+    direction: Direction,
+) -> (LayoutNode, bool) {
+    let axis = LayoutNode.direction_axis(direction)
+    let before = LayoutNode.direction_is_before(direction)
+    match move node {
+        .Leaf(existing) => {
+            if existing == target {
+                (LayoutNode.split_pair(direction, move moved, .Leaf(existing)), true)
+            } else {
+                (.Leaf(existing), false)
+            }
+        }
+        .Split { axis: parent_axis, auto_axis, children } => {
+            let .Some(target_index) = (children.find_index { child => layout_node_contains(child.node, target) }) else {
+                return (.Split { axis: parent_axis, auto_axis, children: move children }, false)
+            }
+            if parent_axis == axis && layout_node_is_leaf(children[target_index].node, target) {
+                // Resize stores pixel-scale weights. A literal 1 here would
+                // collapse the inserted tile beside those larger siblings.
+                let weight = layout_average_weight(children)
+                let out = Vec.with_capacity<LayoutChild>(children.len() + 1)
+                let pending: Option<LayoutNode> = .Some(move moved)
+                let index: u64 = 0
+                for child in move children {
+                    if index == target_index && before {
+                        if pending.take() is .Some(item) {
+                            out.push(LayoutChild { weight, node: move item })
+                        }
+                    }
+                    out.push(move child)
+                    if index == target_index && !before {
+                        if pending.take() is .Some(item) {
+                            out.push(LayoutChild { weight, node: move item })
+                        }
+                    }
+                    index += 1
+                }
+                return (.Split { axis: parent_axis, auto_axis: false, children: move out }, true)
+            }
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let pending: Option<LayoutNode> = .Some(move moved)
+            let inserted = false
+            let index: u64 = 0
+            for child in move children {
+                if index == target_index {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    if pending.take() is .Some(item) {
+                        let (next_node, ok) = LayoutNode.insert_relative(move child_node, target, move item, direction)
+                        inserted = ok
+                        out.push(LayoutChild { weight, node: move next_node })
+                    } else {
+                        out.push(LayoutChild { weight, node: move child_node })
+                    }
+                } else {
+                    out.push(move child)
+                }
+                index += 1
+            }
+            (.Split { axis: parent_axis, auto_axis, children: move out }, inserted)
+        }
+    }
+}
+
+priv fn LayoutNode.leaf_weight(node: LayoutNode, slot: SlotId) -> Option<u32> {
+    let .Split { children, .. } = node else {
+        return .None
+    }
+    for child in children {
+        if layout_node_is_leaf(child.node, slot) {
+            return .Some(child.weight)
+        }
+        if LayoutNode.leaf_weight(child.node, slot) is .Some(weight) {
+            return .Some(weight)
+        }
+    }
+    .None
+}
+
+priv fn LayoutNode.place(node: LayoutNode, frame: Rect, mut placements: Vec<(SlotId, Rect)>) {
+    match node {
+        .Leaf(slot) => placements.push((slot, frame))
+        .Split { axis, children, .. } => {
+            let frames = layout_partition_children(frame, axis, children)
+            let count = std.num.min(children.len(), frames.len())
+            for index in 0..count {
+                LayoutNode.place(children[index].node, frames[index], mut placements)
+            }
+        }
+    }
+}
+
+priv fn LayoutNode.swap_slots(move node: LayoutNode, first: SlotId, second: SlotId) -> LayoutNode {
+    match move node {
+        .Leaf(slot) => {
+            if slot == first { .Leaf(second) }
+            else if slot == second { .Leaf(first) }
+            else { .Leaf(slot) }
+        }
+        .Split { axis, auto_axis, children } => {
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            for child in move children {
+                let (weight, child_node) = layout_child_into_parts(move child)
+                out.push(LayoutChild {
+                    weight
+                    node: LayoutNode.swap_slots(move child_node, first, second)
+                })
+            }
+            .Split { axis, auto_axis, children: move out }
+        }
+    }
+}

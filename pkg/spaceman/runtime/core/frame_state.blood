@@ -1,0 +1,82 @@
+/// Per-workspace frame-application tracking: constrained frames, freshly applied frames awaiting
+/// bounce readback, and per-target attempt counts. Keeping all three in one table guarantees every
+/// window removal, workspace clear, and slot prune updates them together.
+namespace spaceman.runtime
+
+/// Exponential-backoff retry state after a transient `ApplyOutcome.Unavailable` for `target`.
+@derive(Copy, Eq, Show)
+priv struct UnavailableRetry {
+    priv target: spaceman.Rect
+    priv attempts: u8
+    priv retry_at: std.time.Instant
+}
+
+@derive(Eq, Show)
+priv struct WorkspaceFrameState {
+    priv constrained: std.BTreeMap<spaceman.PhysicalWindowId, (spaceman.Rect, spaceman.Rect)>
+    /// Target frames reported as `Applied` on the latest layout pass, awaiting observation
+    /// readback (Electron apps accept `AXSize` synchronously and clamp asynchronously afterward).
+    priv applied: std.BTreeMap<spaceman.PhysicalWindowId, AppliedFrame>
+    /// Consecutive bounced or rejected applications per window for the same target frame; past
+    /// `APPLY_ATTEMPT_LIMIT` the target is frozen.
+    priv apply_attempts: std.BTreeMap<spaceman.PhysicalWindowId, (spaceman.Rect, u8)>
+    /// Bounded backoff cooldowns for transient `ApplyOutcome.Unavailable` failures, kept separate
+    /// from `apply_attempts` and `constrained` so slow-starting apps are never frozen permanently.
+    priv unavailable_retry: std.BTreeMap<spaceman.PhysicalWindowId, UnavailableRetry>
+}
+
+priv fn frame_state_default() -> WorkspaceFrameState {
+    WorkspaceFrameState {
+        constrained: std.BTreeMap.new()
+        applied: std.BTreeMap.new()
+        apply_attempts: std.BTreeMap.new()
+        unavailable_retry: std.BTreeMap.new()
+    }
+}
+
+priv fn frame_state_remove_window(
+    mut state: WorkspaceFrameState,
+    window: spaceman.PhysicalWindowId,
+) {
+    let _ = state.constrained.remove(window)
+    let _ = state.applied.remove(window)
+    let _ = state.apply_attempts.remove(window)
+    let _ = state.unavailable_retry.remove(window)
+}
+
+priv fn frame_state_retain_windows(
+    mut state: WorkspaceFrameState,
+    bound: std.BTreeSet<spaceman.PhysicalWindowId>,
+) {
+    for window in state.constrained.keys_cloned() {
+        if !bound.contains(window) {
+            let _ = state.constrained.remove(window)
+        }
+    }
+    for window in state.applied.keys_cloned() {
+        if !bound.contains(window) {
+            let _ = state.applied.remove(window)
+        }
+    }
+    for window in state.apply_attempts.keys_cloned() {
+        if !bound.contains(window) {
+            let _ = state.apply_attempts.remove(window)
+        }
+    }
+    for window in state.unavailable_retry.keys_cloned() {
+        if !bound.contains(window) {
+            let _ = state.unavailable_retry.remove(window)
+        }
+    }
+}
+
+priv fn frame_state_clear(mut state: WorkspaceFrameState) {
+    state.constrained.clear()
+    state.applied.clear()
+    state.apply_attempts.clear()
+    state.unavailable_retry.clear()
+}
+
+priv fn frame_state_clear_applied(mut state: WorkspaceFrameState) {
+    state.applied.clear()
+}

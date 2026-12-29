@@ -1,0 +1,471 @@
+/// Durable `parked-windows.json` encoding, decoding, and quarantine-before-rewrite salvage.
+///
+/// The file is a sorted JSON array of `[window, recovery_frame]` pairs. When a file is still a
+/// valid JSON array, each readable pair (keeping the first occurrence of any duplicate window) is
+/// preserved and the rest are written to a mode-`0600` `<stem>.corrupt[.N].json` file beside it
+/// before rewriting `path`. Bytes that are not a valid JSON array are refused and left untouched.
+namespace spaceman.store
+
+/// File name of the parked-window recovery map under Application Support.
+pub const PARKED_WINDOWS_FILE: str = "parked-windows.json"
+
+/// Quarantine file names tried before giving up (`.corrupt.json`, `.corrupt.2.json`, ...).
+pub const QUARANTINE_SLOTS: u64 = 100
+
+priv const SLOW_PARKED_WRITE_MS: u64 = 500
+
+/// An unreadable `parked-windows.json` array split into valid entries and raw quarantined JSON.
+@derive(Eq, Show)
+pub struct Salvage {
+    pub kept: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    pub quarantined_raw: Vec<str>
+}
+
+/// Encodes `parked` as a sorted JSON array of `[window, rect]` pairs matching `serde_map`.
+pub fn encode_parked(parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>) -> str {
+    let w = std.json.Writer.new()
+    w.array { w =>
+        parked.for_each { window, rect =>
+            w.array { w =>
+                window.write_json(mut w)
+                rect.write_json(mut w)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn parked_root_array(bytes: [u8]) -> std.json.Cursor fails { Error } {
+    let scan = std.json.Cursor.new(bytes)
+    let has_first = try {
+        scan.next_doc()?.is_some()
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    if !has_first {
+        fail Error { kind: .Invalid, message: "EOF while parsing a value" }
+    }
+    let has_extra = try {
+        scan.next_doc()?.is_some()
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    if has_extra {
+        fail Error { kind: .Invalid, message: "trailing characters after JSON value" }
+    }
+    let root = std.json.Cursor.new(bytes)
+    let kind = try {
+        root.kind()?
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    if !(kind is .Array) {
+        fail Error { kind: .Invalid, message: "expected JSON array" }
+    }
+    root
+}
+
+priv fn parked_next_elem(mut cursor: std.json.Cursor) -> Option<std.json.Cursor> fails { Error } {
+    try {
+        cursor.next_elem()?
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+}
+
+priv fn decode_parked_pair(
+    cursor: std.json.Cursor,
+) -> (spaceman.PhysicalWindowId, spaceman.Rect) fails { Error } {
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    if !(kind is .Array) {
+        fail Error { kind: .Invalid, message: "expected JSON array" }
+    }
+    let iter = cursor
+    let count: u64 = 0
+    while parked_next_elem(mut iter)?.is_some() {
+        count += 1
+        if count > 2 {
+            fail Error { kind: .Invalid, message: "invalid length, expected a tuple of size 2" }
+        }
+    }
+    if count != 2 {
+        fail Error { kind: .Invalid, message: "invalid length $count, expected a tuple of size 2" }
+    }
+    let first = try {
+        cursor.index(0)?
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    let second = try {
+        cursor.index(1)?
+    } catch {
+        bad => fail Error { kind: .Invalid, message: bad.format() }
+    }
+    let window = try {
+        spaceman.PhysicalWindowId.from_json_cursor(first)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.message }
+    }
+    let rect = try {
+        spaceman.Rect.from_json_cursor(second)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.message }
+    }
+    (window, rect)
+}
+
+/// Strictly decodes `parked-windows.json` bytes, rejecting non-arrays, trailing data, wrong tuple
+/// lengths, and duplicate window keys.
+pub fn decode_parked(
+    bytes: [u8],
+) -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> fails { Error } {
+    let root = parked_root_array(bytes)?
+    let iter = root
+    let out = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    while parked_next_elem(mut iter)? is .Some(item) {
+        let (window, rect) = decode_parked_pair(item)?
+        if out.replace(window, rect) is .Some(_) {
+            fail Error { kind: .Invalid, message: "duplicate map key" }
+        }
+    }
+    out
+}
+
+priv fn salvage_parked_strict(bytes: [u8]) -> Salvage fails { Error } {
+    let root = parked_root_array(bytes)?
+    let iter = root
+    let kept = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    let quarantined_raw: Vec<str> = []
+    while parked_next_elem(mut iter)? is .Some(item) {
+        let raw_bytes = try {
+            item.raw()?
+        } catch {
+            bad => fail Error { kind: .Invalid, message: bad.format() }
+        }
+        let raw = try {
+            std.text.from_utf8_slice(raw_bytes)?
+        } catch {
+            std.Malformed { .. } => fail Error {
+                kind: .Invalid
+                message: "invalid UTF-8 in JSON array entry"
+            }
+        }
+        match try decode_parked_pair(item) {
+            .Ok((window, rect)) if !kept.contains(window) => {
+                kept.insert(window, rect)
+            }
+            .Ok(_) | .Err(_) => {
+                quarantined_raw.push(move raw)
+            }
+        }
+    }
+    Salvage { kept: move kept, quarantined_raw: move quarantined_raw }
+}
+
+/// Splits a JSON array into valid parked-window entries (keeping the first of any duplicate window)
+/// and raw JSON strings for everything else. Returns `.None` when `bytes` is not a valid JSON array
+/// or has trailing data.
+pub fn salvage_parked(bytes: [u8]) -> Option<Salvage> {
+    (try salvage_parked_strict(bytes)).ok()
+}
+
+priv fn parked_file_name(path: str) -> str {
+    match try std.path.file_name(path) {
+        .Ok(name) => name
+        .Err(_) => ""
+    }
+}
+
+priv fn parked_file_stem(path: str) -> str {
+    let os_path = std.path.OsPath.from_str(path)
+    match os_path.file_stem() {
+        .Some(stem) => std.text.from_utf8_lossy(stem)
+        .None => ""
+    }
+}
+
+priv fn parked_with_file_name(path: str, name: str) -> str {
+    match try std.path.parent(path) {
+        .Ok(parent) if !parent.is_empty() => std.path.join(parent, name)
+        .Ok(_) | .Err(_) => name.clone()
+    }
+}
+
+/// Darwin `EOPNOTSUPP` (distinct from `ENOTSUP` = 45; absent from `std.os` in Blood `v0.0.26`).
+priv const DARWIN_EOPNOTSUPP: i32 = 102
+/// POSIX `EMLINK` on Linux and macOS (absent from `std.os` in Blood `v0.0.26`).
+priv const POSIX_EMLINK: i32 = 31
+
+priv fn quarantine_slot_path(path: str, stem: str, slot: u64) -> str {
+    let name = if slot == 1 {
+        "$stem.corrupt.json"
+    } else {
+        "$stem.corrupt.$slot.json"
+    }
+    parked_with_file_name(path, name)
+}
+
+priv fn has_free_quarantine_slot(path: str, stem: str) -> bool needs { std.sys.Fs } {
+    for slot in 1..(QUARANTINE_SLOTS + 1) {
+        if path_is_missing(quarantine_slot_path(path, stem, slot)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_hardlink_unsupported(error: std.sys.IoError) -> bool {
+    match error.kind {
+        // `EPERM` is returned by FAT/exFAT and some FUSE mounts on `link(2)` and maps to
+        // `.NotPermitted` (distinct from `EACCES` / `.Denied`).
+        .NotPermitted => true
+        .Other { code } => code == std.os.ENOTSUP
+            || code == std.os.ENOSYS
+            || code == std.os.EXDEV
+            || code == POSIX_EMLINK
+            || (std.os.macos() && code == DARWIN_EOPNOTSUPP)
+        _ => false
+    }
+}
+
+/// Fallback for filesystems without hard-link support: exclusively creates `candidate_os` with
+/// `O_CREAT | O_EXCL` (mode `0600`, refusing existing files and dangling symlinks), writes, and
+/// syncs it. Returns `false` when `candidate_os` already exists.
+priv fn write_quarantine_exclusive(
+    candidate_os: std.path.OsPath,
+    bytes: [u8],
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(candidate_os, .CreateNew, OWNER_ONLY_FILE_MODE)?
+    } catch {
+        error => {
+            if error.kind is .Exists {
+                return false
+            }
+            fail Error { kind: .Quarantine, message: format_os_error(error) }
+        }
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if write_err is .Some(error) {
+        std.sys.Fs.close_quiet(move fd)
+        match try std.sys.Fs.remove_os(candidate_os) {
+            .Ok(_) | .Err(_) => {}
+        }
+        fail Error { kind: .Quarantine, message: format_os_error(error) }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        error => {
+            match try std.sys.Fs.remove_os(candidate_os) {
+                .Ok(_) | .Err(_) => {}
+            }
+            fail Error { kind: .Quarantine, message: format_os_error(error) }
+        }
+    }
+    true
+}
+
+/// Writes, tightens (`0600`), syncs, and closes a staged quarantine file, then atomically claims
+/// the first free `<stem>.corrupt[.N].json` slot via `link_os` (never renaming over an existing
+/// file or symlink), falling back to exclusive `CreateNew` on filesystems without hard-link
+/// support. Always unlinks `tmp` before returning.
+priv fn publish_quarantine_staged(
+    move tmp: std.path.OsPath,
+    move fd: std.os.Fd,
+    path: str,
+    stem: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { Error } {
+    defer {
+        let _ = try std.sys.Fs.remove_os(tmp)
+    }
+    let stage_err: Option<std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if stage_err is .Some(error) {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { kind: .Quarantine, message: format_os_error(error) }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        error => fail Error { kind: .Quarantine, message: format_os_error(error) }
+    }
+
+    for slot in 1..(QUARANTINE_SLOTS + 1) {
+        let candidate = quarantine_slot_path(path, stem, slot)
+        let candidate_os = std.path.OsPath.from_str(candidate)
+        match try std.sys.Fs.link_os(tmp, candidate_os) {
+            .Ok(_) => return candidate
+            .Err(error) if error.kind is .Exists => {}
+            .Err(error) if is_hardlink_unsupported(error) => {
+                if write_quarantine_exclusive(candidate_os, bytes)? {
+                    return candidate
+                }
+            }
+            .Err(error) => fail Error { kind: .Quarantine, message: format_os_error(error) }
+        }
+    }
+    fail Error { kind: .Quarantine, message: "every quarantine file name is taken" }
+}
+
+priv fn quarantine_parked(
+    path: str,
+    reason: str,
+    entries_raw: [str],
+) -> str needs { std.sys.Fs } fails { Error } {
+    let stem = parked_file_stem(path)
+    if !has_free_quarantine_slot(path, stem) {
+        fail Error { kind: .Quarantine, message: "every quarantine file name is taken" }
+    }
+
+    let source_name = parked_file_name(path)
+    let w = std.json.Writer.new()
+    try {
+        w.begin_object()
+        w.field_str("source", source_name)
+        w.field_str("error", reason)
+        w.key("entries")
+        w.begin_array()
+        for entry in entries_raw {
+            w.raw(entry)?
+        }
+        w.end_array()
+        w.end_object()
+    } catch {
+        bad => fail Error { kind: .Quarantine, message: bad.format() }
+    }
+    let compact = w.finish()
+    // Wrapping a depth-127 entry in `{"entries":[...]}` exceeds `std.json.MAX_DEPTH` (128) in
+    // `format_pretty`; fall back to compact JSON so valid sibling windows can still be salvaged.
+    let formatted = match try spaceman.format_json_pretty(compact) {
+        .Ok(pretty) => pretty
+        .Err(_) => compact
+    }
+    let bytes = std.bytes.of_str(formatted)
+
+    let stage_anchor = quarantine_slot_path(path, stem, 1)
+    let staged = try {
+        std.sys.AtomicFile.create(stage_anchor, OWNER_ONLY_FILE_MODE)?
+    } catch {
+        error => fail Error { kind: .Quarantine, message: format_os_error(error) }
+    }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let target = publish_quarantine_staged(move tmp, move fd, path, stem, bytes)?
+    let parent = parent_dir_or_dot(path)
+    try {
+        sync_dir_ordered(parent)?
+    } catch {
+        error => {
+            // `target` was freshly created and `path` has not been rewritten yet; release the slot.
+            match try std.sys.Fs.remove(target) {
+                .Ok(_) | .Err(_) => {}
+            }
+            fail Error { kind: .Quarantine, message: format_os_error(error) }
+        }
+    }
+    target
+}
+
+/// Reads parked windows from `path`, salvaging a damaged JSON array by quarantining unreadable or
+/// duplicate entries to a mode-`0600` sibling file before atomically rewriting `path`.
+pub fn load_parked_at(
+    path: str,
+) -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> needs { std.sys.Fs, std.Log } fails { Error } {
+    let maybe_bytes = try {
+        read_optional_bytes(path)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read parked-window state: ${format_os_error(error)}" }
+    }
+    let .Some(bytes) = maybe_bytes else {
+        return std.BTreeMap.new()
+    }
+    let reason = match try decode_parked(bytes) {
+        .Ok(parked) => return parked
+        .Err(error) => "parked-window state is invalid: $error"
+    }
+    let .Some(salvaged) = salvage_parked(bytes) else {
+        fail Error { kind: .Invalid, message: reason }
+    }
+    let quarantine_path = try {
+        quarantine_parked(path, reason, salvaged.quarantined_raw)?
+    } catch {
+        cause => fail Error {
+            kind: .Quarantine
+            message: "$reason; could not quarantine its unreadable entries: $cause"
+        }
+    }
+    let kept_count = salvaged.kept.len()
+    let bad_count = salvaged.quarantined_raw.len()
+    let quarantine_name = parked_file_name(quarantine_path)
+    std.Log.warn(
+        "$reason; restoring $kept_count parked windows and moving $bad_count unreadable entries to $quarantine_name",
+    )
+    let encoded = encode_parked(salvaged.kept)
+    let encoded_bytes = std.bytes.of_str(encoded)
+    if (try write_atomic(path, encoded_bytes)) is .Err(cause) {
+        std.Log.warn("could not rewrite salvaged parked-window state: ${format_os_error(cause)}")
+    }
+    match move salvaged {
+        Salvage { kept, quarantined_raw: _ } => kept
+    }
+}
+
+/// Reads `parked-windows.json` from Application Support.
+pub fn load_parked(
+) -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> needs { std.sys.Env, std.sys.Fs, std.Log } fails { Error } {
+    let .Some(path) = application_support_path(PARKED_WINDOWS_FILE)? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    load_parked_at(path)?
+}
+
+/// Atomically writes `parked` to `path`, logging a warning if the write takes at least 500 ms.
+pub fn save_parked_at(
+    path: str,
+    parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let started = std.sys.Clock.now()
+    let encoded = encode_parked(parked)
+    let bytes = std.bytes.of_str(encoded)
+    let write_result = try write_atomic(path, bytes)
+    let finished = std.sys.Clock.now()
+    let elapsed_ms = if finished > started { (finished - started) / NANOS_PER_MILLI } else { 0u64 }
+    if elapsed_ms >= SLOW_PARKED_WRITE_MS {
+        std.Log.warn("slow parked-window state write: ${elapsed_ms}ms")
+    }
+    match move write_result {
+        .Ok(_) => {}
+        .Err(error) => fail Error {
+            kind: .Write
+            message: "failed to write parked-window state: ${format_os_error(error)}"
+        }
+    }
+}
+
+/// Atomically writes `parked-windows.json` under Application Support.
+pub fn save_parked(
+    parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let .Some(path) = application_support_path(PARKED_WINDOWS_FILE)? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    save_parked_at(path, parked)?
+}

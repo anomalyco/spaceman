@@ -1,0 +1,294 @@
+/// Startup path resolution, dev-bundle isolation guard, monotonic clock helpers, and `agent.log`
+/// formatting for `spaceman-agent`.
+///
+/// All environment variables are read once on the main thread via `std.sys.Env.var_strict` and
+/// passed as an owned `AgentPaths` into `fork` tasks because `std.sys.Env` is not shareable.
+namespace spaceman_agent
+
+priv const AGENT_NANOS_PER_MILLI: u64 = 1_000_000
+
+/// Category of failure when resolving `AgentPaths`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AgentPaths.Error.Kind {
+    HomeUnavailable
+    InvalidEnv
+    IsolationRefused
+}
+
+/// Failure returned by `AgentPaths.resolve`.
+@derive(Eq)
+pub struct AgentPaths.Error {
+    pub kind: AgentPaths.Error.Kind
+    pub message: str
+}
+
+pub fn AgentPaths.Error.to_str(error: AgentPaths.Error) -> str {
+    error.message.clone()
+}
+
+/// Process exit code for a startup path-resolution failure (`2` for isolation/env refusals).
+pub fn AgentPaths.Error.exit_code(error: AgentPaths.Error) -> u8 {
+    match error.kind {
+        .IsolationRefused | .InvalidEnv => 2u8
+        .HomeUnavailable => 1u8
+    }
+}
+
+impl std.Show for AgentPaths.Error {
+    fn show(error: AgentPaths.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// All filesystem paths and startup environment flags resolved once on the main thread.
+@derive(Eq, Show)
+pub struct AgentPaths {
+    pub bundle_id: str
+    pub support_dir: str
+    pub support_overridden: bool = false
+    pub config: str
+    pub config_overridden: bool
+    pub parked_windows: str
+    pub workspace_state: str
+    pub window_memory: str
+    pub journal: str
+    pub journal_rotated: str
+    pub agent_log: str
+    pub control_socket: str
+    pub updates_dir: str
+    pub updates_disabled: bool
+    pub managed_display: Option<str>
+    pub home_dir: Option<str> = .None
+}
+
+priv fn read_agent_env_strict(
+    name: str,
+) -> Option<str> needs { std.sys.Env } fails { AgentPaths.Error } {
+    try {
+        std.sys.Env.var_strict(name)?
+    } catch {
+        std.Malformed { .. } => fail AgentPaths.Error {
+            kind: .InvalidEnv
+            message: "$name must be valid UTF-8"
+        }
+    }
+}
+
+priv fn agent_bundle_label(bundle_id: str) -> str {
+    if bundle_id.is_empty() {
+        "unbundled"
+    } else {
+        bundle_id.clone()
+    }
+}
+
+/// Resolves every `spaceman-agent` path from `std.sys.Env` using strict UTF-8 reads.
+///
+/// When `bundle_id == "anomaly.spaceman"`, defaults to `$HOME/Library/Application Support/Spaceman`
+/// and honors `SPACEMAN_APPLICATION_SUPPORT` and `SPACEMAN_CONFIG`. For any other `bundle_id`
+/// (including `anomaly.spaceman.blood-dev` and `""`), defaults to
+/// `$HOME/Library/Application Support/Spaceman-blood-dev` and refuses to start (exit `2`) if
+/// `SPACEMAN_APPLICATION_SUPPORT` or `SPACEMAN_CONFIG` resolves to or inside
+/// `$HOME/Library/Application Support/Spaceman` (across case, relative paths, and symlinks).
+pub fn AgentPaths.resolve(
+    bundle_id: str,
+) -> AgentPaths needs { std.sys.Env, std.sys.Fs } fails { AgentPaths.Error } {
+    let is_release = bundle_id == spaceman.store.RELEASE_BUNDLE_ID
+    let support_override = read_agent_env_strict("SPACEMAN_APPLICATION_SUPPORT")?
+    let config_override = read_agent_env_strict("SPACEMAN_CONFIG")?
+    let disable_updates = read_agent_env_strict("SPACEMAN_DISABLE_UPDATES")?
+    let managed_display = read_agent_env_strict("SPACEMAN_MANAGED_DISPLAY")?
+    let home = read_agent_env_strict("HOME")?
+
+    let (support_dir, support_overridden, config, config_overridden, resolved_home) = if is_release {
+        let has_support = support_override.is_some()
+        let dir = match move support_override {
+            .Some(override_dir) => override_dir
+            .None => match home {
+                .Some(home_dir) if !home_dir.is_empty() =>
+                    std.path.join(home_dir, spaceman.store.LIVE_SUPPORT_SUFFIX)
+                _ => fail AgentPaths.Error {
+                    kind: .HomeUnavailable
+                    message: "HOME is unavailable"
+                }
+            }
+        }
+        let has_config = config_override.is_some()
+        let config_file = match move config_override {
+            .Some(path) => path
+            .None => std.path.join(dir, "config.toml")
+        }
+        let home_value: Option<str> = match home {
+            .Some(home_dir) if !home_dir.is_empty() => .Some(home_dir.clone())
+            _ => .None
+        }
+        (move dir, has_support, move config_file, has_config, move home_value)
+    } else {
+        let label = "${agent_bundle_label(bundle_id)} agent"
+        let resolved = match try spaceman.store.resolve_dev_paths(
+            label,
+            home,
+            support_override,
+            config_override,
+        ) {
+            .Ok(paths) => paths
+            .Err(error) => fail AgentPaths.Error {
+                kind: match error.kind {
+                    .HomeUnavailable => .HomeUnavailable
+                    .IsolationRefused => .IsolationRefused
+                }
+                message: error.message.clone()
+            }
+        }
+        let home_value: Option<str> = .Some(resolved.home_dir.clone())
+        (
+            resolved.support_dir.clone(),
+            resolved.support_overridden,
+            resolved.config.clone(),
+            resolved.config_overridden,
+            move home_value,
+        )
+    }
+    let updates_disabled = match disable_updates {
+        .Some(value) => value == "1"
+        .None => false
+    }
+
+    AgentPaths {
+        bundle_id: bundle_id.clone()
+        parked_windows: std.path.join(support_dir, spaceman.store.PARKED_WINDOWS_FILE)
+        workspace_state: std.path.join(support_dir, spaceman.store.WORKSPACE_STATE_FILE)
+        window_memory: std.path.join(support_dir, spaceman.store.WINDOW_MEMORY_FILE)
+        journal: std.path.join(support_dir, spaceman.JOURNAL_FILE)
+        journal_rotated: std.path.join(support_dir, spaceman.ROTATED_JOURNAL_FILE)
+        agent_log: std.path.join(support_dir, spaceman.store.AGENT_LOG_FILE)
+        control_socket: std.path.join(support_dir, spaceman.control.SOCKET_FILE)
+        updates_dir: std.path.join(support_dir, "updates")
+        support_dir: move support_dir
+        support_overridden
+        config: move config
+        config_overridden
+        updates_disabled
+        managed_display: move managed_display
+        home_dir: move resolved_home
+    }
+}
+
+/// Returns `path`'s modification timestamp following symlinks, or `.None` when missing/unreadable.
+priv fn config_modified_at(path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(meta) => .Some(meta.modified)
+        .Err(_) => .None
+    }
+}
+
+/// Shared monotonic clock reading used by `Backend.Live`, `LoopHost.Live`, and `SpaceTimes`.
+priv fn monotonic_now() -> std.time.Instant needs { std.sys.Clock } {
+    std.time.Instant { ns: std.sys.Clock.now() }
+}
+
+/// Shared monotonic clock reading in whole milliseconds (for `Hud.Flow` timers).
+priv fn monotonic_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / AGENT_NANOS_PER_MILLI
+}
+
+priv fn format_millis_padded(millis: u64) -> str {
+    if millis < 10 {
+        "00$millis"
+    } else if millis < 100 {
+        "0$millis"
+    } else {
+        "$millis"
+    }
+}
+
+/// Appends one `[secs.mmm] line\n` record to `agent.log` (mode `0600`, rotating at 5 MiB).
+/// Routes through `Platform.log_write` so one mutex-guarded sink owns rotation and `STDERR_FILENO`
+/// (or writes straight to a TTY); falls back to `spaceman.store.append_agent_log` when unredirected.
+priv fn append_agent_log_line(
+    log_path: str,
+    line: str,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    if log_path.is_empty() {
+        return
+    }
+    let now_ms = spaceman.store.unix_millis()
+    let secs = now_ms / 1_000u64
+    let subsec = format_millis_padded(now_ms % 1_000u64)
+    let formatted = "[$secs.$subsec] $line\n"
+    if spaceman.macos.Platform.log_write(formatted) {
+        return
+    }
+    spaceman.store.append_agent_log(log_path, formatted)
+}
+
+priv fn release_atomic_bool(move flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move flag)
+}
+
+/// Appends one line to the arrangement journal, logging only the first failure of each streak.
+priv fn append_journal_logged(
+    paths: AgentPaths,
+    move line: spaceman.JournalLine,
+    failed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    match try spaceman.store.append_journal(paths.journal, paths.journal_rotated, line) {
+        .Ok(()) => {
+            failed.with { flag => flag.store(false, .Relaxed) }
+        }
+        .Err(error) => {
+            let already_failed = failed.with { flag => flag.swap(true, .Relaxed) }
+            if !already_failed {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "arrangement journal unavailable: ${error.to_str()}",
+                )
+            }
+        }
+    }
+}
+
+/// Routes `std.Log` warnings and info records from `spaceman.store` into `agent.log`.
+pub layer Log.AgentFile(move log_path: str): std.Log needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        match level {
+            .Info | .Warn | .Error => true
+            .Trace | .Debug => false
+        }
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _span_context: Option<std.log.SpanContext>,
+        msg: str,
+        _fields: [std.log.Field],
+    ) {
+        match level {
+            .Info | .Warn | .Error => append_agent_log_line(log_path, msg)
+            .Trace | .Debug => {}
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

@@ -1,0 +1,567 @@
+/// The main thread's keyboard as one state machine: Spaceman's global hotkeys, the passive key
+/// tap that checks macOS delivered them, Secure Event Input pausing them, the holds Settings >
+/// Shortcuts and the setup tour put on them, and the modifier chord the Window overlay Lab
+/// watches.
+///
+/// It is pure. Every reading and side effect goes through the `InputPort` service and every call
+/// takes the time, so tests drive it with an in-memory layer and a stepped clock. Zero
+/// capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// The least time between two re-registrations caused by undelivered presses.
+priv const HEAL_COOLDOWN_MS: i64 = 5_000
+/// How often the keyboard layout is compared with the one the hotkeys were planned for.
+priv const LAYOUT_CHECK_INTERVAL_MS: i64 = 1_000
+
+/// Opaque handle identifying one live `InputPort` hotkey registration.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct HotkeyRegistrationId {
+    priv raw: u64
+}
+
+pub fn HotkeyRegistrationId.from_raw(raw: u64) -> HotkeyRegistrationId {
+    HotkeyRegistrationId { raw }
+}
+
+pub fn HotkeyRegistrationId.raw(id: HotkeyRegistrationId) -> u64 {
+    id.raw
+}
+
+/// Category of failure reported by an `InputPort` operation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InputPort.Error.Kind {
+    Plan
+    Register
+    Layout
+}
+
+/// Failure reported by an `InputPort` operation.
+@derive(Eq)
+pub struct InputPort.Error {
+    pub kind: InputPort.Error.Kind
+    pub message: str
+}
+
+pub fn InputPort.Error.to_str(error: InputPort.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for InputPort.Error {
+    fn show(error: InputPort.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Modifier keys currently held and whether a mouse button is down.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct InputPort.PointerModifiers {
+    pub modifiers: Modifiers
+    pub mouse: MouseButton = .Up
+}
+
+/// Everything the input supervisor reads from or does to the system.
+pub service InputPort {
+    /// Plans `shortcuts` on the current keyboard layout.
+    fn plan(workspaces: [WorkspaceId], shortcuts: Shortcuts) -> HotkeyPlan fails { InputPort.Error }
+    /// Registers a plan's hotkeys with Carbon and returns its handle and active table.
+    fn register(move plan: HotkeyPlan) -> (HotkeyRegistrationId, HotkeyTable) fails { InputPort.Error }
+    /// Releases a previously registered hotkey set.
+    fn unregister(id: HotkeyRegistrationId)
+    /// The current keyboard layout fingerprint.
+    fn layout() -> KeyboardLayout.Fingerprint fails { InputPort.Error }
+    /// Installs the passive key tap, once.
+    fn listen()
+    /// Whether any process holds Secure Event Input.
+    fn secure_input() -> bool
+    /// Who macOS says holds Secure Event Input.
+    fn secure_input_holder() -> Option<SecureInputHolder>
+    /// The modifiers held and whether a mouse button is down.
+    fn modifiers() -> InputPort.PointerModifiers
+    /// Appends a diagnostic log line.
+    fn log(line: str)
+    /// Records a structured journal event.
+    fn journal(move event: JournalEvent)
+    /// Shows a paused toast in the Workspace HUD.
+    fn toast(message: str)
+    /// Sets or clears the menu bar's Secure Input line.
+    fn menu_line(line: Option<str>)
+}
+
+/// Whether automatic tiling is running when a hotkey arrives or a tick executes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AutomaticMode {
+    Paused
+    Active
+}
+
+/// Whether `[labs] window_overlay` is enabled.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OverlayLab {
+    Disabled
+    Enabled
+}
+
+/// Where the keyboard stands.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InputSupervisor.State {
+    Off
+    Normal
+    SecureInput
+    Held { reason: InputSupervisor.HoldReason }
+}
+
+/// Internal registration lifecycle state for `InputSupervisor`.
+priv enum SupervisorKeys {
+    Off
+    Live {
+        id: HotkeyRegistrationId
+        table: HotkeyTable
+    }
+    /// Unregistered for a hold; `pending` is a table saved meanwhile.
+    Held {
+        reason: InputSupervisor.HoldReason
+        pending: Option<Shortcuts>
+    }
+}
+
+/// What a change to the registration asks of the agent.
+@derive(Eq, Show)
+pub enum InputSupervisor.Upkeep {
+    /// Nothing.
+    Kept
+    /// The shortcuts registered again: a registration error is resolved.
+    Registered
+    /// The saved `[shortcuts]` table is in effect, or will be at the next registration: a
+    /// rejection is resolved.
+    Applied
+    /// The layout or plan could not be read; the registered shortcuts keep running.
+    Trouble { message: str }
+    /// No shortcut is registered and none could be: tiling must stop.
+    Lost { message: str }
+    /// The saved table was rejected; the previous one still runs.
+    Rejected { reason: str }
+    /// The saved table was rejected (`rejected`), and the previous one could not be registered
+    /// again either (`error`): tiling must stop.
+    RejectedLost { error: str, rejected: str }
+}
+
+/// What a delivered hotkey does.
+@derive(Eq, Show)
+pub struct InputSupervisor.Pressed {
+    /// Run this for the user.
+    pub run: Option<WorkerAction> = .None
+    pub overlay: Option<OverlayHold.Change> = .None
+}
+
+pub fn InputSupervisor.Pressed.default() -> InputSupervisor.Pressed {
+    InputSupervisor.Pressed {}
+}
+
+impl std.Default for InputSupervisor.Pressed {
+    fn default() -> InputSupervisor.Pressed { InputSupervisor.Pressed {} }
+}
+
+/// A press macOS saw but never delivered.
+@derive(Eq, Show)
+pub struct InputSupervisor.Healed {
+    pub upkeep: InputSupervisor.Upkeep
+    /// The missed press's action, to run if tiling still is.
+    pub run: WorkerAction
+}
+
+/// Pure keyboard and global-hotkey supervisor driven over `InputPort`.
+pub struct InputSupervisor {
+    priv workspaces: Vec<WorkspaceId>
+    /// The table registered, held, or registered next. A rejected replacement leaves it as is.
+    priv shortcuts: Shortcuts
+    priv keys: SupervisorKeys
+    /// Settings has been recording a chord since then.
+    priv recording_since: Option<std.time.Instant>
+    priv delivery: DeliveryWatch
+    priv last_heal: Option<std.time.Instant>
+    priv last_layout_check: Option<std.time.Instant>
+    priv secure: SecureInputWatch
+    /// The menu bar line on show.
+    priv menu_line: Option<str>
+    priv taps: TapReports
+    /// `[labs] window_overlay`, and whether its chord is held long enough to show it.
+    priv overlay_lab: OverlayLab
+    priv overlay: OverlayHold
+}
+
+/// Creates a stopped supervisor for `workspaces` and `shortcuts`.
+pub fn InputSupervisor.new(
+    move workspaces: Vec<WorkspaceId>,
+    move shortcuts: Shortcuts,
+    overlay_lab: OverlayLab,
+) -> InputSupervisor {
+    InputSupervisor {
+        workspaces: move workspaces
+        shortcuts: move shortcuts
+        keys: .Off
+        recording_since: .None
+        delivery: delivery_watch_new()
+        last_heal: .None
+        last_layout_check: .None
+        secure: SecureInputWatch.new()
+        menu_line: .None
+        taps: tap_reports_new()
+        overlay_lab
+        overlay: OverlayHold.new()
+    }
+}
+
+/// Where the keyboard currently stands.
+pub fn InputSupervisor.state(supervisor: InputSupervisor) -> InputSupervisor.State {
+    match supervisor.keys {
+        .Off => .Off
+        .Held { reason, .. } => .Held { reason }
+        .Live { table, .. } => {
+            if supervisor.secure.is_active() && table.pauses_under_secure_input() {
+                .SecureInput
+            } else {
+                .Normal
+            }
+        }
+    }
+}
+
+/// The active, held, or next-to-register `[shortcuts]` table.
+pub fn InputSupervisor.shortcuts(supervisor: InputSupervisor) -> view Shortcuts {
+    supervisor.shortcuts
+}
+
+/// The enabled workspaces this supervisor plans hotkeys for.
+pub fn InputSupervisor.workspaces(supervisor: InputSupervisor) -> [WorkspaceId] {
+    supervisor.workspaces.view_of()
+}
+
+/// Live Secure Input hold once an episode has lasted past a blip or swallowed an Option press.
+pub fn InputSupervisor.secure_input(supervisor: InputSupervisor) -> Option<UiSecureInput> {
+    supervisor.secure.ui_state()
+}
+
+/// Whether the shortcuts are registered, or only held off.
+pub fn InputSupervisor.has_shortcuts(supervisor: InputSupervisor) -> bool {
+    supervisor.state() != .Off
+}
+
+/// Installs the passive key tap, which reports presses to check delivery against.
+pub fn InputSupervisor.listen(_supervisor: InputSupervisor) needs { InputPort } {
+    InputPort.listen()
+}
+
+/// Registers the shortcuts unless they are registered or held. Fails with the menu's status.
+pub fn InputSupervisor.start(
+    mut supervisor: InputSupervisor,
+) needs { InputPort } fails { InputPort.Error } {
+    if supervisor.has_shortcuts() {
+        return
+    }
+    let plan = match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+        .Ok(planned) => move planned
+        .Err(error) => fail InputPort.Error {
+            kind: error.kind
+            message: "Hotkeys unavailable: ${error.message}"
+        }
+    }
+    match (try supervisor_register(mut supervisor, move plan, "registered")) {
+        .Ok(_) => ()
+        .Err(error) => fail InputPort.Error {
+            kind: error.kind
+            message: "Hotkeys unavailable: ${error.message}"
+        }
+    }
+}
+
+/// Unregisters the shortcuts as tiling stops, ending any hold. A table saved during the hold
+/// becomes the one the next start registers; returns whether there was one.
+pub fn InputSupervisor.stop(mut supervisor: InputSupervisor) -> bool needs { InputPort } {
+    delivery_watch_clear(mut supervisor.delivery)
+    let previous = std.mem.replace(mut supervisor.keys, .Off)
+    match move previous {
+        .Live { id, .. } => {
+            InputPort.unregister(id)
+            false
+        }
+        .Held { pending, .. } => match move pending {
+            .Some(next) => {
+                supervisor.shortcuts = move next
+                true
+            }
+            .None => false
+        }
+        .Off => false
+    }
+}
+
+/// Carbon delivered hotkey `id`. When `mode` is `.Active`, tiling runs so the shortcut does too.
+pub fn InputSupervisor.hotkey(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    id: u32,
+    mode: AutomaticMode,
+) -> InputSupervisor.Pressed needs { InputPort } {
+    let overlay = InputSupervisor.interrupt_overlay(mut supervisor, now)
+    let .Some((action, description)) = InputSupervisor.binding(supervisor, id) else {
+        // Carbon delivered a press for a table it just replaced or released.
+        InputPort.log("hotkey: dropped id $id: no shortcut is registered for it now")
+        return InputSupervisor.Pressed { run: .None, overlay }
+    }
+    delivery_watch_delivered(mut supervisor.delivery, id, now)
+    let run: Option<WorkerAction> = match mode {
+        .Active => {
+            InputPort.log("hotkey: $description")
+            .Some(move action)
+        }
+        .Paused => {
+            InputPort.log("hotkey: $description ignored: tiling is paused")
+            .None
+        }
+    }
+    InputSupervisor.Pressed { run: move run, overlay }
+}
+
+/// Logs a delivered hotkey that does nothing, with why.
+pub fn InputSupervisor.refuse_hotkey(
+    supervisor: InputSupervisor,
+    id: u32,
+    why: str,
+) needs { InputPort } {
+    let line = match InputSupervisor.binding(supervisor, id) {
+        .Some((_, description)) => "hotkey: $description ignored: $why"
+        .None => "hotkey: id $id ignored: $why"
+    }
+    InputPort.log(line)
+}
+
+/// What the passive key tap heard.
+pub fn InputSupervisor.key(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    event: KeyEvent,
+) -> Option<OverlayHold.Change> needs { InputPort } {
+    match event {
+        .OptionChord { key_code, modifiers } => {
+            let overlay = InputSupervisor.interrupt_overlay(mut supervisor, now)
+            if !(supervisor.secure.is_active() && pauses_under_secure_input(modifiers)) {
+                if InputSupervisor.hotkey_id_for(supervisor, key_code, modifiers) is .Some(id) {
+                    delivery_watch_pressed(mut supervisor.delivery, id, now)
+                }
+            }
+            overlay
+        }
+        .OptionDown { modifiers } => {
+            supervisor_option_down(mut supervisor, now, modifiers)
+            .None
+        }
+        // The Command+Tab switcher's event, handled beside the supervisor.
+        .CommandUp => .None
+        .TapDisabled { reason } => {
+            supervisor_tap_disabled(mut supervisor, now, reason)
+            .None
+        }
+    }
+}
+
+/// One main-thread tick: reads Secure Input and the overlay's chord. Returns what the overlay
+/// should do.
+pub fn InputSupervisor.tick(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    mode: AutomaticMode,
+) -> Option<OverlayHold.Change> needs { InputPort } {
+    let overlay = InputSupervisor.sample_overlay(mut supervisor, now, mode)
+    supervisor_poll_secure_input(mut supervisor, now)
+    overlay
+}
+
+/// Discards pending key-tap presses and early deliveries so stale chords cannot replay across a
+/// session lock or sleep.
+pub fn InputSupervisor.clear_pending_delivery(mut supervisor: InputSupervisor) {
+    delivery_watch_clear(mut supervisor.delivery)
+}
+
+/// A shortcut the key tap saw but Carbon never delivered means macOS dropped the registrations:
+/// register them again (once per cooldown) and run the missed press.
+pub fn InputSupervisor.heal(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+) -> Option<InputSupervisor.Healed> needs { InputPort } {
+    let .Some(id) = delivery_watch_missed(mut supervisor.delivery, now) else {
+        return .None
+    }
+    let .Some((run, description)) = InputSupervisor.binding(supervisor, id) else {
+        return .None
+    }
+    let cooldown = std.time.millis(HEAL_COOLDOWN_MS)
+    let cooling = match supervisor.last_heal {
+        .Some(healed) => elapsed_since(healed, now) < cooldown
+        .None => false
+    }
+    if cooling {
+        InputPort.log("hotkey: $description pressed but macOS did not deliver it")
+        return .Some(InputSupervisor.Healed { upkeep: .Kept, run: move run })
+    }
+    InputPort.log(
+        "hotkey: $description pressed but macOS did not deliver it; registering shortcuts again",
+    )
+    supervisor.last_heal = .Some(now)
+    let upkeep: InputSupervisor.Upkeep =
+        match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+            .Ok(plan) => supervisor_reregister(mut supervisor, move plan)
+            .Err(error) => {
+                InputPort.log("hotkeys: could not plan shortcuts: ${error.message}")
+                .Kept
+            }
+        }
+    .Some(InputSupervisor.Healed { upkeep: move upkeep, run: move run })
+}
+
+/// Registers the shortcuts again when the keyboard layout changed under them, at most once per
+/// check interval.
+pub fn InputSupervisor.check_layout(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    let interval = std.time.millis(LAYOUT_CHECK_INTERVAL_MS)
+    if supervisor.last_layout_check is .Some(at) {
+        if elapsed_since(at, now) < interval {
+            return .Kept
+        }
+    }
+    supervisor.last_layout_check = .Some(now)
+    let planned_for = match supervisor.keys {
+        .Live { table, .. } => table.fingerprint().to_owned()
+        .Off | .Held => return .Kept
+    }
+    match (try InputPort.layout()) {
+        .Ok(current) => {
+            if current == planned_for {
+                return .Kept
+            }
+        }
+        .Err(error) => {
+            return .Trouble { message: "Hotkeys unavailable: ${error.message}" }
+        }
+    }
+    // Resolve and validate while the old registrations remain active. Carbon cannot register the
+    // replacement chords until those are released.
+    match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+        .Ok(plan) => {
+            if plan.fingerprint().to_owned() != planned_for {
+                InputPort.log("hotkeys: keyboard layout changed")
+                supervisor_reregister(mut supervisor, move plan)
+            } else {
+                .Kept
+            }
+        }
+        .Err(error) => .Trouble { message: "Hotkeys unavailable: ${error.message}" }
+    }
+}
+
+/// Enables or disables `[labs] window_overlay` chord sampling.
+pub fn InputSupervisor.set_overlay_lab(mut supervisor: InputSupervisor, lab: OverlayLab) {
+    supervisor.overlay_lab = lab
+}
+
+/// Current Window overlay hold state.
+pub fn InputSupervisor.overlay_hold(supervisor: InputSupervisor) -> OverlayHold {
+    supervisor.overlay
+}
+
+/// Samples the overlay's chord, the shortcuts' base modifier with Shift: shown once held alone
+/// long enough, hidden when let go or when tiling or the Lab turns off.
+priv fn InputSupervisor.sample_overlay(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    mode: AutomaticMode,
+) -> Option<OverlayHold.Change> needs { InputPort } {
+    let gate: OverlayHold.Gate =
+        if mode is .Active && supervisor.overlay_lab is .Enabled { .Enabled } else { .Disabled }
+    if gate is .Disabled && supervisor.overlay.is_idle() {
+        return .None
+    }
+    let pointer = InputPort.modifiers()
+    // The built-in Move shortcuts' chord: the base modifier with Shift.
+    let chord = supervisor.shortcuts.modifier.with_shift()
+    supervisor.overlay.sample(now, gate, chord, pointer.modifiers, pointer.mouse)
+}
+
+/// A key press or hotkey: the overlay's chord was part of a shortcut.
+priv fn InputSupervisor.interrupt_overlay(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+) -> Option<OverlayHold.Change> {
+    if supervisor.overlay_lab is .Enabled {
+        supervisor.overlay.interrupt(now)
+    } else {
+        .None
+    }
+}
+
+priv fn InputSupervisor.binding(
+    supervisor: InputSupervisor,
+    id: u32,
+) -> Option<(WorkerAction, str)> {
+    match supervisor.keys {
+        .Live { table, .. } => table.binding(id)
+        .Off | .Held => .None
+    }
+}
+
+/// Looks up the live Carbon hotkey ID for a virtual key code and modifier mask.
+priv fn InputSupervisor.hotkey_id_for(
+    supervisor: InputSupervisor,
+    key_code: u32,
+    modifiers: u32,
+) -> Option<u32> {
+    match supervisor.keys {
+        .Live { table, .. } => table.id_for(key_code, modifiers)
+        .Off | .Held => .None
+    }
+}
+
+/// Whether any registered shortcut stops working while Secure Input is held.
+priv fn supervisor_pauses_under_secure_input(supervisor: InputSupervisor) -> bool {
+    match supervisor.keys {
+        .Live { table, .. } => table.pauses_under_secure_input()
+        .Off | .Held => false
+    }
+}
+
+/// Replaces the registration with `plan`'s, or loses it.
+priv fn supervisor_reregister(
+    mut supervisor: InputSupervisor,
+    move plan: HotkeyPlan,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    match (try supervisor_register(mut supervisor, move plan, "registered")) {
+        .Ok(_) => .Registered
+        .Err(error) => {
+            let message = "Hotkeys unavailable: ${error.message}"
+            InputPort.log(message)
+            .Lost { message: move message }
+        }
+    }
+}
+
+/// Releases the registered hotkeys, then registers `plan`'s: Carbon cannot register a replacement
+/// chord until the old one is released. `verb` says so in the log.
+priv fn supervisor_register(
+    mut supervisor: InputSupervisor,
+    move plan: HotkeyPlan,
+    verb: str,
+) needs { InputPort } fails { InputPort.Error } {
+    let previous = std.mem.replace(mut supervisor.keys, .Off)
+    if previous is .Live { id, .. } {
+        InputPort.unregister(id)
+    }
+    delivery_watch_clear(mut supervisor.delivery)
+    let (id, table) = InputPort.register(move plan)?
+    InputPort.log("hotkeys: $verb ${table.len()} shortcuts")
+    for skipped in table.skipped() {
+        InputPort.log("hotkeys: $skipped")
+    }
+    supervisor.keys = .Live { id, table: move table }
+}
+

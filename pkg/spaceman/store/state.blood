@@ -1,0 +1,434 @@
+/// Persistence for advisory mode-`0600` `window-memory.json`, `workspace-state.json`, and
+/// startup metadata recovery.
+///
+/// Privacy invariant: `window-memory.json` may contain local window titles and `AXDocument` paths;
+/// it is always opened without following symlinks, tightened to `0600`, rejected when hard-linked
+/// or oversized, and never has its contents logged.
+namespace spaceman.store
+
+/// Generous upper bound on `window-memory.json` before parsing (128 apps x 32 windows).
+pub const MAX_WINDOW_MEMORY_BYTES: u64 = 4 * 1024 * 1024
+
+/// File name of the advisory window-memory store under Application Support.
+pub const WINDOW_MEMORY_FILE: str = "window-memory.json"
+
+/// File name of the persisted workspace layout state under Application Support.
+pub const WORKSPACE_STATE_FILE: str = "workspace-state.json"
+
+/// Config and optional workspace state produced by [`recover_startup_metadata`].
+pub struct StartupMetadata {
+    pub config: spaceman.config.Config
+    pub workspace_state: Option<spaceman.WorkspaceState>
+}
+
+priv fn read_window_memory_strict(
+    path: str,
+) -> spaceman.WindowMemory needs { std.sys.Fs, std.Log } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        error => {
+            if error.kind is .NotFound {
+                return spaceman.WindowMemory.default()
+            }
+            fail Error { kind: .Read, message: "failed to read window memory state: ${format_os_error(error)}" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let meta = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to inspect window memory state: ${format_os_error(error)}" }
+    }
+    if !(meta.kind is .File) {
+        fail Error { kind: .Invalid, message: "window memory state is not a regular file" }
+    }
+    if meta.nlink > 1 {
+        fail Error { kind: .Invalid, message: "window memory state must not be hard-linked" }
+    }
+    // Tighten permissions before enforcing the size cap so oversized files are still locked down.
+    if (meta.mode & PERMISSION_BITS_MASK) != 0o600u16 {
+        if (try std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)) is .Err(error) {
+            std.Log.warn("could not tighten window memory permissions to 0600: ${format_os_error(error)}")
+        }
+    }
+    if meta.len > MAX_WINDOW_MEMORY_BYTES {
+        fail Error {
+            kind: .Invalid
+            message: "window memory state exceeds maximum size of $MAX_WINDOW_MEMORY_BYTES bytes"
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, MAX_WINDOW_MEMORY_BYTES)?
+    } catch {
+        error => fail window_memory_read_error(error)
+    }
+    let text = try {
+        bytes.into_str()?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Invalid
+            message: "window memory state is invalid: invalid UTF-8"
+        }
+    }
+    let memory = try {
+        spaceman.WindowMemory.from_json_str(text)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "window memory state is invalid: $error" }
+    }
+    try {
+        memory.validate()?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "window memory is invalid: $error" }
+    }
+    memory
+}
+
+/// Loads advisory window memory from `path`, logging a warning and returning an empty memory on
+/// any read, safety, size, or validation failure.
+pub fn load_window_memory_at(path: str) -> spaceman.WindowMemory needs { std.sys.Fs, std.Log } {
+    match try read_window_memory_strict(path) {
+        .Ok(memory) => memory
+        .Err(error) => {
+            std.Log.warn("ignoring $error")
+            spaceman.WindowMemory.default()
+        }
+    }
+}
+
+/// Loads advisory `window-memory.json` from Application Support.
+pub fn load_window_memory() -> spaceman.WindowMemory needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let path = match try application_support_path(WINDOW_MEMORY_FILE) {
+        .Ok(.Some(resolved)) => resolved
+        .Ok(.None) => return spaceman.WindowMemory.default()
+        .Err(error) => {
+            std.Log.warn("ignoring $error")
+            return spaceman.WindowMemory.default()
+        }
+    }
+    load_window_memory_at(path)
+}
+
+priv fn window_memory_read_error(error: std.sys.IoError) -> Error {
+    // `meta.kind is .File` is already verified on the open descriptor, so `.Invalid` from
+    // `read_regular_bounded_fd` reports concurrent growth past `MAX_WINDOW_MEMORY_BYTES`.
+    if error.kind is .Invalid {
+        return Error {
+            kind: .Invalid
+            message: "window memory state exceeds maximum size of $MAX_WINDOW_MEMORY_BYTES bytes"
+        }
+    }
+    Error { kind: .Read, message: "failed to read window memory state: ${format_os_error(error)}" }
+}
+
+priv struct PrunedMemoryApp {
+    priv bundle_id: str
+    priv updated_at: u64
+    priv raw_json: str
+    priv entry_bytes: u64
+    priv kept: bool
+}
+
+priv struct PrunedReturningEntry {
+    priv bundle_id: str
+    priv encoded_bytes: u64
+    priv kept: bool
+}
+
+priv fn json_string_encoded_len(text: str) -> u64 {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish().len()
+}
+
+priv fn pruned_window_memory_len(
+    apps: [PrunedMemoryApp],
+    returning: [PrunedReturningEntry],
+) -> u64 {
+    // `{"apps":{}}` is 11 bytes.
+    let total: u64 = 11
+    let kept_apps: u64 = 0
+    for app in apps {
+        if app.kept {
+            if kept_apps > 0 {
+                total += 1
+            }
+            total += app.entry_bytes
+            kept_apps += 1
+        }
+    }
+    let kept_returning: u64 = 0
+    for item in returning {
+        if item.kept {
+            if kept_returning == 0 {
+                // `,"returning":[]` is 15 bytes.
+                total += 15
+            } else {
+                total += 1
+            }
+            total += item.encoded_bytes
+            kept_returning += 1
+        }
+    }
+    total
+}
+
+priv fn oldest_kept_memory_app(apps: [PrunedMemoryApp]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_at: u64 = 0
+    for i in 0..apps.len() {
+        if apps[i].kept {
+            // `apps` is already sorted by `bundle_id` (`BTreeMap`), so strict `<` breaks ties by
+            // smallest `bundle_id`, matching `WindowMemory`'s own eviction order.
+            if best.is_none() || apps[i].updated_at < best_at {
+                best = .Some(i)
+                best_at = apps[i].updated_at
+            }
+        }
+    }
+    best
+}
+
+priv fn parse_prunable_window_memory(
+    encoded: str,
+) -> Option<(Vec<PrunedMemoryApp>, Vec<PrunedReturningEntry>)> {
+    let bytes = std.bytes.of_str(encoded)
+    let root = std.json.Cursor.new(bytes)
+    let .Ok(apps_cursor) = try root.field("apps") else { return .None }
+    let apps: Vec<PrunedMemoryApp> = []
+    let app_iter = apps_cursor
+    loop {
+        let .Ok(next) = try app_iter.next_field() else { return .None }
+        let .Some(field) = next else { break }
+        let .Ok(bundle_id) = try field.key_str() else { return .None }
+        let .Ok(updated_field) = try field.value.field("updated_at") else { return .None }
+        let .Ok(updated_at) = try updated_field.as_u64() else { return .None }
+        let .Ok(raw_bytes) = try field.value.raw() else { return .None }
+        let .Ok(raw_json) = try std.text.from_utf8_slice(raw_bytes) else { return .None }
+        let entry_bytes = json_string_encoded_len(bundle_id) + 1 + raw_json.len()
+        apps.push(PrunedMemoryApp {
+            bundle_id: move bundle_id
+            updated_at
+            raw_json: move raw_json
+            entry_bytes
+            kept: true
+        })
+    }
+    let returning: Vec<PrunedReturningEntry> = []
+    if (try root.field("returning")) is .Ok(ret_cursor) {
+        let ret_iter = ret_cursor
+        loop {
+            let .Ok(next) = try ret_iter.next_elem() else { return .None }
+            let .Some(item) = next else { break }
+            let .Ok(bundle_id) = try item.as_str() else { return .None }
+            let encoded_bytes = json_string_encoded_len(bundle_id)
+            returning.push(PrunedReturningEntry {
+                bundle_id: move bundle_id
+                encoded_bytes
+                kept: true
+            })
+        }
+    }
+    .Some((move apps, move returning))
+}
+
+priv fn emit_pruned_window_memory(
+    apps: [PrunedMemoryApp],
+    returning: [PrunedReturningEntry],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("apps")
+    w.begin_object()
+    for app in apps {
+        if app.kept {
+            w.key(app.bundle_id)
+            if (try w.raw(app.raw_json)).is_err() {
+                return "{\"apps\":{}}"
+            }
+        }
+    }
+    w.end_object()
+    let has_returning = for item in returning {
+        if item.kept {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_returning {
+        w.key("returning")
+        w.begin_array()
+        for item in returning {
+            if item.kept {
+                w.str(item.bundle_id)
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_window_memory_with_limit(memory: spaceman.WindowMemory, max_bytes: u64) -> str {
+    let encoded = memory.to_json_str()
+    if encoded.len() <= max_bytes {
+        return encoded
+    }
+    let .Some((apps, returning)) = parse_prunable_window_memory(encoded) else {
+        return "{\"apps\":{}}"
+    }
+    while pruned_window_memory_len(apps, returning) > max_bytes {
+        if oldest_kept_memory_app(apps) is .Some(index) {
+            apps[index].kept = false
+            let evicted = apps[index].bundle_id.clone()
+            for j in 0..returning.len() {
+                if returning[j].kept && returning[j].bundle_id == evicted {
+                    returning[j].kept = false
+                }
+            }
+            continue
+        }
+        let dropped_returning = for j in 0..returning.len() {
+            if returning[j].kept {
+                returning[j].kept = false
+                break true
+            }
+        } else {
+            false
+        }
+        if !dropped_returning {
+            break
+        }
+    }
+    let out = emit_pruned_window_memory(apps, returning)
+    if out.len() <= max_bytes {
+        out
+    } else {
+        "{\"apps\":{}}"
+    }
+}
+
+/// Encodes `memory` as compact JSON, leaving output at or under [`MAX_WINDOW_MEMORY_BYTES`]
+/// byte-identical to `WindowMemory.to_json_str` and deterministically evicting the oldest
+/// applications (by `updated_at`, then `bundle_id`, along with their `returning` entries) when
+/// larger so the next startup never discards the entire file.
+pub fn encode_window_memory(memory: spaceman.WindowMemory) -> str {
+    encode_window_memory_with_limit(memory, MAX_WINDOW_MEMORY_BYTES)
+}
+
+/// Atomically writes `memory` to `path` with owner-only (`0600`) permissions, pruning the oldest
+/// applications if the encoded JSON would exceed [`MAX_WINDOW_MEMORY_BYTES`].
+pub fn save_window_memory_at(
+    path: str,
+    memory: spaceman.WindowMemory,
+) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(encode_window_memory(memory))
+    try {
+        write_atomic_owner_only(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: "failed to write window memory state: ${format_os_error(error)}" }
+    }
+}
+
+/// Atomically writes `window-memory.json` under Application Support with mode `0600`.
+pub fn save_window_memory(
+    memory: spaceman.WindowMemory,
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(path) = application_support_path(WINDOW_MEMORY_FILE)? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    save_window_memory_at(path, memory)?
+}
+
+/// Loads and validates `workspace-state.json` from `path`, returning `.None` when missing.
+pub fn load_workspace_state_at(
+    path: str,
+) -> Option<spaceman.WorkspaceState> needs { std.sys.Fs } fails { Error } {
+    let maybe_bytes = try {
+        read_optional_bytes(path)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read workspace state: ${format_os_error(error)}" }
+    }
+    let .Some(bytes) = maybe_bytes else {
+        return .None
+    }
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Invalid
+            message: "workspace state is invalid: invalid UTF-8"
+        }
+    }
+    let state = try {
+        spaceman.WorkspaceState.from_json_str(text)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "workspace state is invalid: $error" }
+    }
+    try {
+        state.validate()?
+    } catch {
+        error => fail Error { kind: .Invalid, message: "workspace state is invalid: $error" }
+    }
+    .Some(state)
+}
+
+/// Loads and validates `workspace-state.json` from Application Support.
+pub fn load_workspace_state(
+) -> Option<spaceman.WorkspaceState> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(path) = application_support_path(WORKSPACE_STATE_FILE)? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    load_workspace_state_at(path)?
+}
+
+/// Atomically writes `state` to `path`.
+pub fn save_workspace_state_at(
+    path: str,
+    state: spaceman.WorkspaceState,
+) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(state.to_json_str())
+    try {
+        write_atomic(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: "failed to write workspace state: ${format_os_error(error)}" }
+    }
+}
+
+/// Atomically writes `workspace-state.json` under Application Support.
+pub fn save_workspace_state(
+    state: spaceman.WorkspaceState,
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(path) = application_support_path(WORKSPACE_STATE_FILE)? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    save_workspace_state_at(path, state)?
+}
+
+/// Replaces invalid config or workspace state with safe defaults so parked-window recovery can
+/// still proceed during startup.
+pub fn recover_startup_metadata(
+    move config: std.Result<spaceman.config.Config, Error>,
+    move workspace_state: std.Result<Option<spaceman.WorkspaceState>, Error>,
+) -> StartupMetadata needs { std.Log } {
+    let recovered_config = match move config {
+        .Ok(value) => value
+        .Err(error) => {
+            std.Log.warn("ignoring invalid Spaceman config during recovery: $error")
+            spaceman.config.Config.default()
+        }
+    }
+    let recovered_state: Option<spaceman.WorkspaceState> = match move workspace_state {
+        .Ok(value) => value
+        .Err(error) => {
+            std.Log.warn("ignoring invalid Spaceman workspace state during recovery: $error")
+            .None
+        }
+    }
+    StartupMetadata {
+        config: move recovered_config
+        workspace_state: move recovered_state
+    }
+}

@@ -1,0 +1,252 @@
+/// Pure-Blood filter for `blood lint --json` output, dropping external dependency diagnostics
+/// while keeping first-party paths authoritative and failing closed on unexpected JSON shapes.
+namespace spaceman_dev
+
+priv enum LintOutcome {
+    Clean
+    Findings { formatted: str }
+}
+
+priv fn LintOutcome.non_empty_field_text(item: std.json.Value, key: str) -> str {
+    match try item.get(key) {
+        .Ok(.Str { value }) => value.clone()
+        .Ok(.Null) | .Err(_) => ""
+        .Ok(.Bool { value }) => if value { "true" } else { "" }
+        .Ok(other) => other.encode()
+    }
+}
+
+priv fn LintOutcome.diagnostic_file(item: std.json.Value) -> str {
+    let direct = LintOutcome.non_empty_field_text(item, "file")
+    if !direct.is_empty() {
+        return direct
+    }
+    let path = LintOutcome.non_empty_field_text(item, "path")
+    if !path.is_empty() {
+        return path
+    }
+    match try item.get("span") {
+        .Ok(span) if span.is_object() => LintOutcome.non_empty_field_text(span, "file")
+        _ => ""
+    }
+}
+
+priv fn LintOutcome.diagnostic_symbol(item: std.json.Value) -> str {
+    let direct = LintOutcome.non_empty_field_text(item, "def")
+    if !direct.is_empty() {
+        return direct
+    }
+    let def_name = LintOutcome.non_empty_field_text(item, "def_name")
+    if !def_name.is_empty() {
+        return def_name
+    }
+    LintOutcome.non_empty_field_text(item, "symbol")
+}
+
+priv fn LintOutcome.strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    if end == path.len() {
+        return path.clone()
+    }
+    let part: view str = path[0..end]
+    part.to_owned()
+}
+
+priv fn LintOutcome.is_under_dir(path: str, directory: str) -> bool {
+    if directory.is_empty() {
+        return false
+    }
+    let root = LintOutcome.strip_trailing_slashes(std.path.normalize(directory))
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    path.starts_with(prefix)
+}
+
+priv fn LintOutcome.is_dependency_file(file: str, repo_root: str, cache_roots: [str]) -> bool {
+    let normalized = std.path.normalize(file)
+    if !std.path.is_abs(normalized) {
+        return normalized.starts_with(".blood/pkgs/")
+    }
+    if !repo_root.is_empty() && LintOutcome.is_under_dir(normalized, repo_root) {
+        let repo_pkgs = std.path.join(repo_root, ".blood/pkgs")
+        return LintOutcome.is_under_dir(normalized, repo_pkgs)
+    }
+    for root in cache_roots {
+        if LintOutcome.is_under_dir(normalized, root) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn LintOutcome.is_dependency_diagnostic(
+    item: std.json.Value,
+    repo_root: str,
+    cache_roots: [str],
+) -> bool {
+    if !item.is_object() {
+        return false
+    }
+    let file = LintOutcome.diagnostic_file(item)
+    if !file.is_empty() {
+        return LintOutcome.is_dependency_file(file, repo_root, cache_roots)
+    }
+    let symbol = LintOutcome.diagnostic_symbol(item)
+    symbol.starts_with("verify.")
+        || symbol.starts_with("toml.")
+        || symbol.starts_with("log.")
+        || symbol.starts_with("regex.")
+        || symbol.starts_with("diff.")
+        || symbol.starts_with("semver.")
+        || symbol.starts_with("zip.")
+}
+
+priv fn LintOutcome.has_remaining(
+    items: std.json.Value,
+    repo_root: str,
+    cache_roots: [str],
+) -> std.Result<bool, str> {
+    match items {
+        .List { items: entries } => {
+            for i in 0..entries.len() {
+                if !LintOutcome.is_dependency_diagnostic(entries[i], repo_root, cache_roots) {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        }
+        _ => .Err("expected lint diagnostics to be a JSON array")
+    }
+}
+
+/// Parses `blood lint --json` text and reports whether any non-dependency findings remain.
+/// Explicit file paths always take precedence over symbol prefixes; absolute dependency paths are
+/// dropped only when located under `<repo_root>/.blood/pkgs` or an explicit entry of `cache_roots`.
+priv fn filter_lint_json(
+    raw: str,
+    repo_root: str,
+    cache_roots: [str],
+) -> std.Result<LintOutcome, str> {
+    let trimmed = std.text.trim(raw)
+    let parsed = match try std.json.Value.parse(trimmed) {
+        .Ok(value) => value
+        .Err(bad) => return .Err("invalid lint JSON: $bad")
+    }
+    let has_findings = if parsed.is_object() {
+        match try parsed.get("diagnostics") {
+            .Ok(list) => match LintOutcome.has_remaining(list, repo_root, cache_roots) {
+                .Ok(flag) => flag
+                .Err(message) => return .Err(message)
+            }
+            .Err(_) => match try parsed.get("findings") {
+                .Ok(list) => match LintOutcome.has_remaining(list, repo_root, cache_roots) {
+                    .Ok(flag) => flag
+                    .Err(message) => return .Err(message)
+                }
+                .Err(_) => return .Err("expected lint JSON object to contain diagnostics or findings")
+            }
+        }
+    } else {
+        match LintOutcome.has_remaining(parsed, repo_root, cache_roots) {
+            .Ok(flag) => flag
+            .Err(message) => return .Err(message)
+        }
+    }
+    if !has_findings {
+        return .Ok(.Clean)
+    }
+    let formatted = match try std.json.format_pretty(trimmed) {
+        .Ok(pretty) => pretty
+        .Err(_) => parsed.encode()
+    }
+    .Ok(.Findings { formatted: move formatted })
+}
+
+priv fn LintOutcome.push_cache_root(mut roots: Vec<str>, candidate: str) needs { std.sys.Fs } {
+    if candidate.is_empty() {
+        return
+    }
+    if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+        roots.push(resolved)
+    }
+    roots.push(candidate.clone())
+}
+
+priv fn LintOutcome.collect_cache_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots = Vec.new<str>()
+    if (try std.sys.Env.var_strict("BLOOD_PKG_CACHE")) is .Ok(.Some(dir)) && !dir.is_empty() {
+        LintOutcome.push_cache_root(mut roots, dir)
+    }
+    if (try std.sys.Env.var_strict("BLOOD_CACHE_DIR")) is .Ok(.Some(dir)) && !dir.is_empty() {
+        LintOutcome.push_cache_root(mut roots, std.path.join(dir, "v1/pkgs"))
+    }
+    if (try std.sys.Env.var_strict("XDG_CACHE_HOME")) is .Ok(.Some(dir)) && !dir.is_empty() {
+        LintOutcome.push_cache_root(mut roots, std.path.join(dir, "blood/v1/pkgs"))
+    }
+    if (try std.sys.Env.var_strict("HOME")) is .Ok(.Some(home)) && !home.is_empty() {
+        LintOutcome.push_cache_root(mut roots, std.path.join(home, ".cache/blood/v1/pkgs"))
+        LintOutcome.push_cache_root(mut roots, std.path.join(home, "Library/Caches/blood/v1/pkgs"))
+    }
+    roots
+}
+
+priv fn run_lint_filter(args: [str]) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln("usage: spaceman-dev lint-filter [path]")
+        return 2
+    }
+    let raw = if args.len() == 1 {
+        let path = args[0]
+        let bytes = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            error => {
+                std.sys.Stdio.eprintln("lint-filter: failed to read $path: ${error.kind.message()}")
+                return 1
+            }
+        }
+        try {
+            std.text.from_utf8(bytes)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("lint-filter: $path is not valid UTF-8")
+                return 1
+            }
+        }
+    } else {
+        let bytes = try {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } catch {
+            error => {
+                std.sys.Stdio.eprintln("lint-filter: failed to read stdin: ${error.kind.message()}")
+                return 1
+            }
+        }
+        try {
+            bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("lint-filter: stdin is not valid UTF-8")
+                return 1
+            }
+        }
+    }
+    let repo_root = match try std.sys.Fs.resolve(".") {
+        .Ok(resolved) => resolved
+        .Err(_) => ""
+    }
+    let cache_roots = LintOutcome.collect_cache_roots()
+    match filter_lint_json(raw, repo_root, cache_roots.view_of()) {
+        .Ok(.Clean) => write_dev_stdout_line("blood lint: 0 findings")
+        .Ok(.Findings { formatted }) => {
+            let _ = write_dev_stdout_line(formatted)
+            1
+        }
+        .Err(message) => {
+            std.sys.Stdio.eprintln("lint-filter: $message")
+            1
+        }
+    }
+}

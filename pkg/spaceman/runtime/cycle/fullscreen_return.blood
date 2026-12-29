@@ -1,0 +1,289 @@
+/// Keeping a tile's workspace and place while its window visits macOS native
+/// fullscreen (#874, #884).
+///
+/// A window in native fullscreen lives on its own Space, so observation skips
+/// it and its slot is released once the omission settles. Leaving fullscreen
+/// adopts the window again; without remembering where it was, it is inserted
+/// like a new window: beside the focused tile, so a side-by-side pair can come
+/// back stacked or swapped (#874), and on whichever workspace is active by
+/// then, so a workspace switch right after leaving fullscreen takes it along
+/// (#884). Right before a cycle releases a tile whose window macOS confirms is
+/// in native fullscreen, its workspace and, beside other tiles, its split
+/// position relative to its neighbors are kept in memory; when that same window
+/// is seen again unowned, it is sent back to that workspace (parked there when
+/// hidden) and returns to that position. The same app's other tiles released
+/// with it in the same snapshot, left behind on the desktop it moved off (not
+/// minimized or hidden), are kept the same way so they don't join whichever
+/// workspace is active when they reappear (#955). Nothing is persisted.
+namespace spaceman.runtime
+
+/// At most this many windows' positions are kept at once.
+priv const FULLSCREEN_RETURN_MAX_REMEMBERED: u64 = 32
+
+@derive(Eq, Show)
+priv struct FullscreenTiles {
+    priv by_window: std.BTreeMap<spaceman.PhysicalWindowId, (spaceman.WorkspaceId, Option<spaceman.RememberedTile>)>
+}
+
+priv fn fullscreen_tiles_default() -> FullscreenTiles {
+    FullscreenTiles { by_window: std.BTreeMap.new() }
+}
+
+priv fn fullscreen_tiles_clear(mut tiles: FullscreenTiles) {
+    tiles.by_window.clear()
+}
+
+priv fn fullscreen_tiles_forget_workspace(
+    mut tiles: FullscreenTiles,
+    workspace: spaceman.WorkspaceId,
+) {
+    let drop_keys: Vec<spaceman.PhysicalWindowId> = []
+    tiles.by_window.for_each { window, entry =>
+        let (home, _) = entry
+        if home == workspace {
+            drop_keys.push(window)
+        }
+    }
+    for window in drop_keys {
+        let _ = tiles.by_window.remove(window)
+    }
+}
+
+priv fn fullscreen_tiles_forget_window(
+    mut tiles: FullscreenTiles,
+    window: spaceman.PhysicalWindowId,
+) {
+    let _ = tiles.by_window.remove(window)
+}
+
+/// The remembered position of `window`, released from `workspace`.
+priv fn FullscreenTiles.tile_for(
+    tiles: FullscreenTiles,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+) -> Option<spaceman.RememberedTile> {
+    let .Some((owner, tile)) = tiles.by_window.get_cloned(window) else {
+        return .None
+    }
+    if owner == workspace { tile } else { .None }
+}
+
+/// The workspace `window` was released from for native fullscreen.
+priv fn FullscreenTiles.workspace_for(
+    tiles: FullscreenTiles,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.WorkspaceId> {
+    match tiles.by_window.get_view(window) {
+        .Some(entry) => .Some(entry.0)
+        .None => .None
+    }
+}
+
+priv fn accept_scoped_observation(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    ticket: spaceman.CycleTicket,
+    scoped_observation: spaceman.NativeObservation,
+    settings: spaceman.Settings,
+    move non_tab_windows: std.BTreeSet<spaceman.PhysicalWindowId>,
+) -> spaceman.Reconciliation fails { Error } {
+    let recalled_tiles = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.RememberedTile>()
+    for app_observation in scoped_observation.applications {
+        if app_observation is .Complete { windows, .. } {
+            for window in windows {
+                if recalled_tile(runtime, window.id, workspace) is .Some(tile) {
+                    recalled_tiles.insert(window.id, move tile)
+                }
+            }
+        }
+    }
+    let known_bundles = std.BTreeMap.new<spaceman.AppInstanceId, str>()
+    if !recalled_tiles.is_empty() {
+        for slot in runtime.workspaces.engine(workspace).slots() {
+            let app = slot.identity_window().app
+            if runtime_bundle_id(runtime, app) is .Some(bundle) {
+                known_bundles.insert(app, move bundle)
+            }
+        }
+    }
+    let outcome: std.Result<spaceman.Reconciliation, spaceman.StaleCycle> =
+        runtime.workspaces.with_engine(workspace) { engine =>
+            engine.set_non_tab_windows(non_tab_windows.clone())
+            engine.set_recalled_tiles(recalled_tiles.clone(), known_bundles.clone())
+            try engine.accept(ticket, scoped_observation, settings)
+        }
+    match move outcome {
+        .Ok(reconciliation) => reconciliation
+        .Err(error) => fail .Message("stale workspace cycle: $error")
+    }
+}
+
+/// Where `window`, joining `workspace` in this cycle, should be tiled: its
+/// relaunch placement, or the place it left for native fullscreen.
+priv fn recalled_tile(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+) -> Option<spaceman.RememberedTile> {
+    let .Some(recalled) = memory_recalled(runtime.memory, window) else {
+        return FullscreenTiles.tile_for(
+            runtime.space_transition.departed_layouts.fullscreen_tiles,
+            window,
+            workspace,
+        )
+    }
+    let placement = recalled.to_owned()
+    if placement.workspace == workspace && !placement.floating {
+        placement.tile
+    } else {
+        .None
+    }
+}
+
+/// The workspace a window seen unowned was released from for native
+/// fullscreen, when that workspace can still take it (#884).
+priv fn fullscreen_home(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.WorkspaceId> {
+    let .Some(workspace) = FullscreenTiles.workspace_for(
+        runtime.space_transition.departed_layouts.fullscreen_tiles,
+        window,
+    ) else {
+        return .None
+    }
+    if runtime.workspaces.is_enabled(workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+    {
+        .Some(workspace)
+    } else {
+        .None
+    }
+}
+
+/// Before reconciling `workspace`: the bound tiles that `observation` no
+/// longer lists and whose windows are in native fullscreen, plus the same
+/// app's other unlisted tiles that are not minimized or hidden, with their
+/// split positions beside other tiles, in case this cycle releases them.
+priv fn native_fullscreen_positions(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    observation: spaceman.NativeObservation,
+) -> Vec<(spaceman.PhysicalWindowId, Option<spaceman.RememberedTile>)> needs { Backend } {
+    // Only a complete snapshot that omits a window can release its tile;
+    // an unavailable or terminated app's tiles are held this cycle, so
+    // probing them would only cost an Accessibility query each.
+    let complete_apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let observed = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for app_observation in observation.applications {
+        if app_observation is .Complete { app, windows, .. } {
+            let _ = complete_apps.insert(app.id)
+            for window in windows {
+                let _ = observed.insert(window.id)
+            }
+        }
+    }
+    let missing: Vec<(spaceman.SlotId, spaceman.PhysicalWindowId)> = []
+    for slot in runtime.workspaces.engine(workspace).slots() {
+        if slot.bound_window() is .Some(window)
+            && complete_apps.contains(window.app)
+            && !observed.contains(window)
+        {
+            missing.push((slot.id, window))
+        }
+    }
+    let fullscreen = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for (_, window) in missing {
+        if Backend.confirms_native_fullscreen(window) {
+            let _ = fullscreen.insert(window)
+        }
+    }
+    // The app's other tiles missing in this same snapshot, left on the
+    // desktop its fullscreen window moved off, go back with it too (#955).
+    // A minimized or hidden one is not part of that move: it keeps
+    // returning wherever it is shown again.
+    let fullscreen_apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for window in fullscreen.to_vec_cloned() {
+        let _ = fullscreen_apps.insert(window.app)
+    }
+    // Also remember tiles of an app whose fullscreen window is not a tile on this
+    // workspace (for example Safari's HTML5 video fullscreen, which puts a separate
+    // window into native fullscreen while the browser tile stays on its desktop, #1000).
+    let checked_apps = fullscreen_apps.clone()
+    for (_, window) in missing {
+        if checked_apps.insert(window.app) && Backend.confirms_app_native_fullscreen(window.app) {
+            let _ = fullscreen_apps.insert(window.app)
+        }
+    }
+    let kept: Vec<(spaceman.SlotId, spaceman.PhysicalWindowId)> = []
+    for (slot_id, window) in missing {
+        if fullscreen.contains(window)
+            || (fullscreen_apps.contains(window.app)
+                && !runtime.released_set_aside_tiles.contains(window)
+                && !Backend.confirms_set_aside(window))
+        {
+            kept.push((slot_id, window))
+        }
+    }
+    if kept.is_empty() {
+        return []
+    }
+    let slot_bundles = std.BTreeMap.new<spaceman.SlotId, str>()
+    for slot in runtime.workspaces.engine(workspace).slots() {
+        if runtime_bundle_id(runtime, slot.identity_window().app) is .Some(bundle) {
+            slot_bundles.insert(slot.id, move bundle)
+        }
+    }
+    let remembered: Vec<(spaceman.PhysicalWindowId, Option<spaceman.RememberedTile>)> = []
+    let engine = runtime.workspaces.engine(workspace)
+    let layout = engine.layout()
+    for (slot_id, window) in kept {
+        let tile = layout.remember_tile(slot_id, slot_bundles)
+        remembered.push((window, move tile))
+    }
+    remembered
+}
+
+/// After reconciling `workspace`: keep the workspaces and positions of
+/// tiles this cycle released for native fullscreen, and drop those of
+/// windows that are tiled again anywhere.
+priv fn settle_native_fullscreen_positions(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move before: Vec<(spaceman.PhysicalWindowId, Option<spaceman.RememberedTile>)>,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) needs { Backend } {
+    // A window tiled again has its place back; one the window server no
+    // longer knows has closed.
+    let existing_keys =
+        runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.keys_cloned()
+    for window in existing_keys {
+        let known_to_server = match server_frames {
+            .Some(frames) => frames.contains(window.window_id)
+            .None => true
+        }
+        if runtime.workspaces.workspace_of(window).is_some() || !known_to_server {
+            let _ = runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.remove(window)
+        }
+    }
+    for (window, tile) in move before {
+        if runtime.workspaces.workspace_of(window).is_some() {
+            continue
+        }
+        let at_limit =
+            runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.len()
+                >= FULLSCREEN_RETURN_MAX_REMEMBERED
+        let already_present =
+            runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.contains(window)
+        if at_limit && !already_present {
+            continue
+        }
+        Backend.log(
+            "native fullscreen: keeping ${window}'s tile on workspace $workspace until it returns",
+        )
+        runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.insert(
+            window,
+            (workspace, move tile),
+        )
+    }
+}

@@ -1,0 +1,1320 @@
+/// Ported frozen-oracle three-display and cross-display drag tests from
+/// `src/app/tests/three_display.rs` (11 of 11) and the remaining unported tests from
+/// `src/app/tests/cross_display_drag.rs` (8 of 10; the 2 fullscreen-layout drag tests live in
+/// `float_drag_tests.blood`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct MultiDisplayDragSuite {
+}
+
+@derive(Copy, Eq)
+priv enum MultiDisplayDragSuite.MoveKind {
+    MoveFocused
+    MoveFocusedFollow
+    Reorder
+}
+
+priv fn MultiDisplayDragSuite.left() -> spaceman.Rect {
+    test_rect(-1440, -583, 1440, 2530)
+}
+
+priv fn MultiDisplayDragSuite.center() -> spaceman.Rect {
+    test_rect(0, 30, 2560, 1410)
+}
+
+priv fn MultiDisplayDragSuite.right() -> spaceman.Rect {
+    test_rect(2560, -539, 1440, 2530)
+}
+
+priv fn MultiDisplayDragSuite.float_start() -> spaceman.Rect {
+    test_rect(800, 300, 600, 400)
+}
+
+priv fn MultiDisplayDragSuite.float_on_left() -> spaceman.Rect {
+    test_rect(-1100, 200, 600, 400)
+}
+
+priv fn MultiDisplayDragSuite.float_on_center() -> spaceman.Rect {
+    test_rect(900, 300, 600, 400)
+}
+
+priv fn MultiDisplayDragSuite.float_on_right() -> spaceman.Rect {
+    test_rect(3000, 300, 600, 400)
+}
+
+priv fn MultiDisplayDragSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn MultiDisplayDragSuite.full_with_menu_bar(rect: spaceman.Rect) -> spaceman.Rect {
+    test_rect(rect.x, rect.y - 30, rect.width, rect.height + 30)
+}
+
+priv fn MultiDisplayDragSuite.trio() -> DisplayOutputs {
+    let center = MultiDisplayDragSuite.center()
+    let left = MultiDisplayDragSuite.left()
+    let right = MultiDisplayDragSuite.right()
+    MultiDisplayDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput { id: "center", name: "center", frame: center, is_main: true },
+            DisplayOutput { id: "left", name: "left", frame: left, is_main: false },
+            DisplayOutput { id: "right", name: "right", frame: right, is_main: false },
+        ],
+        [
+            MultiDisplayDragSuite.full_with_menu_bar(center),
+            MultiDisplayDragSuite.full_with_menu_bar(left),
+            MultiDisplayDragSuite.full_with_menu_bar(right),
+        ],
+    )
+}
+
+priv fn MultiDisplayDragSuite.desk_outputs() -> DisplayOutputs {
+    let main_frame = test_rect(0, 30, 2560, 1410)
+    let secondary_frame = test_rect(2560, 30, 2560, 1410)
+    let third_frame = test_rect(-1440, 30, 1440, 2530)
+    MultiDisplayDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput { id: "main-id", name: "main-id", frame: main_frame, is_main: true },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "secondary-id"
+                frame: secondary_frame
+                is_main: false
+            },
+            DisplayOutput { id: "third-id", name: "third-id", frame: third_frame, is_main: false },
+        ],
+        [
+            MultiDisplayDragSuite.full_with_menu_bar(main_frame),
+            MultiDisplayDragSuite.full_with_menu_bar(secondary_frame),
+            MultiDisplayDragSuite.full_with_menu_bar(third_frame),
+        ],
+    )
+}
+
+priv fn MultiDisplayDragSuite.two_desk_outputs() -> DisplayOutputs {
+    let main_frame = test_rect(0, 30, 2560, 1410)
+    let secondary_frame = test_rect(2560, 30, 2560, 1410)
+    MultiDisplayDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput { id: "main-id", name: "main-id", frame: main_frame, is_main: true },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "secondary-id"
+                frame: secondary_frame
+                is_main: false
+            },
+        ],
+        [
+            MultiDisplayDragSuite.full_with_menu_bar(main_frame),
+            MultiDisplayDragSuite.full_with_menu_bar(secondary_frame),
+        ],
+    )
+}
+
+priv fn MultiDisplayDragSuite.win(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(id.to_i32()), id)
+}
+
+priv fn MultiDisplayDragSuite.seen(id: u32, frame: spaceman.Rect) -> spaceman.AppObservation {
+    let window = MultiDisplayDragSuite.win(id)
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: window.app
+            bundle_id: "com.example.A$id"
+        }
+        focused: .Some(window)
+        windows: [test_observed(window, frame)]
+    }
+}
+
+priv fn MultiDisplayDragSuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn MultiDisplayDragSuite.focused_id() -> Option<u32> needs { Backend.TestControl } {
+    match (fake_inspect_state { s => s.focused }) {
+        .Some(window) => .Some(window.window_id)
+        .None => .None
+    }
+}
+
+priv fn MultiDisplayDragSuite.act(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) needs { Backend, Backend.TestControl } {
+    let _ = MultiDisplayDragSuite.require_ok(
+        test_run_action(mut runtime, move action, MultiDisplayDragSuite.trio()),
+    )
+    Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+}
+
+priv fn MultiDisplayDragSuite.rig(
+    windows: [(u32, u8, spaceman.Rect)],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    MultiDisplayDragSuite.rig_with(windows, "", "right")
+}
+
+/// `rig` with `extra` config before `[settings]` and workspaces 9 and 10 on `nine_on`
+/// (`"left"` leaves the right display with no workspace).
+priv fn MultiDisplayDragSuite.rig_with(
+    windows: [(u32, u8, spaceman.Rect)],
+    extra: str,
+    nine_on: str,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let text = "version = 1\n${extra}[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 6\nmonitor = 'left'\n[[workspaces]]\nworkspace = 7\nmonitor = 'left'\n[[workspaces]]\nworkspace = 8\nmonitor = 'left'\n[[workspaces]]\nworkspace = 9\nmonitor = '${nine_on}'\n[[workspaces]]\nworkspace = 10\nmonitor = '${nine_on}'\n"
+    let first = MultiDisplayDragSuite.win(windows[0].0)
+    let applications: Vec<spaceman.AppObservation> = []
+    for (id, _, frame) in windows {
+        Backend.TestControl.set_frame(MultiDisplayDragSuite.win(id), frame)
+        applications.push(MultiDisplayDragSuite.seen(id, frame))
+    }
+    Backend.TestControl.set_focused(.Some(first))
+    Backend.TestControl.set_frontmost(.Some(first.app))
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+    let runtime = test_runtime_with_config(test_parse_config(text))
+    for (id, number, _) in windows {
+        test_bind(mut runtime, test_ws(number), MultiDisplayDragSuite.win(id))
+    }
+    let _ = runtime.workspaces.switch(test_ws(6))
+    if nine_on == "right" {
+        let _ = runtime.workspaces.switch(test_ws(9))
+    }
+    let _ = runtime.workspaces.switch(test_ws(1))
+    MultiDisplayDragSuite.act(mut runtime, .Retile)
+    move runtime
+}
+
+priv fn MultiDisplayDragSuite.open_float(frame: spaceman.Rect) needs { Backend.TestControl } {
+    fake_update_state { mut s =>
+        match s.observation.take() {
+            .Some(observation) => {
+                observation.applications.push(MultiDisplayDragSuite.seen(10, frame))
+                s.observation = .Some(move observation)
+            }
+            .None => {}
+        }
+        s.frames.insert(MultiDisplayDragSuite.win(10), frame)
+    }
+}
+
+priv fn MultiDisplayDragSuite.float_rig(
+    extra: str,
+    nine_on: str,
+    released: spaceman.Rect,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = MultiDisplayDragSuite.rig_with(
+        [
+            (11u32, 1u8, MultiDisplayDragSuite.center()),
+            (60u32, 6u8, MultiDisplayDragSuite.left()),
+            (90u32, 9u8, MultiDisplayDragSuite.right()),
+        ],
+        extra,
+        nine_on,
+    )
+    runtime.workspaces.float(MultiDisplayDragSuite.win(10), test_ws(1), .Manual)
+    MultiDisplayDragSuite.open_float(released)
+    move runtime
+}
+
+priv fn MultiDisplayDragSuite.drop_ok(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+    phase: GesturePhase,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    MultiDisplayDragSuite.require_ok(try drop_window_tracked(
+        mut runtime,
+        window,
+        point,
+        .None,
+        .None,
+        phase,
+        move outputs,
+    ))
+}
+
+priv fn MultiDisplayDragSuite.release_float(
+    mut runtime: WorkspaceRuntime,
+    released: spaceman.Rect,
+) needs { Backend, Backend.TestControl } {
+    let w10 = MultiDisplayDragSuite.win(10)
+    Backend.TestControl.set_frame(w10, released)
+    let point = (released.x + 300, released.y + 12)
+    let _ = MultiDisplayDragSuite.drop_ok(
+        mut runtime,
+        w10,
+        point,
+        .Commit,
+        MultiDisplayDragSuite.trio(),
+    )
+}
+
+priv fn MultiDisplayDragSuite.setup_desk_runtime(
+    config_toml: str,
+    windows: [(u32, spaceman.WorkspaceId, spaceman.Rect)],
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let focused = test_window(windows[0].0)
+    for (id, _, rect) in windows {
+        Backend.TestControl.set_frame(test_window(id), rect)
+    }
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    let runtime = test_runtime_with_config(test_parse_config(config_toml))
+    for (id, workspace, _) in windows {
+        test_bind(mut runtime, workspace, test_window(id))
+    }
+    for resolved in visible_workspaces(runtime, outputs) {
+        let _ = layout_workspace(mut runtime, resolved.workspace, resolved.output)
+    }
+    move runtime
+}
+
+priv fn MultiDisplayDragSuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => MultiDisplayDragSuite.require_ok(move result)
+        _ => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn MultiDisplayDragSuite.send_drop(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    point: (i32, i32),
+    bounds: Option<PointerBounds>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    MultiDisplayDragSuite.run_command(mut runtime, .Gesture {
+        gesture: .Drop {
+            window: test_window(id)
+            point
+            bounds
+            pressed_at: .None
+        }
+        phase
+        outputs: outputs.clone()
+    })
+}
+
+priv fn MultiDisplayDragSuite.send_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    MultiDisplayDragSuite.run_command(mut runtime, .Action {
+        action: move action
+        outputs: outputs.clone()
+    })
+}
+
+priv fn MultiDisplayDragSuite.applied_to(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Apply { window, .. } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn MultiDisplayDragSuite.assert_floats_on_six(runtime: WorkspaceRuntime) {
+    let w10 = MultiDisplayDragSuite.win(10)
+    assert runtime.workspaces.workspace_of(w10) == .None
+    assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(6))
+}
+
+// ---------------------------------------------------------------------------
+// three_display.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+test "three_display: focus from an empty workspace picks the nearest display in that direction" {
+    provide { Backend.Memory } {
+        let center = MultiDisplayDragSuite.center()
+        let left = MultiDisplayDragSuite.left()
+        let right = MultiDisplayDragSuite.right()
+        let cases: Vec<(u32, u8, spaceman.Direction, u32)> = [
+            (10u32, 2u8, .Right, 90u32),
+            (10u32, 2u8, .Left, 60u32),
+            (60u32, 7u8, .Right, 10u32),
+            (60u32, 7u8, .Left, 10u32),
+            (90u32, 10u8, .Left, 10u32),
+            (90u32, 10u8, .Right, 10u32),
+        ]
+        let base: Vec<(u32, u8, spaceman.Rect)> = [
+            (10u32, 1u8, center),
+            (60u32, 6u8, left),
+            (90u32, 9u8, right),
+        ]
+        let reports: Vec<(i32, bool)> = [(0, true), (32, true), (66, true), (0, false)]
+        for (id, empty, direction, expected) in cases {
+            let windows: Vec<(u32, u8, spaceman.Rect)> = []
+            for entry in base {
+                if entry.0 == id {
+                    windows.push(entry)
+                }
+            }
+            for entry in base {
+                if entry.0 != id {
+                    windows.push(entry)
+                }
+            }
+            for (held, report) in reports {
+                let runtime = MultiDisplayDragSuite.rig(windows.view_of())
+                MultiDisplayDragSuite.act(
+                    mut runtime,
+                    .SwitchWorkspace { workspace: test_ws(empty) },
+                )
+                let target = MultiDisplayDragSuite.win(id)
+                let current = test_frame_of(target)
+                Backend.TestControl.set_frame(
+                    target,
+                    test_rect(current.x, current.y - held, current.width, current.height),
+                )
+                if !report {
+                    Backend.TestControl.set_focused(.None)
+                    Backend.TestControl.set_frontmost(.None)
+                }
+                MultiDisplayDragSuite.act(mut runtime, .Focus { direction })
+                assert MultiDisplayDragSuite.focused_id() == .Some(expected)
+            }
+        }
+    }
+}
+
+test "three_display: floating window on tall side display rescues to center not far display" {
+    provide { Backend.Memory } {
+        let runtime = MultiDisplayDragSuite.rig([
+            (10u32, 1u8, MultiDisplayDragSuite.center()),
+            (60u32, 6u8, MultiDisplayDragSuite.left()),
+            (90u32, 9u8, MultiDisplayDragSuite.right()),
+        ])
+        let dialog = MultiDisplayDragSuite.win(77)
+        let dialog_frame = test_rect(-1100, -500, 500, 300)
+        Backend.TestControl.set_frame(dialog, dialog_frame)
+        Backend.TestControl.set_focused(.Some(dialog))
+        Backend.TestControl.set_frontmost(.Some(dialog.app))
+
+        MultiDisplayDragSuite.act(mut runtime, .Focus { direction: .Right })
+        assert MultiDisplayDragSuite.focused_id() == .Some(10u32)
+    }
+}
+
+test "three_display: focus and reorder from tall side display never skip the middle display" {
+    provide { Backend.Memory } {
+        let center = MultiDisplayDragSuite.center()
+        let left = MultiDisplayDragSuite.left()
+        let right = MultiDisplayDragSuite.right()
+        for count in [3u32, 4u32, 5u32, 6u32] {
+            for id in [60u32, 60u32 + count - 1u32] {
+                let windows: Vec<(u32, u8, spaceman.Rect)> = []
+                let row: u32 = 0
+                while row < count {
+                    windows.push((60u32 + row, 6u8, left))
+                    row = row + 1u32
+                }
+                windows.push((10u32, 1u8, center))
+                windows.push((90u32, 9u8, right))
+                let runtime = MultiDisplayDragSuite.rig(windows.view_of())
+                runtime.workspaces.with_engine(test_ws(6)) { engine =>
+                    engine.toggle_axis()
+                }
+                MultiDisplayDragSuite.act(mut runtime, .Retile)
+                let start = MultiDisplayDragSuite.win(id)
+                Backend.TestControl.set_focused(.Some(start))
+                Backend.TestControl.set_frontmost(.Some(start.app))
+
+                MultiDisplayDragSuite.act(mut runtime, .Focus { direction: .Right })
+                assert MultiDisplayDragSuite.focused_id() == .Some(10u32)
+                // A second Option+L continues onto the right display.
+                MultiDisplayDragSuite.act(mut runtime, .Focus { direction: .Right })
+                assert MultiDisplayDragSuite.focused_id() == .Some(90u32)
+            }
+        }
+
+        // Symmetrically from the right display's top/bottom rows pressing Left.
+        let right_windows: Vec<(u32, u8, spaceman.Rect)> = []
+        let row: u32 = 0
+        while row < 5u32 {
+            right_windows.push((90u32 + row, 9u8, right))
+            row = row + 1u32
+        }
+        right_windows.push((10u32, 1u8, center))
+        right_windows.push((60u32, 6u8, left))
+        let runtime = MultiDisplayDragSuite.rig(right_windows.view_of())
+        runtime.workspaces.with_engine(test_ws(9)) { engine =>
+            engine.toggle_axis()
+        }
+        MultiDisplayDragSuite.act(mut runtime, .Retile)
+        for id in [90u32, 94u32] {
+            let start = MultiDisplayDragSuite.win(id)
+            Backend.TestControl.set_focused(.Some(start))
+            Backend.TestControl.set_frontmost(.Some(start.app))
+            MultiDisplayDragSuite.act(mut runtime, .Focus { direction: .Left })
+            assert MultiDisplayDragSuite.focused_id() == .Some(10u32)
+        }
+    }
+}
+
+test "three_display: drop over another displays menu bar moves the tile there" {
+    provide { Backend.Memory } {
+        let center = MultiDisplayDragSuite.center()
+        let left = MultiDisplayDragSuite.left()
+        let right = MultiDisplayDragSuite.right()
+        let cases: Vec<((i32, i32), u8)> = [
+            ((-720, -590), 6u8),
+            ((-720, -583), 6u8),
+            ((3200, -560), 9u8),
+            ((3200, -539), 9u8),
+            ((1280, 10), 1u8),
+        ]
+        for (point, expected) in cases {
+            let runtime = MultiDisplayDragSuite.rig([
+                (10u32, 1u8, center),
+                (11u32, 1u8, center),
+                (60u32, 6u8, left),
+                (90u32, 9u8, right),
+            ])
+            let w10 = MultiDisplayDragSuite.win(10)
+            let _ = MultiDisplayDragSuite.drop_ok(
+                mut runtime,
+                w10,
+                point,
+                .Commit,
+                MultiDisplayDragSuite.trio(),
+            )
+            assert runtime.workspaces.workspace_of(w10) == .Some(test_ws(expected))
+        }
+    }
+}
+
+test "three_display: tall portrait move reaches full requested height" {
+    provide { Backend.Memory } {
+        let center = MultiDisplayDragSuite.center()
+        let left = MultiDisplayDragSuite.left()
+        let right = MultiDisplayDragSuite.right()
+        let targets: Vec<(u8, spaceman.Direction, spaceman.Rect)> = [
+            (6u8, .Left, left),
+            (9u8, .Right, right),
+        ]
+        let kinds: Vec<MultiDisplayDragSuite.MoveKind> = [
+            .MoveFocused,
+            .MoveFocusedFollow,
+            .Reorder,
+        ]
+        for (workspace, direction, portrait) in targets {
+            for kind in kinds {
+                let runtime = MultiDisplayDragSuite.rig([(10u32, 1u8, center)])
+                fake_update_state { mut s =>
+                    s.departed_display_clamp = [center, left, right]
+                }
+                let action: spaceman.WorkerAction = match kind {
+                    .MoveFocused => .MoveFocused { workspace: test_ws(workspace) }
+                    .MoveFocusedFollow => .MoveFocusedFollow { workspace: test_ws(workspace) }
+                    .Reorder => .Reorder { direction }
+                }
+                MultiDisplayDragSuite.act(mut runtime, move action)
+                let w10 = MultiDisplayDragSuite.win(10)
+                assert runtime.workspaces.workspace_of(w10) == .Some(test_ws(workspace))
+                let landed = test_frame_of(w10)
+                assert landed.x == portrait.x
+                assert landed.y == portrait.y
+                assert landed.y + landed.height == center.y + center.height
+
+                MultiDisplayDragSuite.act(mut runtime, .Retile)
+                assert Backend.TestControl.frame_of(w10) == .Some(portrait)
+            }
+        }
+    }
+}
+
+test "three_display: a window short of its tile on its own display still freezes" {
+    provide { Backend.Memory } {
+        let center = MultiDisplayDragSuite.center()
+        let left = MultiDisplayDragSuite.left()
+        let right = MultiDisplayDragSuite.right()
+        let runtime = MultiDisplayDragSuite.rig([(10u32, 1u8, center)])
+        let capped = test_rect(center.x, center.y, center.width, 900)
+        let w10 = MultiDisplayDragSuite.win(10)
+        fake_update_state { mut s =>
+            s.frames.insert(w10, capped)
+            s.departed_display_clamp = [center, left, right]
+            s.managed_outcome = .Some(.Constrained)
+        }
+        MultiDisplayDragSuite.act(mut runtime, .Retile)
+        let one_index = test_ws(1).index()
+        assert runtime.frame_state[one_index].constrained.get_cloned(w10) == .Some((center, capped))
+    }
+}
+
+test "three_display: a float dragged to another display joins its workspace" {
+    provide { Backend.Memory } {
+        let w10 = MultiDisplayDragSuite.win(10)
+        let on_left = MultiDisplayDragSuite.float_on_left()
+        let on_center = MultiDisplayDragSuite.float_on_center()
+        let runtime = MultiDisplayDragSuite.float_rig(
+            "",
+            "right",
+            MultiDisplayDragSuite.float_start(),
+        )
+        MultiDisplayDragSuite.release_float(mut runtime, on_left)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(6))
+        assert test_frame_of(w10) == on_left
+
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(2) })
+        assert !park_table_contains(runtime.parked, w10)
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(7) })
+        assert park_table_contains(runtime.parked, w10)
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(6) })
+        assert !park_table_contains(runtime.parked, w10)
+        assert test_frame_of(w10) == on_left
+
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(1) })
+        MultiDisplayDragSuite.release_float(mut runtime, on_center)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(1))
+        assert test_frame_of(w10) == on_center
+    }
+}
+
+test "three_display: a dragged float keeps its workspace where cross display follow does not apply" {
+    provide { Backend.Memory } {
+        let w10 = MultiDisplayDragSuite.win(10)
+        let scratchpad = "[labs]\nscratchpad = true\n"
+        let cases: Vec<(str, str, str, spaceman.Rect)> = [
+            ("same display", "", "right", MultiDisplayDragSuite.float_on_center()),
+            ("pinned", "", "right", MultiDisplayDragSuite.float_on_left()),
+            ("scratchpad", scratchpad, "right", MultiDisplayDragSuite.float_on_left()),
+            ("no workspace there", "", "left", MultiDisplayDragSuite.float_on_right()),
+        ]
+        for (label, extra, nine_on, released) in cases {
+            let runtime = MultiDisplayDragSuite.float_rig(
+                extra,
+                nine_on,
+                MultiDisplayDragSuite.float_start(),
+            )
+            if label == "pinned" {
+                assert runtime.workspaces.pin(w10)
+            }
+            if label == "scratchpad" {
+                runtime.workspaces.forget_floating(w10)
+                assert runtime.workspaces.stash(w10, .None)
+                runtime.workspaces.show_scratchpad(w10, test_ws(1))
+            }
+            MultiDisplayDragSuite.release_float(mut runtime, released)
+            assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(1))
+            if label == "pinned" {
+                assert runtime.workspaces.is_pinned_by_hand(w10)
+            } else if label == "scratchpad" {
+                let pad = runtime.workspaces.scratchpad()
+                assert pad.entries().any { entry => entry.window == w10 }
+            } else if label != "no workspace there" {
+                assert test_frame_of(w10) == released
+            }
+        }
+    }
+}
+
+test "three_display: a rule floated window dragged to another display stays floating on its new workspace" {
+    provide { Backend.Memory } {
+        let w10 = MultiDisplayDragSuite.win(10)
+        let on_left = MultiDisplayDragSuite.float_on_left()
+        let extra = "[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n"
+        let runtime = MultiDisplayDragSuite.rig_with(
+            [
+                (11u32, 1u8, MultiDisplayDragSuite.center()),
+                (60u32, 6u8, MultiDisplayDragSuite.left()),
+                (90u32, 9u8, MultiDisplayDragSuite.right()),
+            ],
+            extra,
+            "right",
+        )
+        MultiDisplayDragSuite.open_float(MultiDisplayDragSuite.float_start())
+        MultiDisplayDragSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(1))
+        assert !runtime.workspaces.is_manual_float(w10)
+
+        MultiDisplayDragSuite.release_float(mut runtime, on_left)
+        MultiDisplayDragSuite.assert_floats_on_six(runtime)
+        assert test_frame_of(w10) == on_left
+        MultiDisplayDragSuite.act(mut runtime, .Retile)
+        MultiDisplayDragSuite.assert_floats_on_six(runtime)
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(2) })
+        MultiDisplayDragSuite.assert_floats_on_six(runtime)
+        assert !park_table_contains(runtime.parked, w10)
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(7) })
+        MultiDisplayDragSuite.assert_floats_on_six(runtime)
+        assert park_table_contains(runtime.parked, w10)
+        MultiDisplayDragSuite.act(mut runtime, .SwitchWorkspace { workspace: test_ws(6) })
+        MultiDisplayDragSuite.assert_floats_on_six(runtime)
+        assert test_frame_of(w10) == on_left
+    }
+}
+
+test "three_display: scratchpad toggle summons onto the display a focused pin was dragged to" {
+    provide { Backend.Memory } {
+        let scratchpad = "[labs]\nscratchpad = true\n"
+        let w10 = MultiDisplayDragSuite.win(10)
+        let w11 = MultiDisplayDragSuite.win(11)
+        let cases: Vec<(u32, spaceman.Rect)> = [
+            (10u32, MultiDisplayDragSuite.right()),
+            (60u32, MultiDisplayDragSuite.left()),
+        ]
+        for (focus_id, expected_display) in cases {
+            let runtime = MultiDisplayDragSuite.float_rig(
+                scratchpad,
+                "right",
+                MultiDisplayDragSuite.float_start(),
+            )
+            Backend.TestControl.set_focused(.Some(w11))
+            MultiDisplayDragSuite.act(mut runtime, .Scratchpad { command: .Mark })
+            let pad = runtime.workspaces.scratchpad()
+            assert pad.contains(w11)
+            assert runtime.workspaces.pin(w10)
+            MultiDisplayDragSuite.release_float(mut runtime, MultiDisplayDragSuite.float_on_right())
+            assert runtime.workspaces.floating_workspace_of(w10) == .Some(test_ws(1))
+
+            let focused = MultiDisplayDragSuite.win(focus_id)
+            Backend.TestControl.set_focused(.Some(focused))
+            Backend.TestControl.set_frontmost(.Some(focused.app))
+            MultiDisplayDragSuite.act(mut runtime, .Scratchpad { command: .Toggle })
+            assert expected_display.contains_center(test_frame_of(w11))
+        }
+    }
+}
+
+test "three_display: a shown scratchpad window dragged to another display still hides on toggle" {
+    provide { Backend.Memory } {
+        let w10 = MultiDisplayDragSuite.win(10)
+        let w11 = MultiDisplayDragSuite.win(11)
+        let on_right = MultiDisplayDragSuite.float_on_right()
+        let runtime = MultiDisplayDragSuite.float_rig(
+            "[labs]\nscratchpad = true\n",
+            "right",
+            MultiDisplayDragSuite.float_start(),
+        )
+        Backend.TestControl.set_focused(.Some(w11))
+        MultiDisplayDragSuite.act(mut runtime, .Scratchpad { command: .Mark })
+        Backend.TestControl.set_focused(.Some(w10))
+        Backend.TestControl.set_frontmost(.Some(w10.app))
+        MultiDisplayDragSuite.act(mut runtime, .Scratchpad { command: .Toggle })
+        assert MultiDisplayDragSuite.center().contains_center(
+            test_frame_of(w11),
+        )
+
+        Backend.TestControl.set_frame(w11, on_right)
+        let point = (on_right.x + 300, on_right.y + 12)
+        let _ = MultiDisplayDragSuite.drop_ok(
+            mut runtime,
+            w11,
+            point,
+            .Commit,
+            MultiDisplayDragSuite.trio(),
+        )
+        match runtime.workspaces.residency(w11) {
+            .Some(.Scratchpad { shown_on: .Some(shown), .. }) => assert shown == test_ws(1)
+            _ => assert false
+        }
+
+        Backend.TestControl.set_focused(.Some(w11))
+        Backend.TestControl.set_frontmost(.Some(w11.app))
+        MultiDisplayDragSuite.act(mut runtime, .Scratchpad { command: .Toggle })
+        assert park_table_contains(runtime.parked, w11)
+        match runtime.workspaces.residency(w11) {
+            .Some(.Scratchpad { shown_on: .None, .. }) => {}
+            _ => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cross_display_drag.rs (8 remaining of 10 tests)
+// ---------------------------------------------------------------------------
+
+test "cross_display_drag: onto single tile previews and commits every direction" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let left_half = test_rect(0, 30, 1280, 1410)
+        let right_half = test_rect(1280, 30, 1280, 1410)
+        let top_half = test_rect(0, 30, 2560, 705)
+        let bottom_half = test_rect(0, 735, 2560, 705)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let w61 = test_window(61)
+
+        let cases: Vec<((i32, i32), spaceman.Rect, spaceman.Rect)> = [
+            ((1280, 735), right_half, left_half),
+            ((300, 735), left_half, right_half),
+            ((2300, 735), right_half, left_half),
+            ((1280, 150), top_half, bottom_half),
+            ((1280, 1300), bottom_half, top_half),
+            ((12, 735), left_half, right_half),
+            ((2548, 735), right_half, left_half),
+        ]
+
+        for (point, expected_moved, expected_peer) in cases {
+            let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+                "version = 1\n[settings]\nlayout = 'dwindle'\n",
+                [(60u32, six, sec_full), (61u32, six, sec_full), (10u32, one, main_full)],
+                outputs,
+            )
+            let bounds = PointerBounds.point((3200, 60))
+            bounds.extend(point)
+            Backend.TestControl.set_mouse_down(.On)
+
+            let preview = MultiDisplayDragSuite.send_drop(
+                mut runtime,
+                60,
+                point,
+                .Some(bounds),
+                .Preview,
+                outputs,
+            )
+            assert test_frame_of(w10) == expected_peer
+            assert test_frame_of(w61) == sec_full
+            assert preview.drag_outline == .Some(UiDragOutline {
+                display_id: "main-id"
+                screen: test_rect(0, 0, 2560, 1440)
+                frame: expected_moved
+            })
+
+            Backend.TestControl.set_mouse_down(.Off)
+            let committed = MultiDisplayDragSuite.send_drop(
+                mut runtime,
+                60,
+                point,
+                .Some(bounds),
+                .Commit,
+                outputs,
+            )
+            assert committed.drag_outline == .None
+            assert runtime.workspaces.workspace_of(w60) == .Some(one)
+            assert test_frame_of(w60) == expected_moved
+            assert test_frame_of(w10) == expected_peer
+            assert test_frame_of(w61) == sec_full
+        }
+
+        // Center of a tall portrait tile in Dwindle splits vertically (Direction.Down).
+        let three = MultiDisplayDragSuite.desk_outputs()
+        let portrait_full = test_rect(-1440, 30, 1440, 2530)
+        let w90 = test_window(90)
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'dwindle'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n",
+            [(10u32, one, main_full), (90u32, test_ws(9), portrait_full)],
+            three,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+        let preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (-720, 1295),
+            .None,
+            .Preview,
+            three,
+        )
+        assert test_frame_of(w90) == test_rect(-1440, 30, 1440, 1265)
+        assert preview.drag_outline == .Some(UiDragOutline {
+            display_id: "third-id"
+            screen: test_rect(-1440, 0, 1440, 2560)
+            frame: test_rect(-1440, 1295, 1440, 1265)
+        })
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (-720, 1295),
+            .None,
+            .Commit,
+            three,
+        )
+        assert test_frame_of(w90) == test_rect(-1440, 30, 1440, 1265)
+        assert test_frame_of(w10) == test_rect(-1440, 1295, 1440, 1265)
+    }
+}
+
+test "cross_display_drag: display edge docks beside nested destination tiles" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w60 = test_window(60)
+
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [(60u32, six, sec_full), (10u32, one, main_full), (11u32, one, main_full)],
+            outputs,
+        )
+        let stacked = runtime.workspaces.with_engine(one) { engine =>
+            engine.move_window_relative(w11, w10, .Down)
+        }
+        assert stacked
+        let _ = layout_workspace(mut runtime, one, main_full)
+
+        let bounds = PointerBounds.point((3200, 60))
+        bounds.extend((10, 735))
+        Backend.TestControl.set_mouse_down(.On)
+        let preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            60,
+            (10, 735),
+            .Some(bounds),
+            .Preview,
+            outputs,
+        )
+        let outline_frame: Option<spaceman.Rect> = match preview.drag_outline {
+            .Some(outline) => .Some(outline.frame)
+            .None => .None
+        }
+        assert outline_frame == .Some(test_rect(0, 30, 1280, 1410))
+        assert test_frame_of(w10) == test_rect(1280, 30, 1280, 705)
+        assert test_frame_of(w11) == test_rect(1280, 735, 1280, 705)
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            60,
+            (10, 735),
+            .Some(bounds),
+            .Commit,
+            outputs,
+        )
+        assert test_frame_of(w60) == test_rect(0, 30, 1280, 1410)
+        assert test_frame_of(w10) == test_rect(1280, 30, 1280, 705)
+        assert test_frame_of(w11) == test_rect(1280, 735, 1280, 705)
+    }
+}
+
+test "cross_display_drag: preview restores destination on return retarget or abandon" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let third_full = test_rect(-1440, 30, 1440, 2530)
+        let one = test_ws(1)
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w60 = test_window(60)
+        let w90 = test_window(90)
+
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n",
+            [
+                (10u32, one, main_full),
+                (11u32, one, main_full),
+                (60u32, test_ws(6), sec_full),
+                (90u32, test_ws(9), third_full),
+            ],
+            outputs,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+
+        // 1. Preview on Secondary (ws 6): 11 fills Main, 60 shrinks to left half of Secondary.
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Preview, outputs)
+        assert test_frame_of(w11) == main_full
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+
+        // 2. Move directly to Third (ws 9): 60 on Secondary restores while 90 slides.
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (-720, 1295), .None, .Preview, outputs)
+        assert test_frame_of(w60) == sec_full
+        assert test_frame_of(w90) == test_rect(-1440, 30, 720, 2530)
+
+        // 3. Return to Main (ws 1) over 10's own half: 90 restores and 11 returns to right half.
+        let back = MultiDisplayDragSuite.send_drop(mut runtime, 10, (400, 735), .None, .Preview, outputs)
+        assert back.drag_outline == .None
+        assert test_frame_of(w90) == third_full
+        assert test_frame_of(w11) == test_rect(1280, 30, 1280, 1410)
+
+        // 4. Preview on Secondary again, then release back on Main without an intermediate preview.
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Preview, outputs)
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (400, 735), .None, .Commit, outputs)
+        assert test_frame_of(w60) == sec_full
+        assert runtime.workspaces.workspace_of(w10) == .Some(one)
+
+        // 5. Preview on Secondary, then abandon via an explicit action after a lost mouse-up (#395).
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Preview, outputs)
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = runtime.execute(.Action { action: .CycleFocus, outputs: outputs.clone() })
+        assert test_frame_of(w60) == sec_full
+        assert test_frame_of(w11) == test_rect(1280, 30, 1280, 1410)
+
+        // 6. Preview on Secondary, then pause (RestoreAll) while button is still held.
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Preview, outputs)
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+        let _ = runtime.execute(.RestoreAll { outputs: .Some(move outputs) })
+        assert test_frame_of(w60) == sec_full
+        assert test_frame_of(w11) == test_rect(1280, 30, 1280, 1410)
+    }
+}
+
+test "cross_display_drag: drag outline covers same display and empty cross display and clears when inactive" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let one = test_ws(1)
+        let w10 = test_window(10)
+
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\nsingle_window_max_width = 1600\n",
+            [(10u32, one, main_full), (11u32, one, main_full)],
+            outputs,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+
+        // Same-display swap over 11's center.
+        let swap = MultiDisplayDragSuite.send_drop(mut runtime, 10, (1920, 735), .None, .Preview, outputs)
+        assert swap.drag_outline == .Some(UiDragOutline {
+            display_id: "main-id"
+            screen: test_rect(0, 0, 2560, 1440)
+            frame: test_rect(1280, 30, 1280, 1410)
+        })
+
+        // Same-display nested split near 11's top edge.
+        let nest = MultiDisplayDragSuite.send_drop(mut runtime, 10, (1920, 60), .None, .Preview, outputs)
+        assert nest.drag_outline == .Some(UiDragOutline {
+            display_id: "main-id"
+            screen: test_rect(0, 0, 2560, 1440)
+            frame: test_rect(0, 30, 2560, 705)
+        })
+
+        // Empty Secondary display preview honors single_window_max_width centered on Secondary.
+        let empty_target = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (3840, 735),
+            .None,
+            .Preview,
+            outputs,
+        )
+        assert empty_target.drag_outline == .Some(UiDragOutline {
+            display_id: "secondary-id"
+            screen: test_rect(2560, 0, 2560, 1440)
+            frame: test_rect(2560 + (2560 - 1600) / 2, 30, 1600, 1410)
+        })
+
+        // Hovering back over own half clears drag_outline.
+        let none = MultiDisplayDragSuite.send_drop(mut runtime, 10, (400, 735), .None, .Preview, outputs)
+        assert none.drag_outline == .None
+
+        // Resize gesture never emits a drag_outline.
+        let resize = MultiDisplayDragSuite.run_command(mut runtime, .Gesture {
+            gesture: .Resize { window: w10, frame: test_rect(0, 30, 1400, 1410) }
+            phase: .Preview
+            outputs: outputs.clone()
+        })
+        assert resize.drag_outline == .None
+    }
+}
+
+test "cross_display_drag: mid drag destination switch parks saved frame and clears drag outline" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let seven = test_ws(7)
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w60 = test_window(60)
+
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [(10u32, one, main_full), (11u32, one, main_full), (60u32, six, sec_full)],
+            outputs,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+
+        let preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (4500, 735),
+            .None,
+            .Preview,
+            outputs,
+        )
+        assert preview.drag_outline.is_some()
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+        assert test_frame_of(w11) == main_full
+
+        // Switch Secondary from Workspace 6 to 7 while the button is still held:
+        // suspend_gesture_preview restores 11 and 60 before parking.
+        let switched = MultiDisplayDragSuite.send_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: seven },
+            outputs,
+        )
+        assert switched.drag_outline == .None
+        let persisted = Backend.TestControl.persisted_parked()
+        assert persisted.get_cloned(w60) == .Some(sec_full)
+        assert test_frame_of(w11) == test_rect(1280, 30, 1280, 1410)
+
+        // Releasing at the same point drops 10 onto Workspace 7 (#550), and switching back to 6
+        // restores 60 at its full saved frame.
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (4500, 735), .None, .Commit, outputs)
+        assert runtime.workspaces.workspace_of(w10) == .Some(seven)
+
+        let _ = MultiDisplayDragSuite.send_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: six },
+            outputs,
+        )
+        assert test_frame_of(w60) == sec_full
+    }
+}
+
+test "cross_display_drag: target snapshot invalidation clears stale outline and reresolves replaced tile" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w62 = test_window(62)
+
+        // 1. Layout change on destination workspace during a held drag clears drag_outline.
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [(10u32, one, main_full), (11u32, one, main_full), (60u32, six, sec_full)],
+            outputs,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+        let preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (3840, 60),
+            .None,
+            .Preview,
+            outputs,
+        )
+        assert preview.drag_outline.is_some()
+
+        Backend.TestControl.set_frame(w62, sec_full)
+        test_bind(mut runtime, six, w62)
+        let visible = visible_workspaces(runtime, outputs)
+        assert runtime_status_for_visible(runtime, 0, visible.view_of(), outputs).drag_outline == .None
+
+        // 2. Native-tab replacement on 60 -> 61 keeps the same LayoutTree slot, so releasing at
+        // the identical point (3840, 60) re-resolves against 61 and splits above it.
+        Backend.TestControl.reset_state()
+        let tab_app = test_app(60)
+        let tab_win = test_window_for(tab_app, 60)
+        let replaced = test_window_for(tab_app, 61)
+        let initial_obs = test_observation_for_windows(
+            "com.example.Main",
+            w10,
+            [(w10, main_full), (w11, main_full)],
+        )
+        initial_obs.applications.push(.Complete {
+            app: spaceman.ObservedApplication { id: tab_app, bundle_id: "com.example.Tab" }
+            focused: .Some(tab_win)
+            windows: [test_observed(tab_win, sec_full)]
+        })
+        fake_update_state { mut s =>
+            s.frames.insert(w10, main_full)
+            s.frames.insert(w11, main_full)
+            s.frames.insert(tab_win, sec_full)
+            s.frames.insert(replaced, sec_full)
+            s.focused = .Some(w10)
+            s.frontmost = .Some(w10.app)
+        }
+        Backend.TestControl.set_observation(.Some(move initial_obs))
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+        )
+        let runtime2 = test_runtime_with_config(move config)
+        test_bind(mut runtime2, one, w10)
+        test_bind(mut runtime2, one, w11)
+        test_bind(mut runtime2, six, tab_win)
+        let _ = MultiDisplayDragSuite.send_action(mut runtime2, .Retile, outputs)
+
+        let original_slot = runtime2.workspaces.engine(six).slot_for_window(tab_win)
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime2, 10, (3840, 60), .None, .Preview, outputs)
+
+        let f10 = test_frame_of(w10)
+        let f11 = test_frame_of(w11)
+        let obs = test_observation_for_windows(
+            "com.example.Main",
+            w10,
+            [(w10, f10), (w11, f11)],
+        )
+        obs.applications.push(.Complete {
+            app: spaceman.ObservedApplication { id: tab_app, bundle_id: "com.example.Tab" }
+            focused: .Some(replaced)
+            windows: [test_observed(replaced, sec_full)]
+        })
+        obs.mouse_down = false
+        Backend.TestControl.remove_frame(tab_win)
+        Backend.TestControl.set_frame(replaced, sec_full)
+        Backend.TestControl.set_focused(.Some(replaced))
+        Backend.TestControl.set_frontmost(.Some(replaced.app))
+        Backend.TestControl.set_observation(.Some(move obs))
+        let _ = MultiDisplayDragSuite.send_action(mut runtime2, .Retile, outputs)
+        assert runtime2.workspaces.engine(six).slot_for_window(replaced) == original_slot
+        assert runtime2.workspaces.engine(six).slot_for_window(tab_win) == .None
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let commit = MultiDisplayDragSuite.send_drop(
+            mut runtime2,
+            10,
+            (3840, 60),
+            .None,
+            .Commit,
+            outputs,
+        )
+        assert commit.drag_outline == .None
+        assert test_frame_of(w10) == test_rect(2560, 30, 2560, 705)
+        assert test_frame_of(replaced) == test_rect(2560, 735, 2560, 705)
+    }
+}
+
+test "cross_display_drag: superseded gesture and undo arrangement restore previous source and target workspaces" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w11 = test_window(11)
+
+        let runtime = MultiDisplayDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [
+                (10u32, one, main_full),
+                (11u32, one, main_full),
+                (60u32, six, sec_full),
+                (61u32, six, sec_full),
+            ],
+            outputs,
+        )
+        Backend.TestControl.set_mouse_down(.On)
+
+        // Preview 10 (Workspace 1) onto Workspace 6: 11 expands to full width.
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3200, 735), .None, .Preview, outputs)
+        assert test_frame_of(w11) == main_full
+
+        // Supersede with a drag preview of 60 on Workspace 6: Workspace 1 is restored.
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 60, (4500, 735), .None, .Preview, outputs)
+        assert test_frame_of(w11) == test_rect(1280, 30, 1280, 1410)
+
+        // UndoArrangement mid-drag abandons any active gesture cleanly.
+        assert runtime.gesture.is_some()
+        let _ = runtime.execute(.UndoArrangement { outputs: .Some(move outputs) })
+        assert runtime.gesture.is_none()
+    }
+}
+
+test "cross_display_drag: managed display scope ignores cross display drag onto unmanaged display" {
+    provide { Backend.Memory } {
+        let outputs = MultiDisplayDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w60 = test_window(60)
+
+        fake_update_state { mut s =>
+            s.frames.insert(w10, main_full)
+            s.frames.insert(w11, main_full)
+            s.frames.insert(w60, sec_full)
+            s.focused = .Some(w10)
+            s.frontmost = .Some(w10.app)
+            s.mouse_down = true
+        }
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+        )
+        let runtime = WorkspaceRuntime.new(.Main, std.BTreeMap.new(), move config, .None)
+        test_bind(mut runtime, one, w10)
+        test_bind(mut runtime, one, w11)
+        test_bind(mut runtime, six, w60)
+        let _ = layout_workspace(mut runtime, one, main_full)
+
+        assert shown_at(runtime, (3840, 735), outputs) == .None
+
+        // Split mode: dragging from managed Main onto unmanaged Secondary neither outlines nor
+        // touches 60.
+        let _ = Backend.TestControl.take_calls()
+        let preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (3840, 735),
+            .None,
+            .Preview,
+            outputs,
+        )
+        assert preview.drag_outline == .None
+        assert test_frame_of(w60) == sec_full
+        let calls = Backend.TestControl.recorded_calls()
+        assert !MultiDisplayDragSuite.applied_to(calls.view_of(), w60)
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Commit, outputs)
+        assert runtime.workspaces.workspace_of(w10) == .Some(one)
+        assert test_frame_of(w10) == test_rect(0, 30, 1280, 1410)
+
+        // Fullscreen Layout on Main: dragging onto unmanaged Secondary is likewise ignored.
+        let _ = MultiDisplayDragSuite.send_action(mut runtime, .ToggleFullscreenLayout, outputs)
+        Backend.TestControl.set_mouse_down(.On)
+        let fs_preview = MultiDisplayDragSuite.send_drop(
+            mut runtime,
+            10,
+            (3840, 735),
+            .None,
+            .Preview,
+            outputs,
+        )
+        assert fs_preview.drag_outline == .None
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = MultiDisplayDragSuite.send_drop(mut runtime, 10, (3840, 735), .None, .Commit, outputs)
+        assert runtime.workspaces.workspace_of(w10) == .Some(one)
+    }
+}

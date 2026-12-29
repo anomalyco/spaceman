@@ -1,0 +1,542 @@
+/// Asynchronous, coalesced, latest-wins writer for advisory state files (`workspace-state.json`
+/// with `KeepExisting` and `window-memory.json` with mode `0600` `OwnerOnly`).
+///
+/// `parked-windows.json` MUST NEVER pass through `StateWriter`: `Backend.Live.persist_parked`
+/// writes it synchronously before any window moves off-screen.
+namespace spaceman_agent
+
+/// Initial retry delay after a failed advisory state write (5 s).
+pub const STATE_WRITER_RETRY_BASE_MS: u64 = 5_000
+
+/// Maximum retry delay after repeated failed advisory state writes (60 s).
+pub const STATE_WRITER_RETRY_MAX_MS: u64 = 60_000
+
+/// Threshold above which a completed state write is logged as slow (500 ms).
+pub const STATE_WRITER_SLOW_WRITE_MS: u64 = 500
+
+/// Default `flush` wait budget (5 s).
+pub const STATE_WRITER_FLUSH_TIMEOUT_MS: u64 = 5_000
+
+priv const STATE_WRITER_NANOS_PER_MILLI: u64 = 1_000_000
+priv const STATE_WRITER_WAIT_SLICE_NS: u64 = 250_000_000
+priv const STATE_WRITER_CLOSER_POLL_MS: u64 = 5
+
+priv struct PendingWrite {
+    priv bytes: Vec<u8>
+    priv label: str
+    priv mode: spaceman.store.WriteMode
+}
+
+priv struct FailedWrite {
+    priv bytes: Vec<u8>
+    priv label: str
+    priv mode: spaceman.store.WriteMode
+    priv attempt: u64
+}
+
+priv struct StateWriteQueue {
+    priv pending: std.BTreeMap<str, PendingWrite>
+    priv failed: std.BTreeMap<str, FailedWrite>
+    priv attempts: u64
+    priv writing: bool
+    priv closed: bool
+    priv exited: bool
+}
+
+priv fn state_write_queue_new() -> StateWriteQueue {
+    StateWriteQueue {
+        pending: std.BTreeMap.new<str, PendingWrite>()
+        failed: std.BTreeMap.new<str, FailedWrite>()
+        attempts: 0u64
+        writing: false
+        closed: false
+        exited: false
+    }
+}
+
+priv fn requeue_failed_through(mut queue: StateWriteQueue, retry_before: u64) -> bool {
+    let keys = queue.failed.keys_cloned()
+    let requeued = false
+    for path in keys {
+        let eligible = match queue.failed.get_view(path) {
+            .Some(entry) => entry.attempt <= retry_before
+            .None => false
+        }
+        if !eligible {
+            continue
+        }
+        if queue.failed.remove(path) is .Some(entry) {
+            if !queue.pending.contains(path) {
+                queue.pending.insert(
+                    path.clone(),
+                    PendingWrite {
+                        bytes: move entry.bytes
+                        label: move entry.label
+                        mode: entry.mode
+                    },
+                )
+            }
+            requeued = true
+        }
+    }
+    requeued
+}
+
+/// Producer and `flush` handle for the background state writer task.
+pub linear struct StateWriter {
+    priv queue: std.sync.Shared<std.sync.Mutex<StateWriteQueue>>
+    priv wake_tx: std.sync.Sink<()>
+    priv done_rx: std.sync.Channel<()>
+}
+
+/// Secondary shutdown handle held by the main thread in case the worker task is wedged.
+pub linear struct StateWriter.Closer {
+    priv queue: std.sync.Shared<std.sync.Mutex<StateWriteQueue>>
+    priv wake_tx: std.sync.Sink<()>
+}
+
+/// Consumer state moved into `fork { run_state_writer(move runner) }`.
+pub linear struct StateWriter.Runner {
+    priv queue: std.sync.Shared<std.sync.Mutex<StateWriteQueue>>
+    priv wake_rx: std.sync.Channel<()>
+    priv done_tx: std.sync.Sink<()>
+    priv log_path: str
+    priv retry_base_ms: u64
+    priv retry_max_ms: u64
+}
+
+/// Creates a paired `StateWriter` handle and one-shot `Channel<StateWriter.Runner>` handoff with
+/// the default 5 s..60 s exponential retry backoff. The channel is `Shareable` so it can be
+/// borrowed directly into `fork { run_state_writer(runner) }`.
+pub fn StateWriter.new(log_path: str) -> (StateWriter, std.sync.Channel<StateWriter.Runner>) {
+    StateWriter.with_retry_bounds(
+        log_path,
+        STATE_WRITER_RETRY_BASE_MS,
+        STATE_WRITER_RETRY_MAX_MS,
+    )
+}
+
+/// Creates a paired `StateWriter` handle and one-shot `Channel<StateWriter.Runner>` handoff with
+/// explicit retry bounds.
+pub fn StateWriter.with_retry_bounds(
+    log_path: str,
+    retry_base_ms: u64,
+    retry_max_ms: u64,
+) -> (StateWriter, std.sync.Channel<StateWriter.Runner>) {
+    let base = std.num.max(1u64, retry_base_ms)
+    let limit = std.num.max(base, retry_max_ms)
+    let queue = std.sync.Shared.new_mutex<StateWriteQueue>(state_write_queue_new())
+    let runner_queue = queue.share()
+    let wake_rx = std.sync.Channel.new<()>(1u64)
+    let wake_tx = wake_rx.sink()
+    let done_rx = std.sync.Channel.new<()>(1u64)
+    let done_tx = done_rx.sink()
+    let writer = StateWriter {
+        queue: move queue
+        wake_tx: move wake_tx
+        done_rx: move done_rx
+    }
+    let runner = StateWriter.Runner {
+        queue: move runner_queue
+        wake_rx: move wake_rx
+        done_tx: move done_tx
+        log_path: log_path.clone()
+        retry_base_ms: base
+        retry_max_ms: limit
+    }
+    let handoff = std.sync.Channel.new<StateWriter.Runner>(1u64)
+    let sent = handoff.try_send(move runner)
+    match move sent {
+        .Ok(()) => {}
+        .Err(send_err) => match move send_err {
+            .Full { item } => StateWriter.Runner.release(move item)
+            .Closed { item } => StateWriter.Runner.release(move item)
+        }
+    }
+    handoff.close()
+    (move writer, move handoff)
+}
+
+/// Creates a `StateWriter.Closer` handle for the main thread's shutdown path.
+pub fn StateWriter.closer(writer: StateWriter) -> StateWriter.Closer {
+    StateWriter.Closer {
+        queue: writer.queue.share()
+        wake_tx: writer.wake_tx.share()
+    }
+}
+
+priv fn notify_unit_sink(sink: std.sync.Sink<()>) {
+    match sink.try_send(()) {
+        .Ok(()) | .Err(_) => {}
+    }
+}
+
+priv fn enqueue_state_write(
+    writer: StateWriter,
+    path: str,
+    move bytes: Vec<u8>,
+    label: str,
+    mode: spaceman.store.WriteMode,
+) {
+    let entry = PendingWrite {
+        bytes: move bytes
+        label: label.clone()
+        mode
+    }
+    let key = path.clone()
+    let slot: Option<PendingWrite> = .Some(move entry)
+    writer.queue.with_mutex { mut queue =>
+        let _ = queue.failed.remove(key)
+        if slot.take() is .Some(item) {
+            queue.pending.insert(key.clone(), move item)
+        }
+    }
+    notify_unit_sink(writer.wake_tx)
+}
+
+/// Queues a latest-wins atomic write preserving existing mode bits (`KeepExisting`).
+pub fn StateWriter.write(writer: StateWriter, path: str, move bytes: Vec<u8>, label: str) {
+    enqueue_state_write(writer, path, move bytes, label, .KeepExisting)
+}
+
+/// Queues a latest-wins atomic write with strict owner-only mode `0600` (`OwnerOnly`).
+pub fn StateWriter.write_owner_only(
+    writer: StateWriter,
+    path: str,
+    move bytes: Vec<u8>,
+    label: str,
+) {
+    enqueue_state_write(writer, path, move bytes, label, .OwnerOnly)
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlushCheck {
+    DoneOk
+    DoneFailed
+    Waiting { wake: bool }
+}
+
+priv fn check_flush_queue(
+    queue_ref: std.sync.Shared<std.sync.Mutex<StateWriteQueue>>,
+    retry_before: u64,
+) -> FlushCheck {
+    queue_ref.with_mutex { mut queue =>
+        if queue.exited {
+            if queue.pending.is_empty() && !queue.writing && queue.failed.is_empty() {
+                .DoneOk
+            } else {
+                .DoneFailed
+            }
+        } else {
+            let wake = requeue_failed_through(mut queue, retry_before)
+            if queue.pending.is_empty() && !queue.writing {
+                if queue.failed.is_empty() {
+                    .DoneOk
+                } else {
+                    .DoneFailed
+                }
+            } else {
+                .Waiting { wake }
+            }
+        }
+    }
+}
+
+/// Retries any previously failed snapshots and waits up to `timeout` for every queued write to
+/// land. Returns `false` if any writes remain pending or still failed.
+pub fn StateWriter.flush(
+    writer: StateWriter,
+    timeout: std.time.Duration,
+) -> bool needs { std.sys.Clock } {
+    let deadline = spaceman.instant_add(monotonic_now(), timeout)
+    let retry_before = writer.queue.with_mutex { queue => queue.attempts }
+    loop {
+        match check_flush_queue(writer.queue, retry_before) {
+            .DoneOk => return true
+            .DoneFailed => return false
+            .Waiting { wake } => {
+                if wake {
+                    notify_unit_sink(writer.wake_tx)
+                }
+            }
+        }
+        let now = monotonic_now()
+        if spaceman.instant_ge(now, deadline) {
+            return false
+        }
+        let remaining_ms = spaceman.duration_to_ms(spaceman.elapsed_since(now, deadline))
+        let remaining_ns = std.num.max(1u64, remaining_ms) * STATE_WRITER_NANOS_PER_MILLI
+        let wait_ns = std.num.min(remaining_ns, STATE_WRITER_WAIT_SLICE_NS)
+        match writer.done_rx.recv_timeout(wait_ns) {
+            .Ok(()) | .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                return match check_flush_queue(writer.queue, retry_before) {
+                    .DoneOk => true
+                    .DoneFailed | .Waiting => false
+                }
+            }
+        }
+    }
+}
+
+/// Marks the writer closed (it drains remaining `pending` writes first), wakes it, and releases
+/// this handle's resources.
+pub fn StateWriter.release(move writer: StateWriter) {
+    let StateWriter { queue, wake_tx, done_rx } = move writer
+    queue.with_mutex { mut q =>
+        q.closed = true
+    }
+    notify_unit_sink(wake_tx)
+    wake_tx.close()
+    std.sync.Sink.release(move wake_tx)
+    std.sync.Channel.release(move done_rx)
+    std.sync.Shared.release_mutex(move queue)
+}
+
+/// Marks the writer closed, wakes it, and releases this closer handle.
+pub fn StateWriter.Closer.close(move closer: StateWriter.Closer) {
+    let StateWriter.Closer { queue, wake_tx } = move closer
+    queue.with_mutex { mut q =>
+        q.closed = true
+    }
+    notify_unit_sink(wake_tx)
+    std.sync.Sink.release(move wake_tx)
+    std.sync.Shared.release_mutex(move queue)
+}
+
+/// Waits up to `timeout` for pending writes to drain (retrying previously failed ones once), then
+/// marks the writer closed and releases this handle.
+pub fn StateWriter.Closer.flush_and_close(
+    move closer: StateWriter.Closer,
+    timeout: std.time.Duration,
+) -> bool needs { std.sys.Clock } {
+    let deadline = spaceman.instant_add(monotonic_now(), timeout)
+    let retry_before = closer.queue.with_mutex { queue => queue.attempts }
+    let flushed = false
+    loop {
+        match check_flush_queue(closer.queue, retry_before) {
+            .DoneOk => {
+                flushed = true
+                break
+            }
+            .DoneFailed => break
+            .Waiting { wake } => {
+                if wake {
+                    notify_unit_sink(closer.wake_tx)
+                }
+            }
+        }
+        if spaceman.instant_ge(monotonic_now(), deadline) {
+            break
+        }
+        std.sys.Clock.sleep(spaceman.duration_from_ms(STATE_WRITER_CLOSER_POLL_MS))
+    }
+    StateWriter.Closer.close(move closer)
+    flushed
+}
+
+priv enum WriterStep {
+    Write {
+        path: str
+        entry: PendingWrite
+        attempt: u64
+    }
+    Exit
+    WaitIdle
+    WaitRetry
+}
+
+priv fn write_state_file(
+    path: str,
+    bytes: [u8],
+    label: str,
+    mode: spaceman.store.WriteMode,
+    log_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let started = monotonic_now()
+    let ok = match try spaceman.store.write_atomic_as(path, bytes, mode) {
+        .Ok(()) => true
+        .Err(error) => {
+            if !log_path.is_empty() {
+                std.Log.warn(
+                    "failed to write $label state: ${spaceman.store.format_os_error(error)}",
+                )
+            }
+            false
+        }
+    }
+    let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(started, monotonic_now()))
+    if elapsed_ms >= STATE_WRITER_SLOW_WRITE_MS && !log_path.is_empty() {
+        std.Log.warn("slow $label state write: ${elapsed_ms}ms")
+    }
+    ok
+}
+
+/// Releases a `StateWriter.Runner` after its `fork` task has been joined.
+pub fn StateWriter.Runner.release(move runner: StateWriter.Runner) {
+    let StateWriter.Runner {
+        queue,
+        wake_rx,
+        done_tx,
+        log_path: _,
+        retry_base_ms: _,
+        retry_max_ms: _,
+    } = move runner
+    done_tx.close()
+    std.sync.Sink.release(move done_tx)
+    std.sync.Channel.release(move wake_rx)
+    std.sync.Shared.release_mutex(move queue)
+}
+
+/// Drains and releases a `StateWriter.Runner` handoff channel after its `fork` task is joined.
+pub fn StateWriter.release_runner(move handoff: std.sync.Channel<StateWriter.Runner>) {
+    let leftovers = std.sync.Channel.into_vec(move handoff)
+    for leftover in move leftovers {
+        StateWriter.Runner.release(move leftover)
+    }
+}
+
+/// Runs the background state writer loop until closed and all pending writes have been attempted.
+/// Borrows the `Shareable` one-shot handoff channel so it can run inside `fork { ... }`.
+pub fn run_state_writer(
+    handoff: std.sync.Channel<StateWriter.Runner>,
+) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let received: std.Result<StateWriter.Runner, std.sync.ChannelClosed> = try handoff.recv()
+    match move received {
+        .Ok(runner) => {
+            run_state_writer_loop(runner)
+            StateWriter.Runner.release(move runner)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn run_state_writer_loop(
+    runner: StateWriter.Runner,
+) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let retry_base_ms = runner.retry_base_ms
+    let retry_max_ms = runner.retry_max_ms
+    let retry_delay_ms = retry_base_ms
+    let next_retry: Option<std.time.Instant> = .None
+
+    loop {
+        let step: WriterStep = runner.queue.with_mutex { mut q =>
+            match q.pending.pop_first() {
+                .Some((path, entry)) => {
+                    q.attempts = q.attempts + 1
+                    let attempt = q.attempts
+                    q.writing = true
+                    .Write { path: move path, entry: move entry, attempt }
+                }
+                .None => {
+                    if q.closed {
+                        q.exited = true
+                        .Exit
+                    } else if q.failed.is_empty() {
+                        .WaitIdle
+                    } else {
+                        .WaitRetry
+                    }
+                }
+            }
+        }
+
+        match move step {
+            .Exit => break
+            .WaitIdle => {
+                next_retry = .None
+                retry_delay_ms = retry_base_ms
+                match try runner.wake_rx.recv() {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        let should_exit = runner.queue.with_mutex { mut q =>
+                            if q.closed && q.pending.is_empty() {
+                                q.exited = true
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if should_exit {
+                            break
+                        }
+                    }
+                }
+            }
+            .WaitRetry => {
+                let now = monotonic_now()
+                let retry_at = match next_retry {
+                    .Some(at) => at
+                    .None => {
+                        let scheduled = spaceman.instant_add(
+                            now,
+                            spaceman.duration_from_ms(retry_delay_ms),
+                        )
+                        next_retry = .Some(scheduled)
+                        scheduled
+                    }
+                }
+                if spaceman.instant_lt(now, retry_at) {
+                    let remaining_ms = spaceman.duration_to_ms(
+                        spaceman.elapsed_since(now, retry_at),
+                    )
+                    let wait_ns = std.num.max(1u64, remaining_ms) * STATE_WRITER_NANOS_PER_MILLI
+                    match runner.wake_rx.recv_timeout(wait_ns) {
+                        .Ok(()) | .Err(.Timeout) | .Err(.Closed) => {}
+                    }
+                } else {
+                    runner.queue.with_mutex { mut q =>
+                        let latest = q.attempts
+                        let _ = requeue_failed_through(mut q, latest)
+                    }
+                    next_retry = .None
+                    let doubled = if retry_delay_ms > retry_max_ms / 2 {
+                        retry_max_ms
+                    } else {
+                        retry_delay_ms * 2
+                    }
+                    retry_delay_ms = std.num.min(doubled, retry_max_ms)
+                }
+            }
+            .Write { path, entry, attempt } => {
+                let ok = write_state_file(
+                    path,
+                    entry.bytes.view_of(),
+                    entry.label,
+                    entry.mode,
+                    runner.log_path,
+                )
+                if ok {
+                    runner.queue.with_mutex { mut q =>
+                        q.writing = false
+                    }
+                    retry_delay_ms = retry_base_ms
+                    next_retry = .None
+                } else {
+                    let failed = FailedWrite {
+                        bytes: move entry.bytes
+                        label: move entry.label
+                        mode: entry.mode
+                        attempt
+                    }
+                    let failed_path = move path
+                    let failed_slot: Option<FailedWrite> = .Some(move failed)
+                    runner.queue.with_mutex { mut q =>
+                        q.writing = false
+                        if !q.pending.contains(failed_path) {
+                            if failed_slot.take() is .Some(item) {
+                                q.failed.insert(failed_path.clone(), move item)
+                            }
+                        }
+                    }
+                }
+                notify_unit_sink(runner.done_tx)
+            }
+        }
+    }
+
+    runner.queue.with_mutex { mut q =>
+        q.exited = true
+    }
+    runner.done_tx.close()
+}

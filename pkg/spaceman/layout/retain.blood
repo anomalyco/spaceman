@@ -1,0 +1,317 @@
+/// Keep a layout tree in step with its workspace's slots: drop the leaves of
+/// slots that left, and (in Dwindle) re-orient auto-chosen splits that changed shape.
+namespace spaceman
+
+priv fn layout_retain_root(
+    move root: LayoutNode,
+    retained: std.BTreeSet<SlotId>,
+    fallback_axis: Axis,
+    output: Rect,
+    reorient: LayoutTree.Reorient,
+) -> LayoutNode {
+    match move root {
+        .Split { axis, auto_axis, children } => {
+            let old_len = children.len()
+            let surviving = retain_children(move children, retained, output, axis, reorient)
+            let shrank = surviving.len() < old_len
+            if surviving.is_empty() {
+                .Split { axis, auto_axis, children: [] }
+            } else if surviving.len() == 1 {
+                let promote = match surviving[0].node {
+                    .Split { axis: child_axis, .. } => reorient == .Auto || child_axis == axis
+                    .Leaf(_) => false
+                }
+                if promote {
+                    let only = layout_take_only_child(move surviving)
+                    let (_, promoted) = layout_child_into_parts(move only)
+                    if reorient == .Auto && shrank {
+                        retain_reorient_dwindle(move promoted, output)
+                    } else {
+                        promoted
+                    }
+                } else {
+                    let next_axis = if reorient == .Auto && auto_axis && shrank {
+                        layout_longer_axis(output)
+                    } else {
+                        axis
+                    }
+                    .Split { axis: next_axis, auto_axis, children: move surviving }
+                }
+            } else {
+                let next_children = if reorient == .Auto && shrank {
+                    retain_reorient_children(move surviving, output, axis)
+                } else {
+                    surviving
+                }
+                .Split { axis, auto_axis, children: move next_children }
+            }
+        }
+        other => {
+            match retain_node(move other, retained, output, reorient) {
+                .Some(kept) => kept
+                .None => layout_empty_split(fallback_axis)
+            }
+        }
+    }
+}
+
+priv fn retain_node(
+    move node: LayoutNode,
+    retained: std.BTreeSet<SlotId>,
+    frame: Rect,
+    reorient: LayoutTree.Reorient,
+) -> Option<LayoutNode> {
+    match move node {
+        .Leaf(slot) => if retained.contains(slot) { .Some(.Leaf(slot)) } else { .None }
+        .Split { axis, auto_axis, children } => {
+            let old_len = children.len()
+            let surviving = retain_children(move children, retained, frame, axis, reorient)
+            let shrank = surviving.len() < old_len
+            if surviving.is_empty() {
+                .None
+            } else if surviving.len() == 1 {
+                // A user-arranged split left holding one tile keeps its
+                // direction for the next tile that joins it (#611).
+                if reorient == .Auto && !auto_axis && surviving[0].node is .Leaf(_) {
+                    .Some(.Split { axis, auto_axis, children: move surviving })
+                } else {
+                    let only = layout_take_only_child(move surviving)
+                    let (_, promoted) = layout_child_into_parts(move only)
+                    if reorient == .Auto && shrank {
+                        .Some(retain_reorient_dwindle(move promoted, frame))
+                    } else {
+                        .Some(move promoted)
+                    }
+                }
+            } else {
+                let next_children = if reorient == .Auto && shrank {
+                    retain_reorient_children(move surviving, frame, axis)
+                } else {
+                    surviving
+                }
+                .Some(.Split { axis, auto_axis, children: move next_children })
+            }
+        }
+    }
+}
+
+priv fn retain_children(
+    move children: Vec<LayoutChild>,
+    retained: std.BTreeSet<SlotId>,
+    frame: Rect,
+    axis: Axis,
+    reorient: LayoutTree.Reorient,
+) -> Vec<LayoutChild> {
+    let child_frames: Vec<Rect> = if reorient == .Auto {
+        layout_partition_children(frame, axis, children)
+    } else {
+        []
+    }
+    let out = Vec.with_capacity<LayoutChild>(children.len())
+    let index: u64 = 0
+    for child in move children {
+        let child_frame = if index < child_frames.len() { child_frames[index] } else { frame }
+        let (weight, child_node) = layout_child_into_parts(move child)
+        if retain_node(move child_node, retained, child_frame, reorient) is .Some(kept) {
+            out.push(layout_child(weight, move kept))
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn retain_reorient_children(
+    move children: Vec<LayoutChild>,
+    frame: Rect,
+    axis: Axis,
+) -> Vec<LayoutChild> {
+    let child_frames = layout_partition_children(frame, axis, children)
+    let out = Vec.with_capacity<LayoutChild>(children.len())
+    let index: u64 = 0
+    for child in move children {
+        if index < child_frames.len() {
+            let (weight, child_node) = layout_child_into_parts(move child)
+            out.push(layout_child(weight, retain_reorient_dwindle(move child_node, child_frames[index])))
+        } else {
+            out.push(move child)
+        }
+        index += 1
+    }
+    out
+}
+
+/// Re-choose the axis of every auto-chosen split in `node`, outermost first,
+/// from its new container `frame`. Splits the user arranged keep their axis,
+/// while auto-chosen splits nested inside them still follow the shape they get.
+priv fn retain_reorient_dwindle(move node: LayoutNode, frame: Rect) -> LayoutNode {
+    match move node {
+        .Leaf(slot) => .Leaf(slot)
+        .Split { axis, auto_axis, children } => {
+            let next_axis = if auto_axis { layout_longer_axis(frame) } else { axis }
+            let next_children = retain_reorient_children(move children, frame, next_axis)
+            .Split { axis: next_axis, auto_axis, children: move next_children }
+        }
+    }
+}
+
+priv fn retain_collapse(axis: Axis, auto_axis: bool, move children: Vec<LayoutChild>) -> Option<LayoutNode> {
+    if children.is_empty() {
+        .None
+    } else if children.len() == 1 {
+        let only = layout_take_only_child(move children)
+        let (_, node) = layout_child_into_parts(move only)
+        .Some(move node)
+    } else {
+        .Some(.Split { axis, auto_axis, children: move children })
+    }
+}
+
+priv fn layout_extract(move node: LayoutNode, slot: SlotId) -> (Option<LayoutNode>, Option<LayoutNode>) {
+    match move node {
+        .Leaf(existing) => {
+            if existing == slot {
+                (.None, .Some(.Leaf(existing)))
+            } else {
+                (.Some(.Leaf(existing)), .None)
+            }
+        }
+        .Split { axis, auto_axis, children } => {
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let extracted: Option<LayoutNode> = .None
+            for child in move children {
+                if extracted.is_some() {
+                    out.push(move child)
+                } else {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (remaining, moved) = layout_extract(move child_node, slot)
+                    match move remaining {
+                        .Some(kept) => out.push(layout_child(weight, move kept))
+                        .None => {}
+                    }
+                    match move moved {
+                        .Some(taken) => extracted = .Some(move taken)
+                        .None => {}
+                    }
+                }
+            }
+            if extracted.is_some() {
+                (retain_collapse(axis, auto_axis, move out), move extracted)
+            } else {
+                (.Some(.Split { axis, auto_axis, children: move out }), .None)
+            }
+        }
+    }
+}
+
+priv fn retain_replace_leaf(
+    move node: LayoutNode,
+    old_slot: SlotId,
+    new_slot: SlotId,
+) -> (LayoutNode, bool) {
+    match move node {
+        .Leaf(slot) => {
+            if slot == old_slot {
+                (.Leaf(new_slot), true)
+            } else {
+                (.Leaf(slot), false)
+            }
+        }
+        .Split { axis, auto_axis, children } => {
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let replaced = false
+            for child in move children {
+                if replaced {
+                    out.push(move child)
+                } else {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (next_node, ok) = retain_replace_leaf(move child_node, old_slot, new_slot)
+                    if ok {
+                        replaced = true
+                    }
+                    out.push(layout_child(weight, move next_node))
+                }
+            }
+            (.Split { axis, auto_axis, children: move out }, replaced)
+        }
+    }
+}
+
+/// Replaces leaf `old_slot` in place with `new_slot`, preserving split axes, weights, and siblings.
+pub fn LayoutTree.replace_slot(mut tree: LayoutTree, old_slot: SlotId, new_slot: SlotId) -> bool {
+    if old_slot == new_slot || layout_node_contains(tree.root, new_slot) {
+        return false
+    }
+    let root = layout_take_root(mut tree, .Horizontal)
+    let (next, replaced) = retain_replace_leaf(move root, old_slot, new_slot)
+    layout_set_root(mut tree, move next)
+    replaced
+}
+
+/// Clones this tree pruned down to `retained` leaves, preserving relative order and weights.
+pub fn LayoutTree.retained_for(
+    tree: LayoutTree,
+    retained: std.BTreeSet<SlotId>,
+    fallback_axis: Axis,
+    output: Rect,
+    reorient: LayoutTree.Reorient,
+) -> LayoutTree {
+    let pruned = layout_retain_root(tree.root.clone(), retained, fallback_axis, output, reorient)
+    let result = layout_tree_from_root(move pruned)
+    if reorient == .Auto {
+        layout_unwrap_single_split_root(mut result)
+    }
+    result
+}
+
+/// Syncs leaves to `ordered_ids` (pruning absent IDs and inserting new ones in order).
+pub fn LayoutTree.sync_ids(
+    mut tree: LayoutTree,
+    fallback_axis: Axis,
+    ordered_ids: [SlotId],
+    anchor: Option<SlotId>,
+    mode: LayoutMode,
+    output: Rect,
+    shown: Option<LayoutTree>,
+) -> bool {
+    let retained = std.BTreeSet.new<SlotId>()
+    for id in ordered_ids {
+        let _ = retained.insert(id)
+    }
+    let existing = std.BTreeSet.new<SlotId>()
+    for id in tree.slots() {
+        let _ = existing.insert(id)
+    }
+    if existing == retained && existing.len() == ordered_ids.len() {
+        return false
+    }
+    let shown_use: LayoutShownUse = if shown.is_some() && layout_set_is_subset(existing, retained) {
+        .Use
+    } else {
+        .Ignore
+    }
+    let reorient = layout_reorient_for(mode, output)
+    let root = layout_take_root(mut tree, fallback_axis)
+    layout_set_root(mut tree, layout_retain_root(move root, retained, fallback_axis, output, reorient))
+    if reorient == .Auto {
+        layout_unwrap_single_split_root(mut tree)
+    }
+    let current_anchor = anchor
+    for id in ordered_ids {
+        if existing.contains(id) {
+            continue
+        }
+        let (next_anchor, next_shown_use) = layout_insert_by_mode(
+            mut tree,
+            fallback_axis,
+            id,
+            current_anchor,
+            mode,
+            output,
+            shown,
+            shown_use,
+        )
+        current_anchor = next_anchor
+        shown_use = next_shown_use
+    }
+    true
+}

@@ -1,0 +1,552 @@
+/// `SettingsWindow.Action` dispatch, locked `config.toml` edit application, and shortcut recording.
+namespace spaceman_agent
+
+/// Applies an already-persisted `EditedConfig` to `MainHostState`, updates `Hud.Config` if changed,
+/// and pushes an immediate `HostProbe` so `AppLoop.tick()` applies settings (including shortcuts
+/// and `labs.scratchpad`) without waiting for the 1 s poll.
+priv fn apply_edited_config_to_host(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    edited: spaceman.config.EditedConfig,
+) needs { spaceman.macos.Host, std.sys.Fs } {
+    let stamp = config_modified_at(paths.config)
+    let next_hud = hud_config_from(edited.config)
+    let snapshot = spaceman.runtime.SettingsSnapshot.from_config(edited.config)
+    let probe = spaceman.runtime.HostProbe {
+        launch_at_login: .None
+        login_change_requested: false
+        config_stamp: stamp
+        config: .Some(move snapshot)
+    }
+    let probe_slot: Option<spaceman.runtime.HostProbe> = .Some(move probe)
+    let hud_to_apply: Option<spaceman.macos.Hud.Config> = .None
+    state.with_mutex { mut s =>
+        s.settings.ui_error = .None
+        s.settings.config_cache = .None
+        s.last_config_stamp = stamp
+        if s.hud_config != next_hud {
+            s.hud_config = next_hud
+            hud_to_apply = .Some(next_hud)
+        }
+        if probe_slot.take() is .Some(item) {
+            s.probes.push(move item)
+        }
+    }
+    if hud_to_apply is .Some(config) {
+        apply_hud_quiet(.SetConfig { config })
+    }
+}
+
+priv fn apply_settings_config_edit(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move edit: spaceman.config.Edit,
+    move live_action: Option<spaceman.runtime.UiAction>,
+) -> bool needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let (queued_fast, push_mode): (bool, SettingsPushMode) =
+        match try spaceman.store.apply_config_edit_at(paths.config, edit) {
+            .Ok(edited) => {
+                let mode: SettingsPushMode = if edited.changed {
+                    .IfChanged
+                } else {
+                    .Force
+                }
+                apply_edited_config_to_host(state, paths, edited)
+                let queued = if move live_action is .Some(action) {
+                    push_host_action(state, .Ui { action: move action })
+                    true
+                } else {
+                    false
+                }
+                (queued, mode)
+            }
+            .Err(failure) => {
+                let message = failure.to_str()
+                state.with_mutex { mut s =>
+                    s.settings.ui_error = .Some(message.clone())
+                }
+                (false, .Force)
+            }
+        }
+    push_settings_update(state, paths, .IfChanged, push_mode)
+    queued_fast
+}
+
+priv fn refuse_shortcut_recording(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    command: str,
+    message: str,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    state.with_mutex { mut s =>
+        s.settings.recording_active = true
+        s.settings.recorder_state = .Refused
+        s.settings.recorder_seq = std.u32.wrapping_add(s.settings.recorder_seq, 1u32)
+        s.settings.recorder_command = .Some(command.clone())
+        s.settings.recorder_message = .Some(message.clone())
+    }
+    push_settings_update(state, paths, .IfChanged, .Force)
+}
+
+/// Named workspaces whose shortcuts run in this session: the set registered by the agent when
+/// reported (letters only, sorted and deduplicated), or
+/// `ShortcutRecorder.enabled_named_workspaces` when absent (matching oracle
+/// `recorder::running_named_workspaces`).
+priv fn settings_running_named_workspaces(
+    config_named: [spaceman.WorkspaceId],
+    active_workspaces: [spaceman.WorkspaceId],
+    shortcut_workspaces: Option<Vec<spaceman.WorkspaceId>>,
+) -> Vec<spaceman.WorkspaceId> {
+    match shortcut_workspaces {
+        .Some(registered) =>
+            spaceman.ShortcutRecorder.enabled_named_workspaces(registered.view_of(), [])
+        .None =>
+            spaceman.ShortcutRecorder.enabled_named_workspaces(config_named, active_workspaces)
+    }
+}
+
+priv fn settings_active_named_workspaces(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) -> Vec<spaceman.WorkspaceId> {
+    state.with_mutex { s =>
+        let found: Vec<spaceman.WorkspaceId> = match s.settings.last_snapshot {
+            .Some(agent) =>
+                spaceman.ShortcutRecorder.enabled_named_workspaces([], agent.active_workspaces.view_of())
+            .None => []
+        }
+        found
+    }
+}
+
+priv fn commit_recorded_shortcut(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    command: str,
+    chord: Option<spaceman.Chord>,
+    move active_named: Vec<spaceman.WorkspaceId>,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let edit = spaceman.config.Edit.SetShortcut {
+        command: command.clone()
+        chord
+        active_named: move active_named
+    }
+    match try spaceman.store.apply_config_edit_at(paths.config, edit) {
+        .Ok(edited) => {
+            apply_edited_config_to_host(state, paths, edited)
+            state.with_mutex { mut s =>
+                s.settings.recording_active = false
+                s.settings.recording_dirty = true
+                s.settings.recorder_state = .Saved
+                s.settings.recorder_seq = std.u32.wrapping_add(s.settings.recorder_seq, 1u32)
+                s.settings.recorder_command = .Some(command.clone())
+                s.settings.recorder_message = .None
+            }
+            push_settings_update(state, paths, .IfChanged, .Force)
+        }
+        .Err(failure) => {
+            refuse_shortcut_recording(state, paths, command, failure.to_str())
+        }
+    }
+}
+
+priv fn settings_borrow_layout(
+    layout: Option<spaceman.KeyboardLayout>,
+) -> Option<view spaceman.KeyboardLayout> {
+    match layout {
+        .Some(value) => .Some(value)
+        .None => .None
+    }
+}
+
+priv fn handle_record_shortcut(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    command: str,
+    key_code: u16,
+    modifiers: spaceman.Modifiers,
+    characters: str,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let layout_owned: Option<spaceman.KeyboardLayout> =
+        (try spaceman.macos.Host.keyboard_layout()).ok()
+    let press = spaceman.ShortcutRecorder.resolve_press(
+        key_code,
+        modifiers,
+        characters,
+        settings_borrow_layout(layout_owned),
+    )
+    match move press {
+        .Ignore => {}
+        .Cancel => {
+            state.with_mutex { mut s =>
+                settings_state_cancel_recording(mut s.settings)
+            }
+            push_settings_update(state, paths, .IfChanged, .Force)
+        }
+        .Unbind => {
+            commit_recorded_shortcut(state, paths, command, .None, settings_active_named_workspaces(state))
+        }
+        .Refused { message } => {
+            refuse_shortcut_recording(state, paths, command, message)
+        }
+        .Chord { chord } => {
+            let loaded = read_settings_config_cached(state, paths.config)
+            if loaded.parse_error is .Some(message) {
+                refuse_shortcut_recording(state, paths, command, message)
+                return
+            }
+            let (active_workspaces, shortcut_workspaces): (
+                Vec<spaceman.WorkspaceId>,
+                Option<Vec<spaceman.WorkspaceId>>,
+            ) = state.with_mutex { s =>
+                let found: (
+                    Vec<spaceman.WorkspaceId>,
+                    Option<Vec<spaceman.WorkspaceId>>,
+                ) = match s.settings.last_snapshot {
+                    .Some(agent) => (
+                        agent.active_workspaces.clone(),
+                        agent.shortcut_workspaces.clone(),
+                    )
+                    .None => ([], .None)
+                }
+                found
+            }
+            let config_named = loaded.config.named_workspaces()
+            let named_workspaces = settings_running_named_workspaces(
+                config_named.view_of(),
+                active_workspaces.view_of(),
+                shortcut_workspaces,
+            )
+            let conflict = spaceman.ShortcutRecorder.conflict(
+                loaded.config.shortcuts(),
+                named_workspaces.view_of(),
+                command,
+                chord,
+                settings_borrow_layout(layout_owned),
+            )
+            if conflict is .Some(reason) {
+                refuse_shortcut_recording(state, paths, command, reason)
+            } else {
+                let active_named = spaceman.ShortcutRecorder.enabled_named_workspaces([], active_workspaces.view_of())
+                commit_recorded_shortcut(state, paths, command, .Some(chord), move active_named)
+            }
+        }
+    }
+}
+
+priv fn set_settings_ui_error(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    message: str,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    state.with_mutex { mut s =>
+        s.settings.ui_error = .Some(message.clone())
+    }
+    push_settings_update(state, paths, .IfChanged, .Force)
+}
+
+/// Handles one `SettingsWindow.Action` drained from `Host.poll_events()`.
+/// Returns `true` when a fast `AppLoop` action was enqueued.
+priv fn handle_settings_action(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move action: spaceman.macos.SettingsWindow.Action,
+) -> bool needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    match move action {
+        .Closed => {
+            state.with_mutex { mut s =>
+                settings_state_close(mut s.settings)
+            }
+            false
+        }
+        .SelectPane { pane } => {
+            state.with_mutex { mut s =>
+                settings_state_select_pane(mut s.settings, pane)
+            }
+            push_settings_update(state, paths, .IfChanged, .IfChanged)
+            false
+        }
+        .ToggleAutomatic => {
+            state.with_mutex { mut s =>
+                s.settings.force_next_update = true
+            }
+            push_host_action(state, .Ui { action: .ToggleAutomatic })
+            true
+        }
+        .OpenAccessibility => {
+            push_host_action(state, .Ui { action: .OpenAccessibility })
+            true
+        }
+        .ToggleLaunchAtLogin => {
+            state.with_mutex { mut s =>
+                s.settings.force_next_update = true
+            }
+            push_host_action(state, .Ui { action: .ToggleLaunchAtLogin })
+            true
+        }
+        .OpenLoginItems => {
+            match try spaceman.macos.Platform.login_item_set(.OpenSettings) {
+                .Ok(_) => {}
+                .Err(failure) => set_settings_ui_error(state, paths, failure.to_str())
+            }
+            false
+        }
+        .SetPauseOnBuiltin { state: toggle } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetPauseOnBuiltinDisplay { state: toggle },
+            .Some(.SetPauseOnBuiltinDisplay { state: toggle }),
+        )
+        .SetHudMode { mode } => {
+            let hud_toggle: spaceman.ToggleState = match mode {
+                .Off => .Off
+                .Icons | .Layouts => .On
+            }
+            apply_settings_config_edit(
+                state,
+                paths,
+                .SetHudMode { mode },
+                .Some(.SetHud { state: hud_toggle }),
+            )
+        }
+        .SetHudPosition { position } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetHudPosition { position },
+            .None,
+        )
+        .SetMenuBarIcon { icon } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetMenuBarIcon { icon },
+            .None,
+        )
+        .SetMouseFollowsFocus { mode } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetMouseFollowsFocus { mode },
+            .None,
+        )
+        .OpenConfig => {
+            match try ensure_config_file_exists(paths.config) {
+                .Ok(()) => match try spaceman.macos.Host.open_file(paths.config) {
+                    .Ok(()) => {}
+                    .Err(failure) => set_settings_ui_error(state, paths, failure.to_str())
+                }
+                .Err(failure) => set_settings_ui_error(state, paths, failure.to_str())
+            }
+            false
+        }
+        .RevealConfig => {
+            match try spaceman.macos.Host.reveal_file(paths.config) {
+                .Ok(()) => {}
+                .Err(failure) => set_settings_ui_error(state, paths, failure.to_str())
+            }
+            false
+        }
+        .Quit => {
+            push_host_action(state, .Ui { action: .Quit })
+            true
+        }
+        .SetLayout { mode } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetLayout { mode },
+            .Some(.Retile),
+        )
+        .SetSpacing { spacing } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetSpacing { spacing },
+            .Some(.Retile),
+        )
+        .SetPerDisplayWorkspaces { state: toggle } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetPerDisplayWorkspaces { state: toggle },
+            .Some(.Retile),
+        )
+        .SetWorkspaceMonitor { workspace, selector } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetWorkspaceMonitor {
+                workspace
+                selector: spaceman.DisplaySelector.parse(selector)
+                absent_default: .KeepAbsent
+            },
+            .Some(.Retile),
+        )
+        .ToggleWorkspaceLaunch { workspace, bundle_id } => apply_settings_config_edit(
+            state,
+            paths,
+            .ToggleWorkspaceLaunch { workspace, bundle_id },
+            .None,
+        )
+        .AddRule { bundle_id, title_contains, action: rule_action } => apply_settings_config_edit(
+            state,
+            paths,
+            .AddRule { bundle_id, title_contains, action: rule_action },
+            .None,
+        )
+        .UpdateRule { index, revision, title_filter, action: rule_action } =>
+            apply_settings_config_edit(
+                state,
+                paths,
+                .UpdateRule {
+                    index: index.to_u64()
+                    revision
+                    title_filter
+                    action: rule_action
+                },
+                .None,
+            )
+        .RemoveRule { index, revision } => apply_settings_config_edit(
+            state,
+            paths,
+            .RemoveRule { index: index.to_u64(), revision },
+            .None,
+        )
+        .SetDefaultFloat { bundle_id, mode } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetDefaultFloat { bundle_id, mode },
+            .None,
+        )
+        .SetShortcutModifier { modifier } => {
+            match try spaceman.Modifiers.parse(modifier) {
+                .Ok(parsed) => apply_settings_config_edit(
+                    state,
+                    paths,
+                    .SetShortcutModifier { modifier: parsed },
+                    .None,
+                )
+                .Err(failure) => {
+                    set_settings_ui_error(state, paths, failure.to_str())
+                    false
+                }
+            }
+        }
+        .ResetShortcuts => apply_settings_config_edit(
+            state,
+            paths,
+            .ResetShortcuts,
+            .None,
+        )
+        .SetRecording { state: toggle, command } => {
+            state.with_mutex { mut s =>
+                settings_state_set_recording(mut s.settings, toggle, command)
+            }
+            false
+        }
+        .RecordShortcut { command, key_code, modifiers, characters } => {
+            handle_record_shortcut(state, paths, command, key_code, modifiers, characters)
+            false
+        }
+        .UnbindShortcut { command } => {
+            let active_named = settings_active_named_workspaces(state)
+            apply_settings_config_edit(
+                state,
+                paths,
+                .SetShortcut { command, chord: .None, active_named },
+                .None,
+            )
+        }
+        .SetSwipeMode { mode } => {
+            let fingers: Option<spaceman.Fingers> = match mode {
+                .Off => .None
+                .Three => .Some(.Three)
+                .Four => .Some(.Four)
+            }
+            apply_settings_config_edit(
+                state,
+                paths,
+                .SetSwipeMode { fingers },
+                .Some(.SetSwipeMode { fingers }),
+            )
+        }
+        .SetSwipeThreshold { threshold } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetSwipeThreshold { threshold },
+            .Some(.SetSwipeThreshold { threshold }),
+        )
+        .SetLab { key, state: toggle } => {
+            let .Some(feature) = settings_supported_lab(key) else {
+                set_settings_ui_error(state, paths, "Lab `$key` is not available in this build")
+                return false
+            }
+            apply_settings_config_edit(
+                state,
+                paths,
+                .SetLab { feature, state: toggle },
+                .None,
+            )
+        }
+        .SaveSnapshot => {
+            push_host_action(state, .Ui { action: .MarkWrong })
+            state.with_mutex { mut s =>
+                s.settings.activity_dirty = true
+            }
+            true
+        }
+        .RevealJournal => {
+            match try spaceman.macos.Host.reveal_file(paths.journal) {
+                .Ok(()) => {}
+                .Err(failure) => set_settings_ui_error(state, paths, failure.to_str())
+            }
+            false
+        }
+        .RefreshActivity => {
+            push_settings_update(state, paths, .Force, .IfChanged)
+            false
+        }
+        .DismissError => {
+            state.with_mutex { mut s =>
+                s.settings.ui_error = .None
+            }
+            push_settings_update(state, paths, .IfChanged, .IfChanged)
+            false
+        }
+        .CheckForUpdates => {
+            push_host_action(state, .Ui { action: .CheckForUpdates })
+            true
+        }
+        .InstallUpdate => {
+            push_host_action(state, .Ui { action: .InstallUpdate })
+            true
+        }
+        .DownloadUpdate => {
+            push_host_action(state, .Ui { action: .DownloadUpdate })
+            true
+        }
+    }
+}

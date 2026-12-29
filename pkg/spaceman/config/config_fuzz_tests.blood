@@ -1,0 +1,763 @@
+/// Deterministic `pkg/verify` property tests for `spaceman.config`: stateful `Edit` sequence
+/// round-trips and idempotency, malformed TOML crash freedom, and rule/shortcut escaping.
+namespace spaceman.config
+
+priv const CONFIG_FUZZ_SENTINEL: str = "# keep-this-comment"
+
+priv const CONFIG_FUZZ_SEEDS: [str; 9] = [
+    "version = 1\n",
+    "# keep-this-comment\nversion = 1\n\n# Header note.\n[settings]\n# Layout note.\nlayout = \"columns\" # inline\nhud = false\n",
+    "# keep-this-comment\n\nversion = 1\n\n[shortcuts]\ndefaults = true\nmodifier = \"ctrl\"\noption_click_keep_visible = false\n\n[shortcuts.bindings]\n\"alt+b\" = \"balance\"\n\"Option + H\" = \"none\"\n",
+    "# keep-this-comment\nversion = 1\nshortcuts = { modifier = \"ctrl\", bindings = { \"alt+b\" = \"balance\" } }\n",
+    "# keep-this-comment\nversion = 1\n\n[settings]\nworkspace_order = [3, 1, \"A\"]\nsingle_window_max_width = 1200\n\n[settings.gaps]\ninner = 8\nouter = 12\ntop = 0\n\n[[rules]]\nbundle_id = \"com.example.alpha\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.beta\"\ntitle = \"Preferences\"\naction = \"pin\"\n\n[[rules]]\nbundle_id = \"com.example.gamma\"\ntitle_contains = \"Work\"\naction = \"route\"\nworkspace = 2\nwindows = \"all\"\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\nlaunch = \"com.example.alpha\"\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n\n[labs]\nscratchpad = true\nfour_finger_swipe = true\n",
+    "# keep-this-comment\nversion = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\" }]\nrules = [{ bundle_id = \"com.example.alpha\", action = \"float\" }]",
+    "# keep-this-comment\r\nversion = 1\r\n\r\n[settings]\r\nhud_position = \"top\"\r\n\r\n[settings.gaps]\r\ninner = 4\r\n\r\n[[rules]]\r\nbundle_id = \"com.example.alpha\"\r\naction = \"ignore\"\r\n\r\n[labs]\r\nactivity = true\r\n",
+    "# keep-this-comment\nversion = 1\nsettings.gaps.inner = 6\n\n[shortcuts]\ndefaults = false\n\n[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n\"alt+2\" = \"switch 2\"\n",
+    "# keep-this-comment\nversion = 1\n\n[settings]\n\n[labs]\n\n[shortcuts]\n",
+]
+
+priv const CONFIG_FUZZ_BUNDLES: [str; 6] = [
+    "com.example.alpha", "com.example.Alpha", "com.example.beta",
+    "com.example.gamma-app", "com.example.delta_2", "com.example.slicer/",
+]
+
+priv const CONFIG_FUZZ_BAD_BUNDLES: [str; 8] = [
+    "", "   ", "com.example.\"quoted\"", "com.example.\\slash",
+    "com.example.[bracket]", "com.example.a=b#c", "com.example..empty", "com.example.café",
+]
+
+priv const CONFIG_FUZZ_SPECIAL_CHUNKS: [str; 22] = [
+    "\"", "'", "\\", "\t", "\n", "\r", "#", "[", "]", "{", "}", "=", ",",
+    "\"\"\"", "'''", " ", "\u{00A0}", "é", "中", "🚀", "ß", "Work",
+]
+
+priv const CONFIG_FUZZ_COMMANDS: [str; 12] = [
+    "focus left", "focus right", "move-direction left", "balance", "retile", "float",
+    "switch 1", "switch 2", "switch A", "move A", "resize width 1200", "none",
+]
+
+priv const CONFIG_FUZZ_CHORDS: [str; 12] = [
+    "alt+h", "alt+b", "alt+1", "alt+a", "alt+\\", "alt++",
+    "ctrl+alt+h", "ctrl+shift+b", "cmd+alt+left", "Option + H", "alt+[", "alt+=",
+]
+
+priv const CONFIG_FUZZ_MALFORMED: [str; 16] = [
+    "",
+    "version = 0\n",
+    "version = 2\n",
+    "version = 999\n",
+    "version = -1\n",
+    "version = 99999999999999999999999999999\n",
+    "version = 1\nversion = 1\n",
+    "version = 1\nunknown_key = true\n",
+    "version = 1\n[workspaces.2]\nmonitor = \"main\"\n",
+    "version = 1\n[[[[rules]]]]\n",
+    "version = 1\nsettings = { gaps = { inner = -5, inner = 2 } }\n",
+    "version = 1\n[settings]\nlayout = \"unclosed\n",
+    "version = 1\n[settings]\nlayout = \"\"\"dwindle\n",
+    "version = 1\n[settings]\nlayout = '''columns\n",
+    "version = 1\n[settings.gaps]\ninner = 9223372036854775807\n",
+    "version = 1\nsettings.a.b.c = { x = [1, { y = \"z\" }] }\n",
+]
+
+priv const CONFIG_FUZZ_HUD_MODES: [spaceman.HudMode; 3] = [.Off, .Icons, .Layouts]
+priv const CONFIG_FUZZ_MENU_ICONS: [spaceman.MenuBarIcon; 3] = [.Full, .Compact, .Off]
+priv const CONFIG_FUZZ_MOUSE_MODES: [spaceman.MouseFollowsFocus; 3] = [.Off, .Display, .Window]
+priv const CONFIG_FUZZ_FLOAT_MODES: [spaceman.DefaultFloatMode; 3] = [.Float, .Tile, .Pin]
+priv const CONFIG_FUZZ_SWIPE_MODES: [Option<spaceman.Fingers>; 3] = [.None, .Some(.Three), .Some(.Four)]
+priv const CONFIG_FUZZ_NUMBERS: [u8; 5] = [1, 2, 5, 6, 10]
+priv const CONFIG_FUZZ_LETTERS: [u8; 3] = ['A', 'H', 'M']
+priv const CONFIG_FUZZ_CONTROLS: [u8; 8] = [0, 1, 7, 9, 10, 13, 27, 127]
+
+@derive(Copy)
+priv struct ConfigFuzz {
+}
+
+priv fn ConfigFuzz.reject(mut tape: std.Tape, reason: str) -> bool {
+    tape.show("failure", reason)
+    false
+}
+
+priv fn ConfigFuzz.reject_step(mut tape: std.Tape, seed_index: u64, step: u64, reason: str) -> bool {
+    tape.show("seed_index", seed_index)
+    tape.show("step", step)
+    tape.show("failure", reason)
+    false
+}
+
+priv fn ConfigFuzz.copy_text(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone())
+        .None => .None
+    }
+}
+
+priv fn ConfigFuzz.pick_toggle(mut tape: std.Tape) -> spaceman.ToggleState {
+    if tape.bool() { .On } else { .Off }
+}
+
+priv fn ConfigFuzz.pick_bundle(mut tape: std.Tape) -> str {
+    CONFIG_FUZZ_BUNDLES[tape.pick(CONFIG_FUZZ_BUNDLES.len())].clone()
+}
+
+priv fn ConfigFuzz.pick_workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
+    let choice = tape.pick(8)
+    let parsed = if choice < 5 {
+        try spaceman.WorkspaceId.new(CONFIG_FUZZ_NUMBERS[choice])
+    } else {
+        try spaceman.WorkspaceId.named(CONFIG_FUZZ_LETTERS[choice - 5])
+    }
+    match parsed {
+        .Ok(workspace) => workspace
+        .Err(_) => spaceman.WorkspaceId.one()
+    }
+}
+
+priv fn ConfigFuzz.pick_selector(mut tape: std.Tape) -> spaceman.DisplaySelector {
+    match tape.pick(6) {
+        0 => .Main
+        1 => .Secondary
+        2 => spaceman.DisplaySelector.parse("Studio Display")
+        3 => spaceman.DisplaySelector.parse("Desk \"Left\" [1] \\ #2")
+        4 => spaceman.DisplaySelector.parse("00000000-1111-2222-3333-444444444444")
+        _ => spaceman.DisplaySelector.parse("   ")
+    }
+}
+
+priv fn ConfigFuzz.pick_action(mut tape: std.Tape) -> spaceman.RuleAction {
+    match tape.pick(5) {
+        0 => .Float
+        1 => .Pin
+        2 => .Tile
+        3 => .Ignore
+        _ => .Route { workspace: ConfigFuzz.pick_workspace(mut tape) }
+    }
+}
+
+priv fn ConfigFuzz.pick_special_text(mut tape: std.Tape, max_chunks: u64) -> str {
+    let count = tape.uint_span(0, max_chunks)
+    let out = ""
+    for _ in 0..count {
+        out.push(CONFIG_FUZZ_SPECIAL_CHUNKS[tape.pick(CONFIG_FUZZ_SPECIAL_CHUNKS.len())])
+    }
+    out
+}
+
+priv fn ConfigFuzz.pick_title_filter(mut tape: std.Tape) -> Option<str> {
+    match tape.pick(4) {
+        0 => .None
+        1 => .Some("Work")
+        2 => .Some("  \t  ")
+        _ => .Some(ConfigFuzz.pick_special_text(mut tape, 6))
+    }
+}
+
+priv fn ConfigFuzz.pick_spacing(mut tape: std.Tape) -> spaceman.Spacing {
+    if tape.pick(10) == 0 {
+        return spaceman.Spacing { inner: 99, single_window_max_width: 100 }
+    }
+    let inners: [i32; 4] = [0, 6, 8, 48]
+    let edges: [i32; 5] = [0, 4, 12, 24, 128]
+    let caps: [i32; 4] = [0, 320, 1200, 16_384]
+    spaceman.Spacing {
+        inner: inners[tape.pick(inners.len())]
+        top: edges[tape.pick(edges.len())]
+        bottom: edges[tape.pick(edges.len())]
+        left: edges[tape.pick(edges.len())]
+        right: edges[tape.pick(edges.len())]
+        single_window_max_width: caps[tape.pick(caps.len())]
+        single_window_max_height: caps[tape.pick(caps.len())]
+    }
+}
+
+priv fn ConfigFuzz.pick_modifier(mut tape: std.Tape) -> spaceman.Modifiers {
+    match tape.pick(6) {
+        0 => spaceman.Modifiers.OPTION
+        1 => spaceman.Modifiers { control: true }
+        2 => spaceman.Modifiers { command: true }
+        3 => spaceman.Modifiers { control: true, option: true }
+        4 => spaceman.Modifiers { control: true, option: true, command: true }
+        _ => spaceman.Modifiers { option: true, shift: true }
+    }
+}
+
+priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -> Edit {
+    let revision = source_revision(source)
+    match tape.pick(22) {
+        0 => .SetHud { state: ConfigFuzz.pick_toggle(mut tape) }
+        1 => .SetHudMode { mode: CONFIG_FUZZ_HUD_MODES[tape.pick(3)] }
+        2 => .SetHudPosition { position: if tape.bool() { .Bottom } else { .Top } }
+        3 => .SetMenuBarIcon { icon: CONFIG_FUZZ_MENU_ICONS[tape.pick(3)] }
+        4 => .SetMouseFollowsFocus { mode: CONFIG_FUZZ_MOUSE_MODES[tape.pick(3)] }
+        5 => .SetPauseOnBuiltinDisplay { state: ConfigFuzz.pick_toggle(mut tape) }
+        6 => .SetLayout { mode: if tape.bool() { .Dwindle } else { .Columns } }
+        7 => .SetSpacing { spacing: ConfigFuzz.pick_spacing(mut tape) }
+        8 => .SetPerDisplayWorkspaces { state: ConfigFuzz.pick_toggle(mut tape) }
+        9 => .SetWorkspaceMonitor {
+            workspace: ConfigFuzz.pick_workspace(mut tape)
+            selector: ConfigFuzz.pick_selector(mut tape)
+            absent_default: if tape.bool() { .Declare } else { .KeepAbsent }
+        }
+        10 => .ToggleWorkspaceLaunch {
+            workspace: ConfigFuzz.pick_workspace(mut tape)
+            bundle_id: if tape.pick(4) == 0 { .None } else { .Some(ConfigFuzz.pick_bundle(mut tape)) }
+        }
+        11 => .SetAppWideRule {
+            bundle_id: ConfigFuzz.pick_bundle(mut tape)
+            action: if tape.pick(3) == 0 { .None } else { .Some(ConfigFuzz.pick_action(mut tape)) }
+        }
+        12 => .AddRule {
+            bundle_id: ConfigFuzz.pick_bundle(mut tape)
+            title_contains: ConfigFuzz.pick_title_filter(mut tape)
+            action: ConfigFuzz.pick_action(mut tape)
+        }
+        13 => .UpdateRule {
+            index: if rule_count == 0 { 0 } else { tape.pick(rule_count + 1) }
+            revision: if tape.pick(6) == 0 { revision ^ 1 } else { revision }
+            title_filter: if tape.bool() { .Keep } else { .Set { value: ConfigFuzz.pick_title_filter(mut tape) } }
+            action: ConfigFuzz.pick_action(mut tape)
+        }
+        14 => .RemoveRule {
+            index: if rule_count == 0 { 0 } else { tape.pick(rule_count + 1) }
+            revision: if tape.pick(6) == 0 { revision ^ 1 } else { revision }
+        }
+        15 => .SetDefaultFloat {
+            bundle_id: ConfigFuzz.pick_bundle(mut tape)
+            mode: CONFIG_FUZZ_FLOAT_MODES[tape.pick(3)]
+        }
+        16 => .SetSwipeMode { fingers: CONFIG_FUZZ_SWIPE_MODES[tape.pick(3)] }
+        17 => {
+            let threshold = match try spaceman.Swipe.Threshold.check(tape.uint_span(3, 40).to_i64()) {
+                .Ok(value) => value
+                .Err(_) => spaceman.Swipe.Threshold.default()
+            }
+            .SetSwipeThreshold { threshold }
+        }
+        18 => .SetLab {
+            feature: spaceman.LAB_FEATURES[tape.pick(spaceman.LAB_FEATURES.len())]
+            state: ConfigFuzz.pick_toggle(mut tape)
+        }
+        19 => .SetShortcutModifier { modifier: ConfigFuzz.pick_modifier(mut tape) }
+        20 => {
+            let chord: Option<spaceman.Chord> = if tape.pick(4) == 0 {
+                .None
+            } else {
+                (try spaceman.Chord.parse(CONFIG_FUZZ_CHORDS[tape.pick(CONFIG_FUZZ_CHORDS.len())])).ok()
+            }
+            let active_named: Vec<spaceman.WorkspaceId> = []
+            if tape.bool() {
+                if (try spaceman.WorkspaceId.named('H')) is .Ok(ws) { active_named.push(ws) }
+            }
+            if tape.pick(3) == 0 {
+                if (try spaceman.WorkspaceId.named('A')) is .Ok(ws) { active_named.push(ws) }
+            }
+            .SetShortcut {
+                command: CONFIG_FUZZ_COMMANDS[tape.pick(CONFIG_FUZZ_COMMANDS.len())].clone()
+                chord
+                active_named
+            }
+        }
+        _ => .ResetShortcuts
+    }
+}
+
+priv fn ConfigFuzz.is_idempotent(edit: Edit) -> bool {
+    match edit {
+        .ToggleWorkspaceLaunch { bundle_id, .. } => bundle_id.is_none()
+        .UpdateRule | .RemoveRule => false
+        _ => true
+    }
+}
+
+/// Edits whose generated arguments are always valid on any parsed-valid config.
+priv fn ConfigFuzz.must_succeed(edit: Edit) -> bool {
+    match edit {
+        .SetHud
+        | .SetHudMode
+        | .SetHudPosition
+        | .SetMenuBarIcon
+        | .SetMouseFollowsFocus
+        | .SetPauseOnBuiltinDisplay
+        | .SetLayout
+        | .SetPerDisplayWorkspaces
+        | .SetSwipeMode
+        | .SetSwipeThreshold
+        | .SetLab
+        | .ResetShortcuts => true
+        .SetSpacing { spacing } => spacing.inner <= 48
+            && (spacing.single_window_max_width == 0 || spacing.single_window_max_width >= 320)
+        _ => false
+    }
+}
+
+priv fn ConfigFuzz.normalize_filter(raw: Option<str>) -> Option<str> {
+    let .Some(text) = raw else { return .None }
+    let trimmed = spaceman.trimmed_unicode(text)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn ConfigFuzz.same_filter(left: Option<str>, right: Option<str>) -> bool {
+    match (left, right) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => spaceman.lowercased_unicode(a) == spaceman.lowercased_unicode(b)
+        _ => false
+    }
+}
+
+priv fn ConfigFuzz.has_explicit_monitor(config: Config, workspace: spaceman.WorkspaceId) -> bool {
+    for entry in config.workspace_monitors() {
+        if entry.0 == workspace { return true }
+    }
+    false
+}
+
+priv fn ConfigFuzz.has_launch(config: Config, workspace: spaceman.WorkspaceId, bundle_id: str) -> bool {
+    for item in config.workspace_launches(workspace) {
+        if spaceman.same_bundle_id(item, bundle_id) { return true }
+    }
+    false
+}
+
+priv fn ConfigFuzz.command_default_chord(
+    shortcuts: spaceman.Shortcuts,
+    named: [spaceman.WorkspaceId],
+    command: str,
+    target: spaceman.Shortcuts.Command,
+) -> Option<spaceman.Chord> {
+    if !shortcuts.defaults { return .None }
+    if spaceman.Shortcuts.action_default_chord(shortcuts, named, command) is .Some(chord) {
+        return .Some(chord)
+    }
+    let (workspace, shift): (spaceman.WorkspaceId, spaceman.ShiftLayer) = match target {
+        .Switch(target_workspace) => (target_workspace, .Base)
+        .Move(target_workspace) => (target_workspace, .Shifted)
+        _ => return .None
+    }
+    if workspace.letter() is .Some(letter) {
+        for enabled in named {
+            if enabled.letter() == .Some(letter) {
+                return spaceman.Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace)
+            }
+        }
+        return .None
+    }
+    spaceman.Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace)
+}
+
+priv fn ConfigFuzz.check_shortcut(
+    after: Config,
+    command: str,
+    chord: Option<spaceman.Chord>,
+    active_named: [spaceman.WorkspaceId],
+) -> bool {
+    let .Ok(.Some(target)) = (try spaceman.Shortcuts.Command.parse(command)) else { return false }
+    let shortcuts = after.shortcuts()
+    let named = after.named_workspaces()
+    let configured = spaceman.ShortcutRecorder.enabled_named_workspaces(named.view_of(), active_named)
+    let default_chord = ConfigFuzz.command_default_chord(shortcuts, configured.view_of(), command, target)
+    for binding in shortcuts.bindings {
+        if binding.command is .Some(bound) && bound == target {
+            if chord != .Some(binding.chord) || default_chord == .Some(binding.chord) { return false }
+        }
+    }
+    if chord is .Some(new_chord) {
+        if default_chord == .Some(new_chord) {
+            if shortcuts.binding(new_chord) != .Unset { return false }
+        } else {
+            match shortcuts.binding(new_chord) {
+                .Bound(bound) => { if bound != target { return false } }
+                .Unset | .Disabled => return false
+            }
+        }
+    }
+    if default_chord is .Some(built_in) && chord != .Some(built_in) {
+        if shortcuts.binding(built_in) == .Unset { return false }
+    }
+    true
+}
+
+priv fn ConfigFuzz.check_postcondition(
+    edit: Edit,
+    before: Config,
+    before_rules: [RuleEntry],
+    after: Config,
+    after_source: str,
+) -> bool {
+    match edit {
+        .SetHud { state } => after.hud() == state.is_on()
+        .SetHudMode { mode } => match mode {
+            .Off => !after.hud()
+            .Icons => after.hud() && after.hud_style() == .Icons
+            .Layouts => after.hud() && after.hud_style() == .Layouts
+        }
+        .SetHudPosition { position } => after.hud_position() == position
+        .SetMenuBarIcon { icon } => after.menu_bar_icon() == icon
+        .SetMouseFollowsFocus { mode } => after.mouse_follows_focus() == mode
+        .SetPauseOnBuiltinDisplay { state } => after.pause_on_builtin_display() == state.is_on()
+        .SetLayout { mode } => after.layout() == mode
+        .SetSpacing { spacing } => after.spacing() == spacing
+        .SetPerDisplayWorkspaces { state } => after.per_display_workspaces() == state.is_on()
+        .SetWorkspaceMonitor { workspace, selector, absent_default } => {
+            let expected = spaceman.DisplaySelector.parse(selector.to_str())
+            if after.workspace_monitor(workspace) != expected { return false }
+            if workspace.letter().is_some()
+                && expected == spaceman.DisplaySelector.default_for(workspace)
+                && !ConfigFuzz.has_explicit_monitor(before, workspace)
+                && before.workspace_launches(workspace).is_empty()
+                && !before.has_workspace_route(workspace)
+            {
+                let declared = ConfigFuzz.has_explicit_monitor(after, workspace)
+                return match absent_default {
+                    .Declare => declared
+                    .KeepAbsent => !declared
+                }
+            }
+            true
+        }
+        .ToggleWorkspaceLaunch { workspace, bundle_id } => match bundle_id {
+            .None => after.workspace_launches(workspace).is_empty()
+            .Some(target) =>
+                ConfigFuzz.has_launch(after, workspace, target)
+                    != ConfigFuzz.has_launch(before, workspace, target)
+        }
+        .SetAppWideRule { bundle_id, action } => read_app_wide_rule(after_source, bundle_id) == action
+        .AddRule { bundle_id, title_contains, action } => {
+            let .Ok(after_rules) = (try inspect_rules(after_source)) else { return false }
+            let expected = ConfigFuzz.normalize_filter(title_contains)
+            for rule in after_rules {
+                if rule.exact_title.is_none() && ConfigFuzz.same_filter(rule.title_contains, expected) {
+                    if rule.bundle_id is .Some(existing) && spaceman.same_bundle_id(existing, bundle_id) {
+                        return rule.action == action
+                    }
+                }
+            }
+            false
+        }
+        .UpdateRule { index, title_filter, action, .. } => {
+            let .Ok(after_rules) = (try inspect_rules(after_source)) else { return false }
+            if index >= before_rules.len() || after_rules.len() != before_rules.len() { return false }
+            let old = before_rules[index]
+            let expected_filter = match title_filter {
+                .Keep => ConfigFuzz.copy_text(old.title_contains)
+                .Set { value } => ConfigFuzz.normalize_filter(value)
+            }
+            for rule in after_rules {
+                if rule.bundle_id == old.bundle_id
+                    && rule.exact_title == old.exact_title
+                    && rule.title_contains == expected_filter
+                    && rule.action == action
+                {
+                    return true
+                }
+            }
+            false
+        }
+        .RemoveRule => {
+            let .Ok(after_rules) = (try inspect_rules(after_source)) else { return false }
+            after_rules.len() + 1 == before_rules.len()
+        }
+        .SetDefaultFloat { bundle_id, mode } => {
+            let expected: Option<spaceman.RuleAction> = match mode {
+                .Float => .None
+                .Tile => .Some(.Tile)
+                .Pin => .Some(.Pin)
+            }
+            read_app_wide_rule(after_source, bundle_id) == expected
+        }
+        .SetSwipeMode { fingers } => match fingers {
+            .None => !after.trackpad_swipe()
+            .Some(expected) => after.trackpad_swipe() && after.swipe_fingers() == expected
+        }
+        .SetSwipeThreshold { threshold } => after.trackpad_swipe_threshold() == threshold
+        .SetLab { feature, state } => after.labs().is_enabled(feature) == state.is_on()
+        .SetShortcutModifier { modifier } => after.shortcuts().modifier == modifier
+        .SetShortcut { command, chord, active_named } =>
+            ConfigFuzz.check_shortcut(after, command, chord, active_named.view_of())
+        .ResetShortcuts => {
+            let shortcuts = after.shortcuts()
+            !has_custom_shortcuts(after_source)
+                && shortcuts.defaults
+                && shortcuts.modifier == spaceman.Modifiers.OPTION
+                && shortcuts.bindings.is_empty()
+        }
+    }
+}
+
+priv fn ConfigFuzz.edit_sequence_trial(mut tape: std.Tape) -> bool {
+    let seed_index = tape.pick(CONFIG_FUZZ_SEEDS.len())
+    let current = CONFIG_FUZZ_SEEDS[seed_index].clone()
+    let keep_sentinel = current.contains(CONFIG_FUZZ_SENTINEL)
+    let .Ok(initial_config) = (try Config.parse(current)) else {
+        return ConfigFuzz.reject_step(mut tape, seed_index, 0, "seed failed to parse")
+    }
+    let current_config = move initial_config
+    let steps = tape.uint_span(10, 25)
+    for step in 0..steps {
+        let .Ok(before_rules) = (try inspect_rules(current)) else {
+            return ConfigFuzz.reject_step(mut tape, seed_index, step, "inspect_rules failed")
+        }
+        let edit = ConfigFuzz.pick_edit(mut tape, current, before_rules.len())
+        let edited = match try apply_edit(current, edit) {
+            .Ok(value) => move value
+            .Err(error) => {
+                if ConfigFuzz.must_succeed(edit) {
+                    return ConfigFuzz.reject_step(
+                        mut tape,
+                        seed_index,
+                        step,
+                        "valid setter edit failed: ${error.to_str()}",
+                    )
+                }
+                continue
+            }
+        }
+        let .Ok(reparsed) = (try Config.parse(edited.source)) else {
+            return ConfigFuzz.reject_step(mut tape, seed_index, step, "edited source failed to re-parse")
+        }
+        if edited.config != reparsed
+            || edited.revision != source_revision(edited.source)
+            || edited.changed != (edited.source != current)
+        {
+            return ConfigFuzz.reject_step(mut tape, seed_index, step, "EditedConfig metadata mismatch")
+        }
+        if keep_sentinel && !edited.source.contains(CONFIG_FUZZ_SENTINEL) {
+            return ConfigFuzz.reject_step(mut tape, seed_index, step, "sentinel comment lost")
+        }
+        if !ConfigFuzz.check_postcondition(edit, current_config, before_rules.view_of(), reparsed, edited.source) {
+            return ConfigFuzz.reject_step(mut tape, seed_index, step, "edit postcondition violated")
+        }
+        if ConfigFuzz.is_idempotent(edit) {
+            let .Ok(again) = (try apply_edit(edited.source, edit)) else {
+                return ConfigFuzz.reject_step(mut tape, seed_index, step, "idempotent re-apply failed")
+            }
+            if again.changed || again.source != edited.source {
+                return ConfigFuzz.reject_step(mut tape, seed_index, step, "idempotent re-apply changed source")
+            }
+        }
+        current = edited.source.clone()
+        current_config = move reparsed
+    }
+    true
+}
+
+priv fn ConfigFuzz.mutate_source(mut tape: std.Tape) -> str {
+    match tape.pick(4) {
+        0 => CONFIG_FUZZ_MALFORMED[tape.pick(CONFIG_FUZZ_MALFORMED.len())].clone()
+        1 => {
+            let length = tape.uint_span(0, 96)
+            let bytes = std.bytes.Bytes.with_capacity(length)
+            for _ in 0..length { bytes.push_byte(tape.pick(256).to_u8()) }
+            bytes.into_str_lossy()
+        }
+        2 => {
+            let raw: [u8] = CONFIG_FUZZ_SEEDS[tape.pick(CONFIG_FUZZ_SEEDS.len())]
+            let cut = tape.uint_span(0, raw.len())
+            let out = std.bytes.Bytes.with_capacity(cut + 16)
+            out.push_bytes(raw[0..cut])
+            if tape.bool() {
+                let tail = ConfigFuzz.pick_special_text(mut tape, 4)
+                let tail_bytes: [u8] = tail
+                out.push_bytes(tail_bytes)
+            }
+            out.into_str_lossy()
+        }
+        _ => {
+            let raw: [u8] = CONFIG_FUZZ_SEEDS[tape.pick(CONFIG_FUZZ_SEEDS.len())]
+            let split = tape.uint_span(0, raw.len())
+            let skip = tape.uint_span(0, raw.len() - split)
+            let out = std.bytes.Bytes.with_capacity(raw.len() + 32)
+            out.push_bytes(raw[0..split])
+            if tape.bool() {
+                out.push_byte(CONFIG_FUZZ_CONTROLS[tape.pick(CONFIG_FUZZ_CONTROLS.len())])
+            } else {
+                let extra: [u8] = CONFIG_FUZZ_MALFORMED[tape.pick(CONFIG_FUZZ_MALFORMED.len())]
+                out.push_bytes(extra)
+            }
+            out.push_bytes(raw[(split + skip)..raw.len()])
+            out.into_str_lossy()
+        }
+    }
+}
+
+priv fn ConfigFuzz.malformed_trial(mut tape: std.Tape) -> bool {
+    let candidate = ConfigFuzz.mutate_source(mut tape)
+    let was_valid = (try Config.parse(candidate)).is_ok()
+    let _ = has_custom_shortcuts(candidate)
+    let _ = read_app_wide_rule(candidate, "com.example.alpha")
+    match try inspect_rules(candidate) { .Ok(_) | .Err(_) => {} }
+    match try LabsDocument.parse(candidate) { .Ok(_) | .Err(_) => {} }
+    let edit = ConfigFuzz.pick_edit(mut tape, candidate, 2)
+    match try apply_edit(candidate, edit) {
+        .Ok(edited) => {
+            if !was_valid { return ConfigFuzz.reject(mut tape, "apply_edit accepted invalid config") }
+            if !(try Config.parse(edited.source)).is_ok() {
+                return ConfigFuzz.reject(mut tape, "apply_edit emitted invalid config")
+            }
+            edited.revision == source_revision(edited.source)
+                && edited.changed == (edited.source != candidate)
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn ConfigFuzz.window_with_title(title: Option<str>) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }
+            window_id: 1
+        }
+        frame: spaceman.Rect { x: 0, y: 0, width: 800, height: 600 }
+        resizable: true
+        title: ConfigFuzz.copy_text(title)
+        document: .None
+    }
+}
+
+priv fn ConfigFuzz.action_patch(action: spaceman.RuleAction) -> spaceman.DispositionPatch {
+    let disposition: spaceman.WindowDisposition = match action {
+        .Float => .Floating
+        .Pin => .Pinned
+        .Tile => .Tiled
+        .Ignore => .Ignored
+        .Route { workspace } => .Route(workspace)
+    }
+    spaceman.DispositionPatch.from_disposition(disposition)
+}
+
+priv fn ConfigFuzz.rule_and_shortcut_trial(mut tape: std.Tape) -> bool {
+    let bases: [str; 3] = ["version = 1\n", "version = 1\r\n", "version = 1\nrules = []\n"]
+    let base = bases[tape.pick(3)]
+    let bundle_id = if tape.pick(10) < 7 {
+        ConfigFuzz.pick_bundle(mut tape)
+    } else {
+        CONFIG_FUZZ_BAD_BUNDLES[tape.pick(CONFIG_FUZZ_BAD_BUNDLES.len())].clone()
+    }
+    let bundle_valid = (try validate_bundle_id(bundle_id)).is_ok()
+    let raw_filter: Option<str> = if tape.pick(5) == 0 {
+        .None
+    } else {
+        .Some(ConfigFuzz.pick_special_text(mut tape, 8))
+    }
+    let action = ConfigFuzz.pick_action(mut tape)
+    let add_edit: Edit = .AddRule {
+        bundle_id: bundle_id.clone()
+        title_contains: ConfigFuzz.copy_text(raw_filter)
+        action
+    }
+    match try apply_edit(base, add_edit) {
+        .Err(_) => {
+            if bundle_valid { return ConfigFuzz.reject(mut tape, "valid AddRule failed to round-trip") }
+        }
+        .Ok(added) => {
+            if !bundle_valid { return ConfigFuzz.reject(mut tape, "invalid bundle_id accepted") }
+            let .Ok(rules) = (try inspect_rules(added.source)) else { return false }
+            let expected_filter = ConfigFuzz.normalize_filter(raw_filter)
+            if rules.len() != 1
+                || rules[0].bundle_id != .Some(bundle_id.clone())
+                || rules[0].title_contains != expected_filter
+                || rules[0].action != action
+            {
+                return ConfigFuzz.reject(mut tape, "AddRule round-trip mismatch")
+            }
+            let expected_patch = ConfigFuzz.action_patch(action)
+                .over(spaceman.DispositionPatch.for_bundle(bundle_id))
+            let probe_title: Option<str> = match expected_filter {
+                .Some(needle) => .Some("prefix $needle suffix")
+                .None => .None
+            }
+            if added.config.patch(bundle_id, ConfigFuzz.window_with_title(probe_title)) != expected_patch {
+                return ConfigFuzz.reject(mut tape, "Config.patch did not match added rule")
+            }
+            let noisy = ConfigFuzz.window_with_title(.Some(ConfigFuzz.pick_special_text(mut tape, 6)))
+            let _ = added.config.patch(bundle_id, noisy)
+            let _ = added.config.bundle_patch(bundle_id)
+            let _ = added.config.routes_every_window(bundle_id, noisy)
+            let _ = added.config.matches_title_route(bundle_id, noisy)
+
+            let next_filter: Option<str> = .Some(ConfigFuzz.pick_special_text(mut tape, 8))
+            let next_action = ConfigFuzz.pick_action(mut tape)
+            let .Ok(updated) = (try apply_edit(added.source, .UpdateRule {
+                index: 0
+                revision: added.revision
+                title_filter: .Set { value: ConfigFuzz.copy_text(next_filter) }
+                action: next_action
+            })) else {
+                return ConfigFuzz.reject(mut tape, "valid UpdateRule failed to round-trip")
+            }
+            let .Ok(updated_rules) = (try inspect_rules(updated.source)) else { return false }
+            if updated_rules.len() != 1
+                || updated_rules[0].bundle_id != .Some(bundle_id.clone())
+                || updated_rules[0].title_contains != ConfigFuzz.normalize_filter(next_filter)
+                || updated_rules[0].action != next_action
+            {
+                return ConfigFuzz.reject(mut tape, "UpdateRule round-trip mismatch")
+            }
+        }
+    }
+
+    let raw_chord = if tape.bool() {
+        let key = CONFIG_FUZZ_SPECIAL_CHUNKS[tape.pick(CONFIG_FUZZ_SPECIAL_CHUNKS.len())]
+        "alt+$key"
+    } else {
+        ConfigFuzz.pick_special_text(mut tape, 5)
+    }
+    let raw_command = if tape.bool() {
+        CONFIG_FUZZ_COMMANDS[tape.pick(CONFIG_FUZZ_COMMANDS.len())].clone()
+    } else {
+        ConfigFuzz.pick_special_text(mut tape, 5)
+    }
+    match try spaceman.Modifiers.parse(raw_chord) { .Ok(_) | .Err(_) => {} }
+    match try spaceman.Shortcuts.Command.parse(raw_command) { .Ok(_) | .Err(_) => {} }
+    if (try spaceman.Chord.parse(raw_chord)) is .Ok(chord) {
+        let .Ok(reparsed_chord) = (try spaceman.Chord.parse(chord.source())) else {
+            return ConfigFuzz.reject(mut tape, "Chord.source failed to re-parse")
+        }
+        if reparsed_chord != chord { return ConfigFuzz.reject(mut tape, "Chord.source changed chord") }
+        let edit: Edit = .SetShortcut { command: raw_command.clone(), chord: .Some(chord) }
+        if (try apply_edit("version = 1\n", edit)) is .Ok(edited) {
+            let .Ok(reparsed) = (try Config.parse(edited.source)) else { return false }
+            let empty_named: Vec<spaceman.WorkspaceId> = []
+            if !ConfigFuzz.check_shortcut(reparsed, raw_command, .Some(chord), empty_named.view_of()) {
+                return ConfigFuzz.reject(mut tape, "SetShortcut round-trip mismatch")
+            }
+            let .Ok(again) = (try apply_edit(edited.source, edit)) else {
+                return ConfigFuzz.reject(mut tape, "SetShortcut re-apply failed")
+            }
+            if again.changed || again.source != edited.source {
+                return ConfigFuzz.reject(mut tape, "SetShortcut re-apply changed source")
+            }
+        }
+    } else {
+        match try apply_edit("version = 1\n", .SetShortcut { command: raw_command, chord: .None }) {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+    true
+}
+
+test "property: config edit sequences preserve validity, semantics, comments, and idempotency" {
+    verify.property(verify.TrialOptions {
+        name: "Config.edit_sequence_roundtrip"
+        seed: 0x50AC_C101u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => ConfigFuzz.edit_sequence_trial(mut tape) }
+}
+
+test "property: config parse and edit never panic on malformed inputs" {
+    verify.property(verify.TrialOptions {
+        name: "Config.parse_and_edit_malformed_never_panic"
+        seed: 0x50AC_C102u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => ConfigFuzz.malformed_trial(mut tape) }
+}
+
+test "property: config rules and shortcuts round-trip special characters" {
+    verify.property(verify.TrialOptions {
+        name: "Config.rule_and_shortcut_roundtrip"
+        seed: 0x50AC_C103u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => ConfigFuzz.rule_and_shortcut_trial(mut tape) }
+}

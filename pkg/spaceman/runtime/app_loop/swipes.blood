@@ -1,0 +1,142 @@
+/// Main-thread trackpad swipe monitor lifecycle and live config updates (#832).
+///
+/// No trackpad tap is installed while tiling is paused or Spaceman is exiting. While automatic
+/// tiling runs, the monitor filters workspace-swipe scroll and momentum events iff both
+/// `trackpad_swipe` and `trackpad_swipe_suppress_scroll` are enabled; otherwise it runs
+/// `ListenOnly` so Space-slide layout holds still work with zero scroll interception.
+///
+/// macOS can invalidate or disable the tap without telling it (seen across long sessions with
+/// sleep and unlock), so a running session checks the tap every `SWIPE_HEALTH_INTERVAL_SECS` and
+/// replaces an unhealthy one, also retrying a failed install (#1033). Zero capabilities, zero FFI,
+/// zero unsafe.
+namespace spaceman.runtime
+
+/// How often a running tiling session checks the trackpad tap (#1033).
+priv const SWIPE_HEALTH_INTERVAL_SECS: u64 = 5
+
+/// Health of an installed trackpad swipe monitor (#1033).
+@derive(Copy, Eq, Show)
+priv enum SwipeMonitorHealth {
+    Healthy
+    Unhealthy
+}
+
+/// Observed mode and health of the currently installed trackpad swipe monitor.
+@derive(Copy, Eq, Show)
+priv struct InstalledSwipeMonitor {
+    priv mode: SwipeMonitorMode
+    priv health: SwipeMonitorHealth
+}
+
+priv fn app_loop_desired_swipe_monitor_mode(
+    input: SwipeMonitorInput,
+    exit_state: ExitState,
+) -> SwipeMonitorMode {
+    if !input.automatic || exit_state is .Exiting {
+        .Off
+    } else if input.enabled && input.suppress_scroll {
+        .SuppressScroll
+    } else {
+        .ListenOnly
+    }
+}
+
+/// Whether an installed monitor can stay as it is; otherwise it is replaced or, when missing,
+/// installed again (#1033).
+priv fn app_loop_keeps_swipe_monitor(
+    installed: Option<InstalledSwipeMonitor>,
+    want_mode: SwipeMonitorMode,
+) -> bool {
+    match installed {
+        .Some(current) => current.health is .Healthy && current.mode == want_mode
+        .None => false
+    }
+}
+
+/// While tiling: periodically replaces a trackpad tap macOS stopped delivering to and retries an
+/// install that failed (#1033).
+priv fn agent_tick_swipe_health(mut agent: AppLoop, now: std.time.Instant) needs { LoopHost } {
+    if spaceman.instant_lt(now, agent.swipe_health_at) {
+        return
+    }
+    agent.swipe_health_at = spaceman.instant_add(
+        now,
+        spaceman.duration_from_secs(SWIPE_HEALTH_INTERVAL_SECS),
+    )
+    agent_sync_swipe_monitor(mut agent)
+}
+
+priv fn agent_sync_swipe_monitor(mut agent: AppLoop) needs { LoopHost } {
+    let exit_state: ExitState = if agent.exit_intent.is_some() { .Exiting } else { .Running }
+    let mode = app_loop_desired_swipe_monitor_mode(
+        SwipeMonitorInput {
+            automatic: agent.automatic
+            enabled: agent.trackpad_swipe
+            suppress_scroll: agent.trackpad_swipe_suppress_scroll
+        },
+        exit_state,
+    )
+    let desired = SwipeMonitorConfig {
+        mode
+        fingers: agent.swipe_fingers
+        threshold: agent.swipe_threshold
+    }
+    if mode is .Off {
+        if agent.last_swipe_config.mode != .Off {
+            match try LoopHost.sync_swipe_monitor(desired) {
+                .Ok(()) | .Err(_) => {}
+            }
+            agent.last_swipe_config = desired
+        }
+        agent.swipe_install_failed = false
+        return
+    }
+    let installed: Option<InstalledSwipeMonitor> = if agent.last_swipe_config.mode is .Off {
+        .None
+    } else {
+        let health: SwipeMonitorHealth = if LoopHost.swipe_monitor_healthy() {
+            .Healthy
+        } else {
+            .Unhealthy
+        }
+        .Some(InstalledSwipeMonitor {
+            mode: agent.last_swipe_config.mode
+            health
+        })
+    }
+    if app_loop_keeps_swipe_monitor(installed, mode) {
+        if agent.last_swipe_config == desired {
+            return
+        }
+    } else if installed == .Some(InstalledSwipeMonitor { mode, health: .Unhealthy }) {
+        LoopHost.log("trackpad swipe listener stopped; reinstalling")
+    }
+    match try LoopHost.sync_swipe_monitor(desired) {
+        .Ok(()) => {
+            agent.last_swipe_config = desired
+            agent.swipe_install_failed = false
+        }
+        .Err(error) => {
+            agent.last_swipe_config = SwipeMonitorConfig {
+                mode: .Off
+                fingers: desired.fingers
+                threshold: desired.threshold
+            }
+            // Retried every health check; log only the first failure in a row.
+            if !agent.swipe_install_failed {
+                LoopHost.log("trackpad swipes unavailable: ${error.message}")
+            }
+            agent.swipe_install_failed = true
+        }
+    }
+}
+
+priv fn agent_set_swipe_threshold(
+    mut agent: AppLoop,
+    threshold: spaceman.Swipe.Threshold,
+) needs { LoopHost } {
+    agent.swipe_threshold = threshold
+    if agent.last_swipe_config.mode != .Off {
+        agent_sync_swipe_monitor(mut agent)
+    }
+}

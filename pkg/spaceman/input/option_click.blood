@@ -1,0 +1,107 @@
+/// Pure decision logic for keeping the current app visible when Option-clicking another app.
+///
+/// Parity contract: this module is the declared pure-Blood reference spec for the live
+/// C implementation in `pkg/spaceman/macos/mac/input.m`, differentially verified in
+/// `pkg/spaceman/macos/native_tests.blood`. The C copy exists because `CGEventTap`
+/// callbacks must decide synchronously on the tap thread; Blood v0.0.22 `@c_fn`/`@export`
+/// cannot hold mutable Blood state without `std.Unsafe` or accept `Vec`/`str` directly
+/// (see `docs/blood-gaps.md`).
+namespace spaceman
+
+/// `kCGDockWindowLevel`.
+pub const DOCK_LAYER: i64 = 20
+/// `kCGMainMenuWindowLevel` (menu bar 24, status items 25, overlays above it).
+pub const MAIN_MENU_LAYER: i64 = 24
+/// `kCGPopUpMenuWindowLevel` (open menu bar and context menus).
+pub const POP_UP_MENU_LAYER: i64 = 101
+
+priv const SYSTEM_CHROME_OWNERS: [str; 11] = [
+    "Dock",
+    "Control Center",
+    "ControlCenter",
+    "SystemUIServer",
+    "Notification Center",
+    "NotificationCenter",
+    "Window Server",
+    "WindowServer",
+    "Wallpaper",
+    "Spotlight",
+    "loginwindow",
+]
+
+priv const SYSTEM_CHROME_BUNDLES: [str; 7] = [
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.systemuiserver",
+    "com.apple.notificationcenterui",
+    "com.apple.Spotlight",
+    "com.apple.wallpaper.agent",
+    "com.apple.loginwindow",
+]
+
+/// One on-screen window-server window in front-to-back order, without Accessibility calls.
+@derive(Show)
+pub struct HitWindow {
+    pub owner_pid: i32
+    pub layer: i64
+    pub alpha: f64 = 1.0
+    pub frame: Rect
+    pub ignores_mouse_events: bool = false
+    pub owner_name: Option<str> = .None
+    pub bundle_id: Option<str> = .None
+}
+
+/// Snapshot of a `LeftMouseDown` event used to decide whether to strip `Option`.
+@derive(Show)
+pub struct OptionClickContext {
+    pub enabled: bool = true
+    pub option_held: bool = false
+    pub point: (i32, i32)
+    pub frontmost_pid: Option<i32> = .None
+    pub self_pid: i32
+    pub menu_bar_strips: Vec<Rect> = []
+    /// On-screen windows in front-to-back order.
+    pub windows: Vec<HitWindow> = []
+}
+
+/// Whether `owner_name` or `bundle_id` belongs to macOS system chrome whose Option-click stays
+/// untouched.
+pub fn is_system_chrome(owner_name: Option<str>, bundle_id: Option<str>) -> bool {
+    if owner_name is .Some(name) {
+        for candidate in SYSTEM_CHROME_OWNERS {
+            if candidate == name { return true }
+        }
+    }
+    if bundle_id is .Some(bundle) {
+        for candidate in SYSTEM_CHROME_BUNDLES {
+            if candidate == bundle { return true }
+        }
+    }
+    false
+}
+
+/// Whether to strip `kCGEventFlagMaskAlternate` from a `LeftMouseDown` event.
+pub fn OptionClickContext.should_strip_option(context: OptionClickContext) -> bool {
+    if !context.enabled || !context.option_held {
+        return false
+    }
+    let (px, py) = context.point
+    for strip in context.menu_bar_strips {
+        if strip.contains(px, py) {
+            return false
+        }
+    }
+    let .Some(frontmost_pid) = context.frontmost_pid else {
+        return false
+    }
+    for window in context.windows {
+        if !window.frame.contains(px, py) { continue }
+        if window.alpha.is_nan() || window.alpha <= 0.0 { continue }
+        if window.layer >= POP_UP_MENU_LAYER { return false }
+        if window.owner_pid == context.self_pid && window.ignores_mouse_events { continue }
+        if window.layer < 0 || window.layer >= DOCK_LAYER { return false }
+        if is_system_chrome(window.owner_name, window.bundle_id) { return false }
+        return window.owner_pid > 0 && window.owner_pid != frontmost_pid
+    }
+    false
+}

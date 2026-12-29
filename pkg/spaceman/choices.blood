@@ -1,0 +1,395 @@
+/// Named configuration choices, resize argument parsing, and `[labs]` feature switches.
+namespace spaceman
+
+/// Generic on/off switch state.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ToggleState {
+    Off
+    On
+}
+
+pub fn ToggleState.is_on(state: ToggleState) -> bool {
+    state is .On
+}
+
+/// Combined Workspace HUD visibility and style choice in Settings > General.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HudMode {
+    Off
+    Icons
+    Layouts
+}
+
+/// Action configured by a `[[rules]]` entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RuleAction {
+    Route { workspace: WorkspaceId }
+    Float
+    Pin
+    Tile
+    Ignore
+}
+
+/// Override choice for a built-in floating utility app in Settings > Rules.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DefaultFloatMode {
+    Float
+    Tile
+    Pin
+}
+
+/// How a rule update modifies a rule's `title_contains` matcher.
+@derive(Eq, Show)
+pub enum TitleFilterUpdate {
+    Keep
+    Set { value: Option<str> }
+}
+
+/// How newly opened tiled windows split the workspace: `settings.layout`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LayoutMode {
+    /// Binary space partition: each new window splits the active tile along its longer side.
+    Dwindle
+    /// Side-by-side columns: each new window joins the active tile's split as a sibling.
+    Columns
+}
+
+pub fn LayoutMode.default() -> LayoutMode { .Dwindle }
+
+impl std.Default for LayoutMode {
+    fn default() -> LayoutMode { .Dwindle }
+}
+
+pub fn LayoutMode.to_str(mode: LayoutMode) -> str {
+    match mode {
+        .Dwindle => "dwindle"
+        .Columns => "columns"
+    }
+}
+
+pub fn LayoutMode.parse(value: str) -> Option<LayoutMode> {
+    if value == "dwindle" { .Some(.Dwindle) }
+    else if value == "columns" { .Some(.Columns) }
+    else { .None }
+}
+
+/// Which release channel the in-app updater follows: `settings.update_channel`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UpdateChannel {
+    Stable
+    Dev
+}
+
+pub fn UpdateChannel.default() -> UpdateChannel { .Stable }
+
+impl std.Default for UpdateChannel {
+    fn default() -> UpdateChannel { .Stable }
+}
+
+pub fn UpdateChannel.to_str(channel: UpdateChannel) -> str {
+    match channel {
+        .Stable => "stable"
+        .Dev => "dev"
+    }
+}
+
+pub fn UpdateChannel.parse(value: str) -> Option<UpdateChannel> {
+    if value == "stable" { .Some(.Stable) }
+    else if value == "dev" { .Some(.Dev) }
+    else { .None }
+}
+
+/// How the Workspace HUD draws each workspace in its row: `settings.hud_style`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HudStyle {
+    Layouts
+    Icons
+}
+
+pub fn HudStyle.default() -> HudStyle { .Icons }
+
+impl std.Default for HudStyle {
+    fn default() -> HudStyle { .Icons }
+}
+
+pub fn HudStyle.to_str(style: HudStyle) -> str {
+    match style {
+        .Layouts => "layouts"
+        .Icons => "icons"
+    }
+}
+
+pub fn HudStyle.parse(value: str) -> Option<HudStyle> {
+    if value == "layouts" { .Some(.Layouts) }
+    else if value == "icons" { .Some(.Icons) }
+    else { .None }
+}
+
+/// Where the Workspace HUD capsule sits on each display: `settings.hud_position`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HudPosition {
+    Bottom
+    Top
+}
+
+pub fn HudPosition.default() -> HudPosition { .Bottom }
+
+impl std.Default for HudPosition {
+    fn default() -> HudPosition { .Bottom }
+}
+
+pub fn HudPosition.to_str(position: HudPosition) -> str {
+    match position {
+        .Bottom => "bottom"
+        .Top => "top"
+    }
+}
+
+pub fn HudPosition.parse(value: str) -> Option<HudPosition> {
+    if value == "bottom" { .Some(.Bottom) }
+    else if value == "top" { .Some(.Top) }
+    else { .None }
+}
+
+/// Whether Spaceman moves the pointer when an explicit focus action lands elsewhere.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MouseFollowsFocus {
+    Off
+    Display
+    Window
+}
+
+pub fn MouseFollowsFocus.default() -> MouseFollowsFocus { .Off }
+
+impl std.Default for MouseFollowsFocus {
+    fn default() -> MouseFollowsFocus { .Off }
+}
+
+pub fn MouseFollowsFocus.to_str(mode: MouseFollowsFocus) -> str {
+    match mode {
+        .Off => "off"
+        .Display => "display"
+        .Window => "window"
+    }
+}
+
+pub fn MouseFollowsFocus.parse(value: str) -> Option<MouseFollowsFocus> {
+    if value == "off" { .Some(.Off) }
+    else if value == "display" { .Some(.Display) }
+    else if value == "window" { .Some(.Window) }
+    else { .None }
+}
+
+/// How the menu bar icon looks: `settings.menu_bar_icon`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MenuBarIcon {
+    Full
+    Compact
+    Off
+}
+
+pub fn MenuBarIcon.default() -> MenuBarIcon { .Full }
+
+impl std.Default for MenuBarIcon {
+    fn default() -> MenuBarIcon { .Full }
+}
+
+pub fn MenuBarIcon.to_str(icon: MenuBarIcon) -> str {
+    match icon {
+        .Full => "full"
+        .Compact => "compact"
+        .Off => "off"
+    }
+}
+
+pub fn MenuBarIcon.parse(value: str) -> Option<MenuBarIcon> {
+    if value == "full" { .Some(.Full) }
+    else if value == "compact" { .Some(.Compact) }
+    else if value == "off" { .Some(.Off) }
+    else { .None }
+}
+
+/// A `route` rule's `windows` key: which of an app's new windows it routes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RouteWindows {
+    First
+    All
+}
+
+pub fn RouteWindows.to_str(scope: RouteWindows) -> str {
+    match scope {
+        .First => "first"
+        .All => "all"
+    }
+}
+
+pub fn RouteWindows.parse(value: str) -> Option<RouteWindows> {
+    if value == "first" { .Some(.First) }
+    else if value == "all" { .Some(.All) }
+    else { .None }
+}
+
+/// Relative resize direction.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ResizeDirection {
+    Shrink
+    Grow
+}
+
+/// Largest `resize width|height` size, in points.
+pub const MAX_RESIZE_POINTS: i32 = 16_384
+
+/// Why `parse_resize_to` rejected its arguments.
+@derive(Eq)
+pub enum ResizeError {
+    InvalidDimension { got: str }
+    InvalidPoints { dimension: str, got: str }
+}
+
+pub fn ResizeError.to_str(error: ResizeError) -> str {
+    match error {
+        .InvalidDimension(got) => "expected width or height, got \"$got\""
+        .InvalidPoints { dimension, got } =>
+            "resize $dimension takes a size from 1 to $MAX_RESIZE_POINTS points, got \"$got\""
+    }
+}
+
+impl std.Show for ResizeError {
+    fn show(error: ResizeError, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+/// Parses `resize width|height POINTS` into the axis and point size.
+pub fn parse_resize_to(dimension: str, points: str) -> (Axis, i32) fails { ResizeError } {
+    let axis: Axis = if dimension == "width" {
+        .Horizontal
+    } else if dimension == "height" {
+        .Vertical
+    } else {
+        fail .InvalidDimension(dimension.clone())
+    }
+    let parsed = try {
+        std.text.parse_i64(points)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail .InvalidPoints { dimension: dimension.clone(), got: points.clone() }
+    }
+    if parsed < 1 || parsed > MAX_RESIZE_POINTS.to_i64() {
+        fail .InvalidPoints { dimension: dimension.clone(), got: points.clone() }
+    }
+    (axis, parsed.to_i32())
+}
+
+/// Every active `[labs]` switch, off by default.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LabFeature {
+    Scratchpad
+    Activity
+    FocusFollowsMouse
+    WindowOverlay
+    CommandTab
+    SwipeScrub
+    FocusBorder
+    DimInactiveDisplays
+}
+
+pub const LAB_FEATURES: [LabFeature; 8] = [
+    .Scratchpad,
+    .Activity,
+    .FocusFollowsMouse,
+    .WindowOverlay,
+    .CommandTab,
+    .SwipeScrub,
+    .FocusBorder,
+    .DimInactiveDisplays,
+]
+
+/// Retired `[labs]` keys still accepted when loading existing `config.toml` files.
+pub const RETIRED_LAB_KEYS: [str; 11] = [
+    "portrait_edge_rows",
+    "physical_displays",
+    "recent_focus",
+    "swipe_switch",
+    "empty_workspace_focus",
+    "float_follows_display",
+    "workspace_steps",
+    "four_finger_swipe",
+    "single_window_height",
+    "route_all_windows",
+    "menu_bar_icon_style",
+]
+
+pub fn LabFeature.key(feature: LabFeature) -> str {
+    match feature {
+        .Scratchpad => "scratchpad"
+        .Activity => "activity"
+        .FocusFollowsMouse => "focus_follows_mouse"
+        .WindowOverlay => "window_overlay"
+        .CommandTab => "command_tab"
+        .SwipeScrub => "swipe_scrub"
+        .FocusBorder => "focus_border"
+        .DimInactiveDisplays => "dim_inactive_displays"
+    }
+}
+
+pub fn LabFeature.parse(key: str) -> Option<LabFeature> {
+    for feature in LAB_FEATURES {
+        if feature.key() == key {
+            return .Some(feature)
+        }
+    }
+    .None
+}
+
+pub fn LabFeature.is_retired(key: str) -> bool {
+    for retired in RETIRED_LAB_KEYS {
+        if retired == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Active `[labs]` switches; every switch defaults to `false`.
+@derive(Copy, Eq, Show)
+pub struct LabsConfig {
+    pub scratchpad: bool = false
+    pub activity: bool = false
+    pub focus_follows_mouse: bool = false
+    pub window_overlay: bool = false
+    pub command_tab: bool = false
+    pub swipe_scrub: bool = false
+    pub focus_border: bool = false
+    pub dim_inactive_displays: bool = false
+}
+
+impl std.Default for LabsConfig {
+    fn default() -> LabsConfig { LabsConfig {} }
+}
+
+pub fn LabsConfig.from_fn(enabled: LabFeature -> bool) -> LabsConfig {
+    LabsConfig {
+        scratchpad: enabled(.Scratchpad)
+        activity: enabled(.Activity)
+        focus_follows_mouse: enabled(.FocusFollowsMouse)
+        window_overlay: enabled(.WindowOverlay)
+        command_tab: enabled(.CommandTab)
+        swipe_scrub: enabled(.SwipeScrub)
+        focus_border: enabled(.FocusBorder)
+        dim_inactive_displays: enabled(.DimInactiveDisplays)
+    }
+}
+
+pub fn LabsConfig.is_enabled(config: LabsConfig, feature: LabFeature) -> bool {
+    match feature {
+        .Scratchpad => config.scratchpad
+        .Activity => config.activity
+        .FocusFollowsMouse => config.focus_follows_mouse
+        .WindowOverlay => config.window_overlay
+        .CommandTab => config.command_tab
+        .SwipeScrub => config.swipe_scrub
+        .FocusBorder => config.focus_border
+        .DimInactiveDisplays => config.dim_inactive_displays
+    }
+}

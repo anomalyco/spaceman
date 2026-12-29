@@ -1,0 +1,3319 @@
+/// Ported oracle tests for preserving and restoring workspace layouts across macOS Desktop Space
+/// round trips (#826, #842, #845, #848, #850, #851, #857, #860, #862, #864, #878, #887, #932).
+///
+/// Oracle sources:
+/// - reported/space_return_layout.rs (10 tests)
+/// - reported/space_return_layout/added_window.rs (2 tests)
+/// - reported/space_return_layout/added_window/early.rs (3 tests)
+/// - reported/space_return_layout/departing_split.rs (7 tests)
+/// - reported/space_return_layout/first_visit.rs (1 test)
+/// - reported/space_return_layout/keyboard_pre_report.rs (3 tests)
+/// - reported/space_return_layout/moved_out.rs (2 tests)
+/// - reported/space_return_layout/slow_observation.rs (9 tests)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct SpaceReturnSuite {
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.Input {
+    Trackpad
+    Keyboard
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.FocusSide {
+    Left
+    Right
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.ExtraApp {
+    SameBrowser
+    SeparateApp
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.ArrivalTiming {
+    Normal
+    SeenEarly
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.MovedVisit {
+    Direct
+    VisitMoved
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.UnrelatedApp {
+    Complete
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.DepartingVisibility {
+    Seen
+    OrderedOut
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.SlowPhase {
+    Departure
+    Return
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpaceReturnSuite.ExtraSibling {
+    Absent
+    Present
+}
+
+priv struct SpaceReturnSuite.Rig {
+    priv runtime: WorkspaceRuntime
+    priv a1: spaceman.PhysicalWindowId
+    priv a2: spaceman.PhysicalWindowId
+    priv b1: spaceman.PhysicalWindowId
+    priv c1: spaceman.PhysicalWindowId
+}
+
+priv struct SpaceReturnSuite.PairRig {
+    priv runtime: WorkspaceRuntime
+    priv a1: spaceman.PhysicalWindowId
+    priv b1: spaceman.PhysicalWindowId
+    priv c1: spaceman.PhysicalWindowId
+}
+
+priv struct SpaceReturnSuite.SingleAppRig {
+    priv runtime: WorkspaceRuntime
+    priv a1: spaceman.PhysicalWindowId
+    priv a2: spaceman.PhysicalWindowId
+    priv c1: spaceman.PhysicalWindowId
+    priv d1: spaceman.PhysicalWindowId
+    priv a1_saved: spaceman.Rect
+    priv a2_saved: spaceman.Rect
+    priv saved_layout: spaceman.LayoutTree
+}
+
+priv fn SpaceReturnSuite.builtin() -> spaceman.Rect {
+    test_rect(0, 39, 2056, 1290)
+}
+
+priv fn SpaceReturnSuite.upper_left() -> spaceman.Rect {
+    test_rect(0, 39, 1028, 645)
+}
+
+priv fn SpaceReturnSuite.lower_left() -> spaceman.Rect {
+    test_rect(0, 684, 1028, 645)
+}
+
+priv fn SpaceReturnSuite.full_left() -> spaceman.Rect {
+    test_rect(0, 39, 1028, 1290)
+}
+
+priv fn SpaceReturnSuite.full_right() -> spaceman.Rect {
+    test_rect(1028, 39, 1028, 1290)
+}
+
+priv fn SpaceReturnSuite.spawn() -> spaceman.Rect {
+    test_rect(200, 120, 800, 600)
+}
+
+priv fn SpaceReturnSuite.builtin_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "builtin"
+            name: "Built-in"
+            frame: SpaceReturnSuite.builtin()
+            is_main: true
+        },
+    ])
+}
+
+priv fn SpaceReturnSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn SpaceReturnSuite.app_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+priv fn SpaceReturnSuite.unavailable(
+    app: spaceman.AppInstanceId,
+    message: str,
+) -> spaceman.AppObservation {
+    .Unavailable {
+        app
+        error: message.clone()
+    }
+}
+
+priv fn SpaceReturnSuite.observe(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn SpaceReturnSuite.set_observation(
+    move applications: Vec<spaceman.AppObservation>,
+) needs { Backend.TestControl } {
+    Backend.TestControl.set_observation(.Some(SpaceReturnSuite.observe(move applications)))
+}
+
+priv fn SpaceReturnSuite.cycle(mut runtime: WorkspaceRuntime) -> CycleStatus needs { Backend } {
+    test_cycle_ok(mut runtime, SpaceReturnSuite.builtin_display())
+}
+
+priv fn SpaceReturnSuite.settle_seconds(
+    mut runtime: WorkspaceRuntime,
+    count: u64,
+) needs { Backend, Backend.TestControl } {
+    for _ in 0..count {
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        let _ = SpaceReturnSuite.cycle(mut runtime)
+    }
+}
+
+priv fn SpaceReturnSuite.run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    let outputs = SpaceReturnSuite.builtin_display()
+    let fallback = outputs.clone()
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn SpaceReturnSuite.applied_writes(
+    window: spaceman.PhysicalWindowId,
+) -> Vec<spaceman.Rect> needs { Backend.TestControl } {
+    let writes: Vec<spaceman.Rect> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window: target, target: rect } {
+            if target == window {
+                writes.push(rect)
+            }
+        }
+    }
+    writes
+}
+
+priv fn SpaceReturnSuite.contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for window in windows {
+        if window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SpaceReturnSuite.layout_of(runtime: WorkspaceRuntime) -> spaceman.LayoutTree {
+    runtime.workspaces.engine(spaceman.WorkspaceId.one()).layout().to_owned()
+}
+
+priv fn SpaceReturnSuite.bound_slots(
+    runtime: WorkspaceRuntime,
+) -> Vec<(spaceman.SlotId, spaceman.PhysicalWindowId)> {
+    let result: Vec<(spaceman.SlotId, spaceman.PhysicalWindowId)> = []
+    for slot in runtime.workspaces.engine(spaceman.WorkspaceId.one()).slots() {
+        match slot.bound_window() {
+            .Some(window) => result.push((slot.id, window))
+            .None => {
+                assert false
+            }
+        }
+    }
+    result
+}
+
+priv fn SpaceReturnSuite.assert_dwindle_frames(
+    a1: spaceman.PhysicalWindowId,
+    a2: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    assert test_frame_of(a1) == SpaceReturnSuite.upper_left()
+    assert test_frame_of(a2) == SpaceReturnSuite.lower_left()
+    assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+}
+
+priv fn SpaceReturnSuite.set_ordered_out(
+    leaving: [spaceman.PhysicalWindowId],
+    arriving: [spaceman.PhysicalWindowId],
+) needs { Backend.TestControl } {
+    let state = Backend.TestControl.snapshot_state()
+    for window in leaving {
+        let _ = state.ordered_out.insert(window.window_id)
+    }
+    for window in arriving {
+        let _ = state.ordered_out.remove(window.window_id)
+    }
+    Backend.TestControl.replace_state(move state)
+}
+
+/// Builds the #826 initial state with configurable App A bundle and `c1` PID:
+/// Desktop 2 holds `c1` (ordered out), while Desktop 1 opens `a1`, `b1`, focuses `a1`, opens
+/// `a2`, and focuses `a1` again, yielding `(a1 / a2) | b1`.
+priv fn SpaceReturnSuite.setup_with_app(
+    bundle_a: str,
+    c1_pid: i32,
+) -> SpaceReturnSuite.Rig needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let one = spaceman.WorkspaceId.one()
+    let a1 = SpaceReturnSuite.app_window(1, 101)
+    let a2 = SpaceReturnSuite.app_window(1, 102)
+    let b1 = SpaceReturnSuite.app_window(2, 201)
+    let c1 = SpaceReturnSuite.app_window(c1_pid, 301)
+    let spawn = SpaceReturnSuite.spawn()
+
+    let state = Backend.TestControl.snapshot_state()
+    state.frames.insert(a1, spawn)
+    state.frames.insert(c1, SpaceReturnSuite.builtin())
+    let _ = state.ordered_out.insert(c1.window_id)
+    state.focused = .Some(a1)
+    state.frontmost = .Some(a1.app)
+    state.observation = .Some(SpaceReturnSuite.observe([
+        SpaceReturnSuite.app_observation(bundle_a, a1.app, .Some(a1), [(a1, spawn)]),
+    ]))
+    Backend.TestControl.replace_state(move state)
+
+    let runtime = test_runtime()
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    let a1_f = test_frame_of(a1)
+    Backend.TestControl.set_frame(b1, spawn)
+    Backend.TestControl.set_focused(.Some(b1))
+    Backend.TestControl.set_frontmost(.Some(b1.app))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation(bundle_a, a1.app, .None, [(a1, a1_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .Some(b1), [(b1, spawn)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    Backend.TestControl.set_focused(.Some(a1))
+    Backend.TestControl.set_frontmost(.Some(a1.app))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation(bundle_a, a1.app, .Some(a1), [(a1, a1_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    Backend.TestControl.set_frame(a2, spawn)
+    Backend.TestControl.set_focused(.Some(a2))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation(bundle_a, a1.app, .Some(a2), [(a1, a1_f), (a2, spawn)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    b1_f = test_frame_of(b1)
+    Backend.TestControl.set_focused(.Some(a1))
+    Backend.TestControl.set_frontmost(.Some(a1.app))
+    runtime.workspaces.remember_focus(one, a1)
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation(bundle_a, a1.app, .Some(a1), [(a1, a1_f), (a2, a2_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+    assert runtime.workspaces.engine(one).bound_windows() == [a1, a2, b1]
+    SpaceReturnSuite.Rig { runtime: move runtime, a1, a2, b1, c1 }
+}
+
+priv fn SpaceReturnSuite.setup_826() -> SpaceReturnSuite.Rig needs { Backend, Backend.TestControl } {
+    SpaceReturnSuite.setup_with_app("com.example.AppA", 3)
+}
+
+priv fn SpaceReturnSuite.setup_pair(
+    focus_side: SpaceReturnSuite.FocusSide,
+    custom_width: Option<i32>,
+) -> SpaceReturnSuite.PairRig needs { Backend, Backend.TestControl } {
+    SpaceReturnSuite.setup_pair_with_config(
+        focus_side,
+        custom_width,
+        spaceman.config.Config.default(),
+    )
+}
+
+priv fn SpaceReturnSuite.setup_pair_with_config(
+    focus_side: SpaceReturnSuite.FocusSide,
+    custom_width: Option<i32>,
+    move config: spaceman.config.Config,
+) -> SpaceReturnSuite.PairRig needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let one = spaceman.WorkspaceId.one()
+    let a1 = SpaceReturnSuite.app_window(1, 101)
+    let b1 = SpaceReturnSuite.app_window(2, 201)
+    let c1 = SpaceReturnSuite.app_window(3, 301)
+    let spawn = SpaceReturnSuite.spawn()
+
+    let state = Backend.TestControl.snapshot_state()
+    state.frames.insert(a1, spawn)
+    state.frames.insert(c1, SpaceReturnSuite.builtin())
+    let _ = state.ordered_out.insert(c1.window_id)
+    state.focused = .Some(a1)
+    state.frontmost = .Some(a1.app)
+    state.observation = .Some(SpaceReturnSuite.observe([
+        SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, spawn)]),
+    ]))
+    Backend.TestControl.replace_state(move state)
+
+    let runtime = test_runtime_with_config(move config)
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    let a1_f = test_frame_of(a1)
+    Backend.TestControl.set_frame(b1, spawn)
+    Backend.TestControl.set_focused(.Some(b1))
+    Backend.TestControl.set_frontmost(.Some(b1.app))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .Some(b1), [(b1, spawn)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    if custom_width is .Some(width) {
+        let resized = SpaceReturnSuite.run_action(
+            mut runtime,
+            .ResizeTo { axis: .Horizontal, points: width },
+        )
+        assert resized.failed == 0
+    }
+
+    let focused = if focus_side == .Right { b1 } else { a1 }
+    let focus_a: Option<spaceman.PhysicalWindowId> =
+        if focus_side == .Left { .Some(a1) } else { .None }
+    let focus_b: Option<spaceman.PhysicalWindowId> =
+        if focus_side == .Right { .Some(b1) } else { .None }
+    a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    runtime.workspaces.remember_focus(one, focused)
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation("com.example.AppA", a1.app, focus_a, [(a1, a1_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, focus_b, [(b1, b1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    assert runtime.workspaces.engine(one).bound_windows() == [a1, b1]
+    SpaceReturnSuite.PairRig { runtime: move runtime, a1, b1, c1 }
+}
+
+/// Sets up a single-app 2-tile Desktop 1 (`a1` resized to 1400, `a2`), transitions to Desktop 2
+/// (`c1`), and lets `SLIDE_ARRIVAL_WINDOW` expire.
+priv fn SpaceReturnSuite.setup_single_app(
+    sibling: SpaceReturnSuite.ExtraSibling,
+) -> SpaceReturnSuite.SingleAppRig needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let a1 = SpaceReturnSuite.app_window(1, 101)
+    let a2 = SpaceReturnSuite.app_window(1, 102)
+    let c1 = SpaceReturnSuite.app_window(3, 301)
+    let d1 = SpaceReturnSuite.app_window(4, 401)
+    let spawn = SpaceReturnSuite.spawn()
+
+    let state = Backend.TestControl.snapshot_state()
+    state.frames.insert(a1, spawn)
+    state.frames.insert(a2, spawn)
+    state.frames.insert(c1, SpaceReturnSuite.builtin())
+    let _ = state.ordered_out.insert(c1.window_id)
+    if sibling == .Present {
+        state.frames.insert(d1, spawn)
+        let _ = state.ordered_out.insert(d1.window_id)
+    }
+    state.focused = .Some(a1)
+    state.frontmost = .Some(a1.app)
+    state.observation = .Some(SpaceReturnSuite.observe([
+        SpaceReturnSuite.app_observation(
+            "com.example.AppA",
+            a1.app,
+            .Some(a1),
+            [(a1, spawn), (a2, spawn)],
+        ),
+    ]))
+    Backend.TestControl.replace_state(move state)
+
+    let runtime = test_runtime()
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+    let resized = SpaceReturnSuite.run_action(
+        mut runtime,
+        .ResizeTo { axis: .Horizontal, points: 1400 },
+    )
+    assert resized.failed == 0
+    let a1_saved = test_frame_of(a1)
+    let a2_saved = test_frame_of(a2)
+    let saved_layout = SpaceReturnSuite.layout_of(runtime)
+
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut runtime,
+        [a1, a2],
+        .Some(c1),
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppC",
+                c1.app,
+                .Some(c1),
+                [(c1, SpaceReturnSuite.builtin())],
+            ),
+        ],
+        [c1],
+        .Keyboard,
+    )
+    Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+
+    SpaceReturnSuite.SingleAppRig {
+        runtime: move runtime
+        a1
+        a2
+        c1
+        d1
+        a1_saved
+        a2_saved
+        saved_layout: move saved_layout
+    }
+}
+
+priv fn SpaceReturnSuite.transition_to_desktop(
+    mut runtime: WorkspaceRuntime,
+    leaving: [spaceman.PhysicalWindowId],
+    arriving_focused: Option<spaceman.PhysicalWindowId>,
+    move arriving_apps: Vec<spaceman.AppObservation>,
+    arriving_ids: [spaceman.PhysicalWindowId],
+    input: SpaceReturnSuite.Input,
+) -> CycleStatus needs { Backend, Backend.TestControl } {
+    let _ = Backend.TestControl.take_calls()
+
+    if input == .Trackpad {
+        let state = Backend.TestControl.snapshot_state()
+        state.space_gesture_at = .Some(state.clock)
+        for window in arriving_ids {
+            let _ = state.ordered_out.remove(window.window_id)
+        }
+        Backend.TestControl.replace_state(move state)
+        let held = SpaceReturnSuite.cycle(mut runtime)
+        assert held.space_hold_until.is_some()
+        Backend.TestControl.advance_ms(900)
+    }
+
+    let state = Backend.TestControl.snapshot_state()
+    state.space_changed_at = .Some(state.clock)
+    for window in leaving {
+        let _ = state.ordered_out.insert(window.window_id)
+    }
+    for window in arriving_ids {
+        let _ = state.ordered_out.remove(window.window_id)
+    }
+    state.focused = arriving_focused
+    state.frontmost = match arriving_focused {
+        .Some(window) => .Some(window.app)
+        .None => .None
+    }
+    state.observation = .Some(SpaceReturnSuite.observe(move arriving_apps))
+    let settle_ms = if input == .Trackpad {
+        SPACE_GESTURE_SETTLE_MS
+    } else {
+        SPACE_TRANSITION_SETTLE_MS
+    }
+    fake_state_advance(mut state, spaceman.duration_from_ms(settle_ms + 20))
+    state.calls.clear()
+    Backend.TestControl.replace_state(move state)
+
+    let status = SpaceReturnSuite.cycle(mut runtime)
+    assert status.space_hold_until.is_none()
+    status
+}
+
+priv fn SpaceReturnSuite.swipe_to_c1(
+    mut rig: SpaceReturnSuite.Rig,
+    input: SpaceReturnSuite.Input,
+) -> CycleStatus needs { Backend, Backend.TestControl } {
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let c1_frame = test_frame_of(c1)
+    SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [a1, a2, b1],
+        .Some(c1),
+        [SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_frame)])],
+        [c1],
+        input,
+    )
+}
+
+priv fn SpaceReturnSuite.swipe_back_all(
+    mut rig: SpaceReturnSuite.Rig,
+    input: SpaceReturnSuite.Input,
+) -> CycleStatus needs { Backend, Backend.TestControl } {
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    let b1_f = test_frame_of(b1)
+    SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [c1],
+        .Some(a1),
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+        ],
+        [a1, a2, b1],
+        input,
+    )
+}
+
+priv fn SpaceReturnSuite.swipe_pair_to_c1(
+    mut rig: SpaceReturnSuite.PairRig,
+    input: SpaceReturnSuite.Input,
+) needs { Backend, Backend.TestControl } {
+    let a1 = rig.a1
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let c1_frame = test_frame_of(c1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [a1, b1],
+        .Some(c1),
+        [SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_frame)])],
+        [c1],
+        input,
+    )
+}
+
+priv fn SpaceReturnSuite.transition_to_second(
+    mut runtime: WorkspaceRuntime,
+    leaving: [spaceman.PhysicalWindowId],
+    c1: spaceman.PhysicalWindowId,
+    c2: spaceman.PhysicalWindowId,
+    c1_f: spaceman.Rect,
+    c2_f: spaceman.Rect,
+    input: SpaceReturnSuite.Input,
+) needs { Backend, Backend.TestControl } {
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut runtime,
+        leaving,
+        .Some(c1),
+        [
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppD", c2.app, .None, [(c2, c2_f)]),
+        ],
+        [c1, c2],
+        input,
+    )
+}
+
+priv fn SpaceReturnSuite.enter_resized_second_desktop(
+    mut runtime: WorkspaceRuntime,
+    leaving: [spaceman.PhysicalWindowId],
+    c1: spaceman.PhysicalWindowId,
+    c2: spaceman.PhysicalWindowId,
+    input: SpaceReturnSuite.Input,
+) -> (spaceman.Rect, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    fake_update_state { mut s =>
+        s.frames.insert(c2, SpaceReturnSuite.full_right())
+        let _ = s.ordered_out.insert(c2.window_id)
+    }
+    let c1_f = test_frame_of(c1)
+    let c2_f = test_frame_of(c2)
+    SpaceReturnSuite.transition_to_second(mut runtime, leaving, c1, c2, c1_f, c2_f, input)
+    assert SpaceReturnSuite.run_action(
+        mut runtime,
+        .ResizeTo { axis: .Horizontal, points: 1400 },
+    ).failed == 0
+    let split = (test_frame_of(c1), test_frame_of(c2))
+    assert split.0.width == 1400
+    assert split.1.width == 656
+    split
+}
+
+priv fn SpaceReturnSuite.close_extra_on_pair(
+    mut runtime: WorkspaceRuntime,
+    a1: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    extra: spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.remove_frame(extra)
+    let a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    Backend.TestControl.set_focused(.Some(b1))
+    Backend.TestControl.set_frontmost(.Some(b1.app))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .Some(b1), [(b1, b1_f)]),
+        SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+}
+
+priv fn SpaceReturnSuite.close_extra_on_rig(
+    mut runtime: WorkspaceRuntime,
+    a1: spaceman.PhysicalWindowId,
+    a2: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    extra: spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.remove_frame(extra)
+    let a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    let b1_f = test_frame_of(b1)
+    Backend.TestControl.set_focused(.Some(a1))
+    Backend.TestControl.set_frontmost(.Some(a1.app))
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation(
+            "com.example.AppA",
+            a1.app,
+            .Some(a1),
+            [(a1, a1_f), (a2, a2_f)],
+        ),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+    ])
+    let _ = SpaceReturnSuite.cycle(mut runtime)
+}
+
+priv fn SpaceReturnSuite.pair_with_extra_apps(
+    a1: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    extra: spaceman.PhysicalWindowId,
+    a1_f: spaceman.Rect,
+    b1_f: spaceman.Rect,
+    extra_f: spaceman.Rect,
+    extra_app: SpaceReturnSuite.ExtraApp,
+) -> Vec<spaceman.AppObservation> {
+    if extra_app == .SameBrowser {
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .Some(extra),
+                [(b1, b1_f), (extra, extra_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+        ]
+    } else {
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppD",
+                extra.app,
+                .Some(extra),
+                [(extra, extra_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+        ]
+    }
+}
+
+priv fn SpaceReturnSuite.return_with_b_unavailable(
+    mut rig: SpaceReturnSuite.Rig,
+    message: str,
+) -> (spaceman.Rect, spaceman.Rect, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    let b1_f = test_frame_of(b1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [c1],
+        .Some(a1),
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.unavailable(b1.app, message),
+        ],
+        [a1, a2, b1],
+        .Keyboard,
+    )
+    (a1_f, a2_f, b1_f)
+}
+
+priv fn SpaceReturnSuite.observe_b_then_a(
+    a1: spaceman.PhysicalWindowId,
+    a2: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    a1_f: spaceman.Rect,
+    a2_f: spaceman.Rect,
+    b1_f: spaceman.Rect,
+) needs { Backend.TestControl } {
+    SpaceReturnSuite.set_observation([
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+        SpaceReturnSuite.app_observation(
+            "com.example.AppA",
+            a1.app,
+            .Some(a1),
+            [(a1, a1_f), (a2, a2_f)],
+        ),
+    ])
+}
+
+priv fn SpaceReturnSuite.check_before_vs_after_restore(
+    focus_side: SpaceReturnSuite.FocusSide,
+    extra_app: SpaceReturnSuite.ExtraApp,
+    custom_width: Option<i32>,
+    input: SpaceReturnSuite.Input,
+) needs { Backend, Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    let spawn = test_rect(320, 180, 760, 540)
+
+    // Run 1: extra window opens BEFORE the Space return settles (AppB / AppD listed ahead of AppA).
+    let before = SpaceReturnSuite.setup_pair(focus_side, custom_width)
+    let a1 = before.a1
+    let b1 = before.b1
+    let c1 = before.c1
+    let initial_a1 = test_frame_of(a1)
+    let initial_b1 = test_frame_of(b1)
+    let extra = if extra_app == .SameBrowser {
+        SpaceReturnSuite.app_window(b1.app.pid, 202)
+    } else {
+        SpaceReturnSuite.app_window(4, 401)
+    }
+    SpaceReturnSuite.swipe_pair_to_c1(mut before, input)
+
+    Backend.TestControl.set_frame(extra, spawn)
+    let a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    let before_apps =
+        SpaceReturnSuite.pair_with_extra_apps(a1, b1, extra, a1_f, b1_f, spawn, extra_app)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut before.runtime,
+        [c1],
+        .Some(extra),
+        move before_apps,
+        [a1, b1, extra],
+        input,
+    )
+
+    let before_a1 = test_frame_of(a1)
+    let before_b1 = test_frame_of(b1)
+    let before_extra = test_frame_of(extra)
+    let before_bound = before.runtime.workspaces.engine(one).bound_windows()
+    let before_layout = SpaceReturnSuite.layout_of(before.runtime)
+    let before_focus = before.runtime.workspaces.engine(one).insertion_focus()
+
+    // Closing `extra` in Run 1 brings back the exact original [a1, b1] split.
+    Backend.TestControl.advance_ms(200)
+    SpaceReturnSuite.close_extra_on_pair(mut before.runtime, a1, b1, extra)
+    assert before.runtime.workspaces.engine(one).bound_windows() == [a1, b1]
+    assert test_frame_of(a1) == initial_a1
+    assert test_frame_of(b1) == initial_b1
+
+    // Run 2: return settles with [a1, b1] first, then `extra` opens right after.
+    let after = SpaceReturnSuite.setup_pair(focus_side, custom_width)
+    SpaceReturnSuite.swipe_pair_to_c1(mut after, input)
+    let return_focused = if focus_side == .Right { b1 } else { a1 }
+    let focus_a: Option<spaceman.PhysicalWindowId> =
+        if focus_side == .Left { .Some(a1) } else { .None }
+    let focus_b: Option<spaceman.PhysicalWindowId> =
+        if focus_side == .Right { .Some(b1) } else { .None }
+    a1_f = test_frame_of(a1)
+    b1_f = test_frame_of(b1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut after.runtime,
+        [c1],
+        .Some(return_focused),
+        [
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, focus_b, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, focus_a, [(a1, a1_f)]),
+        ],
+        [a1, b1],
+        input,
+    )
+
+    Backend.TestControl.advance_ms(50)
+    Backend.TestControl.set_frame(extra, spawn)
+    Backend.TestControl.set_focused(.Some(extra))
+    Backend.TestControl.set_frontmost(.Some(extra.app))
+    a1_f = test_frame_of(a1)
+    b1_f = test_frame_of(b1)
+    SpaceReturnSuite.set_observation(
+        SpaceReturnSuite.pair_with_extra_apps(a1, b1, extra, a1_f, b1_f, spawn, extra_app),
+    )
+    let _ = SpaceReturnSuite.cycle(mut after.runtime)
+
+    assert before_a1 == test_frame_of(a1)
+    assert before_b1 == test_frame_of(b1)
+    assert before_extra == test_frame_of(extra)
+    assert before_bound == after.runtime.workspaces.engine(one).bound_windows()
+    assert before_layout == SpaceReturnSuite.layout_of(after.runtime)
+    assert before_focus == after.runtime.workspaces.engine(one).insertion_focus()
+}
+
+priv fn SpaceReturnSuite.mid_swipe_cycle(
+    mut rig: SpaceReturnSuite.Rig,
+    c2: spaceman.PhysicalWindowId,
+    split: (spaceman.Rect, spaceman.Rect),
+    unrelated: SpaceReturnSuite.UnrelatedApp,
+    departing: SpaceReturnSuite.DepartingVisibility,
+) needs { Backend, Backend.TestControl } {
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    let b1_f = test_frame_of(b1)
+    let applications: Vec<spaceman.AppObservation> = [
+        SpaceReturnSuite.app_observation(
+            "com.example.AppA",
+            a1.app,
+            .None,
+            [(a1, a1_f), (a2, a2_f)],
+        ),
+        SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+    ]
+    if departing == .Seen {
+        applications.push(SpaceReturnSuite.app_observation(
+            "com.example.AppC",
+            c1.app,
+            .Some(c1),
+            [(c1, split.0)],
+        ))
+        applications.push(SpaceReturnSuite.app_observation(
+            "com.example.AppD",
+            c2.app,
+            .None,
+            [(c2, split.1)],
+        ))
+    }
+    if unrelated == .Unavailable {
+        applications.push(SpaceReturnSuite.unavailable(
+            SpaceReturnSuite.app_window(5, 501).app,
+            "AXWindows timed out",
+        ))
+    }
+    SpaceReturnSuite.set_observation(move applications)
+    let mid_swipe = SpaceReturnSuite.cycle(mut rig.runtime)
+    assert mid_swipe.space_hold_until.is_none()
+}
+
+priv fn SpaceReturnSuite.check_departing_split(
+    seconds_before_swipe: u64,
+    mixed_cycles: u64,
+) needs { Backend, Backend.TestControl } {
+    SpaceReturnSuite.check_departing_split_with(
+        seconds_before_swipe,
+        mixed_cycles,
+        .Complete,
+        .Seen,
+    )
+}
+
+priv fn SpaceReturnSuite.check_departing_split_with(
+    seconds_before_swipe: u64,
+    mixed_cycles: u64,
+    first_unrelated: SpaceReturnSuite.UnrelatedApp,
+    departing: SpaceReturnSuite.DepartingVisibility,
+) needs { Backend, Backend.TestControl } {
+    let rig = SpaceReturnSuite.setup_826()
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let c2 = SpaceReturnSuite.app_window(4, 302)
+
+    let _ = SpaceReturnSuite.enter_resized_second_desktop(
+        mut rig.runtime,
+        [a1, a2, b1],
+        c1,
+        c2,
+        .Trackpad,
+    )
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, seconds_before_swipe)
+    assert space_slide_just_settled(mut rig.runtime) == (seconds_before_swipe < 2)
+    let split = (test_frame_of(c1), test_frame_of(c2))
+    assert split.0.width == 1400
+    assert split.1.width == 656
+
+    for pass in 0..mixed_cycles {
+        if pass > 0 {
+            Backend.TestControl.advance_ms(100)
+        }
+        if departing == .OrderedOut {
+            SpaceReturnSuite.set_ordered_out([c1, c2], [a1, a2, b1])
+        } else {
+            SpaceReturnSuite.set_ordered_out([], [a1, a2, b1])
+        }
+        let unrelated: SpaceReturnSuite.UnrelatedApp =
+            if first_unrelated == .Unavailable && pass == 0 { .Unavailable } else { .Complete }
+        SpaceReturnSuite.mid_swipe_cycle(mut rig, c2, split, unrelated, departing)
+    }
+
+    let a1_f = test_frame_of(a1)
+    let a2_f = test_frame_of(a2)
+    let b1_f = test_frame_of(b1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [c1, c2],
+        .Some(a1),
+        [
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+        ],
+        [a1, a2, b1],
+        .Trackpad,
+    )
+    SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    let c1_f = test_frame_of(c1)
+    let c2_f = test_frame_of(c2)
+    SpaceReturnSuite.transition_to_second(
+        mut rig.runtime,
+        [a1, a2, b1],
+        c1,
+        c2,
+        c1_f,
+        c2_f,
+        .Trackpad,
+    )
+    assert test_frame_of(c1) == split.0
+    assert test_frame_of(c2) == split.1
+}
+
+priv fn SpaceReturnSuite.check_first_visit_round_trip(
+    timing: SpaceReturnSuite.ArrivalTiming,
+) needs { Backend, Backend.TestControl } {
+    let rig = SpaceReturnSuite.setup_826()
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let resized = SpaceReturnSuite.run_action(
+        mut rig.runtime,
+        .ResizeTo { axis: .Vertical, points: 430 },
+    )
+    assert resized.failed == 0
+    let layout = SpaceReturnSuite.layout_of(rig.runtime)
+    let before_a1 = test_frame_of(a1)
+    let before_a2 = test_frame_of(a2)
+    let before_b1 = test_frame_of(b1)
+    assert before_a1.height == 430
+    assert before_a2.height == 860
+
+    if timing == .SeenEarly {
+        // The arriving desktop's window is already on screen beside the departing tiles, and no
+        // Space change has been reported yet.
+        SpaceReturnSuite.set_ordered_out([], [c1])
+        let c1_frame = test_frame_of(c1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, before_a1), (a2, before_a2)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, before_b1)]),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, [(c1, c1_frame)]),
+        ])
+        let early = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert early.space_hold_until.is_none()
+    }
+
+    let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+    Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Keyboard)
+
+    assert test_frame_of(a1) == before_a1
+    assert test_frame_of(a2) == before_a2
+    assert test_frame_of(b1) == before_b1
+    assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+}
+
+priv fn SpaceReturnSuite.check_moved_out_round_trip(
+    input: SpaceReturnSuite.Input,
+) needs { Backend, Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    let rig = SpaceReturnSuite.setup_826()
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+
+    // `a2` (lower left) was dropped onto the other desktop in Mission Control; Desktop 1 never
+    // retiled before the slide away, so the arriving desktop shows `a2` still bound.
+    let a2_frame = test_frame_of(a2)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [a1, b1],
+        .Some(a2),
+        [
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .Some(a2), [(a2, a2_frame)]),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, []),
+        ],
+        [a2],
+        input,
+    )
+    assert rig.runtime.workspaces.engine(one).bound_windows() == [a2]
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    let a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        [a2],
+        .Some(b1),
+        [
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .Some(b1), [(b1, b1_f)]),
+        ],
+        [a1, b1],
+        input,
+    )
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    assert rig.runtime.workspaces.engine(one).bound_windows() == [a1, b1]
+    assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+    assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+}
+
+priv fn SpaceReturnSuite.check_moved_away_round_trip(
+    input: SpaceReturnSuite.Input,
+    visit: SpaceReturnSuite.MovedVisit,
+) needs { Backend, Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    let rig = SpaceReturnSuite.setup_826()
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+
+    // `a2` (lower left) is dropped in Mission Control onto a third desktop and leaves off screen
+    // together with `a1` and `b1`.
+    let _ = SpaceReturnSuite.swipe_to_c1(mut rig, input)
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    let leaving: Vec<spaceman.PhysicalWindowId> = [c1]
+    if visit == .VisitMoved {
+        let a2_f = test_frame_of(a2)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(a2),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a2),
+                    [(a2, a2_f)],
+                ),
+            ],
+            [a2],
+            input,
+        )
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        leaving = [a2]
+    }
+
+    // The return lists the right-hand window's app first, as in the report.
+    let a1_f = test_frame_of(a1)
+    let b1_f = test_frame_of(b1)
+    let _ = SpaceReturnSuite.transition_to_desktop(
+        mut rig.runtime,
+        leaving.view_of(),
+        .Some(b1),
+        [
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .Some(b1), [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+        ],
+        [b1, a1],
+        input,
+    )
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    assert rig.runtime.workspaces.engine(one).bound_windows() == [a1, b1]
+    assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+    assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+}
+
+priv fn SpaceReturnSuite.check_slow_round_trip(
+    phase: SpaceReturnSuite.SlowPhase,
+    input: SpaceReturnSuite.Input,
+) needs { Backend, Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    let slow_snapshot = spaceman.duration_from_ms(2500)
+    let zero = spaceman.duration_from_ms(0)
+    let rig = SpaceReturnSuite.setup_826()
+    let a1 = rig.a1
+    let a2 = rig.a2
+    let b1 = rig.b1
+    let c1 = rig.c1
+    let layout = SpaceReturnSuite.layout_of(rig.runtime)
+
+    if phase == .Departure {
+        fake_update_state { mut s => s.snapshot_delay = slow_snapshot }
+    }
+    let _ = SpaceReturnSuite.swipe_to_c1(mut rig, input)
+    fake_update_state { mut s => s.snapshot_delay = zero }
+    assert rig.runtime.workspaces.workspace_of(c1) == .Some(one)
+    assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+    Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+    if phase == .Return {
+        fake_update_state { mut s => s.snapshot_delay = slow_snapshot }
+    }
+    let _ = SpaceReturnSuite.swipe_back_all(mut rig, input)
+    fake_update_state { mut s => s.snapshot_delay = zero }
+    SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+    SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+    assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout.rs (10 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: trackpad and keyboard round trips to populated desktop keep dwindle layout and frames" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let initial_layout = SpaceReturnSuite.layout_of(rig.runtime)
+        let initial_slots = SpaceReturnSuite.bound_slots(rig.runtime)
+
+        let inputs: Vec<SpaceReturnSuite.Input> = [.Trackpad, .Keyboard, .Keyboard, .Keyboard]
+        for input in inputs {
+            let _ = SpaceReturnSuite.swipe_to_c1(mut rig, input)
+            assert rig.runtime.workspaces.workspace_of(c1) == .Some(one)
+            assert rig.runtime.workspaces.workspace_of(a1) == .None
+            assert rig.runtime.workspaces.workspace_of(a2) == .None
+            assert rig.runtime.workspaces.workspace_of(b1) == .None
+            assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+            let _ = SpaceReturnSuite.swipe_back_all(mut rig, input)
+            assert SpaceReturnSuite.applied_writes(a1).is_empty()
+            assert SpaceReturnSuite.applied_writes(a2).is_empty()
+            assert SpaceReturnSuite.applied_writes(b1).is_empty()
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 5)
+
+            SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+            assert SpaceReturnSuite.layout_of(rig.runtime) == initial_layout
+            assert SpaceReturnSuite.bound_slots(rig.runtime) == initial_slots
+        }
+
+        assert SpaceReturnSuite.run_action(
+            mut rig.runtime,
+            .Reorder { direction: .Right },
+        ).failed == 0
+        assert test_frame_of(b1) == SpaceReturnSuite.upper_left()
+        assert test_frame_of(a2) == SpaceReturnSuite.lower_left()
+        assert test_frame_of(a1) == SpaceReturnSuite.full_right()
+    }
+}
+
+test "space_return_layout: custom split weights survive desktop round trip" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let resizes: Vec<(spaceman.Axis, i32)> = [(.Horizontal, 1300), (.Vertical, 450)]
+        for (axis, points) in resizes {
+            assert SpaceReturnSuite.run_action(
+                mut rig.runtime,
+                .ResizeTo { axis, points },
+            ).failed == 0
+        }
+        let expected_a1 = test_frame_of(a1)
+        let expected_a2 = test_frame_of(a2)
+        let expected_b1 = test_frame_of(b1)
+        assert expected_a1.width == 1300
+        assert expected_a1.height == 450
+        assert expected_a2.width == 1300
+        assert expected_a2.height == 840
+        assert expected_b1.width == 756
+        assert expected_b1.height == 1290
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+
+        let nudged_a1 = test_rect(
+            expected_a1.x + 20,
+            expected_a1.y,
+            expected_a1.width,
+            expected_a1.height,
+        )
+        Backend.TestControl.set_frame(a1, nudged_a1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(b1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .None,
+                    [(a1, nudged_a1), (a2, expected_a2)],
+                ),
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .Some(b1),
+                    [(b1, expected_b1)],
+                ),
+            ],
+            [a1, a2, b1],
+            .Trackpad,
+        )
+
+        assert test_frame_of(a1) == expected_a1
+        assert test_frame_of(a2) == expected_a2
+        assert test_frame_of(b1) == expected_b1
+    }
+}
+
+test "space_return_layout: window closed while away discards snapshot and falls back to normal tiling" {
+    provide { Backend.Memory } {
+        for ordered_out_close in [false, true] {
+            let rig = SpaceReturnSuite.setup_826()
+            let a1 = rig.a1
+            let a2 = rig.a2
+            let b1 = rig.b1
+            let c1 = rig.c1
+            let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+
+            if ordered_out_close {
+                SpaceReturnSuite.set_ordered_out([a2], [])
+            } else {
+                Backend.TestControl.remove_frame(a2)
+                SpaceReturnSuite.set_ordered_out([], [a2])
+            }
+
+            let a1_f = test_frame_of(a1)
+            let b1_f = test_frame_of(b1)
+            let _ = SpaceReturnSuite.transition_to_desktop(
+                mut rig.runtime,
+                [c1],
+                .Some(a1),
+                [
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppA",
+                        a1.app,
+                        .Some(a1),
+                        [(a1, a1_f)],
+                    ),
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .None,
+                        [(b1, b1_f)],
+                    ),
+                ],
+                [a1, b1],
+                .Trackpad,
+            )
+
+            assert rig.runtime.workspaces.workspace_of(a2) == .None
+            assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+            assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+        }
+    }
+}
+
+test "space_return_layout: moved or replaced saved window keeps rest or tiles normally" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+
+        // Case 1: B1 moved to another Space while away, so only A1 and A2 return; they keep their
+        // saved order without B1 (#932).
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let c1 = rig.c1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+            ],
+            [a1, a2],
+            .Trackpad,
+        )
+        assert rig.runtime.workspaces.engine(one).bound_windows() == [a1, a2]
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+        assert test_frame_of(a2) == SpaceReturnSuite.full_right()
+
+        // Case 2: B1 moved to another Space while away AND brand-new D1 appeared (saved windows
+        // are not a subset of returning despite matching tile count 3).
+        rig = SpaceReturnSuite.setup_826()
+        a1 = rig.a1
+        a2 = rig.a2
+        let b1 = rig.b1
+        c1 = rig.c1
+        let d1 = SpaceReturnSuite.app_window(4, 401)
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        let d1_spawn = test_rect(300, 200, 700, 500)
+        Backend.TestControl.set_frame(d1, d1_spawn)
+        a1_f = test_frame_of(a1)
+        a2_f = test_frame_of(a2)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(d1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppD",
+                    d1.app,
+                    .Some(d1),
+                    [(d1, d1_spawn)],
+                ),
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .None,
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+            ],
+            [a1, a2, d1],
+            .Trackpad,
+        )
+        assert test_frame_of(d1) == SpaceReturnSuite.full_left()
+        assert rig.runtime.workspaces.workspace_of(b1) == .None
+    }
+}
+
+test "space_return_layout: three desktops and workspace scoping preserve only matching workspace" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let c2 = SpaceReturnSuite.app_window(4, 402)
+        let d1 = SpaceReturnSuite.app_window(5, 501)
+        fake_update_state { mut s =>
+            s.frames.insert(c2, SpaceReturnSuite.full_right())
+            let _ = s.ordered_out.insert(c2.window_id)
+            s.frames.insert(d1, SpaceReturnSuite.builtin())
+            let _ = s.ordered_out.insert(d1.window_id)
+        }
+
+        // Desktop 1 -> Desktop 2 (C1, C2), then resize C1 to 1400 px wide.
+        let c1_f = test_frame_of(c1)
+        let c2_f = test_frame_of(c2)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [a1, a2, b1],
+            .Some(c1),
+            [
+                SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+                SpaceReturnSuite.app_observation("com.example.AppC2", c2.app, .None, [(c2, c2_f)]),
+            ],
+            [c1, c2],
+            .Trackpad,
+        )
+        assert SpaceReturnSuite.run_action(
+            mut rig.runtime,
+            .ResizeTo { axis: .Horizontal, points: 1400 },
+        ).failed == 0
+        assert test_frame_of(c1).width == 1400
+
+        // Desktop 2 -> Desktop 3 (D1) -> Desktop 2 -> Desktop 1.
+        let d1_f = test_frame_of(d1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1, c2],
+            .Some(d1),
+            [SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .Some(d1), [(d1, d1_f)])],
+            [d1],
+            .Trackpad,
+        )
+        c1_f = test_frame_of(c1)
+        c2_f = test_frame_of(c2)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [d1],
+            .Some(c1),
+            [
+                SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+                SpaceReturnSuite.app_observation("com.example.AppC2", c2.app, .None, [(c2, c2_f)]),
+            ],
+            [c1, c2],
+            .Trackpad,
+        )
+        assert test_frame_of(c1).width == 1400
+        assert test_frame_of(c2).width == 656
+
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1, c2],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            ],
+            [a1, a2, b1],
+            .Trackpad,
+        )
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+
+        // Swipe to Desktop 3, switch Spaceman to Workspace 2, and swipe back to Desktop 1:
+        // Workspace 1's snapshot does NOT apply to Workspace 2.
+        d1_f = test_frame_of(d1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [a1, a2, b1],
+            .Some(d1),
+            [SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .Some(d1), [(d1, d1_f)])],
+            [d1],
+            .Trackpad,
+        )
+        let two = test_ws(2)
+        let switched = try switch_workspace(
+            mut rig.runtime,
+            two,
+            SpaceReturnSuite.builtin_display(),
+            .Direct,
+        )
+        assert switched is .Ok(_)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [d1],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            ],
+            [a1, a2, b1],
+            .Trackpad,
+        )
+        assert rig.runtime.workspaces.workspace_of(a1) == .Some(two)
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+    }
+}
+
+test "space_return_layout: active tile intent ghostty same app and transient unavailable survive return" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_with_app("com.mitchellh.ghostty", 1)
+        let g1 = rig.a1
+        let g2 = rig.a2
+        let b1 = rig.b1
+        let g3 = rig.c1
+
+        let g3_f = test_frame_of(g3)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [g1, g2, b1],
+            .Some(g3),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.mitchellh.ghostty",
+                    g3.app,
+                    .Some(g3),
+                    [(g3, g3_f)],
+                ),
+            ],
+            [g3],
+            .Trackpad,
+        )
+        for _ in 0..4 {
+            Backend.TestControl.advance_ms(800)
+            let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        }
+        assert rig.runtime.workspaces.engine(one).bound_windows() == [g3]
+
+        // Return to Desktop 1: first cycle hits a transient AX timeout on AppB, which must NOT
+        // discard Desktop 1's saved snapshot.
+        let state = Backend.TestControl.snapshot_state()
+        state.space_changed_at = .Some(state.clock)
+        let _ = state.ordered_out.insert(g3.window_id)
+        let _ = state.ordered_out.remove(g1.window_id)
+        let _ = state.ordered_out.remove(g2.window_id)
+        let _ = state.ordered_out.remove(b1.window_id)
+        state.focused = .None
+        state.frontmost = .None
+        state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation(
+                "com.mitchellh.ghostty",
+                g1.app,
+                .None,
+                [(g1, SpaceReturnSuite.upper_left()), (g2, SpaceReturnSuite.lower_left())],
+            ),
+            SpaceReturnSuite.unavailable(b1.app, "AXWindows timed out"),
+        ]))
+        fake_state_advance(mut state, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 20))
+        Backend.TestControl.replace_state(move state)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // 100 ms later AppB answers; layout and G1's active-tile intent both restore.
+        Backend.TestControl.advance_ms(100)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.mitchellh.ghostty",
+                g1.app,
+                .None,
+                [(g1, SpaceReturnSuite.upper_left()), (g2, SpaceReturnSuite.lower_left())],
+            ),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, SpaceReturnSuite.full_right())],
+            ),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        SpaceReturnSuite.assert_dwindle_frames(g1, g2, b1)
+        assert rig.runtime.workspaces.preferred_focus(one) == .Some(g1)
+        assert rig.runtime.workspaces.engine(one).insertion_focus()
+            == rig.runtime.workspaces.engine(one).slot_for_window(g1)
+    }
+}
+
+test "space_return_layout: fullscreen layout mode survives round trip without spurious hud" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        // Direction A: Desktop 1 in Fullscreen Layout -> Desktop 2 toggled to Split -> return.
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert test_frame_of(a1) == SpaceReturnSuite.builtin()
+        assert test_frame_of(a2) == SpaceReturnSuite.builtin()
+        assert test_frame_of(b1) == SpaceReturnSuite.builtin()
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        assert !rig.runtime.workspaces.deck(one).is_monocle()
+
+        let status = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert status.hud.is_none()
+        assert !rig.runtime.fullscreen_set_aside.contains(one)
+        assert rig.runtime.workspaces.preferred_focus(one) == .Some(a1)
+
+        // Exiting Fullscreen Layout reveals the preserved nested Dwindle splits underneath.
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+
+        // Direction B: Desktop 1 in Split -> Desktop 2 toggled to Fullscreen -> return restores Split.
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        assert rig.runtime.workspaces.deck(one).is_monocle()
+
+        status = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+        assert !rig.runtime.workspaces.deck(one).is_monocle()
+        assert status.hud.is_none()
+        assert !rig.runtime.fullscreen_set_aside.contains(one)
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+    }
+}
+
+test "space_return_layout: parked slot on workspace blocks space restore from retiring it" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_826()
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+
+        // A parked window bound to Workspace 1 sits on another Space: listed by WindowServer off
+        // screen, unreachable through Accessibility (#328).
+        let parked_win = SpaceReturnSuite.app_window(9, 901)
+        let recovery = test_frame(80)
+        let parked_pos = test_main_parked_frame(recovery)
+        fake_update_state { mut s =>
+            s.server_frames.insert(parked_win, parked_pos)
+            let _ = s.ordered_out.insert(parked_win.window_id)
+        }
+        Backend.TestControl.seed_parked_entry(parked_win, recovery)
+        let _ = park_table_insert(mut rig.runtime.parked, parked_win, recovery, .None)
+        test_bind(mut rig.runtime, one, parked_win)
+
+        let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+
+        // The parked window must keep both its slot and its recovery frame; the conflicting Space
+        // snapshot is discarded instead of retiring `parked_win`.
+        assert rig.runtime.workspaces.workspace_of(parked_win) == .Some(one)
+        assert park_table_get(rig.runtime.parked, parked_win) == .Some(recovery)
+    }
+}
+
+test "space_return_layout: undo arrangement and hand_slot_to clear departed snapshots" {
+    provide { Backend.Memory } {
+        // 1. UndoArrangement clears departed Space snapshots.
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        let _ = rig.runtime.execute(.UndoArrangement {
+            outputs: .Some(SpaceReturnSuite.builtin_display())
+        })
+        let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+
+        // 2. hand_slot_to (forget_window_state) drops any snapshot containing the outgoing window.
+        rig = SpaceReturnSuite.setup_826()
+        a1 = rig.a1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        let two = test_ws(2)
+        let replacement = SpaceReturnSuite.app_window(1, 199)
+        test_bind(mut rig.runtime, two, a1)
+        assert hand_slot_to(mut rig.runtime, a1, replacement)
+        forget_window(mut rig.runtime, two, replacement)
+
+        let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+    }
+}
+
+test "space_return_layout: returning windows seen mid swipe beside departing tile keep saved layout" {
+    provide { Backend.Memory } {
+        // #842: a cycle runs before the return swipe's hold starts, while the returning windows
+        // are already on screen and the departing desktop's tile is still there.
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let initial_layout = SpaceReturnSuite.layout_of(rig.runtime)
+        let initial_slots = rig.runtime.workspaces.engine(one).slots().to_vec()
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        let c1_f = test_frame_of(c1)
+        SpaceReturnSuite.set_ordered_out([], [a1, a2, b1])
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .None,
+                [(a2, a2_f), (a1, a1_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+        ])
+        let mid_swipe = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert mid_swipe.space_hold_until.is_none()
+
+        let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 5)
+
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+        assert SpaceReturnSuite.layout_of(rig.runtime) == initial_layout
+        assert rig.runtime.workspaces.engine(one).slots().to_vec() == initial_slots
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/added_window.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: extra window before vs after restore matches and closing it restores original pair" {
+    provide { Backend.Memory } {
+        let sides: Vec<SpaceReturnSuite.FocusSide> = [.Left, .Right]
+        let extra_apps: Vec<SpaceReturnSuite.ExtraApp> = [.SameBrowser, .SeparateApp]
+        let widths: Vec<Option<i32>> = [.None, .Some(1300)]
+        let inputs: Vec<SpaceReturnSuite.Input> = [.Trackpad, .Keyboard]
+        for side in sides {
+            for extra_app in extra_apps {
+                for width in widths {
+                    for input in inputs {
+                        SpaceReturnSuite.check_before_vs_after_restore(
+                            side,
+                            extra_app,
+                            width,
+                            input,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "space_return_layout: nested dwindle and fullscreen layout keep saved structure when new window arrives" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let d1 = SpaceReturnSuite.app_window(4, 401)
+        let d1_spawn = test_rect(300, 200, 700, 500)
+
+        // 1. Nested Dwindle `(a1 / a2) | b1` with `a1` focused splits `a1` when `d1` arrives and
+        // restores `(a1 / a2) | b1` once `d1` closes.
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        Backend.TestControl.set_frame(d1, d1_spawn)
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(d1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppD",
+                    d1.app,
+                    .Some(d1),
+                    [(d1, d1_spawn)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .None,
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+            ],
+            [a1, a2, b1, d1],
+            .Trackpad,
+        )
+        assert test_frame_of(a1) == test_rect(0, 39, 514, 645)
+        assert test_frame_of(d1) == test_rect(514, 39, 514, 645)
+        assert test_frame_of(a2) == SpaceReturnSuite.lower_left()
+        assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+
+        Backend.TestControl.advance_ms(200)
+        SpaceReturnSuite.close_extra_on_rig(mut rig.runtime, a1, a2, b1, d1)
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+
+        // 2. Fullscreen Layout (`Monocle`) stays in Monocle when `d1` arrives on return, surfaces
+        // the Fullscreen HUD for the newly joined tile, and preserves the split.
+        rig = SpaceReturnSuite.setup_826()
+        a1 = rig.a1
+        a2 = rig.a2
+        b1 = rig.b1
+        c1 = rig.c1
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        assert !rig.runtime.workspaces.deck(one).is_monocle()
+
+        Backend.TestControl.set_frame(d1, d1_spawn)
+        a1_f = test_frame_of(a1)
+        a2_f = test_frame_of(a2)
+        b1_f = test_frame_of(b1)
+        let status = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(d1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppD",
+                    d1.app,
+                    .Some(d1),
+                    [(d1, d1_spawn)],
+                ),
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .None,
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            ],
+            [a1, a2, b1, d1],
+            .Trackpad,
+        )
+        assert rig.runtime.workspaces.deck(one).is_monocle()
+        match status.hud {
+            .Some(hud) => {
+                assert hud.kind == .Fullscreen { enabled: true }
+            }
+            .None => {
+                assert false
+            }
+        }
+        assert test_frame_of(d1) == SpaceReturnSuite.builtin()
+
+        assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+        SpaceReturnSuite.close_extra_on_rig(mut rig.runtime, a1, a2, b1, d1)
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/added_window/early.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: transient unavailable first pass on return with added window restores saved layout" {
+    provide { Backend.Memory } {
+        let d1 = SpaceReturnSuite.app_window(4, 401)
+        let d1_spawn = test_rect(300, 200, 700, 500)
+
+        // 1. Nested Dwindle `(a1 / a2) | b1`: first settled cycle on return sees `a1`, `a2`, and
+        // newly arrived `d1`, while `AppB` (`b1`) is transiently `Unavailable`.
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+
+        let state = Backend.TestControl.snapshot_state()
+        state.space_changed_at = .Some(state.clock)
+        let _ = state.ordered_out.insert(c1.window_id)
+        for window in [a1, a2, b1, d1] {
+            let _ = state.ordered_out.remove(window.window_id)
+        }
+        state.frames.insert(d1, d1_spawn)
+        state.focused = .Some(d1)
+        state.frontmost = .Some(d1.app)
+        state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppD",
+                d1.app,
+                .Some(d1),
+                [(d1, d1_spawn)],
+            ),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .None,
+                [(a1, SpaceReturnSuite.upper_left()), (a2, SpaceReturnSuite.lower_left())],
+            ),
+            SpaceReturnSuite.unavailable(b1.app, "AXWindows timed out"),
+        ]))
+        fake_state_advance(mut state, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 20))
+        Backend.TestControl.replace_state(move state)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // 100 ms later `AppB` answers Complete; saved layout restores and `d1` splits `a1`.
+        Backend.TestControl.advance_ms(100)
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let d1_f = test_frame_of(d1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .Some(d1), [(d1, d1_f)]),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .None,
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, SpaceReturnSuite.full_right())],
+            ),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        assert test_frame_of(a1) == test_rect(0, 39, 514, 645)
+        assert test_frame_of(d1) == test_rect(514, 39, 514, 645)
+        assert test_frame_of(a2) == SpaceReturnSuite.lower_left()
+        assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+
+        SpaceReturnSuite.close_extra_on_rig(mut rig.runtime, a1, a2, b1, d1)
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+
+        // 2. Custom-weighted 2-tile `[a1 (1300), b1 (756)]` with `AppB` transiently `Unavailable`
+        // on Cycle 1 and newly arrived `d1` observed ahead of `AppA`.
+        let pair = SpaceReturnSuite.setup_pair(.Right, .Some(756))
+        a1 = pair.a1
+        b1 = pair.b1
+        c1 = pair.c1
+        let expected_a1 = test_frame_of(a1)
+        let expected_b1 = test_frame_of(b1)
+        assert expected_a1.width == 1300
+        assert expected_b1.width == 756
+        SpaceReturnSuite.swipe_pair_to_c1(mut pair, .Trackpad)
+
+        let pair_state = Backend.TestControl.snapshot_state()
+        pair_state.space_changed_at = .Some(pair_state.clock)
+        let _ = pair_state.ordered_out.insert(c1.window_id)
+        for window in [a1, b1, d1] {
+            let _ = pair_state.ordered_out.remove(window.window_id)
+        }
+        pair_state.frames.insert(d1, d1_spawn)
+        pair_state.focused = .Some(d1)
+        pair_state.frontmost = .Some(d1.app)
+        pair_state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppD",
+                d1.app,
+                .Some(d1),
+                [(d1, d1_spawn)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, expected_a1)]),
+            SpaceReturnSuite.unavailable(b1.app, "AXWindows timed out"),
+        ]))
+        fake_state_advance(mut pair_state, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 20))
+        Backend.TestControl.replace_state(move pair_state)
+        let _ = SpaceReturnSuite.cycle(mut pair.runtime)
+
+        Backend.TestControl.advance_ms(100)
+        a1_f = test_frame_of(a1)
+        d1_f = test_frame_of(d1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .Some(d1), [(d1, d1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, expected_b1)]),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut pair.runtime)
+        assert test_frame_of(a1) == expected_a1
+        assert test_frame_of(b1).width == 756
+        assert test_frame_of(d1).width == 756
+
+        SpaceReturnSuite.close_extra_on_pair(mut pair.runtime, a1, b1, d1)
+        assert test_frame_of(a1) == expected_a1
+        assert test_frame_of(b1) == expected_b1
+    }
+}
+
+test "space_return_layout: mid swipe and pre report cycles with added window keep both desktops layouts" {
+    provide { Backend.Memory } {
+        let spawn = test_rect(320, 180, 760, 540)
+
+        // 1. #842 / #845 / #848 mid-swipe cycle(s) with added browser window `b2` preserve both
+        // Desktop 1's `[a1, b1]` order and Desktop 2's `(1400, 656)` split.
+        for mixed_cycles in [1u64, 2u64] {
+            let rig = SpaceReturnSuite.setup_pair(.Right, .None)
+            let a1 = rig.a1
+            let b1 = rig.b1
+            let c1 = rig.c1
+            let b2 = SpaceReturnSuite.app_window(b1.app.pid, 202)
+            let c2 = SpaceReturnSuite.app_window(4, 302)
+            let desktop2_split = SpaceReturnSuite.enter_resized_second_desktop(
+                mut rig.runtime,
+                [a1, b1],
+                c1,
+                c2,
+                .Trackpad,
+            )
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 1)
+
+            Backend.TestControl.set_frame(b2, spawn)
+            for pass in 0..mixed_cycles {
+                if pass > 0 {
+                    Backend.TestControl.advance_ms(100)
+                }
+                SpaceReturnSuite.set_ordered_out([], [a1, b1, b2])
+                let a1_f = test_frame_of(a1)
+                let b1_f = test_frame_of(b1)
+                let b2_f = test_frame_of(b2)
+                SpaceReturnSuite.set_observation([
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .None,
+                        [(b1, b1_f), (b2, b2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppC",
+                        c1.app,
+                        .Some(c1),
+                        [(c1, desktop2_split.0)],
+                    ),
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppD",
+                        c2.app,
+                        .None,
+                        [(c2, desktop2_split.1)],
+                    ),
+                ])
+                let mid = SpaceReturnSuite.cycle(mut rig.runtime)
+                assert mid.space_hold_until.is_none()
+            }
+
+            let a1_f = test_frame_of(a1)
+            let b1_f = test_frame_of(b1)
+            let b2_f = test_frame_of(b2)
+            let _ = SpaceReturnSuite.transition_to_desktop(
+                mut rig.runtime,
+                [c1, c2],
+                .Some(b2),
+                [
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .Some(b2),
+                        [(b1, b1_f), (b2, b2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+                ],
+                [a1, b1, b2],
+                .Trackpad,
+            )
+            assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+
+            SpaceReturnSuite.close_extra_on_pair(mut rig.runtime, a1, b1, b2)
+            assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+            assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+            SpaceReturnSuite.transition_to_second(
+                mut rig.runtime,
+                [a1, b1],
+                c1,
+                c2,
+                desktop2_split.0,
+                desktop2_split.1,
+                .Trackpad,
+            )
+            assert test_frame_of(c1) == desktop2_split.0
+            assert test_frame_of(c2) == desktop2_split.1
+        }
+
+        // 2. #862 Control+arrow pre-report return with added browser window `b2` keeps both
+        // Desktop 1's `[a1, b1]` order and Desktop 2's `(c1, c2)` `(1400, 656)` custom split.
+        for pre_report_cycles in [1u64, 2u64] {
+            let rig = SpaceReturnSuite.setup_pair(.Right, .None)
+            let a1 = rig.a1
+            let b1 = rig.b1
+            let c1 = rig.c1
+            let b2 = SpaceReturnSuite.app_window(b1.app.pid, 202)
+            let c2 = SpaceReturnSuite.app_window(4, 302)
+            let desktop2_split = SpaceReturnSuite.enter_resized_second_desktop(
+                mut rig.runtime,
+                [a1, b1],
+                c1,
+                c2,
+                .Keyboard,
+            )
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+            assert !space_slide_just_settled(mut rig.runtime)
+
+            Backend.TestControl.set_frame(b2, spawn)
+            SpaceReturnSuite.set_ordered_out([c1, c2], [a1, b1, b2])
+            for pass in 0..pre_report_cycles {
+                if pass > 0 {
+                    Backend.TestControl.advance_ms(40)
+                }
+                let a1_f = test_frame_of(a1)
+                let b1_f = test_frame_of(b1)
+                let b2_f = test_frame_of(b2)
+                SpaceReturnSuite.set_observation([
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .None,
+                        [(b1, b1_f), (b2, b2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+                    SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+                    SpaceReturnSuite.app_observation("com.example.AppD", c2.app, .None, []),
+                ])
+                let early = SpaceReturnSuite.cycle(mut rig.runtime)
+                assert early.space_hold_until.is_none()
+            }
+
+            Backend.TestControl.advance_ms(44)
+            let a1_f = test_frame_of(a1)
+            let b1_f = test_frame_of(b1)
+            let b2_f = test_frame_of(b2)
+            let _ = SpaceReturnSuite.transition_to_desktop(
+                mut rig.runtime,
+                [c1, c2],
+                .Some(b2),
+                [
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppB",
+                        b1.app,
+                        .Some(b2),
+                        [(b1, b1_f), (b2, b2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+                ],
+                [a1, b1, b2],
+                .Keyboard,
+            )
+            assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+
+            SpaceReturnSuite.close_extra_on_pair(mut rig.runtime, a1, b1, b2)
+            assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+            assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+            SpaceReturnSuite.transition_to_second(
+                mut rig.runtime,
+                [a1, b1],
+                c1,
+                c2,
+                desktop2_split.0,
+                desktop2_split.1,
+                .Keyboard,
+            )
+            assert test_frame_of(c1) == desktop2_split.0
+            assert test_frame_of(c2) == desktop2_split.1
+        }
+    }
+}
+
+test "space_return_layout: columns layout and aborted mid swipe peek preserve order with added window" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let spawn = test_rect(320, 180, 760, 540)
+
+        // 1. Columns layout mode appends `b2` as a third column without swapping `[a1, b1]`.
+        let columns_config =
+            test_parse_config("version = 1\n[settings]\nlayout = 'columns'\n")
+        let rig = SpaceReturnSuite.setup_pair_with_config(.Right, .None, move columns_config)
+        let a1 = rig.a1
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let b2 = SpaceReturnSuite.app_window(b1.app.pid, 202)
+        SpaceReturnSuite.swipe_pair_to_c1(mut rig, .Trackpad)
+        Backend.TestControl.set_frame(b2, spawn)
+        let a1_f = test_frame_of(a1)
+        let b1_f = test_frame_of(b1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(b2),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppB",
+                    b1.app,
+                    .Some(b2),
+                    [(b1, b1_f), (b2, spawn)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+            ],
+            [a1, b1, b2],
+            .Trackpad,
+        )
+        assert rig.runtime.workspaces.engine(one).bound_windows() == [a1, b1, b2]
+        assert test_frame_of(a1).x < test_frame_of(b1).x
+        assert test_frame_of(b1).x < test_frame_of(b2).x
+
+        Backend.TestControl.remove_frame(b2)
+        a1_f = test_frame_of(a1)
+        b1_f = test_frame_of(b1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+        assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+
+        // 2. Aborted mid-swipe peek with `b2` clears `pre_settled_extras` once reversed back to
+        // Desktop 2, and a later settled return still restores `[a1, b1]`.
+        rig = SpaceReturnSuite.setup_pair(.Left, .None)
+        a1 = rig.a1
+        b1 = rig.b1
+        c1 = rig.c1
+        b2 = SpaceReturnSuite.app_window(b1.app.pid, 202)
+        SpaceReturnSuite.swipe_pair_to_c1(mut rig, .Trackpad)
+        Backend.TestControl.set_frame(b2, spawn)
+        SpaceReturnSuite.set_ordered_out([], [a1, b1, b2])
+        a1_f = test_frame_of(a1)
+        b1_f = test_frame_of(b1)
+        let c1_f = test_frame_of(c1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, b1_f), (b2, spawn)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, [(a1, a1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // Reverse swipe back to Desktop 2 (`a1, b1, b2` go ordered out, `b2` closes).
+        let state = Backend.TestControl.snapshot_state()
+        for window in [a1, b1, b2] {
+            let _ = state.ordered_out.insert(window.window_id)
+        }
+        let _ = state.frames.remove(b2)
+        state.space_gesture_at = .Some(state.clock)
+        fake_state_advance(mut state, spaceman.duration_from_ms(SPACE_GESTURE_SETTLE_MS + 20))
+        state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, []),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, []),
+        ]))
+        Backend.TestControl.replace_state(move state)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert rig.runtime.workspaces.engine(one).bound_windows() == [c1]
+
+        a1_f = test_frame_of(a1)
+        b1_f = test_frame_of(b1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .Some(a1), [(a1, a1_f)]),
+            ],
+            [a1, b1],
+            .Trackpad,
+        )
+        assert test_frame_of(a1) == SpaceReturnSuite.full_left()
+        assert test_frame_of(b1) == SpaceReturnSuite.full_right()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/departing_split.rs (7 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: departing split seen mid swipe beside returning windows survives revisit" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_departing_split(3, 1)
+    }
+}
+
+test "space_return_layout: departing split survives two mixed cycles right after previous slide" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_departing_split(1, 2)
+    }
+}
+
+test "space_return_layout: departing split survives mixed cycles on either side of settle window" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_departing_split(1, 1)
+        SpaceReturnSuite.check_departing_split(3, 2)
+    }
+}
+
+test "space_return_layout: departing split survives unrelated unavailable app in first mixed cycle" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_departing_split_with(3, 1, .Unavailable, .Seen)
+        SpaceReturnSuite.check_departing_split_with(3, 2, .Unavailable, .Seen)
+    }
+}
+
+test "space_return_layout: departing split survives early cycle after its tiles left screen" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_departing_split_with(3, 1, .Complete, .OrderedOut)
+    }
+}
+
+test "space_return_layout: departing split survives early retirement and transient server frames miss" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+
+        // 1. Multi-tile departing Space retired from `bound` during an early pre-report cycle
+        // (AppC and AppD report Complete { windows: [] } while ordered out).
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let c2 = SpaceReturnSuite.app_window(4, 302)
+        let _ = SpaceReturnSuite.enter_resized_second_desktop(
+            mut rig.runtime,
+            [a1, a2, b1],
+            c1,
+            c2,
+            .Trackpad,
+        )
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        let split = (test_frame_of(c1), test_frame_of(c2))
+        assert split.0.width == 1400
+        assert split.1.width == 656
+
+        // Early pre-report cycle: Desktop 1 arrives while Desktop 2's apps report 0 windows,
+        // immediately retiring c1 and c2 from `bound` before macOS reports the Space change.
+        SpaceReturnSuite.set_ordered_out([c1, c2], [a1, a2, b1])
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .None,
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+            SpaceReturnSuite.app_observation("com.example.AppD", c2.app, .None, []),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        let bound_after_early = rig.runtime.workspaces.engine(one).bound_windows()
+        assert !SpaceReturnSuite.contains_window(bound_after_early.view_of(), c1)
+        assert !SpaceReturnSuite.contains_window(bound_after_early.view_of(), c2)
+
+        Backend.TestControl.advance_ms(80)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1, c2],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            ],
+            [a1, a2, b1],
+            .Keyboard,
+        )
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        SpaceReturnSuite.transition_to_second(
+            mut rig.runtime,
+            [a1, a2, b1],
+            c1,
+            c2,
+            split.0,
+            split.1,
+            .Trackpad,
+        )
+        assert test_frame_of(c1) == split.0
+        assert test_frame_of(c2) == split.1
+
+        // 2. Transient WindowServer miss (server_frames == None) on the settled cycle must not
+        // wipe `provisional` before the next cycle commits it.
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        SpaceReturnSuite.set_ordered_out([], [a1, a2, b1])
+        SpaceReturnSuite.mid_swipe_cycle(mut rig, c2, split, .Complete, .Seen)
+
+        a1_f = test_frame_of(a1)
+        a2_f = test_frame_of(a2)
+        b1_f = test_frame_of(b1)
+        let state = Backend.TestControl.snapshot_state()
+        state.space_changed_at = .Some(state.clock)
+        let _ = state.ordered_out.insert(c1.window_id)
+        let _ = state.ordered_out.insert(c2.window_id)
+        state.focused = .Some(a1)
+        state.frontmost = .Some(a1.app)
+        state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+        ]))
+        fake_state_advance(mut state, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 20))
+        state.server_snapshot_unavailable = true
+        Backend.TestControl.replace_state(move state)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // WindowServer answers again 100 ms later while the slide still counts as just settled.
+        fake_update_state { mut s => s.server_snapshot_unavailable = false }
+        Backend.TestControl.advance_ms(100)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        SpaceReturnSuite.transition_to_second(
+            mut rig.runtime,
+            [a1, a2, b1],
+            c1,
+            c2,
+            split.0,
+            split.1,
+            .Trackpad,
+        )
+        assert test_frame_of(c1) == split.0
+        assert test_frame_of(c2) == split.1
+    }
+}
+
+test "space_return_layout: aborted swipe provisional save expires after provisional fresh" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let c2 = SpaceReturnSuite.app_window(4, 302)
+        let _ = SpaceReturnSuite.enter_resized_second_desktop(
+            mut rig.runtime,
+            [a1, a2, b1],
+            c1,
+            c2,
+            .Trackpad,
+        )
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        let old_split = (test_frame_of(c1), test_frame_of(c2))
+        assert old_split.0.width == 1400
+        assert old_split.1.width == 656
+
+        // Mid-swipe peek saves `old_split` provisionally, then the user reverses back to Desktop 2.
+        SpaceReturnSuite.set_ordered_out([], [a1, a2, b1])
+        SpaceReturnSuite.mid_swipe_cycle(mut rig, c2, old_split, .Complete, .Seen)
+        let state = Backend.TestControl.snapshot_state()
+        for window in [a1, a2, b1] {
+            let _ = state.ordered_out.insert(window.window_id)
+        }
+        state.space_gesture_at = .Some(state.clock)
+        fake_state_advance(mut state, spaceman.duration_from_ms(SPACE_GESTURE_SETTLE_MS + 20))
+        state.observation = .Some(SpaceReturnSuite.observe([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppC",
+                c1.app,
+                .Some(c1),
+                [(c1, old_split.0)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppD", c2.app, .None, [(c2, old_split.1)]),
+            SpaceReturnSuite.app_observation("com.example.AppA", a1.app, .None, []),
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, []),
+        ]))
+        Backend.TestControl.replace_state(move state)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // Advance past PROVISIONAL_FRESH (5 s > 4 s), then c2 closes on Desktop 2 before leaving.
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        SpaceReturnSuite.set_ordered_out([c2], [])
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppC",
+                c1.app,
+                .Some(c1),
+                [(c1, SpaceReturnSuite.builtin())],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppD", c2.app, .None, []),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Keyboard)
+        // Even with c2 still listed ordered-out in WindowServer, returning to Desktop 2 with only
+        // c1 lays c1 out full-screen instead of restoring the stale provisional snapshot.
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [a1, a2, b1],
+            .Some(c1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppC",
+                    c1.app,
+                    .Some(c1),
+                    [(c1, SpaceReturnSuite.builtin())],
+                ),
+            ],
+            [c1],
+            .Keyboard,
+        )
+        assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/first_visit.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: departing split survives first visit with arrival seen early" {
+    provide { Backend.Memory } {
+        SpaceReturnSuite.check_first_visit_round_trip(.Normal)
+        SpaceReturnSuite.check_first_visit_round_trip(.SeenEarly)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/keyboard_pre_report.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: keyboard return seen before report keeps tile order" {
+    provide { Backend.Memory } {
+        for b_first in [true, false] {
+            let rig = SpaceReturnSuite.setup_826()
+            let a1 = rig.a1
+            let a2 = rig.a2
+            let b1 = rig.b1
+            let c1 = rig.c1
+            let layout = SpaceReturnSuite.layout_of(rig.runtime)
+            let initial_slots = SpaceReturnSuite.bound_slots(rig.runtime)
+
+            let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+            assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+            assert !space_slide_just_settled(mut rig.runtime)
+
+            // The returning desktop is already on screen; macOS has neither reported the Space
+            // change nor switched the frontmost app yet.
+            SpaceReturnSuite.set_ordered_out([c1], [a1, a2, b1])
+            let a1_f = test_frame_of(a1)
+            let a2_f = test_frame_of(a2)
+            let b1_f = test_frame_of(b1)
+            let apps: Vec<spaceman.AppObservation> = if b_first {
+                [
+                    SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppA",
+                        a1.app,
+                        .None,
+                        [(a1, a1_f), (a2, a2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+                ]
+            } else {
+                [
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppA",
+                        a1.app,
+                        .None,
+                        [(a1, a1_f), (a2, a2_f)],
+                    ),
+                    SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                    SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+                ]
+            }
+            SpaceReturnSuite.set_observation(move apps)
+            let early = SpaceReturnSuite.cycle(mut rig.runtime)
+            assert early.space_hold_until.is_none()
+            let temporary_left = if b_first { b1 } else { a1 }
+            assert test_frame_of(temporary_left) == SpaceReturnSuite.full_left()
+            Backend.TestControl.advance_ms(84)
+
+            let _ = SpaceReturnSuite.swipe_back_all(mut rig, .Keyboard)
+            SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+
+            SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+            assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+            assert SpaceReturnSuite.bound_slots(rig.runtime) == initial_slots
+        }
+    }
+}
+
+test "space_return_layout: same app pre report focus and cross space activation keep saved layout" {
+    provide { Backend.Memory } {
+        // 1. Same app on both desktops (Ghostty): focusing the arriving window before macOS reports
+        // the Space change skips #745's hold, and #862/#863 still retains and restores the layout.
+        let same_app = SpaceReturnSuite.setup_with_app("com.mitchellh.ghostty", 1)
+        let a1 = same_app.a1
+        let a2 = same_app.a2
+        let b1 = same_app.b1
+        let c1 = same_app.c1
+        let layout = SpaceReturnSuite.layout_of(same_app.runtime)
+        let c1_frame = test_frame_of(c1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut same_app.runtime,
+            [a1, a2, b1],
+            .Some(c1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.mitchellh.ghostty",
+                    c1.app,
+                    .Some(c1),
+                    [(c1, c1_frame)],
+                ),
+            ],
+            [c1],
+            .Keyboard,
+        )
+        SpaceReturnSuite.settle_seconds(mut same_app.runtime, 3)
+        assert !space_slide_just_settled(mut same_app.runtime)
+
+        SpaceReturnSuite.set_ordered_out([c1], [a1, a2, b1])
+        Backend.TestControl.set_focused(.Some(a1))
+        Backend.TestControl.set_frontmost(.Some(a1.app))
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation(
+                "com.mitchellh.ghostty",
+                a1.app,
+                .Some(a1),
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+        ])
+        let early = SpaceReturnSuite.cycle(mut same_app.runtime)
+        assert early.space_hold_until.is_none()
+        Backend.TestControl.advance_ms(84)
+
+        a1_f = test_frame_of(a1)
+        a2_f = test_frame_of(a2)
+        b1_f = test_frame_of(b1)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut same_app.runtime,
+            [c1],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.mitchellh.ghostty",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            ],
+            [a1, a2, b1],
+            .Keyboard,
+        )
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+        assert SpaceReturnSuite.layout_of(same_app.runtime) == layout
+
+        // 2. Different app activated across Spaces (#745): making AppA frontmost before
+        // `space_changed_at` arms the 700 ms activation hold so nothing jumps pre-report, and the
+        // saved layout still restores once settled.
+        let activated = SpaceReturnSuite.setup_826()
+        a1 = activated.a1
+        a2 = activated.a2
+        b1 = activated.b1
+        c1 = activated.c1
+        layout = SpaceReturnSuite.layout_of(activated.runtime)
+        let _ = SpaceReturnSuite.swipe_to_c1(mut activated, .Keyboard)
+        SpaceReturnSuite.settle_seconds(mut activated.runtime, 3)
+
+        SpaceReturnSuite.set_ordered_out([c1], [a1, a2, b1])
+        Backend.TestControl.set_focused(.Some(a1))
+        Backend.TestControl.set_frontmost(.Some(a1.app))
+        let _ = Backend.TestControl.take_calls()
+        let held = SpaceReturnSuite.cycle(mut activated.runtime)
+        assert held.space_hold_until.is_some()
+        assert SpaceReturnSuite.applied_writes(b1).is_empty()
+
+        Backend.TestControl.advance_ms(84)
+        let _ = SpaceReturnSuite.swipe_back_all(mut activated, .Keyboard)
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+        assert SpaceReturnSuite.layout_of(activated.runtime) == layout
+    }
+}
+
+test "space_return_layout: pre report saved layout expires when no space change is reported" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+        SpaceReturnSuite.settle_seconds(mut rig.runtime, 3)
+        assert !space_slide_just_settled(mut rig.runtime)
+
+        SpaceReturnSuite.set_ordered_out([c1], [a1, a2, b1])
+        let a1_f = test_frame_of(a1)
+        let a2_f = test_frame_of(a2)
+        let b1_f = test_frame_of(b1)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .None,
+                [(a1, a1_f), (a2, a2_f)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+        ])
+        let early = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert early.space_hold_until.is_none()
+        assert test_frame_of(b1) == SpaceReturnSuite.full_left()
+        assert has_active_space_return(rig.runtime, one, .Some("builtin"))
+
+        // Advance past PRE_REPORT_HOLD (4 s) without any Space-change report.
+        for _ in 0..4 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(1))
+            a1_f = test_frame_of(a1)
+            a2_f = test_frame_of(a2)
+            b1_f = test_frame_of(b1)
+            SpaceReturnSuite.set_observation([
+                SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .None,
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+            ])
+            let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        }
+
+        assert !has_active_space_return(rig.runtime, one, .Some("builtin"))
+
+        // A later Space-change report keeps the post-expiry layout rather than reviving a stale
+        // snapshot.
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+            fake_state_advance(mut s, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS + 20))
+        }
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert test_frame_of(b1) == SpaceReturnSuite.full_left()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/moved_out.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: tile moved to arriving desktop keeps remaining order on return" {
+    provide { Backend.Memory } {
+        let inputs: Vec<SpaceReturnSuite.Input> = [.Trackpad, .Keyboard]
+        for input in inputs {
+            SpaceReturnSuite.check_moved_out_round_trip(input)
+        }
+    }
+}
+
+test "space_return_layout: tile moved to another desktop keeps remaining order on return" {
+    provide { Backend.Memory } {
+        let cases: Vec<(SpaceReturnSuite.Input, SpaceReturnSuite.MovedVisit)> = [
+            (.Trackpad, .Direct),
+            (.Keyboard, .Direct),
+            (.Trackpad, .VisitMoved),
+            (.Keyboard, .VisitMoved),
+        ]
+        for (input, visit) in cases {
+            SpaceReturnSuite.check_moved_away_round_trip(input, visit)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/space_return_layout/slow_observation.rs (9 tests)
+// ---------------------------------------------------------------------------
+
+test "space_return_layout: slow observation on departure or return keeps tile order" {
+    provide { Backend.Memory } {
+        let phases: Vec<SpaceReturnSuite.SlowPhase> = [.Departure, .Return]
+        let inputs: Vec<SpaceReturnSuite.Input> = [.Trackpad, .Keyboard]
+        for phase in phases {
+            for input in inputs {
+                SpaceReturnSuite.check_slow_round_trip(phase, input)
+            }
+        }
+    }
+}
+
+test "space_return_layout: deferred space return with unavailable app restores after arrival window" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let layout = SpaceReturnSuite.layout_of(rig.runtime)
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+        assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert !space_slide_just_settled(mut rig.runtime)
+
+        // Return to Desktop 1 inside SLIDE_ARRIVAL_WINDOW while AppB is still Unavailable.
+        let (a1_f, a2_f, b1_f) = SpaceReturnSuite.return_with_b_unavailable(mut rig, "slow app")
+        assert space_slide_just_settled(mut rig.runtime)
+
+        // AppB recovers >2 s later, after SLIDE_ARRIVAL_WINDOW has elapsed, listed first so
+        // ordinary tiling would have placed b1 on the left instead of restoring the layout.
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        assert !space_slide_just_settled(mut rig.runtime)
+        SpaceReturnSuite.observe_b_then_a(a1, a2, b1, a1_f, a2_f, b1_f)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+        assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+    }
+}
+
+test "space_return_layout: deferred space return recovers in 1990ms window before omission settle" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let layout = SpaceReturnSuite.layout_of(rig.runtime)
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+        assert test_frame_of(c1) == SpaceReturnSuite.builtin()
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert !space_slide_just_settled(mut rig.runtime)
+
+        // Return cycle runs at settled + 20ms (inside 2000ms SLIDE_ARRIVAL_WINDOW).
+        // AppB is Unavailable, so c1 stays bound and begins OMISSION_SETTLE at settled + 20ms.
+        let (a1_f, a2_f, b1_f) = SpaceReturnSuite.return_with_b_unavailable(mut rig, "slow app")
+        assert space_slide_just_settled(mut rig.runtime)
+        assert rig.runtime.omitted_windows.contains(c1)
+
+        // Advance 1990ms: settled + 2010ms >= SLIDE_ARRIVAL_WINDOW (2000ms), while c1's omission
+        // age is 1990ms < OMISSION_SETTLE (2000ms).
+        Backend.TestControl.advance_ms(1990)
+        assert !space_slide_just_settled(mut rig.runtime)
+        SpaceReturnSuite.observe_b_then_a(a1, a2, b1, a1_f, a2_f, b1_f)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        assert rig.runtime.workspaces.workspace_of(c1) == .None
+        SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+        assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+    }
+}
+
+test "space_return_layout: deferred space return single app unavailable latches and restores" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_single_app(.Absent)
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let c1 = rig.c1
+        let a1_saved = rig.a1_saved
+        let a2_saved = rig.a2_saved
+        let saved_layout = rig.saved_layout.clone()
+        assert !space_slide_just_settled(mut rig.runtime)
+
+        // Return to Desktop 1: its ONLY app (AppA) is Unavailable, so observed_here is empty, while
+        // a1 and a2 are already on screen centered on the display.
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(a1),
+            [SpaceReturnSuite.unavailable(a1.app, "slow sole app")],
+            [a1, a2],
+            .Keyboard,
+        )
+        assert space_slide_just_settled(mut rig.runtime)
+
+        // AppA recovers after SLIDE_ARRIVAL_WINDOW (2500ms) with windows reversed.
+        Backend.TestControl.advance_ms(2500)
+        assert !space_slide_just_settled(mut rig.runtime)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a2, a2_saved), (a1, a1_saved)],
+            ),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        assert rig.runtime.workspaces.workspace_of(c1) == .None
+        assert test_frame_of(a1) == a1_saved
+        assert test_frame_of(a2) == a2_saved
+        assert SpaceReturnSuite.layout_of(rig.runtime) == saved_layout
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+    }
+}
+
+test "space_return_layout: deferred space return expires after hold and drops on explicit layout edit" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+
+        // Part A: expired return_seen_at (> PRE_REPORT_HOLD = 4s) does not restore.
+        let expired = SpaceReturnSuite.setup_826()
+        let a1 = expired.a1
+        let a2 = expired.a2
+        let b1 = expired.b1
+        let saved_layout = SpaceReturnSuite.layout_of(expired.runtime)
+        let _ = SpaceReturnSuite.swipe_to_c1(mut expired, .Keyboard)
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut expired.runtime)
+        let (a1_f, a2_f, b1_f) =
+            SpaceReturnSuite.return_with_b_unavailable(mut expired, "hung app")
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        SpaceReturnSuite.observe_b_then_a(a1, a2, b1, a1_f, a2_f, b1_f)
+        let _ = SpaceReturnSuite.cycle(mut expired.runtime)
+        assert SpaceReturnSuite.layout_of(expired.runtime) != saved_layout
+        assert !departed_spaces_contains_window(
+            expired.runtime.space_transition.departed_layouts,
+            a1,
+        )
+
+        // Part B: explicit layout edit while AppB is Unavailable invalidates the snapshot.
+        let edited = SpaceReturnSuite.setup_826()
+        a1 = edited.a1
+        a2 = edited.a2
+        b1 = edited.b1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut edited, .Keyboard)
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut edited.runtime)
+        let edited_frames = SpaceReturnSuite.return_with_b_unavailable(mut edited, "slow app")
+        assert SpaceReturnSuite.run_action(mut edited.runtime, .ToggleFullscreenLayout).failed == 0
+        assert edited.runtime.workspaces.deck(one).is_monocle()
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        SpaceReturnSuite.observe_b_then_a(
+            a1,
+            a2,
+            b1,
+            edited_frames.0,
+            edited_frames.1,
+            edited_frames.2,
+        )
+        let _ = SpaceReturnSuite.cycle(mut edited.runtime)
+        assert edited.runtime.workspaces.deck(one).is_monocle()
+
+        // Part C: engine structural edit (ToggleLayout, changing revision without deck) also
+        // invalidates.
+        let toggled = SpaceReturnSuite.setup_826()
+        a1 = toggled.a1
+        a2 = toggled.a2
+        b1 = toggled.b1
+        let saved_toggled_layout = SpaceReturnSuite.layout_of(toggled.runtime)
+        let _ = SpaceReturnSuite.swipe_to_c1(mut toggled, .Keyboard)
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut toggled.runtime)
+        let toggled_frames = SpaceReturnSuite.return_with_b_unavailable(mut toggled, "slow app")
+        assert SpaceReturnSuite.run_action(mut toggled.runtime, .ToggleLayout).failed == 0
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        SpaceReturnSuite.observe_b_then_a(
+            a1,
+            a2,
+            b1,
+            toggled_frames.0,
+            toggled_frames.1,
+            toggled_frames.2,
+        )
+        let _ = SpaceReturnSuite.cycle(mut toggled.runtime)
+        assert SpaceReturnSuite.layout_of(toggled.runtime) != saved_toggled_layout
+        assert !departed_spaces_contains_window(
+            toggled.runtime.space_transition.departed_layouts,
+            a1,
+        )
+    }
+}
+
+test "space_return_layout: all unavailable return with complete new sibling retains pre settled extras" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let spawn = SpaceReturnSuite.spawn()
+        let rig = SpaceReturnSuite.setup_single_app(.Present)
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let c1 = rig.c1
+        let d1 = rig.d1
+        let a1_saved = rig.a1_saved
+        let a2_saved = rig.a2_saved
+
+        // Return to Desktop 1: sole saved app (AppA) is Unavailable while a newly arrived sibling
+        // (AppD, d1) is Complete on screen. d1 becomes bound while a1/a2 are not yet bound.
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(d1),
+            [
+                SpaceReturnSuite.unavailable(a1.app, "slow sole app"),
+                SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .Some(d1), [(d1, spawn)]),
+            ],
+            [a1, a2, d1],
+            .Keyboard,
+        )
+        assert rig.runtime.workspaces.workspace_of(d1) == .Some(one)
+        assert rig.runtime.workspaces.workspace_of(a1) == .None
+        assert rig.runtime.workspaces.workspace_of(a2) == .None
+
+        // AppA recovers after SLIDE_ARRIVAL_WINDOW (2500ms) with windows reversed alongside d1.
+        Backend.TestControl.advance_ms(2500)
+        assert !space_slide_just_settled(mut rig.runtime)
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a2, a2_saved), (a1, a1_saved)],
+            ),
+            SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .None, [(d1, spawn)]),
+        ])
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        assert rig.runtime.workspaces.workspace_of(c1) == .None
+        assert rig.runtime.workspaces.workspace_of(d1) == .Some(one)
+        assert test_frame_of(a1).x < test_frame_of(a2).x
+        assert test_frame_of(a1).width > test_frame_of(a2).width
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+    }
+}
+
+test "space_return_layout: deferred space return keeps provisional across 75ms intermediate cycle" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let b1 = rig.b1
+        let c1 = rig.c1
+        let layout = SpaceReturnSuite.layout_of(rig.runtime)
+
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        let (a1_f, a2_f, b1_f) = SpaceReturnSuite.return_with_b_unavailable(mut rig, "slow app")
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+
+        // Intermediate 75 ms close_recheck cycle while AppB is still Unavailable: even when
+        // capture_departing_space pops provisional and c1 stays bound in commit_departing_space,
+        // the fresh provisional snapshot must be re-inserted.
+        Backend.TestControl.advance_ms(75)
+        let one_index = one.index()
+        let saved_known = rig.runtime.known_apps[one_index].remove(c1.app)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        match move saved_known {
+            .Some(bundle) => rig.runtime.known_apps[one_index].insert(c1.app, move bundle)
+            .None => {}
+        }
+        assert rig.runtime.workspaces.workspace_of(c1) == .Some(one)
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+
+        // Another normal 75 ms cycle with known_apps intact while AppB is still Unavailable.
+        Backend.TestControl.advance_ms(75)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+
+        // AppB recovers past SLIDE_ARRIVAL_WINDOW; Desktop 1 restores and c1 commits.
+        Backend.TestControl.advance_ms(2400)
+        SpaceReturnSuite.observe_b_then_a(a1, a2, b1, a1_f, a2_f, b1_f)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        assert rig.runtime.workspaces.workspace_of(c1) == .None
+        assert SpaceReturnSuite.layout_of(rig.runtime) == layout
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, c1)
+    }
+}
+
+test "space_return_layout: swiping away mid return clears transient state and preserves saved layout" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        for pre_report in [false, true] {
+            let rig = SpaceReturnSuite.setup_826()
+            let a1 = rig.a1
+            let a2 = rig.a2
+            let b1 = rig.b1
+            let c1 = rig.c1
+            let saved_layout = SpaceReturnSuite.layout_of(rig.runtime)
+
+            let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Keyboard)
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+            let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+            // Start returning to Desktop 1 with AppB Unavailable (latches return_seen_at).
+            let (a1_f, a2_f, b1_f) =
+                SpaceReturnSuite.return_with_b_unavailable(mut rig, "slow app")
+
+            // Let AppC report [] past OMISSION_SETTLE (still within 4s PRE_REPORT_HOLD) so c1
+            // retires and the engine holds only Desktop 1's partial {a1, a2}.
+            Backend.TestControl.advance_ms(2100)
+            SpaceReturnSuite.set_observation([
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a1, a1_f), (a2, a2_f)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+                SpaceReturnSuite.unavailable(b1.app, "slow app"),
+            ])
+            let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+            assert rig.runtime.workspaces.workspace_of(c1) == .None
+            assert has_active_space_return(rig.runtime, one, .Some("builtin"))
+
+            if pre_report {
+                // Pre-report swipe back to Desktop 2 before macOS reports the Space change.
+                SpaceReturnSuite.set_ordered_out([a1, a2, b1], [c1])
+                SpaceReturnSuite.set_observation([
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppC",
+                        c1.app,
+                        .None,
+                        [(c1, SpaceReturnSuite.builtin())],
+                    ),
+                ])
+                let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+            }
+
+            // Swipe back away to Desktop 2 before AppB recovers: neither settled nor provisional
+            // departure may overwrite Desktop 1's full {a1, a2, b1} snapshot, and transient return
+            // state must clear.
+            let _ = SpaceReturnSuite.transition_to_desktop(
+                mut rig.runtime,
+                [a1, a2, b1],
+                .Some(c1),
+                [
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppC",
+                        c1.app,
+                        .Some(c1),
+                        [(c1, SpaceReturnSuite.builtin())],
+                    ),
+                ],
+                [c1],
+                .Keyboard,
+            )
+            assert !has_active_space_return(rig.runtime, one, .Some("builtin"))
+            assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
+            assert departed_spaces_contains_window(
+                rig.runtime.space_transition.departed_layouts,
+                b1,
+            )
+
+            // Stay on Desktop 2 longer than PRE_REPORT_HOLD (5s), then return to Desktop 1.
+            Backend.TestControl.advance(spaceman.duration_from_secs(5))
+            let _ = SpaceReturnSuite.transition_to_desktop(
+                mut rig.runtime,
+                [c1],
+                .Some(a1),
+                [
+                    SpaceReturnSuite.app_observation("com.example.AppB", b1.app, .None, [(b1, b1_f)]),
+                    SpaceReturnSuite.app_observation(
+                        "com.example.AppA",
+                        a1.app,
+                        .Some(a1),
+                        [(a2, a2_f), (a1, a1_f)],
+                    ),
+                ],
+                [a1, a2, b1],
+                .Keyboard,
+            )
+            SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
+            assert SpaceReturnSuite.layout_of(rig.runtime) == saved_layout
+            assert !rig.runtime.workspaces.deck(one).is_monocle()
+        }
+    }
+}
+
+test "space_return_layout: pre report all unavailable return with complete sibling keeps extras across 75ms" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let spawn = SpaceReturnSuite.spawn()
+        let rig = SpaceReturnSuite.setup_single_app(.Present)
+        let a1 = rig.a1
+        let a2 = rig.a2
+        let c1 = rig.c1
+        let d1 = rig.d1
+        let a1_saved = rig.a1_saved
+        let a2_saved = rig.a2_saved
+        assert !space_slide_just_settled(mut rig.runtime)
+
+        // Pre-report cycle (!slide_settled, frontmost still on AppC before macOS reports the Space
+        // change): saved sole app AppA is on screen but Unavailable, while new sibling AppD (d1)
+        // is Complete.
+        SpaceReturnSuite.set_ordered_out([c1], [a1, a2, d1])
+        SpaceReturnSuite.set_observation([
+            SpaceReturnSuite.unavailable(a1.app, "slow sole app"),
+            SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .None, [(d1, spawn)]),
+            SpaceReturnSuite.app_observation("com.example.AppC", c1.app, .None, []),
+        ])
+        let early = SpaceReturnSuite.cycle(mut rig.runtime)
+        assert early.space_hold_until.is_none()
+        assert rig.runtime.workspaces.workspace_of(d1) == .Some(one)
+        assert rig.runtime.workspaces.workspace_of(a1) == .None
+
+        // 75 ms mid-swipe cycle still before macOS reports the Space change: awaiting_report_since
+        // must keep d1 in pre_settled_extras.
+        Backend.TestControl.advance_ms(75)
+        assert !space_slide_just_settled(mut rig.runtime)
+        let _ = SpaceReturnSuite.cycle(mut rig.runtime)
+
+        // Space report arrives and AppA recovers Complete with windows reversed alongside d1.
+        Backend.TestControl.advance_ms(75)
+        let _ = SpaceReturnSuite.transition_to_desktop(
+            mut rig.runtime,
+            [c1],
+            .Some(a1),
+            [
+                SpaceReturnSuite.app_observation(
+                    "com.example.AppA",
+                    a1.app,
+                    .Some(a1),
+                    [(a2, a2_saved), (a1, a1_saved)],
+                ),
+                SpaceReturnSuite.app_observation("com.example.AppD", d1.app, .None, [(d1, spawn)]),
+            ],
+            [a1, a2, d1],
+            .Keyboard,
+        )
+        assert rig.runtime.workspaces.workspace_of(d1) == .Some(one)
+        assert test_frame_of(a1).x < test_frame_of(a2).x
+        assert test_frame_of(a1).width > test_frame_of(a2).width
+    }
+}
+
+test "space_return_layout: empty window-server snapshot does not prune departed layout" {
+    provide { Backend.Memory } {
+        let rig = SpaceReturnSuite.setup_826()
+        let a1 = rig.a1
+        let c1 = rig.c1
+        let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, a1)
+
+        let empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        let empty_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(empty)
+        departed_spaces_prune(mut rig.runtime, empty_view)
+        assert departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, a1)
+
+        let non_empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        non_empty.insert(c1.window_id, test_frame_of(c1))
+        let non_empty_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(non_empty)
+        departed_spaces_prune(mut rig.runtime, non_empty_view)
+        assert !departed_spaces_contains_window(rig.runtime.space_transition.departed_layouts, a1)
+    }
+}

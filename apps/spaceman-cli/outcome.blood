@@ -1,0 +1,52 @@
+/// CLI subcommand outcome and error types shared across `spaceman_cli`.
+namespace spaceman_cli
+
+/// Result of running a CLI subcommand before writing to stdout/stderr.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub exit_code: u8
+    pub stdout: Option<str>
+    pub stderr: Option<str>
+}
+
+/// Constructs a successful exit-0 outcome with `stdout`.
+pub fn Outcome.ok(stdout: str) -> Outcome {
+    Outcome { exit_code: 0, stdout: .Some(stdout.clone()), stderr: .None }
+}
+
+/// Constructs a failing exit-1 outcome with `stderr`.
+pub fn Outcome.err(stderr: str) -> Outcome {
+    Outcome { exit_code: 1, stdout: .None, stderr: .Some(stderr.clone()) }
+}
+
+/// Constructs a usage-error exit-2 outcome with `stderr`.
+pub fn Outcome.usage(stderr: str) -> Outcome {
+    Outcome { exit_code: 2, stdout: .None, stderr: .Some(stderr.clone()) }
+}
+
+/// Category of a CLI command, document, or I/O failure.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Usage
+    Invalid
+    Io
+    Edit
+}
+
+/// Error returned by CLI argument parsing, document loading, validation, formatting, and editing.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind = .Invalid
+    pub message: str
+}
+
+/// Returns the error message as an owned string.
+pub fn Error.to_str(error: Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.message)
+    }
+}

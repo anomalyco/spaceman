@@ -1,0 +1,372 @@
+/// Production `spaceman.runtime.Backend` layer (`Backend.Live`) executed on the worker `fork` task.
+///
+/// Depends solely on shareable services (`spaceman.macos.Platform`, `std.sys.Fs`, `std.sys.Clock`,
+/// `std.sys.Process`, `std.Log`) plus owned `AgentPaths` and `StateWriter`.
+/// `persist_parked` writes synchronously before any off-screen window move; advisory
+/// `workspace-state.json` and mode-`0600` `window-memory.json` go through `StateWriter`.
+namespace spaceman_agent
+
+priv fn release_backend_state_writer(move writer: StateWriter) {
+    StateWriter.release(move writer)
+}
+
+priv fn persist_backend_error(error: spaceman.store.Error) -> spaceman.runtime.Backend.Error {
+    spaceman.runtime.Backend.Error {
+        kind: .Persist
+        message: error.to_str()
+    }
+}
+
+/// Live macOS `Backend` implementation for `WorkspaceRuntime`.
+pub layer Backend.Live(
+    move paths: AgentPaths,
+    move writer: StateWriter,
+): spaceman.runtime.Backend needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.Log,
+} {
+    defer release_backend_state_writer(move writer)
+    let journal_failed: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    defer release_atomic_bool(move journal_failed)
+
+    // Clock, cancellation, diagnostics
+
+    fn now() -> std.time.Instant {
+        monotonic_now()
+    }
+
+    fn unix_millis() -> u64 {
+        spaceman.store.unix_millis()
+    }
+
+    fn process_id() -> u32 {
+        std.sys.Process.pid()
+    }
+
+    fn pause(duration: std.time.Duration) {
+        if duration.ns <= 0 {
+            return
+        }
+        std.sys.Clock.sleep(duration)
+    }
+
+    fn is_cancelled() -> bool {
+        spaceman.macos.Platform.is_cancelled()
+    }
+
+    fn log(line: str) {
+        append_agent_log_line(paths.agent_log, line)
+    }
+
+    // Observation and liveness
+
+    fn snapshot(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { spaceman.runtime.Backend.Error } {
+        try {
+            spaceman.macos.Platform.snapshot(cycle, outputs)?
+        } catch {
+            error => fail error.to_backend_error()
+        }
+    }
+
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { spaceman.runtime.Backend.Error } {
+        try {
+            spaceman.macos.Platform.snapshot_unless_cancelled(cycle, outputs, cancel)?
+        } catch {
+            error => {
+                if error.kind is .Cancelled {
+                    .None
+                } else {
+                    fail error.to_backend_error()
+                }
+            }
+        }
+    }
+
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool {
+        spaceman.macos.Platform.is_process_running(app)
+    }
+
+    fn app_bundle_id(app: spaceman.AppInstanceId) -> Option<str> {
+        spaceman.macos.Platform.app_bundle_id(app)
+    }
+
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool {
+        spaceman.macos.Platform.confirms_no_windows(app)
+    }
+
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.confirms_set_aside(window)
+    }
+
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.confirms_native_fullscreen(window)
+    }
+
+    fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool {
+        spaceman.macos.Platform.confirms_app_native_fullscreen(app)
+    }
+
+    fn frame(
+        window: spaceman.PhysicalWindowId,
+    ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {
+        spaceman.macos.Platform.frame(window)?
+    }
+
+    fn modal_window_candidates() -> Option<Vec<spaceman.runtime.ModalWindowCandidate>> {
+        spaceman.macos.Platform.modal_window_candidates()
+    }
+
+    fn modal_window_frame(
+        window: spaceman.PhysicalWindowId,
+    ) -> Option<(spaceman.Rect, i64)> {
+        spaceman.macos.Platform.modal_window_frame(window)
+    }
+
+    fn is_rescuable_offscreen_window(
+        window: spaceman.PhysicalWindowId,
+    ) -> bool fails { spaceman.runtime.WindowAccessError } {
+        spaceman.macos.Platform.is_rescuable_offscreen_window(window)?
+    }
+
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+        spaceman.macos.Platform.window_server_frame(window)
+    }
+
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        spaceman.macos.Platform.window_server_frames()
+    }
+
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        spaceman.macos.Platform.onscreen_window_frames()
+    }
+
+    fn onscreen_window_order() -> Option<Vec<u32>> {
+        spaceman.macos.Platform.onscreen_window_order()
+    }
+
+    fn window_owners(
+        window_ids: std.BTreeSet<u32>,
+    ) -> Option<spaceman.runtime.WindowOwners> {
+        spaceman.macos.Platform.window_owners(window_ids)
+    }
+
+    fn window_rule_probe(
+        window: spaceman.PhysicalWindowId,
+    ) -> Option<spaceman.runtime.WindowRuleProbe> {
+        spaceman.macos.Platform.window_rule_probe(window)
+    }
+
+    // Window writes
+
+    fn set_position(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        spaceman.macos.Platform.set_position(window, target)
+    }
+
+    fn set_restore_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        spaceman.macos.Platform.set_restore_frame(window, target)
+    }
+
+    fn set_float_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        spaceman.macos.Platform.set_float_frame(window, target)
+    }
+
+    fn set_parked_position(
+        move permit: spaceman.runtime.ParkPermit,
+    ) -> spaceman.runtime.ApplyOutcome {
+        spaceman.macos.Platform.set_parked_position(move permit)
+    }
+
+    fn apply_observed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        // Matches oracle MacWorkspaceBackend's inherited WorkspaceBackend::apply_observed default:
+        // managed reconciliation must move windows across displays via apply_managed, while
+        // Platform.apply_observed is reserved for standalone CLI commands.
+        spaceman.macos.Platform.apply_managed(placements, settings, cancel)
+    }
+
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        spaceman.macos.Platform.apply_managed(placements, settings, cancel)
+    }
+
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        spaceman.macos.Platform.apply_managed_during_drag(placements, settings, dragged, cancel)
+    }
+
+    // Focus, Spaces, display and session state
+
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> {
+        spaceman.macos.Platform.focused_window()
+    }
+
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        spaceman.macos.Platform.frontmost_application()
+    }
+
+    fn frontmost_focus_is_desktop() -> bool {
+        spaceman.macos.Platform.frontmost_focus_is_desktop()
+    }
+
+    fn recent_input() -> Option<spaceman.runtime.RecentInput> {
+        spaceman.macos.Platform.recent_input()
+    }
+
+    fn active_space_changed_at() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().changed_at()
+    }
+
+    fn application_unhidden_at() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().unhidden_at()
+    }
+
+    fn tracks_all_window_ids() -> bool {
+        true
+    }
+
+    fn displays_asleep() -> bool {
+        spaceman.macos.Platform.displays_asleep()
+    }
+
+    fn screen_locked() -> bool {
+        spaceman.macos.Platform.screen_locked()
+    }
+
+    fn space_gesture_at() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().gesture_at()
+    }
+
+    fn mission_control_active(outputs: spaceman.runtime.DisplayOutputs) -> bool {
+        spaceman.macos.Platform.mission_control_active(outputs)
+    }
+
+    fn mission_control_at() -> Option<std.time.Instant> {
+        spaceman.macos.Platform.space_times().mission_control_at()
+    }
+
+    // Focus, tab, app, and pointer actions
+
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.raise_window(window)
+    }
+
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.focus_window(window)
+    }
+
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool {
+        spaceman.macos.Platform.window_has_multiple_tabs(window)
+    }
+
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
+        spaceman.macos.Platform.detach_tab(window)
+    }
+
+    fn launch_application(bundle_id: str) -> bool {
+        spaceman.macos.Platform.launch_application(bundle_id)
+    }
+
+    fn pointer_location() -> Option<(i32, i32)> {
+        spaceman.macos.Platform.pointer_location()
+    }
+
+    fn hover_window_at(
+        point: (i32, i32),
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32> {
+        spaceman.macos.Platform.hover_window_at(point, outputs)
+    }
+
+    fn mouse_down() -> bool {
+        spaceman.macos.Platform.mouse_down()
+    }
+
+    fn any_mouse_button_down() -> bool {
+        spaceman.macos.Platform.any_mouse_button_down()
+    }
+
+    fn warp_pointer(point: (i32, i32)) -> bool {
+        spaceman.macos.Platform.warp_pointer(point)
+    }
+
+    // Persistence and journal
+
+    fn persist_parked(
+        parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+    ) fails { spaceman.runtime.Backend.Error } {
+        try {
+            spaceman.store.save_parked_at(paths.parked_windows, parked)?
+        } catch {
+            error => fail persist_backend_error(error)
+        }
+    }
+
+    fn persist_workspace_state(
+        state: spaceman.WorkspaceState,
+    ) fails { spaceman.runtime.Backend.Error } {
+        let bytes = std.bytes.of_str(state.to_json_str())
+        writer.write(paths.workspace_state, move bytes, "workspace")
+    }
+
+    fn persist_window_memory(
+        memory: spaceman.WindowMemory,
+    ) fails { spaceman.runtime.Backend.Error } {
+        let bytes = std.bytes.of_str(spaceman.store.encode_window_memory(memory))
+        writer.write_owner_only(paths.window_memory, move bytes, "window memory")
+    }
+
+    fn persist_workspace_monitor(
+        workspace: spaceman.WorkspaceId,
+        selector: spaceman.DisplaySelector,
+    ) fails { spaceman.runtime.Backend.Error } {
+        try {
+            let _ = spaceman.store.save_workspace_monitor_at(paths.config, workspace, selector)?
+        } catch {
+            error => fail persist_backend_error(error)
+        }
+    }
+
+    fn journal(move line: spaceman.JournalLine) {
+        append_journal_logged(paths, move line, journal_failed)
+    }
+
+    fn flush_state() {
+        if !writer.flush(spaceman.duration_from_ms(STATE_WRITER_FLUSH_TIMEOUT_MS)) {
+            let secs = STATE_WRITER_FLUSH_TIMEOUT_MS / 1_000u64
+            append_agent_log_line(
+                paths.agent_log,
+                "state writes still pending after ${secs}s",
+            )
+        }
+    }
+}

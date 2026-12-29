@@ -1,0 +1,764 @@
+/// Deterministic stateful `pkg/verify` property tests for `AppLoop` over `LoopHost.Memory` and
+/// `AppLoopInputPort.Memory`: single-flight worker dispatch and control liveness, bounded
+/// shutdown/restart without wedging, and window-overlay/session-lock transitions.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct AppLoopFuzz {}
+
+@derive(Copy, Eq)
+priv enum AppLoopFuzz.ReplyMode { Random, Clean, FailRestore }
+
+@derive(Copy, Eq)
+priv enum AppLoopFuzz.OverlayMode { Disabled, Enabled }
+
+@derive(Copy, Eq)
+priv enum AppLoopFuzz.ControlDrain { OnContinue, OnKeepParked }
+
+priv struct AppLoopFuzz.Model {
+    priv overlay_chord: spaceman.Modifiers
+    priv in_flight: Option<WorkerCommand> = .None
+    priv in_flight_overlay_generation: Option<u64> = .None
+    priv result_queued: bool = false
+    priv stop_sent: bool = false
+    priv restore_count: u64 = 0
+    priv next_control_id: u64 = 1
+    priv pending_sync_controls: Vec<u64> = []
+    priv pending_debug_controls: Vec<u64> = []
+    priv seen_overlay_news: u64 = 0
+    priv overlay_held: bool = false
+    priv mouse_down: bool = false
+    priv locked: bool = false
+    priv asleep: bool = false
+    priv trusted: bool = true
+    priv secure_input: bool = false
+    priv dual_display: bool = true
+    priv frontmost_pid: i32 = 100
+}
+
+priv fn AppLoopFuzz.record_failure(mut tape: std.Tape, step: u64, label: str, detail: str) -> bool {
+    tape.show("step", step)
+    tape.show("action", label)
+    tape.show("failure", detail)
+    false
+}
+
+priv fn AppLoopFuzz.fail_tick(
+    mut tape: std.Tape,
+    step: u64,
+    label: str,
+    detail: str,
+) -> Option<TickOutcome> {
+    let _ = AppLoopFuzz.record_failure(mut tape, step, label, detail)
+    .None
+}
+
+priv fn AppLoopFuzz.update_host(
+    body: (mut FakeLoopHostState) -> (),
+) needs { LoopHost.TestControl } {
+    let state = LoopHost.TestControl.snapshot_host()
+    body(mut state)
+    LoopHost.TestControl.replace_host(move state)
+}
+
+priv fn AppLoopFuzz.boot(
+    overlay: AppLoopFuzz.OverlayMode,
+) -> (AppLoop, AppLoopFuzz.Model) needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let init = app_loop_test_init()
+    init.settings.labs.window_overlay = overlay is .Enabled
+    let chord = init.settings.shortcuts.modifier.with_shift()
+    let agent = AppLoop.new(move init)
+    app_loop_test_settle_boot(mut agent)
+    (move agent, AppLoopFuzz.Model { overlay_chord: chord })
+}
+
+priv fn AppLoopFuzz.set_overlay_hold(
+    mut model: AppLoopFuzz.Model,
+    state: spaceman.ToggleState,
+) needs { AppLoopInputPort.TestControl } {
+    model.overlay_held = state.is_on()
+    let modifiers = if model.overlay_held { model.overlay_chord } else { spaceman.Modifiers.default() }
+    AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+        modifiers
+        mouse: if model.mouse_down { .Down } else { .Up }
+    })
+}
+
+priv fn AppLoopFuzz.push_sync_control(
+    mut model: AppLoopFuzz.Model,
+    move command: spaceman.ControlCommand,
+) -> u64 needs { LoopHost.TestControl } {
+    let id = model.next_control_id
+    model.next_control_id = id + 1
+    LoopHost.TestControl.push_control(id, move command)
+    model.pending_sync_controls.push(id)
+    id
+}
+
+priv fn AppLoopFuzz.push_debug_control(
+    mut model: AppLoopFuzz.Model,
+) -> u64 needs { LoopHost.TestControl } {
+    let id = model.next_control_id
+    model.next_control_id = id + 1
+    LoopHost.TestControl.push_control(id, .Debug)
+    model.pending_debug_controls.push(id)
+    id
+}
+
+priv fn AppLoopFuzz.pick_workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
+    let ids: [u8; 4] = [1, 2, 3, 6]
+    test_ws(ids[tape.pick(4)])
+}
+
+priv fn AppLoopFuzz.pick_worker_action(mut tape: std.Tape) -> spaceman.WorkerAction {
+    match tape.pick(7) {
+        0 => .SwitchWorkspace { workspace: AppLoopFuzz.pick_workspace(mut tape) }
+        1 => .MoveFocused { workspace: AppLoopFuzz.pick_workspace(mut tape) }
+        2 => .Focus { direction: if tape.bool() { .Left } else { .Right } }
+        3 => .CycleFocus
+        4 => .ToggleLayout
+        5 => .Retile
+        _ => .MarkWrong { moment: .None }
+    }
+}
+
+priv fn AppLoopFuzz.advance_random(mut tape: std.Tape) needs { LoopHost.TestControl } {
+    let delays: [u64; 6] = [0, 25, 200, 1_000, 6_000, 20_000]
+    let ms = delays[tape.pick(6)]
+    if ms > 0 { LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(ms)) }
+}
+
+priv fn AppLoopFuzz.build_result(
+    mut tape: std.Tape,
+    move command: WorkerCommand,
+    overlay_generation: Option<u64>,
+    mode: AppLoopFuzz.ReplyMode,
+) -> WorkerResult {
+    let interruptible = command.is_interruptible()
+    let cues = UiFocusCues.default()
+    match move command {
+        .Action { action, .. } => {
+            if mode is .Random {
+                let roll = tape.pick(5)
+                if roll == 0 && interruptible {
+                    return .Status { result: .Err(.Cancelled), focus_cues: move cues }
+                }
+                if roll == 1 {
+                    let error: Error = .Message { message: "simulated worker failure" }
+                    return .Status { result: .Err(move error), focus_cues: move cues }
+                }
+            }
+            let status = test_empty_status()
+            status.active = [test_ws(1), test_ws(6)]
+            match action {
+                .SwitchWorkspace { workspace } | .SelectWorkspace { workspace } => {
+                    status.active = [workspace, test_ws(6)]
+                }
+                .WindowOverlay => {
+                    let generation = match overlay_generation {
+                        .Some(value) => value
+                        .None => 0
+                    }
+                    status.window_overlay = .Some(UiWindowOverlay {
+                        displays: [UiWindowOverlay.Display {
+                            id: "gen-$generation"
+                            screen: test_rect(0, 0, 1280, 800)
+                            workspace: test_ws(1)
+                            fullscreen: false
+                            workspaces: []
+                            windows: []
+                        }]
+                    })
+                }
+                _ => {}
+            }
+            if mode is .Random && tape.pick(6) == 0 { status.failed = 1 }
+            .Status { result: .Ok(move status), focus_cues: move cues }
+        }
+        .Gesture => {
+            if mode is .Random && interruptible && tape.pick(3) == 0 {
+                .Status { result: .Err(.Cancelled), focus_cues: move cues }
+            } else {
+                app_loop_test_ok_status([test_ws(1), test_ws(6)])
+            }
+        }
+        .RestoreAll | .UndoArrangement => {
+            let failed: u64 = match mode {
+                .Clean => 0
+                .FailRestore => 1
+                .Random => if tape.pick(3) == 0 { 1 } else { 0 }
+            }
+            .Restored { failed }
+        }
+        .Inventory => .Inventory { inventory: spaceman.OnboardingPlan.Inventory.default() }
+        .Debug => .Debug { snapshot: .None }
+        .NoteSessionLocked | .Stop => .SessionLockNoted
+    }
+}
+
+priv fn AppLoopFuzz.complete_in_flight(
+    mut tape: std.Tape,
+    mut model: AppLoopFuzz.Model,
+    mode: AppLoopFuzz.ReplyMode,
+) needs { LoopHost.TestControl } {
+    if model.result_queued { return }
+    let .Some(command) = model.in_flight.take() else { return }
+    let generation = model.in_flight_overlay_generation.take()
+    let result = AppLoopFuzz.build_result(mut tape, move command, generation, mode)
+    LoopHost.TestControl.push_worker_result(move result)
+    model.result_queued = true
+}
+
+priv fn AppLoopFuzz.tick_and_check(
+    mut tape: std.Tape,
+    mut agent: AppLoop,
+    mut model: AppLoopFuzz.Model,
+    step: u64,
+    label: str,
+    drain: AppLoopFuzz.ControlDrain,
+) -> Option<TickOutcome> needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let outcome = agent.tick()
+    if outcome is .Continue { model.result_queued = false }
+    let commands = LoopHost.TestControl.take_worker_commands()
+    for command in move commands {
+        if command is .Stop {
+            if model.stop_sent {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "duplicate Stop sent")
+            }
+            model.stop_sent = true
+            continue
+        }
+        if model.stop_sent {
+            return AppLoopFuzz.fail_tick(mut tape, step, label, "command sent after Stop")
+        }
+        if model.in_flight.is_some() {
+            return AppLoopFuzz.fail_tick(mut tape, step, label, "overlapping worker dispatch")
+        }
+        if command is .RestoreAll || command is .UndoArrangement {
+            model.restore_count = model.restore_count + 1
+        }
+        if (command is .Action || command is .Gesture) && agent.pending_session_lock_at.is_some() {
+            return AppLoopFuzz.fail_tick(mut tape, step, label, "dispatch before session lock")
+        }
+        model.in_flight_overlay_generation = if command is .Action { action: .WindowOverlay, .. } {
+            .Some(agent.window_overlay.generation)
+        } else {
+            .None
+        }
+        model.in_flight = .Some(move command)
+    }
+    match outcome {
+        .Continue => {
+            if model.stop_sent {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "Stop sent on Continue")
+            }
+            if worker_dispatch_is_busy(agent.worker) != model.in_flight.is_some() {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "busy flag diverged")
+            }
+        }
+        .Quit => {
+            if !model.stop_sent {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "Quit without Stop")
+            }
+            if LoopHost.TestControl.allowed_termination_count() < 1 {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "Quit without allow_terminate")
+            }
+        }
+        .TerminateAppKit => {
+            if !model.stop_sent {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "Terminate without Stop")
+            }
+        }
+    }
+    if (outcome is .Continue) || (drain is .OnKeepParked) {
+        let sync_ids = std.mem.replace(mut model.pending_sync_controls, [])
+        for id in move sync_ids {
+            if LoopHost.TestControl.control_response(id).is_none() {
+                return AppLoopFuzz.fail_tick(mut tape, step, label, "sync control $id dropped")
+            }
+        }
+    }
+    .Some(outcome)
+}
+
+priv fn AppLoopFuzz.all_debug_answered(
+    mut tape: std.Tape,
+    model: AppLoopFuzz.Model,
+    step: u64,
+    label: str,
+) -> bool needs { LoopHost.TestControl } {
+    for id in model.pending_debug_controls {
+        if LoopHost.TestControl.control_response(id).is_none() {
+            return AppLoopFuzz.record_failure(mut tape, step, label, "debug request $id dropped")
+        }
+    }
+    true
+}
+
+priv fn AppLoopFuzz.toggle_lock(
+    mut tape: std.Tape,
+    mut model: AppLoopFuzz.Model,
+) needs { LoopHost.TestControl } {
+    model.locked = !model.locked
+    let locked = model.locked
+    let pulse = tape.bool()
+    AppLoopFuzz.update_host { mut s =>
+        s.locked = locked
+        if pulse { s.session_locked = true }
+    }
+}
+
+priv fn AppLoopFuzz.apply_random_event(
+    mut tape: std.Tape,
+    mut model: AppLoopFuzz.Model,
+) needs { LoopHost.TestControl, AppLoopInputPort.TestControl } {
+    match tape.pick(12) {
+        0 => LoopHost.TestControl.push_action(.Worker { action: AppLoopFuzz.pick_worker_action(mut tape) })
+        1 => {
+            let ui: UiAction = match tape.pick(4) {
+                0 => .ToggleAutomatic
+                1 => .Retile
+                2 => .SwitchWorkspace { workspace: AppLoopFuzz.pick_workspace(mut tape) }
+                _ => .SetHud { state: if tape.bool() { .On } else { .Off } }
+            }
+            LoopHost.TestControl.push_action(.Ui { action: move ui })
+        }
+        2 => {
+            let command: spaceman.ControlCommand = match tape.pick(6) {
+                0 => .Status
+                1 => .Settings
+                2 => .Pause
+                3 => .Resume
+                4 => .Queue { action: AppLoopFuzz.pick_worker_action(mut tape) }
+                _ => .RestoreCommandTab
+            }
+            let _ = AppLoopFuzz.push_sync_control(mut model, move command)
+        }
+        3 => { let _ = AppLoopFuzz.push_debug_control(mut model) }
+        4 => AppLoopFuzz.toggle_lock(mut tape, mut model)
+        5 => {
+            model.asleep = !model.asleep
+            let asleep = model.asleep
+            AppLoopFuzz.update_host { mut s => s.asleep = asleep }
+        }
+        6 => {
+            model.trusted = !model.trusted
+            LoopHost.TestControl.set_trusted(if model.trusted { .On } else { .Off })
+        }
+        7 => {
+            if model.mouse_down && tape.bool() {
+                // Move pointer while held to exercise live drag tracking.
+                AppLoopFuzz.update_host { mut s => s.pointer = .Some((220, 220)) }
+            } else {
+                model.mouse_down = !model.mouse_down
+                let down = model.mouse_down
+                let window = test_window(1)
+                AppLoopFuzz.update_host { mut s =>
+                    s.is_mouse_down = down
+                    s.is_any_mouse_down = down
+                    s.pointer = .Some(if down { (100, 100) } else { (120, 120) })
+                    s.point_windows = if down { [(window, test_rect(0, 0, 600, 400))] } else { [] }
+                }
+                let held: spaceman.ToggleState = if model.overlay_held { .On } else { .Off }
+                AppLoopFuzz.set_overlay_hold(mut model, held)
+            }
+        }
+        8 => AppLoopFuzz.set_overlay_hold(mut model, if model.overlay_held { .Off } else { .On })
+        9 => {
+            model.dual_display = !model.dual_display
+            let outputs = if model.dual_display { test_outputs() } else { test_single_output() }
+            LoopHost.TestControl.set_outputs(move outputs)
+        }
+        10 => {
+            model.secure_input = !model.secure_input
+            AppLoopInputPort.TestControl.set_secure_input(if model.secure_input { .On } else { .Off })
+        }
+        _ => {
+            model.frontmost_pid = if model.frontmost_pid == 100 { 200 } else { 100 }
+            let pid = model.frontmost_pid
+            let dirty = tape.bool()
+            let created = tape.bool()
+            let space = tape.pick(4) == 0
+            AppLoopFuzz.update_host { mut s =>
+                s.frontmost = .Some(test_app(pid))
+                s.frontmost_changed = true
+                if dirty { s.events_dirty = true }
+                if created { s.window_created = true }
+                if space { s.active_space_changed = true }
+            }
+        }
+    }
+}
+
+priv fn AppLoopFuzz.drain_to_quiescence(
+    mut tape: std.Tape,
+    mut agent: AppLoop,
+    mut model: AppLoopFuzz.Model,
+    label: str,
+) -> bool needs { LoopHost, LoopHost.TestControl, spaceman.InputPort, AppLoopInputPort.TestControl } {
+    model.mouse_down = false
+    LoopHost.TestControl.set_trusted(.On)
+    AppLoopInputPort.TestControl.set_secure_input(.Off)
+    AppLoopFuzz.set_overlay_hold(mut model, .Off)
+    AppLoopFuzz.update_host { mut s =>
+        s.locked = false
+        s.asleep = false
+        s.is_mouse_down = false
+        s.is_any_mouse_down = false
+        s.mission_control = false
+        s.pointer = .None
+        s.point_windows = []
+        s.onscreen_frames = .None
+        s.server_frames = .None
+    }
+    for iter in 0u64..60u64 {
+        let had_work = model.in_flight.is_some() || model.result_queued
+        if model.in_flight.is_some() {
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .Clean)
+        } else if !model.result_queued {
+            let needs_short = agent.next_restore_retry.is_some()
+                || !input_queue_is_empty(agent.pending_inputs)
+                || agent.retile_before_input
+                || agent.pending_session_lock_at.is_some()
+                || !debug_requests_is_empty(agent.debug_requests)
+                || agent.activation_refresh_at.is_some()
+                || agent.observation_recheck.is_some()
+                || agent.mouse_was_down
+                || agent.awaiting_accessibility
+                || agent.pending_automatic_start
+                || !model.pending_sync_controls.is_empty()
+            if needs_short {
+                LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(1_050))
+            } else if !agent.can_pace_for_sleep() {
+                LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(RECENT_ACTIVITY_SECS + 1))
+            } else if iter > 0 {
+                break
+            }
+        }
+        let .Some(outcome) = AppLoopFuzz.tick_and_check(
+            mut tape, mut agent, mut model, 1_000 + iter, label, .OnContinue,
+        ) else { return false }
+        if !(outcome is .Continue) {
+            return AppLoopFuzz.record_failure(mut tape, 1_000 + iter, label, "unexpected exit")
+        }
+        if !had_work && model.in_flight.is_none() && input_queue_is_empty(agent.pending_inputs)
+            && agent.pending_session_lock_at.is_none() && agent.next_restore_retry.is_none()
+            && debug_requests_is_empty(agent.debug_requests) && !agent.awaiting_accessibility
+            && agent.can_pace_for_sleep()
+        {
+            break
+        }
+    }
+    if model.in_flight.is_some() || worker_dispatch_is_busy(agent.worker) {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "worker stayed busy after drain")
+    }
+    if !input_queue_is_empty(agent.pending_inputs) {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "pending_inputs not drained")
+    }
+    if agent.pending_session_lock_at.is_some() {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "pending_session_lock_at stuck")
+    }
+    if agent.next_restore_retry.is_some() {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "next_restore_retry stuck")
+    }
+    if !agent.can_pace_for_sleep() {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "cannot pace for sleep")
+    }
+    let expected = if agent.automatic && agent.focus_follows_mouse {
+        spaceman.duration_from_ms(ACTIVE_TIMER_TOLERANCE_MS)
+    } else {
+        std.time.nanos(APP_LOOP_IDLE_TIMER_TOLERANCE_NS)
+    }
+    if agent.timer_tolerance() != expected {
+        return AppLoopFuzz.record_failure(mut tape, 2_000, label, "unexpected timer tolerance")
+    }
+    AppLoopFuzz.all_debug_answered(mut tape, model, 2_000, label)
+}
+
+priv fn AppLoopFuzz.drain_exit(
+    mut tape: std.Tape,
+    mut agent: AppLoop,
+    mut model: AppLoopFuzz.Model,
+    initial_fails: u64,
+    label: str,
+) -> bool needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let remaining = initial_fails
+    for iter in 0u64..20u64 {
+        let is_restore = model.in_flight is .Some(.RestoreAll)
+            || model.in_flight is .Some(.UndoArrangement)
+        if is_restore && remaining > 0 {
+            remaining = remaining - 1
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .FailRestore)
+        } else if model.in_flight.is_some() {
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .Clean)
+        } else {
+            LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS + 1))
+        }
+        let .Some(outcome) = AppLoopFuzz.tick_and_check(
+            mut tape, mut agent, mut model, 500 + iter, label, .OnContinue,
+        ) else { return false }
+        if outcome is .Quit {
+            return AppLoopFuzz.all_debug_answered(mut tape, model, 500 + iter, label)
+        }
+    }
+    AppLoopFuzz.record_failure(mut tape, 599, label, "exit wedged")
+}
+
+priv fn AppLoopFuzz.run_liveness(
+    mut tape: std.Tape,
+) -> bool needs { LoopHost, LoopHost.TestControl, spaceman.InputPort, AppLoopInputPort.TestControl } {
+    let mode: AppLoopFuzz.OverlayMode = if tape.bool() { .Enabled } else { .Disabled }
+    let (agent, model) = AppLoopFuzz.boot(mode)
+    let steps = tape.uint_span(20, 40)
+    for step in 0u64..steps {
+        if model.in_flight.is_some() && tape.bool() {
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .Random)
+        }
+        let burst = tape.uint_span(0, 2)
+        for _ in 0u64..burst { AppLoopFuzz.apply_random_event(mut tape, mut model) }
+        AppLoopFuzz.advance_random(mut tape)
+        let .Some(outcome) = AppLoopFuzz.tick_and_check(
+            mut tape, mut agent, mut model, step, "liveness", .OnContinue,
+        ) else { return false }
+        if !(outcome is .Continue) {
+            return AppLoopFuzz.record_failure(mut tape, step, "liveness", "unexpected exit")
+        }
+    }
+    AppLoopFuzz.drain_to_quiescence(mut tape, mut agent, mut model, "liveness-drain")
+}
+
+priv fn AppLoopFuzz.run_shutdown_and_restart(
+    mut tape: std.Tape,
+) -> bool needs { LoopHost, LoopHost.TestControl, spaceman.InputPort, AppLoopInputPort.TestControl } {
+    let (agent, model) = AppLoopFuzz.boot(.Enabled)
+    let prefix = tape.uint_span(0, 16)
+    for step in 0u64..prefix {
+        if model.in_flight.is_some() && tape.bool() {
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .Random)
+        }
+        AppLoopFuzz.apply_random_event(mut tape, mut model)
+        AppLoopFuzz.advance_random(mut tape)
+        let .Some(outcome) = AppLoopFuzz.tick_and_check(
+            mut tape, mut agent, mut model, step, "prefix", .OnContinue,
+        ) else { return false }
+        if !(outcome is .Continue) { return AppLoopFuzz.record_failure(mut tape, step, "prefix", "early exit") }
+    }
+    match tape.pick(3) {
+        0 => {
+            let restores_before = model.restore_count
+            let was_busy = model.in_flight.is_some()
+            if tape.bool() { let _ = AppLoopFuzz.push_debug_control(mut model) }
+            let id = AppLoopFuzz.push_sync_control(mut model, .RestartKeepParked)
+            let tail_status = AppLoopFuzz.push_sync_control(mut model, .Status)
+            let tail_debug = AppLoopFuzz.push_debug_control(mut model)
+            let .Some(outcome) = AppLoopFuzz.tick_and_check(
+                mut tape, mut agent, mut model, 100, "keep-parked", .OnKeepParked,
+            ) else { return false }
+            match LoopHost.TestControl.control_response(id) {
+                .Some(.Ok(_)) => {
+                    if was_busy || !(outcome is .Quit) || model.restore_count != restores_before {
+                        return AppLoopFuzz.record_failure(mut tape, 100, "keep-parked", "bad accept")
+                    }
+                    if LoopHost.TestControl.control_response(tail_status).is_none()
+                        || LoopHost.TestControl.control_response(tail_debug).is_none()
+                    {
+                        return AppLoopFuzz.record_failure(mut tape, 100, "keep-parked", "trailing dropped")
+                    }
+                    AppLoopFuzz.all_debug_answered(mut tape, model, 100, "keep-parked")
+                }
+                .Some(.Err(_)) => {
+                    if !(outcome is .Continue) {
+                        return AppLoopFuzz.record_failure(mut tape, 100, "keep-parked", "refused yet exited")
+                    }
+                    AppLoopFuzz.drain_to_quiescence(mut tape, mut agent, mut model, "keep-parked-err")
+                }
+                .None => AppLoopFuzz.record_failure(mut tape, 100, "keep-parked", "missing response")
+            }
+        }
+        1 => {
+            let id = AppLoopFuzz.push_sync_control(mut model, .Quit)
+            let .Some(first) = AppLoopFuzz.tick_and_check(
+                mut tape, mut agent, mut model, 200, "quit", .OnContinue,
+            ) else { return false }
+            if !(LoopHost.TestControl.control_response(id) is .Some(.Ok(_))) {
+                return AppLoopFuzz.record_failure(mut tape, 200, "quit", "quit not queued")
+            }
+            if first is .Quit { return AppLoopFuzz.all_debug_answered(mut tape, model, 200, "quit") }
+            let plan = tape.pick(4)
+            if plan < 3 {
+                return AppLoopFuzz.drain_exit(mut tape, mut agent, mut model, plan, "quit-drain")
+            }
+            if tape.bool() && model.in_flight.is_some() {
+                AppLoopFuzz.complete_in_flight(mut tape, mut model, .FailRestore)
+                let .Some(mid) = AppLoopFuzz.tick_and_check(
+                    mut tape, mut agent, mut model, 201, "quit-stall", .OnContinue,
+                ) else { return false }
+                if mid is .Quit { return AppLoopFuzz.all_debug_answered(mut tape, model, 201, "quit") }
+            }
+            let wait = QUIT_RESTORE_DEADLINE_SECS + QUIT_IN_FLIGHT_GRACE_SECS + 1
+            LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(wait))
+            let .Some(done) = AppLoopFuzz.tick_and_check(
+                mut tape, mut agent, mut model, 202, "quit-expire", .OnContinue,
+            ) else { return false }
+            if !(done is .Quit) { return AppLoopFuzz.record_failure(mut tape, 202, "quit-expire", "wedged") }
+            AppLoopFuzz.all_debug_answered(mut tape, model, 202, "quit-expire")
+        }
+        _ => {
+            let was_busy = model.in_flight.is_some()
+            let id = AppLoopFuzz.push_sync_control(mut model, .Restart)
+            let .Some(first) = AppLoopFuzz.tick_and_check(
+                mut tape, mut agent, mut model, 300, "restart", .OnContinue,
+            ) else { return false }
+            if !(first is .Continue) { return AppLoopFuzz.record_failure(mut tape, 300, "restart", "early exit") }
+            match LoopHost.TestControl.control_response(id) {
+                .Some(.Err(_)) => {
+                    if !was_busy || agent.pending_restart.is_some() {
+                        return AppLoopFuzz.record_failure(mut tape, 300, "restart", "unexpected refusal")
+                    }
+                    return AppLoopFuzz.drain_to_quiescence(mut tape, mut agent, mut model, "restart-err")
+                }
+                .Some(.Ok(_)) => {
+                    if was_busy { return AppLoopFuzz.record_failure(mut tape, 300, "restart", "accepted busy") }
+                }
+                .None => return AppLoopFuzz.record_failure(mut tape, 300, "restart", "missing response")
+            }
+            let plan = tape.pick(3)
+            if plan == 0 {
+                let failure_count = tape.pick(3)
+                return AppLoopFuzz.drain_exit(mut tape, mut agent, mut model, failure_count, "restart-drain")
+            }
+            // Skip asserting `next_restore_retry` after a timed-out `ctl restart` started while
+            // paused (matches oracle `restart_deadline_keeps_paused_mode_when_started_paused`).
+            if plan == 1 && model.in_flight.is_some() {
+                AppLoopFuzz.complete_in_flight(mut tape, mut model, .FailRestore)
+                let .Some(mid) = AppLoopFuzz.tick_and_check(
+                    mut tape, mut agent, mut model, 301, "restart-fail", .OnContinue,
+                ) else { return false }
+                if !(mid is .Continue) { return AppLoopFuzz.record_failure(mut tape, 301, "restart-fail", "exit") }
+            }
+            LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS + 1))
+            let .Some(expired) = AppLoopFuzz.tick_and_check(
+                mut tape, mut agent, mut model, 302, "restart-expire", .OnContinue,
+            ) else { return false }
+            if !(expired is .Continue) || agent.pending_restart.is_some() || agent.exit_intent.is_some() {
+                return AppLoopFuzz.record_failure(mut tape, 302, "restart-expire", "pending_restart stuck")
+            }
+            if model.in_flight.is_some() {
+                let late: AppLoopFuzz.ReplyMode = if tape.bool() { .Clean } else { .FailRestore }
+                AppLoopFuzz.complete_in_flight(mut tape, mut model, late)
+                let .Some(after) = AppLoopFuzz.tick_and_check(
+                    mut tape, mut agent, mut model, 303, "restart-late", .OnContinue,
+                ) else { return false }
+                if !(after is .Continue) || agent.pending_restart.is_some() {
+                    return AppLoopFuzz.record_failure(mut tape, 303, "restart-late", "bad late restore")
+                }
+            }
+            AppLoopFuzz.all_debug_answered(mut tape, model, 304, "restart-expire")
+        }
+    }
+}
+
+priv fn AppLoopFuzz.run_overlay_and_lock(
+    mut tape: std.Tape,
+) -> bool needs { LoopHost, LoopHost.TestControl, spaceman.InputPort, AppLoopInputPort.TestControl } {
+    let (agent, model) = AppLoopFuzz.boot(.Enabled)
+    let delays: [u64; 6] = [0, 25, 60, 250, 1_000, 6_000]
+    let steps = tape.uint_span(20, 35)
+    for step in 0u64..steps {
+        match tape.pick(6) {
+            0 => AppLoopFuzz.set_overlay_hold(mut model, .On)
+            1 => AppLoopFuzz.set_overlay_hold(mut model, .Off)
+            2 => AppLoopFuzz.toggle_lock(mut tape, mut model)
+            3 => {
+                model.asleep = !model.asleep
+                let asleep = model.asleep
+                AppLoopFuzz.update_host { mut s => s.asleep = asleep }
+            }
+            4 => {
+                model.trusted = !model.trusted
+                LoopHost.TestControl.set_trusted(if model.trusted { .On } else { .Off })
+            }
+            _ => {
+                let action: Action = if tape.bool() {
+                    .Worker { action: .Retile }
+                } else {
+                    .Ui { action: .ToggleAutomatic }
+                }
+                LoopHost.TestControl.push_action(move action)
+            }
+        }
+        if model.in_flight.is_some() && tape.bool() {
+            AppLoopFuzz.complete_in_flight(mut tape, mut model, .Random)
+        }
+        let ms = delays[tape.pick(6)]
+        if ms > 0 { LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(ms)) }
+        let expected_id = "gen-${agent.window_overlay.generation}"
+        let .Some(outcome) = AppLoopFuzz.tick_and_check(
+            mut tape, mut agent, mut model, step, "overlay-lock", .OnContinue,
+        ) else { return false }
+        if !(outcome is .Continue) {
+            return AppLoopFuzz.record_failure(mut tape, step, "overlay-lock", "unexpected exit")
+        }
+        let news = LoopHost.TestControl.recorded_overlay_news()
+        while model.seen_overlay_news < news.len() {
+            if news[model.seen_overlay_news] is .Show { overlay } {
+                if !overlay.displays.is_empty() && overlay.displays[0].id != expected_id {
+                    return AppLoopFuzz.record_failure(mut tape, step, "overlay-lock", "stale overlay shown")
+                }
+            }
+            model.seen_overlay_news = model.seen_overlay_news + 1
+        }
+        let hold = agent.input.overlay_hold()
+        if !hold.is_armed() && !hold.is_shown()
+            && (agent.window_overlay.warm.is_some()
+                || agent.window_overlay.snapshot_pending
+                || input_queue_has_window_overlay_snapshot(agent.pending_inputs))
+        {
+            return AppLoopFuzz.record_failure(mut tape, step, "overlay-lock", "overlay latch retained")
+        }
+    }
+    AppLoopFuzz.drain_to_quiescence(mut tape, mut agent, mut model, "overlay-lock-drain")
+}
+
+priv fn AppLoopFuzz.liveness_trial(mut tape: std.Tape) -> bool {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } { AppLoopFuzz.run_liveness(mut tape) }
+}
+
+priv fn AppLoopFuzz.shutdown_trial(mut tape: std.Tape) -> bool {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        AppLoopFuzz.run_shutdown_and_restart(mut tape)
+    }
+}
+
+priv fn AppLoopFuzz.overlay_trial(mut tape: std.Tape) -> bool {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        AppLoopFuzz.run_overlay_and_lock(mut tape)
+    }
+}
+
+test "property: app_loop single-flight dispatch, control liveness, and quiescence" {
+    verify.property(verify.TrialOptions {
+        name: "AppLoop.dispatch_and_control_liveness"
+        seed: 0x50AC_A101u64
+        trials: 80u64
+        shrink_replays: 64u64
+    }) { tape => AppLoopFuzz.liveness_trial(mut tape) }
+}
+
+test "property: app_loop shutdown and restart never wedge" {
+    verify.property(verify.TrialOptions {
+        name: "AppLoop.shutdown_and_restart_never_wedge"
+        seed: 0x50AC_A102u64
+        trials: 80u64
+        shrink_replays: 64u64
+    }) { tape => AppLoopFuzz.shutdown_trial(mut tape) }
+}
+
+test "property: app_loop window overlay and session lock transitions" {
+    verify.property(verify.TrialOptions {
+        name: "AppLoop.overlay_and_lock_transitions"
+        seed: 0x50AC_A103u64
+        trials: 80u64
+        shrink_replays: 64u64
+    }) { tape => AppLoopFuzz.overlay_trial(mut tape) }
+}

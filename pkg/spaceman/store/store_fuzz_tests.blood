@@ -1,0 +1,814 @@
+/// Deterministic `pkg/verify` property fuzzers for `spaceman.store`: `parked-windows.json`
+/// encoding/decoding/salvage, `WindowMemory` / `WorkspaceState` / `JournalLine` / `command-tab`
+/// decoders and bounds, `WindowMemory` `std.Show` privacy, and `Fs`-backed salvage, journal
+/// tailing, and marker loading.
+namespace spaceman.store
+
+priv const STORE_FUZZ_CANARY_TITLE: str = "CANARY_STORE_SECRET_TITLE_73"
+priv const STORE_FUZZ_CANARY_DOCUMENT: str = "file:///CANARY_STORE_SECRET_DOCUMENT_73"
+
+@derive(Copy)
+priv struct StoreFuzz {
+}
+
+priv fn StoreFuzz.draw_i32(mut tape: std.Tape) -> i32 {
+    match tape.pick(7) {
+        0 => 0i32
+        1 => -1i32
+        2 => 1i32
+        3 => std.i32.MIN
+        4 => std.i32.MAX
+        5 => std.i32.MIN + 1
+        _ => tape.int_span(-100_000, 100_000).to_i32()
+    }
+}
+
+priv fn StoreFuzz.draw_u32(mut tape: std.Tape) -> u32 {
+    match tape.pick(6) {
+        0 => 0u32
+        1 => 1u32
+        2 => std.u32.MAX - 1
+        3 => std.u32.MAX
+        4 => tape.uint_span(0, 5).to_u32()
+        _ => tape.uint_span(0, 1_000_000).to_u32()
+    }
+}
+
+priv fn StoreFuzz.draw_u64(mut tape: std.Tape) -> u64 {
+    match tape.pick(7) {
+        0 => 0u64
+        1 => 1u64
+        2 => std.u32.MAX.to_u64()
+        3 => std.u32.MAX.to_u64() + 1
+        4 => std.u64.MAX - 1
+        5 => std.u64.MAX
+        _ => tape.uint_span(0, 1_000_000_000)
+    }
+}
+
+priv fn StoreFuzz.draw_window(mut tape: std.Tape) -> spaceman.PhysicalWindowId {
+    let app = spaceman.AppInstanceId.new(StoreFuzz.draw_i32(mut tape), StoreFuzz.draw_u64(mut tape))
+    spaceman.PhysicalWindowId.new(app, StoreFuzz.draw_u32(mut tape))
+}
+
+priv fn StoreFuzz.draw_rect(mut tape: std.Tape) -> spaceman.Rect {
+    spaceman.Rect.new(
+        StoreFuzz.draw_i32(mut tape),
+        StoreFuzz.draw_i32(mut tape),
+        StoreFuzz.draw_i32(mut tape),
+        StoreFuzz.draw_i32(mut tape),
+    )
+}
+
+priv fn StoreFuzz.draw_workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
+    if tape.bool() {
+        let number = tape.uint_span(1, 10).to_u8()
+        match try spaceman.WorkspaceId.new(number) {
+            .Ok(id) => id
+            .Err(_) => spaceman.WorkspaceId.one()
+        }
+    } else {
+        let letter = 'A' + tape.uint_span(0, 25).to_u8()
+        match try spaceman.WorkspaceId.named(letter) {
+            .Ok(id) => id
+            .Err(_) => spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn StoreFuzz.draw_bundle(mut tape: std.Tape) -> str {
+    match tape.pick(4) {
+        0 => "com.example.alpha"
+        1 => "com.example.beta"
+        2 => "com.example.gamma"
+        _ => "com.example.delta"
+    }
+}
+
+priv fn StoreFuzz.repeat_text(unit: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn StoreFuzz.nested_array(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth {
+        out.push("[")
+    }
+    for _ in 0..depth {
+        out.push("]")
+    }
+    out
+}
+
+priv fn StoreFuzz.to_byte_vec(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len())
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn StoreFuzz.mutate_bytes(mut tape: std.Tape, source: str) -> Vec<u8> {
+    let bytes = StoreFuzz.to_byte_vec(source)
+    match tape.pick(5) {
+        0 => {
+            if !bytes.is_empty() {
+                let keep = tape.uint_span(0, bytes.len() - 1)
+                bytes.truncate(keep)
+            }
+        }
+        1 => {
+            let flips = tape.uint_span(1, 4)
+            for _ in 0..flips {
+                if !bytes.is_empty() {
+                    let index = tape.uint_span(0, bytes.len() - 1)
+                    let mask = tape.uint_span(1, 255).to_u8()
+                    bytes[index] = bytes[index] ^ mask
+                }
+            }
+        }
+        2 => {
+            let bad: u8 = match tape.pick(4) {
+                0 => 0xFFu8
+                1 => 0xFEu8
+                2 => 0xC3u8
+                _ => 0x80u8
+            }
+            if bytes.is_empty() {
+                bytes.push(bad)
+            } else {
+                let index = tape.uint_span(0, bytes.len() - 1)
+                bytes[index] = bad
+            }
+        }
+        3 => {
+            bytes.push(' ')
+            bytes.push('[')
+            bytes.push(']')
+        }
+        _ => {
+            let extra = tape.uint_span(1, 8)
+            for _ in 0..extra {
+                bytes.push(tape.uint_span(0, 255).to_u8())
+            }
+        }
+    }
+    bytes
+}
+
+priv fn StoreFuzz.encode_pair(window: spaceman.PhysicalWindowId, rect: spaceman.Rect) -> str {
+    let writer = std.json.Writer.new()
+    writer.array { writer =>
+        window.write_json(mut writer)
+        rect.write_json(mut writer)
+    }
+    writer.finish()
+}
+
+priv fn StoreFuzz.draw_corrupt_parked_entry(mut tape: std.Tape) -> str {
+    match tape.pick(12) {
+        0 => "null"
+        1 => "true"
+        2 => "\"not an entry\""
+        3 => "{}"
+        4 => "[]"
+        5 => "[1]"
+        6 => "[1,2,3]"
+        7 => "[{\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":1},{\"x\":\"wide\"}]"
+        8 => "[{\"app\":{\"pid\":2147483648,\"launched_at\":0},\"window_id\":1},{\"x\":0,\"y\":0,\"width\":1,\"height\":1}]"
+        9 => "[{\"app\":{\"pid\":-2147483649,\"launched_at\":18446744073709551616},\"window_id\":4294967296},{\"x\":0,\"y\":0,\"width\":1,\"height\":1}]"
+        10 => "[{\"app\":{\"pid\":1,\"pid\":2,\"launched_at\":1},\"window_id\":1},{\"x\":0,\"y\":0,\"width\":1,\"height\":1}]"
+        _ => "[{\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":1},{\"x\":0,\"x\":1,\"y\":0,\"width\":1,\"height\":1}]"
+    }
+}
+
+priv fn StoreFuzz.check_parked_consistency(mut tape: std.Tape, bytes: [u8]) -> bool {
+    let decoded = try decode_parked(bytes)
+    let salvaged = salvage_parked(bytes)
+    match decoded {
+        .Ok(map) => {
+            let .Some(result) = salvaged else {
+                tape.show("failure", "decode_parked succeeded but salvage_parked returned None")
+                return false
+            }
+            if !result.quarantined_raw.is_empty() || result.kept != map {
+                tape.show("failure", "salvage_parked disagreed with strict decode_parked")
+                return false
+            }
+        }
+        .Err(_) => {
+            if salvaged is .Some(result) {
+                if result.quarantined_raw.is_empty() {
+                    tape.show("failure", "salvage_parked kept everything after decode_parked failed")
+                    return false
+                }
+                let reencoded = encode_parked(result.kept)
+                let .Ok(roundtripped) = try decode_parked(std.bytes.of_str(reencoded)) else {
+                    tape.show("failure", "salvaged kept map failed to decode")
+                    return false
+                }
+                if roundtripped != result.kept {
+                    tape.show("failure", "salvaged kept map failed to round-trip")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn StoreFuzz.build_mixed_parked(
+    mut tape: std.Tape,
+) -> (str, std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>, u64) {
+    let count = tape.uint_span(0, 10)
+    let expected = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    let seen_windows: Vec<spaceman.PhysicalWindowId> = []
+    let quarantined: u64 = 0
+    let text = "["
+    for i in 0..count {
+        if i > 0 {
+            text.push(",")
+        }
+        let kind = tape.pick(4)
+        if kind == 0 || (kind == 1 && seen_windows.is_empty()) {
+            let window = StoreFuzz.draw_window(mut tape)
+            let rect = StoreFuzz.draw_rect(mut tape)
+            text.push(StoreFuzz.encode_pair(window, rect))
+            if expected.contains(window) {
+                quarantined += 1
+            } else {
+                expected.insert(window, rect)
+                seen_windows.push(window)
+            }
+        } else if kind == 1 {
+            let pick_index = tape.uint_span(0, seen_windows.len() - 1)
+            let duplicate = seen_windows[pick_index]
+            let rect = StoreFuzz.draw_rect(mut tape)
+            text.push(StoreFuzz.encode_pair(duplicate, rect))
+            quarantined += 1
+        } else if kind == 2 {
+            text.push(StoreFuzz.draw_corrupt_parked_entry(mut tape))
+            quarantined += 1
+        } else {
+            let depth = tape.uint_span(120, 126)
+            text.push(StoreFuzz.nested_array(depth))
+            quarantined += 1
+        }
+    }
+    text.push("]")
+    (move text, move expected, quarantined)
+}
+
+priv fn StoreFuzz.parked_trial(mut tape: std.Tape) -> bool {
+    // 1. Valid BTreeMap round-trip across extreme integer values.
+    let map = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    let valid_count = tape.uint_span(0, 8)
+    for _ in 0..valid_count {
+        map.insert(StoreFuzz.draw_window(mut tape), StoreFuzz.draw_rect(mut tape))
+    }
+    let encoded = encode_parked(map)
+    let encoded_bytes = std.bytes.of_str(encoded)
+    let .Ok(roundtripped) = try decode_parked(encoded_bytes) else {
+        tape.show("failure", "valid parked map failed to decode")
+        return false
+    }
+    if roundtripped != map {
+        tape.show("failure", "valid parked map failed round-trip")
+        return false
+    }
+    if !StoreFuzz.check_parked_consistency(mut tape, encoded_bytes) {
+        return false
+    }
+
+    // 2. Mixed valid, duplicate, corrupt, and deep-but-valid JSON entries.
+    let (mixed, expected, expected_bad) = StoreFuzz.build_mixed_parked(mut tape)
+    let mixed_bytes = std.bytes.of_str(mixed)
+    let .Some(salvaged) = salvage_parked(mixed_bytes) else {
+        tape.show("failure", "mixed valid JSON array returned None from salvage_parked")
+        return false
+    }
+    if salvaged.kept != expected || salvaged.quarantined_raw.len() != expected_bad {
+        tape.show("expected_bad", expected_bad)
+        tape.show("actual_bad", salvaged.quarantined_raw.len())
+        return false
+    }
+    if !StoreFuzz.check_parked_consistency(mut tape, mixed_bytes) {
+        return false
+    }
+
+    // 3. Deep nesting straddling std.json.MAX_DEPTH (120..135).
+    let depth = tape.uint_span(120, 135)
+    let deep = StoreFuzz.nested_array(depth)
+    let sample = StoreFuzz.encode_pair(StoreFuzz.draw_window(mut tape), StoreFuzz.draw_rect(mut tape))
+    let wrapped = "[$sample,$deep]"
+    if !StoreFuzz.check_parked_consistency(mut tape, std.bytes.of_str(deep)) {
+        return false
+    }
+    if !StoreFuzz.check_parked_consistency(mut tape, std.bytes.of_str(wrapped)) {
+        return false
+    }
+
+    // 4. Truncated, bit-flipped, trailing-data, and invalid UTF-8 inputs.
+    let source = if tape.bool() { encoded.clone() } else { mixed.clone() }
+    let mutated = StoreFuzz.mutate_bytes(mut tape, source)
+    StoreFuzz.check_parked_consistency(mut tape, mutated.view_of())
+}
+
+priv fn StoreFuzz.check_window_memory_roundtrip(mut tape: std.Tape) -> bool {
+    let memory = spaceman.WindowMemory.default()
+    let app_count = tape.uint_span(0, 4)
+    for _ in 0..app_count {
+        let bundle = StoreFuzz.draw_bundle(mut tape)
+        let win_count = tape.uint_span(1, 3)
+        let windows: Vec<spaceman.RememberedWindow> = []
+        for _ in 0..win_count {
+            let floating = tape.bool()
+            let title: Option<str> = if tape.bool() {
+                .Some("$STORE_FUZZ_CANARY_TITLE \u{00E9}")
+            } else {
+                .None
+            }
+            let document: Option<str> = if tape.bool() {
+                .Some(STORE_FUZZ_CANARY_DOCUMENT)
+            } else {
+                .None
+            }
+            let entry = spaceman.RememberedWindow {
+                workspace: StoreFuzz.draw_workspace(mut tape)
+                frame: StoreFuzz.draw_rect(mut tape)
+                floating
+                document
+                title
+            }
+            let shown_entry = "$entry"
+            if shown_entry.contains(STORE_FUZZ_CANARY_TITLE)
+                || shown_entry.contains(STORE_FUZZ_CANARY_DOCUMENT)
+            {
+                tape.show("failure", "RememberedWindow Show leaked title or document")
+                return false
+            }
+            windows.push(move entry)
+        }
+        let _ = memory.record(bundle, move windows, StoreFuzz.draw_u64(mut tape))
+        if tape.bool() {
+            let _ = memory.mark_returning(bundle)
+        }
+    }
+    let shown = "$memory"
+    if shown.contains(STORE_FUZZ_CANARY_TITLE) || shown.contains(STORE_FUZZ_CANARY_DOCUMENT) {
+        tape.show("failure", "WindowMemory Show leaked title or document")
+        return false
+    }
+    let raw = memory.to_json_str()
+    if encode_window_memory(memory) != raw {
+        tape.show("failure", "encode_window_memory altered small payload")
+        return false
+    }
+    let .Ok(decoded) = try spaceman.WindowMemory.from_json_str(raw) else {
+        tape.show("failure", "WindowMemory failed to parse its own JSON")
+        return false
+    }
+    if (try decoded.validate()).is_err() || decoded != memory {
+        tape.show("failure", "WindowMemory round-trip mismatch")
+        return false
+    }
+
+    // Pruning with arbitrary byte limit >= len("{\"apps\":{}}").
+    let limit = tape.uint_span(11, raw.len() + 16)
+    let pruned = encode_window_memory_with_limit(memory, limit)
+    if pruned.len() > limit {
+        tape.show("failure", "encode_window_memory_with_limit exceeded limit")
+        return false
+    }
+    if limit >= raw.len() && pruned != raw {
+        tape.show("failure", "encode_window_memory_with_limit pruned within limit")
+        return false
+    }
+    let .Ok(pruned_memory) = try spaceman.WindowMemory.from_json_str(pruned) else {
+        tape.show("failure", "pruned WindowMemory failed to parse")
+        return false
+    }
+    if (try pruned_memory.validate()).is_err() {
+        tape.show("failure", "pruned WindowMemory failed validation")
+        return false
+    }
+
+    // Mutated WindowMemory JSON must never panic.
+    let mutated = std.text.from_utf8_lossy(StoreFuzz.mutate_bytes(mut tape, raw).view_of())
+    if (try spaceman.WindowMemory.from_json_str(mutated)) is .Ok(parsed) {
+        match try parsed.validate() {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+    true
+}
+
+priv fn StoreFuzz.check_window_memory_boundaries(mut tape: std.Tape) -> bool {
+    let base_window = "{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}}"
+    match tape.pick(6) {
+        0 => {
+            let over = tape.bool()
+            let count = if over { spaceman.MEMORY_MAX_APPS + 1 } else { spaceman.MEMORY_MAX_APPS }
+            let json = "{\"apps\":{"
+            for i in 0..count {
+                if i > 0 { json.push(",") }
+                json.push("\"com.example.a$i\":{\"updated_at\":$i,\"windows\":[$base_window]}")
+            }
+            json.push("}}")
+            let .Ok(parsed) = try spaceman.WindowMemory.from_json_str(json) else { return false }
+            (try parsed.validate()).is_ok() == !over
+        }
+        1 => {
+            let count: u64 = match tape.pick(3) {
+                0 => 0
+                1 => spaceman.MEMORY_MAX_WINDOWS_PER_APP
+                _ => spaceman.MEMORY_MAX_WINDOWS_PER_APP + 1
+            }
+            let json = "{\"apps\":{\"com.example.a\":{\"updated_at\":1,\"windows\":["
+            for i in 0..count {
+                if i > 0 { json.push(",") }
+                json.push(base_window)
+            }
+            json.push("]}}}")
+            let .Ok(parsed) = try spaceman.WindowMemory.from_json_str(json) else { return false }
+            let expect_ok = count >= 1 && count <= spaceman.MEMORY_MAX_WINDOWS_PER_APP
+            (try parsed.validate()).is_ok() == expect_ok
+        }
+        2 => {
+            let over = tape.bool()
+            let unit = if tape.bool() { "t" } else { "\u{00E9}" }
+            let len = if over { spaceman.MEMORY_MAX_TITLE_LEN + 1 } else { spaceman.MEMORY_MAX_TITLE_LEN }
+            let title = StoreFuzz.repeat_text(unit, len)
+            let json = "{\"apps\":{\"com.example.a\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1},\"title\":\"$title\"}]}}}"
+            let .Ok(parsed) = try spaceman.WindowMemory.from_json_str(json) else { return false }
+            (try parsed.validate()).is_ok() == !over
+        }
+        3 => {
+            let over = tape.bool()
+            let len = if over { spaceman.MEMORY_MAX_DOCUMENT_LEN + 1 } else { spaceman.MEMORY_MAX_DOCUMENT_LEN }
+            let document = StoreFuzz.repeat_text("d", len)
+            let json = "{\"apps\":{\"com.example.a\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1},\"document\":\"$document\"}]}}}"
+            let .Ok(parsed) = try spaceman.WindowMemory.from_json_str(json) else { return false }
+            (try parsed.validate()).is_ok() == !over
+        }
+        4 => {
+            let dup = match tape.pick(3) {
+                0 => "{\"apps\":{},\"apps\":{}}"
+                1 => "{\"apps\":{\"com.example.a\":{\"updated_at\":1,\"windows\":[$base_window]},\"com.example.a\":{\"updated_at\":2,\"windows\":[$base_window]}}}"
+                _ => "{\"apps\":{\"com.example.a\":{\"updated_at\":1,\"updated_at\":2,\"windows\":[$base_window]}}}"
+            }
+            (try spaceman.WindowMemory.from_json_str(dup)).is_err()
+        }
+        _ => {
+            let deep = StoreFuzz.nested_array(tape.uint_span(120, 135))
+            let payload = "{\"apps\":{},\"extra\":$deep}"
+            if (try spaceman.WindowMemory.from_json_str(payload)) is .Ok(parsed) {
+                match try parsed.validate() {
+                    .Ok(_) | .Err(_) => {}
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn StoreFuzz.check_workspace_state(mut tape: std.Tape) -> bool {
+    let state = spaceman.WorkspaceState.default()
+    if tape.bool() {
+        state.active.push((.Main, StoreFuzz.draw_workspace(mut tape)))
+    }
+    if tape.bool() {
+        state.previous.push((.Secondary, StoreFuzz.draw_workspace(mut tape)))
+    }
+    if tape.bool() {
+        state.fronts.push(("display-1", .Preferred("Example Display")))
+    }
+    let axis_count = tape.uint_span(0, 4)
+    for _ in 0..axis_count {
+        state.axes.push(if tape.bool() { .Horizontal } else { .Vertical })
+        state.fullscreen_layout.push(tape.bool())
+    }
+    if tape.bool() {
+        let window = StoreFuzz.draw_window(mut tape)
+        state.floating.push((window, StoreFuzz.draw_workspace(mut tape)))
+        if tape.bool() {
+            state.pinned.push(window)
+        }
+    }
+    let raw = state.to_json_str()
+    let .Ok(decoded) = try spaceman.WorkspaceState.from_json_str(raw) else {
+        tape.show("failure", "WorkspaceState failed to parse its own JSON")
+        return false
+    }
+    if (try decoded.validate()).is_err() || decoded != state {
+        tape.show("failure", "WorkspaceState round-trip mismatch")
+        return false
+    }
+    if (try spaceman.WorkspaceState.from_json_str("{\"active\":[],\"active\":[]}")).is_ok() {
+        tape.show("failure", "WorkspaceState accepted duplicate key")
+        return false
+    }
+    let deep = StoreFuzz.nested_array(tape.uint_span(120, 135))
+    let mutated = std.text.from_utf8_lossy(StoreFuzz.mutate_bytes(mut tape, raw).view_of())
+    for candidate in ["{\"extra\":$deep}", deep, mutated] {
+        if (try spaceman.WorkspaceState.from_json_str(candidate)) is .Ok(parsed) {
+            match try parsed.validate() {
+                .Ok(_) | .Err(_) => {}
+            }
+        }
+    }
+    true
+}
+
+priv fn StoreFuzz.draw_journal_line(mut tape: std.Tape) -> spaceman.JournalLine {
+    let t = StoreFuzz.draw_u64(mut tape)
+    let event: spaceman.JournalEvent = match tape.pick(6) {
+        0 => .MarkedWrong
+        1 => .Start {
+            version: "0.3.11"
+            pid: StoreFuzz.draw_u32(mut tape)
+            restored_state: tape.bool()
+            slots: StoreFuzz.draw_u64(mut tape)
+            parked: StoreFuzz.draw_u64(mut tape)
+            remembered_apps: StoreFuzz.draw_u64(mut tape)
+        }
+        2 => .Recall {
+            bundle_id: StoreFuzz.draw_bundle(mut tape)
+            window: StoreFuzz.draw_u32(mut tape)
+            workspace: StoreFuzz.draw_workspace(mut tape)
+            floating: tape.bool()
+        }
+        3 => .RecallExpired {
+            bundle_id: StoreFuzz.draw_bundle(mut tape)
+            unclaimed: StoreFuzz.draw_u64(mut tape)
+        }
+        4 => .Remembered {
+            bundle_id: StoreFuzz.draw_bundle(mut tape)
+            windows: StoreFuzz.draw_u64(mut tape)
+        }
+        _ => .Restore {
+            reason: "restart"
+            requested: StoreFuzz.draw_u64(mut tape)
+            failed: StoreFuzz.draw_u64(mut tape)
+        }
+    }
+    spaceman.JournalLine { t, event }
+}
+
+priv fn StoreFuzz.build_journal_bytes(
+    mut tape: std.Tape,
+) -> (Vec<u8>, Vec<spaceman.JournalLine>, u64, u64) {
+    let buffer = std.bytes.Bytes.new()
+    let expected: Vec<spaceman.JournalLine> = []
+    let skipped: u64 = 0
+    let count = tape.uint_span(0, 10)
+    for _ in 0..count {
+        match tape.pick(7) {
+            0 | 1 => {
+                let line = StoreFuzz.draw_journal_line(mut tape)
+                buffer.push_str(line.to_json_str())
+                if tape.bool() { buffer.push_str("\r") }
+                buffer.push_str("\n")
+                expected.push(move line)
+            }
+            2 => {
+                let blank = match tape.pick(3) {
+                    0 => "\n"
+                    1 => "   \t\r\n"
+                    _ => "\u{00A0}\n"
+                }
+                buffer.push_str(blank)
+            }
+            3 => {
+                buffer.push_bytes([0xFFu8, 0xFEu8, 0xC3u8, '\n'])
+                skipped += 1
+            }
+            4 => {
+                buffer.push_str("{\"t\":1,\"t\":2,\"kind\":\"marked_wrong\"}\n")
+                skipped += 1
+            }
+            5 => {
+                let huge = StoreFuzz.repeat_text("x", tape.uint_span(256, 1024))
+                buffer.push_str("{\"t\":1,\"kind\":\"$huge\n")
+                skipped += 1
+            }
+            _ => {
+                let deep = StoreFuzz.nested_array(tape.uint_span(120, 135))
+                buffer.push_str(deep)
+                buffer.push_str("\n")
+                skipped += 1
+            }
+        }
+    }
+    let consumed = buffer.len()
+    if tape.bool() {
+        buffer.push_str("{\"t\":9,\"kind\":\"marked_")
+    }
+    (std.bytes.Bytes.into_vec(move buffer), move expected, skipped, consumed)
+}
+
+priv fn StoreFuzz.decoders_trial(mut tape: std.Tape) -> bool {
+    if !StoreFuzz.check_window_memory_roundtrip(mut tape) {
+        return false
+    }
+    if !StoreFuzz.check_window_memory_boundaries(mut tape) {
+        tape.show("failure", "WindowMemory boundary check failed")
+        return false
+    }
+    if !StoreFuzz.check_workspace_state(mut tape) {
+        return false
+    }
+
+    let (raw, expected, expected_skipped, expected_consumed) = StoreFuzz.build_journal_bytes(mut tape)
+    let chunk = spaceman.JournalLine.parse_chunk(raw.view_of())
+    if chunk.lines != expected
+        || chunk.skipped != expected_skipped
+        || chunk.consumed != expected_consumed
+    {
+        tape.show("failure", "JournalLine.parse_chunk mismatch")
+        return false
+    }
+    let lossy = std.text.from_utf8_lossy(raw.view_of())
+    let _ = spaceman.JournalLine.parse_lines(lossy)
+
+    // Pure command-tab marker cursor checks.
+    let agent_pid = StoreFuzz.draw_u32(mut tape)
+    let watchdog_pid = StoreFuzz.draw_u32(mut tape)
+    let marker_json = "{\"agent_pid\":$agent_pid,\"watchdog_pid\":$watchdog_pid}"
+    let marker_bytes = std.bytes.of_str(marker_json)
+    let cursor = std.json.Cursor.new(marker_bytes)
+    if !has_unique_object_keys(cursor)
+        || decode_command_tab_pid(cursor, "agent_pid") != .Some(agent_pid)
+        || decode_command_tab_pid(cursor, "watchdog_pid") != .Some(watchdog_pid)
+    {
+        tape.show("failure", "command-tab cursor helper rejected valid marker")
+        return false
+    }
+    let dup_bytes = b"{\"agent_pid\":1,\"agent_pid\":2,\"watchdog_pid\":3}"
+    if has_unique_object_keys(std.json.Cursor.new(dup_bytes)) {
+        tape.show("failure", "has_unique_object_keys accepted duplicate key")
+        return false
+    }
+    true
+}
+
+priv fn StoreFuzz.run_fs_trial(
+    mut tape: std.Tape,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.Log } {
+    let .Ok(tmp) = try std.r#test.TempDir.with_prefix("spaceman-store-fuzz") else {
+        return false
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+
+    // 1. Fs-backed parked salvage and quarantine (including depth 120..130 and corrupt bytes).
+    let parked_path = std.path.join(dir, PARKED_WINDOWS_FILE)
+    let (mixed, _, _) = StoreFuzz.build_mixed_parked(mut tape)
+    let payload: Vec<u8> = match tape.pick(3) {
+        0 => StoreFuzz.to_byte_vec(mixed)
+        1 => {
+            let valid = StoreFuzz.encode_pair(
+                StoreFuzz.draw_window(mut tape),
+                StoreFuzz.draw_rect(mut tape),
+            )
+            let deep = StoreFuzz.nested_array(tape.uint_span(120, 130))
+            StoreFuzz.to_byte_vec("[$valid,$deep]")
+        }
+        _ => StoreFuzz.mutate_bytes(mut tape, mixed)
+    }
+    if (try std.sys.Fs.write(parked_path, payload)).is_err() {
+        return false
+    }
+    let expected_salvage = salvage_parked(payload.view_of())
+    let loaded = try load_parked_at(parked_path)
+    let quarantine_path = std.path.join(dir, "parked-windows.corrupt.json")
+    match expected_salvage {
+        .None => {
+            if loaded.is_ok() {
+                tape.show("failure", "load_parked_at accepted unrecoverable bytes")
+                return false
+            }
+            let .Ok(after_bytes) = try std.sys.Fs.read(parked_path) else { return false }
+            if after_bytes != payload {
+                tape.show("failure", "load_parked_at modified unrecoverable file")
+                return false
+            }
+        }
+        .Some(salvaged) => {
+            let .Ok(loaded_map) = loaded else {
+                tape.show("failure", "load_parked_at failed on salvageable array")
+                return false
+            }
+            if loaded_map != salvaged.kept {
+                tape.show("failure", "load_parked_at disagreed with salvage_parked")
+                return false
+            }
+            if !salvaged.quarantined_raw.is_empty() {
+                let .Ok(meta) = try stat_follow(quarantine_path) else {
+                    tape.show("failure", "missing quarantine file after salvage")
+                    return false
+                }
+                if (meta.mode & 0o777u16) != 0o600u16 {
+                    tape.show("failure", "quarantine file is not mode 0600")
+                    return false
+                }
+                let .Ok(reloaded) = try load_parked_at(parked_path) else {
+                    tape.show("failure", "reloading rewritten parked file failed")
+                    return false
+                }
+                if reloaded != salvaged.kept {
+                    tape.show("failure", "reloaded parked file disagreed with kept map")
+                    return false
+                }
+            }
+        }
+    }
+
+    // 2. Fs-backed journal read and incremental tailing.
+    let journal_path = std.path.join(dir, "journal.jsonl")
+    let (journal_raw, expected_lines, expected_skipped, expected_consumed) =
+        StoreFuzz.build_journal_bytes(mut tape)
+    let has_trailing = journal_raw.len() > expected_consumed
+    if (try std.sys.Fs.write(journal_path, journal_raw)).is_err() {
+        return false
+    }
+    let .Ok(tail) = try read_journal_from(journal_path, 0u64) else { return false }
+    if tail.lines != expected_lines
+        || tail.skipped != expected_skipped
+        || tail.offset != expected_consumed
+    {
+        tape.show("failure", "read_journal_from mismatch")
+        return false
+    }
+    let .Ok(again) = try read_journal_from(journal_path, tail.offset) else { return false }
+    if !again.lines.is_empty() || again.skipped != 0 || again.offset != tail.offset {
+        tape.show("failure", "read_journal_from consumed incomplete tail")
+        return false
+    }
+    let .Ok(full) = try read_journal([journal_path]) else { return false }
+    let full_skipped = if has_trailing { expected_skipped + 1 } else { expected_skipped }
+    if full.lines != expected_lines || full.skipped != full_skipped {
+        tape.show("failure", "read_journal mismatch")
+        return false
+    }
+
+    // 3. Fs-backed command-tab.json marker decoding.
+    let marker_path = std.path.join(dir, COMMAND_TAB_MARKER_FILE)
+    let agent_pid = StoreFuzz.draw_u32(mut tape)
+    let watchdog_pid = StoreFuzz.draw_u32(mut tape)
+    let (marker_bytes, expected_marker): (Vec<u8>, Option<spaceman.CommandTabMarker>) =
+        match tape.pick(6) {
+            0 => (
+                StoreFuzz.to_byte_vec("{\"agent_pid\":$agent_pid,\"watchdog_pid\":$watchdog_pid}"),
+                .Some(spaceman.CommandTabMarker { agent_pid, watchdog_pid }),
+            )
+            1 => (StoreFuzz.to_byte_vec("{\"agent_pid\":-1,\"watchdog_pid\":1}"), .None)
+            2 => (StoreFuzz.to_byte_vec("{\"agent_pid\":4294967296,\"watchdog_pid\":1}"), .None)
+            3 => (StoreFuzz.to_byte_vec("{\"agent_pid\":1,\"agent_pid\":1,\"watchdog_pid\":2}"), .None)
+            4 => (StoreFuzz.to_byte_vec("{\"agent_pid\":1,\"watchdog_pid\":2} {}"), .None)
+            _ => ([0xFFu8, 0xFEu8, '{'], .None)
+        }
+    if (try std.sys.Fs.write(marker_path, marker_bytes)).is_err() {
+        return false
+    }
+    if read_command_tab_marker_at(marker_path) != expected_marker {
+        tape.show("failure", "read_command_tab_marker_at mismatch")
+        return false
+    }
+    let deep = StoreFuzz.nested_array(tape.uint_span(120, 135))
+    if (try std.sys.write_text(marker_path, "{\"agent_pid\":1,\"watchdog_pid\":2,\"x\":$deep}")).is_ok() {
+        let _ = read_command_tab_marker_at(marker_path)
+    }
+    true
+}
+
+test "property: store parked-windows decode and salvage" {
+    verify.property(verify.TrialOptions {
+        name: "Store.parked_decode_and_salvage"
+        seed: 0x50AC_5101u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => StoreFuzz.parked_trial(mut tape) }
+}
+
+test "property: store state, window memory, journal, and marker decoders" {
+    verify.property(verify.TrialOptions {
+        name: "Store.state_memory_journal_and_marker_decoders"
+        seed: 0x50AC_5102u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => StoreFuzz.decoders_trial(mut tape) }
+}
+
+test "property: store filesystem salvage, journal tail, and command-tab marker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.Log.Null } {
+        verify.property(verify.TrialOptions {
+            name: "Store.fs_salvage_journal_and_marker"
+            seed: 0x50AC_5103u64
+            trials: 40u64
+            shrink_replays: 64u64
+        }) { tape => StoreFuzz.run_fs_trial(mut tape) }
+    }
+}

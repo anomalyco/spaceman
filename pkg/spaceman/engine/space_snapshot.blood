@@ -1,0 +1,155 @@
+/// Settled tile bindings, layout tree, and focus snapshot for macOS Space departure and return.
+namespace spaceman
+
+/// An engine's settled tile bindings, layout tree and focus state when its
+/// macOS Space leaves the screen (#826).
+@derive(Eq, Show)
+pub struct Engine.SpaceSnapshot {
+    pub slots: Vec<(SlotId, PhysicalWindowId)>
+    pub layout: LayoutTree
+    pub insertion_focus: Option<SlotId>
+    pub focus_order: Vec<SlotId>
+}
+
+/// This snapshot with `kept` as its only tiles, dropping the others the
+/// way a closing tile leaves the layout: order and weights stay and, in
+/// Dwindle, auto-chosen splits re-orient to their new shape (#887).
+pub fn Engine.SpaceSnapshot.retain_windows(
+    move snapshot: Engine.SpaceSnapshot,
+    kept: std.BTreeSet<PhysicalWindowId>,
+    settings: Settings,
+) -> Option<Engine.SpaceSnapshot> {
+    let next = move snapshot
+    next.slots.retain { pair => kept.contains(pair.1) }
+    if next.slots.is_empty() {
+        return .None
+    }
+    let slots = [Slot.bound(pair.0, pair.1) for pair in next.slots]
+    let axis = next.layout.root_axis()
+    let _ = next.layout.sync_near(axis, slots, .None, settings.layout, settings.canvas())
+    if (try next.layout.validate(slots)).is_err() {
+        return .None
+    }
+    next.insertion_focus = match next.insertion_focus {
+        .Some(id) => if (slots.any { slot => slot.id == id }) { .Some(id) } else { .None }
+        .None => .None
+    }
+    next.focus_order.retain { id => slots.any { slot => slot.id == id } }
+    .Some(move next)
+}
+
+/// Snapshot the workspace's settled tile bindings, layout tree and focus
+/// order when every slot is cleanly bound (#826).
+pub fn Engine.space_snapshot(engine: Engine) -> Option<Engine.SpaceSnapshot> {
+    if engine.model.workspace.slots.is_empty()
+        || (try engine.layout.validate(engine.model.workspace.slots)).is_err()
+    {
+        return .None
+    }
+    let slots = Vec.with_capacity<(SlotId, PhysicalWindowId)>(engine.model.workspace.slots.len())
+    for slot in engine.model.workspace.slots {
+        let .Some(window) = slot.bound_window() else {
+            return .None
+        }
+        slots.push((slot.id, window))
+    }
+    .Some(Engine.SpaceSnapshot {
+        slots: move slots
+        layout: engine.layout.clone()
+        insertion_focus: engine.insertion_focus
+        focus_order: engine.focus_order.clone()
+    })
+}
+
+/// Commit a returning macOS Space's exact saved layout and slot bindings in
+/// place of re-inserting the same live windows as brand-new tiles (#826).
+pub fn Engine.accept_space_restore(
+    mut engine: Engine,
+    ticket: CycleTicket,
+    observation: NativeObservation,
+    settings: Settings,
+    move snapshot: Engine.SpaceSnapshot,
+) -> Reconciliation fails { StaleCycle } {
+    if engine.pending != .Some(ticket) || observation.cycle != ticket.cycle {
+        fail StaleCycle {
+            ticket
+            current_revision: engine.revision
+        }
+    }
+    engine.pending = .None
+    engine.evidence.non_tab_windows.clear()
+
+    let Engine.SpaceSnapshot {
+        slots: saved_slots,
+        layout: saved_layout,
+        insertion_focus: saved_focus,
+        focus_order: saved_order,
+    } = move snapshot
+
+    let restored_windows = std.BTreeSet.new<PhysicalWindowId>()
+    for pair in saved_slots {
+        let _ = restored_windows.insert(pair.1)
+    }
+    let decisions: Vec<Decision> = []
+    for existing in engine.model.workspace.slots {
+        let window = existing.identity_window()
+        if !restored_windows.contains(window) {
+            decisions.push(.WindowRemoved { slot: existing.id, window })
+        }
+    }
+    for app_observation in observation.applications {
+        if app_observation is .Terminated(app) {
+            decisions.push(.ApplicationTerminated(app))
+        }
+    }
+    for pair in saved_slots {
+        let (slot_id, window) = pair
+        let already_bound = engine.model.workspace.slots.any { existing =>
+            existing.bound_window() == .Some(window)
+        }
+        if !already_bound {
+            decisions.push(.WindowInserted { slot: slot_id, window })
+        }
+    }
+
+    let slots = [Slot.bound(pair.0, pair.1) for pair in saved_slots]
+    let min_next: u64 = 1
+    for slot in slots {
+        min_next = std.num.max(min_next, std.u64.saturating_add(slot.id.raw, 1))
+    }
+    let next_slot_id = std.num.max(engine.model.next_slot_id, min_next)
+    let continuity = std.BTreeMap.new<AppInstanceId, AppContinuity>()
+    for app_observation in observation.applications {
+        if app_observation is .Complete { app, focused, .. } {
+            if focused is .Some(focused_window) {
+                if (slots.any { slot => slot.belongs_to(app.id) }) {
+                    continuity.insert(
+                        app.id,
+                        AppContinuity { previous_focused: .Some(focused_window) },
+                    )
+                }
+            }
+        }
+    }
+
+    engine.model = Model {
+        workspace: Workspace { slots: move slots }
+        continuity: move continuity
+        next_slot_id
+    }
+    engine.layout = move saved_layout
+    engine.fit = .None
+    engine.insertion_focus = engine_filter_focus(saved_focus, engine.model)
+    engine.focus_order = move saved_order
+    engine_prune_focus_order(mut engine)
+
+    let placements = engine_placements_for_display(engine, engine.model, settings)
+    let result = Reconciliation {
+        model: engine.model.clone()
+        placements: move placements
+        decisions: move decisions
+    }
+    engine.evidence.previous_frames.clear()
+    engine.evidence.record(observation, result)
+    result
+}

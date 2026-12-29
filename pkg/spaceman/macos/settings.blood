@@ -1,0 +1,1029 @@
+/// Native Settings window data model, `SM_WIRE_SETTINGS` (kind 14) encoder, and
+/// `SM_EVENT_SETTINGS_ACTION` (kind 8) decoder.
+///
+/// Privacy invariant: `SettingsWindow.Rule` carries only user-authored `config.toml` `[[rules]]`
+/// matchers. Observed window titles, `AXDocument` values, and `window-memory.json` entries never
+/// enter any `SettingsWindow.*` payload.
+namespace spaceman.macos
+
+/// Maximum number of `[[rules]]` entries encoded in one `SM_WIRE_SETTINGS` snapshot.
+pub const SETTINGS_WINDOW_MAX_RULES: u64 = SM_SETTINGS_MAX_RULES
+
+/// Encodes a `spaceman.DeepLink.Pane` to its `SM_WIRE_SETTINGS` wire tag.
+/// Matched explicitly because `DeepLink.Pane` declaration order differs from the wire layout.
+priv fn settings_pane_to_wire(pane: spaceman.DeepLink.Pane) -> u8 {
+    match pane {
+        .General => SM_SETTINGS_PANE_GENERAL
+        .Layout => SM_SETTINGS_PANE_LAYOUT
+        .Workspaces => SM_SETTINGS_PANE_WORKSPACES
+        .Rules => SM_SETTINGS_PANE_RULES
+        .Shortcuts => SM_SETTINGS_PANE_SHORTCUTS
+        .Activity => SM_SETTINGS_PANE_ACTIVITY
+        .Labs => SM_SETTINGS_PANE_LABS
+    }
+}
+
+/// Decodes an `SM_WIRE_SETTINGS` / `SM_EVENT_SETTINGS_ACTION` pane tag into `DeepLink.Pane`.
+priv fn settings_pane_from_wire(raw: u8) -> Option<spaceman.DeepLink.Pane> {
+    if raw == SM_SETTINGS_PANE_GENERAL {
+        .Some(.General)
+    } else if raw == SM_SETTINGS_PANE_LAYOUT {
+        .Some(.Layout)
+    } else if raw == SM_SETTINGS_PANE_WORKSPACES {
+        .Some(.Workspaces)
+    } else if raw == SM_SETTINGS_PANE_RULES {
+        .Some(.Rules)
+    } else if raw == SM_SETTINGS_PANE_SHORTCUTS {
+        .Some(.Shortcuts)
+    } else if raw == SM_SETTINGS_PANE_ACTIVITY {
+        .Some(.Activity)
+    } else if raw == SM_SETTINGS_PANE_LABS {
+        .Some(.Labs)
+    } else {
+        .None
+    }
+}
+
+priv fn settings_shortcut_section_to_wire(section: spaceman.ShortcutCatalog.Section) -> u8 {
+    match section {
+        .SwitchAndMove => SM_SETTINGS_SHORTCUT_SEC_SWITCH
+        .TilingAndWindows => SM_SETTINGS_SHORTCUT_SEC_TILING
+    }
+}
+
+/// Requested color appearance for the Settings window (live uses `.System`; previews pin dark/light).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.Appearance {
+    System
+    Dark
+    Light
+}
+
+pub fn SettingsWindow.Appearance.to_wire(appearance: SettingsWindow.Appearance) -> u8 {
+    match appearance {
+        .System => SM_SETTINGS_APPEARANCE_SYSTEM
+        .Dark => SM_SETTINGS_APPEARANCE_DARK
+        .Light => SM_SETTINGS_APPEARANCE_LIGHT
+    }
+}
+
+/// Transient overlay drawn only during offscreen preview rendering (live always sends `.None`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.PreviewOverlay {
+    Search
+    Filter
+    Recording
+}
+
+pub fn SettingsWindow.PreviewOverlay.to_wire(overlay: SettingsWindow.PreviewOverlay) -> u8 {
+    match overlay {
+        .Search => SM_SETTINGS_PREVIEW_SEARCH
+        .Filter => SM_SETTINGS_PREVIEW_FILTER
+        .Recording => SM_SETTINGS_PREVIEW_RECORDING
+    }
+}
+
+/// Stamped or effective release channel shown in Settings (`None` when unstamped or disabled).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.UpdateChannel {
+    Beta
+    Stable
+    Dev
+}
+
+pub fn SettingsWindow.UpdateChannel.to_wire(channel: SettingsWindow.UpdateChannel) -> u8 {
+    match channel {
+        .Beta => SM_SETTINGS_CHANNEL_BETA
+        .Stable => SM_SETTINGS_CHANNEL_STABLE
+        .Dev => SM_SETTINGS_CHANNEL_DEV
+    }
+}
+
+/// Source category of the top-level diagnostic banner in Settings.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.BannerKind {
+    Config
+    Ui
+    Agent
+}
+
+pub fn SettingsWindow.BannerKind.to_wire(kind: SettingsWindow.BannerKind) -> u8 {
+    match kind {
+        .Config => SM_SETTINGS_ERR_CONFIG
+        .Ui => SM_SETTINGS_ERR_UI
+        .Agent => SM_SETTINGS_ERR_AGENT
+    }
+}
+
+/// Top-level diagnostic banner displayed in the Settings window.
+@derive(Eq, Show)
+pub struct SettingsWindow.Banner {
+    pub kind: SettingsWindow.BannerKind
+    pub message: str
+}
+
+priv fn settings_hud_mode_from_wire(raw: u8) -> Option<spaceman.HudMode> {
+    if raw == SM_SETTINGS_HUD_OFF {
+        .Some(.Off)
+    } else if raw == SM_SETTINGS_HUD_ICONS {
+        .Some(.Icons)
+    } else if raw == SM_SETTINGS_HUD_LAYOUTS {
+        .Some(.Layouts)
+    } else {
+        .None
+    }
+}
+
+/// Trackpad workspace-swipe mode selector.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.SwipeMode {
+    Off
+    Three
+    Four
+}
+
+pub fn SettingsWindow.SwipeMode.to_wire(mode: SettingsWindow.SwipeMode) -> u8 {
+    match mode {
+        .Off => SM_SETTINGS_SWIPE_OFF
+        .Three => SM_SETTINGS_SWIPE_THREE
+        .Four => SM_SETTINGS_SWIPE_FOUR
+    }
+}
+
+pub fn SettingsWindow.SwipeMode.from_wire(raw: u8) -> Option<SettingsWindow.SwipeMode> {
+    if raw == SM_SETTINGS_SWIPE_OFF {
+        .Some(.Off)
+    } else if raw == SM_SETTINGS_SWIPE_THREE {
+        .Some(.Three)
+    } else if raw == SM_SETTINGS_SWIPE_FOUR {
+        .Some(.Four)
+    } else {
+        .None
+    }
+}
+
+priv fn settings_default_float_mode_from_wire(raw: u8) -> Option<spaceman.DefaultFloatMode> {
+    if raw == SM_SETTINGS_DEFAULT_FLOAT {
+        .Some(.Float)
+    } else if raw == SM_SETTINGS_DEFAULT_TILE {
+        .Some(.Tile)
+    } else if raw == SM_SETTINGS_DEFAULT_PIN {
+        .Some(.Pin)
+    } else {
+        .None
+    }
+}
+
+/// Effective override state displayed for a built-in default-floating bundle.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.DefaultFloatState {
+    Float
+    Tile
+    Pin
+    Other
+}
+
+pub fn SettingsWindow.DefaultFloatState.to_wire(state: SettingsWindow.DefaultFloatState) -> u8 {
+    match state {
+        .Float => SM_SETTINGS_DEFAULT_FLOAT
+        .Tile => SM_SETTINGS_DEFAULT_TILE
+        .Pin => SM_SETTINGS_DEFAULT_PIN
+        .Other => SM_SETTINGS_DEFAULT_OTHER
+    }
+}
+
+/// Feedback state of the inline shortcut recorder.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.RecorderState {
+    Idle
+    Saved
+    Refused
+}
+
+pub fn SettingsWindow.RecorderState.to_wire(state: SettingsWindow.RecorderState) -> u8 {
+    match state {
+        .Idle => SM_SETTINGS_RECORDER_IDLE
+        .Saved => SM_SETTINGS_RECORDER_SAVED
+        .Refused => SM_SETTINGS_RECORDER_REFUSED
+    }
+}
+
+/// Visual tone for one row in Settings > Activity.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsWindow.ActivityTone {
+    Neutral
+    Ok
+    Warning
+}
+
+pub fn SettingsWindow.ActivityTone.to_wire(tone: SettingsWindow.ActivityTone) -> u8 {
+    match tone {
+        .Neutral => SM_SETTINGS_TONE_NEUTRAL
+        .Ok => SM_SETTINGS_TONE_OK
+        .Warning => SM_SETTINGS_TONE_WARNING
+    }
+}
+
+/// One display choice and section header in Settings > Workspaces.
+@derive(Eq, Show)
+pub struct SettingsWindow.Display {
+    pub selector: str
+    pub label: str
+    pub title: str
+    pub caption: str
+    pub is_builtin: bool = false
+    pub connected: bool = true
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// One workspace row in Settings > Workspaces.
+@derive(Eq, Show)
+pub struct SettingsWindow.Workspace {
+    pub workspace: spaceman.WorkspaceId
+    pub label: str
+    pub is_named: bool = false
+    pub is_active: bool = false
+    pub assigned_selector: str
+    pub default_selector: str
+    pub assigned_connected: bool = true
+    pub switch_hint: Option<str> = .None
+    pub launches: Vec<str> = []
+}
+
+/// One user-authored `[[rules]]` entry in `config.toml` order (never a live window title).
+@derive(Eq, Show)
+pub struct SettingsWindow.Rule {
+    pub index: u32
+    pub bundle_id: Option<str> = .None
+    pub exact_title: Option<str> = .None
+    pub title_contains: Option<str> = .None
+    pub action: spaceman.RuleAction
+    pub every_window: bool = false
+}
+
+/// One built-in default-floating app and its current override state.
+@derive(Eq, Show)
+pub struct SettingsWindow.DefaultFloat {
+    pub bundle_id: str
+    pub state: SettingsWindow.DefaultFloatState = .Float
+}
+
+/// One row in Settings > Shortcuts.
+@derive(Eq, Show)
+pub struct SettingsWindow.ShortcutRow {
+    pub section: spaceman.ShortcutCatalog.Section
+    pub recordable: bool = false
+    pub is_custom: bool = false
+    pub is_paused_secure: bool = false
+    pub command: str = ""
+    pub title: str
+    pub subtitle: Option<str> = .None
+    pub keycaps: Vec<str> = []
+}
+
+/// One experimental feature row in Settings > Labs.
+@derive(Eq, Show)
+pub struct SettingsWindow.Lab {
+    pub key: str
+    pub slug: str
+    pub group: str
+    pub title: str
+    pub subtitle: str
+    pub enabled: bool = false
+    pub supported: bool = true
+}
+
+/// One formatted recent-event row in Settings > Activity.
+@derive(Eq, Show)
+pub struct SettingsWindow.ActivityEntry {
+    pub tone: SettingsWindow.ActivityTone = .Neutral
+    pub title: str
+    pub detail: str
+    pub age: str
+}
+
+/// 24-hour journal summary shown in Settings > Activity (omitted on the wire when unloaded).
+@derive(Eq, Show)
+pub struct SettingsWindow.Activity {
+    pub read_error: Option<str> = .None
+    pub total_events: u64 = 0
+    pub starts: u64 = 0
+    pub restores: u64 = 0
+    pub restore_failures: u64 = 0
+    pub recalled: u64 = 0
+    pub wrong_placements: u64 = 0
+    pub anomaly_count: u64 = 0
+    pub open_anomalies: u64 = 0
+    pub top_anomaly_label: Option<str> = .None
+    pub top_anomaly_count: u64 = 0
+    pub last_snapshot_age: Option<str> = .None
+    /// Optional fixed RSS byte count for offscreen previews; `.None` encodes `0` (read live).
+    pub preview_rss_bytes: Option<u64> = .None
+    /// Optional fixed open-fd count for offscreen previews; `.None` encodes `0` (read live).
+    pub preview_fd_count: Option<u32> = .None
+    pub recent: Vec<SettingsWindow.ActivityEntry> = []
+}
+
+/// Full snapshot rendered by the native Settings window.
+@derive(Eq, Show)
+pub struct SettingsWindow.Snapshot {
+    pub appearance: SettingsWindow.Appearance = .System
+    pub reduce_motion: bool = false
+    pub accessibility: bool = false
+    pub automatic: bool = false
+    pub has_builtin_display: bool = false
+    pub pause_on_builtin_display: bool = false
+    pub hud_enabled: bool = true
+    pub per_display_workspaces: bool = false
+    pub float_new_windows: bool = false
+    pub trackpad_swipe: bool = true
+    pub trackpad_swipe_suppress_scroll: bool = true
+    pub shortcuts_defaults: bool = true
+    pub has_custom_shortcuts: bool = false
+    pub previous_shortcuts_running: bool = false
+    pub option_click_keep_visible: bool = true
+    pub has_custom_workspace_order: bool = false
+    pub preview_overlay: Option<SettingsWindow.PreviewOverlay> = .None
+    pub version: str = ""
+    pub config_path: str = ""
+    pub config_display_path: str = ""
+    pub journal_display_path: str = ""
+    pub permission_list_name: str = "Accessibility"
+    pub banner: Option<SettingsWindow.Banner> = .None
+    pub login_status: spaceman.runtime.UiLaunchAtLogin = .Off
+    pub hud_style: spaceman.HudStyle = .Icons
+    pub hud_position: spaceman.HudPosition = .Bottom
+    pub menu_bar_icon: spaceman.MenuBarIcon = .Full
+    pub mouse_follows_focus: spaceman.MouseFollowsFocus = .Off
+    pub layout_mode: spaceman.LayoutMode = .Dwindle
+    pub swipe_fingers: spaceman.Fingers = .Three
+    pub swipe_threshold: spaceman.Swipe.Threshold
+    pub update_status: spaceman.runtime.UiUpdateStatus = .Unavailable
+    pub update_channel: Option<SettingsWindow.UpdateChannel> = .None
+    pub update_detail: Option<str> = .None
+    pub spacing: spaceman.Spacing = spaceman.Spacing {}
+    pub rules_revision: u64 = 0
+    pub shortcut_modifier: str = "alt"
+    pub running_modifier: Option<str> = .None
+    pub secure_input_label: Option<str> = .None
+    pub secure_input_pauses: bool = false
+    pub recorder_state: SettingsWindow.RecorderState = .Idle
+    pub recorder_seq: u32 = 0
+    pub recorder_command: Option<str> = .None
+    pub recorder_message: Option<str> = .None
+    pub active_workspaces: Vec<spaceman.WorkspaceId> = []
+    pub displays: Vec<SettingsWindow.Display> = []
+    pub workspaces: Vec<SettingsWindow.Workspace> = []
+    pub rules: Vec<SettingsWindow.Rule> = []
+    pub default_floats: Vec<SettingsWindow.DefaultFloat> = []
+    pub shortcuts: Vec<SettingsWindow.ShortcutRow> = []
+    pub labs: Vec<SettingsWindow.Lab> = []
+    pub activity: Option<SettingsWindow.Activity> = .None
+}
+
+/// Command sent from Blood to `Host.apply_settings` (or `PreviewScene.Settings`).
+@derive(Eq, Show)
+pub enum SettingsWindow.Command {
+    Open {
+        pane: Option<spaceman.DeepLink.Pane>
+        highlight: Option<str>
+        snapshot: SettingsWindow.Snapshot
+    }
+    Update {
+        snapshot: SettingsWindow.Snapshot
+    }
+    Close
+}
+
+/// User action emitted by the native Settings window (`SM_EVENT_SETTINGS_ACTION`).
+@derive(Eq, Show)
+pub enum SettingsWindow.Action {
+    Closed
+    SelectPane { pane: spaceman.DeepLink.Pane }
+    ToggleAutomatic
+    OpenAccessibility
+    ToggleLaunchAtLogin
+    OpenLoginItems
+    SetPauseOnBuiltin { state: spaceman.ToggleState }
+    SetHudMode { mode: spaceman.HudMode }
+    SetHudPosition { position: spaceman.HudPosition }
+    SetMenuBarIcon { icon: spaceman.MenuBarIcon }
+    SetMouseFollowsFocus { mode: spaceman.MouseFollowsFocus }
+    OpenConfig
+    RevealConfig
+    Quit
+    SetLayout { mode: spaceman.LayoutMode }
+    SetSpacing { spacing: spaceman.Spacing }
+    SetPerDisplayWorkspaces { state: spaceman.ToggleState }
+    SetWorkspaceMonitor { workspace: spaceman.WorkspaceId, selector: str }
+    ToggleWorkspaceLaunch { workspace: spaceman.WorkspaceId, bundle_id: Option<str> }
+    AddRule { bundle_id: str, title_contains: Option<str>, action: spaceman.RuleAction }
+    UpdateRule {
+        index: u32
+        revision: u64
+        title_filter: spaceman.TitleFilterUpdate
+        action: spaceman.RuleAction
+    }
+    RemoveRule { index: u32, revision: u64 }
+    SetDefaultFloat { bundle_id: str, mode: spaceman.DefaultFloatMode }
+    SetShortcutModifier { modifier: str }
+    ResetShortcuts
+    SetRecording { state: spaceman.ToggleState, command: str }
+    RecordShortcut {
+        command: str
+        key_code: u16
+        modifiers: spaceman.Modifiers
+        characters: str
+    }
+    UnbindShortcut { command: str }
+    SetSwipeMode { mode: SettingsWindow.SwipeMode }
+    SetSwipeThreshold { threshold: spaceman.Swipe.Threshold }
+    SetLab { key: str, state: spaceman.ToggleState }
+    SaveSnapshot
+    RevealJournal
+    RefreshActivity
+    DismissError
+    CheckForUpdates
+    InstallUpdate
+    DownloadUpdate
+}
+
+// ---------------------------------------------------------------------------
+// `SM_WIRE_SETTINGS` (kind 14) encoder
+// ---------------------------------------------------------------------------
+
+priv fn settings_write_update(
+    mut out: Vec<u8>,
+    status: spaceman.runtime.UiUpdateStatus,
+    channel: Option<SettingsWindow.UpdateChannel>,
+    detail: Option<str>,
+) {
+    let channel_wire = match channel {
+        .None => SM_SETTINGS_CHANNEL_NONE
+        .Some(value) => value.to_wire()
+    }
+    let (tag, version, wire_detail): (u8, Option<str>, Option<str>) = match status {
+        .Unavailable => (SM_SETTINGS_UPDATE_UNAVAILABLE, .None, .None)
+        .SourceBuild => (SM_SETTINGS_UPDATE_SOURCE_BUILD, .None, .None)
+        .Idle => (SM_SETTINGS_UPDATE_IDLE, .None, .None)
+        .Checking => (SM_SETTINGS_UPDATE_CHECKING, .None, .None)
+        .UpToDate => (SM_SETTINGS_UPDATE_UP_TO_DATE, .None, .None)
+        .Downloading => (SM_SETTINGS_UPDATE_DOWNLOADING, .None, .None)
+        .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), .None)
+        // In-app channel switching is deferred while builds are pinned to SpacemanReleaseChannel.
+        .Switch => (SM_SETTINGS_UPDATE_UNAVAILABLE, .None, .None)
+        .Download { version } => (SM_SETTINGS_UPDATE_DOWNLOAD, .Some(version.clone()), .None)
+        .Installing => (SM_SETTINGS_UPDATE_INSTALLING, .None, .None)
+        .NeedsReopen { version } => (SM_SETTINGS_UPDATE_NEEDS_REOPEN, .Some(version.clone()), detail.clone())
+        .Failed => (SM_SETTINGS_UPDATE_FAILED, .None, detail.clone())
+    }
+    wire_write_u8(mut out, tag)
+    wire_write_u8(mut out, channel_wire)
+    wire_write_optional_str(mut out, version)
+    wire_write_optional_str(mut out, wire_detail)
+}
+
+priv fn settings_flags0(snapshot: SettingsWindow.Snapshot) -> u8 {
+    let flags: u8 = 0u8
+    if snapshot.reduce_motion { flags |= SM_SETTINGS_F0_REDUCE_MOTION }
+    if snapshot.accessibility { flags |= SM_SETTINGS_F0_ACCESSIBILITY }
+    if snapshot.automatic { flags |= SM_SETTINGS_F0_AUTOMATIC }
+    if snapshot.has_builtin_display { flags |= SM_SETTINGS_F0_HAS_BUILTIN }
+    if snapshot.pause_on_builtin_display { flags |= SM_SETTINGS_F0_PAUSE_ON_BUILTIN }
+    if snapshot.hud_enabled { flags |= SM_SETTINGS_F0_HUD_ENABLED }
+    if snapshot.per_display_workspaces { flags |= SM_SETTINGS_F0_PER_DISPLAY_WS }
+    if snapshot.float_new_windows { flags |= SM_SETTINGS_F0_FLOAT_NEW_WINDOWS }
+    flags
+}
+
+priv fn settings_flags1(snapshot: SettingsWindow.Snapshot) -> u8 {
+    let flags: u8 = 0u8
+    if snapshot.trackpad_swipe { flags |= SM_SETTINGS_F1_TRACKPAD_SWIPE }
+    if snapshot.trackpad_swipe_suppress_scroll { flags |= SM_SETTINGS_F1_SUPPRESS_SCROLL }
+    if snapshot.shortcuts_defaults { flags |= SM_SETTINGS_F1_SHORTCUT_DEFAULTS }
+    if snapshot.has_custom_shortcuts { flags |= SM_SETTINGS_F1_CUSTOM_SHORTCUTS }
+    if snapshot.previous_shortcuts_running { flags |= SM_SETTINGS_F1_PREV_SHORTCUTS }
+    if snapshot.option_click_keep_visible { flags |= SM_SETTINGS_F1_OPTION_CLICK_KEEP }
+    if snapshot.has_custom_workspace_order { flags |= SM_SETTINGS_F1_CUSTOM_WS_ORDER }
+    if snapshot.activity.is_some() { flags |= SM_SETTINGS_F1_ACTIVITY_LOADED }
+    flags
+}
+
+priv fn settings_write_rule_action(mut out: Vec<u8>, action: spaceman.RuleAction) {
+    match action {
+        .Route { workspace } => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_ROUTE)
+            wire_write_workspace(mut out, workspace)
+        }
+        .Float => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_FLOAT)
+            wire_write_u8(mut out, 0u8)
+        }
+        .Pin => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_PIN)
+            wire_write_u8(mut out, 0u8)
+        }
+        .Tile => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_TILE)
+            wire_write_u8(mut out, 0u8)
+        }
+        .Ignore => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_IGNORE)
+            wire_write_u8(mut out, 0u8)
+        }
+    }
+}
+
+priv fn settings_write_activity(mut out: Vec<u8>, activity: SettingsWindow.Activity) {
+    wire_write_optional_str(mut out, activity.read_error)
+    wire_write_u64(mut out, activity.total_events)
+    wire_write_u64(mut out, activity.starts)
+    wire_write_u64(mut out, activity.restores)
+    wire_write_u64(mut out, activity.restore_failures)
+    wire_write_u64(mut out, activity.recalled)
+    wire_write_u64(mut out, activity.wrong_placements)
+    wire_write_u64(mut out, activity.anomaly_count)
+    wire_write_u64(mut out, activity.open_anomalies)
+    wire_write_optional_str(mut out, activity.top_anomaly_label)
+    wire_write_u64(mut out, activity.top_anomaly_count)
+    wire_write_optional_str(mut out, activity.last_snapshot_age)
+    wire_write_u64(mut out, activity.preview_rss_bytes ?? 0u64)
+    wire_write_u32(mut out, activity.preview_fd_count ?? 0u32)
+    let recent_n = std.num.min(activity.recent.len(), SM_SETTINGS_MAX_ACTIVITY)
+    wire_write_u16(mut out, recent_n.to_u16())
+    for i in 0..recent_n {
+        let entry = activity.recent[i]
+        wire_write_u8(mut out, entry.tone.to_wire())
+        wire_write_str(mut out, entry.title)
+        wire_write_str(mut out, entry.detail)
+        wire_write_str(mut out, entry.age)
+    }
+}
+
+priv fn settings_write_snapshot(
+    mut out: Vec<u8>,
+    op: u8,
+    pane: Option<spaceman.DeepLink.Pane>,
+    highlight: Option<str>,
+    snapshot: SettingsWindow.Snapshot,
+) {
+    wire_write_u8(mut out, op)
+    let pane_raw: u8 = match pane {
+        .Some(value) => settings_pane_to_wire(value)
+        .None => SM_SETTINGS_PANE_KEEP
+    }
+    wire_write_u8(mut out, pane_raw)
+    wire_write_u8(mut out, snapshot.appearance.to_wire())
+    wire_write_u8(mut out, settings_flags0(snapshot))
+    wire_write_u8(mut out, settings_flags1(snapshot))
+    let overlay_raw: u8 = match snapshot.preview_overlay {
+        .Some(overlay) => overlay.to_wire()
+        .None => SM_SETTINGS_PREVIEW_NONE
+    }
+    wire_write_u8(mut out, overlay_raw)
+    wire_write_optional_str(mut out, highlight)
+    wire_write_str(mut out, snapshot.version)
+    wire_write_str(mut out, snapshot.config_path)
+    wire_write_str(mut out, snapshot.config_display_path)
+    wire_write_str(mut out, snapshot.journal_display_path)
+    wire_write_str(mut out, snapshot.permission_list_name)
+
+    match snapshot.banner {
+        .Some(banner) => {
+            wire_write_u8(mut out, banner.kind.to_wire())
+            wire_write_u8(mut out, 1u8)
+            wire_write_str(mut out, banner.message)
+        }
+        .None => {
+            wire_write_u8(mut out, SM_SETTINGS_ERR_NONE)
+            wire_write_optional_str(mut out, .None)
+        }
+    }
+
+    match snapshot.login_status {
+        .Off => {
+            wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .On => {
+            wire_write_u8(mut out, SM_LOGIN_ENABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .NeedsApproval => {
+            wire_write_u8(mut out, SM_LOGIN_REQUIRES_APPROVAL.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .Failed { message } => {
+            wire_write_u8(mut out, SM_SETTINGS_LOGIN_FAILED)
+            wire_write_u8(mut out, 1u8)
+            wire_write_str(mut out, message)
+        }
+    }
+
+    let hud_style: u8 = match snapshot.hud_style {
+        .Icons => SM_HUD_STYLE_ICONS
+        .Layouts => SM_HUD_STYLE_LAYOUTS
+    }
+    let hud_position: u8 = match snapshot.hud_position {
+        .Bottom => SM_HUD_POS_BOTTOM
+        .Top => SM_HUD_POS_TOP
+    }
+    let menu_bar_icon: u8 = match snapshot.menu_bar_icon {
+        .Full => SM_SETTINGS_MENU_FULL
+        .Compact => SM_SETTINGS_MENU_COMPACT
+        .Off => SM_SETTINGS_MENU_OFF
+    }
+    let mouse_follows: u8 = match snapshot.mouse_follows_focus {
+        .Off => SM_SETTINGS_MFF_OFF
+        .Display => SM_SETTINGS_MFF_DISPLAY
+        .Window => SM_SETTINGS_MFF_WINDOW
+    }
+    let layout_mode: u8 = match snapshot.layout_mode {
+        .Dwindle => SM_SETTINGS_LAYOUT_DWINDLE
+        .Columns => SM_SETTINGS_LAYOUT_COLUMNS
+    }
+    wire_write_u8(mut out, hud_style)
+    wire_write_u8(mut out, hud_position)
+    wire_write_u8(mut out, menu_bar_icon)
+    wire_write_u8(mut out, mouse_follows)
+    wire_write_u8(mut out, layout_mode)
+    wire_write_u8(mut out, snapshot.swipe_fingers.count())
+    wire_write_u8(mut out, snapshot.swipe_threshold.percent())
+    settings_write_update(mut out, snapshot.update_status, snapshot.update_channel, snapshot.update_detail)
+
+    wire_write_i32(mut out, snapshot.spacing.inner)
+    wire_write_i32(mut out, snapshot.spacing.top)
+    wire_write_i32(mut out, snapshot.spacing.bottom)
+    wire_write_i32(mut out, snapshot.spacing.left)
+    wire_write_i32(mut out, snapshot.spacing.right)
+    wire_write_i32(mut out, snapshot.spacing.single_window_max_width)
+    wire_write_i32(mut out, snapshot.spacing.single_window_max_height)
+
+    wire_write_u64(mut out, snapshot.rules_revision)
+    wire_write_str(mut out, snapshot.shortcut_modifier)
+    wire_write_optional_str(mut out, snapshot.running_modifier)
+    wire_write_optional_str(mut out, snapshot.secure_input_label)
+    wire_write_u8(mut out, if snapshot.secure_input_pauses { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, snapshot.recorder_state.to_wire())
+    wire_write_u32(mut out, snapshot.recorder_seq)
+    wire_write_optional_str(mut out, snapshot.recorder_command)
+    wire_write_optional_str(mut out, snapshot.recorder_message)
+
+    let active_n = std.num.min(snapshot.active_workspaces.len(), SM_SETTINGS_MAX_ACTIVE_WS)
+    wire_write_u16(mut out, active_n.to_u16())
+    for i in 0..active_n {
+        wire_write_workspace(mut out, snapshot.active_workspaces[i])
+    }
+
+    let display_n = std.num.min(snapshot.displays.len(), SM_SETTINGS_MAX_DISPLAYS)
+    wire_write_u16(mut out, display_n.to_u16())
+    for i in 0..display_n {
+        let display = snapshot.displays[i]
+        wire_write_str(mut out, display.selector)
+        wire_write_str(mut out, display.label)
+        wire_write_str(mut out, display.title)
+        wire_write_str(mut out, display.caption)
+        wire_write_u8(mut out, if display.is_builtin { 1u8 } else { 0u8 })
+        wire_write_u8(mut out, if display.connected { 1u8 } else { 0u8 })
+        wire_write_i32(mut out, display.width)
+        wire_write_i32(mut out, display.height)
+    }
+
+    let ws_n = std.num.min(snapshot.workspaces.len(), SM_SETTINGS_MAX_WORKSPACES)
+    wire_write_u16(mut out, ws_n.to_u16())
+    for i in 0..ws_n {
+        let ws = snapshot.workspaces[i]
+        wire_write_workspace(mut out, ws.workspace)
+        wire_write_str(mut out, ws.label)
+        wire_write_u8(mut out, if ws.is_named { 1u8 } else { 0u8 })
+        wire_write_u8(mut out, if ws.is_active { 1u8 } else { 0u8 })
+        wire_write_str(mut out, ws.assigned_selector)
+        wire_write_str(mut out, ws.default_selector)
+        wire_write_u8(mut out, if ws.assigned_connected { 1u8 } else { 0u8 })
+        wire_write_optional_str(mut out, ws.switch_hint)
+        let launch_n = std.num.min(ws.launches.len(), SM_SETTINGS_MAX_LAUNCHES)
+        wire_write_u16(mut out, launch_n.to_u16())
+        for j in 0..launch_n {
+            wire_write_str(mut out, ws.launches[j])
+        }
+    }
+
+    let rule_n = std.num.min(snapshot.rules.len(), SM_SETTINGS_MAX_RULES)
+    wire_write_u16(mut out, rule_n.to_u16())
+    for i in 0..rule_n {
+        let rule = snapshot.rules[i]
+        wire_write_u32(mut out, rule.index)
+        wire_write_optional_str(mut out, rule.bundle_id)
+        wire_write_optional_str(mut out, rule.exact_title)
+        wire_write_optional_str(mut out, rule.title_contains)
+        settings_write_rule_action(mut out, rule.action)
+        wire_write_u8(mut out, if rule.every_window { 1u8 } else { 0u8 })
+    }
+
+    let float_n = std.num.min(snapshot.default_floats.len(), SM_SETTINGS_MAX_DEFAULT_FLOATS)
+    wire_write_u16(mut out, float_n.to_u16())
+    for i in 0..float_n {
+        let entry = snapshot.default_floats[i]
+        wire_write_str(mut out, entry.bundle_id)
+        wire_write_u8(mut out, entry.state.to_wire())
+    }
+
+    let shortcut_n = std.num.min(snapshot.shortcuts.len(), SM_SETTINGS_MAX_SHORTCUTS)
+    wire_write_u16(mut out, shortcut_n.to_u16())
+    for i in 0..shortcut_n {
+        let row = snapshot.shortcuts[i]
+        wire_write_u8(mut out, settings_shortcut_section_to_wire(row.section))
+        wire_write_u8(mut out, if row.recordable { 1u8 } else { 0u8 })
+        wire_write_u8(mut out, if row.is_custom { 1u8 } else { 0u8 })
+        wire_write_u8(mut out, if row.is_paused_secure { 1u8 } else { 0u8 })
+        wire_write_str(mut out, row.command)
+        wire_write_str(mut out, row.title)
+        wire_write_optional_str(mut out, row.subtitle)
+        let cap_n = std.num.min(row.keycaps.len(), SM_SETTINGS_MAX_KEYCAPS)
+        wire_write_u8(mut out, cap_n.to_u8())
+        for j in 0..cap_n {
+            wire_write_str(mut out, row.keycaps[j])
+        }
+    }
+
+    let lab_n = std.num.min(snapshot.labs.len(), SM_SETTINGS_MAX_LABS)
+    wire_write_u16(mut out, lab_n.to_u16())
+    for i in 0..lab_n {
+        let lab = snapshot.labs[i]
+        wire_write_str(mut out, lab.key)
+        wire_write_str(mut out, lab.slug)
+        wire_write_str(mut out, lab.group)
+        wire_write_str(mut out, lab.title)
+        wire_write_str(mut out, lab.subtitle)
+        wire_write_u8(mut out, if lab.enabled { 1u8 } else { 0u8 })
+        wire_write_u8(mut out, if lab.supported { 1u8 } else { 0u8 })
+    }
+
+    if snapshot.activity is .Some(activity) {
+        settings_write_activity(mut out, activity)
+    }
+}
+
+/// Encodes a `SettingsWindow.Command` as `SM_WIRE_SETTINGS` (SMW1 v1, kind 14).
+priv fn settings_encode(command: SettingsWindow.Command) -> Vec<u8> {
+    match command {
+        .Close => {
+            let out = wire_begin(SM_WIRE_SETTINGS, 16u64)
+            wire_write_u8(mut out, SM_SETTINGS_OP_CLOSE)
+            out
+        }
+        .Open { pane, highlight, snapshot } => {
+            let out = wire_begin(SM_WIRE_SETTINGS, 1_024u64)
+            settings_write_snapshot(mut out, SM_SETTINGS_OP_OPEN, pane, highlight, snapshot)
+            out
+        }
+        .Update { snapshot } => {
+            let out = wire_begin(SM_WIRE_SETTINGS, 1_024u64)
+            settings_write_snapshot(mut out, SM_SETTINGS_OP_UPDATE, .None, .None, snapshot)
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SM_EVENT_SETTINGS_ACTION` (kind 8) decoder
+// ---------------------------------------------------------------------------
+
+priv fn settings_read_toggle(
+    payload: [u8],
+    mut cursor: WireCursor,
+) -> spaceman.ToggleState fails { Error } {
+    if wire_read_bool(payload, mut cursor)? { .On } else { .Off }
+}
+
+priv fn settings_decode_rule_action(
+    raw_action: u8,
+    ws_raw: u8,
+) -> spaceman.RuleAction fails { Error } {
+    if raw_action == SM_SETTINGS_RULE_ROUTE {
+        .Route { workspace: wire_decode_workspace(ws_raw)? }
+    } else if raw_action == SM_SETTINGS_RULE_FLOAT {
+        if ws_raw != 0u8 { fail Error.wire("non-zero workspace on float rule action") }
+        .Float
+    } else if raw_action == SM_SETTINGS_RULE_PIN {
+        if ws_raw != 0u8 { fail Error.wire("non-zero workspace on pin rule action") }
+        .Pin
+    } else if raw_action == SM_SETTINGS_RULE_TILE {
+        if ws_raw != 0u8 { fail Error.wire("non-zero workspace on tile rule action") }
+        .Tile
+    } else if raw_action == SM_SETTINGS_RULE_IGNORE {
+        if ws_raw != 0u8 { fail Error.wire("non-zero workspace on ignore rule action") }
+        .Ignore
+    } else {
+        fail Error.wire("unknown settings rule action $raw_action")
+    }
+}
+
+priv fn settings_decode_modifiers(raw: u8) -> spaceman.Modifiers fails { Error } {
+    if raw > SM_SETTINGS_MOD_ALL {
+        fail Error.wire("invalid settings modifier bitmask $raw")
+    }
+    spaceman.Modifiers {
+        control: (raw & SM_SETTINGS_MOD_CONTROL) != 0u8
+        option: (raw & SM_SETTINGS_MOD_OPTION) != 0u8
+        shift: (raw & SM_SETTINGS_MOD_SHIFT) != 0u8
+        command: (raw & SM_SETTINGS_MOD_COMMAND) != 0u8
+    }
+}
+
+/// Decodes one `SM_EVENT_SETTINGS_ACTION` payload (no SMW1 header, strictly `<= 4096` bytes).
+priv fn settings_decode_action(payload: [u8]) -> SettingsWindow.Action fails { Error } {
+    if payload.len() > SM_EVENT_MAX_PAYLOAD {
+        fail Error.wire("settings action payload exceeds 4096 bytes")
+    }
+    let cursor = wire_cursor_new()
+    let cmd = wire_read_u8(payload, mut cursor)?
+    let action: SettingsWindow.Action = if cmd == SM_SETTINGS_CMD_CLOSED {
+        .Closed
+    } else if cmd == SM_SETTINGS_CMD_SELECT_PANE {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let .Some(pane) = settings_pane_from_wire(raw) else {
+            fail Error.wire("unknown settings pane $raw")
+        }
+        .SelectPane { pane }
+    } else if cmd == SM_SETTINGS_CMD_TOGGLE_AUTOMATIC {
+        .ToggleAutomatic
+    } else if cmd == SM_SETTINGS_CMD_OPEN_ACCESSIBILITY {
+        .OpenAccessibility
+    } else if cmd == SM_SETTINGS_CMD_TOGGLE_LAUNCH_AT_LOGIN {
+        .ToggleLaunchAtLogin
+    } else if cmd == SM_SETTINGS_CMD_OPEN_LOGIN_ITEMS {
+        .OpenLoginItems
+    } else if cmd == SM_SETTINGS_CMD_SET_PAUSE_ON_BUILTIN {
+        .SetPauseOnBuiltin { state: settings_read_toggle(payload, mut cursor)? }
+    } else if cmd == SM_SETTINGS_CMD_SET_HUD_MODE {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let .Some(mode) = settings_hud_mode_from_wire(raw) else {
+            fail Error.wire("unknown settings HUD mode $raw")
+        }
+        .SetHudMode { mode }
+    } else if cmd == SM_SETTINGS_CMD_SET_HUD_POSITION {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let position: spaceman.HudPosition = if raw == SM_HUD_POS_BOTTOM {
+            .Bottom
+        } else if raw == SM_HUD_POS_TOP {
+            .Top
+        } else {
+            fail Error.wire("unknown settings HUD position $raw")
+        }
+        .SetHudPosition { position }
+    } else if cmd == SM_SETTINGS_CMD_SET_MENU_BAR_ICON {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let icon: spaceman.MenuBarIcon = if raw == SM_SETTINGS_MENU_FULL {
+            .Full
+        } else if raw == SM_SETTINGS_MENU_COMPACT {
+            .Compact
+        } else if raw == SM_SETTINGS_MENU_OFF {
+            .Off
+        } else {
+            fail Error.wire("unknown settings menu bar icon $raw")
+        }
+        .SetMenuBarIcon { icon }
+    } else if cmd == SM_SETTINGS_CMD_SET_MOUSE_FOLLOWS {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let mode: spaceman.MouseFollowsFocus = if raw == SM_SETTINGS_MFF_OFF {
+            .Off
+        } else if raw == SM_SETTINGS_MFF_DISPLAY {
+            .Display
+        } else if raw == SM_SETTINGS_MFF_WINDOW {
+            .Window
+        } else {
+            fail Error.wire("unknown settings mouse-follows-focus mode $raw")
+        }
+        .SetMouseFollowsFocus { mode }
+    } else if cmd == SM_SETTINGS_CMD_OPEN_CONFIG {
+        .OpenConfig
+    } else if cmd == SM_SETTINGS_CMD_REVEAL_CONFIG {
+        .RevealConfig
+    } else if cmd == SM_SETTINGS_CMD_QUIT {
+        .Quit
+    } else if cmd == SM_SETTINGS_CMD_SET_LAYOUT {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let mode: spaceman.LayoutMode = if raw == SM_SETTINGS_LAYOUT_DWINDLE {
+            .Dwindle
+        } else if raw == SM_SETTINGS_LAYOUT_COLUMNS {
+            .Columns
+        } else {
+            fail Error.wire("unknown settings layout mode $raw")
+        }
+        .SetLayout { mode }
+    } else if cmd == SM_SETTINGS_CMD_SET_SPACING {
+        let inner = wire_read_i32(payload, mut cursor)?
+        let top = wire_read_i32(payload, mut cursor)?
+        let bottom = wire_read_i32(payload, mut cursor)?
+        let left = wire_read_i32(payload, mut cursor)?
+        let right = wire_read_i32(payload, mut cursor)?
+        let single_window_max_width = wire_read_i32(payload, mut cursor)?
+        let single_window_max_height = wire_read_i32(payload, mut cursor)?
+        .SetSpacing {
+            spacing: spaceman.Spacing {
+                inner
+                top
+                bottom
+                left
+                right
+                single_window_max_width
+                single_window_max_height
+            }
+        }
+    } else if cmd == SM_SETTINGS_CMD_SET_PER_DISPLAY_WS {
+        .SetPerDisplayWorkspaces { state: settings_read_toggle(payload, mut cursor)? }
+    } else if cmd == SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR {
+        let workspace = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let selector = wire_read_str(payload, mut cursor)?
+        .SetWorkspaceMonitor { workspace, selector }
+    } else if cmd == SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH {
+        let workspace = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let bundle_id = wire_read_optional_str(payload, mut cursor)?
+        .ToggleWorkspaceLaunch { workspace, bundle_id }
+    } else if cmd == SM_SETTINGS_CMD_ADD_RULE {
+        let bundle_id = wire_read_str(payload, mut cursor)?
+        let title_contains = wire_read_optional_str(payload, mut cursor)?
+        let raw_action = wire_read_u8(payload, mut cursor)?
+        let ws_raw = wire_read_u8(payload, mut cursor)?
+        let rule_action = settings_decode_rule_action(raw_action, ws_raw)?
+        .AddRule { bundle_id, title_contains, action: rule_action }
+    } else if cmd == SM_SETTINGS_CMD_UPDATE_RULE {
+        let index = wire_read_u32(payload, mut cursor)?
+        let revision = wire_read_u64(payload, mut cursor)?
+        let title_contains = wire_read_optional_str(payload, mut cursor)?
+        let raw_action = wire_read_u8(payload, mut cursor)?
+        let ws_raw = wire_read_u8(payload, mut cursor)?
+        let keep_filter = wire_read_bool(payload, mut cursor)?
+        let rule_action = settings_decode_rule_action(raw_action, ws_raw)?
+        let title_filter: spaceman.TitleFilterUpdate = if keep_filter {
+            .Keep
+        } else {
+            .Set { value: title_contains }
+        }
+        .UpdateRule { index, revision, title_filter, action: rule_action }
+    } else if cmd == SM_SETTINGS_CMD_REMOVE_RULE {
+        let index = wire_read_u32(payload, mut cursor)?
+        let revision = wire_read_u64(payload, mut cursor)?
+        .RemoveRule { index, revision }
+    } else if cmd == SM_SETTINGS_CMD_SET_DEFAULT_FLOAT {
+        let bundle_id = wire_read_str(payload, mut cursor)?
+        let raw_mode = wire_read_u8(payload, mut cursor)?
+        let .Some(mode) = settings_default_float_mode_from_wire(raw_mode) else {
+            fail Error.wire("unknown default-float mode $raw_mode")
+        }
+        .SetDefaultFloat { bundle_id, mode }
+    } else if cmd == SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER {
+        .SetShortcutModifier { modifier: wire_read_str(payload, mut cursor)? }
+    } else if cmd == SM_SETTINGS_CMD_RESET_SHORTCUTS {
+        .ResetShortcuts
+    } else if cmd == SM_SETTINGS_CMD_SET_RECORDING {
+        let state = settings_read_toggle(payload, mut cursor)?
+        let command = wire_read_str(payload, mut cursor)?
+        .SetRecording { state, command }
+    } else if cmd == SM_SETTINGS_CMD_RECORD_SHORTCUT {
+        let command = wire_read_str(payload, mut cursor)?
+        let key_code = wire_read_u16(payload, mut cursor)?
+        let modifiers = settings_decode_modifiers(wire_read_u8(payload, mut cursor)?)?
+        let characters = wire_read_str(payload, mut cursor)?
+        .RecordShortcut { command, key_code, modifiers, characters }
+    } else if cmd == SM_SETTINGS_CMD_UNBIND_SHORTCUT {
+        .UnbindShortcut { command: wire_read_str(payload, mut cursor)? }
+    } else if cmd == SM_SETTINGS_CMD_SET_SWIPE_MODE {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let .Some(mode) = SettingsWindow.SwipeMode.from_wire(raw) else {
+            fail Error.wire("unknown settings swipe mode $raw")
+        }
+        .SetSwipeMode { mode }
+    } else if cmd == SM_SETTINGS_CMD_SET_SWIPE_THRESHOLD {
+        let percent = wire_read_u8(payload, mut cursor)?
+        let threshold = match try spaceman.Swipe.Threshold.check(percent.to_i64()) {
+            .Ok(value) => value
+            .Err(failure) => fail Error.wire(failure.to_str())
+        }
+        .SetSwipeThreshold { threshold }
+    } else if cmd == SM_SETTINGS_CMD_SET_LAB {
+        let key = wire_read_str(payload, mut cursor)?
+        let state = settings_read_toggle(payload, mut cursor)?
+        .SetLab { key, state }
+    } else if cmd == SM_SETTINGS_CMD_SAVE_SNAPSHOT {
+        .SaveSnapshot
+    } else if cmd == SM_SETTINGS_CMD_REVEAL_JOURNAL {
+        .RevealJournal
+    } else if cmd == SM_SETTINGS_CMD_REFRESH_ACTIVITY {
+        .RefreshActivity
+    } else if cmd == SM_SETTINGS_CMD_DISMISS_ERROR {
+        .DismissError
+    } else if cmd == SM_SETTINGS_CMD_CHECK_UPDATES {
+        .CheckForUpdates
+    } else if cmd == SM_SETTINGS_CMD_INSTALL_UPDATE {
+        .InstallUpdate
+    } else if cmd == SM_SETTINGS_CMD_DOWNLOAD_UPDATE {
+        .DownloadUpdate
+    } else {
+        fail Error.wire("unknown settings action command $cmd")
+    }
+    wire_expect_end(payload, cursor)?
+    action
+}

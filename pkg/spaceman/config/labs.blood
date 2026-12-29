@@ -1,0 +1,251 @@
+/// Sparse `[labs]` representation for strict TOML decoding, config round-tripping, and CLI edits.
+namespace spaceman.config
+
+priv const RETIRED_LAB_COUNT: u64 = 11
+priv const UNSET_RETIRED_LAB: Option<bool> = .None
+
+/// Sparse `[labs]` table preserving explicit active and retired keys while omitting unset fields
+/// when serialized.
+@derive(Copy)
+pub struct LabsDocument {
+    pub scratchpad: Option<bool> = .None
+    pub activity: Option<bool> = .None
+    pub focus_follows_mouse: Option<bool> = .None
+    pub window_overlay: Option<bool> = .None
+    pub command_tab: Option<bool> = .None
+    pub swipe_scrub: Option<bool> = .None
+    pub focus_border: Option<bool> = .None
+    pub dim_inactive_displays: Option<bool> = .None
+    /// Explicit values for `spaceman.RETIRED_LAB_KEYS`, indexed in the same order.
+    priv retired: [Option<bool>; 11] = [UNSET_RETIRED_LAB; 11]
+}
+
+pub fn LabsDocument.default() -> LabsDocument { LabsDocument {} }
+
+impl std.Default for LabsDocument {
+    fn default() -> LabsDocument { LabsDocument {} }
+}
+
+impl std.Eq for LabsDocument {
+    fn eq(a: LabsDocument, b: LabsDocument) -> bool {
+        for feature in spaceman.LAB_FEATURES {
+            if a.get(feature) != b.get(feature) {
+                return false
+            }
+        }
+        for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+            if a.retired[index] != b.retired[index] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for LabsDocument {
+    fn show(document: LabsDocument, mut out: str) {
+        out.push("LabsDocument { ")
+        let first = true
+        for feature in spaceman.LAB_FEATURES {
+            if !first { out.push(", ") }
+            first = false
+            out.push(feature.key())
+            out.push(": ")
+            std.Show.show(document.get(feature), mut out)
+        }
+        for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+            if !first { out.push(", ") }
+            first = false
+            out.push(spaceman.RETIRED_LAB_KEYS[index])
+            out.push(": ")
+            std.Show.show(document.retired[index], mut out)
+        }
+        out.push(" }")
+    }
+}
+
+/// Builds a `LabsDocument` with every active switch explicitly set from `config` and retired keys unset.
+pub fn LabsDocument.from_config(config: spaceman.LabsConfig) -> LabsDocument {
+    LabsDocument {
+        scratchpad: .Some(config.scratchpad)
+        activity: .Some(config.activity)
+        focus_follows_mouse: .Some(config.focus_follows_mouse)
+        window_overlay: .Some(config.window_overlay)
+        command_tab: .Some(config.command_tab)
+        swipe_scrub: .Some(config.swipe_scrub)
+        focus_border: .Some(config.focus_border)
+        dim_inactive_displays: .Some(config.dim_inactive_displays)
+    }
+}
+
+/// Projects active switches into `spaceman.LabsConfig`, dropping retired keys and defaulting unset
+/// switches to `false`.
+pub fn LabsDocument.to_config(document: LabsDocument) -> spaceman.LabsConfig {
+    spaceman.LabsConfig.from_fn { feature => document.is_enabled(feature) }
+}
+
+/// Whether every active and retired key is unset.
+pub fn LabsDocument.is_empty(document: LabsDocument) -> bool {
+    for feature in spaceman.LAB_FEATURES {
+        if document.get(feature).is_some() {
+            return false
+        }
+    }
+    for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+        if document.retired[index].is_some() {
+            return false
+        }
+    }
+    true
+}
+
+/// Only the active Lab switches set in the file, for `config show`.
+pub fn LabsDocument.active(document: LabsDocument) -> Option<LabsDocument> {
+    let active = LabsDocument {
+        scratchpad: document.scratchpad
+        activity: document.activity
+        focus_follows_mouse: document.focus_follows_mouse
+        window_overlay: document.window_overlay
+        command_tab: document.command_tab
+        swipe_scrub: document.swipe_scrub
+        focus_border: document.focus_border
+        dim_inactive_displays: document.dim_inactive_displays
+    }
+    if active.is_empty() { .None } else { .Some(active) }
+}
+
+/// Returns the explicit value stored for `feature`, or `.None` while unset.
+pub fn LabsDocument.get(document: LabsDocument, feature: spaceman.LabFeature) -> Option<bool> {
+    match feature {
+        .Scratchpad => document.scratchpad
+        .Activity => document.activity
+        .FocusFollowsMouse => document.focus_follows_mouse
+        .WindowOverlay => document.window_overlay
+        .CommandTab => document.command_tab
+        .SwipeScrub => document.swipe_scrub
+        .FocusBorder => document.focus_border
+        .DimInactiveDisplays => document.dim_inactive_displays
+    }
+}
+
+/// Sets or clears `feature` (`.None` removes the key).
+pub fn LabsDocument.set(
+    mut document: LabsDocument,
+    feature: spaceman.LabFeature,
+    value: Option<bool>,
+) {
+    match feature {
+        .Scratchpad => document.scratchpad = value
+        .Activity => document.activity = value
+        .FocusFollowsMouse => document.focus_follows_mouse = value
+        .WindowOverlay => document.window_overlay = value
+        .CommandTab => document.command_tab = value
+        .SwipeScrub => document.swipe_scrub = value
+        .FocusBorder => document.focus_border = value
+        .DimInactiveDisplays => document.dim_inactive_displays = value
+    }
+}
+
+/// The switch as the file asks for it: `false` while unset.
+pub fn LabsDocument.is_enabled(document: LabsDocument, feature: spaceman.LabFeature) -> bool {
+    document.get(feature) == .Some(true)
+}
+
+/// Whether the file sets `feature` at all.
+pub fn LabsDocument.is_set(document: LabsDocument, feature: spaceman.LabFeature) -> bool {
+    document.get(feature).is_some()
+}
+
+/// Returns the explicit value stored for a retired `[labs]` key, or `.None` when unset or unknown.
+pub fn LabsDocument.retired(document: LabsDocument, key: str) -> Option<bool> {
+    for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+        if spaceman.RETIRED_LAB_KEYS[index] == key && index < RETIRED_LAB_COUNT {
+            return document.retired[index]
+        }
+    }
+    .None
+}
+
+/// Sets or clears a retired `[labs]` key, returning `false` when `key` is not in
+/// `spaceman.RETIRED_LAB_KEYS`.
+pub fn LabsDocument.set_retired(
+    mut document: LabsDocument,
+    key: str,
+    value: Option<bool>,
+) -> bool {
+    for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+        if spaceman.RETIRED_LAB_KEYS[index] == key && index < RETIRED_LAB_COUNT {
+            document.retired[index] = value
+            return true
+        }
+    }
+    false
+}
+
+/// Strictly decodes a `[labs]` TOML table, accepting active and retired boolean keys and rejecting
+/// unknown keys or non-boolean values.
+pub fn LabsDocument.from_toml(value: toml.Value) -> LabsDocument fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `labs`: expected a table, got $kind" }
+    }
+    let document = LabsDocument {}
+    for entry in entries {
+        let key = entry.key
+        if spaceman.LabFeature.parse(key) is .Some(feature) {
+            let flag = decode_toml_bool(entry.value, "labs.$key")?
+            document.set(feature, .Some(flag))
+        } else if spaceman.LabFeature.is_retired(key) {
+            let flag = decode_toml_bool(entry.value, "labs.$key")?
+            if !document.set_retired(key, .Some(flag)) {
+                fail Error { kind: .Invalid, message: "unknown field `$key` in labs" }
+            }
+        } else {
+            fail Error { kind: .Invalid, message: "unknown field `$key` in labs" }
+        }
+    }
+    document
+}
+
+/// Parses a standalone `[labs]` TOML document body into `LabsDocument`.
+pub fn LabsDocument.parse(source: str) -> LabsDocument fails { Error } {
+    let value = parse_toml(source)?
+    LabsDocument.from_toml(value)?
+}
+
+priv fn push_lab_toml_line(mut out: str, key: str, value: Option<bool>) {
+    if value is .Some(flag) {
+        let rendered = if flag { "true" } else { "false" }
+        out.push("$key = $rendered\n")
+    }
+}
+
+/// Renders all explicitly set active and retired switches as TOML `key = bool` lines.
+pub fn LabsDocument.to_toml_str(document: LabsDocument) -> str {
+    let out = ""
+    for feature in spaceman.LAB_FEATURES {
+        push_lab_toml_line(mut out, feature.key(), document.get(feature))
+    }
+    for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+        push_lab_toml_line(mut out, spaceman.RETIRED_LAB_KEYS[index], document.retired[index])
+    }
+    out
+}
+
+priv fn write_lab_json_field(mut w: std.json.Writer, key: str, value: Option<bool>) {
+    if value is .Some(flag) {
+        w.field_bool(key, flag)
+    }
+}
+
+/// Writes all explicitly set active and retired switches as a JSON object.
+pub fn LabsDocument.write_json(document: LabsDocument, mut w: std.json.Writer) {
+    w.object { w =>
+        for feature in spaceman.LAB_FEATURES {
+            write_lab_json_field(mut w, feature.key(), document.get(feature))
+        }
+        for index in 0..spaceman.RETIRED_LAB_KEYS.len() {
+            write_lab_json_field(mut w, spaceman.RETIRED_LAB_KEYS[index], document.retired[index])
+        }
+    }
+}

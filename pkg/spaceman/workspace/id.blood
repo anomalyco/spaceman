@@ -1,0 +1,214 @@
+/// Workspace identity: numbered 1..=10, opt-in named A..=Z, plus 7 extra per-display numbered pools.
+namespace spaceman
+
+/// Sealed workspace identifier in `1..=106`:
+/// `1..=10` canonical numbered, `11..=36` named `A..=Z`, `37..=106` extra display pools `1..=7`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct WorkspaceId {
+    priv raw: u8
+}
+
+pub const WORKSPACE_NUMBERED_COUNT: u64 = 10
+pub const WORKSPACE_COUNT: u64 = 36
+pub const WORKSPACE_EXTRA_DISPLAY_POOLS: u64 = 7
+pub const WORKSPACE_TOTAL_SLOTS: u64 = 106
+
+@derive(Eq)
+pub enum WorkspaceId.Error {
+    InvalidNumber { value: u8 }
+    InvalidLetter { value: str }
+    InvalidText { value: str }
+}
+
+priv fn WorkspaceId.format_debug_char(value: str) -> str {
+    if !value.is_empty() {
+        let first_decoded = std.text.decode_char(value, 0)
+        if first_decoded.len == value.len() {
+            return format_debug_char(first_decoded.c)
+        }
+    }
+    let out = std.text.with_capacity(value.len() + 2)
+    out.push("'")
+    let at: u64 = 0
+    while at < value.len() {
+        let decoded = std.text.decode_char(value, at)
+        push_debug_scalar(mut out, decoded.c, .Single)
+        at += decoded.len
+    }
+    out.push("'")
+    out
+}
+
+pub fn WorkspaceId.Error.to_str(error: WorkspaceId.Error) -> str {
+    match error {
+        .InvalidNumber(value) => "workspace must be 1 through 10 or A through Z, got $value"
+        .InvalidLetter(value) => {
+            let quoted = WorkspaceId.format_debug_char(value)
+            "workspace must be 1 through 10 or A through Z, got $quoted"
+        }
+        .InvalidText(value) => {
+            let quoted = format_debug_str(value)
+            "workspace must be 1 through 10 or A through Z, got $quoted"
+        }
+    }
+}
+
+impl std.Show for WorkspaceId.Error {
+    fn show(error: WorkspaceId.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+pub fn WorkspaceId.one() -> WorkspaceId { WorkspaceId { raw: 1 } }
+pub fn WorkspaceId.two() -> WorkspaceId { WorkspaceId { raw: 2 } }
+pub fn WorkspaceId.three() -> WorkspaceId { WorkspaceId { raw: 3 } }
+pub fn WorkspaceId.four() -> WorkspaceId { WorkspaceId { raw: 4 } }
+pub fn WorkspaceId.six() -> WorkspaceId { WorkspaceId { raw: 6 } }
+
+pub fn WorkspaceId.new(value: u8) -> WorkspaceId fails { WorkspaceId.Error } {
+    if value >= 1 && value <= 10 {
+        WorkspaceId { raw: value }
+    } else {
+        fail .InvalidNumber(value)
+    }
+}
+
+/// Named workspace from an ASCII letter (`'a'..='z'` or `'A'..='Z'`).
+pub fn WorkspaceId.named(letter: u8) -> WorkspaceId fails { WorkspaceId.Error } {
+    let upper = std.text.ascii_upper(letter)
+    if std.text.is_ascii_upper(upper) {
+        WorkspaceId { raw: 11 + (upper - 'A') }
+    } else {
+        fail .InvalidLetter(std.text.from_scalar(upper.to_u32()))
+    }
+}
+
+pub fn WorkspaceId.parse(value: str) -> WorkspaceId fails { WorkspaceId.Error } {
+    let parsed_num: Option<u64> = try {
+        .Some(std.text.parse_u64(value)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    if parsed_num is .Some(n) {
+        if n <= std.u8.MAX.to_u64() {
+            return WorkspaceId.new(n.to_u8())?
+        }
+    }
+    if value.len() == 1 && value.byte(0) < 128 {
+        return WorkspaceId.named(value.byte(0))?
+    }
+    let count: u64 = 0
+    for _ in value.chars() {
+        count += 1
+        if count > 1 { break }
+    }
+    if count == 1 {
+        fail .InvalidLetter(value.clone())
+    }
+    fail .InvalidText(value.clone())
+}
+
+pub fn WorkspaceId.number(id: WorkspaceId) -> Option<u8> {
+    if id.raw <= 10 {
+        .Some(id.raw)
+    } else if id.raw > 36 {
+        .Some(1 + (id.raw - 1 - 36) % 10)
+    } else {
+        .None
+    }
+}
+
+/// Uppercase ASCII letter byte (`'A'..='Z'`) for named workspaces, else `.None`.
+pub fn WorkspaceId.letter(id: WorkspaceId) -> Option<u8> {
+    if id.raw > 10 && id.raw <= 36 {
+        .Some('A' + id.raw - 11)
+    } else {
+        .None
+    }
+}
+
+/// Maps any display pool's numbered workspace `1..=10` to canonical `1..=10`. Named workspaces
+/// `A..=Z` are returned unchanged.
+pub fn WorkspaceId.canonical(id: WorkspaceId) -> WorkspaceId {
+    match id.number() {
+        .Some(number) => WorkspaceId { raw: number }
+        .None => id
+    }
+}
+
+/// Display pool owning this numbered workspace (`0` for main/shared, `1..=7` for extra displays),
+/// or `.None` for named workspaces `A..=Z`.
+pub fn WorkspaceId.pool(id: WorkspaceId) -> Option<u64> {
+    if id.raw <= 10 {
+        .Some(0)
+    } else if id.raw > 36 {
+        .Some(1 + ((id.raw - 1 - 36) / 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Numbered workspace `number` (`1..=10`) in display `pool` (`0..=7`).
+pub fn WorkspaceId.for_pool(pool: u64, number: u8) -> Option<WorkspaceId> {
+    if number < 1 || number > 10 || pool > WORKSPACE_EXTRA_DISPLAY_POOLS {
+        return .None
+    }
+    if pool == 0 {
+        .Some(WorkspaceId { raw: number })
+    } else {
+        .Some(WorkspaceId { raw: 36 + (pool - 1).to_u8() * 10 + number })
+    }
+}
+
+/// Numbered workspace `number` (`1..=10`) in the same display pool as `id` (or pool `0` if named).
+pub fn WorkspaceId.with_number(id: WorkspaceId, number: u8) -> Option<WorkspaceId> {
+    let pool = id.pool() ?? 0
+    WorkspaceId.for_pool(pool, number)
+}
+
+pub fn WorkspaceId.from_index(index: u64) -> WorkspaceId {
+    let clamped = std.num.min(index, WORKSPACE_TOTAL_SLOTS - 1)
+    WorkspaceId { raw: (clamped + 1).to_u8() }
+}
+
+pub fn WorkspaceId.all() -> Vec<WorkspaceId> {
+    let out = Vec.with_capacity<WorkspaceId>(WORKSPACE_COUNT)
+    for i in 0..WORKSPACE_COUNT {
+        out.push(WorkspaceId.from_index(i))
+    }
+    out
+}
+
+pub fn WorkspaceId.all_slots() -> Vec<WorkspaceId> {
+    let out = Vec.with_capacity<WorkspaceId>(WORKSPACE_TOTAL_SLOTS)
+    for i in 0..WORKSPACE_TOTAL_SLOTS {
+        out.push(WorkspaceId.from_index(i))
+    }
+    out
+}
+
+pub fn WorkspaceId.numbered() -> Vec<WorkspaceId> {
+    let out = Vec.with_capacity<WorkspaceId>(WORKSPACE_NUMBERED_COUNT)
+    for i in 0..WORKSPACE_NUMBERED_COUNT {
+        out.push(WorkspaceId.from_index(i))
+    }
+    out
+}
+
+/// Distinct numeric key across every display pool and named workspace (`1..=106`).
+pub fn WorkspaceId.unique_key(id: WorkspaceId) -> u8 { id.raw }
+
+pub fn WorkspaceId.index(id: WorkspaceId) -> u64 { (id.raw - 1).to_u64() }
+
+pub fn WorkspaceId.to_str(id: WorkspaceId) -> str {
+    match id.number() {
+        .Some(number) => "$number"
+        .None => std.text.from_scalar(('A' + id.raw - 11).to_u32())
+    }
+}
+
+impl std.Show for WorkspaceId {
+    fn show(id: WorkspaceId, mut out: str) {
+        out.push(id.to_str())
+    }
+}

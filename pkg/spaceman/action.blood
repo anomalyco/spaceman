@@ -1,0 +1,184 @@
+/// Platform-neutral actions and input events shared by hotkeys, the input supervisor,
+/// the local control socket, and the runtime. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// Window-server frame snapshot captured when the user marks an arrangement as wrong.
+/// Contains only timestamps, workspace IDs, and window-server geometry (never titles).
+@derive(Eq, Show)
+pub struct WrongMoment {
+    pub timestamp_ms: u64
+    pub active: Vec<WorkspaceId>
+    pub frames: std.BTreeMap<u32, Rect>
+}
+
+/// Whether moving a window or tab also switches focus to the destination workspace.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FollowMode {
+    Stay
+    Follow
+}
+
+/// Where a `SwitchTarget` request originated (affects per-display number resolution).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitchOrigin {
+    /// Names the exact workspace (for example a switcher selection).
+    Direct
+    /// Came from `ctl switch-target`, resolving numbered workspaces on the focused display.
+    Control
+}
+
+/// Shared application-level UI actions reachable from the control socket and menus.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AppAction {
+    OpenSettings
+    OpenAccessibility
+    CheckForUpdates
+    ToggleLaunchAtLogin
+}
+
+/// A process reported as holding Secure Event Input. Names the executable only, never a window.
+@derive(Eq, Show)
+pub struct SecureInputHolder {
+    pub pid: i32
+    pub name: Option<str>
+}
+
+/// Events reported by the passive keyboard tap.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum KeyEvent {
+    /// A non-repeat key press with Option held: virtual key code and Carbon modifier bits.
+    OptionChord { key_code: u32, modifiers: u32 }
+    /// Option went down, with the Carbon modifier bits held alongside it.
+    OptionDown { modifiers: u32 }
+    /// Command came up.
+    CommandUp
+    /// macOS disabled the passive tap (already re-enabled by the tap handler).
+    TapDisabled { reason: TapDisabledReason }
+}
+
+/// What the window overlay asks the worker for. Every command answers with a fresh overlay snapshot.
+@derive(Copy, Eq, Show)
+pub enum WindowOverlayCommand {
+    /// Only read what the overlay shows.
+    Snapshot
+    /// Send the window to a workspace, focused or not.
+    MoveTo {
+        window: PhysicalWindowId
+        workspace: WorkspaceId
+    }
+    ToggleFloat { window: PhysicalWindowId }
+    TogglePin { window: PhysicalWindowId }
+    /// Fullscreen Layout for the window's workspace, with the window in front.
+    ToggleFullscreen { window: PhysicalWindowId }
+    /// Swap the tile with its neighbour on that side, as `Option+Shift+H/J/K/L` does.
+    Swap {
+        window: PhysicalWindowId
+        direction: Direction
+    }
+}
+
+/// Core actions queued for the workspace runtime worker.
+@derive(Eq, Show)
+pub enum WorkerAction {
+    Retile
+    SwitchWorkspace { workspace: WorkspaceId }
+    SwitchTarget {
+        workspace: WorkspaceId
+        target: Option<SwitchWindowTarget>
+        origin: SwitchOrigin
+    }
+    /// Pointer-initiated workspace selection (skips mouse-follows-focus warping).
+    SelectWorkspace { workspace: WorkspaceId }
+    WorkspaceBackAndForth
+    MoveWorkspaceToDisplay { target: DisplayTarget }
+    Swipe { swipe: Swipe, fingers: Fingers, point: (i32, i32) }
+    StepWorkspace { step: WorkspaceStep }
+    MoveFocused { workspace: WorkspaceId }
+    MoveFocusedFollow { workspace: WorkspaceId }
+    MoveFocusedStep { step: WorkspaceStep, follow: FollowMode }
+    MoveApp { bundle_id: str, workspace: WorkspaceId }
+    MoveTab { target: WorkspaceId, follow: FollowMode }
+    CycleFocus
+    CycleFocusPrevious
+    FocusRecent
+    Focus { direction: Direction }
+    Reorder { direction: Direction }
+    ToggleLayout
+    Resize { direction: ResizeDirection }
+    ResizeTo { axis: Axis, points: i32 }
+    Balance
+    ToggleFullscreenLayout
+    ToggleFloat
+    TogglePin
+    MarkWrong { moment: Option<WrongMoment> }
+    Arrange { arrangement: OnboardingPlan.Arrangement }
+    Scratchpad { command: Scratchpad.Command }
+    FocusHovered { window_id: u32, point: (i32, i32) }
+    WindowOverlay { command: WindowOverlayCommand }
+}
+
+/// A validated command received over `control.sock`.
+@derive(Eq, Show)
+pub enum ControlCommand {
+    Status
+    Debug
+    /// What the settings window shows that only the agent knows.
+    Settings
+    /// Open Settings to a validated `spaceman://` deep-link target.
+    Open { link: DeepLink }
+    App { action: AppAction }
+    Queue { action: WorkerAction }
+    Pause
+    Resume
+    Restart
+    /// Flush state and exit without restoring parked windows so an immediate bundle swap can
+    /// resume them in place.
+    RestartKeepParked
+    Quit
+    /// Give native Command-Tab back, whatever the Command-Tab switcher Lab says.
+    RestoreCommandTab
+}
+
+/// Human-readable acknowledgement returned when `action` is queued (exact oracle wording).
+pub fn WorkerAction.queued_acknowledgement(action: WorkerAction) -> str {
+    match action {
+        .Retile => "retile queued"
+        .SwitchWorkspace(workspace) | .SelectWorkspace(workspace) =>
+            "switch to workspace ${workspace.to_str()} queued"
+        .SwitchTarget { workspace, target, .. } => match target {
+            .Some(window) => "switch to ${window.to_str()} on workspace ${workspace.to_str()} queued"
+            .None => "switch to workspace ${workspace.to_str()} queued"
+        }
+        .WorkspaceBackAndForth => "workspace back-and-forth queued"
+        .MoveWorkspaceToDisplay(_) => "move workspace to display queued"
+        .Swipe => "swipe queued"
+        .StepWorkspace(step) => "switch ${step.to_str()} queued"
+        .MoveFocused(workspace) => "move to workspace ${workspace.to_str()} queued"
+        .MoveFocusedFollow(workspace) => "move and switch to workspace ${workspace.to_str()} queued"
+        .MoveFocusedStep { step, follow } => match follow {
+            .Follow => "move ${step.to_str()} and follow queued"
+            .Stay => "move ${step.to_str()} queued"
+        }
+        .MoveApp { workspace, .. } => "move app to workspace ${workspace.to_str()} queued"
+        .MoveTab { target, follow } => match follow {
+            .Stay => "move tab to workspace ${target.to_str()} queued"
+            .Follow => "move tab and switch to workspace ${target.to_str()} queued"
+        }
+        .CycleFocus => "focus cycle queued"
+        .CycleFocusPrevious => "reverse focus cycle queued"
+        .FocusRecent => "focus recent queued"
+        .Focus(_) => "focus queued"
+        .Reorder(_) => "directional move queued"
+        .ToggleLayout => "layout toggle queued"
+        .Resize(_) | .ResizeTo => "resize queued"
+        .Balance => "balance queued"
+        .ToggleFullscreenLayout => "fullscreen layout toggle queued"
+        .ToggleFloat => "float toggle queued"
+        .TogglePin => "pin toggle queued"
+        .MarkWrong(_) => "marking the journal"
+        .Arrange(_) => "arrangement queued"
+        .Scratchpad(command) => "scratchpad ${command.to_str()} queued"
+        .FocusHovered => "hover focus queued"
+        .WindowOverlay(_) => "window overlay queued"
+    }
+}

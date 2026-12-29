@@ -1,0 +1,683 @@
+/// All workspaces, their display assignments, active lanes, focus intents, deck modes, and
+/// non-tiled window residency.
+namespace spaceman
+
+@derive(Eq, Show)
+pub struct Workspaces {
+    priv engines: Vec<Engine>
+    priv assignments: Vec<DisplaySelector>
+    /// What each display lane and each physical display shows.
+    priv displays: DisplayMap
+    /// Every managed window that holds no tile: floats (pinned or not) and the Scratchpad.
+    priv residency_table: WindowTable
+    priv enabled: std.BTreeSet<WorkspaceId>
+    priv last_focused: Vec<Option<SlotId>>
+    priv last_focused_float: Vec<Option<PhysicalWindowId>>
+    priv decks: Vec<DeckMode>
+    priv pool_mode: WorkspacePoolMode
+}
+
+pub fn Workspaces.default() -> Workspaces {
+    let engines = Vec.with_capacity<Engine>(WORKSPACE_TOTAL_SLOTS)
+    let assignments = Vec.with_capacity<DisplaySelector>(WORKSPACE_TOTAL_SLOTS)
+    let last_focused = Vec.with_capacity<Option<SlotId>>(WORKSPACE_TOTAL_SLOTS)
+    let last_focused_float = Vec.with_capacity<Option<PhysicalWindowId>>(WORKSPACE_TOTAL_SLOTS)
+    let decks = Vec.with_capacity<DeckMode>(WORKSPACE_TOTAL_SLOTS)
+    for index in 0..WORKSPACE_TOTAL_SLOTS {
+        engines.push(Engine.default())
+        if index < WORKSPACE_COUNT {
+            assignments.push(Workspaces.default_assignment(WorkspaceId.from_index(index)))
+        } else {
+            assignments.push(.Secondary)
+        }
+        last_focused.push(.None)
+        last_focused_float.push(.None)
+        decks.push(.Split)
+    }
+    let enabled = std.BTreeSet.new<WorkspaceId>()
+    for workspace in WorkspaceId.numbered() {
+        let _ = enabled.insert(workspace)
+    }
+    Workspaces {
+        engines: move engines
+        assignments: move assignments
+        displays: DisplayMap.new([
+            (.Main, WorkspaceId.one()),
+            (.Secondary, WorkspaceId.six()),
+        ])
+        residency_table: WindowTable.default()
+        enabled: move enabled
+        last_focused: move last_focused
+        last_focused_float: move last_focused_float
+        decks: move decks
+        pool_mode: .Shared
+    }
+}
+
+impl std.Default for Workspaces {
+    fn default() -> Workspaces { Workspaces.default() }
+}
+
+pub fn Workspaces.state(ws: Workspaces) -> WorkspaceState {
+    // An emptied workspace still keeps a split direction chosen for it (#402).
+    let default_layout = LayoutTree.default()
+    let workspace_count = WORKSPACE_NUMBERED_COUNT
+    for index in WORKSPACE_NUMBERED_COUNT..WORKSPACE_COUNT {
+        if !ws.engines[index].is_empty() || ws.engines[index].layout() != default_layout {
+            workspace_count = index + 1
+        }
+    }
+    let fullscreen_flags = Vec.with_capacity<bool>(WORKSPACE_COUNT)
+    let base_focused = Vec.with_capacity<Option<SlotId>>(WORKSPACE_COUNT)
+    for index in 0..WORKSPACE_COUNT {
+        fullscreen_flags.push(ws.decks[index].is_monocle())
+        base_focused.push(ws.last_focused[index])
+    }
+    let fronts = ws.displays.fronts()
+    // `DisplayMap` and `WindowTable` are backed by `std.BTreeMap`, so entries are already sorted.
+    let active: Vec<(DisplaySelector, WorkspaceId)> = []
+    for (lane, id) in ws.displays.lanes() {
+        if workspace_active_keeps(ws.pool_mode, fronts, lane, id) {
+            active.push((lane.clone(), id))
+        }
+    }
+    let previous: Vec<(DisplaySelector, WorkspaceId)> = []
+    for (lane, id) in ws.displays.previous_lanes() {
+        if id.index() < WORKSPACE_COUNT {
+            if ws.displays.lane(lane) is .Some(active_ws)
+                && (active_ws.pool().is_some()
+                    || workspace_active_keeps(ws.pool_mode, fronts, lane, active_ws))
+            {
+                previous.push((lane.clone(), id))
+            }
+        }
+    }
+    let layouts = Vec.with_capacity<LayoutTree>(workspace_count)
+    let slots = Vec.with_capacity<Vec<WorkspaceState.Slot>>(workspace_count)
+    for index in 0..workspace_count {
+        let layout = ws.engines[index].layout().to_owned()
+        let saved_slots = [WorkspaceState.Slot.new(slot, layout) for slot in ws.engines[index].slots()]
+        layouts.push(move layout)
+        slots.push(move saved_slots)
+    }
+    let floating: Vec<(PhysicalWindowId, WorkspaceId)> = [
+        (window, owner)
+        for (window, owner) in ws.floating_entries()
+        if owner.index() < WORKSPACE_COUNT
+    ]
+    WorkspaceState {
+        active: move active
+        previous: move previous
+        fronts: ws.displays.fronts_in_order()
+        axes: []
+        layouts: move layouts
+        slots: move slots
+        floating: move floating
+        pinned: window_table_hand_pinned(ws.residency_table)
+        last_focused: workspace_trimmed(move base_focused) { item => item.is_some() }
+        fullscreen_layout: workspace_trimmed(move fullscreen_flags) { enabled => enabled }
+        maximized: []
+        display_pools: workspace_saved_display_pools(ws)
+    }
+}
+
+pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
+    let named_in_use = state.named_workspaces_in_use()
+    named_in_use.for_each { id =>
+        let _ = ws.enabled.insert(id)
+    }
+    let WorkspaceState {
+        active,
+        previous,
+        fronts,
+        axes,
+        layouts,
+        slots,
+        floating,
+        pinned,
+        last_focused,
+        fullscreen_layout,
+        maximized,
+        display_pools,
+    } = move state
+    let slot_count = std.num.min(slots.len(), WORKSPACE_COUNT)
+    for index in 0..slot_count {
+        for saved in slots[index] {
+            let slot = workspace_reset_unresolved_since(saved.slot())
+            ws.engines[index].insert_slot(move slot)
+        }
+        let layout = if index < layouts.len() {
+            layouts[index].clone()
+        } else {
+            let axis = if index < axes.len() { axes[index] } else { Axis.default() }
+            let weights = [(saved.id, saved.weight) for saved in slots[index]]
+            LayoutTree.weighted_flat(axis, weights)
+        }
+        ws.engines[index].restore_layout(move layout)
+    }
+    let restored_named_lanes = std.BTreeSet.new<DisplaySelector>()
+    let has_pools = !display_pools.is_empty()
+    let has_fronts = !fronts.is_empty()
+    for (selector, workspace) in move active {
+        if ws.assignments[workspace.index()] == selector {
+            if (ws.is_per_display() || has_pools)
+                && selector != .Main
+                && workspace.letter().is_some()
+                && has_fronts
+                && !(fronts.any { entry => entry.1 == selector })
+            {
+                continue
+            }
+            if workspace.letter().is_some() {
+                let _ = restored_named_lanes.insert(selector.clone())
+            }
+            let _ = ws.displays.set_lane(selector, workspace)
+        }
+    }
+    if ws.is_per_display() {
+        // Clear cold-boot non-Main named-workspace seeds that were not actually
+        // active in saved state so restore_fronts / sync_display_pools never
+        // mistake them for user-selected named lanes.
+        let stale_named: Vec<DisplaySelector> = []
+        for (selector, active_ws) in ws.displays.lanes() {
+            if selector != .Main
+                && active_ws.letter().is_some()
+                && !restored_named_lanes.contains(selector)
+            {
+                stale_named.push(selector.clone())
+            }
+        }
+        for selector in move stale_named {
+            ws.displays.remove_lane(selector)
+        }
+    }
+    // The saved state does not say why a window floated, so every restored float floats
+    // by hand until its first observation settles whether a float rule holds it.
+    for (window, workspace) in move floating {
+        if ws.workspace_of(window).is_none() {
+            ws.float(window, workspace, .Restored)
+        }
+    }
+    for index in 0..WORKSPACE_COUNT {
+        let workspace = WorkspaceId.from_index(index)
+        let legacy_maximized: Option<SlotId> = if index < maximized.len() {
+            maximized[index].filter { slot => ws.has_slot(workspace, slot) }
+        } else {
+            .None
+        }
+        let saved_focused: Option<SlotId> = if index < last_focused.len() {
+            last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
+        } else {
+            .None
+        }
+        ws.last_focused[index] = match legacy_maximized {
+            .Some(slot) => .Some(slot)
+            .None => saved_focused
+        }
+        let saved_monocle = if index < fullscreen_layout.len() {
+            fullscreen_layout[index]
+        } else {
+            false
+        }
+        let monocle = saved_monocle || legacy_maximized.is_some()
+        ws.set_deck(workspace, if monocle { .Monocle } else { .Split })
+    }
+    workspace_restore_display_pools(mut ws, move display_pools, restored_named_lanes)
+    // A lane's previous workspace is what its display showed before, which
+    // another selector naming the same display may assign (#401). Restored
+    // after display pools so pool active lanes are in place before comparing.
+    for (selector, workspace) in move previous {
+        if ws.is_enabled(workspace)
+            && ws.active_for(selector) is .Some(active_ws)
+            && active_ws != workspace
+        {
+            ws.displays.set_previous(selector, workspace)
+        }
+    }
+    ws.displays.restore_fronts(fronts)
+    for window in move pinned {
+        let _ = ws.pin(window)
+    }
+}
+
+pub fn Workspaces.default_assignment(workspace: WorkspaceId) -> DisplaySelector {
+    DisplaySelector.default_for(workspace)
+}
+
+pub fn Workspaces.assignment(ws: Workspaces, workspace: WorkspaceId) -> DisplaySelector {
+    ws.assignments[workspace.index()].clone()
+}
+
+pub fn Workspaces.enable(mut ws: Workspaces, workspace: WorkspaceId) {
+    let _ = ws.enabled.insert(workspace)
+}
+
+/// Disables every named workspace `keep` rejects that nothing refers to any
+/// more: no window, no display history, no Fullscreen Layout (#424).
+pub fn Workspaces.retain_named(mut ws: Workspaces, keep: WorkspaceId -> bool) {
+    let in_use = ws.state().named_workspaces_in_use()
+    let disabled: Vec<WorkspaceId> = []
+    ws.enabled.for_each { workspace =>
+        if workspace.letter().is_some() && !keep(workspace) && !in_use.contains(workspace) {
+            disabled.push(workspace)
+        }
+    }
+    if disabled.is_empty() {
+        return
+    }
+    for workspace in move disabled {
+        let index = workspace.index()
+        let _ = ws.enabled.remove(workspace)
+        ws.engines[index].restore_layout(LayoutTree.default())
+        ws.assignments[index] = Workspaces.default_assignment(workspace)
+        ws.last_focused[index] = .None
+        ws.last_focused_float[index] = .None
+        ws.decks[index] = .Split
+    }
+    let invalid_lanes: Vec<(DisplaySelector, WorkspaceId)> = []
+    for (selector, active_ws) in ws.displays.lanes() {
+        if !ws.is_enabled(active_ws) {
+            invalid_lanes.push((selector.clone(), active_ws))
+        }
+    }
+    for (selector, active_ws) in move invalid_lanes {
+        match workspace_fallback_lane_replacement(ws, selector, active_ws) {
+            .Some(replacement) => {
+                let _ = ws.displays.set_lane(selector, replacement)
+            }
+            .None => ws.displays.remove_lane(selector)
+        }
+    }
+    let enabled_snapshot = ws.enabled.clone()
+    ws.displays.retain_previous { _, id => enabled_snapshot.contains(id) }
+}
+
+pub fn Workspaces.is_enabled(ws: Workspaces, workspace: WorkspaceId) -> bool {
+    ws.enabled.contains(workspace)
+}
+
+pub fn Workspaces.engine(ws: Workspaces, workspace: WorkspaceId) -> view Engine {
+    ws.engines[workspace.index()]
+}
+
+pub fn Workspaces.with_engine<R>(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    body: (mut Engine) -> R fails E,
+) -> R fails E {
+    let index = workspace.index()
+    body(mut ws.engines[index])?
+}
+
+pub fn Workspaces.move_window(
+    mut ws: Workspaces,
+    window: PhysicalWindowId,
+    target: WorkspaceId,
+) -> Option<WorkspaceId> {
+    ws.move_window_with(window, target, .Columns, Rect {}, Rect {})
+}
+
+pub fn Workspaces.move_window_with(
+    mut ws: Workspaces,
+    window: PhysicalWindowId,
+    target: WorkspaceId,
+    mode: LayoutMode,
+    source_output: Rect,
+    target_output: Rect,
+) -> Option<WorkspaceId> {
+    let .Some(source) = ws.workspace_of(window) else {
+        return .None
+    }
+    let source_index = source.index()
+    let target_index = target.index()
+    if source_index == target_index {
+        return .None
+    }
+    let anchor: Option<SlotId> = match mode {
+        .Dwindle => ws.last_focused[target_index]
+        .Columns => .None
+    }
+    let .Some(slot) = ws.engines[source_index].take_slot_with(window, mode, source_output) else {
+        return .None
+    }
+    ws.engines[target_index].insert_slot_with(move slot, mode, target_output, anchor)
+    ws.prune_intents(source)
+    .Some(source)
+}
+
+pub fn Workspaces.workspace_of(ws: Workspaces, window: PhysicalWindowId) -> Option<WorkspaceId> {
+    for index in 0..ws.engines.len() {
+        if (ws.engines[index].slots().any { slot => slot.identity_window() == window }) {
+            return .Some(WorkspaceId.from_index(index))
+        }
+    }
+    .None
+}
+
+pub fn Workspaces.workspace_of_any(
+    ws: Workspaces,
+    window: PhysicalWindowId,
+) -> Option<WorkspaceId> {
+    match ws.workspace_of(window) {
+        .Some(workspace) => .Some(workspace)
+        .None => ws.floating_workspace_of(window)
+    }
+}
+
+/// The workspace's tiles in stable tile order, then its floats in a stable
+/// (app instance, window id) order so callers can walk them predictably.
+pub fn Workspaces.windows(ws: Workspaces, workspace: WorkspaceId) -> Vec<PhysicalWindowId> {
+    let floats = [
+        window
+        for (window, owner) in ws.floating_entries()
+        if owner == workspace
+    ]
+    floats.sort()
+    let out = ws.engines[workspace.index()].bound_windows()
+    for window in move floats {
+        out.push(window)
+    }
+    out
+}
+
+pub fn Workspaces.app_instances(ws: Workspaces, workspace: WorkspaceId) -> Vec<AppInstanceId> {
+    [slot.identity_window().app for slot in ws.engines[workspace.index()].slots()]
+}
+
+pub fn Workspaces.app_owns_tiled_windows(ws: Workspaces, app: AppInstanceId) -> bool {
+    ws.engines.any { engine =>
+        engine.slots().any { slot => slot.identity_window().app == app }
+    }
+}
+
+pub fn Workspaces.app_owns_windows(ws: Workspaces, app: AppInstanceId) -> bool {
+    ws.app_owns_tiled_windows(app)
+        || (ws.floating_entries().any { entry => entry.0.app == app })
+}
+
+pub fn Workspaces.forget_app_with(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    app: AppInstanceId,
+    mode: LayoutMode,
+    output: Rect,
+) -> bool {
+    let removed = ws.engines[workspace.index()].forget_app_with(app, mode, output)
+    if removed {
+        ws.prune_intents(workspace)
+    }
+    removed
+}
+
+/// The one enabled workspace holding the app's windows, tiled or floating;
+/// none when they are spread over several. A pinned window shows on every
+/// workspace, so its home workspace does not count (#465).
+pub fn Workspaces.workspace_for_app(ws: Workspaces, app: AppInstanceId) -> Option<WorkspaceId> {
+    ws.workspace_for_live_app(app) { _ => true }
+}
+
+/// `workspace_for_app` counting only windows `alive` keeps. A bound window the
+/// window server no longer lists is closed and must not pull a switch to its
+/// workspace (#516); an unresolved slot counts only while at least one of its
+/// candidates is still alive (or it has none to check).
+pub fn Workspaces.workspace_for_live_app(
+    ws: Workspaces,
+    app: AppInstanceId,
+    alive: PhysicalWindowId -> bool,
+) -> Option<WorkspaceId> {
+    let floats = ws.floating_entries()
+    let found: Option<WorkspaceId> = .None
+    for workspace in WorkspaceId.all_slots() {
+        if !ws.is_enabled(workspace) {
+            continue
+        }
+        let has_tile = ws.engines[workspace.index()].slots().any { slot =>
+            slot.belongs_to(app)
+                && match slot.binding {
+                    .Bound(window) => alive(window)
+                    .Unresolved { candidates, .. } => {
+                        candidates.is_empty() || (candidates.any { candidate => alive(candidate) })
+                    }
+                }
+        }
+        let has_float = !has_tile && (floats.any { entry =>
+            entry.1 == workspace
+                && entry.0.app == app
+                && !ws.is_pinned(entry.0)
+                && alive(entry.0)
+        })
+        if has_tile || has_float {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(workspace)
+        }
+    }
+    found
+}
+
+/// Candidate evidence is reserved, not owned: only reconciliation may bind
+/// it. More than one reserving workspace means adoption must be deferred.
+pub fn Workspaces.replacement_workspaces(
+    ws: Workspaces,
+    window: PhysicalWindowId,
+) -> Vec<WorkspaceId> {
+    let out: Vec<WorkspaceId> = []
+    for workspace in WorkspaceId.all_slots() {
+        let reserves = ws.engines[workspace.index()].slots().any { slot =>
+            match slot.binding {
+                .Unresolved { candidates, .. } => candidates.contains(window)
+                .Bound(_) => false
+            }
+        }
+        if reserves {
+            out.push(workspace)
+        }
+    }
+    out
+}
+
+pub fn Workspaces.forget_window(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    window: PhysicalWindowId,
+) {
+    ws.forget_window_with(workspace, window, .Columns, Rect {})
+}
+
+pub fn Workspaces.forget_window_with(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    window: PhysicalWindowId,
+    mode: LayoutMode,
+    output: Rect,
+) {
+    let _ = ws.engines[workspace.index()].take_slot_with(window, mode, output)
+    ws.prune_intents(workspace)
+}
+
+/// Remember `window` as the workspace's focused tile or float. Focusing a
+/// float records it without overwriting the remembered tile (#138, #240).
+pub fn Workspaces.remember_focus(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    window: PhysicalWindowId,
+) {
+    let index = workspace.index()
+    if ws.engines[index].slot_for_window(window) is .Some(slot) {
+        ws.last_focused[index] = .Some(slot)
+        ws.last_focused_float[index] = .None
+    } else if ws.floating_workspace_of(window) == .Some(workspace) {
+        ws.last_focused_float[index] = .Some(window)
+    }
+}
+
+/// The tile and float `workspace` remembers as focused, for
+/// `restore_focus_intent` to put back when a switch that changed them fails.
+pub fn Workspaces.focus_intent(ws: Workspaces, workspace: WorkspaceId) -> FocusIntent {
+    let index = workspace.index()
+    FocusIntent {
+        tile: ws.last_focused[index]
+        float: ws.last_focused_float[index]
+    }
+}
+
+pub fn Workspaces.restore_focus_intent(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    intent: FocusIntent,
+) {
+    // A failed switch or rollback may have retired the saved slot or float.
+    ws.restore_last_focused_tile(workspace, intent.tile)
+    ws.last_focused_float[workspace.index()] = intent.float.filter { window =>
+        ws.floating_workspace_of(window) == .Some(workspace) || ws.is_pinned(window)
+    }
+}
+
+pub fn Workspaces.last_focused_tile(ws: Workspaces, workspace: WorkspaceId) -> Option<SlotId> {
+    ws.last_focused[workspace.index()]
+}
+
+pub fn Workspaces.restore_last_focused_tile(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    slot: Option<SlotId>,
+) {
+    ws.last_focused[workspace.index()] = slot.filter { id => ws.has_slot(workspace, id) }
+}
+
+/// Remember `window`, focused while `workspace` shows where it sits. A pin
+/// from another workspace (its home hidden or elsewhere) counts as that
+/// workspace's focused float, so coming back refocuses it (#676). The
+/// caller has resolved the workspace the window shows on.
+pub fn Workspaces.remember_shown_focus(
+    mut ws: Workspaces,
+    workspace: WorkspaceId,
+    window: PhysicalWindowId,
+) {
+    if ws.is_pinned(window) && ws.floating_workspace_of(window) != .Some(workspace) {
+        ws.last_focused_float[workspace.index()] = .Some(window)
+    } else {
+        ws.remember_focus(workspace, window)
+    }
+}
+
+/// The workspace's most recently focused floating window, if it still
+/// belongs to `workspace` or is a pin (which may show on any workspace of
+/// its display; callers check where it is).
+pub fn Workspaces.preferred_float_focus(
+    ws: Workspaces,
+    workspace: WorkspaceId,
+) -> Option<PhysicalWindowId> {
+    ws.last_focused_float[workspace.index()].filter { window =>
+        ws.floating_workspace_of(window) == .Some(workspace) || ws.is_pinned(window)
+    }
+}
+
+pub fn Workspaces.preferred_focus(
+    ws: Workspaces,
+    workspace: WorkspaceId,
+) -> Option<PhysicalWindowId> {
+    let index = workspace.index()
+    let .Some(slot_id) = ws.last_focused[index] else {
+        return .None
+    }
+    for slot in ws.engines[index].slots() {
+        if slot.id == slot_id {
+            return slot.bound_window()
+        }
+    }
+    .None
+}
+
+/// How the workspace shows its tiles.
+pub fn Workspaces.deck(ws: Workspaces, workspace: WorkspaceId) -> DeckMode {
+    ws.decks[workspace.index()]
+}
+
+/// An empty workspace always shows its (nonexistent) tiles split, so the
+/// next window to arrive starts in the ordinary layout.
+pub fn Workspaces.set_deck(mut ws: Workspaces, workspace: WorkspaceId, deck: DeckMode) {
+    let index = workspace.index()
+    ws.decks[index] = if ws.engines[index].is_empty() { .Split } else { deck }
+}
+
+pub fn Workspaces.prune_intents(mut ws: Workspaces, workspace: WorkspaceId) {
+    let index = workspace.index()
+    ws.last_focused[index] = ws.last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
+    let current = ws.decks[index]
+    ws.set_deck(workspace, current)
+}
+
+pub fn Workspaces.has_slot(ws: Workspaces, workspace: WorkspaceId, slot: SlotId) -> bool {
+    ws.engines[workspace.index()].has_slot(slot)
+}
+
+pub fn Workspaces.clear_ghost_stages(mut ws: Workspaces) {
+    for engine in mut ws.engines {
+        let _ = engine.clear_ghost_stage()
+    }
+}
+
+pub fn Workspaces.inactive_windows_except(
+    ws: Workspaces,
+    visible: std.BTreeSet<WorkspaceId>,
+) -> Vec<(WorkspaceId, PhysicalWindowId)> {
+    let out: Vec<(WorkspaceId, PhysicalWindowId)> = []
+    for workspace in WorkspaceId.all_slots() {
+        if ws.is_enabled(workspace) && !visible.contains(workspace) {
+            for window in ws.windows(workspace) {
+                out.push((workspace, window))
+            }
+        }
+    }
+    out
+}
+
+priv fn workspace_fronts_contain_lane(
+    fronts: [(str, DisplaySelector, u64)],
+    lane: DisplaySelector,
+) -> bool {
+    fronts.any { entry => entry.1 == lane }
+}
+
+/// Reconciliation cycles are process-local, so restart the bounded settling
+/// window when restoring persisted state.
+priv fn workspace_reset_unresolved_since(move slot: Slot) -> Slot {
+    let id = slot.id
+    let binding = match move slot.binding {
+        .Bound(window) => BindingState.Bound(window)
+        .Unresolved { previous, candidates, .. } => BindingState.Unresolved {
+            previous
+            candidates: move candidates
+            since: 0
+        }
+    }
+    Slot { id, binding: move binding }
+}
+
+priv fn workspace_active_keeps(
+    pool_mode: WorkspacePoolMode,
+    fronts: [(str, DisplaySelector, u64)],
+    lane: DisplaySelector,
+    id: WorkspaceId,
+) -> bool {
+    id.index() < WORKSPACE_COUNT
+        && !(pool_mode is .PerDisplay
+            && !fronts.is_empty()
+            && lane != .Main
+            && id.letter().is_some()
+            && !workspace_fronts_contain_lane(fronts, lane))
+}
+
+priv fn workspace_trimmed<T>(move items: Vec<T>, keep: T -> bool) -> Vec<T> {
+    let out = move items
+    let length: u64 = 0
+    for index in 0..out.len() {
+        if keep(out[index]) {
+            length = index + 1
+        }
+    }
+    out.truncate(length)
+    out
+}

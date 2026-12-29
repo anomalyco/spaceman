@@ -1,0 +1,372 @@
+/// Wire protocol, command parser, framing, and socket-path helpers for `spaceman.control`.
+///
+/// Pure and sans-I/O except `socket_path`, which reads the Application Support location from
+/// `std.sys.Env`. Matches the frozen Spaceman `0.3.11` control-socket wire format verbatim.
+namespace spaceman.control
+
+/// Maximum accepted newline-terminated control request size in bytes (4 KiB).
+pub const MAX_REQUEST_BYTES: u64 = 4 * 1024
+
+/// Maximum simultaneous control socket clients so a stalled reader or slow command never blocks
+/// `spaceman ctl status`.
+pub const MAX_CONCURRENT_CLIENTS: u64 = 4
+
+/// Timeout in milliseconds for reading a request line (and flushing a response on the server).
+pub const REQUEST_READ_TIMEOUT_MS: u64 = 250
+
+/// Timeout in milliseconds for the agent to answer a parsed control command.
+pub const RESPONSE_TIMEOUT_MS: u64 = 5_000
+
+/// Default per-phase client send and receive timeout in milliseconds.
+pub const CLIENT_TIMEOUT_MS: u64 = 6_000
+
+/// Control socket file name under Application Support.
+pub const SOCKET_FILE: str = "control.sock"
+
+/// Exact command-grammar summary returned on unrecognized control commands.
+pub const COMMAND_USAGE: str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
+
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const OWNER_ONLY_FILE_MODE: u32 = 0o600u32
+priv const OWNER_ONLY_DIR_MODE: u32 = 0o700u32
+priv const BUSY_MESSAGE: str = "Spaceman control server is busy; retry shortly"
+priv const BUSY_RESPONSE: str = "error\nSpaceman control server is busy; retry shortly\n"
+priv const READ_TIMEOUT_MESSAGE: str = "failed to read control command: timed out"
+priv const RESPONSE_TIMEOUT_MESSAGE: str = "Spaceman did not respond to the control command"
+
+/// Category of an error surfaced by `spaceman.control` operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Framing
+    Parse
+    Io
+    Busy
+    Timeout
+}
+
+/// Error surfaced by `spaceman.control` parsing, framing, server, and client operations.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+pub fn Error.to_str(error: Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+priv fn os_error(context: str, error: std.sys.IoError) -> Error {
+    let detail = spaceman.store.format_os_error(error)
+    Error { kind: .Io, message: "$context: $detail" }
+}
+
+/// Parses one control command line with exact Spaceman `0.3.11` grammar and error wording.
+pub fn parse_command(line: str) -> spaceman.ControlCommand fails { Error } {
+    let trimmed = spaceman.trimmed_unicode(line)
+    let move_workspace_prefix = "move-workspace"
+    if trimmed.starts_with(move_workspace_prefix) {
+        let rest_view: view str = trimmed[move_workspace_prefix.len()..trimmed.len()]
+        let rest = rest_view.to_owned()
+        if rest.is_empty() || std.text.is_whitespace(std.text.decode_char(rest, 0).c) {
+            let display = spaceman.trimmed_unicode(rest)
+            let target: spaceman.DisplayTarget = if display.is_empty() || display == "next" {
+                .Next
+            } else if display == "prev" {
+                .Prev
+            } else {
+                .Selector(spaceman.DisplaySelector.parse(display))
+            }
+            return .Queue(.MoveWorkspaceToDisplay(move target))
+        }
+    }
+
+    let parts = spaceman.split_unicode_whitespace(trimmed)
+    let count = parts.len()
+    if count == 0 {
+        fail usage_error()
+    }
+    if parts[0] == "switch-target" && count >= 2 {
+        let workspace = parse_workspace(parts[1])?
+        let rest = parts.view_of()[2..count]
+        let target = parse_switch_target(rest)?
+        return .Queue(.SwitchTarget { workspace, target, origin: .Control })
+    }
+    if count == 1 {
+        return parse_single_command(parts[0])?
+    }
+    if count == 2 {
+        return parse_pair_command(parts[0], parts[1])?
+    }
+    if count == 3 {
+        return parse_triple_command(parts[0], parts[1], parts[2])?
+    }
+    fail usage_error()
+}
+
+priv fn usage_error() -> Error {
+    Error { kind: .Parse, message: "expected $COMMAND_USAGE" }
+}
+
+priv fn parse_single_command(verb: str) -> spaceman.ControlCommand fails { Error } {
+    if verb == "status" { return .Status }
+    if verb == "debug" { return .Debug }
+    if verb == "settings" { return .Settings }
+    if verb == "open-settings" { return .App(.OpenSettings) }
+    if verb == "open-accessibility" { return .App(.OpenAccessibility) }
+    if verb == "check-for-updates" { return .App(.CheckForUpdates) }
+    if verb == "toggle-launch-at-login" { return .App(.ToggleLaunchAtLogin) }
+    if verb == "pause" { return .Pause }
+    if verb == "resume" { return .Resume }
+    if verb == "restart" { return .Restart }
+    if verb == "quit" { return .Quit }
+    if verb == "restore-command-tab" { return .RestoreCommandTab }
+    if verb == "back-and-forth" { return .Queue(.WorkspaceBackAndForth) }
+    if verb == "layout" { return .Queue(.ToggleLayout) }
+    if verb == "fullscreen" { return .Queue(.ToggleFullscreenLayout) }
+    if verb == "float" { return .Queue(.ToggleFloat) }
+    if verb == "pin" { return .Queue(.TogglePin) }
+    if verb == "balance" { return .Queue(.Balance) }
+    if verb == "retile" { return .Queue(.Retile) }
+    if verb == "wrong" { return .Queue(.MarkWrong(.None)) }
+    fail usage_error()
+}
+
+priv fn parse_pair_command(verb: str, arg: str) -> spaceman.ControlCommand fails { Error } {
+    if verb == "open" {
+        let link = try {
+            spaceman.DeepLink.parse_input(arg)?
+        } catch {
+            error => fail Error { kind: .Parse, message: error.to_str() }
+        }
+        return .Open(move link)
+    }
+    if verb == "switch" {
+        let action: spaceman.WorkerAction = match spaceman.WorkspaceStep.parse(arg) {
+            .Some(step) => .StepWorkspace(step)
+            .None => .SwitchWorkspace(parse_workspace(arg)?)
+        }
+        return .Queue(move action)
+    }
+    if verb == "move" {
+        let action: spaceman.WorkerAction = match spaceman.WorkspaceStep.parse(arg) {
+            .Some(step) => .MoveFocusedStep { step, follow: .Stay }
+            .None => .MoveFocused(parse_workspace(arg)?)
+        }
+        return .Queue(move action)
+    }
+    if verb == "move-tab" {
+        return .Queue(.MoveTab { target: parse_workspace(arg)?, follow: .Stay })
+    }
+    if verb == "focus" {
+        if arg == "next" { return .Queue(.CycleFocus) }
+        if arg == "prev" { return .Queue(.CycleFocusPrevious) }
+        if arg == "recent" { return .Queue(.FocusRecent) }
+        return .Queue(.Focus(parse_direction(arg)?))
+    }
+    if verb == "move-direction" {
+        return .Queue(.Reorder(parse_direction(arg)?))
+    }
+    if verb == "resize" {
+        if arg == "shrink" { return .Queue(.Resize(.Shrink)) }
+        if arg == "grow" { return .Queue(.Resize(.Grow)) }
+        fail usage_error()
+    }
+    if verb == "scratchpad" {
+        let .Some(command) = spaceman.Scratchpad.Command.parse(arg) else {
+            fail Error { kind: .Parse, message: "expected scratchpad toggle|mark" }
+        }
+        return .Queue(.Scratchpad(command))
+    }
+    if verb == "restart" && arg == "--keep-parked" {
+        return .RestartKeepParked
+    }
+    fail usage_error()
+}
+
+priv fn parse_triple_command(
+    verb: str,
+    first: str,
+    second: str,
+) -> spaceman.ControlCommand fails { Error } {
+    if verb == "move" {
+        if second == "--follow" {
+            return .Queue(parse_move_follow(first)?)
+        }
+        if first == "--follow" {
+            return .Queue(parse_move_follow(second)?)
+        }
+        fail usage_error()
+    }
+    if verb == "move-tab" {
+        if second == "--follow" {
+            return .Queue(.MoveTab { target: parse_workspace(first)?, follow: .Follow })
+        }
+        if first == "--follow" {
+            return .Queue(.MoveTab { target: parse_workspace(second)?, follow: .Follow })
+        }
+        fail usage_error()
+    }
+    if verb == "move-app" {
+        let workspace = parse_workspace(second)?
+        return .Queue(.MoveApp { bundle_id: first.clone(), workspace })
+    }
+    if verb == "resize" {
+        let (axis, points) = try {
+            spaceman.parse_resize_to(first, second)?
+        } catch {
+            error => fail Error { kind: .Parse, message: error.to_str() }
+        }
+        return .Queue(.ResizeTo { axis, points })
+    }
+    fail usage_error()
+}
+
+priv fn parse_move_follow(target: str) -> spaceman.WorkerAction fails { Error } {
+    match spaceman.WorkspaceStep.parse(target) {
+        .Some(step) => .MoveFocusedStep { step, follow: .Follow }
+        .None => .MoveFocusedFollow(parse_workspace(target)?)
+    }
+}
+
+priv fn parse_workspace(value: str) -> spaceman.WorkspaceId fails { Error } {
+    try {
+        spaceman.WorkspaceId.parse(value)?
+    } catch {
+        error => fail Error { kind: .Parse, message: error.to_str() }
+    }
+}
+
+priv fn parse_direction(value: str) -> spaceman.Direction fails { Error } {
+    try {
+        spaceman.Direction.parse(value)?
+    } catch {
+        error => fail Error { kind: .Parse, message: error.to_str() }
+    }
+}
+
+/// Parses `switch-target`'s optional window: `--slot ID` for a tile, `--window ID` for any window.
+priv fn parse_switch_target(
+    arguments: [str],
+) -> Option<spaceman.SwitchWindowTarget> fails { Error } {
+    if arguments.is_empty() {
+        return .None
+    }
+    if arguments.len() == 2 && arguments[0] == "--slot" {
+        let raw = parse_number(arguments[1])?
+        return .Some(.Slot(spaceman.SlotId.new(raw)))
+    }
+    if arguments.len() == 2 && arguments[0] == "--window" {
+        let raw = parse_number(arguments[1])?
+        if raw > std.u32.MAX_U64 {
+            fail Error { kind: .Parse, message: "window number out of range: ${arguments[1]}" }
+        }
+        return .Some(.Window(raw.to_u32()))
+    }
+    fail Error { kind: .Parse, message: "expected switch-target WORKSPACE [--slot ID | --window ID]" }
+}
+
+priv fn parse_number(value: str) -> u64 fails { Error } {
+    let .Some(parsed) = spaceman.parse_rust_u64(value) else {
+        let quoted = spaceman.format_debug_str(value)
+        fail Error { kind: .Parse, message: "expected a number, got $quoted" }
+    }
+    parsed
+}
+
+/// Decodes the first newline-terminated request frame from `bytes`, enforcing `MAX_REQUEST_BYTES`.
+///
+/// Matches `BufReader::take(MAX_REQUEST_BYTES + 1).read_until(b'\n')`: if a `'\n'` appears at an
+/// index strictly below `MAX_REQUEST_BYTES`, only bytes up to and including that first `'\n'` are
+/// decoded and any trailing bytes are ignored.
+pub fn decode_request_frame(bytes: [u8]) -> str fails { Error } {
+    let scan_limit = std.num.min(bytes.len(), MAX_REQUEST_BYTES + 1)
+    let newline_at = std.bytes.find_byte(bytes, 0, scan_limit, '\n')
+    if newline_at < scan_limit {
+        if newline_at >= MAX_REQUEST_BYTES {
+            fail Error { kind: .Framing, message: "control command is too large" }
+        }
+        let frame = bytes[0..(newline_at + 1)]
+        return try {
+            std.text.from_utf8_slice(frame)?
+        } catch {
+            std.Malformed { .. } => fail Error {
+                kind: .Framing
+                message: "control command is not valid UTF-8"
+            }
+        }
+    }
+    if bytes.len() > MAX_REQUEST_BYTES {
+        fail Error { kind: .Framing, message: "control command is too large" }
+    }
+    fail Error { kind: .Framing, message: "control command must end with a newline" }
+}
+
+/// Encodes a server reply in the two-line `ok\n...\n` or `error\n...\n` wire format.
+pub fn format_response(result: std.Result<str, str>) -> str {
+    match result {
+        .Ok(message) => "ok\n$message\n"
+        .Err(error) => "error\n$error\n"
+    }
+}
+
+/// Decodes a server reply, trimming trailing Unicode whitespace (matching Rust's `str::trim_end`).
+pub fn parse_response(response: str) -> str fails { Error } {
+    if response.starts_with("ok\n") {
+        let body: view str = response[3..response.len()]
+        return spaceman.trimmed_unicode_end(body.to_owned())
+    }
+    if response.starts_with("error\n") {
+        let body: view str = response[6..response.len()]
+        let message = spaceman.trimmed_unicode_end(body.to_owned())
+        let kind: Error.Kind = if message == BUSY_MESSAGE {
+            .Busy
+        } else if message == READ_TIMEOUT_MESSAGE || message == RESPONSE_TIMEOUT_MESSAGE {
+            .Timeout
+        } else {
+            .Io
+        }
+        fail Error { kind, message }
+    }
+    fail Error { kind: .Framing, message: "Spaceman returned an invalid control response" }
+}
+
+/// Returns the default `control.sock` path under Application Support.
+pub fn socket_path() -> str needs { std.sys.Env } fails { Error } {
+    let resolved = try {
+        spaceman.store.application_support_path(SOCKET_FILE)?
+    } catch {
+        error => fail Error { kind: .Io, message: error.to_str() }
+    }
+    match resolved {
+        .Some(path) => path
+        .None => fail Error { kind: .Io, message: "HOME is unavailable" }
+    }
+}
+
+/// Returns the advisory lock path beside `socket` by replacing its extension with `.lock`.
+pub fn lock_path_for(socket: str) -> str {
+    match try std.path.with_extension(socket, "lock") {
+        .Ok(path) => path
+        .Err(_) => socket.clone()
+    }
+}
+
+priv fn millis_to_nanos_saturating(ms: u64) -> u64 {
+    std.u64.saturating_mul(ms, NANOS_PER_MILLI)
+}
+
+priv fn deadline_after_ms(now_ns: u64, timeout_ms: u64) -> u64 {
+    std.u64.saturating_add(now_ns, millis_to_nanos_saturating(timeout_ms))
+}
+
+priv fn bytes_from_str(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}

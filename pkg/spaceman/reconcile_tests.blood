@@ -1,0 +1,747 @@
+namespace spaceman
+
+priv fn reconcile_test_output() -> Rect {
+    Rect.new(0, 0, 1000, 800)
+}
+
+priv fn reconcile_test_bound_slot(id: u64) -> Slot {
+    let app = AppInstanceId.new(1, 1)
+    Slot.bound(SlotId.new(id), PhysicalWindowId.new(app, id.to_u32()))
+}
+
+priv fn reconcile_test_app(pid: i32, launched_at: u64) -> AppInstanceId {
+    AppInstanceId.new(pid, launched_at)
+}
+
+priv fn reconcile_test_window(app: AppInstanceId, window_id: u32, frame: Rect) -> ObservedWindow {
+    ObservedWindow {
+        id: PhysicalWindowId.new(app, window_id)
+        frame
+        resizable: true
+    }
+}
+
+priv fn reconcile_test_complete(
+    app: AppInstanceId,
+    bundle_id: str,
+    focused: Option<u32>,
+    windows: [ObservedWindow],
+) -> AppObservation {
+    let focused_window: Option<PhysicalWindowId> = match focused {
+        .Some(window_id) => .Some(PhysicalWindowId.new(app, window_id))
+        .None => .None
+    }
+    .Complete {
+        app: ObservedApplication { id: app, bundle_id: bundle_id.clone() }
+        focused: focused_window
+        windows: windows.to_vec()
+    }
+}
+
+priv fn reconcile_test_run(
+    model: Model,
+    cycle: u64,
+    applications: [AppObservation],
+) -> Reconciliation {
+    reconcile(
+        model,
+        NativeObservation {
+            cycle
+            mouse_down: false
+            applications: applications.to_vec()
+        },
+        Reconciliation.Evidence.default(),
+        Settings.for_output(reconcile_test_output()),
+    )
+}
+
+priv fn reconcile_test_clamped_tab_switch(incoming: Rect) -> (Vec<SlotId>, Reconciliation) {
+    let tabs = reconcile_test_app(10, 1)
+    let other = reconcile_test_app(20, 1)
+    let clamped = Rect.new(0, 0, 600, 500)
+    let observation = NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            reconcile_test_complete(
+                tabs,
+                "com.example.tabs",
+                .Some(1),
+                [reconcile_test_window(tabs, 1, clamped)],
+            )
+            reconcile_test_complete(
+                other,
+                "com.example.other",
+                .Some(2),
+                [reconcile_test_window(other, 2, reconcile_test_output())],
+            )
+        ]
+    }
+    let first = reconcile(
+        Model.default(),
+        observation,
+        Reconciliation.Evidence.default(),
+        Settings.for_output(reconcile_test_output()),
+    )
+    let order: Vec<SlotId> = []
+    for slot in first.model.workspace.slots {
+        order.push(slot.id)
+    }
+    let evidence = Reconciliation.Evidence.default()
+    evidence.record(observation, first)
+    let placements = std.BTreeMap.new<SlotId, Rect>()
+    placements.insert(order[0], reconcile_test_output())
+    placements.insert(order[1], reconcile_test_output())
+    evidence.previous_placements = move placements
+    let result = reconcile(
+        first.model,
+        NativeObservation {
+            cycle: 2
+            mouse_down: false
+            applications: [
+                reconcile_test_complete(
+                    tabs,
+                    "com.example.tabs",
+                    .Some(3),
+                    [reconcile_test_window(tabs, 3, incoming)],
+                )
+            ]
+        },
+        evidence,
+        Settings.for_output(reconcile_test_output()),
+    )
+    (move order, result)
+}
+
+test "flat placements partition without gaps or rounding loss" {
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                reconcile_test_bound_slot(1)
+                reconcile_test_bound_slot(2)
+                reconcile_test_bound_slot(3)
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 4
+    }
+    let result = reconcile(
+        model,
+        NativeObservation { cycle: 1, mouse_down: false, applications: [] },
+        Reconciliation.Evidence.default(),
+        Settings.for_output(Rect.new(10, 20, 101, 50)),
+    )
+    assert result.placements[0].frame.width == 33
+    assert result.placements[1].frame.x == 43
+    assert result.placements[1].frame.width == 34
+    assert result.placements[2].frame.x == 77
+    assert result.placements[2].frame.width == 34
+    assert result.placements[2].frame.x + result.placements[2].frame.width == 111
+}
+
+test "flat placements reserve unresolved slots" {
+    let app = AppInstanceId.new(1, 1)
+    let unresolved = Slot {
+        id: SlotId.new(2)
+        binding: .Unresolved {
+            previous: PhysicalWindowId.new(app, 2)
+            candidates: []
+            since: 4
+        }
+    }
+    let model = Model {
+        workspace: Workspace {
+            slots: [reconcile_test_bound_slot(1), unresolved]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 3
+    }
+    let result = reconcile(
+        model,
+        NativeObservation { cycle: 1, mouse_down: false, applications: [] },
+        Reconciliation.Evidence.default(),
+        Settings.for_output(Rect.new(0, 0, 100, 50)),
+    )
+    assert result.placements.len() == 2
+    assert result.placements[0].frame.width == 50
+    assert result.placements[1].frame.width == 50
+    assert result.placements[1].window == .None
+}
+
+test "initial observation inserts windows in id order" {
+    let app = reconcile_test_app(10, 1)
+    let result = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                app,
+                "com.example.Editor",
+                .Some(4),
+                [
+                    reconcile_test_window(app, 4, reconcile_test_output())
+                    reconcile_test_window(app, 2, reconcile_test_output())
+                ],
+            )
+        ],
+    )
+    let ids: Vec<u32> = []
+    for slot in result.model.workspace.slots {
+        match slot.bound_window() {
+            .Some(window) => ids.push(window.window_id)
+            .None => assert false
+        }
+    }
+    assert ids.len() == 2
+    assert ids[0] == 2
+    assert ids[1] == 4
+    assert result.placements.len() == 2
+}
+
+test "ordinary churn preserves existing slot and appends new window" {
+    let app = reconcile_test_app(10, 1)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                app,
+                "com.example.Editor",
+                .Some(1),
+                [
+                    reconcile_test_window(app, 1, reconcile_test_output())
+                    reconcile_test_window(app, 2, reconcile_test_output())
+                ],
+            )
+        ],
+    )
+    let retained_slot = first.model.workspace.slots[1].id
+    let result = reconcile_test_run(
+        first.model,
+        2,
+        [
+            reconcile_test_complete(
+                app,
+                "com.example.Editor",
+                .Some(3),
+                [
+                    reconcile_test_window(app, 2, reconcile_test_output())
+                    reconcile_test_window(app, 3, reconcile_test_output())
+                ],
+            )
+        ],
+    )
+    assert result.model.workspace.slots[0].id == retained_slot
+    assert result.model.workspace.slots[0].bound_window() == .Some(PhysicalWindowId.new(app, 2))
+    assert result.model.workspace.slots[1].bound_window() == .Some(PhysicalWindowId.new(app, 3))
+}
+
+test "unavailable app is preserved while another app reconciles" {
+    let unavailable = reconcile_test_app(10, 1)
+    let available = reconcile_test_app(20, 1)
+    let initial = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                unavailable,
+                "a",
+                .Some(1),
+                [reconcile_test_window(unavailable, 1, reconcile_test_output())],
+            )
+            reconcile_test_complete(
+                available,
+                "b",
+                .Some(2),
+                [reconcile_test_window(available, 2, reconcile_test_output())],
+            )
+        ],
+    )
+    let unavailable_observation: AppObservation = .Unavailable {
+        app: unavailable
+        error: "timeout"
+    }
+    let result = reconcile_test_run(
+        initial.model,
+        2,
+        [
+            unavailable_observation
+            reconcile_test_complete(
+                available,
+                "b",
+                .Some(3),
+                [reconcile_test_window(available, 3, reconcile_test_output())],
+            )
+        ],
+    )
+    assert (result.model.workspace.slots.any { slot =>
+        match slot.bound_window() {
+            .Some(window) => window.app == unavailable
+            .None => false
+        }
+    })
+    assert (result.model.workspace.slots.any { slot =>
+        match slot.bound_window() {
+            .Some(window) => window.window_id == 3
+            .None => false
+        }
+    })
+}
+
+test "termination only removes the matching process incarnation" {
+    let old = reconcile_test_app(10, 1)
+    let new = reconcile_test_app(10, 2)
+    let initial = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                old,
+                "a",
+                .Some(1),
+                [reconcile_test_window(old, 1, reconcile_test_output())],
+            )
+            reconcile_test_complete(
+                new,
+                "a",
+                .Some(2),
+                [reconcile_test_window(new, 2, reconcile_test_output())],
+            )
+        ],
+    )
+    let terminated: AppObservation = .Terminated(old)
+    let result = reconcile_test_run(initial.model, 2, [terminated])
+    assert result.model.workspace.slots.len() == 1
+    assert result.model.workspace.slots[0].bound_window() == .Some(PhysicalWindowId.new(new, 2))
+}
+
+test "valid ghostty replacement preserves slot" {
+    let ghostty = reconcile_test_app(10, 1)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(1),
+                [reconcile_test_window(ghostty, 1, reconcile_test_output())],
+            )
+        ],
+    )
+    let slot = first.model.workspace.slots[0].id
+    let evidence = Reconciliation.Evidence.default()
+    evidence.previous_placements.insert(slot, reconcile_test_output())
+    let result = reconcile(
+        first.model,
+        NativeObservation {
+            cycle: 2
+            mouse_down: false
+            applications: [
+                reconcile_test_complete(
+                    ghostty,
+                    "com.mitchellh.ghostty",
+                    .Some(2),
+                    [reconcile_test_window(ghostty, 2, reconcile_test_output())],
+                )
+            ]
+        },
+        evidence,
+        Settings.for_output(reconcile_test_output()),
+    )
+    assert result.model.workspace.slots.len() == 1
+    assert result.model.workspace.slots[0].id == slot
+    assert result.model.workspace.slots[0].bound_window() == .Some(PhysicalWindowId.new(ghostty, 2))
+    assert result.decisions.len() == 1
+    assert result.decisions[0] is .NativeTabReplaced
+}
+
+test "finder tab replacement keeps its slot and place in the row" {
+    let finder = reconcile_test_app(10, 1)
+    let calendar = reconcile_test_app(20, 1)
+    let left = Rect.new(0, 0, 500, 800)
+    let right = Rect.new(500, 0, 500, 800)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                finder,
+                "com.apple.finder",
+                .Some(1),
+                [reconcile_test_window(finder, 1, left)],
+            )
+            reconcile_test_complete(
+                calendar,
+                "com.apple.iCal",
+                .Some(2),
+                [reconcile_test_window(calendar, 2, right)],
+            )
+        ],
+    )
+    let order: Vec<SlotId> = []
+    for slot in first.model.workspace.slots {
+        order.push(slot.id)
+    }
+    let evidence = Reconciliation.Evidence.default()
+    evidence.previous_placements.insert(order[0], left)
+    evidence.previous_placements.insert(order[1], right)
+    let result = reconcile(
+        first.model,
+        NativeObservation {
+            cycle: 2
+            mouse_down: false
+            applications: [
+                reconcile_test_complete(
+                    finder,
+                    "com.apple.finder",
+                    .Some(3),
+                    [reconcile_test_window(finder, 3, left)],
+                )
+            ]
+        },
+        evidence,
+        Settings.for_output(reconcile_test_output()),
+    )
+    let slots = result.model.workspace.slots
+    assert slots.len() == 2
+    assert slots[0].id == order[0]
+    assert slots[1].id == order[1]
+    assert slots[0].bound_window() == .Some(PhysicalWindowId.new(finder, 3))
+    assert slots[1].bound_window() == .Some(PhysicalWindowId.new(calendar, 2))
+    let expected: Vec<Decision> = [
+        .NativeTabReplaced {
+            slot: order[0]
+            previous: PhysicalWindowId.new(finder, 1)
+            current: PhysicalWindowId.new(finder, 3)
+        }
+    ]
+    assert result.decisions == expected
+}
+
+test "clamped tab replacement keeps its slot at the outgoing frame" {
+    let (order, result) = reconcile_test_clamped_tab_switch(Rect.new(0, 0, 600, 500))
+    let slots = result.model.workspace.slots
+    assert slots.len() == 2
+    assert slots[0].id == order[0]
+    assert slots[1].id == order[1]
+    assert slots[0].bound_window() == .Some(PhysicalWindowId.new(reconcile_test_app(10, 1), 3))
+    let expected: Vec<Decision> = [
+        .NativeTabReplaced {
+            slot: order[0]
+            previous: PhysicalWindowId.new(reconcile_test_app(10, 1), 1)
+            current: PhysicalWindowId.new(reconcile_test_app(10, 1), 3)
+        }
+    ]
+    assert result.decisions == expected
+}
+
+test "a window matching neither frame still gets a new slot" {
+    let (order, result) = reconcile_test_clamped_tab_switch(Rect.new(100, 0, 300, 300))
+    let slots = result.model.workspace.slots
+    assert slots.len() == 2
+    assert slots[0].id == order[1]
+    assert slots[1].id != order[0]
+    match slots[1].bound_window() {
+        .Some(window) => assert window.window_id == 3
+        .None => assert false
+    }
+}
+
+test "ambiguous ghostty replacement reserves the slot without a write" {
+    let ghostty = reconcile_test_app(10, 1)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(1),
+                [reconcile_test_window(ghostty, 1, reconcile_test_output())],
+            )
+        ],
+    )
+    let shifted = Rect.new(0, 0, 500, 800)
+    let result = reconcile_test_run(
+        first.model,
+        2,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [reconcile_test_window(ghostty, 2, shifted)],
+            )
+        ],
+    )
+    assert result.model.workspace.slots[0].binding is .Unresolved
+    assert result.placements.len() == 1
+    assert result.placements[0].window == .None
+    assert result.placements[0].frame == reconcile_test_output()
+    let retried = reconcile_test_run(
+        result.model,
+        3,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [reconcile_test_window(ghostty, 2, shifted)],
+            )
+        ],
+    )
+    assert retried.model.workspace.slots.len() == 1
+    assert retried.model.workspace.slots[0].binding is .Unresolved
+}
+
+test "unresolved ghostty slot expires after bounded settling" {
+    let ghostty = reconcile_test_app(10, 1)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(1),
+                [reconcile_test_window(ghostty, 1, reconcile_test_output())],
+            )
+        ],
+    )
+    let shifted = Rect.new(0, 0, 500, 800)
+    let settling = reconcile_test_run(
+        first.model,
+        2,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [reconcile_test_window(ghostty, 2, shifted)],
+            )
+        ],
+    )
+    let still_settling = reconcile_test_run(
+        settling.model,
+        4,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .None,
+                [],
+            )
+        ],
+    )
+    assert still_settling.model.workspace.slots.len() == 1
+    let expired = reconcile_test_run(
+        still_settling.model,
+        5,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .None,
+                [],
+            )
+        ],
+    )
+    assert expired.model.workspace.slots.is_empty()
+    assert expired.decisions.len() == 1
+    assert expired.decisions[0] is .WindowRemoved
+}
+
+test "incomplete observations do not advance ghostty settling" {
+    let ghostty = reconcile_test_app(10, 1)
+    let first = reconcile_test_run(
+        Model.default(),
+        1,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(1),
+                [reconcile_test_window(ghostty, 1, reconcile_test_output())],
+            )
+        ],
+    )
+    let shifted = Rect.new(0, 0, 500, 800)
+    let ambiguous = reconcile_test_run(
+        first.model,
+        2,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [reconcile_test_window(ghostty, 2, shifted)],
+            )
+        ],
+    )
+    let mouse_down = reconcile(
+        ambiguous.model,
+        NativeObservation { cycle: 7, mouse_down: true, applications: [] },
+        Reconciliation.Evidence.default(),
+        Settings.for_output(reconcile_test_output()),
+    )
+    let unavailable: AppObservation = .Unavailable {
+        app: ghostty
+        error: "timed out"
+    }
+    let after_unavailable = reconcile_test_run(mouse_down.model, 8, [unavailable])
+    let retried = reconcile_test_run(
+        after_unavailable.model,
+        9,
+        [
+            reconcile_test_complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [reconcile_test_window(ghostty, 2, shifted)],
+            )
+        ],
+    )
+    assert retried.model.workspace.slots.len() == 1
+    assert retried.model.workspace.slots[0].binding is .Unresolved
+}
+
+test "mouse down defers all model changes" {
+    let app = reconcile_test_app(10, 1)
+    let model = Model.default()
+    let result = reconcile(
+        model,
+        NativeObservation {
+            cycle: 1
+            mouse_down: true
+            applications: [
+                reconcile_test_complete(
+                    app,
+                    "a",
+                    .Some(1),
+                    [reconcile_test_window(app, 1, reconcile_test_output())],
+                )
+            ]
+        },
+        Reconciliation.Evidence.default(),
+        Settings.for_output(reconcile_test_output()),
+    )
+    assert result.model == model
+    let expected: Vec<Decision> = [.MouseDownDeferred]
+    assert result.decisions == expected
+}
+
+test "a native tab handoff is pending only at its tiles frame" {
+    let tabs = reconcile_test_app(10, 1)
+    let tile = Rect.new(0, 0, 620, 800)
+    let bound_window = reconcile_test_window(tabs, 1, tile).id
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                Slot {
+                    id: SlotId.new(1)
+                    binding: .Bound(bound_window)
+                }
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 2
+    }
+    let evidence = Reconciliation.Evidence.default()
+    evidence.previous_placements.insert(SlotId.new(1), tile)
+    let settings = Settings.for_output(reconcile_test_output())
+    let incoming = reconcile_test_window(tabs, 2, tile)
+    assert native_tab_handoff_pending(
+        model,
+        evidence,
+        settings,
+        incoming,
+        [reconcile_test_window(tabs, 1, tile), incoming.clone()],
+    )
+    assert native_tab_handoff_pending(
+        model,
+        evidence,
+        settings,
+        incoming,
+        [incoming.clone()],
+    )
+    let elsewhere = Rect.new(620, 0, 380, 800)
+    let opened = reconcile_test_window(tabs, 3, elsewhere)
+    assert !native_tab_handoff_pending(
+        model,
+        evidence,
+        settings,
+        opened,
+        [reconcile_test_window(tabs, 1, tile), opened.clone()],
+    )
+    assert !native_tab_handoff_pending(
+        model,
+        evidence,
+        settings,
+        incoming,
+        [reconcile_test_window(tabs, 1, elsewhere)],
+    )
+}
+
+test "frame matched replacement succeeds without previous focused or with lagging focus" {
+    let tabs = reconcile_test_app(10, 1)
+    let tile = Rect.new(0, 0, 620, 800)
+    let bound_window = reconcile_test_window(tabs, 1, tile).id
+    let model = Model {
+        workspace: Workspace {
+            slots: [
+                Slot {
+                    id: SlotId.new(1)
+                    binding: .Bound(bound_window)
+                }
+            ]
+        }
+        continuity: std.BTreeMap.new()
+        next_slot_id: 2
+    }
+    let evidence = Reconciliation.Evidence.default()
+    evidence.previous_placements.insert(SlotId.new(1), tile)
+    let settings = Settings.for_output(reconcile_test_output())
+
+    let focused_result = reconcile(
+        model,
+        NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                reconcile_test_complete(
+                    tabs,
+                    "com.example.tabs",
+                    .Some(2),
+                    [reconcile_test_window(tabs, 2, tile)],
+                )
+            ]
+        },
+        evidence,
+        settings,
+    )
+    assert focused_result.model.workspace.slots.len() == 1
+    assert focused_result.model.workspace.slots[0].id == SlotId.new(1)
+    assert focused_result.model.workspace.slots[0].bound_window() == .Some(PhysicalWindowId.new(tabs, 2))
+
+    let lagging_result = reconcile(
+        model,
+        NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                reconcile_test_complete(
+                    tabs,
+                    "com.example.tabs",
+                    .None,
+                    [reconcile_test_window(tabs, 2, tile)],
+                )
+            ]
+        },
+        evidence,
+        settings,
+    )
+    assert lagging_result.model.workspace.slots.len() == 1
+    assert lagging_result.model.workspace.slots[0].id == SlotId.new(1)
+    assert lagging_result.model.workspace.slots[0].bound_window() == .Some(PhysicalWindowId.new(tabs, 2))
+}

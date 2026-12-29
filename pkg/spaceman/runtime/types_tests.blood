@@ -1,0 +1,128 @@
+/// Spine unit tests for `spaceman.runtime` core types, display outputs, and privacy invariants.
+namespace spaceman.runtime
+
+test "window operation failure status round-trips through classifier" {
+    assert window_operations_failed_status(1) == "1 window operation failed"
+    assert window_operations_failed_status(3) == "3 window operations failed"
+    assert is_window_operations_failed_error("1 window operation failed")
+    assert is_window_operations_failed_error("12 window operations failed")
+    assert !is_window_operations_failed_error(" window operation failed")
+    assert !is_window_operations_failed_error("abc window operations failed")
+    assert !is_window_operations_failed_error("Update failed: disk full")
+}
+
+test "WindowRuleProbe Show omits title" {
+    let probe = WindowRuleProbe {
+        bundle_id: "com.example.app"
+        title: .Some("secret-private-title")
+        resolved: true
+    }
+    let rendered = "$probe"
+    assert std.text.contains(rendered, "com.example.app")
+    assert !std.text.contains(rendered, "secret-private-title")
+}
+
+test "DisplayTopology classifies builtin-only and external displays" {
+    let desktop = DisplayTopology.from_builtin_flags([false, false])
+    assert !desktop.is_builtin_only()
+    assert desktop.has_external()
+
+    let laptop = DisplayTopology.from_builtin_flags([true])
+    assert laptop.is_builtin_only()
+    assert !laptop.has_external()
+
+    let docked = DisplayTopology.from_builtin_flags([true, false])
+    assert !docked.is_builtin_only()
+    assert docked.has_external()
+}
+
+test "DisplayOutputs labels twin displays left and right" {
+    let left = DisplayOutput {
+        id: "disp-left"
+        name: "Studio Display (1)"
+        frame: spaceman.Rect.new(0, 0, 2560, 1410)
+        is_main: true
+    }
+    let right = DisplayOutput {
+        id: "disp-right"
+        name: "Studio Display (2)"
+        frame: spaceman.Rect.new(2560, 0, 2560, 1410)
+        is_main: false
+    }
+    let built: std.Result<DisplayOutputs, SnapshotError> = try {
+        .Ok(DisplayOutputs.new([left.clone(), right.clone()])?)
+    } catch {
+        error => .Err(error)
+    }
+    let .Ok(outputs) = built else {
+        assert false
+        return
+    }
+    assert outputs.label(left) == "Studio Display (left)"
+    assert outputs.label(right) == "Studio Display (right)"
+    assert outputs.selector_for(left) == .Main
+    assert outputs.selector_for(right) == .Secondary
+}
+
+test "ManagementScope parses and rejects invalid values" {
+    let parsed: std.Result<ManagementScope, Error> = try {
+        .Ok(ManagementScope.parse("both")?)
+    } catch {
+        error => .Err(error)
+    }
+    assert parsed == .Ok(.Both)
+    assert ManagementScope.Main.manages_selector(.Main)
+    assert !ManagementScope.Main.manages_selector(.Secondary)
+    assert ManagementScope.Both.manages_selector(.Preferred("uuid"))
+}
+
+test "PointerBounds tracks drag envelope" {
+    let bounds = PointerBounds.point((10, 20))
+    bounds.extend((30, 5))
+    assert bounds == PointerBounds { min_x: 10, max_x: 30, min_y: 5, max_y: 20 }
+    assert bounds.entirely_inside(spaceman.Rect.new(0, 0, 50, 50))
+    assert !bounds.entirely_inside(spaceman.Rect.new(0, 0, 30, 50))
+}
+
+test "ReturnFromSettings brings Spaceman back only from System Settings" {
+    let t0 = std.time.Instant { ns: 100_000_000_000 }
+    let in_settings = SettingsFocus {
+        settings_frontmost: true
+        spaceman_active: false
+    }
+    let sheet_closing = SettingsFocus {
+        settings_frontmost: false
+        spaceman_active: false
+    }
+    let back_in_spaceman = SettingsFocus {
+        settings_frontmost: false
+        spaceman_active: true
+    }
+
+    let returning = ReturnFromSettings {}
+    assert !returning.poll(t0, in_settings)
+
+    // Immediate grant while System Settings is frontmost returns once.
+    returning.note_granted(t0)
+    assert returning.poll(t0, in_settings)
+    assert !returning.is_pending()
+    assert !returning.poll(spaceman.instant_add(t0, spaceman.duration_from_ms(500)), in_settings)
+
+    // Waiting for a Touch ID or password sheet to dismiss still returns within the window.
+    returning.note_granted(t0)
+    assert !returning.poll(t0, sheet_closing)
+    assert returning.is_pending()
+    assert returning.poll(spaceman.instant_add(t0, spaceman.duration_from_secs(1)), in_settings)
+    assert !returning.is_pending()
+
+    // Switching to another app past the window cancels instead of stealing focus later.
+    returning.note_granted(t0)
+    assert !returning.poll(spaceman.instant_add(t0, spaceman.duration_from_secs(1)), sheet_closing)
+    assert !returning.poll(spaceman.instant_add(t0, spaceman.duration_from_secs(4)), in_settings)
+    assert !returning.is_pending()
+
+    // Already active in Spaceman cancels cleanly.
+    returning.note_granted(t0)
+    assert !returning.poll(t0, back_in_spaceman)
+    assert !returning.is_pending()
+}

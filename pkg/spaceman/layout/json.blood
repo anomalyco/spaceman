@@ -1,0 +1,114 @@
+/// Exact serde-compatible JSON codec for `LayoutTree`.
+namespace spaceman
+
+/// Matches `serde_json`'s default `remaining_depth = 128`, which decrements before entering each
+/// JSON container (object or array) and fails at 0, allowing at most 127 nested containers.
+/// (Note `std.json.MAX_DEPTH` is 128 inclusive; this guard is strictly 127.)
+priv const LAYOUT_JSON_MAX_DEPTH: u64 = 128
+
+priv fn layout_enter_json_container(depth: u64) -> u64 fails { JsonError } {
+    let next = depth + 1
+    if next >= LAYOUT_JSON_MAX_DEPTH {
+        fail json_fail("layout JSON recursion limit exceeded")
+    }
+    next
+}
+
+priv fn layout_write_node_json(node: LayoutNode, mut w: std.json.Writer) {
+    match node {
+        .Leaf(slot) => {
+            w.object { w =>
+                w.field_u64("Leaf", slot.raw)
+            }
+        }
+        .Split { axis, auto_axis, children } => {
+            w.object { w =>
+                w.field_object("Split") { w =>
+                    w.key("axis")
+                    axis.write_json(mut w)
+                    if auto_axis {
+                        w.field_bool("auto_axis", true)
+                    }
+                    w.field_array("children") { w =>
+                        for child in children {
+                            w.object { w =>
+                                w.field_u64("weight", child.weight.to_u64())
+                                w.key("node")
+                                layout_write_node_json(child.node, mut w)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn layout_decode_node_json(
+    cursor: std.json.Cursor,
+    depth: u64,
+) -> LayoutNode fails { JsonError } {
+    let node_depth = layout_enter_json_container(depth)?
+    let variant = read_variant_key(cursor, "layout node")?
+    if variant == "Leaf" {
+        let raw = read_u64(read_field(cursor, "Leaf")?)?
+        .Leaf(SlotId.new(raw))
+    } else if variant == "Split" {
+        let body = read_field(cursor, "Split")?
+        let body_depth = layout_enter_json_container(node_depth)?
+        check_no_duplicate_keys(body)?
+        let axis = Axis.from_json_cursor(read_field(body, "axis")?)?
+        let auto_axis = match find_field(body, "auto_axis")? {
+            .Some(field) => read_bool(field)?
+            .None => false
+        }
+        let list = read_field(body, "children")?
+        expect_array(list)?
+        let list_depth = layout_enter_json_container(body_depth)?
+        let iter = list
+        let children: Vec<LayoutChild> = []
+        while step_elem(mut iter)? is .Some(item) {
+            let child_depth = layout_enter_json_container(list_depth)?
+            check_no_duplicate_keys(item)?
+            let weight = read_u32(read_field(item, "weight")?)?
+            let node = layout_decode_node_json(read_field(item, "node")?, child_depth)?
+            children.push(layout_child(weight, move node))
+        }
+        .Split { axis, auto_axis, children: move children }
+    } else {
+        fail json_fail(json_unknown_variant(variant, ["Leaf", "Split"]))
+    }
+}
+
+pub fn LayoutTree.write_json(tree: LayoutTree, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("root")
+        layout_write_node_json(tree.root, mut w)
+    }
+}
+
+priv fn layout_decode_tree_json(
+    cursor: std.json.Cursor,
+    outer_depth: u64,
+) -> LayoutTree fails { JsonError } {
+    let tree_depth = layout_enter_json_container(outer_depth)?
+    check_no_duplicate_keys(cursor)?
+    let root = layout_decode_node_json(read_field(cursor, "root")?, tree_depth)?
+    layout_tree_from_root(move root)
+}
+
+pub fn LayoutTree.from_json_cursor(cursor: std.json.Cursor) -> LayoutTree fails { JsonError } {
+    layout_decode_tree_json(cursor, 0)?
+}
+
+pub fn LayoutTree.to_json_str(tree: LayoutTree) -> str {
+    let w = std.json.Writer.new()
+    tree.write_json(mut w)
+    w.finish()
+}
+
+pub fn LayoutTree.from_json_str(text: str) -> LayoutTree fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    LayoutTree.from_json_cursor(root)?
+}

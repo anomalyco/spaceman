@@ -1,0 +1,89 @@
+namespace spaceman
+
+priv fn replay_test_error_kind(input: str) -> str {
+    let result = try Replay.run_json(input)
+    match result {
+        .Ok(_) => "ok"
+        .Err(error) => {
+            match error {
+                .InvalidJson => "json"
+                .InvalidModel => "model"
+                .InvalidSettings => "settings"
+            }
+        }
+    }
+}
+
+priv fn replay_test_ghostty_fixture() -> str {
+    "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":1440,\"height\":900},\"frame_tolerance\":2},\"observations\":[{\"cycle\":1,\"mouse_down\":false,\"applications\":[{\"status\":\"complete\",\"app\":{\"id\":{\"pid\":42,\"launched_at\":1000},\"bundle_id\":\"com.mitchellh.ghostty\"},\"focused\":{\"app\":{\"pid\":42,\"launched_at\":1000},\"window_id\":101},\"windows\":[{\"id\":{\"app\":{\"pid\":42,\"launched_at\":1000},\"window_id\":101},\"frame\":{\"x\":0,\"y\":0,\"width\":1440,\"height\":900}}]}]},{\"cycle\":2,\"mouse_down\":false,\"applications\":[{\"status\":\"complete\",\"app\":{\"id\":{\"pid\":42,\"launched_at\":1000},\"bundle_id\":\"com.mitchellh.ghostty\"},\"focused\":{\"app\":{\"pid\":42,\"launched_at\":1000},\"window_id\":102},\"windows\":[{\"id\":{\"app\":{\"pid\":42,\"launched_at\":1000},\"window_id\":102},\"frame\":{\"x\":0,\"y\":0,\"width\":1440,\"height\":900}}]}]}]}"
+}
+
+test "run_json replays a slot preserving ghostty native tab replacement" {
+    let output = Replay.run_json(replay_test_ghostty_fixture())?
+    assert output.contains("\"steps\"")
+    assert std.text.count(output, "\"placements\"") == 2
+    assert std.text.count(output, "\"native_tab_replaced\"") == 1
+    assert output.contains("\"slot\": 1")
+    assert std.text.count(output, "\"id\": 1") == 2
+    assert output.contains("\"window_id\": 101")
+    assert output.contains("\"window_id\": 102")
+}
+
+test "run_json rejects malformed json, duplicate keys, and unknown spacing fields" {
+    let cases: Vec<str> = [
+        ""
+        "{}{}"
+        "{\"settings\":{},\"settings\":{}}"
+        "{\"model\":{\"workspace\":{\"slots\":[]},\"continuity\":[[{\"pid\":1,\"launched_at\":1},{}],[{\"pid\":1,\"launched_at\":1},{}]],\"next_slot_id\":1},\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]}"
+        "{\"evidence\":{\"previous_placements\":[[1,{\"x\":0,\"y\":0,\"width\":10,\"height\":10}],[1,{\"x\":0,\"y\":0,\"width\":10,\"height\":10}]]},\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]}"
+        "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100},\"spacing\":{\"mystery\":4}},\"observations\":[]}"
+    ]
+    for input in cases {
+        assert replay_test_error_kind(input) == "json"
+    }
+}
+
+test "run_json rejects structurally invalid models" {
+    let duplicate_slot = "{\"model\":{\"workspace\":{\"slots\":[{\"id\":1,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":1}},{\"id\":1,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":2}}]},\"continuity\":[],\"next_slot_id\":2},\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]}"
+    let next_slot_too_small = "{\"model\":{\"workspace\":{\"slots\":[{\"id\":1,\"binding\":{\"state\":\"bound\",\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":1}}]},\"continuity\":[],\"next_slot_id\":1},\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]}"
+    assert replay_test_error_kind(duplicate_slot) == "model"
+    assert replay_test_error_kind(next_slot_too_small) == "model"
+}
+
+test "run_json rejects invalid settings" {
+    let zero_width = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":0,\"height\":100}},\"observations\":[]}"
+    let zero_height = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":0}},\"observations\":[]}"
+    let negative_tolerance = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100},\"frame_tolerance\":-1},\"observations\":[]}"
+    assert replay_test_error_kind(zero_width) == "settings"
+    assert replay_test_error_kind(zero_height) == "settings"
+    assert replay_test_error_kind(negative_tolerance) == "settings"
+}
+
+test "settings write_json omits default spacing and layout" {
+    let settings = Settings.for_output(Rect.new(0, 0, 1000, 800))
+    let w = std.json.Writer.new()
+    settings.write_json(mut w)
+    let text = w.finish()
+    let expected = "{\"output\":{\"x\":0,\"y\":0,\"width\":1000,\"height\":800},\"frame_tolerance\":2}"
+    assert text == expected
+    assert !text.contains("\"spacing\"")
+    assert !text.contains("\"layout\"")
+}
+
+test "evidence write_json omits empty previous frames and sorts map keys" {
+    let empty = Reconciliation.Evidence.default()
+    let empty_writer = std.json.Writer.new()
+    empty.write_json(mut empty_writer)
+    assert empty_writer.finish() == "{\"previous_placements\":[]}"
+
+    let evidence = Reconciliation.Evidence.default()
+    evidence.previous_placements.insert(SlotId.new(3), Rect.new(7, 8, 9, 10))
+    evidence.previous_placements.insert(SlotId.new(1), Rect.new(1, 2, 3, 4))
+    evidence.previous_frames.insert(SlotId.new(5), Rect.new(15, 16, 17, 18))
+    evidence.previous_frames.insert(SlotId.new(2), Rect.new(11, 12, 13, 14))
+    let w = std.json.Writer.new()
+    evidence.write_json(mut w)
+    let text = w.finish()
+    let expected = "{\"previous_placements\":[[1,{\"x\":1,\"y\":2,\"width\":3,\"height\":4}],[3,{\"x\":7,\"y\":8,\"width\":9,\"height\":10}]],\"previous_frames\":[[2,{\"x\":11,\"y\":12,\"width\":13,\"height\":14}],[5,{\"x\":15,\"y\":16,\"width\":17,\"height\":18}]]}"
+    assert text == expected
+}

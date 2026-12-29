@@ -1,0 +1,240 @@
+/// Abstract main-thread host service consumed by `AppLoop` alongside `spaceman.InputPort`, plus
+/// its startup, probe, and tick companion types. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Category of a `LoopHost` operation failure.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoopHost.Error.Kind {
+    Unavailable
+    PermissionRequired
+    Persist
+    Input
+    Ui
+    Update
+}
+
+/// Failure returned by a fallible `LoopHost` service operation.
+@derive(Eq)
+pub struct LoopHost.Error {
+    pub kind: LoopHost.Error.Kind
+    pub message: str
+}
+
+pub fn LoopHost.Error.to_str(error: LoopHost.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for LoopHost.Error {
+    fn show(error: LoopHost.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// What the host run loop should do after an `AppLoop` tick or fast-action drain.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TickOutcome {
+    Continue
+    Quit
+    TerminateAppKit
+}
+
+/// Non-blocking poll result from the worker-to-main channel.
+@derive(Eq, Show)
+pub enum WorkerPoll {
+    Empty
+    Disconnected
+    Item { result: WorkerResult }
+}
+
+/// One incoming control-socket request routed into `AppLoop`.
+@derive(Eq, Show)
+pub struct ControlRequest {
+    pub id: u64
+    pub command: spaceman.ControlCommand
+}
+
+/// Request sent to the background Launch at Login / config probe.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoginRequest {
+    Refresh
+    Toggle
+    Set { state: spaceman.ToggleState }
+}
+
+/// Operating mode of the trackpad swipe monitor.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwipeMonitorMode {
+    Off
+    ListenOnly
+    SuppressScroll
+}
+
+/// Desired configuration of the trackpad swipe monitor.
+@derive(Copy, Eq, Show)
+pub struct SwipeMonitorConfig {
+    pub mode: SwipeMonitorMode
+    pub fingers: spaceman.Fingers
+    pub threshold: spaceman.Swipe.Threshold
+}
+
+/// Main-thread settings read from `config.toml` at startup and whenever the background probe
+/// notices a modified file.
+@derive(Eq, Show)
+pub struct SettingsSnapshot {
+    pub hud: bool
+    pub shortcuts: spaceman.Shortcuts
+    pub trackpad_swipe: bool
+    pub swipe_fingers: spaceman.Fingers
+    pub swipe_threshold: spaceman.Swipe.Threshold
+    pub trackpad_swipe_suppress_scroll: bool
+    pub menu_bar_icon: spaceman.MenuBarIcon
+    pub labs: spaceman.LabsConfig
+    pub pause_on_builtin_display: bool
+}
+
+pub fn SettingsSnapshot.from_config(config: spaceman.config.Config) -> SettingsSnapshot {
+    SettingsSnapshot {
+        hud: config.hud()
+        shortcuts: config.shortcuts()
+        trackpad_swipe: config.trackpad_swipe()
+        swipe_fingers: config.swipe_fingers()
+        swipe_threshold: config.trackpad_swipe_threshold()
+        trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll()
+        menu_bar_icon: config.menu_bar_icon()
+        labs: config.labs()
+        pause_on_builtin_display: config.pause_on_builtin_display()
+    }
+}
+
+/// Background probe reading received on the main thread without blocking on XPC or disk I/O.
+@derive(Eq, Show)
+pub struct HostProbe {
+    /// A fresh Launch at Login reading, present only when it changed or was explicitly requested.
+    pub launch_at_login: Option<std.Result<LoginItemStatus, str>> = .None
+    /// True when `launch_at_login` came from an explicit Toggle/Set request.
+    pub login_change_requested: bool = false
+    pub config_stamp: Option<std.time.Timestamp> = .None
+    /// The settings read for `config_stamp`, when that config loaded.
+    pub config: Option<SettingsSnapshot> = .None
+}
+
+/// Initial state passed to `AppLoop.new`.
+@derive(Eq, Show)
+pub struct AppLoopInit {
+    pub scope: ManagementScope
+    pub hotkey_workspaces: Vec<spaceman.WorkspaceId>
+    pub settings: SettingsSnapshot
+    pub config_stamp: Option<std.time.Timestamp>
+    pub trusted: bool
+    pub setup_tour_open: bool
+    pub paused_after_skip: bool
+    pub launch_status: std.Result<LoginItemStatus, str>
+    pub build_version: str
+}
+
+/// Everything `AppLoop` reads from or drives on the main thread (excluding `spaceman.InputPort`).
+///
+/// `AppLoop` never depends on `Backend`; it talks to the worker strictly through
+/// `send_worker`, `try_recv_worker`, and `set_cancelled`.
+pub service LoopHost {
+    // Clock and diagnostics
+    fn now() -> std.time.Instant
+    fn unix_millis() -> u64
+    fn log(line: str)
+
+    // Queues and worker
+    fn try_recv_action() -> Option<Action>
+    fn enqueue_action(move action: Action) -> bool
+    fn try_recv_control() -> Option<ControlRequest>
+    fn respond_control(id: u64, response: std.Result<str, str>)
+    fn send_worker(move command: WorkerCommand) -> bool
+    fn try_recv_worker() -> WorkerPoll
+    fn set_cancelled(state: spaceman.ToggleState)
+
+    // Background probe and post-skip pause marker
+    fn try_recv_probe() -> Option<HostProbe>
+    fn request_login(request: LoginRequest) -> bool
+    fn record_paused_after_skip()
+    fn clear_paused_after_skip()
+
+    // System reads and AX event monitor
+    fn accessibility_trusted() -> bool
+    fn outputs() -> DisplayOutputs fails { LoopHost.Error }
+    fn display_topology() -> Option<DisplayTopology>
+    fn displays_asleep() -> bool
+    fn screen_locked() -> bool
+    fn frontmost_application() -> Option<spaceman.AppInstanceId>
+    fn mouse_down() -> bool
+    fn any_mouse_button_down() -> bool
+    fn mouse_position() -> Option<(i32, i32)>
+    fn windows_at_point(point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    fn hover_window_at(point: (i32, i32), outputs: DisplayOutputs) -> Option<u32>
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    fn take_active_space_changed() -> bool
+    fn last_active_space_change() -> Option<std.time.Instant>
+    fn last_space_gesture() -> Option<std.time.Instant>
+    fn mission_control_active(outputs: DisplayOutputs) -> bool
+    fn last_mission_control() -> Option<std.time.Instant>
+    fn take_events_dirty() -> bool
+    fn take_window_created() -> bool
+    fn take_frontmost_changed() -> bool
+    fn take_session_locked() -> bool
+    fn invalidate_events()
+
+    // Taps and symbolic hotkey recovery
+    fn sync_swipe_monitor(config: SwipeMonitorConfig) fails { LoopHost.Error }
+    fn swipe_monitor_healthy() -> bool
+    fn set_option_click_guard(state: spaceman.ToggleState) fails { LoopHost.Error }
+    fn restore_command_tab() -> str fails { LoopHost.Error }
+
+    // Permission guide
+    fn permission_required_error() -> str
+    fn permission_paused_status() -> str
+    fn permission_guide_active() -> bool
+    fn show_permission_guide()
+    fn close_permission_guide()
+    fn prompt_accessibility_trust() -> bool
+    fn settings_focus() -> SettingsFocus
+
+    // Status item
+    fn set_status_text(text: str)
+    fn clear_status_text()
+    fn set_status_automatic(state: spaceman.ToggleState)
+    fn set_status_accessibility(state: spaceman.ToggleState)
+    fn set_status_hud(state: spaceman.ToggleState)
+    fn set_status_visible(state: spaceman.ToggleState)
+    fn set_status_launch_at_login(status: LoginItemStatus)
+    fn set_status_update(version: Option<str>)
+    fn set_status_layouts(layouts: [WorkspaceLayout])
+    fn set_status_menu(menu: [DisplayWorkspaces])
+
+    // UI publish and host callbacks
+    fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange)
+    fn publish_hud(move event: UiHudEvent)
+    fn publish_toast(move toast: UiHudEvent.Toast)
+    fn publish_window_overlay(move news: UiWindowOverlay.News)
+    fn publish_drag_outline(outline: Option<UiDragOutline>)
+    fn publish_ghost_displays(move displays: Vec<UiGhostDisplay>)
+    fn publish_focus_cues(move cues: UiFocusCues)
+    fn publish_inventory(move inventory: spaceman.OnboardingPlan.Inventory)
+    /// Currently visible Settings pane, or `.None` when the Settings window is closed.
+    fn open_settings_pane() -> Option<spaceman.DeepLink.Pane>
+    fn open_settings() fails { LoopHost.Error }
+    fn open_target(target: spaceman.DeepLink.Target) fails { LoopHost.Error }
+    fn open_setup() fails { LoopHost.Error }
+    fn open_arrange() fails { LoopHost.Error }
+    fn save_hud(state: spaceman.ToggleState) fails { LoopHost.Error }
+
+    // Updater and termination
+    fn updater_status() -> UiUpdateStatus
+    fn updater_revision() -> u64
+    fn updater_ready() -> bool
+    fn updater_check_now()
+    fn updater_confirm_switch()
+    fn updater_open_download()
+    fn updater_install() -> InstallOutcome fails { LoopHost.Error }
+    fn updater_install_on_quit()
+    fn allow_next_termination()
+    fn cancel_pending_termination()
+}

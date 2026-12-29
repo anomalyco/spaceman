@@ -1,0 +1,62 @@
+namespace spaceman
+
+test "config choice enums round-trip their names and defaults" {
+    assert LayoutMode.default() == .Dwindle
+    assert LayoutMode.parse("dwindle") == .Some(.Dwindle)
+    assert LayoutMode.parse("columns") == .Some(.Columns)
+    assert LayoutMode.parse("grid").is_none()
+    assert LayoutMode.Columns.to_str() == "columns"
+
+    assert UpdateChannel.default() == .Stable
+    assert UpdateChannel.parse(UpdateChannel.Dev.to_str()) == .Some(.Dev)
+    assert UpdateChannel.parse("beta").is_none()
+
+    assert HudStyle.default() == .Icons
+    assert HudStyle.parse(HudStyle.Layouts.to_str()) == .Some(.Layouts)
+    assert HudStyle.parse("dots").is_none()
+
+    assert HudPosition.default() == .Bottom
+    assert HudPosition.parse(HudPosition.Top.to_str()) == .Some(.Top)
+    assert HudPosition.parse("left").is_none()
+
+    assert MouseFollowsFocus.default() == .Off
+    assert MouseFollowsFocus.parse(MouseFollowsFocus.Display.to_str()) == .Some(.Display)
+    assert MouseFollowsFocus.parse(MouseFollowsFocus.Window.to_str()) == .Some(.Window)
+    assert MouseFollowsFocus.parse("always").is_none()
+
+    assert MenuBarIcon.default() == .Full
+    assert MenuBarIcon.parse(MenuBarIcon.Compact.to_str()) == .Some(.Compact)
+    assert MenuBarIcon.parse(MenuBarIcon.Off.to_str()) == .Some(.Off)
+    assert MenuBarIcon.parse("tiny").is_none()
+
+    assert RouteWindows.parse(RouteWindows.First.to_str()) == .Some(.First)
+    assert RouteWindows.parse(RouteWindows.All.to_str()) == .Some(.All)
+    assert RouteWindows.parse("none").is_none()
+}
+
+test "parse_resize_to validates dimension and point bounds" {
+    assert parse_resize_to("width", "1")? == (.Horizontal, 1)
+    assert parse_resize_to("height", "16384")? == (.Vertical, 16_384)
+    assert (try parse_resize_to("depth", "400")) is .Err(.InvalidDimension(_))
+    assert (try parse_resize_to("width", "0")) is .Err(.InvalidPoints)
+    assert (try parse_resize_to("width", "-5")) is .Err(.InvalidPoints)
+    assert (try parse_resize_to("height", "16385")) is .Err(.InvalidPoints)
+    assert (try parse_resize_to("height", "abc")) is .Err(.InvalidPoints)
+}
+
+test "LabsConfig.from_fn sets every lab feature independently and rejects retired keys" {
+    let empty = LabsConfig.from_fn { _ => false }
+    assert empty == LabsConfig {}
+    for target in LAB_FEATURES {
+        let labs = LabsConfig.from_fn { feature => feature == target }
+        for feature in LAB_FEATURES {
+            assert labs.is_enabled(feature) == (feature == target)
+        }
+        assert LabFeature.parse(target.key()) == .Some(target)
+        assert !LabFeature.is_retired(target.key())
+    }
+    for retired in RETIRED_LAB_KEYS {
+        assert LabFeature.parse(retired).is_none()
+        assert LabFeature.is_retired(retired)
+    }
+}

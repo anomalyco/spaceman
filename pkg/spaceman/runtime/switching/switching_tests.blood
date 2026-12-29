@@ -1,0 +1,2928 @@
+/// Ported frozen oracle tests for workspace switching, batched park/restore, `ctl switch-target`,
+/// workspace ordering, workspace steps, and slow-float switches.
+///
+/// Oracle sources (under `src/app/tests/`):
+/// - `switching.rs` (25 tests)
+/// - `switch_batch.rs` (16 tests)
+/// - `ctl_switch_target.rs` (3 tests)
+/// - `workspace_order.rs` (7 tests)
+/// - `workspace_steps.rs` (7 tests)
+/// - `reported/slow_float_switch.rs` (4 tests)
+/// - `reported/slow_float_departure.rs` (4 tests, upstream #1037)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct SwitchingSuite {
+}
+
+priv struct SwitchingSuite.Batch {
+    priv runtime: WorkspaceRuntime
+    priv outgoing: Vec<spaceman.PhysicalWindowId>
+    priv incoming: Vec<spaceman.PhysicalWindowId>
+}
+
+priv struct SwitchingSuite.SlowFloat {
+    priv runtime: WorkspaceRuntime
+    priv outgoing: spaceman.PhysicalWindowId
+    priv tile: spaceman.PhysicalWindowId
+    priv floating: spaceman.PhysicalWindowId
+    priv original: spaceman.Rect
+}
+
+priv struct SwitchingSuite.Departure {
+    priv runtime: WorkspaceRuntime
+    priv tile: spaceman.PhysicalWindowId
+    priv floating: spaceman.PhysicalWindowId
+    priv incoming: spaceman.PhysicalWindowId
+    priv original: spaceman.Rect
+}
+
+priv fn SwitchingSuite.named(text: str) -> spaceman.WorkspaceId {
+    match (try spaceman.WorkspaceId.parse(text)) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn SwitchingSuite.secondary_ws(number: u8) -> spaceman.WorkspaceId {
+    match spaceman.WorkspaceId.for_pool(1, number) {
+        .Some(id) => id
+        .None => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn SwitchingSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn SwitchingSuite.main_workspace(runtime: WorkspaceRuntime) -> Option<spaceman.WorkspaceId> {
+    runtime.workspaces.active_for(.Main)
+}
+
+priv fn SwitchingSuite.guarded_app(runtime: WorkspaceRuntime) -> Option<spaceman.AppInstanceId> {
+    match focus_tracker_guard(runtime.focus) {
+        .Some(guard) => guard.app
+        .None => .None
+    }
+}
+
+priv fn SwitchingSuite.switch_result(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)
+}
+
+priv fn SwitchingSuite.switch_ok(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match SwitchingSuite.switch_result(mut runtime, workspace, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.cycle_result(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try cycle_workspace(mut runtime, move outputs)
+}
+
+priv fn SwitchingSuite.back_and_forth_ok(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match (try workspace_back_and_forth(mut runtime, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.swipe_ok(
+    mut runtime: WorkspaceRuntime,
+    swipe: spaceman.Swipe,
+    fingers: spaceman.Fingers,
+    point: (i32, i32),
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match (try swipe_workspace(mut runtime, swipe, fingers, point, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.step_ok(
+    mut runtime: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match (try step_workspace(mut runtime, step, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.move_step_ok(
+    mut runtime: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    follow: spaceman.FollowMode,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match (try move_focused_step(mut runtime, step, follow, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.action_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn SwitchingSuite.outputs_new(move displays: Vec<DisplayOutput>) -> DisplayOutputs {
+    match (try DisplayOutputs.new(move displays)) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+/// One complete application per window, so each window belongs to its own app.
+priv fn SwitchingSuite.observation_for_apps(
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (window, rect) in windows {
+        let pid = window.app.pid
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: "com.example.App$pid"
+            }
+            focused: .Some(window)
+            windows: [test_observed(window, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn SwitchingSuite.menu_entry(
+    workspace: spaceman.WorkspaceId,
+    current: spaceman.ToggleState,
+    apps: [i32],
+) -> MenuWorkspace {
+    MenuWorkspace {
+        workspace
+        current: current.is_on()
+        apps: std.slice.to_vec(apps)
+    }
+}
+
+priv fn SwitchingSuite.persist_count() -> u64 needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    let count: u64 = 0
+    for call in calls {
+        if call == .Persist {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn SwitchingSuite.was_moved(
+    target_window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    calls.any { call =>
+        match call {
+            .SetPosition { window, .. } => window == target_window
+            _ => false
+        }
+    }
+}
+
+priv fn SwitchingSuite.has_call(expected: BackendCall) -> bool needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    calls.any { call => call == expected }
+}
+
+priv fn SwitchingSuite.batch_fixture(
+    outgoing_count: u32,
+    incoming_count: u32,
+) -> SwitchingSuite.Batch needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outgoing: Vec<spaceman.PhysicalWindowId> = []
+    let incoming: Vec<spaceman.PhysicalWindowId> = []
+    let parked_entries: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for n in 0u32..outgoing_count {
+        let win = test_window(10u32 + n)
+        Backend.TestControl.set_frame(win, test_frame(40 + 20 * n.to_i32()))
+        outgoing.push(win)
+    }
+    for n in 0u32..incoming_count {
+        let win = test_window(40u32 + n)
+        let normal = test_frame(60 + 20 * n.to_i32())
+        Backend.TestControl.set_frame(win, test_main_parked_frame(normal))
+        parked_entries.push((win, normal))
+        incoming.push(win)
+    }
+    let runtime = test_runtime_with_parked(parked_entries.view_of())
+    let target = test_ws(2)
+    for win in outgoing {
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+    }
+    for win in incoming {
+        test_bind(mut runtime, target, win)
+    }
+    let _ = Backend.TestControl.take_calls()
+    SwitchingSuite.Batch {
+        runtime: move runtime
+        outgoing: move outgoing
+        incoming: move incoming
+    }
+}
+
+priv fn SwitchingSuite.stuck_tile_beside_restored(
+    mut runtime: WorkspaceRuntime,
+) -> (spaceman.PhysicalWindowId, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    let stuck = SwitchingSuite.app_window(2, 70)
+    let normal = test_frame(200)
+    fake_update_state { mut s =>
+        s.server_frames.insert(stuck, test_main_parked_frame(normal))
+        let _ = s.ordered_out.insert(stuck.window_id)
+        let _ = s.managed_gone.insert(stuck)
+    }
+    assert mark_parked(mut runtime, stuck, normal)
+    test_bind(mut runtime, test_ws(2), stuck)
+    (stuck, normal)
+}
+
+priv fn SwitchingSuite.assert_stuck_tile_kept(
+    runtime: WorkspaceRuntime,
+    stuck: spaceman.PhysicalWindowId,
+    normal: spaceman.Rect,
+) needs { Backend.TestControl } {
+    assert runtime.workspaces.workspace_of(stuck) == .Some(test_ws(2))
+    assert park_table_get(runtime.parked, stuck) == .Some(normal)
+    assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+}
+
+priv fn SwitchingSuite.control_switch_target(
+    workspace: spaceman.WorkspaceId,
+    target: Option<spaceman.SwitchWindowTarget>,
+) -> spaceman.WorkerAction {
+    .SwitchTarget { workspace, target, origin: .Control }
+}
+
+/// Main shows its 1 (window 10), Secondary shows its 1 (window 20) and hides window 30 on its
+/// own Workspace 3, parked. Focus is on `focused`.
+priv fn SwitchingSuite.per_display_desks(
+    focused: spaceman.PhysicalWindowId,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let hidden = SwitchingSuite.app_window(2, 30)
+    let secondary_tile = SwitchingSuite.app_window(2, 20)
+    let main_tile = test_window(10)
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    Backend.TestControl.set_frame(main_tile, test_frame(50))
+    Backend.TestControl.set_frame(secondary_tile, test_frame(1050))
+    Backend.TestControl.set_frame(hidden, test_main_parked_frame(test_frame(1100)))
+    let config = test_parse_config(
+        "version = 1\n[settings]\nper_display_workspaces = true\n",
+    )
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    parked.insert(hidden, test_frame(1100))
+    Backend.TestControl.seed_parked(parked.clone())
+    let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+    runtime.note_outputs(test_outputs())
+    test_bind(mut runtime, test_ws(1), main_tile)
+    test_bind(mut runtime, SwitchingSuite.secondary_ws(1), secondary_tile)
+    test_bind(mut runtime, SwitchingSuite.secondary_ws(3), hidden)
+    runtime
+}
+
+priv fn SwitchingSuite.order_config(order: str) -> spaceman.config.Config {
+    let source = "version = 1\n[settings]\n$order\n[[workspaces]]\nworkspace = \"Q\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"W\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"E\"\nmonitor = \"main\"\n"
+    test_parse_config(source)
+}
+
+/// Workspaces 1, Q, W and E on the main display, each holding one window; 1 is visible.
+priv fn SwitchingSuite.keyboard_row(
+    order: str,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let runtime = test_runtime_with_config(SwitchingSuite.order_config(order))
+    let pairs: [(u32, spaceman.WorkspaceId); 4] = [
+        (10u32, spaceman.WorkspaceId.one()),
+        (11u32, SwitchingSuite.named("Q")),
+        (12u32, SwitchingSuite.named("W")),
+        (13u32, SwitchingSuite.named("E")),
+    ]
+    for (id, workspace) in pairs {
+        let win = test_window(id)
+        Backend.TestControl.set_frame(win, test_frame(50))
+        test_bind(mut runtime, workspace, win)
+    }
+    runtime
+}
+
+priv fn SwitchingSuite.listed_main(runtime: WorkspaceRuntime) -> Vec<spaceman.WorkspaceId> {
+    listed_workspaces(runtime, "main-id", .Some(spaceman.WorkspaceId.one()), test_outputs())
+}
+
+/// A tile on Workspace 1 and a float on 3, both on the main display, which shows 1.
+priv fn SwitchingSuite.stepping_runtime(
+    move config: spaceman.config.Config,
+    focused: spaceman.ToggleState,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tiled = test_window(10)
+    if focused.is_on() {
+        Backend.TestControl.set_focused(.Some(tiled))
+    }
+    Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(50))))
+    Backend.TestControl.set_frame(tiled, test_frame(50))
+    Backend.TestControl.set_frame(test_window(11), test_frame(60))
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+    runtime.workspaces.own_floating(test_window(11), spaceman.WorkspaceId.three())
+    runtime
+}
+
+/// A tile on Workspace 6 and a float on 8, both on the secondary display, which shows 6.
+priv fn SwitchingSuite.side_display_runtime(
+    focused: spaceman.ToggleState,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tiled = test_window(20)
+    let eight = test_ws(8)
+    if focused.is_on() {
+        Backend.TestControl.set_focused(.Some(tiled))
+    }
+    Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(1050))))
+    Backend.TestControl.set_frame(tiled, test_frame(1050))
+    Backend.TestControl.set_frame(test_window(21), test_frame(1100))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.six(), tiled)
+    runtime.workspaces.own_floating(test_window(21), eight)
+    runtime
+}
+
+/// Workspace 1 shows a tile; workspace 2 holds a parked tile and a parked float of another app.
+priv fn SwitchingSuite.slow_float_fixture() -> SwitchingSuite.SlowFloat needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outgoing = test_window(10)
+    let tile = test_window(40)
+    let floating = SwitchingSuite.app_window(2, 70)
+    let original = test_frame(300)
+    fake_update_state { mut s =>
+        s.frames.insert(outgoing, test_frame(50))
+        s.frames.insert(tile, test_main_parked_frame(test_frame(100)))
+        s.frames.insert(floating, test_main_parked_frame(original))
+        // Spaceman parked the float earlier, so it holds a handle to it.
+        let _ = s.handles.insert(floating)
+    }
+    let runtime = test_runtime_with_parked([(tile, test_frame(100)), (floating, original)])
+    let target = test_ws(2)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+    test_bind(mut runtime, target, tile)
+    runtime.workspaces.own_floating(floating, target)
+    SwitchingSuite.SlowFloat {
+        runtime: move runtime
+        outgoing
+        tile
+        floating
+        original
+    }
+}
+
+priv fn SwitchingSuite.assert_slow_float_kept(
+    slow: SwitchingSuite.SlowFloat,
+) needs { Backend.TestControl } {
+    assert park_table_get(slow.runtime.parked, slow.floating) == .Some(slow.original)
+    assert Backend.TestControl.persisted_parked().get_cloned(slow.floating) == .Some(slow.original)
+    assert slow.runtime.workspaces.floating_workspace_of(slow.floating) == .Some(test_ws(2))
+}
+
+priv fn SwitchingSuite.park_record(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> ParkRecord {
+    match park_table_record(runtime.parked, window) {
+        .Some(record) => record.to_owned()
+        .None => {
+            assert false
+            ParkRecord {
+                original: spaceman.Rect.new(0, 0, 0, 0)
+                original_display: .None
+                topology: 0
+                phase: .Resting { reparks: 0u8 }
+            }
+        }
+    }
+}
+
+priv fn SwitchingSuite.position_writes_for(
+    target_window: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    let count: u64 = 0
+    for call in calls {
+        match call {
+            .SetPosition { window, .. } => {
+                if window == target_window {
+                    count = count + 1
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// switching.rs (25 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: leaves self-hidden windows alone instead of failing" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let stashed = test_window(11)
+        Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(50))))
+        Backend.TestControl.set_frame(tiled, test_frame(50))
+        Backend.TestControl.set_frame(stashed, test_frame(-4000))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        runtime.workspaces.own_floating(stashed, spaceman.WorkspaceId.one())
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, test_ws(2), test_outputs())
+
+        assert park_table_contains(runtime.parked, tiled)
+        assert !park_table_contains(runtime.parked, stashed)
+        assert test_frame_of(stashed) == test_frame(-4000)
+    }
+}
+
+test "switching: moving to an inactive workspace does not switch" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_observation(.Some(test_observation(win, test_frame(50))))
+        Backend.TestControl.set_frame(win, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+        let target = test_ws(2)
+
+        assert (try move_focused(mut runtime, target, test_outputs())).is_ok()
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(win) == .Some(target)
+        assert park_table_contains(runtime.parked, win)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !calls.any { call => call is .Focus }
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "switching: focusing a parked window activates its workspace" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        let outputs = test_outputs()
+        let displays = outputs.frames()
+        let parked_frame = spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), normal)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frame(win, parked_frame)
+        let runtime = test_runtime_with_parked([(win, normal)])
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, win)
+
+        let expected = outputs.main().frame
+        let status = test_cycle_ok(mut runtime, move outputs)
+
+        assert status.active == [workspace, spaceman.WorkspaceId.six()]
+        assert test_frame_of(win) == expected
+    }
+}
+
+test "switching: frontmost app activates before ax focus catches up" {
+    provide { Backend.Memory } {
+        let old = test_window(10)
+        let current = test_window_for(test_app_launch(2, 2), 20)
+        let normal = test_frame(50)
+        let outputs = test_outputs()
+        let displays = outputs.frames()
+        let parked_frame = spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), normal)
+        Backend.TestControl.set_focused(.Some(old))
+        Backend.TestControl.set_frontmost(.Some(current.app))
+        Backend.TestControl.set_frame(old, normal)
+        Backend.TestControl.set_frame(current, parked_frame)
+        let runtime = test_runtime_with_parked([(current, normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), old)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, current)
+
+        let status = test_cycle_ok(mut runtime, move outputs)
+
+        assert status.active == [target, spaceman.WorkspaceId.six()]
+    }
+}
+
+test "switching: reveals and lays out incoming beneath before hiding outgoing" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        let incoming = test_window(20)
+        let outgoing_normal = test_frame(50)
+        let incoming_normal = test_frame(100)
+        let outputs = test_outputs()
+        let displays = outputs.frames()
+        let incoming_parked =
+            spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), incoming_normal)
+        Backend.TestControl.set_frame(outgoing, outgoing_normal)
+        Backend.TestControl.set_frame(incoming, incoming_parked)
+        let runtime = test_runtime_with_parked([(incoming, incoming_normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, incoming)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, outputs.clone())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert test_focused() == .Some(incoming)
+        assert park_table_contains(runtime.parked, outgoing)
+        assert !park_table_contains(runtime.parked, incoming)
+        let calls = Backend.TestControl.recorded_calls()
+        let .Some(reveal) = (calls.find_index { call =>
+            match call {
+                .SetPosition { window, target: rect } => window == incoming && rect == incoming_normal
+                _ => false
+            }
+        }) else {
+            assert false
+            return
+        }
+        let .Some(layout) = (calls.find_index { call =>
+            match call {
+                .Apply { window, .. } => window == incoming
+                _ => false
+            }
+        }) else {
+            assert false
+            return
+        }
+        let .Some(hide) = (calls.find_index { call =>
+            match call {
+                .SetPosition { window, .. } => window == outgoing
+                _ => false
+            }
+        }) else {
+            assert false
+            return
+        }
+        // The incoming workspace is fully formed beneath the outgoing windows
+        // before anything is hidden, so the desktop never shows.
+        assert reveal < layout && layout < hide
+    }
+}
+
+test "switching: switching away and back restores last focused window" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let focused = test_window(20)
+        let incoming = test_window(30)
+        let outputs = test_outputs()
+        let displays = outputs.frames()
+        let incoming_normal = test_frame(100)
+        let incoming_parked =
+            spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), incoming_normal)
+        Backend.TestControl.set_focused(.Some(focused))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(focused, test_frame(500))
+        Backend.TestControl.set_frame(incoming, incoming_parked)
+        let runtime = test_runtime_with_parked([(incoming, incoming_normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), focused)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, incoming)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, outputs.clone())
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), outputs.clone())
+
+        assert test_focused() == .Some(focused)
+    }
+}
+
+test "switching: selecting an active workspace focuses its window" {
+    provide { Backend.Memory } {
+        let target = test_window(10)
+        let other_display = test_window(20)
+        Backend.TestControl.set_focused(.Some(other_display))
+        Backend.TestControl.set_frame(target, test_frame(50))
+        Backend.TestControl.set_frame(other_display, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), target)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), other_display)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+
+        assert test_focused() == .Some(target)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !calls.is_empty()
+        assert calls[calls.len() - 1] == .Focus { window: target }
+    }
+}
+
+test "switching: selecting an active split workspace from elsewhere restores remembered focus" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let remembered = test_window(20)
+        let elsewhere = test_window(30)
+        Backend.TestControl.set_focused(.Some(elsewhere))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(remembered, test_frame(500))
+        Backend.TestControl.set_frame(elsewhere, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), remembered)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), elsewhere)
+        runtime.workspaces.remember_focus(spaceman.WorkspaceId.one(), remembered)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+
+        assert test_focused() == .Some(remembered)
+    }
+}
+
+test "switching: switching to an unconfigured named workspace is rejected" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let result = SwitchingSuite.switch_result(
+            mut runtime,
+            SwitchingSuite.named("Z"),
+            test_outputs(),
+        )
+        assert result == .Err(.Message { message: "Workspace Z is not configured" })
+    }
+}
+
+test "switching: workspace back and forth bounces between the last two focused workspaces" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let main_target = test_window(11)
+        let secondary = test_window(20)
+        let main_target_normal = test_frame(100)
+        Backend.TestControl.set_focused(.Some(main))
+        Backend.TestControl.set_frame(main, test_frame(50))
+        Backend.TestControl.set_frame(main_target, test_main_parked_frame(main_target_normal))
+        Backend.TestControl.set_frame(secondary, test_frame(1050))
+        let runtime = test_runtime_with_parked([(main_target, main_target_normal)])
+        let main_target_ws = test_ws(2)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main)
+        test_bind(mut runtime, main_target_ws, main_target)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), secondary)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, main_target_ws, test_outputs())
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.six(), test_outputs())
+        assert test_focused() == .Some(secondary)
+
+        // Workspace 2 is still on Main, so Option+Tab moves focus there and leaves
+        // every display showing what it was showing.
+        let _ = SwitchingSuite.back_and_forth_ok(mut runtime, test_outputs())
+        assert test_focused() == .Some(main_target)
+        assert runtime.workspaces.active_for(.Main) == .Some(main_target_ws)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.six())
+        assert !park_table_contains(runtime.parked, main_target)
+        assert !park_table_contains(runtime.parked, secondary)
+
+        // A second press bounces back to workspace 6 on Secondary.
+        let _ = SwitchingSuite.back_and_forth_ok(mut runtime, test_outputs())
+        assert test_focused() == .Some(secondary)
+        assert runtime.workspaces.active_for(.Main) == .Some(main_target_ws)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "switching: workspace back and forth on one display switches like before" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let second_normal = test_frame(100)
+        let base_outputs = test_outputs()
+        let single = SwitchingSuite.outputs_new([base_outputs.main().to_owned()])
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_main_parked_frame(second_normal))
+        let runtime = test_runtime_with_parked([(second, second_normal)])
+        let target = test_ws(2)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, target, second)
+
+        let initial = try workspace_back_and_forth(mut runtime, single.clone())
+        assert initial == .Err(.Message { message: "No previous workspace" })
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, single.clone())
+        assert test_focused() == .Some(second)
+
+        let _ = SwitchingSuite.back_and_forth_ok(mut runtime, single.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert test_focused() == .Some(first)
+    }
+}
+
+test "switching: the hud gives each display its own row and only the switched one moves" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let secondary = test_window(20)
+        Backend.TestControl.set_focused(.Some(secondary))
+        Backend.TestControl.set_frame(main, test_frame(50))
+        Backend.TestControl.set_frame(secondary, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), secondary)
+
+        let target = test_ws(7)
+        let status = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.displays.len() == 2
+        let first_row = hud.displays[0].clone()
+        let second_row = hud.displays[1].clone()
+        let first_ws: Vec<spaceman.WorkspaceId> =
+            [entry.workspace for entry in first_row.workspaces]
+        let second_ws: Vec<spaceman.WorkspaceId> =
+            [entry.workspace for entry in second_row.workspaces]
+        assert first_row.id == "main-id"
+        assert first_row.visible == .Some(spaceman.WorkspaceId.one())
+        assert first_row.from == .None
+        assert first_ws == [spaceman.WorkspaceId.one()]
+        assert second_row.id == "secondary-id"
+        assert second_row.visible == .Some(target)
+        assert second_row.from == .Some(spaceman.WorkspaceId.six())
+        assert second_ws == [spaceman.WorkspaceId.six(), target]
+
+        let target_display_id: Option<str> = match hud.display_of(target) {
+            .Some(display) => .Some(display.id.clone())
+            .None => .None
+        }
+        assert target_display_id == .Some("secondary-id")
+    }
+}
+
+test "switching: aborts when the incoming workspace cannot be laid out" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        let incoming = test_window(20)
+        let outgoing_normal = test_frame(50)
+        let incoming_normal = test_frame(100)
+        let outputs = test_outputs()
+        let displays = outputs.frames()
+        let incoming_parked =
+            spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), incoming_normal)
+        fake_update_state { mut s =>
+            s.managed_outcome = .Some(.Unavailable)
+            s.frames.insert(outgoing, outgoing_normal)
+            s.frames.insert(incoming, incoming_parked)
+        }
+        let runtime = test_runtime_with_parked([(incoming, incoming_normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, incoming)
+
+        assert SwitchingSuite.switch_result(mut runtime, target, outputs.clone()).is_err()
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(outgoing) == outgoing_normal
+        assert !park_table_contains(runtime.parked, outgoing)
+        assert park_table_contains(runtime.parked, incoming)
+    }
+}
+
+test "switching: moving a floating window to another workspace parks and transfers ownership" {
+    provide { Backend.Memory } {
+        let floating = test_window(10)
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frame(floating, test_frame(100))
+        let runtime = test_runtime()
+        runtime.workspaces.own_floating(floating, spaceman.WorkspaceId.one())
+        let target = test_ws(2)
+
+        assert (try move_focused(mut runtime, target, test_outputs())).is_ok()
+
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(target)
+        assert park_table_contains(runtime.parked, floating)
+        let outputs = test_outputs()
+        assert !outputs.main().frame.contains_center(test_frame_of(floating))
+    }
+}
+
+test "switching: focusing an unmanaged window of a multi-window app does not switch workspaces" {
+    provide { Backend.Memory } {
+        let main_window = test_window(10)
+        let secondary_window = test_window(11)
+        let parked_frame = test_main_parked_frame(test_frame(50))
+        Backend.TestControl.set_focused(.Some(secondary_window))
+        Backend.TestControl.set_frontmost(.Some(secondary_window.app))
+        Backend.TestControl.set_observation(
+            .Some(test_observation(secondary_window, test_frame(200))),
+        )
+        Backend.TestControl.set_frame(main_window, parked_frame)
+        Backend.TestControl.set_frame(secondary_window, test_frame(200))
+        let runtime = test_runtime_with_parked([(main_window, test_frame(50))])
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, main_window)
+
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        assert status.active == [spaceman.WorkspaceId.one(), spaceman.WorkspaceId.six()]
+        assert runtime.workspaces.workspace_of(secondary_window) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(main_window) == .Some(hidden)
+    }
+}
+
+test "switching: rollback preserves original recovery frames and suppresses focus loop" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        let incoming_first = test_window(20)
+        let incoming_second = test_window(30)
+        let outputs = test_outputs()
+        let first_original = test_frame(100)
+        let second_original = test_frame(200)
+        fake_update_state { mut s =>
+            s.focused = .Some(incoming_first)
+            s.frontmost = .Some(incoming_first.app)
+            s.observation = .Some(test_observation(outgoing, test_frame(50)))
+            s.managed_outcome = .Some(.Unavailable)
+            s.frames.insert(outgoing, test_frame(50))
+            s.frames.insert(incoming_first, test_main_parked_frame(first_original))
+            s.frames.insert(incoming_second, test_main_parked_frame(second_original))
+        }
+        let runtime = test_runtime_with_parked([
+            (incoming_first, first_original),
+            (incoming_second, second_original),
+        ])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, incoming_first)
+        test_bind(mut runtime, target, incoming_second)
+
+        // First cycle attempts focus-follow -> switch to workspace 2, which rolls back
+        // when layout_workspace returns Unavailable.
+        assert SwitchingSuite.cycle_result(mut runtime, outputs.clone()).is_err()
+        assert park_table_get(runtime.parked, incoming_first) == .Some(first_original)
+        assert park_table_get(runtime.parked, incoming_second) == .Some(second_original)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(incoming_first)
+
+        // Next cycle does not loop into another focus-follow switch while focus is unchanged.
+        fake_update_state { mut s =>
+            s.managed_outcome = .None
+        }
+        let status = test_cycle_ok(mut runtime, move outputs)
+        assert status.active == [spaceman.WorkspaceId.one(), spaceman.WorkspaceId.six()]
+    }
+}
+
+test "switching: status menu lists each display's visible occupied and next empty workspace" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), SwitchingSuite.app_window(7, 10))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), SwitchingSuite.app_window(8, 11))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), SwitchingSuite.app_window(7, 12))
+        let three = spaceman.WorkspaceId.three()
+        runtime.workspaces.own_floating(SwitchingSuite.app_window(9, 13), three)
+
+        let menu = runtime_status(runtime, 0, test_outputs()).menu
+        let expected: Vec<DisplayWorkspaces> = [
+            DisplayWorkspaces {
+                display: "Main"
+                bind_number_shortcuts: true
+                workspaces: [
+                    SwitchingSuite.menu_entry(spaceman.WorkspaceId.one(), .On, [7, 8]),
+                    SwitchingSuite.menu_entry(spaceman.WorkspaceId.two(), .Off, []),
+                    SwitchingSuite.menu_entry(three, .Off, [9]),
+                ]
+            },
+            DisplayWorkspaces {
+                display: "Secondary"
+                bind_number_shortcuts: true
+                // Already sitting on an empty workspace, so no extra empty row is added.
+                workspaces: [
+                    SwitchingSuite.menu_entry(spaceman.WorkspaceId.six(), .On, []),
+                ]
+            },
+        ]
+        assert menu == expected
+
+        let _ = runtime.workspaces.switch(three)
+        let after = runtime_status(runtime, 0, test_outputs()).menu
+        let expected_main: Vec<MenuWorkspace> = [
+            SwitchingSuite.menu_entry(spaceman.WorkspaceId.one(), .Off, [7, 8]),
+            SwitchingSuite.menu_entry(spaceman.WorkspaceId.two(), .Off, []),
+            SwitchingSuite.menu_entry(three, .On, [9]),
+        ]
+        assert after[0].workspaces == expected_main
+    }
+}
+
+test "switching: swipes step through occupied workspaces of display under pointer" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let floating = test_window(11)
+        Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(50))))
+        Backend.TestControl.set_frame(tiled, test_frame(50))
+        Backend.TestControl.set_frame(floating, test_frame(60))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        runtime.workspaces.own_floating(floating, spaceman.WorkspaceId.three())
+        let main_display: (i32, i32) = (500, 400)
+
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, main_display, test_outputs()).active
+            == [spaceman.WorkspaceId.three(), spaceman.WorkspaceId.six()]
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, main_display, test_outputs()).active
+            == [spaceman.WorkspaceId.three(), spaceman.WorkspaceId.six()]
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (1500, 400), test_outputs()).active
+            == [spaceman.WorkspaceId.three(), spaceman.WorkspaceId.six()]
+        assert SwitchingSuite.swipe_ok(mut runtime, .Right, .Three, main_display, test_outputs()).active
+            == [spaceman.WorkspaceId.one(), spaceman.WorkspaceId.six()]
+    }
+}
+
+test "switching: across empty workspaces does not snap back to workspace one" {
+    provide { Backend.Memory } {
+        let first = SwitchingSuite.app_window(1, 10)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        Backend.TestControl.set_observation(
+            .Some(SwitchingSuite.observation_for_apps([(first, test_frame(50))])),
+        )
+        Backend.TestControl.set_frame(first, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        let four = test_ws(4)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.three(), test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.three())
+
+        // Workspace 3 is empty, so the hidden window on 1 still has focus.
+        let _ = SwitchingSuite.switch_ok(mut runtime, four, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+        assert park_table_contains(runtime.parked, first)
+    }
+}
+
+test "switching: when focused window is none but frontmost is workspace one does not snap back" {
+    provide { Backend.Memory } {
+        let first = SwitchingSuite.app_window(1, 10)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        Backend.TestControl.set_observation(
+            .Some(SwitchingSuite.observation_for_apps([(first, test_frame(50))])),
+        )
+        Backend.TestControl.set_frame(first, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        let four = test_ws(4)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.three(), test_outputs())
+        // Accessibility loses the parked window but its app stays frontmost.
+        Backend.TestControl.set_focused(.None)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.three())
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, four, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+
+        // The window reports focus again: still the same stale focus.
+        Backend.TestControl.set_focused(.Some(first))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+    }
+}
+
+test "switching: with async focus lag does not snap back to previous workspace" {
+    provide { Backend.Memory } {
+        let two = test_ws(2)
+        let four = test_ws(4)
+        let on_two = SwitchingSuite.app_window(2, 20)
+        let on_three = SwitchingSuite.app_window(3, 30)
+        let on_four = SwitchingSuite.app_window(4, 40)
+        Backend.TestControl.set_observation(.Some(SwitchingSuite.observation_for_apps([
+            (on_two, test_frame(100)),
+            (on_three, test_frame(50)),
+            (on_four, test_frame(200)),
+        ])))
+        Backend.TestControl.set_frame(on_two, test_main_parked_frame(test_frame(100)))
+        Backend.TestControl.set_frame(on_three, test_main_parked_frame(test_frame(50)))
+        Backend.TestControl.set_frame(on_four, test_main_parked_frame(test_frame(200)))
+        let runtime = test_runtime_with_parked([
+            (on_two, test_frame(100)),
+            (on_three, test_frame(50)),
+            (on_four, test_frame(200)),
+        ])
+        test_bind(mut runtime, two, on_two)
+        test_bind(mut runtime, spaceman.WorkspaceId.three(), on_three)
+        test_bind(mut runtime, four, on_four)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.three(), test_outputs())
+        assert test_focused() == .Some(on_three)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, four, test_outputs())
+        assert SwitchingSuite.has_call(.Focus { window: on_four })
+
+        // macOS activates the incoming app asynchronously: the next cycles still
+        // see the window from workspace 3, first without its window, then with it.
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(on_three.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+        Backend.TestControl.set_focused(.Some(on_three))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+
+        // Focus lands on workspace 4 and the guard clears.
+        Backend.TestControl.set_focused(.Some(on_four))
+        Backend.TestControl.set_frontmost(.Some(on_four.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+        assert focus_tracker_guarded_window(runtime.focus) == .None
+        assert SwitchingSuite.guarded_app(runtime) == .None
+
+        // Activating an app on workspace 2 is intentional and still followed.
+        Backend.TestControl.set_focused(.Some(on_two))
+        Backend.TestControl.set_frontmost(.Some(on_two.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(two)
+    }
+}
+
+test "switching: activating another app after switching to empty workspace still follows it" {
+    provide { Backend.Memory } {
+        let two = test_ws(2)
+        let four = test_ws(4)
+        let first = SwitchingSuite.app_window(1, 10)
+        let on_two = SwitchingSuite.app_window(2, 20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        Backend.TestControl.set_observation(.Some(SwitchingSuite.observation_for_apps([
+            (first, test_frame(50)),
+            (on_two, test_frame(100)),
+        ])))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(on_two, test_main_parked_frame(test_frame(100)))
+        let runtime = test_runtime_with_parked([(on_two, test_frame(100))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, two, on_two)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, four, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+
+        // Cmd+Tab: the app on workspace 2 is frontmost before Accessibility reports its window.
+        Backend.TestControl.set_frontmost(.Some(on_two.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(two)
+    }
+}
+
+test "switching: reactivating the stale app after another app follows it back" {
+    provide { Backend.Memory } {
+        let four = test_ws(4)
+        let first = SwitchingSuite.app_window(1, 10)
+        let elsewhere = SwitchingSuite.app_window(9, 90)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        Backend.TestControl.set_observation(
+            .Some(SwitchingSuite.observation_for_apps([(first, test_frame(50))])),
+        )
+        Backend.TestControl.set_frame(first, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, four, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+
+        // An unmanaged app takes focus, then the user Cmd+Tabs back.
+        Backend.TestControl.set_focused(.Some(elsewhere))
+        Backend.TestControl.set_frontmost(.Some(elsewhere.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(four)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert SwitchingSuite.main_workspace(runtime) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "switching: reveal confirms windows that already arrived without sleeping or rewriting" {
+    provide { Backend.Memory } {
+        let incoming = test_window(20)
+        let normal = test_frame(100)
+        // The app applied the restore synchronously: the window is already back.
+        Backend.TestControl.set_frame(incoming, normal)
+        let runtime = test_runtime_with_parked([(incoming, normal)])
+
+        assert wait_for_reveal(mut runtime, [incoming], test_outputs())
+
+        let pauses_empty = fake_inspect_state { s => s.pauses.is_empty() }
+        assert pauses_empty
+        assert !park_table_contains(runtime.parked, incoming)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !calls.any { call => call is .SetPosition }
+    }
+}
+
+test "switching: reveal confirms a window missing from onscreen list from the full list" {
+    provide { Backend.Memory } {
+        let incoming = test_window(20)
+        let normal = test_frame(100)
+        fake_update_state { mut s =>
+            s.frames.insert(incoming, normal)
+            // Another Space or ordered out: only the full window list has it.
+            let _ = s.ordered_out.insert(incoming.window_id)
+        }
+        let runtime = test_runtime_with_parked([(incoming, normal)])
+
+        assert wait_for_reveal(mut runtime, [incoming], test_outputs())
+        assert !park_table_contains(runtime.parked, incoming)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// switch_batch.rs (16 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: batch writes parked windows once per side however many windows move" {
+    provide { Backend.Memory } {
+        let target = test_ws(2)
+        for count in [1u32, 3u32, 6u32] {
+            let SwitchingSuite.Batch { runtime, outgoing, incoming } =
+                SwitchingSuite.batch_fixture(count, count)
+
+            let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+
+            assert runtime.workspaces.active_for(.Main) == .Some(target)
+            assert outgoing.all { win => park_table_contains(runtime.parked, win) }
+            assert incoming.all { win => !park_table_contains(runtime.parked, win) }
+            // One write retires every incoming record, one records every outgoing one.
+            assert SwitchingSuite.persist_count() == 2
+            let persisted = Backend.TestControl.persisted_parked()
+            assert persisted.len() == outgoing.len()
+            assert outgoing.all { win => persisted.contains(win) }
+        }
+    }
+}
+
+test "switching: batch makes every outgoing recovery frame durable before first window moves" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, .. } = SwitchingSuite.batch_fixture(3, 0)
+        let normals: Vec<spaceman.Rect> = [test_frame_of(win) for win in outgoing]
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, test_ws(2), test_outputs())
+
+        let calls = Backend.TestControl.recorded_calls()
+        let .Some(first_park) = (calls.find_index { call =>
+            match call {
+                .SetPosition { window, .. } => switching_contains_window(outgoing.view_of(), window)
+                _ => false
+            }
+        }) else {
+            assert false
+            return
+        }
+        let persist_positions: Vec<u64> = []
+        for index in 0u64..calls.len() {
+            if calls[index] == .Persist {
+                persist_positions.push(index)
+            }
+        }
+        // The only write comes before any park, so it already holds every frame.
+        assert persist_positions.len() == 1
+        assert persist_positions[0] < first_park
+        let persisted = Backend.TestControl.persisted_parked()
+        for index in 0u64..outgoing.len() {
+            assert persisted.get_cloned(outgoing[index]) == .Some(normals[index])
+            assert SwitchingSuite.was_moved(outgoing[index])
+        }
+    }
+}
+
+test "switching: outgoing batch that cannot persist moves nothing and keeps workspace" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, .. } = SwitchingSuite.batch_fixture(3, 0)
+        let before: Vec<spaceman.Rect> = [test_frame_of(win) for win in outgoing]
+        Backend.TestControl.set_persist_parked_fail(.On)
+
+        let .Err(error) = SwitchingSuite.switch_result(mut runtime, test_ws(2), test_outputs()) else {
+            assert false
+            return
+        }
+
+        assert error.contains("could not be parked")
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        for index in 0u64..outgoing.len() {
+            let win = outgoing[index]
+            assert !SwitchingSuite.was_moved(win)
+            assert !park_table_contains(runtime.parked, win)
+            assert test_frame_of(win) == before[index]
+        }
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "switching: park failing mid-batch brings every outgoing window back and leaves no record" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, .. } = SwitchingSuite.batch_fixture(3, 0)
+        let before: Vec<spaceman.Rect> = [test_frame_of(win) for win in outgoing]
+        let refused = outgoing[1]
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(refused)
+        }
+
+        let .Err(error) = SwitchingSuite.switch_result(mut runtime, test_ws(2), test_outputs()) else {
+            assert false
+            return
+        }
+
+        assert error.contains("could not be parked")
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        for index in 0u64..outgoing.len() {
+            let win = outgoing[index]
+            assert !park_table_contains(runtime.parked, win)
+            assert test_frame_of(win) == before[index]
+        }
+        // The window after the failure was never moved, and its record is gone from disk too.
+        assert !SwitchingSuite.was_moved(outgoing[2])
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "switching: switch cancelled mid-park restores the moved and forgets the unmoved" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, .. } = SwitchingSuite.batch_fixture(3, 0)
+        let before: Vec<spaceman.Rect> = [test_frame_of(win) for win in outgoing]
+        fake_update_state { mut s =>
+            s.cancel_on_position = true
+        }
+
+        let .Err(error) = SwitchingSuite.switch_result(mut runtime, test_ws(2), test_outputs()) else {
+            assert false
+            return
+        }
+
+        assert error == .Cancelled
+        for index in 0u64..outgoing.len() {
+            let win = outgoing[index]
+            assert !park_table_contains(runtime.parked, win)
+            assert test_frame_of(win) == before[index]
+        }
+        assert !SwitchingSuite.was_moved(outgoing[1])
+        assert !SwitchingSuite.was_moved(outgoing[2])
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "switching: incoming batch whose removal cannot persist keeps every record" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(2, 3)
+        Backend.TestControl.set_persist_parked_fail(.On)
+
+        let .Err(error) = SwitchingSuite.switch_result(mut runtime, test_ws(2), test_outputs()) else {
+            assert false
+            return
+        }
+
+        assert error.contains("did not finish restoring")
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        for win in incoming {
+            assert park_table_contains(runtime.parked, win)
+        }
+        for win in outgoing {
+            assert !SwitchingSuite.was_moved(win)
+            assert !park_table_contains(runtime.parked, win)
+        }
+    }
+}
+
+test "switching: incoming windows that have not arrived keep their records until they do" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, incoming, .. } = SwitchingSuite.batch_fixture(1, 3)
+        let lagging = incoming[1]
+        let parked_at = test_frame_of(lagging)
+        fake_update_state { mut s =>
+            s.server_frames.insert(lagging, parked_at)
+            // Only `lagging` has a window-server frame of its own, and it lags.
+            s.frozen_server_frames = true
+        }
+        let confirmed: Vec<spaceman.PhysicalWindowId> =
+            [win for win in incoming if win != lagging]
+
+        let batch = restore_incoming(mut runtime, incoming.view_of(), test_outputs())
+
+        assert batch.done == incoming
+        assert batch.stopped.is_none()
+        assert park_table_contains(runtime.parked, lagging)
+        assert confirmed.all { win => !park_table_contains(runtime.parked, win) }
+        assert SwitchingSuite.persist_count() == 1
+        assert Backend.TestControl.persisted_parked().contains(lagging)
+    }
+}
+
+test "switching: unreachable parked float no longer blocks its workspace" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let stuck = test_window(70)
+        let normal = test_frame(200)
+        // Listed by the window server, unreachable through Accessibility.
+        Backend.TestControl.set_server_frame(stuck, test_main_parked_frame(normal))
+        assert mark_parked(mut runtime, stuck, normal)
+        runtime.workspaces.own_floating(stuck, target)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(runtime.parked, incoming[0])
+        assert park_table_contains(runtime.parked, outgoing[0])
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+        assert runtime.workspaces.floating_workspace_of(stuck) == .Some(target)
+        assert park_table_last_write(runtime.parked, stuck).is_some()
+    }
+}
+
+test "switching: leaving a workspace with an unreachable parked float keeps it there" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, .. } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let stuck = test_window(70)
+        let normal = test_frame(200)
+        Backend.TestControl.set_server_frame(stuck, test_main_parked_frame(normal))
+        assert mark_parked(mut runtime, stuck, normal)
+        runtime.workspaces.own_floating(stuck, target)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(stuck) == .Some(target)
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+        // The fake has no observation to offer, so the cycle may stop later, but
+        // never at the unowned-recovery check that runs before observing.
+        if SwitchingSuite.cycle_result(mut runtime, test_outputs()) is .Err(error) {
+            assert !error.contains("Recovery pending")
+        }
+    }
+}
+
+test "switching: unreachable parked tile still rolls its switch back" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, .. } = SwitchingSuite.batch_fixture(1, 0)
+        let target = test_ws(2)
+        let stuck = test_window(70)
+        let normal = test_frame(200)
+        Backend.TestControl.set_server_frame(stuck, test_main_parked_frame(normal))
+        assert mark_parked(mut runtime, stuck, normal)
+        test_bind(mut runtime, target, stuck)
+        // Laying out the unreachable tile reports it gone, as Accessibility does.
+        fake_update_state { mut s =>
+            s.managed_outcome = .Some(.Gone)
+        }
+
+        assert SwitchingSuite.switch_result(mut runtime, target, test_outputs()).is_err()
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, outgoing[0])
+        assert runtime.workspaces.workspace_of(stuck) == .Some(target)
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+    }
+}
+
+test "switching: unreachable parked tile beside a restored tile lets its switch go ahead" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let (stuck, normal) = SwitchingSuite.stuck_tile_beside_restored(mut runtime)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(runtime.parked, incoming[0])
+        assert park_table_contains(runtime.parked, outgoing[0])
+        SwitchingSuite.assert_stuck_tile_kept(runtime, stuck, normal)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        SwitchingSuite.assert_stuck_tile_kept(runtime, stuck, normal)
+    }
+}
+
+/// #1031: a tile that restores and then drops out of Accessibility before layout (a window opening
+/// beside it took it as a background native tab) no longer rolls back a switch whose other tile
+/// was laid out.
+test "switching: tile lost between restore and layout beside a laid out tile lets switch go ahead" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 2)
+        let target = test_ws(2)
+        let lost = incoming[1]
+        let kept = incoming[0]
+        fake_update_state { mut s =>
+            let _ = s.managed_gone.insert(lost)
+        }
+        // The window that just became a background tab is the one last focused there.
+        runtime.workspaces.remember_focus(target, lost)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(runtime.parked, kept)
+        assert park_table_contains(runtime.parked, outgoing[0])
+        // The slot stays until a later refresh rebinds or retires it.
+        assert runtime.workspaces.workspace_of(lost) == .Some(target)
+        // Focus skips the lost tile and lands on the one that was laid out.
+        assert !SwitchingSuite.has_call(.Focus { window: lost })
+        assert test_focused() == .Some(kept)
+    }
+}
+
+/// #1031: when the workspace's only tile is lost between restore and layout, nothing would show,
+/// so the switch still rolls back and the outgoing window stays put.
+test "switching: lone tile lost between restore and layout rolls switch back" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let lost = incoming[0]
+        fake_update_state { mut s =>
+            let _ = s.managed_gone.insert(lost)
+        }
+
+        assert SwitchingSuite.switch_result(mut runtime, target, test_outputs()).is_err()
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, outgoing[0])
+    }
+}
+
+test "switching: refresh cycles keep working beside an unreachable parked tile" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let (stuck, normal) = SwitchingSuite.stuck_tile_beside_restored(mut runtime)
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+
+        let observation = test_observation_for_windows(
+            "com.example.Test",
+            incoming[0],
+            [
+                (outgoing[0], test_frame_of(outgoing[0])),
+                (incoming[0], test_frame_of(incoming[0])),
+            ],
+        )
+        observation.applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: stuck.app
+                bundle_id: "com.example.Stuck"
+            }
+            focused: .None
+            windows: []
+        })
+        Backend.TestControl.set_observation(.Some(move observation))
+
+        for _ in 0u64..8u64 {
+            assert SwitchingSuite.cycle_result(mut runtime, test_outputs()).is_ok()
+            assert runtime.workspaces.active_for(.Main) == .Some(target)
+            assert runtime.workspaces.workspace_of(stuck) == .None
+            assert park_table_get(runtime.parked, stuck) == .Some(normal)
+            assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+            assert runtime.inaccessible_since.contains(stuck)
+            Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        }
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert runtime.workspaces.workspace_of(stuck) == .None
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+    }
+}
+
+test "switching: unreachable parked tile does not freeze sibling windows of the same app" {
+    provide { Backend.Memory } {
+        let SwitchingSuite.Batch { runtime, outgoing, incoming } = SwitchingSuite.batch_fixture(1, 1)
+        let target = test_ws(2)
+        let (stuck, normal) = SwitchingSuite.stuck_tile_beside_restored(mut runtime)
+        let sibling = SwitchingSuite.app_window(2, 71)
+        let sibling_frame = test_frame(400)
+        Backend.TestControl.set_frame(sibling, test_main_parked_frame(sibling_frame))
+        assert mark_parked(mut runtime, sibling, sibling_frame)
+        test_bind(mut runtime, target, sibling)
+
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, test_outputs())
+        SwitchingSuite.assert_stuck_tile_kept(runtime, stuck, normal)
+        assert runtime.workspaces.workspace_of(sibling) == .Some(target)
+
+        // Close sibling (absent from AX and window server): both slots retire on the complete
+        // refresh, while stuck's recovery frame stays saved as an inaccessible parked entry.
+        Backend.TestControl.remove_frame(sibling)
+        let closed_obs = test_observation_for_windows(
+            "com.example.Test",
+            incoming[0],
+            [
+                (outgoing[0], test_frame_of(outgoing[0])),
+                (incoming[0], test_frame_of(incoming[0])),
+            ],
+        )
+        closed_obs.applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: stuck.app
+                bundle_id: "com.example.Stuck"
+            }
+            focused: .None
+            windows: []
+        })
+        Backend.TestControl.set_observation(.Some(move closed_obs))
+        assert SwitchingSuite.cycle_result(mut runtime, test_outputs()).is_ok()
+        assert runtime.workspaces.workspace_of(sibling) == .None
+        assert runtime.workspaces.workspace_of(stuck) == .None
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+        assert runtime.inaccessible_since.contains(stuck)
+
+        // Open a brand-new window in the same app: it is adopted cleanly without dropping stuck's
+        // saved recovery frame.
+        let fresh = SwitchingSuite.app_window(2, 72)
+        let fresh_frame = test_rect(120, 40, 300, 300)
+        Backend.TestControl.set_frame(fresh, fresh_frame)
+        let opened_obs = test_observation_for_windows(
+            "com.example.Test",
+            incoming[0],
+            [
+                (outgoing[0], test_frame_of(outgoing[0])),
+                (incoming[0], test_frame_of(incoming[0])),
+            ],
+        )
+        opened_obs.applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: stuck.app
+                bundle_id: "com.example.Stuck"
+            }
+            focused: .Some(fresh)
+            windows: [test_observed(fresh, fresh_frame)]
+        })
+        Backend.TestControl.set_observation(.Some(move opened_obs))
+        assert SwitchingSuite.cycle_result(mut runtime, test_outputs()).is_ok()
+        assert runtime.workspaces.workspace_of(fresh) == .Some(target)
+        assert runtime.workspaces.workspace_of(stuck) == .None
+        assert park_table_get(runtime.parked, stuck) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .Some(normal)
+        assert runtime.inaccessible_since.contains(stuck)
+
+        // Once the window server drops stuck, its recovery entry retires on the next due retry.
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(stuck)
+            let _ = s.ordered_out.remove(stuck.window_id)
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS))
+        assert SwitchingSuite.cycle_result(mut runtime, test_outputs()).is_ok()
+        assert runtime.workspaces.workspace_of(stuck) == .None
+        assert !park_table_contains(runtime.parked, stuck)
+        assert Backend.TestControl.persisted_parked().get_cloned(stuck) == .None
+        assert !runtime.inaccessible_since.contains(stuck)
+        assert runtime.workspaces.workspace_of(fresh) == .Some(target)
+    }
+}
+
+test "switching: parked float from disconnected display restores onto replacement display" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let displays = std.slice.to_vec(all.displays())
+        let original = test_frame(displays[1].frame.x + 100)
+        let floated = test_window(61)
+        for same_coords in [false, true] {
+            Backend.TestControl.reset_state()
+            Backend.TestControl.set_frame(floated, original)
+            Backend.TestControl.set_observation(.Some(test_observation(floated, original)))
+            Backend.TestControl.set_focused(.Some(floated))
+            Backend.TestControl.set_frontmost(.Some(floated.app))
+            let runtime = test_runtime()
+            let actions: Vec<spaceman.WorkerAction> = [
+                .Retile,
+                .ToggleFloat,
+                .SelectWorkspace { workspace: test_ws(7) },
+            ]
+            for action in actions {
+                Backend.TestControl.set_frame(floated, original)
+                let status = SwitchingSuite.action_ok(mut runtime, action.clone(), all.clone())
+                assert status.failed == 0
+            }
+            assert runtime.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.six())
+            assert park_table_contains(runtime.parked, floated)
+
+            // Replace secondary display (displays[1]) with displays[2] (offset or same coords).
+            let replacement = displays[2].clone()
+            if same_coords {
+                replacement.frame = displays[1].frame
+            }
+            let replacement_frame = replacement.frame
+            let connected = SwitchingSuite.outputs_new([displays[0].clone(), move replacement])
+
+            let status = SwitchingSuite.action_ok(
+                mut runtime,
+                .SelectWorkspace { workspace: spaceman.WorkspaceId.six() },
+                move connected,
+            )
+            assert status.failed == 0
+            assert !park_table_contains(runtime.parked, floated)
+            let restored = test_frame_of(floated)
+            assert replacement_frame.contains_center(restored)
+        }
+    }
+}
+
+test "switching: oversized parked float restores and confirms on narrow replacement secondary" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let displays = std.slice.to_vec(all.displays())
+        let original = test_rect(displays[1].frame.x + 50, 100, 1800, 600)
+        let floated = test_window(62)
+        Backend.TestControl.set_frame(floated, original)
+        Backend.TestControl.set_observation(.Some(test_observation(floated, original)))
+        Backend.TestControl.set_focused(.Some(floated))
+        Backend.TestControl.set_frontmost(.Some(floated.app))
+        let runtime = test_runtime()
+        let actions: Vec<spaceman.WorkerAction> = [
+            .Retile,
+            .ToggleFloat,
+            .SelectWorkspace { workspace: test_ws(7) },
+        ]
+        for action in actions {
+            Backend.TestControl.set_frame(floated, original)
+            let status = SwitchingSuite.action_ok(mut runtime, action.clone(), all.clone())
+            assert status.failed == 0
+        }
+        let parked_before = SwitchingSuite.park_record(runtime, floated)
+        assert parked_before.original == original
+        assert parked_before.original_display == .Some(displays[1].id.clone())
+
+        // Replace secondary with an 800px-wide display so the 1800px float's center lies outside it.
+        let narrow = displays[2].clone()
+        narrow.frame = test_rect(displays[0].frame.width, 0, 800, 900)
+        let expected = test_rect(narrow.frame.x, 100, 1800, 600)
+        assert !narrow.frame.contains_center(expected)
+        assert !displays[0].frame.contains_center(expected)
+        let narrow_id = narrow.id.clone()
+        let connected = SwitchingSuite.outputs_new([displays[0].clone(), move narrow])
+        runtime.note_outputs(connected)
+
+        // While unconfirmed, incoming_recovery_target must NOT mutate parked or write to disk.
+        let parked_pos = test_frame_of(floated)
+        fake_update_state { mut s =>
+            s.server_frames.insert(floated, parked_pos)
+            s.frozen_server_frames = true
+        }
+        let _ = Backend.TestControl.take_calls()
+
+        let batch = restore_incoming(mut runtime, [floated], connected)
+        assert batch.stopped.is_none()
+        assert test_frame_of(floated) == expected
+        let after = SwitchingSuite.park_record(runtime, floated)
+        assert after.original == original
+        assert after.original_display == parked_before.original_display
+        assert SwitchingSuite.persist_count() == 0
+
+        // Once the window server shows the clamped frame, wait_for_reveal confirms in one persist.
+        Backend.TestControl.set_server_frame(floated, expected)
+        assert wait_for_reveal(mut runtime, [floated], connected)
+        assert !park_table_contains(runtime.parked, floated)
+        assert SwitchingSuite.persist_count() == 1
+
+        // Re-parking and switching back while still on the narrow connected secondary keeps it anchored.
+        let _ = park_table_insert(mut runtime.parked, floated, expected, .Some(narrow_id))
+        assert incoming_recovery_target(runtime, floated, connected) == .Some(expected)
+    }
+}
+
+test "switching: post-restart parked float restores to secondary without mutating parked" {
+    provide { Backend.Memory } {
+        let connected = test_outputs()
+        let secondary = match connected.secondary() {
+            .Some(display) => display.frame
+            .None => {
+                assert false
+                return
+            }
+        }
+        let floated = test_window(63)
+        // Recorded on a now-disconnected display; loaded from disk so original_display is None.
+        let original = test_rect(4200, 120, 400, 300)
+        let parked_pos = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(floated, parked_pos)
+            s.server_frames.insert(floated, parked_pos)
+            s.frozen_server_frames = true
+        }
+
+        let runtime = test_runtime_with_parked([(floated, original)])
+        runtime.note_outputs(connected)
+        runtime.workspaces.own_floating(floated, spaceman.WorkspaceId.six())
+        assert SwitchingSuite.park_record(runtime, floated).original_display == .None
+        let _ = Backend.TestControl.take_calls()
+
+        let batch = restore_incoming(mut runtime, [floated], connected)
+        assert batch.stopped.is_none()
+        let written = test_frame_of(floated)
+        assert secondary.contains_center(written)
+
+        // Park record and #406 recovery_target stay untouched before confirmation, with zero writes.
+        let pending_record = SwitchingSuite.park_record(runtime, floated)
+        assert pending_record.original == original
+        assert pending_record.original_display == .None
+        assert SwitchingSuite.persist_count() == 0
+        let .Some(pause_target) = recovery_target(runtime, floated) else {
+            assert false
+            return
+        }
+        assert connected.main().frame.contains_center(pause_target)
+
+        // Arrival confirms against the same pure target and retires in one persist.
+        Backend.TestControl.set_server_frame(floated, written)
+        assert wait_for_reveal(mut runtime, [floated], connected)
+        assert !park_table_contains(runtime.parked, floated)
+        assert SwitchingSuite.persist_count() == 1
+    }
+}
+
+test "switching: rollback preserves original display across same-coords replacement" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let displays = std.slice.to_vec(all.displays())
+        let main = displays[0].clone()
+        let old_secondary = displays[1].clone()
+        let replacement = displays[2].clone()
+        replacement.frame = old_secondary.frame
+        let connected = SwitchingSuite.outputs_new([main.clone(), move replacement])
+
+        let original = test_rect(old_secondary.frame.x + 120, 120, 400, 300)
+        let outgoing = test_window(64)
+        let floated = test_window(65)
+        let parked_pos = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(40))
+            s.frames.insert(floated, parked_pos)
+            let _ = s.refuses_parking.insert(outgoing)
+        }
+
+        let target = test_ws(2)
+        let runtime = test_runtime()
+        runtime.note_outputs(all)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        runtime.workspaces.own_floating(floated, target)
+        let _ = park_table_insert(
+            mut runtime.parked,
+            floated,
+            original,
+            .Some(old_secondary.id.clone()),
+        )
+        assert (try persist_park_table(runtime)).is_ok()
+
+        // Unplug old_secondary and plug in replacement at the exact same coordinates.
+        runtime.note_outputs(connected)
+        let _ = Backend.TestControl.take_calls()
+
+        let .Err(error) = SwitchingSuite.switch_result(mut runtime, target, connected.clone()) else {
+            assert false
+            return
+        }
+        assert error.contains("could not be parked")
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+
+        // Reveal was confirmed onto main before outgoing park failed and rolled back.
+        let calls = Backend.TestControl.recorded_calls()
+        assert calls.any { call =>
+            match call {
+                .SetPosition { window, target: rect } => {
+                    window == floated && main.frame.contains_center(rect)
+                }
+                _ => false
+            }
+        }
+
+        // Reinstated record preserves the disconnected display id and fresh parked phase.
+        let record = SwitchingSuite.park_record(runtime, floated)
+        assert record.original == original
+        assert record.original_display == .Some(old_secondary.id.clone())
+        assert !park_table_is_restoring(runtime.parked, floated)
+        assert park_table_reparks(runtime.parked, floated) == 0u8
+        assert Backend.TestControl.persisted_parked().get_cloned(floated) == .Some(original)
+
+        // Pause/quit (#406) and retry switch both target main, not the replacement display.
+        let .Some(pause_target) = recovery_target(runtime, floated) else {
+            assert false
+            return
+        }
+        assert main.frame.contains_center(pause_target)
+        let .Some(retry_target) = incoming_recovery_target(runtime, floated, connected) else {
+            assert false
+            return
+        }
+        assert main.frame.contains_center(retry_target)
+
+        // Once outgoing can park, retrying the switch places the float on main.
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(outgoing)
+        }
+        let _ = SwitchingSuite.switch_ok(mut runtime, target, move connected)
+        assert !park_table_contains(runtime.parked, floated)
+        assert main.frame.contains_center(test_frame_of(floated))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ctl_switch_target.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: ctl switch-target window reaches its own display workspace" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.per_display_desks(test_window(10))
+        let hidden = SwitchingSuite.app_window(2, 30)
+
+        let status = SwitchingSuite.action_ok(
+            mut runtime,
+            SwitchingSuite.control_switch_target(test_ws(3), .Some(.Window { window_id: 30 })),
+            test_outputs(),
+        )
+
+        assert status.active == [test_ws(1), SwitchingSuite.secondary_ws(3)]
+        assert test_focused() == .Some(hidden)
+        assert !park_table_contains(runtime.parked, hidden)
+    }
+}
+
+test "switching: ctl switch-target number means focused display and switcher stays exact" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.per_display_desks(SwitchingSuite.app_window(2, 20))
+
+        let first = SwitchingSuite.action_ok(
+            mut runtime,
+            SwitchingSuite.control_switch_target(test_ws(3), .None),
+            test_outputs(),
+        )
+        assert first.active == [test_ws(1), SwitchingSuite.secondary_ws(3)]
+
+        // The Desk Switcher's own Workspace 2 of Main stays Main's.
+        let second = SwitchingSuite.action_ok(
+            mut runtime,
+            .SwitchTarget { workspace: test_ws(2), target: .None, origin: .Direct },
+            test_outputs(),
+        )
+        assert second.active == [test_ws(2), SwitchingSuite.secondary_ws(3)]
+    }
+}
+
+test "switching: ctl switch-target focus failure returns err and restores focus intent" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.per_display_desks(test_window(10))
+        let other = SwitchingSuite.app_window(2, 31)
+        let sec_three = SwitchingSuite.secondary_ws(3)
+        Backend.TestControl.set_frame(other, test_main_parked_frame(test_frame(1200)))
+        assert mark_parked(mut runtime, other, test_frame(1200))
+        test_bind(mut runtime, sec_three, other)
+        runtime.workspaces.remember_focus(sec_three, SwitchingSuite.app_window(2, 30))
+        let intent_before = runtime.workspaces.focus_intent(sec_three)
+
+        fake_update_state { mut s =>
+            s.focus_succeeds = false
+        }
+        let result = test_run_action(
+            mut runtime,
+            SwitchingSuite.control_switch_target(test_ws(3), .Some(.Window { window_id: 31 })),
+            test_outputs(),
+        )
+        assert result.is_err()
+        assert runtime.workspaces.focus_intent(sec_three) == intent_before
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workspace_order.rs (7 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: listed workspaces come first in configured order and the rest follow" {
+    provide { Backend.Memory } {
+        // P is not configured and 4 is empty: listing them enables and shows neither.
+        let runtime = SwitchingSuite.keyboard_row(
+            "workspace_order = [\"P\", \"Q\", 4, \"W\", \"E\"]",
+        )
+
+        assert !runtime.workspaces.is_enabled(SwitchingSuite.named("P"))
+        assert SwitchingSuite.listed_main(runtime) == [
+            SwitchingSuite.named("Q"),
+            SwitchingSuite.named("W"),
+            SwitchingSuite.named("E"),
+            spaceman.WorkspaceId.one(),
+        ]
+    }
+}
+
+test "switching: hud row follows the configured workspace order" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.keyboard_row("workspace_order = [1, \"Q\", \"W\", \"E\"]")
+        let q = SwitchingSuite.named("Q")
+        let w = SwitchingSuite.named("W")
+        let e = SwitchingSuite.named("E")
+
+        let status = SwitchingSuite.switch_ok(mut runtime, w, test_outputs())
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        let .Some(main_index) = (hud.displays.find_index { display => display.id == "main-id" }) else {
+            assert false
+            return
+        }
+        let main = hud.displays[main_index].clone()
+
+        assert main.visible == .Some(w)
+        assert main.order.len() >= 4
+        assert main.order[0] == spaceman.WorkspaceId.one()
+        assert main.order[1] == q
+        assert main.order[2] == w
+        assert main.order[3] == e
+        let shown: Vec<spaceman.WorkspaceId> = [entry.workspace for entry in main.workspaces]
+        assert shown == [spaceman.WorkspaceId.one(), q, w, e]
+    }
+}
+
+test "switching: swipes step through workspaces in the configured order" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.keyboard_row("workspace_order = [1, \"Q\", \"W\", \"E\"]")
+        let q = SwitchingSuite.named("Q")
+        let w = SwitchingSuite.named("W")
+
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == q
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == w
+        assert SwitchingSuite.swipe_ok(mut runtime, .Right, .Three, (500, 400), test_outputs()).active[0] == q
+    }
+}
+
+test "switching: config reload applies and clears workspace order" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.keyboard_row("")
+        let q = SwitchingSuite.named("Q")
+        let w = SwitchingSuite.named("W")
+        let e = SwitchingSuite.named("E")
+
+        runtime.replace_config(SwitchingSuite.order_config("workspace_order = [\"W\", \"Q\", \"E\"]"))
+        assert SwitchingSuite.listed_main(runtime) == [w, q, e, spaceman.WorkspaceId.one()]
+
+        runtime.replace_config(SwitchingSuite.order_config(""))
+        assert SwitchingSuite.listed_main(runtime) == [spaceman.WorkspaceId.one(), e, q, w]
+    }
+}
+
+test "switching: trackpad swipe off stops swipes directly and reloads live" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.keyboard_row("trackpad_swipe = false")
+        let one = spaceman.WorkspaceId.one()
+        let e = SwitchingSuite.named("E")
+
+        // Off stops the swipe in either direction without needing any Lab switch.
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == one
+        assert SwitchingSuite.swipe_ok(mut runtime, .Right, .Three, (500, 400), test_outputs()).active[0] == one
+
+        // Back on (or unset) after a reload, swipes step through workspaces again.
+        runtime.replace_config(SwitchingSuite.order_config(""))
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == e
+        assert SwitchingSuite.swipe_ok(mut runtime, .Right, .Three, (500, 400), test_outputs()).active[0] == one
+    }
+}
+
+test "switching: trackpad swipe fingers moves swipe to four fingers and reloads live" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.keyboard_row("")
+        let one = spaceman.WorkspaceId.one()
+        let e = SwitchingSuite.named("E")
+        let q = SwitchingSuite.named("Q")
+
+        // By default, four-finger swipes stay with macOS.
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Four, (500, 400), test_outputs()).active[0] == one
+
+        // Set to 4, four fingers step and three are left to macOS.
+        runtime.replace_config(SwitchingSuite.order_config("trackpad_swipe_fingers = 4"))
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == one
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Four, (500, 400), test_outputs()).active[0] == e
+
+        // Back to default (3) after a reload, three fingers step once more.
+        runtime.replace_config(SwitchingSuite.order_config(""))
+        assert SwitchingSuite.swipe_ok(mut runtime, .Left, .Three, (500, 400), test_outputs()).active[0] == q
+    }
+}
+
+test "switching: menu workspaces includes first empty in configured order without changing hud" {
+    provide { Backend.Memory } {
+        // P is disabled and skipped; 4 is the first empty enabled workspace in configured order.
+        let runtime = SwitchingSuite.keyboard_row(
+            "workspace_order = [\"P\", \"Q\", 4, \"W\", \"E\"]",
+        )
+        let one = spaceman.WorkspaceId.one()
+        let four = spaceman.WorkspaceId.four()
+        let q = SwitchingSuite.named("Q")
+        let w = SwitchingSuite.named("W")
+        let e = SwitchingSuite.named("E")
+
+        assert menu_workspaces(runtime, "main-id", .Some(one), test_outputs())
+            == [q, four, w, e, one]
+        // HUD and swipe ordering remain strictly occupied + visible.
+        assert SwitchingSuite.listed_main(runtime) == [q, w, e, one]
+
+        // Switching onto that empty workspace keeps it in place without adding a second empty row.
+        let _ = runtime.workspaces.switch(four)
+        assert menu_workspaces(runtime, "main-id", .Some(four), test_outputs())
+            == [q, four, w, e, one]
+
+        // Filling every remaining workspace on Main leaves no empty row to append.
+        let fillers: [(u32, spaceman.WorkspaceId); 4] = [
+            (20u32, spaceman.WorkspaceId.two()),
+            (21u32, spaceman.WorkspaceId.three()),
+            (22u32, four),
+            (23u32, test_ws(5)),
+        ]
+        for (id, workspace) in fillers {
+            let win = test_window(id)
+            Backend.TestControl.set_frame(win, test_frame(50))
+            test_bind(mut runtime, workspace, win)
+        }
+        let filled = menu_workspaces(runtime, "main-id", .Some(one), test_outputs())
+        let empty_count: u64 = 0
+        for workspace in filled {
+            if runtime.workspaces.windows(workspace).is_empty() {
+                empty_count = empty_count + 1
+            }
+        }
+        assert empty_count == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workspace_steps.rs (7 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: step walks occupied workspaces of focused display and stops at ends" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.stepping_runtime(spaceman.config.Config.default(), .Off)
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        let six = spaceman.WorkspaceId.six()
+
+        // Empty Workspace 2 is skipped, and the other display keeps showing 6.
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active == [three, six]
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active == [three, six]
+        assert SwitchingSuite.step_ok(mut runtime, .Prev, test_outputs()).active == [one, six]
+        assert SwitchingSuite.step_ok(mut runtime, .Prev, test_outputs()).active == [one, six]
+    }
+}
+
+test "switching: move step sends focused window to next workspace even when empty" {
+    provide { Backend.Memory } {
+        let runtime = SwitchingSuite.stepping_runtime(spaceman.config.Config.default(), .On)
+        // At the start of the display's workspaces nothing moves.
+        let _ = SwitchingSuite.move_step_ok(mut runtime, .Prev, .Stay, test_outputs())
+        assert runtime.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.one())
+
+        let _ = SwitchingSuite.move_step_ok(mut runtime, .Next, .Stay, test_outputs())
+        assert runtime.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "switching: step runs on the side display that has focus" {
+    provide { Backend.Memory } {
+        let eight = test_ws(8)
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let runtime = SwitchingSuite.side_display_runtime(.On)
+
+        // The main display keeps showing 1 throughout.
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active == [one, eight]
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active == [one, eight]
+        assert SwitchingSuite.step_ok(mut runtime, .Prev, test_outputs()).active == [one, six]
+    }
+}
+
+test "switching: with no window focused step uses display switched to last and move refuses" {
+    provide { Backend.Memory } {
+        let eight = test_ws(8)
+        let runtime = SwitchingSuite.side_display_runtime(.Off)
+        record_focused_workspace(mut runtime, spaceman.WorkspaceId.six())
+
+        let refused = try move_focused_step(mut runtime, .Next, .Stay, test_outputs())
+        assert refused == .Err(.Message { message: "Focused window is unavailable" })
+        assert runtime.workspaces.workspace_of(test_window(20)) == .Some(spaceman.WorkspaceId.six())
+
+        let active = SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active
+        assert active == [spaceman.WorkspaceId.one(), eight]
+    }
+}
+
+test "switching: move next with follow twice ends on three with the window" {
+    provide { Backend.Memory } {
+        let moved = test_window(10)
+        Backend.TestControl.set_focused(.Some(moved))
+        Backend.TestControl.set_observation(.Some(test_observation(moved, test_frame(50))))
+        Backend.TestControl.set_frame(moved, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moved)
+
+        for _ in 0u64..2u64 {
+            let _ = SwitchingSuite.move_step_ok(mut runtime, .Next, .Follow, test_outputs())
+        }
+
+        assert runtime.workspaces.workspace_of(moved) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.three())
+        assert test_focused() == .Some(moved)
+    }
+}
+
+test "switching: step follows workspace order and named workspaces" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nworkspace_order = [1, \"W\", \"Q\"]\n[[workspaces]]\nworkspace = \"Q\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"W\"\nmonitor = \"main\"\n",
+        )
+        let q = SwitchingSuite.named("Q")
+        let w = SwitchingSuite.named("W")
+        let runtime = test_runtime_with_config(move config)
+        let pairs: [(u32, spaceman.WorkspaceId); 3] = [
+            (10u32, spaceman.WorkspaceId.one()),
+            (11u32, q),
+            (12u32, w),
+        ]
+        for (id, workspace) in pairs {
+            let win = test_window(id)
+            Backend.TestControl.set_frame(win, test_frame(50))
+            test_bind(mut runtime, workspace, win)
+        }
+
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active[0] == w
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active[0] == q
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active[0] == q
+        assert SwitchingSuite.step_ok(mut runtime, .Prev, test_outputs()).active[0] == w
+    }
+}
+
+test "switching: step skips a hidden workspace whose only parked window closed" {
+    provide { Backend.Memory } {
+        let hidden = test_window(12)
+
+        // Control: a live parked window keeps Workspace 2 a stop.
+        let control = SwitchingSuite.stepping_runtime(spaceman.config.Config.default(), .On)
+        Backend.TestControl.set_frame(hidden, test_frame(70))
+        test_bind(mut control, spaceman.WorkspaceId.two(), hidden)
+        let _ = test_cycle_ok(mut control, test_outputs())
+        assert park_table_contains(control.parked, hidden)
+        assert SwitchingSuite.step_ok(mut control, .Next, test_outputs()).active
+            == [spaceman.WorkspaceId.two(), spaceman.WorkspaceId.six()]
+
+        // The parked window closes while its app keeps running (#553).
+        let runtime = SwitchingSuite.stepping_runtime(spaceman.config.Config.default(), .On)
+        Backend.TestControl.set_frame(hidden, test_frame(70))
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), hidden)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert park_table_contains(runtime.parked, hidden)
+        Backend.TestControl.remove_frame(hidden)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(hidden) == .None
+        assert !park_table_contains(runtime.parked, hidden)
+        assert SwitchingSuite.step_ok(mut runtime, .Next, test_outputs()).active
+            == [spaceman.WorkspaceId.three(), spaceman.WorkspaceId.six()]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/slow_float_switch.rs (4 tests)
+// ---------------------------------------------------------------------------
+
+test "switching: float whose app is not answering no longer rolls back its switch" {
+    provide { Backend.Memory } {
+        let slow = SwitchingSuite.slow_float_fixture()
+        let float_app = slow.floating.app
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(float_app)
+        }
+        let target = test_ws(2)
+
+        let _ = SwitchingSuite.switch_ok(mut slow.runtime, target, test_outputs())
+
+        assert slow.runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(slow.runtime.parked, slow.tile)
+        // Restored, then laid out as the workspace's only tile.
+        let outputs = test_outputs()
+        let single = layout_settings(slow.runtime, outputs.main().frame).single()
+        assert test_frame_of(slow.tile) == single
+        assert SwitchingSuite.has_call(.Apply { window: slow.tile, target: single })
+        assert park_table_contains(slow.runtime.parked, slow.outgoing)
+        SwitchingSuite.assert_slow_float_kept(slow)
+        // The attempt is recorded, so cycles retry it at the restore throttle.
+        assert park_table_last_write(slow.runtime.parked, slow.floating).is_some()
+    }
+}
+
+test "switching: leaving before slow float arrives keeps it off screen once app answers" {
+    provide { Backend.Memory } {
+        let slow = SwitchingSuite.slow_float_fixture()
+        let float_app = slow.floating.app
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(float_app)
+        }
+        let displays = test_outputs().frames()
+
+        let _ = SwitchingSuite.switch_ok(mut slow.runtime, test_ws(2), test_outputs())
+        let _ = SwitchingSuite.switch_ok(mut slow.runtime, spaceman.WorkspaceId.one(), test_outputs())
+        Backend.TestControl.answer_again(float_app)
+
+        assert slow.runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        SwitchingSuite.assert_slow_float_kept(slow)
+        let landed = test_frame_of(slow.floating)
+        assert !spaceman.Rect.shows_on(landed, displays.view_of())
+    }
+}
+
+test "switching: float whose restore has not arrived no longer rolls back its switch" {
+    provide { Backend.Memory } {
+        let slow = SwitchingSuite.slow_float_fixture()
+        let floating = slow.floating
+        let parked_at = test_frame_of(floating)
+        fake_update_state { mut s =>
+            s.server_frames.insert(floating, parked_at)
+            // Only the float has a window-server frame of its own, and it lags.
+            s.frozen_server_frames = true
+        }
+        let target = test_ws(2)
+
+        let _ = SwitchingSuite.switch_ok(mut slow.runtime, target, test_outputs())
+
+        assert slow.runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(slow.runtime.parked, slow.tile)
+        SwitchingSuite.assert_slow_float_kept(slow)
+    }
+}
+
+test "switching: retries of a float whose app stays unanswering keep the retry interval" {
+    provide { Backend.Memory } {
+        let slow = SwitchingSuite.slow_float_fixture()
+        let float_app = slow.floating.app
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(float_app)
+        }
+        let _ = SwitchingSuite.switch_ok(mut slow.runtime, test_ws(2), test_outputs())
+        let outputs = test_outputs()
+        let visible = visible_workspaces(slow.runtime, outputs)
+        let floating = slow.floating
+
+        Backend.TestControl.advance_ms(1_500)
+        let _ = Backend.TestControl.take_calls()
+
+        for _ in 0u64..5u64 {
+            let rescued = std.BTreeSet.new<u32>()
+            let failed: u64 = 0
+            let _ = restore_visible(mut slow.runtime, visible.view_of(), outputs, mut rescued, mut failed)
+            Backend.TestControl.advance_ms(100)
+        }
+        assert SwitchingSuite.position_writes_for(floating) == 1
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        for _ in 0u64..5u64 {
+            let rescued = std.BTreeSet.new<u32>()
+            let failed: u64 = 0
+            let _ = restore_visible(mut slow.runtime, visible.view_of(), outputs, mut rescued, mut failed)
+            Backend.TestControl.advance_ms(100)
+        }
+        assert SwitchingSuite.position_writes_for(floating) == 2
+        SwitchingSuite.assert_slow_float_kept(slow)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/slow_float_departure.rs (4 tests, upstream #1037 / #1036)
+// ---------------------------------------------------------------------------
+
+/// Workspace 1 shows a tile and a float of another app; workspace 2 holds one parked tile.
+priv fn SwitchingSuite.departure_fixture() -> SwitchingSuite.Departure needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tile = test_window(10)
+    let incoming = SwitchingSuite.app_window(3, 40)
+    let floating = SwitchingSuite.app_window(2, 70)
+    let original = test_frame(300)
+    fake_update_state { mut s =>
+        s.frames.insert(tile, test_frame(50))
+        s.frames.insert(floating, original)
+        s.frames.insert(incoming, test_main_parked_frame(test_frame(100)))
+    }
+    let runtime = test_runtime_with_parked([(incoming, test_frame(100))])
+    let one = spaceman.WorkspaceId.one()
+    let two = test_ws(2)
+    test_bind(mut runtime, one, tile)
+    test_bind(mut runtime, two, incoming)
+    runtime.workspaces.own_floating(floating, one)
+    SwitchingSuite.Departure {
+        runtime: move runtime
+        tile
+        floating
+        incoming
+        original
+    }
+}
+
+priv fn SwitchingSuite.assert_switched_keeping_float(
+    departure: SwitchingSuite.Departure,
+) needs { Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    let two = test_ws(2)
+    assert departure.runtime.workspaces.active_for(.Main) == .Some(two)
+    assert park_table_contains(departure.runtime.parked, departure.tile)
+    assert !park_table_contains(departure.runtime.parked, departure.incoming)
+    assert departure.runtime.workspaces.floating_workspace_of(departure.floating) == .Some(one)
+    assert park_table_get(departure.runtime.parked, departure.floating) == .Some(departure.original)
+    assert Backend.TestControl.persisted_parked().get_cloned(departure.floating)
+        == .Some(departure.original)
+}
+
+priv fn SwitchingSuite.departure_float_shows(
+    departure: SwitchingSuite.Departure,
+) -> bool needs { Backend.TestControl } {
+    let displays = test_outputs().frames()
+    spaceman.Rect.shows_on(test_frame_of(departure.floating), displays.view_of())
+}
+
+/// One cycle's parking step, after the park's settle grace.
+priv fn SwitchingSuite.departure_park_later(
+    mut departure: SwitchingSuite.Departure,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    let outputs = test_outputs()
+    let .Some(server_frames) = Backend.window_server_frames() else {
+        assert false
+        return
+    }
+    let visible = visible_workspaces(departure.runtime, outputs)
+    let failed: u64 = 0
+    let _ = park_inactive(
+        mut departure.runtime,
+        outputs,
+        visible.view_of(),
+        server_frames,
+        mut failed,
+    )
+}
+
+test "switching: float whose app is not answering no longer holds a switch away" {
+    provide { Backend.Memory } {
+        let departure = SwitchingSuite.departure_fixture()
+        let float_app = departure.floating.app
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(float_app)
+        }
+
+        let _ = SwitchingSuite.switch_ok(mut departure.runtime, test_ws(2), test_outputs())
+
+        SwitchingSuite.assert_switched_keeping_float(departure)
+        assert SwitchingSuite.departure_float_shows(departure)
+        assert park_table_is_settling(departure.runtime.parked, departure.floating, Backend.now())
+
+        Backend.TestControl.answer_again(float_app)
+        SwitchingSuite.departure_park_later(mut departure)
+
+        assert !SwitchingSuite.departure_float_shows(departure)
+        SwitchingSuite.assert_switched_keeping_float(departure)
+    }
+}
+
+test "switching: float whose park does not land no longer holds a switch away" {
+    provide { Backend.Memory } {
+        let departure = SwitchingSuite.departure_fixture()
+        let floating = departure.floating
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(floating)
+        }
+
+        let _ = SwitchingSuite.switch_ok(mut departure.runtime, test_ws(2), test_outputs())
+
+        SwitchingSuite.assert_switched_keeping_float(departure)
+        assert SwitchingSuite.departure_float_shows(departure)
+        assert park_table_is_settling(departure.runtime.parked, departure.floating, Backend.now())
+
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(floating)
+        }
+        SwitchingSuite.departure_park_later(mut departure)
+
+        assert !SwitchingSuite.departure_float_shows(departure)
+        SwitchingSuite.assert_switched_keeping_float(departure)
+    }
+}
+
+priv fn SwitchingSuite.was_laid_out(
+    target_window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window, .. } && window == target_window {
+            return true
+        }
+    }
+    false
+}
+
+test "switching: tile whose app is not answering still rolls back a switch away" {
+    provide { Backend.Memory } {
+        let departure = SwitchingSuite.departure_fixture()
+        let tile_app = departure.tile.app
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(tile_app)
+        }
+
+        assert SwitchingSuite.switch_result(mut departure.runtime, test_ws(2), test_outputs())
+            is .Err(_)
+
+        assert SwitchingSuite.was_laid_out(departure.incoming)
+        assert SwitchingSuite.position_writes_for(departure.incoming) >= 2
+        assert departure.runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(departure.runtime.parked, departure.tile)
+        assert !park_table_contains(departure.runtime.parked, departure.floating)
+        assert park_table_contains(departure.runtime.parked, departure.incoming)
+    }
+}
+
+test "switching: tile whose park does not land still rolls back a switch away" {
+    provide { Backend.Memory } {
+        let departure = SwitchingSuite.departure_fixture()
+        let tile = departure.tile
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(tile)
+        }
+
+        assert SwitchingSuite.switch_result(mut departure.runtime, test_ws(2), test_outputs())
+            is .Err(_)
+
+        assert SwitchingSuite.was_laid_out(departure.incoming)
+        assert SwitchingSuite.position_writes_for(departure.tile) >= 1
+        assert departure.runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(departure.runtime.parked, departure.tile)
+        assert !park_table_contains(departure.runtime.parked, departure.floating)
+        assert park_table_contains(departure.runtime.parked, departure.incoming)
+    }
+}
+
+test "switching: focus_workspace_entry does not overwrite departure guard with own process" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let departed = SwitchingSuite.app_window(10, 10)
+        let own_window = SwitchingSuite.app_window(4242, 99)
+        fake_update_state { mut s =>
+            s.pid = 4242u32
+        }
+        let runtime = test_runtime()
+        guard_departure(mut runtime, .Some(departed), .Some(departed.app))
+
+        let empty: Vec<spaceman.PhysicalWindowId> = []
+        let outcome = focus_workspace_entry(
+            mut runtime,
+            test_ws(2),
+            empty.view_of(),
+            .Some(own_window),
+            .Some(own_window.app),
+            .Keep,
+            outputs,
+        )
+        assert outcome is .Empty
+        let .Some(guard) = focus_tracker_guard(runtime.focus) else {
+            assert false
+            return
+        }
+        assert guard.window == .Some(departed)
+        assert guard.app == .Some(departed.app)
+    }
+}
+
+test "switching: focus_workspace_entry tracks in-flight request on same-workspace replace" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let first = SwitchingSuite.app_window(1, 10)
+        let second = SwitchingSuite.app_window(2, 20)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(400))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        runtime.workspaces.remember_focus(one, second)
+        guard_departure(mut runtime, .Some(first), .Some(first.app))
+
+        let outcome = focus_workspace_entry(
+            mut runtime,
+            one,
+            [first, second],
+            .Some(first),
+            .Some(first.app),
+            .Replace,
+            outputs,
+        )
+        assert outcome == .Focused { window: second }
+        assert focus_tracker_guard(runtime.focus).is_none()
+        assert resolve_focus(mut runtime, .Some(first)) == .Some(second)
+    }
+}
+
+test "switching: tiled window physically on another display records and restores on owning display" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let .Some(secondary_display) = outputs.secondary() else {
+            assert false
+            return
+        }
+        let secondary = secondary_display.frame
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let six = spaceman.WorkspaceId.six()
+        let tile = test_window(10)
+        let on_secondary = test_rect(secondary.x + 120, secondary.y + 80, 300, 250)
+        Backend.TestControl.set_frame(tile, on_secondary)
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, one, tile)
+
+        // Move tile from ws 1 (main) to hidden ws 2 (main) while physically sitting on secondary.
+        assert (try move_window(mut runtime, tile, two, outputs.clone())).is_ok()
+        let .Some(recovery) = park_table_get(runtime.parked, tile) else {
+            assert false
+            return
+        }
+        assert main.contains_center(recovery)
+        assert !secondary.contains_center(recovery)
+
+        // Even if a stale recovery frame on connected secondary was persisted,
+        // incoming_recovery_target translates it onto the owning workspace's display.
+        assert record_recovery(mut runtime, tile, on_secondary)
+        let .Some(target) = incoming_recovery_target(runtime, tile, outputs) else {
+            assert false
+            return
+        }
+        assert main.contains_center(target)
+
+        // Moving a parked tile cross-display to visible ws 6 (secondary) unparks onto secondary.
+        let on_main = test_rect(main.x + 100, main.y + 60, 300, 250)
+        assert record_recovery(mut runtime, tile, on_main)
+        let _ = Backend.TestControl.take_calls()
+        assert (try move_window(mut runtime, tile, six, outputs.clone())).is_ok()
+        let restores = fake_inspect_state { s => s.restore_writes.clone() }
+        assert !restores.is_empty()
+        let last_restore = restores[restores.len() - 1]
+        assert last_restore.0 == tile
+        assert secondary.contains_center(last_restore.1)
+    }
+}
+
+test "switching: move_focused_follow skips switch on retired window and hands off on failed switch" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let gone = test_window(10)
+        let staying = test_window(11)
+        Backend.TestControl.set_frame(staying, test_frame(50))
+        Backend.TestControl.set_focused(.Some(gone))
+        Backend.TestControl.set_frontmost(.Some(gone.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, gone)
+        test_bind(mut runtime, one, staying)
+
+        assert (try move_focused_follow(mut runtime, two, outputs.clone())).is_ok()
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert runtime.workspaces.workspace_of(gone) == .None
+
+        // Now move a live focused window to hidden ws 2 (holding a closed parked sibling retired
+        // during reveal) when staying refuses parking during the follow switch.
+        let moved = SwitchingSuite.app_window(2, 20)
+        let closed_sibling = SwitchingSuite.app_window(3, 30)
+        Backend.TestControl.set_frame(moved, test_frame(400))
+        Backend.TestControl.set_focused(.Some(moved))
+        Backend.TestControl.set_frontmost(.Some(moved.app))
+        test_bind(mut runtime, one, moved)
+        test_bind(mut runtime, two, closed_sibling)
+        Backend.TestControl.seed_parked_entry(closed_sibling, test_frame(200))
+        let _ = park_table_insert(mut runtime.parked, closed_sibling, test_frame(200), .None)
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(staying)
+        }
+
+        assert (try move_focused_follow(mut runtime, two, outputs)).is_err()
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert runtime.workspaces.workspace_of(moved) == .Some(two)
+        assert runtime.workspaces.workspace_of(closed_sibling) == .None
+        assert !park_table_contains(runtime.parked, closed_sibling)
+        assert park_table_contains(runtime.parked, moved)
+        assert test_focused() == .Some(staying)
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        let reloaded = WorkspaceRuntime.new(
+            .Both,
+            Backend.TestControl.persisted_parked(),
+            spaceman.config.Config.default(),
+            .Some(move saved),
+        )
+        assert reloaded.workspaces.workspace_of(closed_sibling) == .None
+        assert reloaded.workspaces.workspace_of(moved) == .Some(two)
+    }
+}
+
+test "switching: wait_for_reveal reports timeout and cancellation without misleading abort text" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let incoming = test_window(20)
+        let normal = test_frame(100)
+        let parked = test_main_parked_frame(normal)
+        fake_update_state { mut s =>
+            s.frames.insert(incoming, parked)
+            s.server_frames.insert(incoming, parked)
+            s.frozen_server_frames = true
+            s.pause_advances_clock = true
+        }
+        let runtime = test_runtime_with_parked([(incoming, normal)])
+
+        assert !wait_for_reveal(mut runtime, [incoming], outputs)
+        let timeout_logs = fake_inspect_state { s => s.logs.clone() }
+        assert timeout_logs.any { line => line.contains("reveal timed out") && line.contains("20") }
+        assert !timeout_logs.any { line => line.contains("keeping outgoing workspace") }
+
+        fake_update_state { mut s =>
+            s.logs.clear()
+            s.cancelled = true
+        }
+        assert !wait_for_reveal(mut runtime, [incoming], outputs)
+        let cancel_logs = fake_inspect_state { s => s.logs.clone() }
+        assert cancel_logs.any { line => line.contains("reveal cancelled") && line.contains("20") }
+    }
+}
+
+test "switching: move_per_display_workspace rejects target display without an assigned pool" {
+    provide { Backend.Memory } {
+        let displays: Vec<DisplayOutput> = [
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: true
+            },
+        ]
+        let x: i32 = 1000
+        let extra_count = spaceman.WORKSPACE_EXTRA_DISPLAY_POOLS + 1
+        for i in 1u64..=extra_count {
+            displays.push(DisplayOutput {
+                id: "extra-$i"
+                name: "Extra $i"
+                frame: test_rect(x, 0, 1000, 800)
+                is_main: false
+            })
+            x = x + 1000
+        }
+        let unpooled_id = "extra-$extra_count"
+        let outputs = SwitchingSuite.outputs_new(move displays)
+        let tile = test_window(10)
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        Backend.TestControl.set_focused(.Some(tile))
+        Backend.TestControl.set_frontmost(.Some(tile.app))
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, test_ws(1), tile)
+
+        let result = try move_per_display_workspace(
+            mut runtime,
+            .Selector(.Preferred(unpooled_id)),
+            outputs,
+        )
+        let .Err(error) = result else {
+            assert false
+            return
+        }
+        assert error.to_str().contains("no assigned workspace pool")
+        assert runtime.workspaces.workspace_of(tile) == .Some(test_ws(1))
+    }
+}
+
+test "switching: move_window_without_hand_note skips wrong placement recording" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let tile = test_window(10)
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, tile)
+        runtime.memory.placements.insert(
+            tile,
+            RecordedPlacement {
+                source: .Active
+                workspace: one
+                at: Backend.now()
+            },
+        )
+
+        assert (try move_window_without_hand_note(mut runtime, tile, two, outputs)).is_ok()
+        assert runtime.workspaces.workspace_of(tile) == .Some(two)
+        let events = fake_inspect_state { s => s.journal.clone() }
+        assert !events.any { event => event is .WrongPlacement }
+    }
+}
+
+test "switching: refuted gone on park keeps ownership and confirmed gone retires park record" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let live = test_window(83)
+        let original = test_frame(100)
+        fake_update_state { mut s =>
+            s.frames.insert(live, original)
+            s.server_frames.insert(live, original)
+            s.park_outcomes.push(.Gone)
+            s.restore_outcomes.push(.Gone)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, live)
+
+        assert SwitchingSuite.switch_result(mut runtime, two, outputs.clone()) is .Err(_)
+        assert park_table_contains(runtime.parked, live)
+        assert runtime.workspaces.workspace_of(live) == .Some(one)
+
+        // When the compensating restore succeeds and clears the park record, the window is still
+        // alive on screen: the switch must fail and keep ownership on ws 1.
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.frames.insert(live, original)
+            s.server_frames.insert(live, original)
+            s.park_outcomes.push(.Gone)
+        }
+        let rt_comp = test_runtime()
+        test_bind(mut rt_comp, one, live)
+        assert SwitchingSuite.switch_result(mut rt_comp, two, outputs.clone()) is .Err(_)
+        assert rt_comp.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(rt_comp.parked, live)
+        assert rt_comp.workspaces.workspace_of(live) == .Some(one)
+
+        // An unparked window that exhausts INACCESSIBLE_GRACE_SECS during plan_park retires cleanly
+        // without restarting a fresh grace on the same switch.
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.frames.insert(live, original)
+            s.server_frames.insert(live, original)
+            s.frame_outcome = .Some(.Gone)
+        }
+        let rt_grace = test_runtime()
+        test_bind(mut rt_grace, one, live)
+        assert SwitchingSuite.switch_result(mut rt_grace, two, outputs.clone()) is .Err(_)
+        Backend.TestControl.advance(spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS))
+        let _ = SwitchingSuite.switch_ok(mut rt_grace, two, outputs.clone())
+        assert rt_grace.workspaces.workspace_of(live) == .None
+
+        Backend.TestControl.reset_state()
+        let dead = test_window(84)
+        let rt_dead = test_runtime_with_parked([(dead, original)])
+        test_bind(mut rt_dead, one, dead)
+        let _ = SwitchingSuite.switch_ok(mut rt_dead, two, outputs)
+        assert rt_dead.workspaces.workspace_of(dead) == .None
+        assert !park_table_contains(rt_dead.parked, dead)
+        assert Backend.TestControl.persisted_parked().get_cloned(dead) == .None
+    }
+}
+
+test "switching: moving still-parked pinned float across displays relocates recovery frame" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let two = test_ws(2)
+        let six = spaceman.WorkspaceId.six()
+        let pin = test_window(85)
+        let original = test_rect(100, 120, 300, 200)
+        fake_update_state { mut s =>
+            s.frames.insert(pin, test_main_parked_frame(original))
+            s.restore_outcomes.push(.Unavailable)
+        }
+        let runtime = test_runtime_with_parked([(pin, original)])
+        runtime.workspaces.own_floating(pin, two)
+        assert runtime.workspaces.pin(pin)
+
+        assert (try move_window(mut runtime, pin, six, outputs)).is_ok()
+        assert runtime.workspaces.floating_workspace_of(pin) == .Some(six)
+        assert park_table_get(runtime.parked, pin) == .Some(test_rect(1100, 120, 300, 200))
+    }
+}
+
+test "switching: rollback_switch retires confirmed-gone window without resurrecting park record" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let two = test_ws(2)
+        let gone = test_window(86)
+        let original = test_frame(100)
+        let runtime = test_runtime_with_parked([(gone, original)])
+        test_bind(mut runtime, two, gone)
+        let originals = std.BTreeMap.new<spaceman.PhysicalWindowId, ParkRecord>()
+        if park_table_record(runtime.parked, gone) is .Some(record) {
+            originals.insert(gone, record.to_owned())
+        }
+        let staged = stage_unpark(mut runtime, gone)
+        commit_unpark(mut runtime, move staged)
+        assert originals.contains(gone)
+        assert !park_table_contains(runtime.parked, gone)
+        let revealed: Vec<spaceman.PhysicalWindowId> = [gone]
+
+        rollback_switch(mut runtime, [], revealed.view_of(), originals, outputs.main().frame, outputs)
+        assert !park_table_contains(runtime.parked, gone)
+        assert Backend.TestControl.persisted_parked().get_cloned(gone) == .None
+        assert runtime.workspaces.workspace_of(gone) == .None
+    }
+}
+
+test "switching: window_is_alive ignores AX gone during sleep or lock when window server is unreadable" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let win = test_window(88)
+        let cache = cached_server_frames_default()
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+            s.displays_asleep = true
+        }
+        assert window_is_alive(mut runtime, win, mut cache)
+
+        fake_update_state { mut s =>
+            s.displays_asleep = false
+            s.screen_locked = true
+        }
+        assert window_is_alive(mut runtime, win, mut cache)
+
+        fake_update_state { mut s => s.screen_locked = false }
+        assert !window_is_alive(mut runtime, win, mut cache)
+
+        fake_update_state { mut s =>
+            s.displays_asleep = true
+            s.running_apps = .Some(std.BTreeSet.new())
+        }
+        assert !window_is_alive(mut runtime, win, mut cache)
+    }
+}

@@ -1,0 +1,14 @@
+/// Strict TOML v1 configuration parser, validator, rule matcher, and comment-preserving editor.
+/// Zero capabilities, zero FFI, zero unsafe.
+Package {
+    name: "spaceman.config"
+    version: "0.3.11"
+    caps: []
+    deps: [
+        Dep { name: "spaceman" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

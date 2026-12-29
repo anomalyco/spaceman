@@ -1,0 +1,519 @@
+/// Rule inspection and comment-preserving `[[rules]]` edits for `spaceman.config`.
+namespace spaceman.config
+
+priv const RULE_CHANGED_EXTERNALLY: str =
+    "config.toml changed externally while editing this rule; reloaded current settings"
+
+@derive(Copy)
+priv struct RuleEdit {
+}
+
+/// Validates `source` and returns its `[[rules]]` entries in file order with original-case
+/// `title` and `title_contains` matchers.
+pub fn inspect_rules(source: str) -> Vec<RuleEntry> fails { Error } {
+    let _ = Config.parse(source)?
+    let root = parse_toml(source)?
+    RuleEdit.read_rules(root)?
+}
+
+/// Returns the action of `bundle_id`'s first app-wide rule (no `title` or `title_contains`) in
+/// `rules`, matching `bundle_id` case-insensitively, or `.None` when absent.
+pub fn app_wide_rule(rules: [RuleEntry], bundle_id: str) -> Option<spaceman.RuleAction> {
+    for rule in rules {
+        if RuleEdit.is_app_wide(rule) && RuleEdit.matches_bundle(rule, bundle_id) {
+            return .Some(rule.action)
+        }
+    }
+    .None
+}
+
+/// Returns the action of `bundle_id`'s first app-wide rule (no `title` or `title_contains`), or
+/// `.None` when absent or when `source` cannot be parsed.
+pub fn read_app_wide_rule(source: str, bundle_id: str) -> Option<spaceman.RuleAction> {
+    let .Ok(rules) = (try inspect_rules(source)) else {
+        return .None
+    }
+    app_wide_rule(rules.view_of(), bundle_id)
+}
+
+priv fn apply_app_wide_rule(
+    source: str,
+    bundle_id: str,
+    action: Option<spaceman.RuleAction>,
+) -> str fails { Error } {
+    validate_bundle_id(bundle_id)?
+    let root = parse_toml(source)?
+    let rules = RuleEdit.read_rules(root)?
+    let existing = RuleEdit.find_matching_rule(rules.view_of(), bundle_id, .None, .None)
+    match (existing, action) {
+        (.Some(index), .Some(target)) => RuleEdit.set_rule_action(source, index, target)?
+        (.Some(index), .None) => remove_array_table(source, "rules", index, TOML_SPEC)?
+        (.None, .Some(target)) => {
+            let fields = RuleEdit.rule_fields(bundle_id, .None, target)
+            insert_array_table(source, "rules", rules.len(), fields.view_of(), TOML_SPEC)?
+        }
+        (.None, .None) => source.clone()
+    }
+}
+
+priv fn apply_add_rule(
+    source: str,
+    bundle_id: str,
+    title_contains: Option<str>,
+    action: spaceman.RuleAction,
+) -> str fails { Error } {
+    validate_bundle_id(bundle_id)?
+    let filter = RuleEdit.normalize_filter(title_contains)
+    let root = parse_toml(source)?
+    let rules = RuleEdit.read_rules(root)?
+    if RuleEdit.find_matching_rule(rules.view_of(), bundle_id, filter, .None) is .Some(index) {
+        return RuleEdit.set_rule_action(source, index, action)?
+    }
+    let fields = RuleEdit.rule_fields(bundle_id, filter, action)
+    let inserted = insert_array_table(source, "rules", rules.len(), fields.view_of(), TOML_SPEC)?
+    RuleEdit.settle_rule_order(inserted, bundle_id)?
+}
+
+priv fn apply_update_rule(
+    source: str,
+    index: u64,
+    revision: u64,
+    title_filter: spaceman.TitleFilterUpdate,
+    action: spaceman.RuleAction,
+) -> str fails { Error } {
+    if source_revision(source) != revision {
+        fail Error { kind: .Edit, message: RULE_CHANGED_EXTERNALLY }
+    }
+    let root = parse_toml(source)?
+    let rules = RuleEdit.read_rules(root)?
+    if index >= rules.len() {
+        fail Error { kind: .Edit, message: RULE_CHANGED_EXTERNALLY }
+    }
+    let existing = rules[index]
+    let had_title_contains = existing.title_contains.is_some()
+    let current = source.clone()
+    let should_settle = false
+    if title_filter is .Set { value } {
+        if existing.exact_title.is_some() {
+            fail Error {
+                kind: .Edit
+                message: "exact title rules can only be changed in config.toml"
+            }
+        }
+        let normalized = RuleEdit.normalize_filter(value)
+        if existing.bundle_id is .Some(bundle_id) {
+            if RuleEdit.find_matching_rule(rules.view_of(), bundle_id, normalized, .Some(index)).is_some() {
+                fail Error {
+                    kind: .Edit
+                    message: "a rule for $bundle_id with that title filter already exists"
+                }
+            }
+        }
+        if normalized != existing.title_contains {
+            should_settle = true
+            if existing.bundle_id.is_none() && normalized.is_none() {
+                fail Error { kind: .Invalid, message: "window rule must contain at least one matcher" }
+            }
+            current = match normalized {
+                .Some(text) => {
+                    let updated = set_toml_string(current, "rules[$index].title_contains", text)?
+                    if had_title_contains {
+                        updated
+                    } else {
+                        RuleEdit.sort_rule_keys(updated, index)?
+                    }
+                }
+                .None => remove_path(current, "rules[$index].title_contains", TOML_SPEC)?
+            }
+        }
+    }
+    current = RuleEdit.set_rule_action(current, index, action)?
+    if should_settle {
+        if existing.bundle_id is .Some(bundle_id) {
+            current = RuleEdit.settle_rule_order(current, bundle_id)?
+        }
+    }
+    current
+}
+
+priv fn apply_remove_rule(
+    source: str,
+    index: u64,
+    revision: u64,
+) -> str fails { Error } {
+    if source_revision(source) != revision {
+        fail Error { kind: .Edit, message: RULE_CHANGED_EXTERNALLY }
+    }
+    let root = parse_toml(source)?
+    let rules = RuleEdit.read_rules(root)?
+    if index >= rules.len() {
+        fail Error { kind: .Edit, message: RULE_CHANGED_EXTERNALLY }
+    }
+    remove_array_table(source, "rules", index, TOML_SPEC)?
+}
+
+priv fn RuleEdit.read_rules(root: toml.Value) -> Vec<RuleEntry> fails { Error } {
+    let .Some(rules_value) = root.get("rules") else {
+        return []
+    }
+    let .Array(items) = rules_value else {
+        fail Error { kind: .Invalid, message: "rules is not an array of tables" }
+    }
+    let out = Vec.with_capacity<RuleEntry>(items.len())
+    for index in 0..items.len() {
+        let item = items[index]
+        let bundle_id: Option<str> = match item.get("bundle_id") {
+            .Some(value) => .Some(decode_toml_str(value, "rules.bundle_id")?)
+            .None => .None
+        }
+        let exact_title: Option<str> = match item.get("title") {
+            .Some(value) => .Some(decode_toml_str(value, "rules.title")?)
+            .None => .None
+        }
+        let title_contains: Option<str> = match item.get("title_contains") {
+            .Some(value) => .Some(decode_toml_str(value, "rules.title_contains")?)
+            .None => .None
+        }
+        let action_name = match item.get("action") {
+            .Some(value) => decode_toml_str(value, "rules.action")?
+            .None => fail Error { kind: .Invalid, message: "missing field `action` in rules" }
+        }
+        let workspace: Option<spaceman.WorkspaceId> = match item.get("workspace") {
+            .Some(value) => .Some(decode_toml_workspace_id(value, "rules.workspace")?)
+            .None => .None
+        }
+        let disposition = validate_rule_action(action_name, workspace)?
+        let action: spaceman.RuleAction = match disposition {
+            .Route(target) => .Route { workspace: target }
+            .Floating => .Float
+            .Pinned => .Pin
+            .Tiled => .Tile
+            .Ignored => .Ignore
+            .Managed => fail Error { kind: .Invalid, message: "unexpected managed window rule action" }
+        }
+        let every_window = match item.get("windows") {
+            .Some(.Str(scope)) => scope == "all"
+            _ => false
+        }
+        out.push(RuleEntry {
+            index
+            bundle_id: move bundle_id
+            exact_title: move exact_title
+            title_contains: move title_contains
+            action
+            every_window
+        })
+    }
+    out
+}
+
+priv fn RuleEdit.is_app_wide(rule: RuleEntry) -> bool {
+    rule.exact_title.is_none() && rule.title_contains.is_none()
+}
+
+priv fn RuleEdit.matches_bundle(rule: RuleEntry, bundle_id: str) -> bool {
+    match rule.bundle_id {
+        .Some(existing) => spaceman.same_bundle_id(existing, bundle_id)
+        .None => false
+    }
+}
+
+priv fn RuleEdit.normalize_filter(raw: Option<str>) -> Option<str> {
+    let .Some(text) = raw else { return .None }
+    let trimmed = spaceman.trimmed_unicode(text)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn RuleEdit.same_filter(left: Option<str>, right: Option<str>) -> bool {
+    match (left, right) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => spaceman.lowercased_unicode(a) == spaceman.lowercased_unicode(b)
+        _ => false
+    }
+}
+
+priv fn RuleEdit.find_matching_rule(
+    rules: [RuleEntry],
+    bundle_id: str,
+    filter: Option<str>,
+    except: Option<u64>,
+) -> Option<u64> {
+    for rule in rules {
+        if except == .Some(rule.index) {
+            continue
+        }
+        if rule.exact_title.is_none()
+            && RuleEdit.matches_bundle(rule, bundle_id)
+            && RuleEdit.same_filter(rule.title_contains, filter)
+        {
+            return .Some(rule.index)
+        }
+    }
+    .None
+}
+
+priv fn RuleEdit.rule_action_name(action: spaceman.RuleAction) -> str {
+    match action {
+        .Route => "route"
+        .Float => "float"
+        .Pin => "pin"
+        .Tile => "tile"
+        .Ignore => "ignore"
+    }
+}
+
+priv fn RuleEdit.rule_fields(
+    bundle_id: str,
+    title_contains: Option<str>,
+    action: spaceman.RuleAction,
+) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = [
+        ("bundle_id", toml.format_toml_string(bundle_id)),
+    ]
+    if title_contains is .Some(filter) {
+        fields.push(("title_contains", toml.format_toml_string(filter)))
+    }
+    fields.push(("action", toml.format_toml_string(RuleEdit.rule_action_name(action))))
+    if action is .Route { workspace } {
+        fields.push(("workspace", format_workspace_literal(workspace)))
+    }
+    fields
+}
+
+priv fn RuleEdit.set_rule_action(
+    source: str,
+    index: u64,
+    action: spaceman.RuleAction,
+) -> str fails { Error } {
+    let name = RuleEdit.rule_action_name(action)
+    let next = set_toml_string(source, "rules[$index].action", name)?
+    match action {
+        .Route { workspace } =>
+            set_toml_raw(next, "rules[$index].workspace", format_workspace_literal(workspace))?
+        .Float | .Pin | .Tile | .Ignore => {
+            let without_workspace = remove_path(next, "rules[$index].workspace", TOML_SPEC)?
+            remove_path(without_workspace, "rules[$index].windows", TOML_SPEC)?
+        }
+    }
+}
+
+/// Canonical documented key order for a rule table; unknown keys retain their relative order after.
+priv fn RuleEdit.key_rank(key: str) -> u64 {
+    if key == "bundle_id" { 0 }
+    else if key == "title" { 1 }
+    else if key == "title_contains" { 2 }
+    else if key == "action" { 3 }
+    else if key == "workspace" { 4 }
+    else if key == "windows" { 5 }
+    else { 6 }
+}
+
+priv fn RuleEdit.compare_rank(left: (u64, u64), right: (u64, u64)) -> std.Ordering {
+    if left.0 < right.0 { .Less }
+    else if left.0 > right.0 { .Greater }
+    else if left.1 < right.1 { .Less }
+    else if left.1 > right.1 { .Greater }
+    else { .Equal }
+}
+
+/// Re-sorts the keys of `rules[index]` into documented order after inserting `title_contains`,
+/// keeping attached and inline comments with their entries and leaving detached comments in place.
+priv fn RuleEdit.sort_rule_keys(source: str, index: u64) -> str fails { Error } {
+    let document = parse_cst(source, TOML_SPEC)?
+    if find_root_entry(document, "rules") is .Some(entry_index) {
+        if document.sections[0].items[entry_index] is .Entry(entry) {
+            if entry.value is .Array(array) && index < array.items.len() {
+                let root = parse_toml(source)?
+                let .Some(.Array(items)) = root.get("rules") else {
+                    return source.clone()
+                }
+                if index >= items.len() {
+                    return source.clone()
+                }
+                let fields = RuleEdit.inline_rule_fields(items[index])?
+                let order = Vec.with_capacity<(u64, u64)>(fields.len())
+                for position in 0..fields.len() {
+                    order.push((RuleEdit.key_rank(fields[position].0), position))
+                }
+                order.sort_by({ (left: (u64, u64), right: (u64, u64)) -> std.Ordering => RuleEdit.compare_rank(left, right) })
+                let sorted = Vec.with_capacity<(str, str)>(fields.len())
+                let changed = false
+                for position in 0..order.len() {
+                    let original = order[position].1
+                    if original != position {
+                        changed = true
+                    }
+                    sorted.push((fields[original].0.clone(), fields[original].1.clone()))
+                }
+                if !changed {
+                    return source.clone()
+                }
+                let span = array.items[index].value_span
+                let rendered = splice_bytes(
+                    source,
+                    span.start,
+                    span.end,
+                    format_inline_table(sorted.view_of()),
+                )
+                check_toml(rendered, TOML_SPEC)?
+                return rendered
+            }
+        }
+        return source.clone()
+    }
+
+    let array_table_sections = collect_root_aot_sections(document, "rules")
+    if index >= array_table_sections.len() {
+        return source.clone()
+    }
+    let items = document.sections[array_table_sections[index]].items.view_of()
+    let slots: Vec<ByteSpan> = []
+    let order: Vec<(u64, u64)> = []
+    for item_index in 0..items.len() {
+        if items[item_index] is .Entry(entry) {
+            let rank = if entry.keys.len() == 1 {
+                RuleEdit.key_rank(entry.keys[0].name)
+            } else {
+                6
+            }
+            let position = slots.len()
+            let start = attached_entry_start(items, item_index)
+            slots.push(ByteSpan { start, end: entry.line_span.end })
+            order.push((rank, position))
+        }
+    }
+    if slots.len() <= 1 {
+        return source.clone()
+    }
+    order.sort_by({ (left: (u64, u64), right: (u64, u64)) -> std.Ordering => RuleEdit.compare_rank(left, right) })
+    let changed = for position in 0..order.len() {
+        if order[position].1 != position {
+            break true
+        }
+    } else {
+        false
+    }
+    if !changed {
+        return source.clone()
+    }
+    let eol = document_line_ending(document)
+    let chunks = Vec.with_capacity<str>(order.len())
+    for position in 0..order.len() {
+        let span = slots[order[position].1]
+        let text = copy_comment_slice(source, span.start, span.end)
+        if position + 1 < order.len() && !text.is_empty() && text.byte(text.len() - 1) != '\n' {
+            text.push(eol)
+        }
+        chunks.push(move text)
+    }
+    let rendered = source.clone()
+    let slot_index = slots.len()
+    while slot_index > 0 {
+        slot_index -= 1
+        let target = slots[slot_index]
+        rendered = splice_bytes(rendered, target.start, target.end, chunks[slot_index])
+    }
+    check_toml(rendered, TOML_SPEC)?
+    rendered
+}
+
+/// Moves `bundle_id`'s app-wide rules behind its last filtered rule so filtered rules always win.
+priv fn RuleEdit.settle_rule_order(source: str, bundle_id: str) -> str fails { Error } {
+    let current = source.clone()
+    let initial_rules = RuleEdit.read_rules(parse_toml(current)?)?
+    let limit = initial_rules.len()
+    for _ in 0..limit {
+        let rules = RuleEdit.read_rules(parse_toml(current)?)?
+        let last_filtered: Option<u64> = .None
+        for rule in rules {
+            if RuleEdit.matches_bundle(rule, bundle_id) && !RuleEdit.is_app_wide(rule) {
+                last_filtered = .Some(rule.index)
+            }
+        }
+        let .Some(after) = last_filtered else {
+            return current
+        }
+        let wide_before: Option<u64> = .None
+        for rule in rules {
+            if RuleEdit.matches_bundle(rule, bundle_id)
+                && RuleEdit.is_app_wide(rule)
+                && rule.index < after
+            {
+                wide_before = .Some(rule.index)
+                break
+            }
+        }
+        let .Some(from) = wide_before else {
+            return current
+        }
+        current = RuleEdit.move_rule_after(current, from, after)?
+    }
+    current
+}
+
+priv fn RuleEdit.inline_rule_fields(item: toml.Value) -> Vec<(str, str)> fails { Error } {
+    let .Table(entries) = item else {
+        fail Error { kind: .Edit, message: "rules entry is not a table" }
+    }
+    let fields = Vec.with_capacity<(str, str)>(entries.len())
+    for entry in entries {
+        let raw = match entry.value {
+            .Str(text) => toml.format_toml_string(text)
+            .Int(number) => "$number"
+            .Bool(flag) => if flag { "true" } else { "false" }
+            _ => fail Error { kind: .Edit, message: "unsupported field `${entry.key}` in inline rule" }
+        }
+        fields.push((entry.key.clone(), raw))
+    }
+    fields
+}
+
+priv fn RuleEdit.move_rule_after(source: str, from: u64, after: u64) -> str fails { Error } {
+    if from >= after {
+        return source.clone()
+    }
+    let document = parse_cst(source, TOML_SPEC)?
+    if find_root_entry(document, "rules").is_some() {
+        let root = parse_toml(source)?
+        let .Some(.Array(items)) = root.get("rules") else {
+            return source.clone()
+        }
+        if after >= items.len() {
+            return source.clone()
+        }
+        let fields = RuleEdit.inline_rule_fields(items[from])?
+        let removed = remove_array_table(source, "rules", from, TOML_SPEC)?
+        return insert_array_table(removed, "rules", after, fields.view_of(), TOML_SPEC)?
+    }
+
+    let array_table_sections = collect_root_aot_sections(document, "rules")
+    if after >= array_table_sections.len() {
+        return source.clone()
+    }
+    let from_spans: Vec<ByteSpan> = []
+    for section_index in 1..document.sections.len() {
+        let addr = document.sections[section_index].addr.view_of()
+        if addr.len() > 0 && addr[0].key == "rules" && addr[0].aot_index == .Some(from) {
+            section_delete_spans_into(document.sections[section_index], mut from_spans)
+        }
+    }
+    let eol = document_line_ending(document)
+    let bytes: [u8] = source
+    let block_bytes = std.bytes.Bytes.new()
+    for span in from_spans {
+        if span.end > span.start {
+            block_bytes.push_bytes(bytes[span.start..span.end])
+        }
+    }
+    let block = block_bytes.into_str_lossy()
+    if !block.is_empty() && block.byte(block.len() - 1) != '\n' {
+        block.push(eol)
+    }
+    let after_last_section = last_section_of_aot(document, "rules", after, array_table_sections[after])
+    let insert_at = section_insert_after_offset(document.sections[after_last_section])
+    // `from < after`, so inserting at `insert_at` leaves every byte offset in `from_spans` unchanged.
+    let with_copy = splice_block_after(source, bytes, insert_at, block, eol)
+    let rendered = delete_line_spans(with_copy, move from_spans)
+    check_toml(rendered, TOML_SPEC)?
+    rendered
+}

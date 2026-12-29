@@ -1,0 +1,20 @@
+/// Thin macOS daemon host wiring `spaceman.runtime`, `spaceman.macos`, `spaceman.store`, and
+/// `spaceman.control` into `spaceman-agent`. Zero `ffi:`, zero `extern service`, zero `std.Unsafe`.
+Package {
+    name: "spaceman-agent"
+    version: "0.3.11"
+    entry: "spaceman_agent.main"
+    caps: [.Env, .Fs, .Net, .Stdio, .Process, .Clock, .Scheduler, .Random]
+    deps: [
+        Dep { name: "spaceman" }
+        Dep { name: "spaceman.config" }
+        Dep { name: "spaceman.store", caps: [.Fs, .Env, .Clock] }
+        Dep { name: "spaceman.runtime" }
+        Dep { name: "spaceman.control", caps: [.Fs, .Env, .Net, .Clock] }
+        Dep { name: "spaceman.macos", allow_ffi: true }
+        Dep { name: "release", caps: [.Clock, .Fs, .Process, .Random] }
+    ]
+    test_deps: [
+        Dep { name: "zip", source: .Blood }
+    ]
+}

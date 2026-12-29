@@ -1,0 +1,148 @@
+/// Saved Space tiles moved to another desktop while their desktop was away,
+/// for example dragged in Mission Control onto a desktop other than the one
+/// switched to (#932).
+///
+/// A saved window that is still open but off screen when its desktop returns
+/// settled no longer belongs there: the rest of the saved layout is restored
+/// without it, as if it had closed, so the remaining tiles keep their order.
+/// Seeing a minority of a saved layout's windows on another desktop instead
+/// drops just those windows from the save and keeps the rest for their own
+/// desktop's return.
+namespace spaceman.runtime
+
+/// The saved windows observed here, when every other saved window is off
+/// screen. `.None` without the window server's on-screen list.
+priv fn space_return_moved_away_split(
+    snapshot: DepartedSpaceSnapshot,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<std.BTreeSet<spaceman.PhysicalWindowId>> {
+    let .Some(onscreen) = onscreen_frames else {
+        return .None
+    }
+    let present = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let saved_windows = snapshot.windows.to_vec_cloned()
+    for window in saved_windows {
+        if observed_here.contains(window) {
+            let _ = present.insert(window)
+        } else if onscreen.contains(window.window_id) {
+            return .None
+        }
+    }
+    .Some(move present)
+}
+
+/// Keep only `kept` of the saved tiles, dropping the others the way a
+/// closing tile leaves the layout. Leaves the snapshot unchanged and
+/// returns `false` when the trimmed layout is not valid.
+priv fn space_return_retain_saved(
+    mut snapshot: DepartedSpaceSnapshot,
+    kept: std.BTreeSet<spaceman.PhysicalWindowId>,
+    settings: spaceman.Settings,
+) -> bool {
+    let .Some(engine) = spaceman.Engine.SpaceSnapshot.retain_windows(
+        snapshot.snapshot.clone(),
+        kept,
+        settings,
+    ) else {
+        return false
+    }
+    let slots = std.BTreeSet.new<spaceman.SlotId>()
+    for (slot_id, _) in engine.slots {
+        let _ = slots.insert(slot_id)
+    }
+    space_return_windows_retain_in(mut snapshot.windows, kept)
+    for window in snapshot.minimum_sizes.keys_cloned() {
+        if !kept.contains(window) {
+            let _ = snapshot.minimum_sizes.remove(window)
+        }
+    }
+    for window in snapshot.constrained.keys_cloned() {
+        if !kept.contains(window) {
+            let _ = snapshot.constrained.remove(window)
+        }
+    }
+    snapshot.last_focused = snapshot.last_focused.filter { slot => slots.contains(slot) }
+    snapshot.snapshot = move engine
+    true
+}
+
+/// On a settled return that brings back most, but not all, of the saved
+/// windows with nothing new beside them, drop the saved windows still open
+/// on another desktop so the rest restore in their saved order.
+priv fn trim_moved_away(
+    mut snapshot: DepartedSpaceSnapshot,
+    resolved: ResolvedWorkspace,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    settings: spaceman.Settings,
+) needs { Backend } {
+    if !space_return_windows_is_subset(observed_here, snapshot.windows) {
+        return
+    }
+    let .Some(present) =
+        space_return_moved_away_split(snapshot, observed_here, onscreen_frames) else {
+        return
+    }
+    let total = snapshot.windows.len()
+    if present.len() == total || present.len() * 2 <= total {
+        return
+    }
+    if space_return_retain_saved(mut snapshot, present, settings) {
+        let removed = total - present.len()
+        Backend.log(
+            "space slide: workspace ${resolved.workspace} on ${resolved.display_id} restoring departed Space layout without $removed tile(s) moved to another desktop",
+        )
+    }
+}
+
+/// On a settled arrival, take out of `matching` each saved layout of which
+/// only a minority of windows showed up here while the rest stay off
+/// screen: those windows moved here from the saved desktop. Keep the
+/// layout saved without them for that desktop's own return.
+priv fn split_moved_here(
+    mut runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    mut matching: Vec<DepartedSpaceSnapshot>,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    settings: spaceman.Settings,
+) needs { Backend } {
+    let incoming = std.mem.take(mut matching)
+    let remaining: Vec<DepartedSpaceSnapshot> = []
+    for snapshot in move incoming {
+        let rest: Option<std.BTreeSet<spaceman.PhysicalWindowId>> =
+            match space_return_moved_away_split(snapshot, observed_here, onscreen_frames) {
+                .Some(present) => {
+                    if !present.is_empty() && present.len() * 2 < snapshot.windows.len() {
+                        let difference = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+                        for window in snapshot.windows.to_vec_cloned() {
+                            if !present.contains(window) {
+                                let _ = difference.insert(window)
+                            }
+                        }
+                        .Some(move difference)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        let candidate = move snapshot
+        if rest is .Some(kept_windows)
+            && space_return_retain_saved(mut candidate, kept_windows, settings)
+        {
+            Backend.log(
+                "space slide: workspace ${resolved.workspace} on ${resolved.display_id} kept departed Space layout without tile(s) moved to this desktop",
+            )
+            departed_spaces_push_snapshot(
+                mut runtime.space_transition.departed_layouts,
+                (resolved.workspace, resolved.display_id.clone()),
+                move candidate,
+            )
+        } else {
+            remaining.push(move candidate)
+        }
+    }
+    matching = move remaining
+}

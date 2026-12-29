@@ -1,0 +1,403 @@
+namespace spaceman
+
+priv fn sample_shortcuts_raw(entries: [(str, str)]) -> Shortcuts.Raw {
+    let raw = Shortcuts.Raw.default()
+    for (chord, command) in entries {
+        raw.bindings.insert(chord.clone(), command.clone())
+    }
+    raw
+}
+
+priv fn sample_shortcuts_parse(entries: [(str, str)]) -> Shortcuts fails { Shortcuts.Error } {
+    sample_shortcuts_raw(entries).parse()?
+}
+
+priv fn sample_shortcuts_parse_modifier(modifier: Option<str>) -> Result<Shortcuts, Shortcuts.Error> {
+    let raw = Shortcuts.Raw.default()
+    raw.modifier = modifier.clone()
+    try raw.parse()
+}
+
+priv fn sample_shortcuts_keycaps(source: str) -> Vec<str> fails { Shortcuts.Error } {
+    Chord.parse(source)?.keycaps()
+}
+
+test "chords parse modifiers in any order and spelling" {
+    assert Chord.parse("alt+left")? == Chord {
+        modifiers: Modifiers { option: true }
+        key: .Code(0x7b)
+    }
+    assert Chord.parse("Shift + Option + Ctrl + Down")? == Chord {
+        modifiers: Modifiers { option: true, shift: true, control: true }
+        key: .Code(0x7d)
+    }
+    assert Chord.parse("cmd+ctrl+J")? == Chord {
+        modifiers: Modifiers { control: true, command: true }
+        key: .Character(std.text.Char('j'))
+    }
+    assert Chord.parse("alt+shift+0")? == Chord {
+        modifiers: Modifiers { option: true, shift: true }
+        key: .Number(10)
+    }
+    assert Chord.parse("alt+-")? == Chord {
+        modifiers: Modifiers { option: true }
+        key: .Character(std.text.Char('-'))
+    }
+    assert Chord.parse("alt++")? == Chord {
+        modifiers: Modifiers { option: true }
+        key: .Character(std.text.Char('+'))
+    }
+    assert Chord.parse("ctrl+f12")? == Chord {
+        modifiers: Modifiers { control: true }
+        key: .Code(0x6f)
+    }
+    assert Chord.parse("alt+return")? == Chord.parse("alt+enter")?
+}
+
+test "chords reject unknown names and shift-only chords" {
+    let cases: [(str, str); 7] = [
+        ("super+q", "unknown modifier"),
+        ("alt+banana", "unknown key"),
+        ("shift+left", "needs at least one"),
+        ("left", "needs at least one"),
+        ("alt+alt+left", "appears twice"),
+        ("alt+", "missing a key"),
+        ("alt+f13", "unknown key"),
+    ]
+    for (source, expected) in cases {
+        let .Err(error) = (try Chord.parse(source)) else {
+            assert false
+            return
+        }
+        assert error.to_str().contains(expected)
+    }
+}
+
+test "commands use the ctl vocabulary" {
+    let three = WorkspaceId.new(3)?
+    let s = WorkspaceId.named('S')?
+    let cases: [(str, Option<Shortcuts.Command>); 27] = [
+        ("switch 3", .Some(.Switch(three))),
+        ("move S", .Some(.Move(s))),
+        ("move S --follow", .Some(.MoveFollow(s))),
+        ("move --follow 3", .Some(.MoveFollow(three))),
+        ("move-tab 3", .Some(.MoveTab(three))),
+        ("move-tab S --follow", .Some(.MoveTabFollow(s))),
+        ("move-tab --follow 3", .Some(.MoveTabFollow(three))),
+        ("focus left", .Some(.Focus(.Left))),
+        ("focus next", .Some(.FocusNext)),
+        ("focus prev", .Some(.FocusPrev)),
+        ("focus recent", .Some(.FocusRecent)),
+        ("switch next", .Some(.SwitchStep(.Next))),
+        ("switch prev", .Some(.SwitchStep(.Prev))),
+        ("move next", .Some(.MoveStep(.Next))),
+        ("move prev --follow", .Some(.MoveStepFollow(.Prev))),
+        ("move --follow next", .Some(.MoveStepFollow(.Next))),
+        ("move-direction up", .Some(.MoveDirection(.Up))),
+        ("layout", .Some(.Layout)),
+        ("float", .Some(.Float)),
+        ("pin", .Some(.Pin)),
+        ("balance", .Some(.Balance)),
+        ("resize width 1200", .Some(.ResizeTo { axis: .Horizontal, points: 1200 })),
+        ("resize  height   480", .Some(.ResizeTo { axis: .Vertical, points: 480 })),
+        ("move-workspace", .Some(.MoveWorkspace(.Next))),
+        ("move-workspace prev", .Some(.MoveWorkspace(.Prev))),
+        ("resize grow", .Some(.Resize(.Grow))),
+        ("none", .None),
+    ]
+    for (source, expected) in cases {
+        assert Shortcuts.Command.parse(source)? == expected
+    }
+    assert (try Shortcuts.Command.parse("explode")).is_err()
+    assert (try Shortcuts.Command.parse("switch 11")).is_err()
+    assert (try Shortcuts.Command.parse("switch previous")).is_err()
+    assert (try Shortcuts.Command.parse("move-tab next")).is_err()
+    assert (try Shortcuts.Command.parse("focus sideways")).is_err()
+    let invalid_cases: [str; 4] = [
+        "resize width",
+        "resize width -5",
+        "resize width 99999",
+        "balance now",
+    ]
+    for invalid in invalid_cases {
+        assert (try Shortcuts.Command.parse(invalid)).is_err()
+    }
+}
+
+test "table rejects two spellings of one chord" {
+    let raw = sample_shortcuts_raw([
+        ("alt+v", "float"),
+        ("option+V", "layout"),
+    ])
+    let .Err(error) = (try raw.parse()) else {
+        assert false
+        return
+    }
+    assert error.to_str().contains("same chord")
+}
+
+test "table defaults to keeping built-in shortcuts" {
+    let shortcuts = sample_shortcuts_parse([
+        ("alt+j", "layout"),
+        ("alt+h", "none"),
+    ])?
+    assert shortcuts.defaults
+    assert shortcuts.bindings.len() == 2
+    assert (shortcuts.bindings.any { binding =>
+        binding.source == "alt+h" && binding.command.is_none()
+    })
+}
+
+test "chord source reads back as the same chord" {
+    let sources: [str; 10] = [
+        "alt+h",
+        "ctrl+alt+shift+cmd+left",
+        "alt+0",
+        "alt+7",
+        "ctrl+f12",
+        "alt+shift+space",
+        "alt+-",
+        "alt++",
+        "cmd+alt+return",
+        "alt+`",
+    ]
+    for source in sources {
+        let chord = Chord.parse(source)?
+        assert Chord.parse(chord.source())? == chord
+    }
+    assert Chord.parse("Shift+Option+H")?.source() == "alt+shift+h"
+    assert Chord.parse("option+enter")?.source() == "alt+return"
+}
+
+test "chord keycaps follow macOS order and glyphs" {
+    let expected_all: Vec<str> = ["⌃", "⌥", "⇧", "⌘", "H"]
+    let expected_space: Vec<str> = ["⌥", "⇧", "Space"]
+    let expected_left: Vec<str> = ["⌥", "←"]
+    let expected_zero: Vec<str> = ["⌥", "0"]
+    let expected_f5: Vec<str> = ["⌃", "F5"]
+    let expected_slash: Vec<str> = ["⌥", "/"]
+    assert sample_shortcuts_keycaps("cmd+shift+alt+ctrl+h")? == expected_all
+    assert sample_shortcuts_keycaps("alt+shift+space")? == expected_space
+    assert sample_shortcuts_keycaps("alt+left")? == expected_left
+    assert sample_shortcuts_keycaps("alt+0")? == expected_zero
+    assert sample_shortcuts_keycaps("ctrl+f5")? == expected_f5
+    assert sample_shortcuts_keycaps("alt+/")? == expected_slash
+}
+
+test "modifier names the built-in shortcuts base and refuses shift" {
+    let .Ok(default_shortcuts) = sample_shortcuts_parse_modifier(.None) else {
+        assert false
+        return
+    }
+    assert default_shortcuts.modifier == Modifiers.OPTION
+
+    let .Ok(hyper_shortcuts) = sample_shortcuts_parse_modifier(.Some("ctrl+alt+cmd")) else {
+        assert false
+        return
+    }
+    let hyper = hyper_shortcuts.modifier
+    assert hyper.control && hyper.option && hyper.command && !hyper.shift
+
+    let cases: [(str, str); 3] = [
+        ("ctrl+shift", "can't include shift"),
+        ("shift", "needs at least one"),
+        ("hyper", "unknown modifier"),
+    ]
+    for (source, expected) in cases {
+        let .Err(error) = sample_shortcuts_parse_modifier(.Some(source.clone())) else {
+            assert false
+            return
+        }
+        assert error.to_str().contains(expected)
+    }
+}
+
+test "shortcuts differ only when they register something else" {
+    let base = sample_shortcuts_parse([
+        ("alt+h", "none"),
+        ("alt+v", "float"),
+    ])?
+    let respelled = sample_shortcuts_parse([
+        ("option+V", "float"),
+        ("alt+H", "none"),
+    ])?
+    assert !base.differs_from(respelled)
+    assert !base.differs_from(base)
+
+    let rebound = sample_shortcuts_parse([
+        ("alt+h", "none"),
+        ("alt+v", "layout"),
+    ])?
+    assert base.differs_from(rebound)
+
+    let moved = sample_shortcuts_parse([
+        ("alt+h", "none"),
+        ("ctrl+alt+v", "float"),
+    ])?
+    assert base.differs_from(moved)
+
+    let modifier_raw = sample_shortcuts_raw([
+        ("alt+h", "none"),
+        ("alt+v", "float"),
+    ])
+    modifier_raw.modifier = .Some("ctrl+alt")
+    let modifier = modifier_raw.parse()?
+    assert base.differs_from(modifier)
+    assert Shortcuts.default().differs_from(base)
+
+    let scratchpad = Shortcuts { scratchpad: true, ..base.clone() }
+    assert base.differs_from(scratchpad)
+
+    let keep_visible_off = Shortcuts { option_click_keep_visible: false, ..base.clone() }
+    assert !base.differs_from(keep_visible_off)
+}
+
+test "option_click_keep_visible defaults true and preserves explicit bool" {
+    // TOML-level type rejection (e.g. `option_click_keep_visible = "no"`) and
+    // `deny_unknown_fields` belong to Phase 2 `spaceman.config`.
+    assert Shortcuts.default().option_click_keep_visible
+    assert Shortcuts.Raw.default().parse()?.option_click_keep_visible
+
+    let explicit_true = Shortcuts.Raw.default()
+    explicit_true.option_click_keep_visible = true
+    assert explicit_true.parse()?.option_click_keep_visible
+
+    let explicit_false = Shortcuts.Raw.default()
+    explicit_false.option_click_keep_visible = false
+    assert !explicit_false.parse()?.option_click_keep_visible
+}
+
+test "is_built_in_chord matches base shortcuts and excludes fixed scratchpad chords" {
+    let base = Modifiers.OPTION
+    let named: [WorkspaceId; 2] = [
+        WorkspaceId.named('A')?,
+        WorkspaceId.named('F')?,
+    ]
+    let built_in: [str; 16] = [
+        "alt+1",
+        "alt+shift+0",
+        "alt+h",
+        "alt+shift+l",
+        "alt+shift+f",
+        "alt+shift+space",
+        "alt+tab",
+        "alt+shift+tab",
+        "alt+/",
+        "alt+`",
+        "alt+shift+`",
+        "alt+-",
+        "alt+=",
+        "alt+a",
+        "alt+shift+a",
+        "alt+f",
+    ]
+    for source in built_in {
+        assert is_built_in_chord(Chord.parse(source)?, base, named)
+    }
+    let not_built_in: [str; 6] = [
+        "alt+\\",
+        "alt+shift+\\",
+        "alt+space",
+        "alt+shift+/",
+        "alt+b",
+        "ctrl+alt+h",
+    ]
+    for source in not_built_in {
+        assert !is_built_in_chord(Chord.parse(source)?, base, named)
+    }
+    // Without workspace F enabled, plain Option+F is not a built-in (only Option+Shift+F is).
+    let empty: Vec<WorkspaceId> = []
+    assert !is_built_in_chord(Chord.parse("alt+f")?, base, empty)
+    assert is_built_in_chord(Chord.parse("alt+shift+f")?, base, empty)
+}
+
+test "chord source round-trips across all bindable modifiers and key kinds" {
+    let keys: Vec<Key> = []
+    for number in 1u64..=10u64 {
+        keys.push(.Number(number.to_u8()))
+    }
+    let named_codes: [u16; 14] = [
+        0x7b, 0x7c, 0x7d, 0x7e, 0x24, 0x30, 0x31, 0x33, 0x35, 0x75, 0x73, 0x77, 0x74, 0x79,
+    ]
+    for code in named_codes {
+        keys.push(.Code(code))
+    }
+    let fn_codes: [u16; 12] = [
+        0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f,
+    ]
+    for code in fn_codes {
+        keys.push(.Code(code))
+    }
+    let sample_chars = "ahjklz+-=`/\\[];',.éö"
+    for character in sample_chars.chars() {
+        keys.push(.Character(character))
+    }
+
+    let bindable_count: u64 = 0
+    for mask in 0u64..16u64 {
+        let modifiers = Modifiers {
+            command: (mask & 1) != 0
+            control: (mask & 2) != 0
+            option: (mask & 4) != 0
+            shift: (mask & 8) != 0
+        }
+        if !modifiers.can_bind() {
+            continue
+        }
+        bindable_count += 1
+        for key in keys {
+            let chord = Chord { modifiers, key }
+            assert Chord.parse(chord.source())? == chord
+        }
+    }
+    assert bindable_count == 14
+}
+
+test "lookup, secure input count, empty keymap, defaults catalog, and command metadata" {
+    let shortcuts = sample_shortcuts_parse([
+        ("alt+h", "none"),
+        ("alt+v", "float"),
+        ("alt+shift+v", "pin"),
+        ("ctrl+alt+v", "retile"),
+        ("cmd+alt+v", "fullscreen"),
+    ])?
+    assert shortcuts.binding(Chord.parse("alt+h")?) == .Disabled
+    assert shortcuts.binding(Chord.parse("alt+v")?) == .Bound(.Float)
+    assert shortcuts.binding(Chord.parse("alt+z")?) == .Unset
+    assert shortcuts.bindings_paused_by_secure_input() == 2
+
+    let empty_no_defaults = sample_shortcuts_raw([("alt+h", "none")])
+    empty_no_defaults.defaults = false
+    let .Err(empty_err) = (try empty_no_defaults.parse()) else {
+        assert false
+        return
+    }
+    assert empty_err.to_str() == "shortcuts.defaults = false needs at least one binding with a command"
+
+    assert built_in_action_default("focus left") == .Some((.Base, .Character(std.text.Char('h'))))
+    assert built_in_action_default("float") == .Some((.Shifted, .Code(0x31)))
+    assert built_in_action_default("pin").is_none()
+    assert shifted_character(.Character(std.text.Char('='))).is_none()
+
+    let display_cmd = Shortcuts.Command.parse("  move-workspace   Studio Display  ")?
+    assert display_cmd == .Some(.MoveWorkspace(.Selector(.Preferred("Studio Display"))))
+    if display_cmd is .Some(cmd) {
+        assert cmd.description() == "move workspace to display Studio Display"
+        assert cmd.workspace().is_none()
+    }
+    assert Shortcuts.Command.parse("move-workspace main")? == .Some(.MoveWorkspace(.Selector(.Main)))
+    assert Shortcuts.Command.parse("move-workspace secondary")? == .Some(.MoveWorkspace(.Selector(.Secondary)))
+    assert (try Shortcuts.Command.parse("move-workspace-extra")).is_err()
+
+    let two = WorkspaceId.new(2)?
+    assert Shortcuts.Command.MoveTabFollow(two).workspace() == .Some(two)
+    assert Shortcuts.Command.MoveTabFollow(two).description() == "move tab to workspace 2 and follow"
+    let resize_wide: Shortcuts.Command = .ResizeTo { axis: .Horizontal, points: 900 }
+    let resize_tall: Shortcuts.Command = .ResizeTo { axis: .Vertical, points: 600 }
+    assert resize_wide.description() == "resize focused window to 900 wide"
+    assert resize_tall.description() == "resize focused window to 600 tall"
+
+    // Non-ASCII Unicode whitespace is trimmed and split like Rust `str::trim` / `split_whitespace`.
+    assert Shortcuts.Command.parse("\u{00a0}focus\u{00a0}right\u{00a0}")? == .Some(.Focus(.Right))
+    assert Chord.parse("alt\u{00a0}+\u{00a0}h")? == Chord.parse("alt+h")?
+}

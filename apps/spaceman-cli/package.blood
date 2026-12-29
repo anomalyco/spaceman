@@ -1,0 +1,20 @@
+/// Spaceman command-line interface (replay, config, rules, workspaces, config-check, doctor,
+/// and macOS-only live control and diagnostic commands).
+Package {
+    name: "spaceman-cli"
+    version: "0.3.11"
+    entry: "spaceman_cli.main"
+    caps: [.Env, .Fs, .Net, .Stdio, .Process, .Clock, .Random]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "spaceman" }
+        Dep { name: "spaceman.config" }
+        Dep { name: "spaceman.store", caps: [.Fs, .Env, .Clock] }
+        Dep { name: "spaceman.runtime" }
+        Dep { name: "spaceman.control", caps: [.Fs, .Env, .Net, .Clock] }
+        Dep { name: "spaceman.macos", allow_ffi: true }
+        // Only pure `release.is_version` is called; Blood v0.0.26 requires granting the dep's declared caps.
+        Dep { name: "release", caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

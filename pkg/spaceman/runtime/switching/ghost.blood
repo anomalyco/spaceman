@@ -1,0 +1,248 @@
+/// Ghost Slot reservation lifecycle, in-place tile claiming, expiry deadlines, and title-free
+/// `UiGhostDisplay` snapshots for visible workspaces.
+namespace spaceman.runtime
+
+priv fn alloc_launch_seq(mut runtime: WorkspaceRuntime) -> u64 {
+    let seq = if runtime.next_launch_seq < 1 { 1 } else { runtime.next_launch_seq }
+    runtime.next_launch_seq = std.u64.saturating_add(seq, 1)
+    seq
+}
+
+/// Whether `bundle_id`'s initial launched window is expected to tile rather than float, pin, or be
+/// ignored by app-wide rules, built-in defaults, or `settings.float_new_windows`.
+priv fn bundle_launches_tiled(runtime: WorkspaceRuntime, bundle_id: str) -> bool {
+    let patch = runtime.config.bundle_patch(bundle_id)
+    if patch.floats() || patch.is_ignored() {
+        return false
+    }
+    if runtime.config.float_new_windows() && patch.management != .Some(.Tile) {
+        return false
+    }
+    true
+}
+
+priv fn is_pending_launch_active(
+    runtime: WorkspaceRuntime,
+    pending: PendingLaunch,
+    now: std.time.Instant,
+) -> bool {
+    let timeout = spaceman.duration_from_secs(LAUNCH_ROUTE_TIMEOUT_SECS)
+    !pending.satisfied
+        && spaceman.duration_lt(spaceman.elapsed_since(pending.launched_at, now), timeout)
+        && runtime.workspaces.is_enabled(pending.workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(pending.workspace))
+}
+
+/// Earliest instant an active unsatisfied pending launch expires, so the main loop schedules a
+/// retile at `launched_at + LAUNCH_ROUTE_TIMEOUT_SECS` even on an idle desk.
+priv fn earliest_pending_launch_expiry(
+    runtime: WorkspaceRuntime,
+) -> Option<std.time.Instant> needs { Backend } {
+    if runtime.pending_launches.is_empty() {
+        return .None
+    }
+    let now = Backend.now()
+    let timeout = spaceman.duration_from_secs(LAUNCH_ROUTE_TIMEOUT_SECS)
+    let earliest: Option<std.time.Instant> = .None
+    runtime.pending_launches.for_each { _key, pending =>
+        if is_pending_launch_active(runtime, pending, now) {
+            let expiry = spaceman.instant_add(pending.launched_at, timeout)
+            earliest = spaceman.instant_optional_min(earliest, .Some(expiry))
+        }
+    }
+    earliest
+}
+
+priv fn clear_all_pending_launches(mut runtime: WorkspaceRuntime) {
+    runtime.pending_launches.clear()
+    runtime.workspaces.clear_ghost_stages()
+}
+
+/// Syncs `workspace`'s reserved ghost slots against active `PendingLaunch`es, claiming any ghost
+/// slot whose arriving window is now bound as a tile on `workspace`.
+priv fn claim_and_sync_ghost_stage(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    canvas: spaceman.Rect,
+) -> bool needs { Backend } {
+    if runtime.pending_launches.is_empty()
+        && !runtime.workspaces.engine(workspace).has_ghost_stage()
+    {
+        return false
+    }
+    let now = Backend.now()
+    let raw_claims: Vec<(u64, spaceman.SlotId, spaceman.SlotId)> = []
+    let claimed_real = std.BTreeSet.new<spaceman.SlotId>()
+
+    let keys_for_workspace: Vec<(u64, str)> = []
+    runtime.pending_launches.for_each { key, pending =>
+        if pending.workspace == workspace {
+            keys_for_workspace.push((pending.order, key.clone()))
+        }
+    }
+    keys_for_workspace.sort_by_key { entry => entry.0 }
+
+    for (_, key) in keys_for_workspace {
+        let .Some(pending) = runtime.pending_launches.get_cloned(key) else {
+            continue
+        }
+        let active = is_pending_launch_active(runtime, pending, now)
+        if !active {
+            pending.ghost_slot = .None
+            runtime.pending_launches.insert(key.clone(), move pending)
+            continue
+        }
+        let matched_real: Option<spaceman.SlotId> = match pending.claimant {
+            .Some(claimant) => {
+                if runtime.workspaces.engine(workspace).slot_for_window(claimant) is .Some(real_slot) {
+                    .Some(real_slot)
+                } else if runtime.workspaces.floating_workspace_of(claimant) == .Some(workspace) {
+                    pending.satisfied = true
+                    pending.claimant = .None
+                    pending.ghost_slot = .None
+                    runtime.pending_launches.insert(key.clone(), move pending)
+                    continue
+                } else {
+                    .None
+                }
+            }
+            .None => for slot in runtime.workspaces.engine(workspace).slots() {
+                if slot.bound_window() is .Some(window) && !claimed_real.contains(slot.id) {
+                    if runtime_bundle_id(runtime, window.app) is .Some(known)
+                        && spaceman.same_bundle_id(known, pending.bundle_id)
+                    {
+                        break .Some(slot.id)
+                    }
+                }
+            } else {
+                .None
+            }
+        }
+
+        if matched_real is .Some(real_slot) {
+            let _ = claimed_real.insert(real_slot)
+            if pending.ghost_slot is .Some(ghost_id) {
+                raw_claims.push((pending.order, ghost_id, real_slot))
+            }
+            pending.satisfied = true
+            pending.claimant = .None
+            pending.ghost_slot = .None
+            runtime.pending_launches.insert(key.clone(), move pending)
+        }
+    }
+
+    raw_claims.sort_by_key { entry => entry.0 }
+    let claims: Vec<(spaceman.SlotId, spaceman.SlotId)> = []
+    for (_, ghost_id, real_id) in raw_claims {
+        claims.push((ghost_id, real_id))
+    }
+
+    let active_ghosts: Vec<(u64, spaceman.SlotId)> = []
+    runtime.pending_launches.for_each { _key, pending =>
+        if pending.workspace == workspace
+            && is_pending_launch_active(runtime, pending, now)
+            && bundle_launches_tiled(runtime, pending.bundle_id)
+        {
+            if pending.ghost_slot is .Some(slot_id) {
+                active_ghosts.push((pending.order, slot_id))
+            }
+        }
+    }
+    active_ghosts.sort_by_key { entry => entry.0 }
+    let ghost_ids: Vec<spaceman.SlotId> = []
+    for (_, slot_id) in active_ghosts {
+        ghost_ids.push(slot_id)
+    }
+
+    let anchor = insertion_anchor(runtime, workspace)
+    let mode = runtime.config.layout()
+    runtime.workspaces.with_engine(workspace) { engine =>
+        engine.sync_ghost_slots(ghost_ids.view_of(), claims.view_of(), mode, canvas, anchor)
+    }
+}
+
+/// Active title-free Ghost Slot overlays across currently visible managed displays.
+priv fn ghost_displays(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+) -> Vec<UiGhostDisplay> needs { Backend } {
+    if runtime.pending_launches.is_empty() {
+        return []
+    }
+    let now = Backend.now()
+    let active_any = false
+    let out: Vec<UiGhostDisplay> = []
+    for resolved in visible {
+        if !runtime.scope.manages_selector(resolved.selector) {
+            continue
+        }
+        let workspace = resolved.workspace
+        let active: Vec<PendingLaunch> = []
+        runtime.pending_launches.for_each { _key, pending =>
+            if pending.workspace == workspace
+                && is_pending_launch_active(runtime, pending, now)
+                && pending.ghost_slot.is_some()
+                && bundle_launches_tiled(runtime, pending.bundle_id)
+            {
+                active.push(pending.clone())
+            }
+        }
+        if active.is_empty() {
+            continue
+        }
+        if !active_any {
+            if Backend.displays_asleep() {
+                return []
+            }
+            active_any = true
+        }
+        active.sort_by_key { pending => pending.order }
+        let engine = runtime.workspaces.engine(workspace)
+        let real_tiles = engine.bound_windows().len()
+        let settings = layout_settings(runtime, resolved.output)
+        if runtime.workspaces.deck(workspace).is_monocle() {
+            if real_tiles > 0 {
+                continue
+            }
+            if !active.is_empty() && active[0].ghost_slot is .Some(slot_id) {
+                out.push(UiGhostDisplay {
+                    display_id: resolved.display_id.clone()
+                    screen: resolved.screen
+                    workspace: .Some(workspace)
+                    slots: [UiGhostSlot {
+                        key: spaceman.ghost_slot_key(slot_id)
+                        bundle_id: active[0].bundle_id.clone()
+                        frame: settings.single()
+                        single: true
+                    }]
+                })
+            }
+            continue
+        }
+        let placements = engine.ghost_placements(settings)
+        let single = real_tiles == 0 && placements.len() == 1
+        let slots: Vec<UiGhostSlot> = []
+        for (slot_id, frame) in placements {
+            for pending in active {
+                if pending.ghost_slot == .Some(slot_id) {
+                    slots.push(UiGhostSlot {
+                        key: spaceman.ghost_slot_key(slot_id)
+                        bundle_id: pending.bundle_id.clone()
+                        frame
+                        single
+                    })
+                    break
+                }
+            }
+        }
+        if !slots.is_empty() {
+            out.push(UiGhostDisplay {
+                display_id: resolved.display_id.clone()
+                screen: resolved.screen
+                workspace: .Some(workspace)
+                slots: move slots
+            })
+        }
+    }
+    out
+}

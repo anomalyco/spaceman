@@ -1,0 +1,120 @@
+/// Learning and refitting window minimum sizes after constrained layout applies.
+namespace spaceman.runtime
+
+/// Size difference, in points, below which a constrained readback is noise.
+priv const MINIMUM_TOLERANCE: i32 = 2
+/// Refitting can shrink a sibling below a minimum nobody knew yet, which the next write reveals.
+/// Each round learns at least one window's minimum, so a row settles within one round per tile;
+/// a bound keeps it finite (#413).
+priv const MIN_REFITS: u64 = 3
+
+/// Maximum minimum-learning rounds for a workspace with `tiles` bound windows: each round learns
+/// at least one window's minimum, so a row settles within one round per tile (#413, #492).
+priv fn learning_rounds(tiles: u64) -> u64 {
+    let needed = tiles + 1
+    if MIN_REFITS > needed { MIN_REFITS } else { needed }
+}
+
+/// Refit and re-apply while writes keep revealing refused sizes. Returns the status of the last
+/// re-apply, or `.None` when nothing was refitted.
+priv fn refit_minimum_sizes(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect,
+    move results: Vec<ApplyResult>,
+) -> Option<LayoutStatus> needs { Backend } {
+    let current = move results
+    let status: Option<LayoutStatus> = .None
+    let tiles = runtime.workspaces.engine(workspace).bound_windows().len()
+    let was_exact = runtime.exact_spacing_workspaces.contains(workspace)
+    let deferred = false
+    let rounds = learning_rounds(tiles)
+    for _ in 0..rounds {
+        if !minimums_fit_sizes(mut runtime, workspace, output, current.view_of()) {
+            break
+        }
+        // A refit moves seams by a point or two, so a tile an earlier round already wrote can sit
+        // inside the write tolerance of its new target while its neighbor moves: write the refit
+        // exactly so seams meet (#629).
+        let _ = runtime.exact_spacing_workspaces.insert(workspace)
+        let (applied, next) = apply_layout(mut runtime, workspace, output, .None)
+        deferred = next.any { result => result.outcome is .Deferred }
+        status = .Some(move applied)
+        current = move next
+    }
+    if !was_exact && !deferred {
+        let _ = runtime.exact_spacing_workspaces.remove(workspace)
+    }
+    status
+}
+
+/// Grow the tiles of windows that refused to shrink to their target, so they stop overlapping
+/// their neighbors. A refused size is the window's minimum; siblings give up the space in
+/// proportion to what they can spare above their own known minimums. Returns whether the layout
+/// changed.
+priv fn minimums_fit_sizes(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect,
+    results: [ApplyResult],
+) -> bool needs { Backend } {
+    if runtime.workspaces.deck(workspace).is_monocle() {
+        return false
+    }
+    // A minimum has to be a size the layout can actually give the window. A window clamped to the
+    // whole display (as an app that refuses to shrink reports) is not one: with gaps or padding,
+    // the tile that spans the layout canvas is already narrower, so recording the display width
+    // would leave an unfittable minimum behind.
+    let settings = layout_settings(runtime, output)
+    let usable = settings.usable()
+    let refused = false
+    for result in results {
+        let (.Constrained, .Some(actual)) = (result.outcome, result.actual) else {
+            continue
+        }
+        let target = result.target
+        let wider = actual.width > target.width + MINIMUM_TOLERANCE
+        let taller = actual.height > target.height + MINIMUM_TOLERANCE
+        if !wider && !taller {
+            continue
+        }
+        let (min_width, min_height): (i32, i32) = match runtime.minimum_sizes.get_cloned(result.window) {
+            .Some(pair) => pair
+            .None => (0, 0)
+        }
+        if wider {
+            let clamped = if actual.width < usable.width { actual.width } else { usable.width }
+            if clamped > min_width {
+                min_width = clamped
+            }
+        }
+        if taller {
+            let clamped = if actual.height < usable.height { actual.height } else { usable.height }
+            if clamped > min_height {
+                min_height = clamped
+            }
+        }
+        runtime.minimum_sizes.insert(result.window, (min_width, min_height))
+        refused = true
+    }
+    if !refused {
+        return false
+    }
+    let minimums = runtime.minimum_sizes.clone()
+    let fitted = runtime.workspaces.with_engine(workspace) { engine =>
+        if engine.fit_minimums(settings, minimums) {
+            for placement in engine.placements(settings) {
+                engine.record_placement_target(placement.slot, placement.frame)
+            }
+            true
+        } else {
+            false
+        }
+    }
+    if !fitted {
+        Backend.log("minimum size: workspace $workspace cannot fit its windows' minimum sizes")
+        return false
+    }
+    Backend.log("minimum size: refit workspace $workspace around windows that refused their tile size")
+    true
+}

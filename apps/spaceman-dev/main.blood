@@ -1,0 +1,133 @@
+/// Entry point and subcommand dispatch for `spaceman-dev`.
+namespace spaceman_dev
+
+priv const USAGE_TEXT: str = "usage: spaceman-dev <command> [args]\n\nCommands:\n  canon [root]                                      Run the static Blood Canon and hygiene gate\n  lint-filter [path]                                Filter `blood lint --json` output (stdin if omitted)\n  check-version <version>                           Validate a strict release SemVer 2.0.0 string\n  exchange <from> <to>                              Atomically exchange two filesystem entries\n  parity-replay <oracle-bin> <blood-bin>            Run differential replay parity checks\n  parity-cli [--self-test | <oracle-bin> <blood-bin>]  Run differential CLI parity checks"
+
+/// Writes `text` followed by a newline to stdout, treating `EPIPE` as exit code `0`.
+priv fn write_dev_stdout_line(text: str) -> i32 needs { std.sys.Stdio } {
+    let line = "$text\n"
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+        0
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("spaceman-dev: failed to write stdout: $error")
+            1
+        }
+    }
+}
+
+priv fn run_exchange_bytes(raw_args: [std.bytes.Bytes]) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    if raw_args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: spaceman-dev exchange <from> <to>")
+        return 2
+    }
+    let source = match try std.text.from_utf8_slice(raw_args[0].view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            std.sys.Stdio.eprintln("exchange: non-UTF-8 paths are unsupported by exchange (<from> is not valid UTF-8)")
+            return 2
+        }
+    }
+    let target = match try std.text.from_utf8_slice(raw_args[1].view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            std.sys.Stdio.eprintln("exchange: non-UTF-8 paths are unsupported by exchange (<to> is not valid UTF-8)")
+            return 2
+        }
+    }
+    try {
+        std.sys.Fs.exchange(source, target)?
+        0
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("exchange failed ($source <-> $target): ${error.kind.message()}")
+            1
+        }
+    }
+}
+
+priv fn dispatch_dev_bytes(raw_args: [std.bytes.Bytes]) -> i32 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    if raw_args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE_TEXT)
+        return 2
+    }
+    let command = match try std.text.from_utf8_slice(raw_args[0].view_of()) {
+        .Ok(text) => text
+        .Err(_) => {
+            std.sys.Stdio.eprintln("spaceman-dev: command is not valid UTF-8")
+            return 2
+        }
+    }
+    if command == "exchange" {
+        return run_exchange_bytes(raw_args[1..raw_args.len()])
+    }
+    let rest = Vec.with_capacity<str>(raw_args.len() - 1)
+    for i in 1..raw_args.len() {
+        let decoded = match try std.text.from_utf8_slice(raw_args[i].view_of()) {
+            .Ok(text) => text
+            .Err(_) => {
+                std.sys.Stdio.eprintln("spaceman-dev $command: argument $i is not valid UTF-8")
+                return 2
+            }
+        }
+        rest.push(move decoded)
+    }
+    match command {
+        "-h" | "--help" | "help" => write_dev_stdout_line(USAGE_TEXT)
+        "canon" => {
+            if rest.is_empty() {
+                run_canon(".")
+            } else if rest.len() == 1 {
+                run_canon(rest[0])
+            } else {
+                std.sys.Stdio.eprintln("usage: spaceman-dev canon [root]")
+                2
+            }
+        }
+        "check-version" => {
+            if rest.len() != 1 {
+                std.sys.Stdio.eprintln("usage: spaceman-dev check-version <version>")
+                2
+            } else if release.is_version(rest[0]) {
+                0
+            } else {
+                std.sys.Stdio.eprintln("invalid release version: '${rest[0]}' (must be strict SemVer 2.0.0 without +build, <= 128 bytes, numeric identifiers <= 9007199254740991)")
+                1
+            }
+        }
+        "lint-filter" => run_lint_filter(rest.view_of())
+        "parity-replay" => run_parity_replay(rest.view_of())
+        "parity-cli" => run_parity_cli(rest.view_of())
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: $command\n\n$USAGE_TEXT")
+            2
+        }
+    }
+}
+
+/// Process entry point for the `spaceman-dev` binary.
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args_bytes()
+    let code = dispatch_dev_bytes(args.view_of())
+    if code < 0 {
+        1u8
+    } else if code > 255 {
+        255u8
+    } else {
+        code.to_u8()
+    }
+}

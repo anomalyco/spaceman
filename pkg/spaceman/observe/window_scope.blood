@@ -1,0 +1,174 @@
+/// `watch-window`'s scope: the one window a scoped probe follows across cycles.
+namespace spaceman
+
+/// How far an unknown window may sit from the followed window's last frame and still count as
+/// its replacement (a native tab taking its place).
+priv const WINDOW_SCOPE_REPLACEMENT_TOLERANCE: i32 = 100
+
+/// Cycles a missing window reports as settling before the scope reports it absent.
+priv const WINDOW_SCOPE_SETTLING_CYCLES: u8 = 8
+
+/// The single window a scoped `watch-window` probe follows across observation cycles.
+@derive(Eq, Show)
+pub struct WindowScope {
+    priv app: AppInstanceId
+    priv bundle_id: str
+    /// The window's frame when the watch started: the scoped probe's layout output.
+    pub frame: Rect
+    /// The display the window was found on; later snapshots are taken in it.
+    pub output: Rect
+    /// The followed window's latest frame, where a replacement is expected to appear.
+    priv anchor: Rect
+    priv excluded_window_ids: std.BTreeSet<u32>
+    priv authorized_window_ids: std.BTreeSet<u32>
+    priv missing_cycles: u8
+}
+
+/// Why `WindowScope.discover` could not scope to the requested window.
+@derive(Copy, Eq)
+pub struct WindowScope.Error {
+    pub window_id: u32
+}
+
+pub fn WindowScope.Error.to_str(error: WindowScope.Error) -> str {
+    "window ${error.window_id} is not currently eligible"
+}
+
+impl std.Show for WindowScope.Error {
+    fn show(error: WindowScope.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+/// Scopes to `window_id` as it appears in `observation`.
+///
+/// Fails when no `Complete` application in `observation` reports the window.
+pub fn WindowScope.discover(
+    observation: NativeObservation,
+    window_id: u32,
+    output: Rect,
+) -> WindowScope fails { WindowScope.Error } {
+    for app_obs in observation.applications {
+        if app_obs is .Complete { app, windows, .. } {
+            for window in windows {
+                if window.id.window_id == window_id {
+                    let excluded = std.BTreeSet.new<u32>()
+                    for existing in windows {
+                        if existing.id.window_id != window_id {
+                            let _ = excluded.insert(existing.id.window_id)
+                        }
+                    }
+                    let authorized = std.BTreeSet.new<u32>()
+                    let _ = authorized.insert(window_id)
+                    return WindowScope {
+                        app: app.id
+                        bundle_id: app.bundle_id.clone()
+                        frame: window.frame
+                        output
+                        anchor: window.frame
+                        excluded_window_ids: move excluded
+                        authorized_window_ids: move authorized
+                        missing_cycles: 0
+                    }
+                }
+            }
+        }
+    }
+    fail WindowScope.Error { window_id }
+}
+
+priv fn WindowScope.is_candidate(scope: WindowScope, window: ObservedWindow) -> bool {
+    scope.authorized_window_ids.contains(window.id.window_id)
+        || (!scope.excluded_window_ids.contains(window.id.window_id)
+            && window.frame.approximately_equals(scope.anchor, WINDOW_SCOPE_REPLACEMENT_TOLERANCE))
+}
+
+priv fn WindowScope.select_candidate(
+    scope: WindowScope,
+    focused: Option<PhysicalWindowId>,
+    windows: [ObservedWindow],
+) -> Option<(PhysicalWindowId, Rect)> {
+    if focused is .Some(focused_id) {
+        for window in windows {
+            if window.id == focused_id {
+                return .Some((window.id, window.frame))
+            }
+        }
+    }
+    for window in windows {
+        if scope.authorized_window_ids.contains(window.id.window_id) {
+            return .Some((window.id, window.frame))
+        }
+    }
+    if windows.len() == 1 {
+        return .Some((windows[0].id, windows[0].frame))
+    }
+    .None
+}
+
+/// Narrows `observation` to the followed window. A window already followed stays in scope
+/// wherever it moves; an unknown one is taken only near the followed window's last frame.
+pub fn WindowScope.filter(mut scope: WindowScope, mut observation: NativeObservation) {
+    let drained = std.mem.take(mut observation.applications)
+    let scoped: Option<AppObservation> = for app_obs in move drained {
+        if app_obs.app_id() == scope.app {
+            break .Some(move app_obs)
+        }
+    } else {
+        .None
+    }
+    match move scoped {
+        .Some(app_obs) => {
+            match move app_obs {
+                .Complete { app, focused, windows } => {
+                    let kept: Vec<ObservedWindow> = []
+                    for window in move windows {
+                        if scope.is_candidate(window) {
+                            kept.push(move window)
+                        }
+                    }
+                    if scope.select_candidate(focused, kept) is .Some(picked) {
+                        let (selected, frame) = picked
+                        let chosen: Vec<ObservedWindow> = []
+                        for window in move kept {
+                            if window.id == selected {
+                                chosen.push(move window)
+                            }
+                        }
+                        let _ = scope.authorized_window_ids.insert(selected.window_id)
+                        scope.anchor = frame
+                        let next_focused: Option<PhysicalWindowId> = if focused == .Some(selected) { focused } else { .None }
+                        scope.missing_cycles = 0
+                        observation.applications = [
+                            .Complete {
+                                app: move app
+                                focused: next_focused
+                                windows: move chosen
+                            },
+                        ]
+                        return
+                    }
+                }
+                .Unavailable | .Terminated(_) => {}
+            }
+        }
+        .None => {}
+    }
+    scope.missing_cycles = std.u8.saturating_add(scope.missing_cycles, 1)
+    let fallback: AppObservation = if scope.missing_cycles <= WINDOW_SCOPE_SETTLING_CYCLES {
+        .Unavailable {
+            app: scope.app
+            error: "scoped window is settling or absent"
+        }
+    } else {
+        .Complete {
+            app: ObservedApplication {
+                id: scope.app
+                bundle_id: scope.bundle_id.clone()
+            }
+            focused: .None
+            windows: []
+        }
+    }
+    observation.applications = [move fallback]
+}

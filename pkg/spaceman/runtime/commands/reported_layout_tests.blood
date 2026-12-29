@@ -1,0 +1,2614 @@
+/// Ported frozen-oracle single-test regression files from `src/app/tests/reported/` (34 of 34):
+/// `debug_targets` (#382), `drop_focus_history` (#391), `edge_return_busy` (#495),
+/// `float_dock_release` (#393), `focus_ring_no_ax_window` (#398),
+/// `held_swap_numbered_move` (#528), `hud_rows_after_move` (#419), `missing_drop_sample` (#395),
+/// `move_back_reveals_last_shown` (#400), `move_tab_follow_pointer` (#417),
+/// `new_window_dock_affinity` (#394), `numbered_move_stale_report` (#397),
+/// `pointer_follows_accepted_frame` (#418), `pointer_resize_release_seam` (#506),
+/// `reassign_hidden_float` (#543), `reassign_visible_float` (#665),
+/// `refit_writes_seams_exactly` (#629), `reload_reveals_parked_tile` (#701),
+/// `reorder_edge_pointer` (#517), `reproduce_dwindle_fitted_axis` (#410),
+/// `reproduce_exact_resize_tolerance` (#412),
+/// `reproduce_refit_stops_before_last_minimum` (#413), `reproduce_resize_gap_minimum` (#407),
+/// `reproduce_resize_known_sibling_minimum` (#409),
+/// `reproduce_resize_temporary_stack_minimum` (#408), `restored_cross_selector_history` (#401),
+/// `right_button_blocks_warp` (#422), `scratchpad_mark_pin` (#659),
+/// `tall_float_round_trip` (#403), `verify_drag_gap_reload` (#390), `verify_paused_drop` (#389),
+/// `verify_stack_preview` (#388), `verify_three_axis` (#402), and
+/// `vertical_adjacency_width_cap` (#396).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ReportedLayoutSuite {
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.DebugCase {
+    Split
+    Fullscreen
+    Floating
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.PreviewMode {
+    Skip
+    Preview
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.ExcursionMode {
+    Stay
+    Leave
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.ReleaseOrder {
+    MoveWhileHeld
+    ReleaseFirst
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.GapReloadMode {
+    OldOnly
+    NewFromStart
+    ReloadOnRelease
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.HeldButton {
+    None
+    Left
+    Right
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.MoveKind {
+    MoveFocused
+    MoveFocusedFollow
+    ReorderRight
+}
+
+@derive(Copy, Eq)
+priv enum ReportedLayoutSuite.DownKind {
+    Focus
+    Reorder
+}
+
+priv fn ReportedLayoutSuite.center() -> spaceman.Rect {
+    test_rect(0, 30, 2560, 1410)
+}
+
+priv fn ReportedLayoutSuite.left() -> spaceman.Rect {
+    test_rect(-1440, -583, 1440, 2530)
+}
+
+priv fn ReportedLayoutSuite.right() -> spaceman.Rect {
+    test_rect(2560, -539, 1440, 2530)
+}
+
+priv fn ReportedLayoutSuite.full_with_menu_bar(rect: spaceman.Rect) -> spaceman.Rect {
+    test_rect(rect.x, rect.y - 30, rect.width, rect.height + 30)
+}
+
+priv fn ReportedLayoutSuite.inset(output: spaceman.Rect) -> spaceman.Rect {
+    test_rect(output.x + 100, output.y + 100, 400, 300)
+}
+
+priv fn ReportedLayoutSuite.win(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(id.to_i32()), id)
+}
+
+priv fn ReportedLayoutSuite.parse_ws(text: str) -> spaceman.WorkspaceId {
+    match (try spaceman.WorkspaceId.parse(text)) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.named_trio() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "center"
+            name: "center"
+            frame: ReportedLayoutSuite.center()
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "left"
+            frame: ReportedLayoutSuite.left()
+            is_main: false
+        },
+        DisplayOutput {
+            id: "right"
+            name: "right"
+            frame: ReportedLayoutSuite.right()
+            is_main: false
+        },
+    ])
+}
+
+priv fn ReportedLayoutSuite.named_trio_with_bounds() -> DisplayOutputs {
+    let center = ReportedLayoutSuite.center()
+    let left = ReportedLayoutSuite.left()
+    let right = ReportedLayoutSuite.right()
+    ReportedLayoutSuite.outputs_with_bounds(
+        [
+            DisplayOutput { id: "center", name: "center", frame: center, is_main: true },
+            DisplayOutput { id: "left", name: "left", frame: left, is_main: false },
+            DisplayOutput { id: "right", name: "right", frame: right, is_main: false },
+        ],
+        [
+            ReportedLayoutSuite.full_with_menu_bar(center),
+            ReportedLayoutSuite.full_with_menu_bar(left),
+            ReportedLayoutSuite.full_with_menu_bar(right),
+        ],
+    )
+}
+
+priv fn ReportedLayoutSuite.trio_with_frames(
+    first: spaceman.Rect,
+    second: spaceman.Rect,
+    third: spaceman.Rect,
+) -> DisplayOutputs {
+    let base = test_three_outputs()
+    let base_displays = base.displays()
+    let d0 = base_displays[0].clone()
+    let d1 = base_displays[1].clone()
+    let d2 = base_displays[2].clone()
+    d0.frame = first
+    d1.frame = second
+    d2.frame = third
+    ReportedLayoutSuite.outputs_with_bounds(
+        [move d0, move d1, move d2],
+        [
+            ReportedLayoutSuite.full_with_menu_bar(first),
+            ReportedLayoutSuite.full_with_menu_bar(second),
+            ReportedLayoutSuite.full_with_menu_bar(third),
+        ],
+    )
+}
+
+priv fn ReportedLayoutSuite.side_by_side() -> DisplayOutputs {
+    ReportedLayoutSuite.trio_with_frames(
+        ReportedLayoutSuite.center(),
+        ReportedLayoutSuite.left(),
+        ReportedLayoutSuite.right(),
+    )
+}
+
+priv fn ReportedLayoutSuite.require_ok(
+    move result: std.Result<CycleStatus, Error>,
+) -> CycleStatus {
+    match move result {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.focused_window() -> Option<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.focused }
+}
+
+priv fn ReportedLayoutSuite.frontmost_app() -> Option<spaceman.AppInstanceId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.frontmost }
+}
+
+priv fn ReportedLayoutSuite.pointer() -> Option<(i32, i32)> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.pointer }
+}
+
+priv fn ReportedLayoutSuite.report_focus(id: u32) needs { Backend.TestControl } {
+    let window = ReportedLayoutSuite.win(id)
+    Backend.TestControl.set_focused(.Some(window))
+    Backend.TestControl.set_frontmost(.Some(window.app))
+}
+
+priv fn ReportedLayoutSuite.dispatch(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => ReportedLayoutSuite.require_ok(move result)
+        _ => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    ReportedLayoutSuite.require_ok(test_run_action(mut runtime, move action, move outputs))
+}
+
+priv fn ReportedLayoutSuite.run_clean(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let status = ReportedLayoutSuite.run_action(mut runtime, move action, move outputs)
+    assert status.failed == 0
+    move status
+}
+
+priv fn ReportedLayoutSuite.require_gesture(gesture: Option<FinalGesture>) -> FinalGesture {
+    match gesture {
+        .Some(value) => value
+        .None => {
+            assert false
+            FinalGesture.drop(test_window(0), (0, 0))
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.round_trip_state(
+    state: spaceman.WorkspaceState,
+) -> spaceman.WorkspaceState {
+    let encoded = state.to_json_str()
+    match (try spaceman.WorkspaceState.from_json_str(encoded)) {
+        .Ok(decoded) => move decoded
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceState.default()
+        }
+    }
+}
+
+priv fn ReportedLayoutSuite.age_focus_request(
+    mut tracker: FocusTracker,
+    by: std.time.Duration,
+) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, departure } => {
+            request.issued_at = spaceman.instant_sub(request.issued_at, by)
+            .InFlight { request: move request, departure: move departure }
+        }
+        other => move other
+    }
+}
+
+priv fn ReportedLayoutSuite.clamp_i32(value: i32, low: i32, high: i32) -> i32 {
+    std.num.min(std.num.max(value, low), high)
+}
+
+priv fn ReportedLayoutSuite.setup_named_trio_tiles(
+    layout: str,
+    tiles: [(u32, spaceman.WorkspaceId, spaceman.Rect)],
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let moved = test_window(10)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for (id, _, rect) in tiles {
+        let win = test_window(id)
+        Backend.TestControl.set_frame(win, rect)
+        windows.push((win, rect))
+    }
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        moved,
+        windows.view_of(),
+    )))
+    Backend.TestControl.set_focused(.Some(moved))
+    Backend.TestControl.set_frontmost(.Some(moved.app))
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = 'display'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    for (id, workspace, _) in tiles {
+        test_bind(mut runtime, workspace, test_window(id))
+    }
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.setup_multi_app(
+    displays: DisplayOutputs,
+    settings: str,
+    windows: [(u32, u8)],
+    focus: u32,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = 'columns'\n$settings\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    let applications: Vec<spaceman.AppObservation> = []
+    let all_displays = displays.displays()
+    for (id, workspace) in windows {
+        let window = ReportedLayoutSuite.win(id)
+        let output = if workspace == 6u8 {
+            all_displays[1].frame
+        } else if workspace == 9u8 {
+            all_displays[2].frame
+        } else {
+            displays.main().frame
+        }
+        let rect = test_rect(output.x + 20, output.y + 20, 400, 300)
+        Backend.TestControl.set_frame(window, rect)
+        test_bind(mut runtime, test_ws(workspace), window)
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: "com.example.Test$id"
+            }
+            focused: .Some(window)
+            windows: [test_observed(window, rect)]
+        })
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+    ReportedLayoutSuite.report_focus(focus)
+    let _ = ReportedLayoutSuite.run_clean(mut runtime, .Retile, displays.clone())
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.new_rig_with_status(
+    layout: str,
+    gap: i32,
+    side: u8,
+    minimums: [i32],
+) -> (WorkspaceRuntime, u64) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let output = if side == 6u8 {
+        ReportedLayoutSuite.left()
+    } else if side == 9u8 {
+        ReportedLayoutSuite.right()
+    } else {
+        ReportedLayoutSuite.center()
+    }
+    let initial = test_rect(output.x + 100, output.y + 100, 800, 400)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let index: u64 = 0
+    while index < minimums.len() {
+        let id = (index + 1).to_u32()
+        let win = test_window(id)
+        let minimum = minimums[index]
+        Backend.TestControl.set_frame(win, initial)
+        if minimum > 0 {
+            fake_update_state { mut s =>
+                s.minimum_widths.insert(win, minimum)
+            }
+        }
+        windows.push((win, initial))
+        index = index + 1
+    }
+    let first = test_window(1)
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        first,
+        windows.view_of(),
+    )))
+    Backend.TestControl.set_focused(.Some(first))
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = '$layout'\n[settings.gaps]\ninner = $gap\n[[workspaces]]\nworkspace = 6\nmonitor = 'left'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    let failed = ReportedLayoutSuite.run_action(
+        mut runtime,
+        .Retile,
+        ReportedLayoutSuite.named_trio(),
+    ).failed
+    let check: u64 = 0
+    while check < minimums.len() {
+        let id = (check + 1).to_u32()
+        assert runtime.workspaces.workspace_of(test_window(id)) == .Some(test_ws(side))
+        check = check + 1
+    }
+    (move runtime, failed)
+}
+
+priv fn ReportedLayoutSuite.new_rig(
+    layout: str,
+    gap: i32,
+    side: u8,
+    minimums: [i32],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let (runtime, failed) = ReportedLayoutSuite.new_rig_with_status(layout, gap, side, minimums)
+    assert failed == 0
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.pair(
+    minimum: i32,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let a = test_window(10)
+    let b = test_window(20)
+    let a_frame = test_rect(0, 0, 500, 800)
+    let b_frame = test_rect(500, 0, 500, 800)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [(a, a_frame), (b, b_frame)]
+    fake_update_state { mut s =>
+        s.frames.insert(a, a_frame)
+        s.frames.insert(b, b_frame)
+        s.focused = .Some(a)
+        if minimum > 0 {
+            s.minimum_widths.insert(a, minimum)
+            s.minimum_widths.insert(b, minimum)
+        }
+    }
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Tiles",
+        a,
+        frames.view_of(),
+    )))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    let main_frame = test_single_output().main().frame
+    let _ = layout_workspace(mut runtime, one, main_frame)
+    let _ = layout_workspace(mut runtime, one, main_frame)
+    let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, test_single_output())
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.read_debug_target(
+    json: str,
+    name: str,
+) -> Option<u64> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes)
+    let targets = root.field("targets")?
+    let field = targets.field(name)?
+    if field.kind()? is .Null {
+        .None
+    } else {
+        .Some(field.field("window_id")?.as_u64()?)
+    }
+}
+
+priv fn ReportedLayoutSuite.debug_fixture(
+    windows: [(u32, spaceman.WorkspaceId)],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    for (id, _) in windows {
+        Backend.TestControl.set_frame(test_window(id), test_frame(0))
+    }
+    let runtime = test_runtime()
+    for (id, workspace) in windows {
+        test_bind(mut runtime, workspace, test_window(id))
+    }
+    let displays = test_outputs()
+    let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), displays.main().frame)
+    let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.six(), displays.displays()[1].frame)
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.compare_debug_target(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.Direction,
+) -> (Option<u64>, Option<u32>) needs { Backend, Backend.TestControl } {
+    let displays = test_outputs()
+    let json = runtime_debug_state(mut runtime, displays).to_json_str()
+    let name = match direction {
+        .Left => "left"
+        .Down => "down"
+        .Up => "up"
+        .Right => "right"
+    }
+    let reported: Option<u64> = match (try ReportedLayoutSuite.read_debug_target(json, name)) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+    let call_start = Backend.TestControl.recorded_calls().len()
+    let _ = ReportedLayoutSuite.run_action(
+        mut runtime,
+        .Focus { direction },
+        move displays,
+    )
+    let calls = Backend.TestControl.recorded_calls()
+    let requested: Option<u32> = .None
+    let index = call_start
+    while index < calls.len() {
+        match calls[index] {
+            .Focus { window } => {
+                requested = .Some(window.window_id)
+                break
+            }
+            _ => {}
+        }
+        index = index + 1
+    }
+    let reported_u32: Option<u32> = match reported {
+        .Some(id) => .Some(id.to_u32())
+        .None => .None
+    }
+    assert reported_u32 == requested
+    (reported, requested)
+}
+
+priv fn ReportedLayoutSuite.release_in_band(
+    preview_mode: ReportedLayoutSuite.PreviewMode,
+    excursion_mode: ReportedLayoutSuite.ExcursionMode,
+) -> (spaceman.Rect, Vec<spaceman.Rect>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outputs = test_single_output()
+    let ids: Vec<spaceman.PhysicalWindowId> = [test_window(10), test_window(20), test_window(30)]
+    for id in ids {
+        Backend.TestControl.set_frame(id, test_frame(50))
+    }
+    Backend.TestControl.set_focused(.Some(ids[2]))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    for id in ids {
+        test_bind(mut runtime, one, id)
+    }
+    let _ = layout_workspace(mut runtime, one, outputs.main().frame)
+    let dragged = ids[0]
+    let dragged_x = test_frame_of(dragged).x
+    for id in ids {
+        let candidate_x = test_frame_of(id).x
+        if candidate_x > dragged_x {
+            dragged = id
+            dragged_x = candidate_x
+        }
+    }
+    let start = test_frame_of(dragged)
+    let tracker = gesture_tracker_default()
+    let start_point: (i32, i32) = (990, start.y + 5)
+    gesture_tracker_begin_at(mut tracker, [(dragged, start)], .Some(start_point))
+    Backend.TestControl.set_mouse_down(.On)
+    let current = test_rect(start.x, start.y + 200, start.width, start.height)
+    Backend.TestControl.set_frame(dragged, current)
+    let point: (i32, i32) = (990, start.y + 205)
+    if preview_mode == .Preview {
+        let preview = ReportedLayoutSuite.require_gesture(
+            gesture_tracker_preview(mut tracker, { _ => .Some(current) }, .Some(point)),
+        )
+        let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+            gesture: preview
+            phase: .Preview
+            outputs: outputs.clone()
+        })
+    }
+    if excursion_mode == .Leave {
+        // Sampled on the main thread while the worker was busy: no preview.
+        let away: (i32, i32) = (600, point.1)
+        gesture_tracker_observe_point_at(mut tracker, away, Backend.now())
+    }
+    Backend.TestControl.set_mouse_down(.Off)
+    let release = ReportedLayoutSuite.require_gesture(
+        gesture_tracker_finish(mut tracker, { _ => .Some(current) }, .Some(point)),
+    )
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: release
+        phase: .Commit
+        outputs: move outputs
+    })
+    let siblings: Vec<spaceman.Rect> = []
+    for id in ids {
+        if id != dragged {
+            siblings.push(test_frame_of(id))
+        }
+    }
+    (test_frame_of(dragged), move siblings)
+}
+
+priv fn ReportedLayoutSuite.run_held_swap_numbered_move(
+    order: ReportedLayoutSuite.ReleaseOrder,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let displays = ReportedLayoutSuite.side_by_side()
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    let applications: Vec<spaceman.AppObservation> = []
+    let specs: Vec<(u32, u8, u64)> = [(70u32, 7u8, 2u64), (71u32, 7u8, 2u64), (40u32, 4u8, 1u64)]
+    for (id, workspace, output_index) in specs {
+        let window = ReportedLayoutSuite.win(id)
+        let output = displays.displays()[output_index].frame
+        let rect = test_rect(output.x + 20, output.y + 20, 400, 300)
+        Backend.TestControl.set_frame(window, rect)
+        test_bind(mut runtime, test_ws(workspace), window)
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: "com.example.Test$id"
+            }
+            focused: .Some(window)
+            windows: [test_observed(window, rect)]
+        })
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+    let four = test_ws(4)
+    let seven = test_ws(7)
+    runtime.workspaces.show_on("secondary-id", four)
+    runtime.workspaces.show_on("third-id", seven)
+    ReportedLayoutSuite.report_focus(70)
+    let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, displays.clone())
+    let shown = visible_workspaces(runtime, displays)
+    let has_four = false
+    let has_seven = false
+    for resolved in shown {
+        if resolved.display_id == "secondary-id" && resolved.workspace == four {
+            has_four = true
+        }
+        if resolved.display_id == "third-id" && resolved.workspace == seven {
+            has_seven = true
+        }
+    }
+    assert has_four && has_seven
+    let w70 = ReportedLayoutSuite.win(70)
+    let w71 = ReportedLayoutSuite.win(71)
+    let a = test_frame_of(w70)
+    let b = test_frame_of(w71)
+    assert a.x < b.x
+
+    let grab: (i32, i32) = (a.x + a.width / 2, a.y + 16)
+    let point: (i32, i32) = (b.x + b.width / 2, b.y + b.height / 2)
+    let tracker = gesture_tracker_default()
+    gesture_tracker_begin_at(mut tracker, [(w70, a)], .Some(grab))
+    Backend.TestControl.set_mouse_down(.On)
+    let carried = test_rect(a.x + point.0 - grab.0, a.y + point.1 - grab.1, a.width, a.height)
+    Backend.TestControl.set_frame(w70, carried)
+    let preview = ReportedLayoutSuite.require_gesture(
+        gesture_tracker_preview(mut tracker, { _ => .Some(carried) }, .Some(point)),
+    )
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: preview
+        phase: .Preview
+        outputs: displays.clone()
+    })
+    if order == .MoveWhileHeld {
+        let _ = ReportedLayoutSuite.run_action(
+            mut runtime,
+            .MoveFocused { workspace: four },
+            displays.clone(),
+        )
+        assert runtime.workspaces.workspace_of(w70) == .Some(four)
+    }
+    Backend.TestControl.set_mouse_down(.Off)
+    let release = ReportedLayoutSuite.require_gesture(
+        gesture_tracker_finish(mut tracker, { _ => .Some(carried) }, .Some(point)),
+    )
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: release
+        phase: .Commit
+        outputs: displays.clone()
+    })
+    if order == .ReleaseFirst {
+        let swapped_a = test_frame_of(w70)
+        let swapped_b = test_frame_of(w71)
+        assert swapped_b.x < swapped_a.x
+        Backend.TestControl.set_focused(.Some(w70))
+        let _ = ReportedLayoutSuite.run_action(
+            mut runtime,
+            .MoveFocused { workspace: four },
+            displays.clone(),
+        )
+    }
+    move runtime
+}
+
+priv fn ReportedLayoutSuite.release_resize_seam(
+    sampled: i32,
+    settled: i32,
+) -> (spaceman.Rect, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let a = test_window(10)
+    let b = test_window(20)
+    let a_frame = test_rect(0, 0, 500, 800)
+    let b_frame = test_rect(500, 0, 500, 800)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [(a, a_frame), (b, b_frame)]
+    fake_update_state { mut s =>
+        s.frames.insert(a, a_frame)
+        s.frames.insert(b, b_frame)
+        s.focused = .Some(a)
+        s.minimum_widths.insert(b, 500)
+    }
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Tiles",
+        a,
+        frames.view_of(),
+    )))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    // Learn B's minimum the way a constrained write reveals it, then settle at the seam.
+    let _ = ReportedLayoutSuite.run_action(
+        mut runtime,
+        .Resize { direction: .Grow },
+        test_single_output(),
+    )
+    match runtime.minimum_sizes.get_cloned(b) {
+        .Some(pair) => assert pair.0 == 500
+        .None => assert false
+    }
+    let _ = ReportedLayoutSuite.run_action(mut runtime, .Balance, test_single_output())
+    let start = test_frame_of(a)
+    assert start.x == 0 && start.width == 500
+    assert test_frame_of(b).x == 500
+
+    Backend.TestControl.set_mouse_down(.On)
+    let preview = test_rect(start.x, start.y, 550, start.height)
+    Backend.TestControl.set_frame(a, preview)
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: .Resize { window: a, frame: preview }
+        phase: .Preview
+        outputs: test_single_output()
+    })
+
+    Backend.TestControl.set_mouse_down(.Off)
+    let sample = test_rect(start.x, start.y, sampled, start.height)
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: .Resize { window: a, frame: sample }
+        phase: .Commit
+        outputs: test_single_output()
+    })
+    // The app settles a point or two away from the last sampled frame.
+    Backend.TestControl.set_frame(a, test_rect(start.x, start.y, settled, start.height))
+    for _ in 0u64..3u64 {
+        let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, test_single_output())
+    }
+    (test_frame_of(a), test_frame_of(b))
+}
+
+priv fn ReportedLayoutSuite.reload_four_config(four: Option<str>) -> spaceman.config.Config {
+    let source = std.text.with_capacity(256)
+    source.push("version = 1\n")
+    let n: u32 = 6
+    while n <= 10 {
+        source.push("[[workspaces]]\nworkspace = $n\nmonitor = 'main'\n")
+        n = n + 1
+    }
+    if four is .Some(selector) {
+        source.push("[[workspaces]]\nworkspace = 4\nmonitor = '$selector'\n")
+    }
+    test_parse_config(source)
+}
+
+priv fn ReportedLayoutSuite.gap_reload(
+    mode: ReportedLayoutSuite.GapReloadMode,
+) -> (Vec<spaceman.Rect>, Vec<spaceman.Rect>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outputs = test_single_output()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let ids: Vec<spaceman.PhysicalWindowId> = [w10, w20, w30]
+    for id in ids {
+        Backend.TestControl.set_frame(id, test_frame(50))
+    }
+    Backend.TestControl.set_focused(.Some(w30))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    for id in ids {
+        test_bind(mut runtime, one, id)
+    }
+    let config = test_parse_config("version = 1\n[settings.gaps]\nleft = 80\n")
+    if mode == .NewFromStart {
+        runtime.replace_config(config.clone())
+    }
+    let _ = layout_workspace(mut runtime, one, outputs.main().frame)
+    assert runtime.workspaces.workspace_of(w30) == .Some(one)
+    let start = test_frame_of(w30)
+    let tracker = gesture_tracker_default()
+    let start_point: (i32, i32) = (800, 20)
+    gesture_tracker_begin_at(mut tracker, [(w30, start)], .Some(start_point))
+    Backend.TestControl.set_mouse_down(.On)
+    let current = test_rect(start.x - 690, 380, start.width, start.height)
+    Backend.TestControl.set_frame(w30, current)
+    let point: (i32, i32) = (110, 400)
+    let preview = ReportedLayoutSuite.require_gesture(
+        gesture_tracker_preview(mut tracker, { _ => .Some(current) }, .Some(point)),
+    )
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: preview
+        phase: .Preview
+        outputs: outputs.clone()
+    })
+    let before: Vec<spaceman.Rect> = [
+        test_frame_of(w10),
+        test_frame_of(w20),
+    ]
+    if mode == .ReloadOnRelease {
+        runtime.replace_config(move config)
+    }
+    Backend.TestControl.set_mouse_down(.Off)
+    let release = ReportedLayoutSuite.require_gesture(
+        gesture_tracker_finish(mut tracker, { _ => .Some(current) }, .Some(point)),
+    )
+    assert release == preview
+    let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+        gesture: release
+        phase: .Commit
+        outputs: move outputs
+    })
+    let after: Vec<spaceman.Rect> = [
+        test_frame_of(w10),
+        test_frame_of(w20),
+    ]
+    (move before, move after)
+}
+
+priv fn ReportedLayoutSuite.drop_pause(
+    preview_mode: ReportedLayoutSuite.PreviewMode,
+) -> (spaceman.Rect, spaceman.Rect, bool) needs { Backend, Backend.TestControl } {
+    let runtime = ReportedLayoutSuite.pair(0)
+    let a = test_window(10)
+    let b = test_window(20)
+    let start = test_frame_of(a)
+    let sibling_start = test_frame_of(b)
+    let persisted = runtime.persisted_workspace_state.clone()
+    let tracker = gesture_tracker_default()
+    let grab: (i32, i32) = (250, 20)
+    gesture_tracker_begin_at(mut tracker, [(a, start)], .Some(grab))
+    Backend.TestControl.set_mouse_down(.On)
+    let moved = test_rect(500, 380, start.width, start.height)
+    Backend.TestControl.set_frame(a, moved)
+    let over: (i32, i32) = (750, 400)
+    if preview_mode == .Preview {
+        let gesture = ReportedLayoutSuite.require_gesture(
+            gesture_tracker_preview(mut tracker, { _ => .Some(moved) }, .Some(over)),
+        )
+        let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+            gesture
+            phase: .Preview
+            outputs: test_single_output()
+        })
+        assert test_frame_of(b) == start
+    }
+    gesture_tracker_clear(mut tracker)
+    let restored = runtime.execute(.RestoreAll { outputs: .Some(test_single_output()) })
+    assert restored == .Some(.Restored { failed: 0 })
+    Backend.TestControl.set_mouse_down(.Off)
+    assert gesture_tracker_finish(mut tracker, { _ => .Some(moved) }, .Some(over)).is_none()
+    (
+        sibling_start,
+        test_frame_of(b),
+        runtime.persisted_workspace_state == persisted,
+    )
+}
+
+priv fn ReportedLayoutSuite.on_dual_screen(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let rect = test_frame_of(window)
+    let frames = test_outputs().frames()
+    frames.any { display => display.contains_center(rect) }
+}
+
+priv fn ReportedLayoutSuite.visible_map(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Vec<(str, spaceman.WorkspaceId)> {
+    let map = std.BTreeMap.new<str, spaceman.WorkspaceId>()
+    for entry in visible_workspaces(runtime, outputs) {
+        map.insert(entry.display_id.clone(), entry.workspace)
+    }
+    map.entries_cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Ported `src/app/tests/reported/` tests (alphabetical)
+// ---------------------------------------------------------------------------
+
+test "reported: debug_targets_match_the_focus_command (#382)" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let three: Vec<(u32, spaceman.WorkspaceId)> = [(10u32, one), (11u32, one), (12u32, one)]
+        let cases: Vec<ReportedLayoutSuite.DebugCase> = [.Split, .Fullscreen, .Floating]
+        let directions: Vec<spaceman.Direction> = [.Left, .Down, .Up, .Right]
+        for case_kind in cases {
+            for direction in directions {
+                let runtime = ReportedLayoutSuite.debug_fixture(three.view_of())
+                Backend.TestControl.set_focused(.Some(test_window(11)))
+                if case_kind == .Fullscreen {
+                    runtime.workspaces.set_deck(one, .Monocle)
+                    let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+                }
+                if case_kind == .Floating {
+                    let floating = test_window(30)
+                    Backend.TestControl.set_frame(floating, test_frame(0))
+                    runtime.workspaces.own_floating(floating, one)
+                    Backend.TestControl.set_focused(.Some(floating))
+                }
+                let (_, requested) = ReportedLayoutSuite.compare_debug_target(mut runtime, direction)
+                let expected: Option<u32> = match (case_kind, direction) {
+                    (.Split, .Left) | (.Fullscreen, .Left) | (.Fullscreen, .Up) => .Some(10u32)
+                    (.Split, .Right) | (.Fullscreen, .Right) | (.Fullscreen, .Down) => .Some(12u32)
+                    (.Split, _) => .None
+                    (.Floating, .Right) => .Some(12u32)
+                    (.Floating, _) => .Some(10u32)
+                }
+                assert requested == expected
+            }
+        }
+
+        // An empty workspace on the focused display, a tile on the display to its right.
+        let empty = ReportedLayoutSuite.debug_fixture([(12u32, six)])
+        record_focused_workspace(mut empty, one)
+        let empty_pair = ReportedLayoutSuite.compare_debug_target(mut empty, .Right)
+        assert empty_pair.0 == .Some(12u64) && empty_pair.1 == .Some(12u32)
+
+        // A second press while Accessibility still reports the window the first left.
+        let quick = ReportedLayoutSuite.debug_fixture(three.view_of())
+        Backend.TestControl.set_focused(.Some(test_window(10)))
+        let first_pair = ReportedLayoutSuite.compare_debug_target(mut quick, .Right)
+        assert first_pair.0 == .Some(11u64) && first_pair.1 == .Some(11u32)
+        Backend.TestControl.set_focused(.Some(test_window(10)))
+        let pending_pair = ReportedLayoutSuite.compare_debug_target(mut quick, .Right)
+        assert pending_pair.0 == .Some(12u64) && pending_pair.1 == .Some(12u32)
+    }
+}
+
+test "reported: pending_focus_cross_drop (#391)" {
+    provide { Backend.Memory } {
+        let main = spaceman.WorkspaceId.one()
+        let right = test_ws(9)
+        let moved = test_window(10)
+        let results: Vec<Option<u32>> = []
+        let layouts: Vec<str> = ["columns", "dwindle"]
+        let flags: Vec<(bool, bool)> = [(false, false), (true, false), (true, true)]
+        for layout in layouts {
+            for (pending, expired) in flags {
+                let runtime = ReportedLayoutSuite.setup_named_trio_tiles(layout, [
+                    (10u32, main, test_rect(0, 30, 1280, 1410)),
+                    (11u32, main, test_rect(1280, 30, 1280, 1410)),
+                    (90u32, right, test_rect(2560, -539, 1440, 2530)),
+                ])
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .Retile,
+                    ReportedLayoutSuite.named_trio_with_bounds(),
+                )
+                if pending {
+                    Backend.TestControl.set_mouse_down(.On)
+                    let _ = ReportedLayoutSuite.run_clean(
+                        mut runtime,
+                        .Focus { direction: .Right },
+                        ReportedLayoutSuite.named_trio_with_bounds(),
+                    )
+                    assert ReportedLayoutSuite.focused_window() == .Some(test_window(11))
+                    Backend.TestControl.set_mouse_down(.Off)
+                }
+                let start = test_frame_of(moved)
+                let from: (i32, i32) = (start.x + start.width / 2, start.y + 12)
+                let to: (i32, i32) = (3300, 150)
+                let final_frame = test_rect(
+                    start.x + to.0 - from.0,
+                    start.y + to.1 - from.1,
+                    start.width,
+                    start.height,
+                )
+                let tracker = gesture_tracker_default()
+                gesture_tracker_begin_at(mut tracker, [(moved, start)], .Some(from))
+                Backend.TestControl.set_frame(moved, final_frame)
+                Backend.TestControl.set_pointer(.Some(to))
+                let final_gesture = ReportedLayoutSuite.require_gesture(
+                    gesture_tracker_finish(mut tracker, { _ => .Some(final_frame) }, .Some(to)),
+                )
+                let drop_status = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+                    gesture: final_gesture
+                    phase: .Commit
+                    outputs: ReportedLayoutSuite.named_trio_with_bounds()
+                })
+                assert drop_status.failed == 0
+                assert ReportedLayoutSuite.focused_window() == .Some(moved)
+                assert runtime.workspaces.workspace_of(moved) == .Some(right)
+                assert ReportedLayoutSuite.pointer() == .Some(to)
+                if expired {
+                    ReportedLayoutSuite.age_focus_request(
+                        mut runtime.focus,
+                        spaceman.duration_from_ms(FOCUS_SETTLE_MS),
+                    )
+                }
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .CycleFocus,
+                    ReportedLayoutSuite.named_trio_with_bounds(),
+                )
+                let next_id: Option<u32> = match ReportedLayoutSuite.focused_window() {
+                    .Some(window) => .Some(window.window_id)
+                    .None => .None
+                }
+                results.push(next_id)
+            }
+        }
+        let expected: Vec<Option<u32>> = [
+            .Some(90u32),
+            .Some(90u32),
+            .Some(90u32),
+            .Some(90u32),
+            .Some(90u32),
+            .Some(90u32),
+        ]
+        assert results == expected
+    }
+}
+
+test "reported: edge_return_while_busy_docks_like_an_unpreviewed_excursion (#495)" {
+    provide { Backend.Memory } {
+        let docked = ReportedLayoutSuite.release_in_band(.Skip, .Leave)
+        let unarmed = ReportedLayoutSuite.release_in_band(.Preview, .Stay)
+        assert docked != unarmed
+        let column = docked.0
+        let third = unarmed.0
+        assert column.height == third.height
+        assert column.y == third.y
+        assert column.x + column.width == third.x + third.width
+        let left_edge = std.num.min(docked.1[0].x, docked.1[1].x)
+        let right_edge = std.num.max(
+            docked.1[0].x + docked.1[0].width,
+            docked.1[1].x + docked.1[1].width,
+        )
+        assert right_edge <= column.x
+        assert std.i32.abs(column.width - (right_edge - left_edge)) <= 1
+        assert ReportedLayoutSuite.release_in_band(.Preview, .Leave) == docked
+    }
+}
+
+test "reported: a_visible_float_keeps_its_release_frame (#393)" {
+    provide { Backend.Memory } {
+        let base = test_three_outputs()
+        let base_displays = base.displays()
+        let d0 = base_displays[0].clone()
+        let d1 = base_displays[1].clone()
+        let d2 = base_displays[2].clone()
+        let full: Vec<spaceman.Rect> = [d0.frame, d1.frame, d2.frame]
+        d2.frame = test_rect(d2.frame.x, d2.frame.y, d2.frame.width - 100, d2.frame.height)
+        let outputs = ReportedLayoutSuite.outputs_with_bounds([move d0, move d1, move d2], move full)
+        let moving = test_window(10)
+        let owner = spaceman.WorkspaceId.one()
+        let start = test_rect(120, 150, 120, 200)
+        let result: Vec<bool> = []
+        let xs: Vec<i32> = [2740, 2880]
+        for x in xs {
+            Backend.TestControl.reset_state()
+            Backend.TestControl.set_frame(moving, start)
+            Backend.TestControl.set_observation(.Some(test_observation(moving, start)))
+            Backend.TestControl.set_focused(.Some(moving))
+            Backend.TestControl.set_frontmost(.Some(moving.app))
+            let config = test_parse_config(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+            )
+            let runtime = test_runtime_with_config(move config)
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            assert runtime.workspaces.floating_workspace_of(moving) == .Some(owner)
+            let released = test_rect(x, 300, start.width, start.height)
+            let point: (i32, i32) = (x + 60, released.y + 12)
+            assert outputs.screens()[2].contains_center(released)
+            let at_id: Option<str> = match outputs.display_at(point) {
+                .Some(display) => .Some(display.id.clone())
+                .None => .None
+            }
+            assert at_id == .Some(outputs.displays()[2].id.clone())
+            let tracker = gesture_tracker_default()
+            let start_point: (i32, i32) = (start.x + 60, start.y + 12)
+            gesture_tracker_begin_at(mut tracker, [(moving, start)], .Some(start_point))
+            Backend.TestControl.set_frame(moving, released)
+            let gesture = ReportedLayoutSuite.require_gesture(
+                gesture_tracker_finish(mut tracker, { _ => .Some(released) }, .Some(point)),
+            )
+            let status = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+                gesture
+                phase: .Commit
+                outputs: outputs.clone()
+            })
+            assert status.failed == 0
+            assert runtime.workspaces.floating_workspace_of(moving) == .Some(owner)
+            let actual = test_frame_of(moving)
+            result.push(actual == released)
+        }
+        assert result == [true, true]
+    }
+}
+
+test "reported: focus_ring_no_ax_window (#398)" {
+    provide { Backend.Memory } {
+        let displays = ReportedLayoutSuite.side_by_side()
+        let result: Vec<Option<u32>> = []
+        for report_target in [true, false] {
+            let runtime = ReportedLayoutSuite.setup_multi_app(
+                displays,
+                "",
+                [(10u32, 1u8), (11u32, 1u8), (60u32, 6u8), (90u32, 9u8)],
+                60,
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .Focus { direction: .Right },
+                displays.clone(),
+            )
+            let w10 = ReportedLayoutSuite.win(10)
+            assert ReportedLayoutSuite.focused_window() == .Some(w10)
+            assert ReportedLayoutSuite.frontmost_app() == .Some(w10.app)
+            if !report_target {
+                Backend.TestControl.set_focused(.None)
+            }
+            assert focus_tracker_in_flight(runtime.focus, Backend.now()).is_some()
+            let _ = test_run_action(mut runtime, .CycleFocus, displays.clone())
+            let focused: Option<u32> = match ReportedLayoutSuite.focused_window() {
+                .Some(window) => .Some(window.window_id)
+                .None => .None
+            }
+            result.push(focused)
+        }
+        let expected: Vec<Option<u32>> = [.Some(11u32), .Some(11u32)]
+        assert result == expected
+    }
+}
+
+test "reported: held_swap_numbered_move_keeps_the_move (#528)" {
+    provide { Backend.Memory } {
+        let orders: Vec<ReportedLayoutSuite.ReleaseOrder> = [.MoveWhileHeld, .ReleaseFirst]
+        let displays = ReportedLayoutSuite.side_by_side()
+        let left = displays.displays()[1].frame
+        let right = displays.displays()[2].frame
+        let w70 = ReportedLayoutSuite.win(70)
+        let w71 = ReportedLayoutSuite.win(71)
+        for order in orders {
+            let runtime = ReportedLayoutSuite.run_held_swap_numbered_move(order)
+            let a = test_frame_of(w70)
+            let b = test_frame_of(w71)
+            assert runtime.workspaces.workspace_of(w70) == .Some(test_ws(4))
+            assert runtime.workspaces.workspace_of(w71) == .Some(test_ws(7))
+            assert left.contains(a.x, a.y)
+            assert right.contains(b.x, b.y) && b.width > right.width / 2
+        }
+    }
+}
+
+test "reported: native_hud_move_worker_rows_follow_the_empty_workspace (#419)" {
+    provide { Backend.Memory } {
+        let outputs = test_three_outputs()
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let six = spaceman.WorkspaceId.six()
+        let nine = test_ws(9)
+
+        let before_status = ReportedLayoutSuite.run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: two },
+            outputs.clone(),
+        )
+        let .Some(before) = before_status.hud else {
+            assert false
+            return
+        }
+        let before_id: Option<str> = match before.display_of(two) {
+            .Some(display) => .Some(display.id.clone())
+            .None => .None
+        }
+        assert before_id == .Some("main-id")
+        let before_visible: Vec<Option<spaceman.WorkspaceId>> =
+            [row.visible for row in before.displays]
+        let expected_before: Vec<Option<spaceman.WorkspaceId>> = [.Some(two), .Some(six), .Some(nine)]
+        assert before_visible == expected_before
+
+        let after_status = ReportedLayoutSuite.run_action(
+            mut runtime,
+            .MoveWorkspaceToDisplay { target: .Next },
+            outputs.clone(),
+        )
+        let .Some(after) = after_status.hud else {
+            assert false
+            return
+        }
+        let after_id: Option<str> = match after.display_of(two) {
+            .Some(display) => .Some(display.id.clone())
+            .None => .None
+        }
+        assert after_id == .Some("secondary-id")
+        let after_visible: Vec<Option<spaceman.WorkspaceId>> =
+            [row.visible for row in after.displays]
+        let expected_after: Vec<Option<spaceman.WorkspaceId>> = [.Some(one), .Some(two), .Some(nine)]
+        assert after_visible == expected_after
+        assert !(after.displays[0].workspaces.any { entry => entry.workspace == two })
+    }
+}
+
+test "reported: missing_final_sample_leaves_preview_overlap (#395)" {
+    provide { Backend.Memory } {
+        let ws = spaceman.WorkspaceId.one()
+        let moving = test_window(10)
+        let sibling = test_window(11)
+        let right = test_ws(9)
+        let found: Vec<bool> = []
+        for final_available in [true, false] {
+            let runtime = ReportedLayoutSuite.setup_named_trio_tiles("columns", [
+                (10u32, ws, test_rect(200, 100, 900, 700)),
+                (11u32, ws, test_rect(1500, 100, 900, 700)),
+                (90u32, right, test_rect(2560, -539, 1440, 2530)),
+            ])
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .Retile,
+                ReportedLayoutSuite.named_trio_with_bounds(),
+            )
+            let initial = test_frame_of(moving)
+            let original_sibling = test_frame_of(sibling)
+            let from: (i32, i32) = (initial.x + initial.width / 2, initial.y + 12)
+            let over_sibling: (i32, i32) = (1920, 500)
+            let released: (i32, i32) = (1280, 10)
+            let tracker = gesture_tracker_default()
+            gesture_tracker_begin_at(mut tracker, [(moving, initial)], .Some(from))
+            let preview_frame = test_rect(
+                initial.x + over_sibling.0 - from.0,
+                initial.y + over_sibling.1 - from.1,
+                initial.width,
+                initial.height,
+            )
+            Backend.TestControl.set_frame(moving, preview_frame)
+            let preview = ReportedLayoutSuite.require_gesture(
+                gesture_tracker_preview(
+                    mut tracker,
+                    { _ => .Some(preview_frame) },
+                    .Some(over_sibling),
+                ),
+            )
+            let preview_status = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+                gesture: preview
+                phase: .Preview
+                outputs: ReportedLayoutSuite.named_trio_with_bounds()
+            })
+            assert preview_status.failed == 0
+            assert test_frame_of(sibling) == initial
+            let saved_layout = runtime.workspaces.engine(ws).layout().to_owned()
+            let final_frame = test_rect(
+                initial.x + released.0 - from.0,
+                initial.y,
+                initial.width,
+                initial.height,
+            )
+            Backend.TestControl.set_frame(moving, final_frame)
+            let sample: Option<spaceman.Rect> = if final_available {
+                .Some(final_frame)
+            } else {
+                .None
+            }
+            let finished = gesture_tracker_finish(mut tracker, { _ => sample }, .Some(released))
+            if finished is .Some(final_event) {
+                let commit_status = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+                    gesture: final_event
+                    phase: .Commit
+                    outputs: ReportedLayoutSuite.named_trio_with_bounds()
+                })
+                assert commit_status.failed == 0
+            }
+            for _ in 0u64..4u64 {
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .Retile,
+                    ReportedLayoutSuite.named_trio_with_bounds(),
+                )
+            }
+            assert runtime.workspaces.engine(ws).layout() == saved_layout
+            let sibling_frame = test_frame_of(sibling)
+            assert runtime.workspaces.workspace_of(sibling) == .Some(ws)
+            assert runtime.workspaces.workspace_of(moving) == .Some(ws)
+            assert test_frame_of(moving) == initial
+            found.push(sibling_frame == original_sibling)
+        }
+        assert found == [true, true]
+    }
+}
+
+test "reported: move_back_reveals_the_workspace_just_left (#400)" {
+    provide { Backend.Memory } {
+        let outputs = test_three_outputs()
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary-id'",
+        )
+        let one = ReportedLayoutSuite.parse_ws("1")
+        let six = ReportedLayoutSuite.parse_ws("6")
+        let a = ReportedLayoutSuite.parse_ws("A")
+        for intervening_switches in [false, true] {
+            Backend.TestControl.reset_state()
+            let runtime = test_runtime_with_config(config.clone())
+            let w10 = test_window(10)
+            let w60 = test_window(60)
+            Backend.TestControl.set_frame(w10, test_frame(50))
+            test_bind(mut runtime, one, w10)
+            Backend.TestControl.set_frame(w60, test_frame(1050))
+            test_bind(mut runtime, six, w60)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: a },
+                outputs.clone(),
+            )
+            let named = test_window(70)
+            Backend.TestControl.set_frame(named, test_frame(1050))
+            test_bind(mut runtime, a, named)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: six },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: one },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Next },
+                outputs.clone(),
+            )
+            if intervening_switches {
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .SwitchWorkspace { workspace: a },
+                    outputs.clone(),
+                )
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .SwitchWorkspace { workspace: one },
+                    outputs.clone(),
+                )
+            }
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Prev },
+                outputs.clone(),
+            )
+            let expected = if intervening_switches { a } else { six }
+            let active_ws: Option<spaceman.WorkspaceId> = .None
+            let active_output = test_rect(0, 0, 0, 0)
+            for display in visible_workspaces(runtime, outputs) {
+                if display.display_id == "secondary-id" {
+                    active_ws = .Some(display.workspace)
+                    active_output = display.output
+                }
+            }
+            let named_parked = park_table_contains(runtime.parked, named)
+            let six_parked = park_table_contains(runtime.parked, w60)
+            let six_on_screen = active_output.contains_center(test_frame_of(w60))
+            assert active_ws == .Some(expected)
+            assert named_parked == !intervening_switches
+            assert six_parked == intervening_switches
+            assert six_on_screen == !intervening_switches
+        }
+    }
+}
+
+test "reported: move_tab_follow_pointer_reaches_target_display (#417)" {
+    provide { Backend.Memory } {
+        let center = ReportedLayoutSuite.center()
+        let left = ReportedLayoutSuite.left()
+        let right = ReportedLayoutSuite.right()
+        for detached in [false, true] {
+            Backend.TestControl.reset_state()
+            let config = test_parse_config(
+                "version = 1\n[settings]\nlayout = 'columns'\nmouse_follows_focus = 'display'\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n[[workspaces]]\nworkspace = 10\nmonitor = 'right'\n",
+            )
+            let applications: Vec<spaceman.AppObservation> = []
+            let specs: Vec<(u32, spaceman.Rect)> = [(11u32, center), (61u32, left), (91u32, right)]
+            for (number, output) in specs {
+                let window = ReportedLayoutSuite.win(number)
+                let rect = ReportedLayoutSuite.inset(output)
+                Backend.TestControl.set_frame(window, rect)
+                let pid = window.app.pid
+                applications.push(.Complete {
+                    app: spaceman.ObservedApplication {
+                        id: window.app
+                        bundle_id: "com.example.Fixture$pid"
+                    }
+                    focused: .Some(window)
+                    windows: [test_observed(window, rect)]
+                })
+            }
+            Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: move applications
+            }))
+            let runtime = test_runtime_with_config(move config)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .Retile,
+                ReportedLayoutSuite.named_trio_with_bounds(),
+            )
+            let source = ReportedLayoutSuite.win(11)
+            let tab = test_window_for(source.app, 100)
+            Backend.TestControl.set_focused(.Some(source))
+            Backend.TestControl.set_frontmost(.Some(source.app))
+            let start_pointer: (i32, i32) = (200, 200)
+            Backend.TestControl.set_pointer(.Some(start_pointer))
+            if detached {
+                let tab_frame = ReportedLayoutSuite.inset(center)
+                fake_update_state { mut s =>
+                    s.tab_detach = .Some(.NewWindow { window: tab, frame: tab_frame })
+                }
+            }
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveTab { target: test_ws(9), follow: .Follow },
+                ReportedLayoutSuite.named_trio_with_bounds(),
+            )
+            let moved = if detached { tab } else { source }
+            assert ReportedLayoutSuite.focused_window() == .Some(moved)
+            assert right.contains_center(test_frame_of(moved))
+            let .Some((x, y)) = ReportedLayoutSuite.pointer() else {
+                assert false
+                return
+            }
+            assert right.contains(x, y)
+        }
+    }
+}
+
+test "reported: new_window_in_internal_dock_strip (#394)" {
+    provide { Backend.Memory } {
+        let moved = test_window(10)
+        let base = ReportedLayoutSuite.named_trio_with_bounds()
+        let base_displays = base.displays()
+        let d0 = base_displays[0].clone()
+        let d1 = base_displays[1].clone()
+        let d2 = base_displays[2].clone()
+        d0.frame = test_rect(d0.frame.x, d0.frame.y, d0.frame.width, d0.frame.height - 100)
+        let outputs = ReportedLayoutSuite.outputs_with_bounds(
+            [move d0, move d1, move d2],
+            base.screens(),
+        )
+        let found: Vec<Option<spaceman.WorkspaceId>> = []
+        let ys: Vec<i32> = [1180, 1320]
+        for resizable in [true, false] {
+            for y in ys {
+                Backend.TestControl.reset_state()
+                let rect = test_rect(300, y, 160, 120)
+                assert outputs.screens()[0].contains_center(rect)
+                assert outputs.union().contains_center(rect)
+                let observation = spaceman.NativeObservation {
+                    cycle: 0
+                    mouse_down: false
+                    applications: [
+                        .Complete {
+                            app: spaceman.ObservedApplication {
+                                id: moved.app
+                                bundle_id: "com.example.Test"
+                            }
+                            focused: .Some(moved)
+                            windows: [
+                                spaceman.ObservedWindow {
+                                    id: moved
+                                    frame: rect
+                                    resizable
+                                    title: .None
+                                    document: .None
+                                },
+                            ]
+                        },
+                    ]
+                }
+                Backend.TestControl.set_observation(.Some(move observation))
+                Backend.TestControl.set_frame(moved, rect)
+                Backend.TestControl.set_focused(.Some(moved))
+                Backend.TestControl.set_frontmost(.Some(moved.app))
+                let runtime = test_runtime()
+                let _ = test_cycle_ok(mut runtime, outputs.clone())
+                let owner = if resizable {
+                    runtime.workspaces.workspace_of(moved)
+                } else {
+                    runtime.workspaces.floating_workspace_of(moved)
+                }
+                found.push(owner)
+            }
+        }
+        let one = spaceman.WorkspaceId.one()
+        let expected: Vec<Option<spaceman.WorkspaceId>> = [
+            .Some(one),
+            .Some(one),
+            .Some(one),
+            .Some(one),
+        ]
+        assert found == expected
+    }
+}
+
+test "reported: numbered_move_stale_report (#397)" {
+    provide { Backend.Memory } {
+        let displays = ReportedLayoutSuite.side_by_side()
+        let nine = test_ws(9)
+        let kinds: Vec<ReportedLayoutSuite.MoveKind> = [
+            .MoveFocused,
+            .MoveFocusedFollow,
+            .ReorderRight,
+        ]
+        let result: Vec<(Vec<u32>, Option<u32>)> = []
+        for lag in [false, true] {
+            for kind in kinds {
+                let runtime = ReportedLayoutSuite.setup_multi_app(
+                    displays,
+                    "",
+                    [(10u32, 1u8), (60u32, 6u8), (90u32, 9u8)],
+                    60,
+                )
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .Focus { direction: .Right },
+                    displays.clone(),
+                )
+                assert ReportedLayoutSuite.focused_window() == .Some(ReportedLayoutSuite.win(10))
+                if lag {
+                    ReportedLayoutSuite.report_focus(60)
+                    assert focus_tracker_in_flight(runtime.focus, Backend.now()).is_some()
+                }
+                let action: spaceman.WorkerAction = match kind {
+                    .MoveFocused => .MoveFocused { workspace: nine }
+                    .MoveFocusedFollow => .MoveFocusedFollow { workspace: nine }
+                    .ReorderRight => .Reorder { direction: .Right }
+                }
+                let _ = ReportedLayoutSuite.run_clean(mut runtime, move action, displays.clone())
+                let windows = runtime.workspaces.engine(nine).bound_windows()
+                let ids: Vec<u32> = [window.window_id for window in windows]
+                let focused: Option<u32> = match ReportedLayoutSuite.focused_window() {
+                    .Some(window) => .Some(window.window_id)
+                    .None => .None
+                }
+                result.push((move ids, focused))
+            }
+        }
+        assert result.len() == 6
+        for (ids, focused) in result {
+            assert ids == [90u32, 10u32]
+            assert focused == .Some(10u32)
+        }
+    }
+}
+
+test "reported: native_pointer_follow_uses_the_focused_windows_accepted_frame (#418)" {
+    provide { Backend.Memory } {
+        let left = ReportedLayoutSuite.left()
+        let main = ReportedLayoutSuite.center()
+        let right = ReportedLayoutSuite.right()
+        let outputs = test_outputs_from([
+            DisplayOutput { id: "main-id", name: "main-id", frame: main, is_main: true },
+            DisplayOutput { id: "left-id", name: "left-id", frame: left, is_main: false },
+            DisplayOutput { id: "right-id", name: "right-id", frame: right, is_main: false },
+        ])
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let right_ws = test_ws(9)
+        let layouts: Vec<str> = ["columns", "dwindle"]
+        let gaps: Vec<i32> = [0, 20]
+        let cases: Vec<(str, i32, (i32, i32))> = [
+            ("display", 0, (1280, 500)),
+            ("display", 1800, (1280, 500)),
+            ("window", 0, (100, 500)),
+            ("window", 1800, (100, 500)),
+        ]
+        let failure_count: u64 = 0
+        for layout in layouts {
+            for gap in gaps {
+                for (mode, width, pointer) in cases {
+                    Backend.TestControl.reset_state()
+                    let config = test_parse_config(
+                        "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = '$mode'\n[settings.gaps]\nouter = $gap\n[[workspaces]]\nworkspace = 9\nmonitor = 'right-id'\n",
+                    )
+                    let origin = test_window(10)
+                    let target = test_window(20)
+                    let far = test_window(30)
+                    fake_update_state { mut s =>
+                        s.frames.insert(origin, main)
+                        s.frames.insert(target, left)
+                        s.frames.insert(far, right)
+                        s.focused = .Some(origin)
+                        s.minimum_widths.insert(target, width)
+                        s.pointer = .Some(pointer)
+                    }
+                    let runtime = test_runtime_with_config(move config)
+                    test_bind(mut runtime, one, origin)
+                    test_bind(mut runtime, six, target)
+                    test_bind(mut runtime, right_ws, far)
+                    let _ = layout_workspace(mut runtime, one, main)
+                    let _ = layout_workspace(mut runtime, six, left)
+                    let _ = layout_workspace(mut runtime, right_ws, right)
+                    assert visible_workspaces(runtime, outputs).len() == 3
+                    let actual = test_frame_of(target)
+                    let _ = ReportedLayoutSuite.run_clean(
+                        mut runtime,
+                        .Focus { direction: .Left },
+                        outputs.clone(),
+                    )
+                    assert ReportedLayoutSuite.focused_window() == .Some(target)
+                    let expected: (i32, i32) =
+                        if mode == "window" && actual.contains(pointer.0, pointer.1) {
+                            pointer
+                        } else {
+                            (actual.x + actual.width / 2, actual.y + actual.height / 2)
+                        }
+                    let .Some(observed) = ReportedLayoutSuite.pointer() else {
+                        assert false
+                        return
+                    }
+                    if observed != expected {
+                        failure_count = failure_count + 1
+                    }
+                }
+            }
+        }
+        assert failure_count == 0
+    }
+}
+
+test "reported: pointer_resize_release_closes_a_sub_tolerance_seam_gap (#506)" {
+    provide { Backend.Memory } {
+        let cases: Vec<(i32, i32)> = [(500, 498), (501, 498), (501, 499)]
+        for (sampled, settled) in cases {
+            let (a, b) = ReportedLayoutSuite.release_resize_seam(sampled, settled)
+            assert b.x == 500
+            assert b.width == 500
+            assert a.x + a.width == b.x
+        }
+    }
+}
+
+test "reported: parked_float_follows_a_reassigned_hidden_workspace (#543)" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let side = all.displays()[1].frame
+        let six = spaceman.WorkspaceId.six()
+        let five = test_ws(5)
+        let floating = test_window(60)
+        let tile = test_window(61)
+        let first = test_frame(side.x + 100)
+        let second = test_frame(side.x + 500)
+        let cases: Vec<(str, u64)> = [("third-id", 2u64), ("main", 0u64)]
+        for (selector, destination) in cases {
+            Backend.TestControl.reset_state()
+            let target = all.displays()[destination].frame
+            Backend.TestControl.set_frame(floating, first)
+            Backend.TestControl.set_frame(tile, second)
+            Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+                "com.example.Test",
+                floating,
+                [(floating, first), (tile, second)],
+            )))
+            Backend.TestControl.set_focused(.Some(floating))
+            Backend.TestControl.set_frontmost(.Some(floating.app))
+            // Workspace 5 joins the side display only after 6 owns its windows.
+            let initial = test_parse_config(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+            )
+            let runtime = test_runtime_with_config(move initial)
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .Retile, all.clone())
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .ToggleFloat, all.clone())
+            Backend.TestControl.set_frame(floating, first)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert runtime.workspaces.workspace_of(tile) == .Some(six)
+
+            runtime.replace_config(test_parse_config(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 5\nmonitor = 'secondary-id'",
+            ))
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: five },
+                all.clone(),
+            )
+            assert !is_workspace_visible(runtime, six, all)
+            assert park_table_contains(runtime.parked, floating)
+
+            runtime.replace_config(test_parse_config(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = '$selector'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 5\nmonitor = 'secondary-id'",
+            ))
+            // Reassignment alone leaves the float parked.
+            assert park_table_contains(runtime.parked, floating)
+
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: six },
+                all.clone(),
+            )
+            let float_frame = test_frame_of(floating)
+            let tile_frame = test_frame_of(tile)
+            assert is_workspace_visible(runtime, six, all)
+            assert is_workspace_visible(runtime, five, all)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert !park_table_contains(runtime.parked, floating)
+            assert target.contains_center(tile_frame)
+            assert target.contains_center(float_frame)
+            assert float_frame.width == first.width && float_frame.height == first.height
+        }
+    }
+}
+
+test "reported: shown_float_follows_a_reassigned_workspace (#665)" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let side = all.displays()[1].frame
+        let target = all.displays()[2].frame
+        let six = spaceman.WorkspaceId.six()
+        let seven = test_ws(7)
+        let floating = test_window(60)
+        let tile = test_window(61)
+        let first = test_frame(side.x + 100)
+        let second = test_frame(side.x + 500)
+        Backend.TestControl.set_frame(floating, first)
+        Backend.TestControl.set_frame(tile, second)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            floating,
+            [(floating, first), (tile, second)],
+        )))
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frontmost(.Some(floating.app))
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'",
+        ))
+        let _ = ReportedLayoutSuite.run_clean(mut runtime, .Retile, all.clone())
+        let _ = ReportedLayoutSuite.run_clean(mut runtime, .ToggleFloat, all.clone())
+        Backend.TestControl.set_frame(floating, first)
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+        assert is_workspace_visible(runtime, six, all)
+        assert is_workspace_visible(runtime, seven, all)
+        assert !park_table_contains(runtime.parked, floating)
+
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'",
+        ))
+        // Workspace 7 keeps the new display; 6 is hidden, and its float parks
+        // with a recovery frame on the display 6 now belongs to.
+        assert !is_workspace_visible(runtime, six, all)
+        match park_table_get(runtime.parked, floating) {
+            .Some(recovery) => assert target.contains_center(recovery)
+            .None => assert false
+        }
+
+        let _ = ReportedLayoutSuite.run_clean(
+            mut runtime,
+            .SwitchWorkspace { workspace: six },
+            all.clone(),
+        )
+        let float_frame = test_frame_of(floating)
+        let tile_frame = test_frame_of(tile)
+        assert is_workspace_visible(runtime, six, all)
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+        assert !park_table_contains(runtime.parked, floating)
+        assert target.contains_center(tile_frame)
+        assert target.contains_center(float_frame)
+        assert float_frame.width == first.width && float_frame.height == first.height
+    }
+}
+
+test "reported: a_minimum_refit_writes_every_moved_seam_exactly (#629)" {
+    provide { Backend.Memory } {
+        let output = test_outputs().main().frame
+        let one = spaceman.WorkspaceId.one()
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w12 = test_window(12)
+        let w13 = test_window(13)
+        let windows: Vec<spaceman.PhysicalWindowId> = [w10, w11, w12, w13]
+        let minimum: i32 = 253
+        while minimum <= 262 {
+            Backend.TestControl.reset_state()
+            fake_update_state { mut s =>
+                s.honors_tolerance = true
+                s.frames.insert(w10, test_frame(0))
+                s.frames.insert(w11, test_frame(10))
+                s.frames.insert(w12, test_frame(20))
+                s.frames.insert(w13, test_frame(30))
+                s.minimum_widths.insert(w13, minimum)
+            }
+            let runtime = test_runtime()
+            for window in windows {
+                test_bind(mut runtime, one, window)
+            }
+            let _ = layout_workspace(mut runtime, one, output)
+            let native: Vec<spaceman.Rect> = []
+            for window in windows {
+                native.push(test_frame_of(window))
+            }
+            let placements = runtime.workspaces.engine(one).placements(
+                spaceman.Settings.for_output(output),
+            )
+            let targets: Vec<spaceman.Rect> = [placement.frame for placement in placements]
+            assert native == targets
+            let i: u64 = 0
+            while i + 1 < native.len() {
+                assert native[i].x + native[i].width == native[i + 1].x
+                i = i + 1
+            }
+            assert native[3].width == minimum
+            assert !runtime.exact_spacing_workspaces.contains(one)
+            minimum = minimum + 1
+        }
+    }
+}
+
+test "reported: reload_revealed_tile_stays_on_its_new_display_after_a_pending_restore (#701)" {
+    provide { Backend.Memory } {
+        let displays = test_outputs()
+        let secondary = displays.displays()[1].frame
+        let anchor = test_window(10)
+        let tile = test_window(20)
+        Backend.TestControl.set_frame(anchor, test_frame(0))
+        Backend.TestControl.set_frame(tile, test_frame(500))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            anchor,
+            [(anchor, test_frame(0)), (tile, test_frame(500))],
+        )))
+        Backend.TestControl.set_focused(.Some(anchor))
+        Backend.TestControl.set_frontmost(.Some(anchor.app))
+        let runtime = test_runtime_with_config(ReportedLayoutSuite.reload_four_config(.None))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), anchor)
+        test_bind(mut runtime, test_ws(4), tile)
+        let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, displays.clone())
+        let .Some(recovery) = park_table_get(runtime.parked, tile) else {
+            assert false
+            return
+        }
+        assert displays.displays()[0].frame.contains_center(recovery)
+
+        // The app moves the window only later: its restore is not yet confirmed.
+        let parked_at = test_frame_of(tile)
+        fake_update_state { mut s =>
+            s.server_frames.insert(tile, parked_at)
+            s.frozen_server_frames = true
+        }
+        // Let the preceding park write age out of the restore retry throttle.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2))
+        runtime.replace_config(ReportedLayoutSuite.reload_four_config(.Some("secondary")))
+        let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, displays.clone())
+        assert secondary.contains_center(test_frame_of(tile))
+
+        // The window arrives; a later cycle past the restore retry interval.
+        let now_at = test_frame_of(tile)
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.server_frames.insert(tile, now_at)
+        }
+        let _ = Backend.TestControl.take_calls()
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2))
+        let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, displays.clone())
+        let _ = ReportedLayoutSuite.run_action(mut runtime, .Retile, displays.clone())
+        let calls = Backend.TestControl.recorded_calls()
+        for call in calls {
+            match call {
+                .SetPosition { window, .. } => assert window != tile
+                _ => {}
+            }
+        }
+
+        let final_frame = test_frame_of(tile)
+        assert secondary.contains_center(final_frame)
+        assert !park_table_contains(runtime.parked, tile)
+        assert !Backend.TestControl.persisted_parked().contains(tile)
+    }
+}
+
+test "reported: edge_reorder_onto_another_display_follows_the_pointer (#517)" {
+    provide { Backend.Memory } {
+        let cases: Vec<(str, bool)> = [("display", false), ("off", false), ("display", true)]
+        for (mode, held) in cases {
+            Backend.TestControl.reset_state()
+            let config = test_parse_config(
+                "version = 1\n[settings]\nmouse_follows_focus = '$mode'\n",
+            )
+            let main_tile = test_window(10)
+            let side_tile = test_window(60)
+            let pointer: (i32, i32) = (200, 200)
+            fake_update_state { mut s =>
+                s.frames.insert(main_tile, test_frame(50))
+                s.frames.insert(side_tile, test_frame(1050))
+                s.focused = .Some(main_tile)
+                s.frontmost = .Some(main_tile.app)
+                s.pointer = .Some(pointer)
+                s.mouse_down = held
+            }
+            let runtime = test_runtime_with_config(move config)
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), main_tile)
+            test_bind(mut runtime, spaceman.WorkspaceId.six(), side_tile)
+            let _ = ReportedLayoutSuite.run_action(
+                mut runtime,
+                .Reorder { direction: .Right },
+                test_outputs(),
+            )
+            assert runtime.workspaces.workspace_of_any(main_tile)
+                == .Some(spaceman.WorkspaceId.six())
+            assert ReportedLayoutSuite.focused_window() == .Some(main_tile)
+            let warps: Vec<(i32, i32)> = []
+            for call in Backend.TestControl.recorded_calls() {
+                match call {
+                    .WarpPointer { point } => warps.push(point)
+                    _ => {}
+                }
+            }
+            if mode == "display" && !held {
+                assert warps.len() == 1
+                assert warps[0].0 >= 1000
+            } else {
+                assert warps.is_empty()
+            }
+        }
+    }
+}
+
+test "reported: research_dwindle_splits_the_displayed_focused_tile_along_its_longer_side (#410)" {
+    provide { Backend.Memory } {
+        let minimums: Vec<i32> = [0, 1600]
+        let output = ReportedLayoutSuite.center()
+        let w1 = test_window(1)
+        let w2 = test_window(2)
+        let w3 = test_window(3)
+        for minimum in minimums {
+            Backend.TestControl.reset_state()
+            let initial = test_rect(100, 100, 1700, 400)
+            fake_update_state { mut s =>
+                s.frames.insert(w1, initial)
+                s.frames.insert(w2, initial)
+                s.focused = .Some(w1)
+                s.minimum_widths.insert(w1, minimum)
+            }
+            Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+                "com.example.Test",
+                w1,
+                [(w1, initial), (w2, initial)],
+            )))
+            let runtime = test_runtime()
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .Retile,
+                ReportedLayoutSuite.named_trio(),
+            )
+            let before = test_frame_of(w1)
+            let expected_width = if minimum > 0 { minimum } else { output.width / 2 }
+            assert before.width == expected_width
+            Backend.TestControl.open_window(w3, before)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .Retile,
+                ReportedLayoutSuite.named_trio(),
+            )
+            let first = test_frame_of(w1)
+            let third = test_frame_of(w3)
+            assert (third.x == first.x) == (before.height >= before.width)
+            assert (third.y == first.y) == (before.height < before.width)
+        }
+    }
+}
+
+test "reported: research_explicit_small_resize_updates_the_window_not_just_its_target (#412)" {
+    provide { Backend.Memory } {
+        let outcomes: Vec<(i32, i32)> = []
+        let targets: Vec<i32> = [503, 501, 502]
+        let w1 = test_window(1)
+        let w2 = test_window(2)
+        let one = spaceman.WorkspaceId.one()
+        for points in targets {
+            Backend.TestControl.reset_state()
+            let f1 = test_rect(0, 0, 500, 800)
+            let f2 = test_rect(500, 0, 500, 800)
+            fake_update_state { mut s =>
+                s.honors_tolerance = true
+                s.focused = .Some(w1)
+                s.frames.insert(w1, f1)
+                s.frames.insert(w2, f2)
+            }
+            Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+                "com.example.Test",
+                w1,
+                [(w1, f1), (w2, f2)],
+            )))
+            let runtime = test_runtime()
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .Retile, test_outputs())
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .ResizeTo { axis: .Horizontal, points },
+                test_outputs(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .Retile, test_outputs())
+            let requested = runtime.workspaces.engine(one).placements(
+                spaceman.Settings.for_output(test_outputs().main().frame),
+            )[0].frame
+            let actual = test_frame_of(w1)
+            assert requested.width == points
+            outcomes.push((points, actual.width))
+        }
+        let expected: Vec<(i32, i32)> = [(503, 503), (501, 501), (502, 502)]
+        assert outcomes == expected
+    }
+}
+
+test "reported: research_retile_learns_minimums_revealed_on_the_last_refit (#413)" {
+    provide { Backend.Memory } {
+        let overlap: i32 = 0
+        let fourth_values: Vec<i32> = [0, 137]
+        for fourth_minimum in fourth_values {
+            let minimums: Vec<i32> = [650, 235, 155, fourth_minimum, 0, 0]
+            let (runtime, _) = ReportedLayoutSuite.new_rig_with_status(
+                "columns",
+                0,
+                6u8,
+                minimums.view_of(),
+            )
+            let pass: u64 = 0
+            while pass < 4 {
+                if pass > 0 {
+                    let _ = ReportedLayoutSuite.run_action(
+                        mut runtime,
+                        .Retile,
+                        ReportedLayoutSuite.named_trio(),
+                    )
+                }
+                let fourth = test_frame_of(test_window(4))
+                let fifth = test_frame_of(test_window(5))
+                let fourth_to_fifth = fifth.x - (fourth.x + fourth.width)
+                if fourth_minimum == 0 {
+                    assert fourth_to_fifth == 0
+                } else if pass == 3 {
+                    overlap = -fourth_to_fifth
+                }
+                pass = pass + 1
+            }
+            if fourth_minimum > 0 {
+                for _ in 0u64..2u64 {
+                    let _ = ReportedLayoutSuite.run_clean(
+                        mut runtime,
+                        .ToggleLayout,
+                        ReportedLayoutSuite.named_trio(),
+                    )
+                }
+                let fourth = test_frame_of(test_window(4))
+                let fifth = test_frame_of(test_window(5))
+                assert fourth.x + fourth.width == fifth.x
+            }
+        }
+        assert overlap == 0
+    }
+}
+
+test "reported: research_resize_with_gap_clamps_to_50_point_window_frames (#407)" {
+    provide { Backend.Memory } {
+        let left_width = ReportedLayoutSuite.left().width
+        let gaps: Vec<i32> = [0, 10, 48]
+        let requests: Vec<i32> = [1, 750, 16384]
+        let controls: Vec<(i32, i32, i32, i32)> = []
+        for gap in gaps {
+            for points in requests {
+                let runtime = ReportedLayoutSuite.new_rig("columns", gap, 6u8, [0, 0])
+                let status = ReportedLayoutSuite.run_action(
+                    mut runtime,
+                    .ResizeTo { axis: .Horizontal, points },
+                    ReportedLayoutSuite.named_trio(),
+                )
+                assert status.failed == 0
+                let focused = test_frame_of(test_window(1)).width
+                let sibling = test_frame_of(test_window(2)).width
+                controls.push((gap, points, focused, sibling))
+            }
+        }
+        for (gap, points, focused, sibling) in controls {
+            assert focused == ReportedLayoutSuite.clamp_i32(points, 50, left_width - gap - 50)
+            assert sibling == left_width - gap - focused
+        }
+    }
+}
+
+test "reported: research_resize_is_exact_when_a_known_minimum_can_be_preserved (#409)" {
+    provide { Backend.Memory } {
+        let minimums: Vec<i32> = [0, 600]
+        for minimum in minimums {
+            let runtime = ReportedLayoutSuite.new_rig("columns", 0, 6u8, [0, minimum, 0])
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .ResizeTo { axis: .Horizontal, points: 700 },
+                ReportedLayoutSuite.named_trio(),
+            )
+            assert test_frame_of(test_window(1)).width == 700
+        }
+    }
+}
+
+test "reported: research_keyboard_resize_keeps_known_minimums_in_temporary_stack (#408)" {
+    provide { Backend.Memory } {
+        let left = ReportedLayoutSuite.left()
+        let escaped = false
+        let minimums: Vec<i32> = [0, 600]
+        let w1 = test_window(1)
+        let w2 = test_window(2)
+        let w3 = test_window(3)
+        for minimum in minimums {
+            let runtime = ReportedLayoutSuite.new_rig(
+                "columns",
+                10,
+                6u8,
+                [minimum, minimum, minimum],
+            )
+            let requested = runtime.workspaces.state()
+            let b0 = test_frame_of(w1)
+            let b1 = test_frame_of(w2)
+            let b2 = test_frame_of(w3)
+            if minimum == 600 {
+                assert b0.width == 600 && b1.width == 830 && b2.width == 830
+                assert b1.x == b2.x
+            }
+            let _ = ReportedLayoutSuite.run_action(
+                mut runtime,
+                .ResizeTo { axis: .Horizontal, points: 1000 },
+                ReportedLayoutSuite.named_trio(),
+            )
+            let pass: u64 = 0
+            while pass <= 2 {
+                if pass > 0 {
+                    let _ = ReportedLayoutSuite.run_clean(
+                        mut runtime,
+                        .Retile,
+                        ReportedLayoutSuite.named_trio(),
+                    )
+                }
+                let f0 = test_frame_of(w1)
+                let f1 = test_frame_of(w2)
+                let f2 = test_frame_of(w3)
+                let frames: Vec<spaceman.Rect> = [f0, f1, f2]
+                let inside = frames.all { r => r.x >= left.x && r.x + r.width <= left.x + left.width }
+                if minimum == 0 {
+                    assert inside
+                    assert f0.width == 1000
+                } else {
+                    assert runtime.workspaces.state() == requested
+                    if !inside {
+                        escaped = true
+                    }
+                }
+                pass = pass + 1
+            }
+            if minimum > 0 {
+                let _ = ReportedLayoutSuite.run_clean(
+                    mut runtime,
+                    .ResizeTo { axis: .Horizontal, points: 830 },
+                    ReportedLayoutSuite.named_trio(),
+                )
+                let a0 = test_frame_of(w1).width
+                let a1 = test_frame_of(w2).width
+                let a2 = test_frame_of(w3).width
+                assert a0 == 830 && a1 == 600 && a2 == 600
+            }
+        }
+        assert !escaped
+    }
+}
+
+test "reported: restored_history_returns_to_the_displaced_workspace (#401)" {
+    provide { Backend.Memory } {
+        let outputs = test_three_outputs()
+        let one = ReportedLayoutSuite.parse_ws("1")
+        let six = ReportedLayoutSuite.parse_ws("6")
+        for preferred in [false, true] {
+            Backend.TestControl.reset_state()
+            let selector = if preferred { "secondary-id" } else { "secondary" }
+            let config = test_parse_config(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = '$selector'",
+            )
+            let runtime = test_runtime_with_config(move config)
+            let w10 = test_window(10)
+            let w60 = test_window(60)
+            Backend.TestControl.set_frame(w10, test_frame(50))
+            test_bind(mut runtime, one, w10)
+            Backend.TestControl.set_frame(w60, test_frame(1050))
+            test_bind(mut runtime, six, w60)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: six },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: one },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Next },
+                outputs.clone(),
+            )
+            let visible = ReportedLayoutSuite.visible_map(runtime, outputs)
+            let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+                assert false
+                return
+            }
+            let state = ReportedLayoutSuite.round_trip_state(saved)
+            assert (try state.validate()) is .Ok(_)
+            let parked = Backend.TestControl.persisted_parked()
+            let restored_config = runtime.config.clone()
+            let restored = WorkspaceRuntime.new(
+                .Both,
+                move parked,
+                move restored_config,
+                .Some(move state),
+            )
+            let resumed = ReportedLayoutSuite.visible_map(restored, outputs)
+            assert resumed == visible
+            assert ReportedLayoutSuite.focused_window() == .Some(w10)
+            let result = test_run_action(mut restored, .WorkspaceBackAndForth, outputs.clone())
+            assert result is .Ok(_)
+            assert is_workspace_visible(restored, six, outputs)
+        }
+    }
+}
+
+test "reported: no_pointer_warp_while_any_mouse_button_is_held (#422)" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nmouse_follows_focus = 'display'\n",
+        )
+        let buttons: Vec<ReportedLayoutSuite.HeldButton> = [.None, .Left, .Right]
+        for held in buttons {
+            Backend.TestControl.reset_state()
+            let main_tile = test_window(10)
+            let side_tile = test_window(60)
+            let pointer: (i32, i32) = (200, 200)
+            fake_update_state { mut s =>
+                s.frames.insert(main_tile, test_frame(50))
+                s.frames.insert(side_tile, test_frame(1050))
+                s.focused = .Some(main_tile)
+                s.frontmost = .Some(main_tile.app)
+                s.pointer = .Some(pointer)
+                s.mouse_down = held == .Left
+                s.other_button_down = held == .Right
+            }
+            let runtime = test_runtime_with_config(config.clone())
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), main_tile)
+            test_bind(mut runtime, spaceman.WorkspaceId.six(), side_tile)
+            let _ = ReportedLayoutSuite.run_action(
+                mut runtime,
+                .Focus { direction: .Right },
+                test_outputs(),
+            )
+            assert ReportedLayoutSuite.focused_window() == .Some(side_tile)
+            let calls = Backend.TestControl.recorded_calls()
+            let warped = calls.any { call => call is .WarpPointer }
+            assert warped == (held == .None)
+        }
+    }
+}
+
+test "reported: marking_a_focused_pin_hides_it_and_a_toggle_summons_it_at_its_size (#659)" {
+    provide { Backend.Memory } {
+        let marked = test_window(10)
+        let tile = test_window(20)
+        let other = test_window(30)
+        let elsewhere = test_window(40)
+        let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (marked, test_frame(50)),
+            (tile, test_frame(500)),
+            (other, test_frame(900)),
+            (elsewhere, test_frame(200)),
+        ]
+        for (window, rect) in windows {
+            Backend.TestControl.set_frame(window, rect)
+        }
+        Backend.TestControl.set_focused(.Some(marked))
+        Backend.TestControl.set_frontmost(.Some(marked.app))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            marked,
+            windows.view_of(),
+        )))
+        let config = test_parse_config("version = 1\n[labs]\nscratchpad = true\n")
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        test_bind(mut runtime, one, marked)
+        test_bind(mut runtime, one, tile)
+        test_bind(mut runtime, one, other)
+        test_bind(mut runtime, two, elsewhere)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        let _ = ReportedLayoutSuite.run_clean(mut runtime, .TogglePin, test_outputs())
+        Backend.TestControl.set_focused(.Some(other))
+        let _ = ReportedLayoutSuite.run_clean(mut runtime, .TogglePin, test_outputs())
+        assert runtime.workspaces.is_pinned_by_hand(marked)
+        assert runtime.workspaces.is_pinned_by_hand(other)
+        Backend.TestControl.set_focused(.Some(marked))
+        let pinned = test_frame_of(marked)
+
+        let _ = ReportedLayoutSuite.run_clean(
+            mut runtime,
+            .Scratchpad { command: .Mark },
+            test_outputs(),
+        )
+
+        let pad = runtime.workspaces.scratchpad()
+        match pad.entry(marked) {
+            .Some(entry) => assert entry.shown_on == .None
+            .None => assert false
+        }
+        assert park_table_get(runtime.parked, marked) == .Some(pinned)
+        assert Backend.TestControl.persisted_parked().get_cloned(marked) == .Some(pinned)
+        assert !ReportedLayoutSuite.on_dual_screen(marked)
+        assert !runtime.workspaces.is_pinned(marked)
+        assert runtime.workspaces.workspace_of_any(marked) == .None
+        assert ReportedLayoutSuite.focused_window() == .Some(tile)
+
+        let _ = ReportedLayoutSuite.run_clean(
+            mut runtime,
+            .SwitchWorkspace { workspace: two },
+            test_outputs(),
+        )
+        assert ReportedLayoutSuite.on_dual_screen(other)
+        assert !ReportedLayoutSuite.on_dual_screen(marked)
+
+        let _ = ReportedLayoutSuite.run_clean(
+            mut runtime,
+            .Scratchpad { command: .Toggle },
+            test_outputs(),
+        )
+
+        let size: Option<(i32, i32)> = .Some((pinned.width, pinned.height))
+        assert test_frame_of(marked)
+            == spaceman.Scratchpad.summon_frame(test_outputs().main().frame, size)
+        assert ReportedLayoutSuite.focused_window() == .Some(marked)
+        assert !park_table_contains(runtime.parked, marked)
+    }
+}
+
+test "reported: workspace_round_trip_carries_a_tall_float_back (#403)" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let heights: Vec<i32> = [1200, 768]
+        let six = ReportedLayoutSuite.parse_ws("6")
+        let floating = test_window(60)
+        for target_height in heights {
+            Backend.TestControl.reset_state()
+            let base = test_three_outputs()
+            let base_displays = base.displays()
+            let d0 = base_displays[0].clone()
+            let d1 = base_displays[1].clone()
+            let d2 = base_displays[2].clone()
+            d1.frame = test_rect(d1.frame.x, d1.frame.y, d1.frame.width, 2000)
+            d2.frame = test_rect(d2.frame.x, d2.frame.y, d2.frame.width, target_height)
+            let outputs = test_outputs_from([move d0, move d1, move d2])
+            let runtime = test_runtime_with_config(config.clone())
+            Backend.TestControl.set_frame(floating, outputs.displays()[1].frame)
+            test_bind(mut runtime, six, floating)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: six },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .ToggleFloat, outputs.clone())
+            let floated = test_frame_of(floating)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Next },
+                outputs.clone(),
+            )
+            // The float keeps its place on the display it joins.
+            assert test_frame_of(floating).x == floated.x + 1000
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Prev },
+                outputs.clone(),
+            )
+            assert is_workspace_visible(runtime, six, outputs)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+            let actual = test_frame_of(floating)
+            assert actual.x == floated.x
+        }
+    }
+}
+
+test "reported: verify_drag_gap_reload_keeps_preview_target_at_release (#390)" {
+    provide { Backend.Memory } {
+        let old = ReportedLayoutSuite.gap_reload(.OldOnly)
+        let updated = ReportedLayoutSuite.gap_reload(.NewFromStart)
+        let reload = ReportedLayoutSuite.gap_reload(.ReloadOnRelease)
+        assert old.0 == old.1
+        assert updated.0 == updated.1
+        assert reload.0 == old.0
+        assert old.1 != updated.1
+        assert reload.1[0].x > reload.1[1].x
+    }
+}
+
+test "reported: verify_paused_drop_restores_sibling (#389)" {
+    provide { Backend.Memory } {
+        let no_preview = ReportedLayoutSuite.drop_pause(.Skip)
+        let preview = ReportedLayoutSuite.drop_pause(.Preview)
+        assert no_preview.0 == no_preview.1
+        assert preview.2
+        assert preview.0 == preview.1
+    }
+}
+
+test "reported: verify_stack_preview_preserves_resize (#388)" {
+    provide { Backend.Memory } {
+        let runtime = ReportedLayoutSuite.pair(600)
+        let a = test_window(10)
+        let b = test_window(20)
+        assert test_frame_of(a).x == test_frame_of(b).x
+        let initial = test_frame_of(b)
+        let _ = ReportedLayoutSuite.run_action(
+            mut runtime,
+            .Resize { direction: .Grow },
+            test_single_output(),
+        )
+        let resized = test_frame_of(b)
+        assert initial != resized
+        let start = test_frame_of(a)
+        let tracker = gesture_tracker_default()
+        let grab: (i32, i32) = (250, 20)
+        gesture_tracker_begin_at(mut tracker, [(a, start)], .Some(grab))
+        Backend.TestControl.set_mouse_down(.On)
+        let moved = test_rect(start.x + 50, start.y, start.width, start.height)
+        Backend.TestControl.set_frame(a, moved)
+        let point: (i32, i32) = (300, 20)
+        let preview_gesture = ReportedLayoutSuite.require_gesture(
+            gesture_tracker_preview(mut tracker, { _ => .Some(moved) }, .Some(point)),
+        )
+        let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+            gesture: preview_gesture
+            phase: .Preview
+            outputs: test_single_output()
+        })
+        let preview = test_frame_of(b)
+        Backend.TestControl.set_mouse_down(.Off)
+        let drop = ReportedLayoutSuite.require_gesture(
+            gesture_tracker_finish(mut tracker, { _ => .Some(moved) }, .Some(point)),
+        )
+        let _ = ReportedLayoutSuite.dispatch(mut runtime, .Gesture {
+            gesture: drop
+            phase: .Commit
+            outputs: test_single_output()
+        })
+        let release = test_frame_of(b)
+        assert release == resized
+        assert preview == resized
+    }
+}
+
+test "reported: emptied_named_workspace_restores_the_selected_columns_axis (#402)" {
+    provide { Backend.Memory } {
+        let outputs = test_three_outputs()
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let named = ReportedLayoutSuite.parse_ws("A")
+        let nine = ReportedLayoutSuite.parse_ws("9")
+        for restarted in [false, true] {
+            Backend.TestControl.reset_state()
+            let runtime = test_runtime_with_config(config.clone())
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: named },
+                outputs.clone(),
+            )
+            let first = test_window(10)
+            let second = test_window(20)
+            Backend.TestControl.set_frame(first, test_frame(1050))
+            test_bind(mut runtime, named, first)
+            Backend.TestControl.set_frame(second, test_frame(2050))
+            test_bind(mut runtime, nine, second)
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: named },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(mut runtime, .ToggleLayout, outputs.clone())
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveFocused { workspace: nine },
+                outputs.clone(),
+            )
+            assert runtime.workspaces.windows(named).is_empty()
+            assert runtime.workspaces.engine(named).root_axis() == .Vertical
+            if restarted {
+                let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+                    assert false
+                    return
+                }
+                let restored_state = ReportedLayoutSuite.round_trip_state(saved)
+                let parked = Backend.TestControl.persisted_parked()
+                let restored_config = runtime.config.clone()
+                runtime = WorkspaceRuntime.new(
+                    .Both,
+                    move parked,
+                    move restored_config,
+                    .Some(move restored_state),
+                )
+            }
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveFocused { workspace: named },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .SwitchWorkspace { workspace: nine },
+                outputs.clone(),
+            )
+            let _ = ReportedLayoutSuite.run_clean(
+                mut runtime,
+                .MoveFocused { workspace: named },
+                outputs.clone(),
+            )
+            let first_frame = test_frame_of(first)
+            let second_frame = test_frame_of(second)
+            assert first_frame.x == second_frame.x
+            assert first_frame.y != second_frame.y
+        }
+    }
+}
+
+test "reported: vertical_adjacency_width_cap (#396)" {
+    provide { Backend.Memory } {
+        let displays = ReportedLayoutSuite.trio_with_frames(
+            test_rect(0, 30, 2560, 1410),
+            test_rect(1050, 2450, 1440, 1400),
+            test_rect(2100, 1470, 1440, 950),
+        )
+        let results: Vec<Option<spaceman.WorkspaceId>> = []
+        let settings_list: Vec<str> = ["", "single_window_max_width = 800"]
+        let kinds: Vec<ReportedLayoutSuite.DownKind> = [.Focus, .Reorder]
+        for settings in settings_list {
+            for kind in kinds {
+                let runtime = ReportedLayoutSuite.setup_multi_app(
+                    displays,
+                    settings,
+                    [(10u32, 1u8), (60u32, 6u8), (90u32, 9u8)],
+                    10,
+                )
+                let action: spaceman.WorkerAction = match kind {
+                    .Focus => .Focus { direction: .Down }
+                    .Reorder => .Reorder { direction: .Down }
+                }
+                let _ = ReportedLayoutSuite.run_clean(mut runtime, move action, displays.clone())
+                let selected: Option<spaceman.WorkspaceId> = match kind {
+                    .Focus => match ReportedLayoutSuite.focused_window() {
+                        .Some(window) => runtime.workspaces.workspace_of(window)
+                        .None => {
+                            assert false
+                            let missing: Option<spaceman.WorkspaceId> = .None
+                            missing
+                        }
+                    }
+                    .Reorder => runtime.workspaces.workspace_of(ReportedLayoutSuite.win(10))
+                }
+                results.push(selected)
+            }
+        }
+        let nine = test_ws(9)
+        let expected: Vec<Option<spaceman.WorkspaceId>> = [
+            .Some(nine),
+            .Some(nine),
+            .Some(nine),
+            .Some(nine),
+        ]
+        assert results == expected
+    }
+}

@@ -1,0 +1,305 @@
+/// Sealed linear parking tokens enforcing the durability invariant at compile time:
+/// - `ParkPermit` proves a window's recovery frame is durably persisted in `parked-windows.json`
+///   before `Backend.set_parked_position` may move it off-screen.
+/// - `PendingUnpark` proves a removed `ParkTable` entry is durably persisted (or rolled back to
+///   `.resting()` on failure) rather than silently dropped in memory.
+///
+/// `scripts/canon-check.sh` restricts `ParkPermit {` and `PendingUnpark {` literals strictly to
+/// this file, and `ParkPermit.into_write` strictly to `Backend` layer implementations.
+namespace spaceman.runtime
+
+/// A park read before any write: where the window hides and what it records.
+/// Affine (96 bytes, exceeds the 64-byte `Copy` budget).
+@derive(Eq, Show)
+priv struct ParkPlan {
+    priv window: spaceman.PhysicalWindowId
+    priv frame: spaceman.Rect
+    priv was_parked: bool
+    priv original: spaceman.Rect
+    priv recovery: spaceman.Rect
+    priv target: spaceman.Rect
+}
+
+/// Unpacked `(window, target)` extracted by a `Backend.set_parked_position` layer (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct ParkPermit.Write {
+    pub window: spaceman.PhysicalWindowId
+    pub target: spaceman.Rect
+}
+
+/// Compile-time proof that `window`'s recovery frame is durably persisted in
+/// `parked-windows.json`. Must be consumed by `Backend.set_parked_position` or
+/// `discard_unmoved_permits`.
+pub linear struct ParkPermit {
+    priv window: spaceman.PhysicalWindowId
+    priv frame: spaceman.Rect
+    priv was_parked: bool
+    priv original: spaceman.Rect
+    priv recovery: spaceman.Rect
+    priv target: spaceman.Rect
+}
+
+pub fn ParkPermit.window(permit: ParkPermit) -> spaceman.PhysicalWindowId {
+    permit.window
+}
+
+pub fn ParkPermit.target(permit: ParkPermit) -> spaceman.Rect {
+    permit.target
+}
+
+pub fn ParkPermit.recovery(permit: ParkPermit) -> spaceman.Rect {
+    permit.recovery
+}
+
+/// Consumed exclusively by `Backend.set_parked_position` implementations.
+pub fn ParkPermit.into_write(move permit: ParkPermit) -> ParkPermit.Write {
+    match move permit {
+        ParkPermit { window, target, .. } => ParkPermit.Write { window, target }
+    }
+}
+
+/// Durably writes the current recovery frames in `parked-windows.json` format.
+priv fn persist_park_table(runtime: WorkspaceRuntime) needs { Backend } fails { Backend.Error } {
+    Backend.persist_parked(park_table_recovery_frames(runtime.parked))?
+}
+
+/// Durably records `frame` as `window`'s recovery frame, replacing any earlier one; memory rolls
+/// back when persistence fails.
+priv fn record_recovery(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+) -> bool needs { Backend } {
+    if park_table_get(runtime.parked, window) == .Some(frame) {
+        return true
+    }
+    let display = recovery_display(runtime, frame)
+    let previous = park_table_insert(mut runtime.parked, window, frame, move display)
+    if (try persist_park_table(runtime)) is .Err(error) {
+        match move previous {
+            .Some(record) => park_table_put(mut runtime.parked, window, move record)
+            .None => {
+                let _ = park_table_remove(mut runtime.parked, window)
+            }
+        }
+        Backend.log("failed to persist parked window: $error")
+        return false
+    }
+    true
+}
+
+/// Durably reinstates a snapshotted recovery record with its original display and a fresh resting
+/// phase when `window` is no longer parked; memory rolls back when persistence fails.
+priv fn reinstate_parked(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    record: ParkRecord,
+) -> bool needs { Backend } {
+    if park_table_contains(runtime.parked, window) {
+        return true
+    }
+    park_table_put(mut runtime.parked, window, park_record_resting(record.clone()))
+    if (try persist_park_table(runtime)) is .Err(error) {
+        let _ = park_table_remove(mut runtime.parked, window)
+        Backend.log("failed to persist parked window: $error")
+        return false
+    }
+    true
+}
+
+/// Durably marks `window` as parked at `frame` if it is not already recorded.
+priv fn mark_parked(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+) -> bool needs { Backend } {
+    if park_table_contains(runtime.parked, window) {
+        return true
+    }
+    record_recovery(mut runtime, window, frame)
+}
+
+/// Durably records a single `ParkPlan` and issues its `ParkPermit`.
+priv fn acquire_park_permit(
+    mut runtime: WorkspaceRuntime,
+    move plan: ParkPlan,
+) -> Option<ParkPermit> needs { Backend } {
+    if !record_recovery(mut runtime, plan.window, plan.recovery) {
+        return .None
+    }
+    .Some(ParkPermit {
+        window: plan.window
+        frame: plan.frame
+        was_parked: plan.was_parked
+        original: plan.original
+        recovery: plan.recovery
+        target: plan.target
+    })
+}
+
+/// Durably records a whole batch of `ParkPlan`s in a single `persist_parked` write, rolling back
+/// memory on error and returning the first plan's window ID.
+priv fn acquire_park_permits(
+    mut runtime: WorkspaceRuntime,
+    move plans: Vec<ParkPlan>,
+) -> std.Result<Vec<ParkPermit>, spaceman.PhysicalWindowId> needs { Backend } {
+    let previous: Vec<(spaceman.PhysicalWindowId, Option<ParkRecord>)> = []
+    for plan in plans {
+        if park_table_get(runtime.parked, plan.window) == .Some(plan.recovery) {
+            continue
+        }
+        let display = recovery_display(runtime, plan.recovery)
+        let record = park_table_insert(mut runtime.parked, plan.window, plan.recovery, move display)
+        previous.push((plan.window, move record))
+    }
+    if !previous.is_empty() {
+        if (try persist_park_table(runtime)) is .Err(error) {
+            loop {
+                let .Some((window, record)) = previous.try_pop() else {
+                    break
+                }
+                match move record {
+                    .Some(saved) => park_table_put(mut runtime.parked, window, move saved)
+                    .None => {
+                        let _ = park_table_remove(mut runtime.parked, window)
+                    }
+                }
+            }
+            Backend.log("failed to persist parked windows: $error")
+            return .Err(plans[0].window)
+        }
+    }
+    let permits = std.Vec.with_capacity<ParkPermit>(plans.len())
+    for plan in move plans {
+        permits.push(ParkPermit {
+            window: plan.window
+            frame: plan.frame
+            was_parked: plan.was_parked
+            original: plan.original
+            recovery: plan.recovery
+            target: plan.target
+        })
+    }
+    .Ok(move permits)
+}
+
+/// Issues a `ParkPermit` for a window already recorded in `parked` with zero extra disk writes
+/// (used for `park_from_recovery`, drift re-park, and display-change re-park).
+priv fn repark_permit(
+    parked: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> Option<ParkPermit> {
+    let .Some(original) = park_table_get(parked, window) else {
+        return .None
+    }
+    .Some(ParkPermit {
+        window
+        frame: original
+        was_parked: true
+        original
+        recovery: original
+        target
+    })
+}
+
+/// Consumes leftover permits after a stopped batch: removes `!was_parked` entries in one
+/// `persist_park_table`, rolling back memory on error.
+priv fn discard_unmoved_permits(
+    mut runtime: WorkspaceRuntime,
+    move permits: Vec<ParkPermit>,
+) needs { Backend } {
+    let rollback: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for permit in move permits {
+        match move permit {
+            ParkPermit { window, was_parked, original, recovery, .. } => {
+                if !was_parked {
+                    match park_table_remove(mut runtime.parked, window) {
+                        .Some(record) => rollback.push((window, park_record_resting(move record)))
+                        .None => {}
+                    }
+                } else if recovery != original
+                    && park_table_get(runtime.parked, window) != .Some(original)
+                {
+                    let display = recovery_display(runtime, original)
+                    match park_table_insert(mut runtime.parked, window, original, move display) {
+                        .Some(record) => rollback.push((window, move record))
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    if rollback.is_empty() {
+        return
+    }
+    if (try persist_park_table(runtime)) is .Err(error) {
+        loop {
+            let .Some((window, record)) = rollback.try_pop() else {
+                break
+            }
+            park_table_put(mut runtime.parked, window, move record)
+        }
+        Backend.log("failed to persist restored windows: $error")
+    }
+}
+
+/// Linear token representing a `ParkTable` entry removed in memory that still must be durably
+/// persisted (or rolled back) via `commit_unpark` / `commit_unparks`.
+priv linear struct PendingUnpark {
+    priv window: spaceman.PhysicalWindowId
+    priv record: ParkRecord
+}
+
+/// Clears `inaccessible_since` and removes `window` from `runtime.parked`, returning a linear
+/// `PendingUnpark` that the caller must pass to `commit_unpark` or `commit_unparks`.
+priv fn stage_unpark(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> Option<PendingUnpark> {
+    let _ = runtime.inaccessible_since.remove(window)
+    match park_table_remove(mut runtime.parked, window) {
+        .Some(record) => .Some(PendingUnpark { window, record: move record })
+        .None => .None
+    }
+}
+
+/// Persists the removal of every staged `PendingUnpark` in one write, or puts every record back
+/// as plain resting recovery data when persistence fails.
+priv fn commit_unparks(
+    mut runtime: WorkspaceRuntime,
+    move staged: Vec<PendingUnpark>,
+) needs { Backend } {
+    let restored: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for entry in move staged {
+        match move entry {
+            PendingUnpark { window, record } => {
+                restored.push((window, move record))
+            }
+        }
+    }
+    if restored.is_empty() {
+        return
+    }
+    if (try persist_park_table(runtime)) is .Err(error) {
+        for (window, record) in move restored {
+            park_table_put(mut runtime.parked, window, park_record_resting(move record))
+        }
+        Backend.log("failed to persist restored windows: $error")
+    }
+}
+
+/// Persists a single optional `PendingUnpark`, rolling back to resting recovery data on failure.
+priv fn commit_unpark(
+    mut runtime: WorkspaceRuntime,
+    move staged: Option<PendingUnpark>,
+) needs { Backend } {
+    match move staged {
+        .None => ()
+        .Some(entry) => {
+            let batch = std.Vec.with_capacity<PendingUnpark>(1)
+            batch.push(move entry)
+            commit_unparks(mut runtime, move batch)
+        }
+    }
+}

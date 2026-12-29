@@ -1,0 +1,138 @@
+/// A native tab selected while Pause showed its tile's hidden workspace (#753).
+///
+/// Pause restores every window. Selecting another tab of a restored AppKit tab group orders the
+/// tile's tab out and shows the incoming one at the group's origin. Hidden workspaces are never
+/// reconciled, so on Resume the incoming tab was adopted on the visible workspace as a new window
+/// while the hidden workspace kept the ordered-out tab, which could not be restored and rolled
+/// back every switch to that workspace. The incoming tab takes the tile instead, keeping its slot
+/// and workspace as a tab switch on a visible workspace does.
+///
+/// Only a tile that was on screen going into this cycle can hand its tile over. A window parked
+/// before this cycle that the window server lists but does not show may be on another macOS Space,
+/// or closed while its app keeps it alive; its tile and its recovery record stay.
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum HiddenTabClaim {
+    None
+    Claimed { workspace: spaceman.WorkspaceId }
+    PendingPersist
+}
+
+/// When `incoming`, a window of its app's Complete snapshot `windows` that nothing owns, is the
+/// selected tab of a group whose ordered-out tab holds a tile on a hidden workspace: hands it that
+/// tile and returns `.Claimed`, or `.PendingPersist` when removing the outgoing tab's `ParkRecord`
+/// failed to persist (remembering the pair for retry). A tile whose window was in `parked_before`
+/// is only claimed when retrying such a pending handoff. `onscreen` caches the window-server read
+/// for the rest of the affinity pass.
+priv fn claim_hidden_tab_tile(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    incoming: spaceman.ObservedWindow,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
+    mut onscreen: CachedServerFrames,
+) -> HiddenTabClaim needs { Backend } {
+    if !is_unowned_tab_at(runtime, bundle_id, incoming, incoming.frame) {
+        return .None
+    }
+    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let incoming_id = incoming.id
+    let incoming_frame = incoming.frame
+    let pending_outgoing = runtime.pending_hidden_tab_handoffs.get_cloned(incoming_id)
+    // Tiles of this app on hidden workspaces that were on screen going into this cycle (Pause
+    // restored them) and that the snapshot does not list, plus a previously matched handoff
+    // retrying after a failed `persist_parked`. Their last on-screen frame, which parking recorded
+    // if it parked them, starts at the incoming tab's origin.
+    let candidate: Option<(spaceman.WorkspaceId, spaceman.PhysicalWindowId)> = .None
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        if (visible.any { resolved => resolved.workspace == workspace }) {
+            continue
+        }
+        for window in runtime.workspaces.windows(workspace) {
+            let retrying = pending_outgoing == .Some(window)
+            if window.app != incoming_id.app
+                || (parked_before.contains(window) && !retrying)
+                || runtime.workspaces.workspace_of(window) != .Some(workspace)
+                || (windows.any { observed => observed.id == window })
+                || !server_frames.contains(window.window_id)
+            {
+                continue
+            }
+            let last_frame: Option<spaceman.Rect> = match park_table_get(runtime.parked, window) {
+                .Some(frame) => .Some(frame)
+                .None => server_frames.get_cloned(window.window_id)
+            }
+            let at_origin = match last_frame {
+                .Some(frame) => frame.position_approximately_equals(incoming_frame, tolerance)
+                .None => false
+            }
+            if !at_origin {
+                continue
+            }
+            if candidate.is_some() {
+                return .None
+            }
+            candidate = .Some((workspace, window))
+        }
+    }
+    let .Some((workspace, outgoing)) = candidate else {
+        return .None
+    }
+    // Only one unowned window of the app may sit at that origin: the incoming tab.
+    for other in windows {
+        if other.id != incoming_id
+            && other.frame.position_approximately_equals(incoming_frame, tolerance)
+            && runtime.workspaces.residency(other.id).is_none()
+            && !park_table_contains(runtime.parked, other.id)
+        {
+            return .None
+        }
+    }
+    // A parked window is still on screen to the window server, just off every display; an inactive
+    // tab is ordered out. Minimized or hidden windows are set aside instead.
+    let is_pending_retry = pending_outgoing == .Some(outgoing)
+    let outgoing_on_screen = omission_cached_onscreen_contains(mut onscreen, outgoing.window_id)
+    if is_pending_retry && outgoing_on_screen.is_none() {
+        return .PendingPersist
+    }
+    if outgoing_on_screen != .Some(false) || Backend.confirms_set_aside(outgoing) {
+        return .None
+    }
+    if !is_pending_retry && !has_positive_tab_evidence(mut runtime, incoming_id, focused) {
+        return .None
+    }
+    let can_hand_slot = match runtime.workspaces.workspace_of(outgoing) {
+        .Some(owner) => runtime.workspaces.engine(owner).slot_for_window(outgoing).is_some()
+        .None => runtime.workspaces.workspace_of(incoming_id).is_none()
+            && runtime.workspaces.floating_workspace_of(outgoing).is_some()
+    }
+    if !can_hand_slot {
+        return .None
+    }
+    // Any recovery record the outgoing tab has was written by this cycle's parking from the frame
+    // Pause had just restored, which its group now shows through the incoming tab; selecting the
+    // outgoing tab again shows it at the group's frame. Retire it before handing off the tile so a
+    // failed persist cannot leave an unowned recovery entry Accessibility cannot restore; hold the
+    // incoming tab and remember the pair so the next cycle retries once storage recovers.
+    if park_table_contains(runtime.parked, outgoing) {
+        let staged = stage_unpark(mut runtime, outgoing)
+        commit_unpark(mut runtime, move staged)
+        if park_table_contains(runtime.parked, outgoing) {
+            runtime.pending_hidden_tab_handoffs.insert(incoming_id, outgoing)
+            return .PendingPersist
+        }
+    }
+    let _ = runtime.pending_hidden_tab_handoffs.remove(incoming_id)
+    if !hand_slot_to(mut runtime, outgoing, incoming_id) {
+        return .None
+    }
+    Backend.log(
+        "native tab $incoming_id takes the tile of $outgoing on hidden workspace $workspace",
+    )
+    let _ = runtime.tab_handoffs.remove(incoming_id)
+    .Claimed { workspace }
+}

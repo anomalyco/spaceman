@@ -1,0 +1,172 @@
+/// Focus follows mouse (`[labs] focus_follows_mouse`), the main thread's half: notice the pointer
+/// coming to rest after it moved, ask the window server (Core Graphics only, no Accessibility)
+/// which window is in front there, and queue that window for the worker. Zero capabilities, zero
+/// FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// How long the pointer must rest before the tile under it takes focus (ms).
+priv const APP_LOOP_HOVER_DELAY_MS: u64 = 150
+
+/// Where the pointer rests and whether it moved there since the last hover. Only a pointer that
+/// moved and then rested counts: a resting pointer never pulls focus back after a keyboard focus
+/// change or a workspace switch.
+@derive(Copy, Eq, Show)
+priv struct HoverTracker {
+    /// The pointer's last position and since when it has been there.
+    priv rest: Option<((i32, i32), std.time.Instant)>
+    /// The pointer moved since the last hover or interruption.
+    priv armed: bool
+    /// Where the hover the worker is running right now rests, if one is.
+    priv in_flight: Option<(i32, i32)>
+}
+
+priv fn hover_tracker_default() -> HoverTracker {
+    HoverTracker {
+        rest: .None
+        armed: false
+        in_flight: .None
+    }
+}
+
+/// One pointer sample. Returns the point once the pointer has rested there for
+/// `APP_LOOP_HOVER_DELAY_MS` after moving, and not again until it moves.
+priv fn hover_tracker_observe(
+    mut tracker: HoverTracker,
+    point: Option<(i32, i32)>,
+    now: std.time.Instant,
+) -> Option<(i32, i32)> {
+    let .Some(at) = point else {
+        hover_tracker_interrupt(mut tracker)
+        return .None
+    }
+    match tracker.rest {
+        .Some((rested, since)) if rested == at => {
+            if tracker.armed
+                && spaceman.duration_ge(
+                    spaceman.elapsed_since(since, now),
+                    spaceman.duration_from_ms(APP_LOOP_HOVER_DELAY_MS),
+                )
+            {
+                tracker.armed = false
+                return .Some(at)
+            }
+        }
+        .Some(_) => {
+            tracker.rest = .Some((at, now))
+            tracker.armed = true
+        }
+        // The first sample, or the first after an interruption, is where the pointer already was:
+        // no movement yet.
+        .None => tracker.rest = .Some((at, now))
+    }
+    .None
+}
+
+/// A held button, a drag, or a Lab change: wait for the pointer to move again.
+priv fn hover_tracker_interrupt(mut tracker: HoverTracker) {
+    tracker.rest = .None
+    tracker.armed = false
+}
+
+/// The worker started running the hover at `point`.
+priv fn hover_tracker_dispatched(mut tracker: HoverTracker, point: (i32, i32)) {
+    tracker.in_flight = .Some(point)
+}
+
+/// The worker finished its current command. When that was a hover it held back for a Space slide
+/// until `hold_until`, the hover fires again once the slide settles, provided the pointer is still
+/// resting where it was and nothing interrupted it meanwhile (#1005).
+priv fn hover_tracker_finished(
+    mut tracker: HoverTracker,
+    hold_until: Option<std.time.Instant>,
+) {
+    let in_flight = tracker.in_flight.take()
+    let .Some(point) = in_flight else {
+        return
+    }
+    let .Some(until) = hold_until else {
+        return
+    }
+    let rested_matches = match tracker.rest {
+        .Some((rested, _)) => rested == point
+        .None => false
+    }
+    if tracker.armed || !rested_matches {
+        return
+    }
+    let since = spaceman.instant_sub(until, spaceman.duration_from_ms(APP_LOOP_HOVER_DELAY_MS))
+    tracker.rest = .Some((point, since))
+    tracker.armed = true
+}
+
+/// Whether `action` switches or moves a workspace (interrupting a pending hover rest, #732).
+priv fn app_loop_action_changes_workspace(action: spaceman.WorkerAction) -> bool {
+    match action {
+        .SwitchWorkspace
+        | .SelectWorkspace
+        | .StepWorkspace
+        | .WorkspaceBackAndForth
+        | .Swipe
+        | .SwitchTarget
+        | .MoveFocusedFollow
+        | .MoveFocusedStep { follow: .Follow, .. }
+        | .MoveWorkspaceToDisplay => true
+        _ => false
+    }
+}
+
+/// `action` was just queued. A keyboard or `ctl` focus change, or a workspace switch, chose focus
+/// after the pointer last moved: a rest still pending from that movement never takes focus back
+/// (#732).
+priv fn hover_tracker_note_action(mut tracker: HoverTracker, action: spaceman.WorkerAction) {
+    if CommandOrigin.from_action(action) is .Explicit
+        || app_loop_action_changes_workspace(action)
+    {
+        hover_tracker_interrupt(mut tracker)
+    }
+}
+
+/// Queues a hover focus when the pointer comes to rest over another window.
+priv fn agent_tick_hover(
+    mut agent: AppLoop,
+    mouse: spaceman.MouseButton,
+    mut tick_outputs: Option<DisplayOutputs>,
+) needs { LoopHost } {
+    if !agent.focus_follows_mouse {
+        return
+    }
+    if mouse is .Down
+        || gesture_tracker_is_active(agent.gesture_tracker)
+        || LoopHost.any_mouse_button_down()
+    {
+        hover_tracker_interrupt(mut agent.hover)
+        return
+    }
+    let .Some(point) = hover_tracker_observe(
+        mut agent.hover,
+        LoopHost.mouse_position(),
+        LoopHost.now(),
+    ) else {
+        return
+    }
+    if tick_outputs.is_none() {
+        tick_outputs = app_loop_outputs_if_available()
+    }
+    let .Some(outputs) = tick_outputs else {
+        return
+    }
+    let (px, py) = point
+    for frame in outputs.frames() {
+        if frame.contains(px, py) {
+            break
+        }
+    } else {
+        return
+    }
+    if LoopHost.hover_window_at(point, outputs) is .Some(window_id) {
+        agent_queue_worker_input(
+            mut agent,
+            .Action { action: .FocusHovered { window_id, point } },
+        )
+    }
+}

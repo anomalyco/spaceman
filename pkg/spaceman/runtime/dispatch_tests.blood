@@ -1,0 +1,731 @@
+/// Ported from frozen oracle `src/app/tests/dispatch.rs` (12 tests).
+/// Covers `WorkspaceRuntime.execute` parity with direct action/gesture methods, `WorkerDispatch`
+/// lifecycle transitions/queries/cancellation, control acknowledgements, `failed_results`, and HUD
+/// emission. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct DispatchSuite {
+}
+
+priv struct DispatchOutcome {
+    priv result: std.Result<CycleStatus, Error>
+    priv engine_state: spaceman.WorkspaceState
+    priv frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv persisted_state: Option<spaceman.WorkspaceState>
+    priv calls: Vec<BackendCall>
+    priv debug_json: str
+}
+
+priv fn DispatchSuite.actions() -> Vec<spaceman.WorkerAction> {
+    [
+        .Retile,
+        .SwitchWorkspace { workspace: test_ws(2) },
+        .WorkspaceBackAndForth,
+        .MoveWorkspaceToDisplay { target: .Next },
+        .MoveFocused { workspace: test_ws(6) },
+        .MoveApp { bundle_id: "com.example.Test", workspace: test_ws(6) },
+        .CycleFocus,
+        .CycleFocusPrevious,
+        .FocusRecent,
+        .Focus { direction: .Right },
+        .Reorder { direction: .Down },
+        .ToggleLayout,
+        .Resize { direction: .Grow },
+        .ResizeTo { axis: .Horizontal, points: 600 },
+        .Balance,
+        .ToggleFullscreenLayout,
+        .ToggleFloat,
+    ]
+}
+
+priv fn DispatchSuite.fixture() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let win10 = test_window(10)
+    let win20 = test_window(20)
+    let win30 = test_window(30)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (win10, test_frame(50)),
+        (win20, test_frame(500)),
+        (win30, test_frame(1050)),
+    ]
+    for (window, rect) in windows {
+        Backend.TestControl.set_frame(window, rect)
+    }
+    Backend.TestControl.set_focused(.Some(win10))
+    Backend.TestControl.set_frontmost(.Some(win10.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        win10,
+        windows.view_of(),
+    )))
+    let runtime = test_runtime()
+    test_bind(mut runtime, test_ws(1), win10)
+    test_bind(mut runtime, test_ws(1), win20)
+    test_bind(mut runtime, test_ws(6), win30)
+    let initial: std.Result<CycleStatus, Error> = try cycle_workspace(mut runtime, test_outputs())
+    assert initial is .Ok(_)
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+priv fn DispatchSuite.run_direct_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    match move action {
+        .Retile => try cycle_workspace(mut runtime, move outputs)
+        .SwitchWorkspace { workspace } =>
+            try switch_workspace(mut runtime, workspace, move outputs, .Direct)
+        .WorkspaceBackAndForth => try workspace_back_and_forth(mut runtime, move outputs)
+        .MoveWorkspaceToDisplay { target } =>
+            try move_workspace_to_display(mut runtime, move target, move outputs)
+        .MoveFocused { workspace } => try move_focused(mut runtime, workspace, move outputs)
+        .MoveApp { bundle_id, workspace } =>
+            try move_app(mut runtime, bundle_id, workspace, move outputs)
+        .CycleFocus => try cycle_focus(mut runtime, move outputs)
+        .CycleFocusPrevious => try cycle_focus_previous(mut runtime, move outputs)
+        .FocusRecent => try focus_recent(mut runtime, move outputs)
+        .Focus { direction } => try focus_relative(mut runtime, direction, move outputs)
+        .Reorder { direction } => try reorder_focused(mut runtime, direction, move outputs)
+        .ToggleLayout => try toggle_layout(mut runtime, move outputs)
+        .Resize { direction } => try resize_focused(mut runtime, direction, move outputs)
+        .ResizeTo { axis, points } =>
+            try resize_focused_to(mut runtime, axis, points, move outputs)
+        .Balance => try balance_focused(mut runtime, move outputs)
+        .ToggleFullscreenLayout => try toggle_fullscreen_layout(mut runtime, move outputs)
+        .ToggleFloat => try toggle_float(mut runtime, move outputs)
+        _ => {
+            assert false
+            .Err(.Message { message: "unexpected action in DispatchSuite" })
+        }
+    }
+}
+
+priv fn DispatchSuite.run_direct_gesture(
+    mut runtime: WorkspaceRuntime,
+    gesture: FinalGesture,
+    phase: GesturePhase,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    match gesture {
+        .Drop { window, point, bounds, pressed_at } =>
+            try drop_window_tracked(mut runtime, window, point, bounds, pressed_at, phase, move outputs)
+        .Resize { window, frame } =>
+            try resize_window(mut runtime, window, frame, phase, move outputs)
+    }
+}
+
+priv fn DispatchSuite.capture_dispatched(move command: WorkerCommand) -> DispatchOutcome {
+    provide { Backend.Memory } {
+        let runtime = DispatchSuite.fixture()
+        let result: std.Result<CycleStatus, Error> = match runtime.execute(move command) {
+            .Some(.Status { result, .. }) => move result
+            _ => {
+                assert false
+                .Err(.Message { message: "an action or gesture must return status" })
+            }
+        }
+        let engine_state = runtime.workspaces.state()
+        let frames = fake_inspect_state { s => s.frames.entries_cloned() }
+        let persisted_state = Backend.TestControl.persisted_workspace_state()
+        let calls = Backend.TestControl.recorded_calls()
+        let debug_json = match runtime.execute(.Debug { outputs: .Some(test_outputs()) }) {
+            .Some(.Debug { snapshot: .Some(debug) }) => debug.to_json_str()
+            _ => {
+                assert false
+                ""
+            }
+        }
+        DispatchOutcome {
+            result: move result
+            engine_state: move engine_state
+            frames: move frames
+            persisted_state: move persisted_state
+            calls: move calls
+            debug_json: move debug_json
+        }
+    }
+}
+
+priv fn DispatchSuite.assert_same(actual: DispatchOutcome, expected: DispatchOutcome) {
+    match (actual.result, expected.result) {
+        (.Ok(actual_status), .Ok(expected_status)) => {
+            assert actual_status.failed == expected_status.failed
+            assert actual_status.active == expected_status.active
+        }
+        (.Err(actual_error), .Err(expected_error)) => {
+            assert actual_error == expected_error
+        }
+        _ => assert false
+    }
+    assert actual.engine_state == expected.engine_state
+    assert actual.frames == expected.frames
+    assert actual.persisted_state == expected.persisted_state
+    assert actual.calls == expected.calls
+    assert actual.debug_json == expected.debug_json
+}
+
+priv fn DispatchSuite.compare_action(move action: spaceman.WorkerAction) {
+    let direct_action = action.clone()
+    let expected = provide { Backend.Memory } {
+        let runtime = DispatchSuite.fixture()
+        let result = DispatchSuite.run_direct_action(mut runtime, move direct_action, test_outputs())
+        let engine_state = runtime.workspaces.state()
+        let frames = fake_inspect_state { s => s.frames.entries_cloned() }
+        let persisted_state = Backend.TestControl.persisted_workspace_state()
+        let calls = Backend.TestControl.recorded_calls()
+        let debug_json = runtime_debug_state(mut runtime, test_outputs()).to_json_str()
+        DispatchOutcome {
+            result: move result
+            engine_state: move engine_state
+            frames: move frames
+            persisted_state: move persisted_state
+            calls: move calls
+            debug_json: move debug_json
+        }
+    }
+    let actual = DispatchSuite.capture_dispatched(.Action {
+        action: move action
+        outputs: test_outputs()
+    })
+    DispatchSuite.assert_same(actual, expected)
+}
+
+priv fn DispatchSuite.compare_gesture(gesture: FinalGesture, phase: GesturePhase) {
+    let expected = provide { Backend.Memory } {
+        let runtime = DispatchSuite.fixture()
+        let result = DispatchSuite.run_direct_gesture(mut runtime, gesture, phase, test_outputs())
+        let engine_state = runtime.workspaces.state()
+        let frames = fake_inspect_state { s => s.frames.entries_cloned() }
+        let persisted_state = Backend.TestControl.persisted_workspace_state()
+        let calls = Backend.TestControl.recorded_calls()
+        let debug_json = runtime_debug_state(mut runtime, test_outputs()).to_json_str()
+        DispatchOutcome {
+            result: move result
+            engine_state: move engine_state
+            frames: move frames
+            persisted_state: move persisted_state
+            calls: move calls
+            debug_json: move debug_json
+        }
+    }
+    let actual = DispatchSuite.capture_dispatched(.Gesture {
+        gesture
+        phase
+        outputs: test_outputs()
+    })
+    DispatchSuite.assert_same(actual, expected)
+}
+
+priv fn DispatchSuite.retile() -> WorkerCommand {
+    .Action { action: .Retile, outputs: test_outputs() }
+}
+
+priv fn DispatchSuite.switch_two() -> WorkerCommand {
+    .Action {
+        action: .SwitchWorkspace { workspace: test_ws(2) }
+        outputs: test_outputs()
+    }
+}
+
+priv fn DispatchSuite.preempts(
+    dispatch: WorkerDispatch,
+    queued_before: QueueOccupancy,
+) -> bool needs { LoopHost, LoopHost.TestControl } {
+    LoopHost.set_cancelled(.Off)
+    worker_dispatch_preempt_for_input(dispatch, queued_before)
+    LoopHost.TestControl.is_worker_cancelled()
+}
+
+priv fn DispatchSuite.tile_count(
+    row: UiHudEvent.Display,
+    workspace: spaceman.WorkspaceId,
+) -> u64 {
+    for entry in row.workspaces {
+        if entry.workspace == workspace {
+            return entry.tiles.len()
+        }
+    }
+    0
+}
+
+/// Reaches `state` through the public `WorkerDispatch` transitions only.
+priv fn DispatchSuite.drive_to(
+    mut dispatch: WorkerDispatch,
+    state: WorkerLifecycle,
+) needs { LoopHost } {
+    match state {
+        .Idle => {}
+        .Running { interruptible, then } => {
+            match then {
+                .Nothing => {}
+                .StartRestore { kind } =>
+                    DispatchSuite.drive_to(mut dispatch, .RestorePending { kind })
+                .RetryRestore { kind } =>
+                    DispatchSuite.drive_to(mut dispatch, .RestoreRetryDue { kind })
+            }
+            let command = if interruptible {
+                DispatchSuite.retile()
+            } else {
+                DispatchSuite.switch_two()
+            }
+            assert worker_dispatch_send(mut dispatch, move command)
+        }
+        .Restoring { kind, again } => {
+            worker_dispatch_request_restore(mut dispatch, kind)
+            if again is .Some(next) {
+                worker_dispatch_request_restore(mut dispatch, next)
+            }
+        }
+        .RestoreRetryDue { kind } => {
+            worker_dispatch_request_restore(mut dispatch, kind)
+            worker_dispatch_defer_restore_retry(mut dispatch)
+        }
+        .RestorePending { kind } => {
+            assert worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+            worker_dispatch_request_restore(mut dispatch, kind)
+            worker_dispatch_finish_command(mut dispatch)
+        }
+        .CancellingRestore => {
+            worker_dispatch_request_restore(mut dispatch, .Restore)
+            worker_dispatch_cancel_restore(mut dispatch)
+        }
+    }
+}
+
+test "dispatch: action dispatch preserves parameters results and post operation debug" {
+    let actions = DispatchSuite.actions()
+    for action in move actions {
+        DispatchSuite.compare_action(move action)
+    }
+}
+
+test "dispatch: gesture dispatch preserves preview and final semantics" {
+    let phases: [GesturePhase; 2] = [.Preview, .Commit]
+    for phase in phases {
+        DispatchSuite.compare_gesture(FinalGesture.drop(test_window(10), (1500, 100)), phase)
+        let main_frame = test_outputs().main().frame
+        let resized = test_rect(main_frame.x, main_frame.y, 600, main_frame.height)
+        DispatchSuite.compare_gesture(
+            .Resize { window: test_window(10), frame: resized },
+            phase,
+        )
+    }
+}
+
+test "dispatch: dispatch classifies cancellation before worker receipt" {
+    provide { LoopHost.Memory } {
+        let dispatch = worker_dispatch_new()
+        let commands: Vec<(WorkerCommand, bool)> = []
+        let actions = DispatchSuite.actions()
+        for action in move actions {
+            let expected = action == .Retile
+            commands.push((.Action { action: move action, outputs: test_outputs() }, expected))
+        }
+        let phases: [GesturePhase; 2] = [.Preview, .Commit]
+        for phase in phases {
+            let is_preview = phase is .Preview
+            commands.push((
+                .Gesture {
+                    gesture: FinalGesture.drop(test_window(10), (50, 50))
+                    phase
+                    outputs: test_outputs()
+                },
+                is_preview,
+            ))
+            commands.push((
+                .Gesture {
+                    gesture: .Resize { window: test_window(10), frame: test_frame(50) }
+                    phase
+                    outputs: test_outputs()
+                },
+                is_preview,
+            ))
+        }
+        commands.push((.RestoreAll { outputs: .None }, false))
+        commands.push((.Action { action: .Retile, outputs: test_outputs() }, true))
+        commands.push((.Stop, false))
+
+        for (command, expected) in move commands {
+            assert worker_dispatch_send(mut dispatch, move command)
+            assert worker_dispatch_is_busy(dispatch)
+            assert worker_dispatch_is_interruptible_busy(dispatch) == expected
+            let received = LoopHost.TestControl.take_worker_commands()
+            assert received.len() == 1
+            worker_dispatch_finish_command(mut dispatch)
+        }
+
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        assert !worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+        assert !worker_dispatch_is_busy(dispatch)
+        assert !worker_dispatch_is_interruptible_busy(dispatch)
+    }
+}
+
+test "dispatch: control acknowledgements name each queued action" {
+    let acknowledgements: Vec<str> = []
+    let actions = DispatchSuite.actions()
+    for action in move actions {
+        acknowledgements.push(action.queued_acknowledgement())
+    }
+    let expected: Vec<str> = [
+        "retile queued",
+        "switch to workspace 2 queued",
+        "workspace back-and-forth queued",
+        "move workspace to display queued",
+        "move to workspace 6 queued",
+        "move app to workspace 6 queued",
+        "focus cycle queued",
+        "reverse focus cycle queued",
+        "focus recent queued",
+        "focus queued",
+        "directional move queued",
+        "layout toggle queued",
+        "resize queued",
+        "resize queued",
+        "balance queued",
+        "fullscreen layout toggle queued",
+        "float toggle queued",
+    ]
+    assert acknowledgements == expected
+}
+
+test "dispatch: restoration request sends now or waits for the current worker" {
+    let modes: [bool; 2] = [false, true]
+    for was_busy in modes {
+        provide { LoopHost.Memory } {
+            let dispatch = worker_dispatch_new()
+            if was_busy {
+                assert worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+                assert LoopHost.TestControl.take_worker_commands().len() == 1
+            }
+            worker_dispatch_request_restore(mut dispatch, .Restore)
+            assert worker_dispatch_is_busy(dispatch)
+            assert worker_dispatch_is_restoring(dispatch) == !was_busy
+            assert worker_dispatch_is_restoring_or_pending(dispatch)
+            assert worker_dispatch_is_interruptible_busy(dispatch) == was_busy
+            if was_busy {
+                assert LoopHost.TestControl.take_worker_commands().is_empty()
+                worker_dispatch_finish_command(mut dispatch)
+                assert worker_dispatch_start_pending_restore(mut dispatch) == .Some(true)
+                assert worker_dispatch_is_restoring(dispatch)
+            }
+            let received = LoopHost.TestControl.take_worker_commands()
+            assert received.len() == 1
+            assert received[0] is .RestoreAll
+        }
+    }
+}
+
+test "dispatch: disconnected worker does not claim restoration is running" {
+    provide { LoopHost.Memory } {
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        let dispatch = worker_dispatch_new()
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        assert !worker_dispatch_is_busy(dispatch)
+        assert !worker_dispatch_is_restoring_or_pending(dispatch)
+    }
+}
+
+test "dispatch: restoration and stop do not require display outputs" {
+    provide { Backend.Memory } {
+        let runtime = DispatchSuite.fixture()
+        let restored = runtime.execute(.RestoreAll { outputs: .None })
+        assert restored is .Some(.Restored { failed: 0 })
+        assert runtime.execute(.Stop).is_none()
+    }
+}
+
+test "dispatch: failure count keeps all non applied outcomes" {
+    let outcomes: [ApplyOutcome; 5] = [.Applied, .Constrained, .Gone, .Unavailable, .Deferred]
+    for outcome in outcomes {
+        let results: Vec<ApplyResult> = [
+            ApplyResult {
+                window: test_window(10)
+                target: test_frame(50)
+                actual: .None
+                outcome
+            },
+        ]
+        let expected: u64 = if outcome != .Applied { 1 } else { 0 }
+        assert failed_results(results.view_of()) == expected
+    }
+}
+
+test "dispatch: hud emits only for workspace move and layout actions" {
+    provide { Backend.Memory } {
+        let runtime = DispatchSuite.fixture()
+        let one = test_ws(1)
+        let two = test_ws(2)
+
+        let .Ok(cycled) = (try cycle_workspace(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert cycled.hud == .None
+
+        let .Ok(focused) = (try cycle_focus(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert focused.hud == .None
+
+        let .Ok(toggled_status) = (try toggle_layout(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        let .Some(toggled) = toggled_status.hud else {
+            assert false
+            return
+        }
+        assert toggled.workspace == one
+        assert toggled.kind == .Layout { axis: .Vertical }
+        assert toggled.displays[0].visible == .Some(one)
+        assert toggled.displays[0].from == .None
+        assert toggled.displays[0].workspaces[0].workspace == one
+        assert toggled.displays[0].workspaces[0].tiles.len() == 2
+        assert !toggled.displays[0].workspaces[0].fullscreen
+
+        let .Ok(fullscreen_status) = (try toggle_fullscreen_layout(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        let .Some(fullscreen) = fullscreen_status.hud else {
+            assert false
+            return
+        }
+        assert fullscreen.workspace == one
+        assert fullscreen.kind == .Fullscreen { enabled: true }
+        assert fullscreen.displays[0].workspaces[0].fullscreen
+
+        let .Ok(moved_status) = (try move_focused(mut runtime, two, test_outputs())) else {
+            assert false
+            return
+        }
+        let .Some(moved) = moved_status.hud else {
+            assert false
+            return
+        }
+        assert moved.workspace == two
+        assert moved.kind == .Moved
+        // The marker stays with the user: moving a window never changes the visible workspace.
+        assert moved.displays[0].visible == .Some(one)
+        assert DispatchSuite.tile_count(moved.displays[0], one) == 1
+        assert DispatchSuite.tile_count(moved.displays[0], two) == 1
+
+        let .Ok(switched_status) = (try switch_workspace(mut runtime, two, test_outputs(), .Direct)) else {
+            assert false
+            return
+        }
+        let .Some(switched) = switched_status.hud else {
+            assert false
+            return
+        }
+        assert switched.workspace == two
+        assert switched.kind == .Workspace
+        assert switched.displays[0].visible == .Some(two)
+        assert switched.displays[0].from == .Some(one)
+        let listed: Vec<spaceman.WorkspaceId> = []
+        for entry in switched.displays[0].workspaces {
+            listed.push(entry.workspace)
+        }
+        assert listed == [one, two]
+    }
+}
+
+test "dispatch: queued input cancels only background work in flight" {
+    provide { LoopHost.Memory } {
+        let dispatch = worker_dispatch_new()
+
+        // Nothing in flight: nothing to cancel.
+        assert !DispatchSuite.preempts(dispatch, .Empty)
+
+        // A shortcut pressed during a background retile stops it rather than waiting out its
+        // Accessibility reads.
+        assert worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+        assert DispatchSuite.preempts(dispatch, .Empty)
+        // The retile that binds a Space slide's windows before held input runs with that input
+        // queued; newer input leaves it be (#770).
+        assert !DispatchSuite.preempts(dispatch, .NonEmpty)
+        worker_dispatch_finish_command(mut dispatch)
+
+        // A drag preview yields too.
+        let preview: WorkerCommand = .Gesture {
+            gesture: FinalGesture.drop(test_window(10), (50, 50))
+            phase: .Preview
+            outputs: test_outputs()
+        }
+        assert worker_dispatch_send(mut dispatch, move preview)
+        assert DispatchSuite.preempts(dispatch, .Empty)
+        worker_dispatch_finish_command(mut dispatch)
+
+        // An explicit command, such as a workspace switch, always finishes.
+        assert worker_dispatch_send(mut dispatch, DispatchSuite.switch_two())
+        assert !DispatchSuite.preempts(dispatch, .Empty)
+        worker_dispatch_finish_command(mut dispatch)
+
+        // So does a restoration.
+        assert worker_dispatch_send_restore(mut dispatch)
+        assert !DispatchSuite.preempts(dispatch, .Empty)
+    }
+}
+
+test "dispatch: worker lifecycle transitions cover every legal state" {
+    provide { LoopHost.Memory } {
+        let dispatch = worker_dispatch_new()
+        assert dispatch.lifecycle == .Idle
+
+        // Idle -> Running (interruptible follows the command) -> Idle.
+        assert worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+        assert dispatch.lifecycle == .Running { interruptible: true, then: .Nothing }
+        worker_dispatch_finish_command(mut dispatch)
+        assert dispatch.lifecycle == .Idle
+        assert worker_dispatch_send(mut dispatch, DispatchSuite.switch_two())
+        assert dispatch.lifecycle == .Running { interruptible: false, then: .Nothing }
+
+        // A restoration requested mid-command waits for it; an undo merges in.
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        assert dispatch.lifecycle == .Running {
+            interruptible: false
+            then: .StartRestore { kind: .Restore }
+        }
+        worker_dispatch_request_restore(mut dispatch, .Undo)
+        assert dispatch.lifecycle == .Running {
+            interruptible: false
+            then: .StartRestore { kind: .Undo }
+        }
+        worker_dispatch_finish_command(mut dispatch)
+        assert dispatch.lifecycle == .RestorePending { kind: .Undo }
+        assert worker_dispatch_is_restoring_or_pending(dispatch)
+        assert !worker_dispatch_is_busy(dispatch)
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // RestorePending -> Restoring, and the worker receives the undo.
+        assert worker_dispatch_start_pending_restore(mut dispatch) == .Some(true)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        let undo_commands = LoopHost.TestControl.take_worker_commands()
+        assert undo_commands.len() == 1
+        assert undo_commands[0] is .UndoArrangement
+        assert worker_dispatch_start_pending_restore(mut dispatch) == .None
+
+        // Restoring -> RestoreRetryDue keeps the undo for the retry.
+        worker_dispatch_defer_restore_retry(mut dispatch)
+        assert dispatch.lifecycle == .RestoreRetryDue { kind: .Undo }
+        assert worker_dispatch_is_restoring(dispatch)
+        assert !worker_dispatch_is_busy(dispatch)
+
+        // A command sent while the retry waits returns to it.
+        assert worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+        assert dispatch.lifecycle == .Running {
+            interruptible: true
+            then: .RetryRestore { kind: .Undo }
+        }
+        assert worker_dispatch_is_restoring(dispatch)
+        worker_dispatch_finish_command(mut dispatch)
+        assert dispatch.lifecycle == .RestoreRetryDue { kind: .Undo }
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // The retry timer sends it again.
+        assert worker_dispatch_send_restore(mut dispatch)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        let retry_commands = LoopHost.TestControl.take_worker_commands()
+        assert retry_commands.len() == 1
+        assert retry_commands[0] is .UndoArrangement
+
+        // A request during a restoration runs after it, then -> Idle.
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .Some(.Restore) }
+        worker_dispatch_finish_restore(mut dispatch)
+        assert dispatch.lifecycle == .RestorePending { kind: .Restore }
+        assert worker_dispatch_start_pending_restore(mut dispatch) == .Some(true)
+        let restore_commands = LoopHost.TestControl.take_worker_commands()
+        assert restore_commands.len() == 1
+        assert restore_commands[0] is .RestoreAll
+        worker_dispatch_finish_restore(mut dispatch)
+        assert dispatch.lifecycle == .Idle
+
+        // A failed restoration with another owed goes straight back to pending.
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        worker_dispatch_request_restore(mut dispatch, .Undo)
+        assert dispatch.lifecycle == .Restoring { kind: .Restore, again: .Some(.Undo) }
+        worker_dispatch_defer_restore_retry(mut dispatch)
+        assert dispatch.lifecycle == .RestorePending { kind: .Undo }
+
+        // A request while one waits for its retry sends now, merged.
+        let _ = worker_dispatch_start_pending_restore(mut dispatch)
+        worker_dispatch_defer_restore_retry(mut dispatch)
+        assert dispatch.lifecycle == .RestoreRetryDue { kind: .Undo }
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+
+        // A status result does not finish a restoration.
+        worker_dispatch_finish_command(mut dispatch)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+
+        // Cancelling an in-flight restoration waits for its result without retrying, while
+        // cancelling a pending/retry-due restoration returns to Idle immediately.
+        worker_dispatch_cancel_restore(mut dispatch)
+        assert dispatch.lifecycle == .CancellingRestore
+        assert worker_dispatch_is_busy(dispatch)
+        assert worker_dispatch_is_cancelling_restore(dispatch)
+        assert !worker_dispatch_is_restoring(dispatch)
+        assert worker_dispatch_is_restoring_or_pending(dispatch)
+        worker_dispatch_finish_restore(mut dispatch)
+        assert dispatch.lifecycle == .Idle
+
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        worker_dispatch_defer_restore_retry(mut dispatch)
+        worker_dispatch_cancel_restore(mut dispatch)
+        assert dispatch.lifecycle == .Idle
+
+        worker_dispatch_reset_disconnected(mut dispatch)
+        assert dispatch.lifecycle == .Idle
+
+        // A worker that is gone takes nothing and owes nothing.
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        worker_dispatch_request_restore(mut dispatch, .Undo)
+        assert dispatch.lifecycle == .Idle
+        assert !worker_dispatch_send(mut dispatch, DispatchSuite.retile())
+        assert dispatch.lifecycle == .Idle
+    }
+}
+
+test "dispatch: worker lifecycle queries match each state" {
+    // (state, busy, interruptible, restoring, restoring_or_pending)
+    let cases: [(WorkerLifecycle, bool, bool, bool, bool); 10] = [
+        (.Idle, false, false, false, false),
+        (.Running { interruptible: true, then: .Nothing }, true, true, false, false),
+        (.Running { interruptible: false, then: .Nothing }, true, false, false, false),
+        (
+            .Running { interruptible: true, then: .StartRestore { kind: .Undo } },
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
+            .Running { interruptible: false, then: .RetryRestore { kind: .Restore } },
+            true,
+            false,
+            true,
+            true,
+        ),
+        (.Restoring { kind: .Restore, again: .None }, true, false, true, true),
+        (.Restoring { kind: .Undo, again: .Some(.Restore) }, true, false, true, true),
+        (.RestoreRetryDue { kind: .Restore }, false, false, true, true),
+        (.RestorePending { kind: .Undo }, false, false, false, true),
+        (.CancellingRestore, true, false, false, true),
+    ]
+    for (state, busy, interruptible, restoring, owed) in cases {
+        provide { LoopHost.Memory } {
+            let dispatch = worker_dispatch_new()
+            DispatchSuite.drive_to(mut dispatch, state)
+            assert dispatch.lifecycle == state
+            assert worker_dispatch_is_busy(dispatch) == busy
+            assert worker_dispatch_is_interruptible_busy(dispatch) == interruptible
+            assert worker_dispatch_is_restoring(dispatch) == restoring
+            assert worker_dispatch_is_restoring_or_pending(dispatch) == owed
+        }
+    }
+}

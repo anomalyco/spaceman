@@ -1,0 +1,112 @@
+/// Unit tests for `spaceman-dev parity-cli` comparison, diffing, red-witness, and case catalog.
+namespace spaceman_dev
+
+test "parity-cli red witness rejects every mutated dimension" {
+    assert cli_verify_red_witness() is .None
+}
+
+test "parity-cli seconds_ago_close enforces delta and word boundaries" {
+    assert cli_seconds_ago_close("marked wrong 30s ago\n", "marked wrong 30s ago\n", 2)
+    assert cli_seconds_ago_close("marked wrong 30s ago\n", "marked wrong 32s ago\n", 2)
+    assert cli_seconds_ago_close("marked wrong 32s ago\n", "marked wrong 30s ago\n", 2)
+    assert !cli_seconds_ago_close("marked wrong 30s ago\n", "marked wrong 33s ago\n", 2)
+    assert cli_seconds_ago_close("a 1s ago, b 10s ago", "a 2s ago, b 9s ago", 2)
+    assert !cli_seconds_ago_close("a 1s ago", "a 1s ago, b 2s ago", 2)
+    assert !cli_seconds_ago_close("x30s ago", "x31s ago", 2)
+    assert !cli_seconds_ago_close("30s agox", "31s agox", 2)
+    assert !cli_seconds_ago_close("other 30s ago", "marked 30s ago", 2)
+    assert cli_seconds_ago_close("trailing 9s", "trailing 9s", 2)
+}
+
+test "parity-cli unified diff renders hunks, truncation, and byte-only fallback" {
+    let rendered = cli_unified_diff("stdout", "alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\n")
+    assert std.text.contains(rendered, "--- oracle:stdout")
+    assert std.text.contains(rendered, "+++ blood:stdout")
+    assert std.text.contains(rendered, "-beta")
+    assert std.text.contains(rendered, "+BETA")
+
+    let crlf = cli_unified_diff("config.toml", "version = 1\n", "version = 1\r\n")
+    assert std.text.contains(crlf, "--- oracle:config.toml")
+    assert std.text.contains(crlf, "@@ -1 +1 @@")
+
+    let old_many: str = ""
+    let new_many: str = ""
+    for i in 0..30u64 {
+        old_many.push("old-$i\n")
+        new_many.push("new-$i\n")
+    }
+    let truncated = cli_unified_diff("stdout", old_many, new_many)
+    assert std.text.contains(truncated, "more diff lines truncated")
+    let trunc_bytes: [u8] = truncated
+    let line_count: u64 = 1
+    for i in 0..trunc_bytes.len() {
+        if trunc_bytes[i] == '\n' {
+            line_count = line_count + 1
+        }
+    }
+    assert line_count == CLI_DIFF_MAX_LINES + 1
+
+    let raw_a: [u8; 1] = [0xffu8]
+    let raw_b: [u8; 1] = [0xfeu8]
+    let fallback = cli_unified_diff("stdout", raw_a, raw_b)
+    assert std.text.contains(fallback, "byte mismatch")
+    assert std.text.contains(fallback, "b'\\xff'")
+    assert std.text.contains(fallback, "b'\\xfe'")
+}
+
+test "harness run_raw_arg_timed preserves raw bytes, rejects NUL, and enforces timeout" {
+    provide { std.sys.SystemProcess } {
+        let raw: [u8; 3] = [0x61u8, 0xffu8, 0x62u8]
+        let env_ok: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+        let out = run_raw_arg_timed("/usr/bin/printf", "%s", raw, move env_ok, 5_000_000_000)?
+        assert exit_to_code(out.status) == 0
+        assert std.bytes.eq(out.stdout.view_of(), raw)
+
+        let with_nul: [u8; 3] = [0x61u8, 0x00u8, 0x62u8]
+        let env_nul: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+        let .Err(nul_err) = try run_raw_arg_timed("/usr/bin/printf", "%s", with_nul, move env_nul, 5_000_000_000) else {
+            assert false
+            return
+        }
+        assert nul_err.kind is .Invalid
+
+        let env_slow: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+        let .Err(slow_err) = try run_raw_arg_timed("/bin/sh", "-c", "sleep 30", move env_slow, 150_000_000) else {
+            assert false
+            return
+        }
+        assert slow_err.kind is .TimedOut
+    }
+}
+
+test "parity-cli normalize_root and semantic JSON/TOML equality" {
+    let normalized = cli_normalize_root("/tmp/run-1/cfg/config.toml: /tmp/run-1\n", "/tmp/run-1")
+    let expected: [u8] = "<ROOT>/cfg/config.toml: <ROOT>\n"
+    assert std.bytes.eq(normalized.view_of(), expected)
+
+    let j_a = std.json.Value.parse("{\"b\": [1, 2], \"a\": true}")?
+    let j_b = std.json.Value.parse("{\"a\": true, \"b\": [1, 2]}")?
+    let j_c = std.json.Value.parse("{\"a\": true, \"b\": [2, 1]}")?
+    assert json_equal(j_a, j_b)
+    assert !json_equal(j_a, j_c)
+
+    let t_a = toml.parse_with("version = 1\n[settings]\nhud = false\nlayout = \"columns\"\n", .V1_0)?
+    let t_b = toml.parse_with("[settings]\nlayout = \"columns\"\nhud = false\n\nversion = 1\n", .V1_0)?
+    let t_c = toml.parse_with("version = 1\n[settings]\nlayout = \"columns\"\nhud = false\n", .V1_0)?
+    assert !cli_toml_equal(t_a, t_b)
+    assert cli_toml_equal(t_a, t_c)
+}
+
+test "parity-cli catalog has 196 unique cases and valid allowlist" {
+    let cases = cli_build_cases("version = 1\n", 1_700_000_000_000)
+    assert cases.len() == 196
+    let names = std.BTreeSet.new<str>()
+    for item in cases {
+        assert names.insert(item.name.clone())
+    }
+    for entry in CLI_ALLOWED_NON_EXACT {
+        let (key, reason) = entry
+        assert names.contains(key)
+        assert !std.text.trim(reason).is_empty()
+    }
+}

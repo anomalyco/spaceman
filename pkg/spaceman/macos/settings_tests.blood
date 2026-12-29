@@ -1,0 +1,837 @@
+/// Pure-Blood (Linux-runnable) tests for `SM_WIRE_SETTINGS` encoding and
+/// `SM_EVENT_SETTINGS_ACTION` decoding.
+namespace spaceman.macos
+
+priv fn settings_test_full_snapshot() -> SettingsWindow.Snapshot {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws6 = spaceman.WorkspaceId.six()
+    let ws_m = match try spaceman.WorkspaceId.named('M') {
+        .Ok(id) => id
+        .Err(_) => ws1
+    }
+    let threshold_22 = match try spaceman.Swipe.Threshold.check(22) {
+        .Ok(value) => value
+        .Err(_) => spaceman.Swipe.Threshold.normal()
+    }
+    SettingsWindow.Snapshot {
+        appearance: .Dark
+        reduce_motion: true
+        accessibility: true
+        automatic: true
+        has_builtin_display: true
+        pause_on_builtin_display: true
+        hud_enabled: true
+        per_display_workspaces: true
+        float_new_windows: true
+        trackpad_swipe: true
+        trackpad_swipe_suppress_scroll: true
+        shortcuts_defaults: true
+        has_custom_shortcuts: true
+        previous_shortcuts_running: true
+        option_click_keep_visible: true
+        has_custom_workspace_order: true
+        preview_overlay: .None
+        version: "0.3.11"
+        config_path: "/Users/alice/Library/Application Support/Spaceman/config.toml"
+        config_display_path: "~/Library/Application Support/Spaceman/config.toml"
+        journal_display_path: "~/Library/Application Support/Spaceman/journal.jsonl"
+        permission_list_name: "Accessibility"
+        banner: .Some(SettingsWindow.Banner { kind: .Ui, message: "Could not save rule" })
+        login_status: .Failed { message: "not bundled" }
+        hud_style: .Layouts
+        hud_position: .Top
+        menu_bar_icon: .Compact
+        mouse_follows_focus: .Window
+        layout_mode: .Columns
+        swipe_fingers: .Four
+        swipe_threshold: threshold_22
+        update_status: .SourceBuild
+        update_channel: .Some(.Beta)
+        update_detail: .None
+        spacing: spaceman.Spacing {
+            inner: 8
+            top: 6
+            bottom: 10
+            left: 12
+            right: 14
+            single_window_max_width: 1680
+            single_window_max_height: 1050
+        }
+        rules_revision: 0x0102_0304_0506_0708u64
+        shortcut_modifier: "ctrl+alt"
+        running_modifier: .Some("alt")
+        secure_input_label: .Some("1Password")
+        secure_input_pauses: true
+        recorder_state: .Refused
+        recorder_seq: 7u32
+        recorder_command: .Some("balance")
+        recorder_message: .Some("Used by Focus left")
+        active_workspaces: [ws1, ws6]
+        displays: [
+            SettingsWindow.Display {
+                selector: "main"
+                label: "Main"
+                title: "Main display"
+                caption: "Studio Display · Default for 1\u{2013}5"
+                is_builtin: false
+                connected: true
+                width: 2560
+                height: 1440
+            },
+            SettingsWindow.Display {
+                selector: "secondary"
+                label: "Secondary"
+                title: "Secondary display"
+                caption: "Default for 6\u{2013}10"
+                is_builtin: true
+                connected: true
+                width: 1728
+                height: 1117
+            },
+        ]
+        workspaces: [
+            SettingsWindow.Workspace {
+                workspace: ws1
+                label: "1"
+                is_named: false
+                is_active: true
+                assigned_selector: "main"
+                default_selector: "main"
+                assigned_connected: true
+                switch_hint: .Some("⌥1")
+                launches: ["com.apple.Safari", "com.apple.Terminal"]
+            },
+            SettingsWindow.Workspace {
+                workspace: ws_m
+                label: "M"
+                is_named: true
+                is_active: false
+                assigned_selector: "secondary"
+                default_selector: "main"
+                assigned_connected: true
+                switch_hint: .Some("⌥M")
+                launches: ["com.apple.MobileSMS"]
+            },
+        ]
+        rules: [
+            SettingsWindow.Rule {
+                index: 0u32
+                bundle_id: .Some("com.apple.Safari")
+                exact_title: .None
+                title_contains: .Some("Work")
+                action: .Route { workspace: ws1 }
+                every_window: true
+            },
+            SettingsWindow.Rule {
+                index: 1u32
+                bundle_id: .Some("com.apple.Preview")
+                action: .Float
+            },
+            SettingsWindow.Rule {
+                index: 2u32
+                bundle_id: .Some("com.apple.calculator")
+                action: .Pin
+            },
+        ]
+        default_floats: [
+            SettingsWindow.DefaultFloat { bundle_id: "com.apple.Stickies", state: .Tile },
+            SettingsWindow.DefaultFloat { bundle_id: "com.apple.calculator", state: .Pin },
+        ]
+        shortcuts: [
+            SettingsWindow.ShortcutRow {
+                section: .SwitchAndMove
+                recordable: false
+                is_custom: false
+                is_paused_secure: false
+                command: ""
+                title: "Switch workspace"
+                subtitle: .Some("1 to 10")
+                keycaps: ["⌥", "1-0"]
+            },
+            SettingsWindow.ShortcutRow {
+                section: .TilingAndWindows
+                recordable: true
+                is_custom: true
+                is_paused_secure: true
+                command: "balance"
+                title: "Balance tiles"
+                subtitle: .None
+                keycaps: ["⌥", "⇧", "B"]
+            },
+        ]
+        labs: [
+            SettingsWindow.Lab {
+                key: "window_overlay"
+                slug: "window-overlay"
+                group: "Window tools"
+                title: "Window overlay"
+                subtitle: "Hold ⌥⇧ over a window"
+                enabled: true
+                supported: true
+            },
+        ]
+        activity: .Some(SettingsWindow.Activity {
+            read_error: .None
+            total_events: 42u64
+            starts: 2u64
+            restores: 3u64
+            restore_failures: 0u64
+            recalled: 5u64
+            wrong_placements: 1u64
+            anomaly_count: 2u64
+            open_anomalies: 0u64
+            top_anomaly_label: .Some("Misplaced")
+            top_anomaly_count: 2u64
+            last_snapshot_age: .Some("12m ago")
+            preview_rss_bytes: .Some(75_497_472u64)
+            preview_fd_count: .Some(24u32)
+            recent: [
+                SettingsWindow.ActivityEntry {
+                    tone: .Ok
+                    title: "Restored 4 parked windows"
+                    detail: "Paused automatic tiling"
+                    age: "5m ago"
+                },
+                SettingsWindow.ActivityEntry {
+                    tone: .Warning
+                    title: "Hand-moved Safari from 1 to 3"
+                    detail: "Originally opened on the active workspace"
+                    age: "18m ago"
+                },
+            ]
+        })
+    }
+}
+
+priv fn settings_test_action_bytes(cmd: u8) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(64u64)
+    wire_write_u8(mut out, cmd)
+    out
+}
+
+test "settings_pane_deep_link_and_wire_round_trip" {
+    let pairs: [(spaceman.DeepLink.Pane, u8); 7] = [
+        (.General, 0u8),
+        (.Layout, 1u8),
+        (.Workspaces, 2u8),
+        (.Rules, 3u8),
+        (.Shortcuts, 4u8),
+        (.Activity, 5u8),
+        (.Labs, 6u8),
+    ]
+    for pair in pairs {
+        assert settings_pane_to_wire(pair.0) == pair.1
+        assert settings_pane_from_wire(pair.1) == .Some(pair.0)
+    }
+    assert settings_pane_from_wire(7u8).is_none()
+    assert settings_pane_from_wire(255u8).is_none()
+}
+
+test "settings_encode_close_ends_immediately_after_op" {
+    let bytes = settings_encode(.Close)
+    assert bytes.len() == 9u64
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_SETTINGS)?
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_OP_CLOSE
+    wire_expect_end(bytes, cursor)?
+}
+
+test "settings_encode_open_with_activity_matches_wire_layout" {
+    let snapshot = settings_test_full_snapshot()
+    let bytes = settings_encode(.Open {
+        pane: .Some(.Labs)
+        highlight: .Some("window-overlay")
+        snapshot
+    })
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_SETTINGS)?
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_OP_OPEN
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_PANE_LABS
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_APPEARANCE_DARK
+    assert wire_read_u8(bytes, mut cursor)? == 0xFFu8
+    assert wire_read_u8(bytes, mut cursor)? == 0xFFu8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_PREVIEW_NONE
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("window-overlay")
+    assert wire_read_str(bytes, mut cursor)? == "0.3.11"
+    assert wire_read_str(bytes, mut cursor)? == "/Users/alice/Library/Application Support/Spaceman/config.toml"
+    assert wire_read_str(bytes, mut cursor)? == "~/Library/Application Support/Spaceman/config.toml"
+    assert wire_read_str(bytes, mut cursor)? == "~/Library/Application Support/Spaceman/journal.jsonl"
+    assert wire_read_str(bytes, mut cursor)? == "Accessibility"
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_ERR_UI
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("Could not save rule")
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_LOGIN_FAILED
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("not bundled")
+    assert wire_read_u8(bytes, mut cursor)? == SM_HUD_STYLE_LAYOUTS
+    assert wire_read_u8(bytes, mut cursor)? == SM_HUD_POS_TOP
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_MENU_COMPACT
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_MFF_WINDOW
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_LAYOUT_COLUMNS
+    assert wire_read_u8(bytes, mut cursor)? == 4u8
+    assert wire_read_u8(bytes, mut cursor)? == 22u8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_UPDATE_SOURCE_BUILD
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_BETA
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_i32(bytes, mut cursor)? == 8
+    assert wire_read_i32(bytes, mut cursor)? == 6
+    assert wire_read_i32(bytes, mut cursor)? == 10
+    assert wire_read_i32(bytes, mut cursor)? == 12
+    assert wire_read_i32(bytes, mut cursor)? == 14
+    assert wire_read_i32(bytes, mut cursor)? == 1680
+    assert wire_read_i32(bytes, mut cursor)? == 1050
+    assert wire_read_u64(bytes, mut cursor)? == 0x0102_0304_0506_0708u64
+    assert wire_read_str(bytes, mut cursor)? == "ctrl+alt"
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("alt")
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("1Password")
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_RECORDER_REFUSED
+    assert wire_read_u32(bytes, mut cursor)? == 7u32
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("balance")
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("Used by Focus left")
+
+    // Active workspaces
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 6u8
+
+    // Displays
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    for _ in 0..2 {
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+    }
+
+    // Workspaces
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    for _ in 0..2 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let launches = wire_read_u16(bytes, mut cursor)?.to_u64()
+        for _ in 0..launches {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+    }
+
+    // Rules
+    assert wire_read_u16(bytes, mut cursor)? == 3u16
+    for _ in 0..3 {
+        let _ = wire_read_u32(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+    }
+
+    // Default floats
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    for _ in 0..2 {
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+
+    // Shortcuts
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    for _ in 0..2 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
+        let caps = wire_read_u8(bytes, mut cursor)?.to_u64()
+        for _ in 0..caps {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+    }
+
+    // Labs
+    assert wire_read_u16(bytes, mut cursor)? == 1u16
+    let _ = wire_read_str(bytes, mut cursor)?
+    let _ = wire_read_str(bytes, mut cursor)?
+    let _ = wire_read_str(bytes, mut cursor)?
+    let _ = wire_read_str(bytes, mut cursor)?
+    let _ = wire_read_str(bytes, mut cursor)?
+    assert wire_read_bool(bytes, mut cursor)?
+    assert wire_read_bool(bytes, mut cursor)?
+
+    // Activity
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_u64(bytes, mut cursor)? == 42u64
+    assert wire_read_u64(bytes, mut cursor)? == 2u64
+    assert wire_read_u64(bytes, mut cursor)? == 3u64
+    assert wire_read_u64(bytes, mut cursor)? == 0u64
+    assert wire_read_u64(bytes, mut cursor)? == 5u64
+    assert wire_read_u64(bytes, mut cursor)? == 1u64
+    assert wire_read_u64(bytes, mut cursor)? == 2u64
+    assert wire_read_u64(bytes, mut cursor)? == 0u64
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("Misplaced")
+    assert wire_read_u64(bytes, mut cursor)? == 2u64
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("12m ago")
+    assert wire_read_u64(bytes, mut cursor)? == 75_497_472u64
+    assert wire_read_u32(bytes, mut cursor)? == 24u32
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    for _ in 0..2 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+    wire_expect_end(bytes, cursor)?
+}
+
+test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner" {
+    let snapshot = SettingsWindow.Snapshot {
+        hud_enabled: false
+        trackpad_swipe: false
+        trackpad_swipe_suppress_scroll: false
+        shortcuts_defaults: false
+        option_click_keep_visible: false
+        banner: .None
+        swipe_threshold: spaceman.Swipe.Threshold.max()
+        activity: .None
+    }
+    let bytes = settings_encode(.Update { snapshot })
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_SETTINGS)?
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_OP_UPDATE
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_PANE_KEEP
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_APPEARANCE_SYSTEM
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_PREVIEW_NONE
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    for _ in 0..5 {
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_ERR_NONE
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    for _ in 0..6 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+    // Swipe.Threshold.max() encodes as 40.
+    assert wire_read_u8(bytes, mut cursor)? == 40u8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_UPDATE_UNAVAILABLE
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_NONE
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    for _ in 0..7 {
+        assert wire_read_i32(bytes, mut cursor)? == 0
+    }
+    assert wire_read_u64(bytes, mut cursor)? == 0u64
+    assert wire_read_str(bytes, mut cursor)? == "alt"
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_RECORDER_IDLE
+    assert wire_read_u32(bytes, mut cursor)? == 0u32
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    for _ in 0..7 {
+        assert wire_read_u16(bytes, mut cursor)? == 0u16
+    }
+    wire_expect_end(bytes, cursor)?
+}
+
+test "settings_decode_action_accepts_all_38_commands" {
+    // 1, 3, 4, 5, 6, 12, 13, 14, 25, 32, 33, 34, 35, 36, 37, 38 (empty payload)
+    assert settings_decode_action([1u8])? == .Closed
+    assert settings_decode_action([3u8])? == .ToggleAutomatic
+    assert settings_decode_action([4u8])? == .OpenAccessibility
+    assert settings_decode_action([5u8])? == .ToggleLaunchAtLogin
+    assert settings_decode_action([6u8])? == .OpenLoginItems
+    assert settings_decode_action([12u8])? == .OpenConfig
+    assert settings_decode_action([13u8])? == .RevealConfig
+    assert settings_decode_action([14u8])? == .Quit
+    assert settings_decode_action([25u8])? == .ResetShortcuts
+    assert settings_decode_action([32u8])? == .SaveSnapshot
+    assert settings_decode_action([33u8])? == .RevealJournal
+    assert settings_decode_action([34u8])? == .RefreshActivity
+    assert settings_decode_action([35u8])? == .DismissError
+    assert settings_decode_action([36u8])? == .CheckForUpdates
+    assert settings_decode_action([37u8])? == .InstallUpdate
+    assert settings_decode_action([38u8])? == .DownloadUpdate
+
+    // 2, 7, 8, 9, 10, 11, 15, 17, 29, 30 (single-byte args)
+    assert settings_decode_action([2u8, 4u8])? == .SelectPane { pane: .Shortcuts }
+    assert settings_decode_action([7u8, 1u8])? == .SetPauseOnBuiltin { state: .On }
+    assert settings_decode_action([8u8, 2u8])? == .SetHudMode { mode: .Layouts }
+    assert settings_decode_action([9u8, 1u8])? == .SetHudPosition { position: .Top }
+    assert settings_decode_action([10u8, 2u8])? == .SetMenuBarIcon { icon: .Off }
+    assert settings_decode_action([11u8, 1u8])? == .SetMouseFollowsFocus { mode: .Display }
+    assert settings_decode_action([15u8, 1u8])? == .SetLayout { mode: .Columns }
+    assert settings_decode_action([17u8, 0u8])? == .SetPerDisplayWorkspaces { state: .Off }
+    assert settings_decode_action([29u8, 2u8])? == .SetSwipeMode { mode: .Four }
+    assert settings_decode_action([30u8, 15u8])? == .SetSwipeThreshold {
+        threshold: spaceman.Swipe.Threshold.normal()
+    }
+
+    // 16 SET_SPACING
+    let p16 = settings_test_action_bytes(16u8)
+    wire_write_i32(mut p16, 8)
+    wire_write_i32(mut p16, 1)
+    wire_write_i32(mut p16, 2)
+    wire_write_i32(mut p16, 3)
+    wire_write_i32(mut p16, 4)
+    wire_write_i32(mut p16, 1680)
+    wire_write_i32(mut p16, 0)
+    assert settings_decode_action(p16)? == .SetSpacing {
+        spacing: spaceman.Spacing {
+            inner: 8
+            top: 1
+            bottom: 2
+            left: 3
+            right: 4
+            single_window_max_width: 1680
+            single_window_max_height: 0
+        }
+    }
+
+    // 18 SET_WORKSPACE_MONITOR
+    let p18 = settings_test_action_bytes(18u8)
+    wire_write_u8(mut p18, 2u8)
+    wire_write_str(mut p18, "secondary")
+    assert settings_decode_action(p18)? == .SetWorkspaceMonitor {
+        workspace: spaceman.WorkspaceId.two()
+        selector: "secondary"
+    }
+
+    // 19 TOGGLE_WS_LAUNCH (Some and None)
+    let p19 = settings_test_action_bytes(19u8)
+    wire_write_u8(mut p19, 1u8)
+    wire_write_optional_str(mut p19, .Some("com.apple.Safari"))
+    assert settings_decode_action(p19)? == .ToggleWorkspaceLaunch {
+        workspace: spaceman.WorkspaceId.one()
+        bundle_id: .Some("com.apple.Safari")
+    }
+    assert settings_decode_action([19u8, 1u8, 0u8])? == .ToggleWorkspaceLaunch {
+        workspace: spaceman.WorkspaceId.one()
+        bundle_id: .None
+    }
+
+    // 20 ADD_RULE
+    let p20 = settings_test_action_bytes(20u8)
+    wire_write_str(mut p20, "com.apple.Safari")
+    wire_write_optional_str(mut p20, .Some("Work"))
+    wire_write_u8(mut p20, SM_SETTINGS_RULE_ROUTE)
+    wire_write_u8(mut p20, 3u8)
+    assert settings_decode_action(p20)? == .AddRule {
+        bundle_id: "com.apple.Safari"
+        title_contains: .Some("Work")
+        action: .Route { workspace: spaceman.WorkspaceId.three() }
+    }
+
+    // 21 UPDATE_RULE
+    let p21 = settings_test_action_bytes(21u8)
+    wire_write_u32(mut p21, 4u32)
+    wire_write_u64(mut p21, 99u64)
+    wire_write_optional_str(mut p21, .None)
+    wire_write_u8(mut p21, SM_SETTINGS_RULE_IGNORE)
+    wire_write_u8(mut p21, 0u8)
+    wire_write_u8(mut p21, 1u8)
+    assert settings_decode_action(p21)? == .UpdateRule {
+        index: 4u32
+        revision: 99u64
+        title_filter: .Keep
+        action: .Ignore
+    }
+    let p21_set = settings_test_action_bytes(21u8)
+    wire_write_u32(mut p21_set, 5u32)
+    wire_write_u64(mut p21_set, 100u64)
+    wire_write_optional_str(mut p21_set, .Some("Docs"))
+    wire_write_u8(mut p21_set, SM_SETTINGS_RULE_FLOAT)
+    wire_write_u8(mut p21_set, 0u8)
+    wire_write_u8(mut p21_set, 0u8)
+    assert settings_decode_action(p21_set)? == .UpdateRule {
+        index: 5u32
+        revision: 100u64
+        title_filter: .Set { value: .Some("Docs") }
+        action: .Float
+    }
+
+    // 22 REMOVE_RULE
+    let p22 = settings_test_action_bytes(22u8)
+    wire_write_u32(mut p22, 2u32)
+    wire_write_u64(mut p22, 77u64)
+    assert settings_decode_action(p22)? == .RemoveRule { index: 2u32, revision: 77u64 }
+
+    // 23 SET_DEFAULT_FLOAT
+    let p23 = settings_test_action_bytes(23u8)
+    wire_write_str(mut p23, "com.apple.Stickies")
+    wire_write_u8(mut p23, SM_SETTINGS_DEFAULT_TILE)
+    assert settings_decode_action(p23)? == .SetDefaultFloat {
+        bundle_id: "com.apple.Stickies"
+        mode: .Tile
+    }
+
+    // 24 SET_SHORTCUT_MODIFIER
+    let p24 = settings_test_action_bytes(24u8)
+    wire_write_str(mut p24, "ctrl+alt")
+    assert settings_decode_action(p24)? == .SetShortcutModifier { modifier: "ctrl+alt" }
+
+    // 26 SET_RECORDING
+    let p26 = settings_test_action_bytes(26u8)
+    wire_write_u8(mut p26, 1u8)
+    wire_write_str(mut p26, "balance")
+    assert settings_decode_action(p26)? == .SetRecording { state: .On, command: "balance" }
+
+    // 27 RECORD_SHORTCUT
+    let p27 = settings_test_action_bytes(27u8)
+    wire_write_str(mut p27, "balance")
+    wire_write_u16(mut p27, 11u16)
+    wire_write_u8(mut p27, SM_SETTINGS_MOD_OPTION | SM_SETTINGS_MOD_SHIFT)
+    wire_write_str(mut p27, "b")
+    assert settings_decode_action(p27)? == .RecordShortcut {
+        command: "balance"
+        key_code: 11u16
+        modifiers: spaceman.Modifiers {
+            control: false
+            option: true
+            shift: true
+            command: false
+        }
+        characters: "b"
+    }
+
+    // 28 UNBIND_SHORTCUT
+    let p28 = settings_test_action_bytes(28u8)
+    wire_write_str(mut p28, "balance")
+    assert settings_decode_action(p28)? == .UnbindShortcut { command: "balance" }
+
+    // 31 SET_LAB
+    let p31 = settings_test_action_bytes(31u8)
+    wire_write_str(mut p31, "scratchpad")
+    wire_write_u8(mut p31, 1u8)
+    assert settings_decode_action(p31)? == .SetLab { key: "scratchpad", state: .On }
+
+    // Framed event ring integration
+    let framed = Vec.with_capacity_u8(16u64)
+    wire_write_u16(mut framed, SM_EVENT_SETTINGS_ACTION)
+    wire_write_u16(mut framed, 0u16)
+    wire_write_u32(mut framed, 2u32)
+    wire_write_u8(mut framed, SM_SETTINGS_CMD_SELECT_PANE)
+    wire_write_u8(mut framed, SM_SETTINGS_PANE_ACTIVITY)
+    let batch = events_decode_batch(0u32, 0u32, framed)
+    assert batch.malformed == 0u32
+    assert batch.events.len() == 1u64
+    assert batch.events[0] is .SettingsAction { action: .SelectPane { pane: .Activity } }
+}
+
+test "settings_decode_action_rejects_malformed_and_out_of_range" {
+    assert (try settings_decode_action([])).is_err()
+    assert (try settings_decode_action([0u8])).is_err()
+    assert (try settings_decode_action([39u8])).is_err()
+    // Trailing byte on empty command
+    assert (try settings_decode_action([1u8, 0u8])).is_err()
+    assert (try settings_decode_action([36u8, 0u8])).is_err()
+    assert (try settings_decode_action([37u8, 0u8])).is_err()
+    assert (try settings_decode_action([38u8, 0u8])).is_err()
+    // Truncated
+    assert (try settings_decode_action([2u8])).is_err()
+    assert (try settings_decode_action([16u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try settings_decode_action([22u8, 1u8, 0u8, 0u8, 0u8])).is_err()
+    // Out-of-range enums / booleans
+    assert (try settings_decode_action([2u8, 7u8])).is_err()
+    assert (try settings_decode_action([2u8, 255u8])).is_err()
+    assert (try settings_decode_action([7u8, 2u8])).is_err()
+    assert (try settings_decode_action([8u8, 3u8])).is_err()
+    assert (try settings_decode_action([9u8, 2u8])).is_err()
+    assert (try settings_decode_action([10u8, 3u8])).is_err()
+    assert (try settings_decode_action([11u8, 3u8])).is_err()
+    assert (try settings_decode_action([15u8, 2u8])).is_err()
+    assert (try settings_decode_action([17u8, 2u8])).is_err()
+    assert (try settings_decode_action([29u8, 3u8])).is_err()
+    assert (try settings_decode_action([30u8, 2u8])).is_err()
+    assert (try settings_decode_action([30u8, 41u8])).is_err()
+    // Invalid workspace key on TOGGLE_WS_LAUNCH
+    assert (try settings_decode_action([19u8, 0u8, 0u8])).is_err()
+    assert (try settings_decode_action([19u8, 200u8, 0u8])).is_err()
+
+    // Non-zero ws_raw on non-route rule action
+    let bad_rule = settings_test_action_bytes(20u8)
+    wire_write_str(mut bad_rule, "com.apple.Preview")
+    wire_write_optional_str(mut bad_rule, .None)
+    wire_write_u8(mut bad_rule, SM_SETTINGS_RULE_FLOAT)
+    wire_write_u8(mut bad_rule, 1u8)
+    assert (try settings_decode_action(bad_rule)).is_err()
+
+    // Invalid default-float mode (3 = Other is display-only)
+    let bad_float = settings_test_action_bytes(23u8)
+    wire_write_str(mut bad_float, "com.apple.Stickies")
+    wire_write_u8(mut bad_float, 3u8)
+    assert (try settings_decode_action(bad_float)).is_err()
+
+    // Invalid modifier bitmask
+    let bad_mod = settings_test_action_bytes(27u8)
+    wire_write_str(mut bad_mod, "balance")
+    wire_write_u16(mut bad_mod, 11u16)
+    wire_write_u8(mut bad_mod, 0x10u8)
+    wire_write_str(mut bad_mod, "b")
+    assert (try settings_decode_action(bad_mod)).is_err()
+}
+
+test "settings_encode_optional_preview_fields_and_overlays" {
+    let snapshot = SettingsWindow.Snapshot {
+        preview_overlay: .Some(.Filter)
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        activity: .Some(SettingsWindow.Activity {
+            preview_rss_bytes: .None
+            preview_fd_count: .None
+        })
+    }
+    let bytes = settings_encode(.Update { snapshot })
+    assert bytes[13u64] == SM_SETTINGS_PREVIEW_FILTER
+    // Last 14 bytes of an empty-recent Activity block are rss (u64=0), fd (u32=0), count (u16=0).
+    let tail_start = bytes.len() - 14u64
+    let cursor = WireCursor { at: tail_start }
+    assert wire_read_u64(bytes, mut cursor)? == 0u64
+    assert wire_read_u32(bytes, mut cursor)? == 0u32
+    assert wire_read_u16(bytes, mut cursor)? == 0u16
+    wire_expect_end(bytes, cursor)?
+
+    assert SettingsWindow.PreviewOverlay.Search.to_wire() == SM_SETTINGS_PREVIEW_SEARCH
+    assert SettingsWindow.PreviewOverlay.Recording.to_wire() == SM_SETTINGS_PREVIEW_RECORDING
+}
+
+@derive(Eq, Show)
+priv struct SettingsTestUpdateFields {
+    priv status: u8
+    priv channel: u8
+    priv version: Option<str>
+    priv detail: Option<str>
+}
+
+priv fn settings_test_read_update_fields(
+    bytes: [u8],
+) -> SettingsTestUpdateFields fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_SETTINGS)?
+    for _ in 0..6 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+    let _ = wire_read_optional_str(bytes, mut cursor)?
+    for _ in 0..5 {
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let _ = wire_read_optional_str(bytes, mut cursor)?
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let _ = wire_read_optional_str(bytes, mut cursor)?
+    for _ in 0..7 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+    let status = wire_read_u8(bytes, mut cursor)?
+    let channel = wire_read_u8(bytes, mut cursor)?
+    let version = wire_read_optional_str(bytes, mut cursor)?
+    let detail = wire_read_optional_str(bytes, mut cursor)?
+    SettingsTestUpdateFields { status, channel, version, detail }
+}
+
+priv fn settings_test_expect_update(
+    bytes: [u8],
+    status: u8,
+    channel: u8,
+    version: Option<str>,
+    detail: Option<str>,
+) fails { Error } {
+    let actual = settings_test_read_update_fields(bytes)?
+    assert actual.status == status
+    assert actual.channel == channel
+    assert actual.version == version
+    assert actual.detail == detail
+}
+
+priv fn settings_test_encode_update(
+    move status: spaceman.runtime.UiUpdateStatus,
+    channel: Option<SettingsWindow.UpdateChannel>,
+    move detail: Option<str>,
+) -> Vec<u8> {
+    let snapshot = SettingsWindow.Snapshot {
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        update_status: status
+        update_channel: channel
+        update_detail: detail
+    }
+    settings_encode(.Update { snapshot })
+}
+
+test "settings_encode_all_update_statuses_channels_and_detail_normalization" {
+    assert SettingsWindow.UpdateChannel.Beta.to_wire() == SM_SETTINGS_CHANNEL_BETA
+    assert SettingsWindow.UpdateChannel.Stable.to_wire() == SM_SETTINGS_CHANNEL_STABLE
+    assert SettingsWindow.UpdateChannel.Dev.to_wire() == SM_SETTINGS_CHANNEL_DEV
+
+    // Detail is normalized to None outside NeedsReopen and Failed.
+    settings_test_expect_update(
+        settings_test_encode_update(.Unavailable, .None, .Some("ignored")),
+        SM_SETTINGS_UPDATE_UNAVAILABLE, SM_SETTINGS_CHANNEL_NONE, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.SourceBuild, .None, .Some("ignored")),
+        SM_SETTINGS_UPDATE_SOURCE_BUILD, SM_SETTINGS_CHANNEL_NONE, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Idle, .Some(.Beta), .Some("ignored")),
+        SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Checking, .Some(.Stable), .Some("ignored")),
+        SM_SETTINGS_UPDATE_CHECKING, SM_SETTINGS_CHANNEL_STABLE, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.UpToDate, .Some(.Dev), .Some("ignored")),
+        SM_SETTINGS_UPDATE_UP_TO_DATE, SM_SETTINGS_CHANNEL_DEV, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Downloading, .Some(.Beta), .Some("ignored")),
+        SM_SETTINGS_UPDATE_DOWNLOADING, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("ignored")),
+        SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .None,
+    )?
+    // Deferred .Switch encodes as UNAVAILABLE with version and detail cleared.
+    settings_test_expect_update(
+        settings_test_encode_update(
+            .Switch { channel: "stable", version: "0.4.0" },
+            .Some(.Beta),
+            .Some("ignored"),
+        ),
+        SM_SETTINGS_UPDATE_UNAVAILABLE, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Download { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("ignored")),
+        SM_SETTINGS_UPDATE_DOWNLOAD, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Installing, .Some(.Beta), .Some("ignored")),
+        SM_SETTINGS_UPDATE_INSTALLING, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.NeedsReopen { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("reopen now")),
+        SM_SETTINGS_UPDATE_NEEDS_REOPEN, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .Some("reopen now"),
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Failed, .Some(.Beta), .Some("swap failed")),
+        SM_SETTINGS_UPDATE_FAILED, SM_SETTINGS_CHANNEL_BETA, .None, .Some("swap failed"),
+    )?
+    settings_test_expect_update(
+        settings_test_encode_update(.Failed, .Some(.Beta), .None),
+        SM_SETTINGS_UPDATE_FAILED, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+    )?
+}

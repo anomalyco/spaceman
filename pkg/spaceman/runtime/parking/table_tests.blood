@@ -1,0 +1,103 @@
+/// Ported frozen-oracle `ParkTable` unit tests from `src/app/parking/table.rs` (all 5 tests).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ParkTableSuite {
+}
+
+priv fn ParkTableSuite.start() -> std.time.Instant {
+    std.time.Instant { ns: 100_000_000_000 }
+}
+
+priv fn ParkTableSuite.frame() -> spaceman.Rect {
+    spaceman.Rect.new(10, 20, 300, 200)
+}
+
+priv fn ParkTableSuite.after_secs(start: std.time.Instant, secs: u64) -> std.time.Instant {
+    spaceman.instant_add(start, spaceman.duration_from_secs(secs))
+}
+
+test "park_table: a settle grace covers park and restore writes only until it expires" {
+    let start = ParkTableSuite.start()
+    let table = park_table_default()
+    let window = test_window(1)
+    let _ = park_table_insert(mut table, window, ParkTableSuite.frame(), .None)
+    assert !park_table_is_settling(table, window, start)
+    park_table_park_applied(mut table, window, start)
+    assert park_table_is_settling(table, window, ParkTableSuite.after_secs(start, 1))
+    let expired = spaceman.instant_add(start, park_settle_grace())
+    assert !park_table_is_settling(table, window, expired)
+    park_table_restore_written(mut table, window, expired)
+    assert park_table_is_settling(table, window, expired)
+}
+
+test "park_table: undone reparks count until the window stays parked or displays change" {
+    let start = ParkTableSuite.start()
+    let table = park_table_default()
+    let window = test_window(1)
+    let _ = park_table_insert(mut table, window, ParkTableSuite.frame(), .None)
+    park_table_repark_applied(mut table, window, start)
+    park_table_repark_applied(mut table, window, start)
+    park_table_stayed_parked(mut table, window, ParkTableSuite.after_secs(start, 1))
+    assert park_table_reparks(table, window) == 2u8
+    park_table_stayed_parked(mut table, window, spaceman.instant_add(start, park_settle_grace()))
+    assert park_table_reparks(table, window) == 0u8
+    park_table_repark_applied(mut table, window, start)
+    assert !park_table_displays_changed(mut table)
+    assert park_table_reparks(table, window) == 0u8
+}
+
+test "park_table: a display change leaves each record due until it is parked again" {
+    let now = ParkTableSuite.start()
+    let frame = ParkTableSuite.frame()
+    let table = park_table_default()
+    let first = test_window(1)
+    let second = test_window(2)
+    let third = test_window(3)
+    let _ = park_table_insert(mut table, first, frame, .None)
+    let _ = park_table_insert(mut table, second, frame, .None)
+    let _ = park_table_displays_changed(mut table)
+    assert park_table_awaits_display(table, first) && park_table_awaits_display(table, second)
+    park_table_park_applied(mut table, first, now)
+    park_table_display_settled(mut table, second)
+    assert park_table_awaiting_display(table).len() == 0
+    let _ = park_table_insert(mut table, third, frame, .None)
+    assert !park_table_awaits_display(table, third)
+}
+
+test "park_table: a summon destination lives and dies with the record" {
+    let now = ParkTableSuite.start()
+    let frame = ParkTableSuite.frame()
+    let table = park_table_default()
+    let window = test_window(1)
+    let centered = spaceman.Rect.new(500, frame.y, frame.width, frame.height)
+    park_table_summon_written(mut table, window, centered, now)
+    assert park_table_summon_destination(table, window) == .None
+    let _ = park_table_insert(mut table, window, frame, .None)
+    park_table_summon_written(mut table, window, centered, now)
+    park_table_restore_written(mut table, window, now)
+    assert park_table_summon_destination(table, window) == .Some(centered)
+    park_table_park_applied(mut table, window, now)
+    assert park_table_summon_destination(table, window) == .None
+    park_table_summon_written(mut table, window, centered, now)
+    let _ = park_table_remove(mut table, window)
+    assert park_table_summon_destination(table, window) == .None
+}
+
+test "park_table: a second heal within the window exempts and a late one does not" {
+    let start = ParkTableSuite.start()
+    let table = park_table_default()
+    let window = test_window(1)
+    let late = test_window(2)
+    assert !park_table_note_heal(mut table, window, start)
+    assert park_table_note_heal(mut table, window, ParkTableSuite.after_secs(start, 10))
+    assert park_table_is_exempt(table, window)
+    assert !park_table_note_heal(mut table, late, start)
+    assert !park_table_note_heal(
+        mut table,
+        late,
+        ParkTableSuite.after_secs(start, PARKING_EXEMPT_WINDOW_SECS),
+    )
+    park_table_forget_heals(mut table, window)
+    assert park_table_is_exempt(table, window)
+}

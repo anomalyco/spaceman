@@ -1,0 +1,64 @@
+/// Immutable snapshots of observed applications and windows.
+///
+/// Privacy invariant: `ObservedWindow.title` and `ObservedWindow.document` are kept in memory
+/// only for local rule matching and mode-0600 `window-memory.json`. They never appear in
+/// `std.Show` output or JSON serialization.
+namespace spaceman
+
+@derive(Eq, Show)
+pub struct ObservedApplication {
+    pub id: AppInstanceId
+    pub bundle_id: str
+}
+
+/// One observed window. `Show` and JSON intentionally omit `title` and `document`.
+@derive(Eq)
+pub struct ObservedWindow {
+    pub id: PhysicalWindowId
+    pub frame: Rect
+    pub resizable: bool = true
+    pub title: Option<str> = .None
+    pub document: Option<str> = .None
+}
+
+impl std.Show for ObservedWindow {
+    fn show(window: ObservedWindow, mut out: str) {
+        out.push("ObservedWindow { id: ")
+        std.Show.show(window.id, mut out)
+        out.push(", frame: ")
+        std.Show.show(window.frame, mut out)
+        out.push(", resizable: ")
+        std.Show.show(window.resizable, mut out)
+        out.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub enum AppObservation {
+    Complete {
+        app: ObservedApplication
+        focused: Option<PhysicalWindowId>
+        windows: Vec<ObservedWindow>
+    }
+    Unavailable {
+        app: AppInstanceId
+        error: str
+    }
+    Terminated {
+        app: AppInstanceId
+    }
+}
+
+pub fn AppObservation.app_id(observation: AppObservation) -> AppInstanceId {
+    match observation {
+        .Complete { app, .. } => app.id
+        .Unavailable { app, .. } | .Terminated(app) => app
+    }
+}
+
+@derive(Eq, Show)
+pub struct NativeObservation {
+    pub cycle: u64
+    pub mouse_down: bool = false
+    pub applications: Vec<AppObservation> = []
+}

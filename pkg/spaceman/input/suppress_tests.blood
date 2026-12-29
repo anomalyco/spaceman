@@ -1,0 +1,480 @@
+namespace spaceman
+
+priv fn sample_suppress_fingers(x: f64, y: f64, count: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for finger in 0..count {
+        out.push((x + finger.to_f64() * 0.05, y))
+    }
+    out
+}
+
+priv fn sample_suppress_continuous(phase: ScrollPhase, delta_x: f64, delta_y: f64) -> ScrollEvent {
+    ScrollEvent {
+        is_continuous: true
+        phase
+        momentum: .None
+        delta_x
+        delta_y
+    }
+}
+
+priv fn sample_suppress_momentum(phase: MomentumPhase, delta_x: f64, delta_y: f64) -> ScrollEvent {
+    ScrollEvent {
+        is_continuous: true
+        phase: .None
+        momentum: phase
+        delta_x
+        delta_y
+    }
+}
+
+priv fn sample_suppress_step_touch(
+    mut tracker: Swipe.Tracker,
+    mut suppressor: ScrollSuppressor,
+    at: f64,
+    touches: [(f64, f64)],
+) -> Option<(Swipe, Fingers)> {
+    let swipe = tracker.frame(at, touches)
+    let fire: SwipeFire = match swipe {
+        .Some((_, count)) if count == suppressor.fingers() => .Fired
+        _ => .None
+    }
+    suppressor.on_frame(at, touches, fire)
+    swipe
+}
+
+priv fn sample_suppress_feed_raw(
+    mut filter: TouchFilter,
+    mut tracker: Swipe.Tracker,
+    mut suppressor: ScrollSuppressor,
+    at: f64,
+    report: TouchReport,
+) {
+    let id_count = std.num.min(report.identity_count, MAX_TOUCH_CONTACTS)
+    let freshness = filter.freshness(report.identities[0..id_count])
+    suppressor.note_raw_report(report, freshness)
+    let .Some(accepted) = filter.report(at, report) else {
+        tracker.hold(at)
+        suppressor.hold(at)
+        return
+    }
+    if accepted.restart {
+        let empty: Vec<(f64, f64)> = []
+        let _ = sample_suppress_step_touch(mut tracker, mut suppressor, at, empty)
+    }
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, at, accepted.touches[0..accepted.len()])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn suppress_frame_no_alloc(
+    mut suppressor: ScrollSuppressor,
+    at: f64,
+    touches: [(f64, f64)],
+    fire: SwipeFire,
+) {
+    suppressor.on_frame(at, touches, fire)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn suppress_scroll_no_alloc(
+    mut suppressor: ScrollSuppressor,
+    at: f64,
+    event: ScrollEvent,
+) -> bool {
+    suppressor.should_suppress_scroll(at, event)
+}
+
+test "ordinary two finger scroll and discrete mouse wheel pass through untouched" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+    assert !suppressor.is_armed()
+
+    let deltas: [(f64, f64); 3] = [(0.0, 12.0), (-18.0, 0.0), (-14.0, 10.0)]
+    for step in 0..deltas.len() {
+        let (dx, dy) = deltas[step]
+        let at = step.to_f64() * 0.1
+        let _ = sample_suppress_step_touch(mut tracker, mut suppressor, at, sample_suppress_fingers(0.4, 0.5, 2))
+        assert !suppressor.is_armed()
+        assert !suppressor.should_suppress_scroll(at + 0.005, sample_suppress_continuous(.Began, dx, dy))
+        let _ = sample_suppress_step_touch(mut tracker, mut suppressor, at + 0.01, sample_suppress_fingers(0.45, 0.52, 2))
+        assert !suppressor.should_suppress_scroll(at + 0.015, sample_suppress_continuous(.Changed, dx, dy))
+        let _ = sample_suppress_step_touch(mut tracker, mut suppressor, at + 0.02, empty)
+        assert !suppressor.should_suppress_scroll(at + 0.025, sample_suppress_momentum(.Begin, dx, dy))
+        assert !suppressor.should_suppress_scroll(at + 0.04, sample_suppress_momentum(.End, 0.0, 0.0))
+    }
+
+    // Discrete mouse wheel passes through even while a three-finger swipe is active.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.0, sample_suppress_fingers(0.6, 0.5, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.02, sample_suppress_fingers(0.4, 0.5, 3))
+    assert suppressor.is_armed()
+    let wheel = ScrollEvent {
+        is_continuous: false
+        phase: .None
+        momentum: .None
+        delta_x: 0.0
+        delta_y: -3.0
+    }
+    assert !suppressor.should_suppress_scroll(1.025, wheel)
+}
+
+test "horizontal three finger swipe suppresses may begin scroll peel off and momentum" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    // Landing at rest suppresses MayBegin (never leaving an unclosed MayBegin in AppKit)
+    // and catches horizontal Began even pre-1%.
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.60, 0.50, 3)).is_none()
+    assert suppressor.should_suppress_scroll(0.002, sample_suppress_continuous(.MayBegin, 0.0, 0.0))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.008, sample_suppress_fingers(0.594, 0.50, 3)).is_none()
+    assert suppressor.should_suppress_scroll(0.009, sample_suppress_continuous(.Began, -6.0, 0.5))
+
+    // Pre-threshold horizontal travel (4% < 15%) suppresses Changed frames, including minor y arc.
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.02, sample_suppress_fingers(0.56, 0.505, 3)).is_none()
+    assert suppressor.should_suppress_scroll(0.025, sample_suppress_continuous(.Changed, -12.0, 8.0))
+
+    // Crossing 15% fires the workspace swipe and latches suppression for the rest of the touch.
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.05, sample_suppress_fingers(0.42, 0.51, 3)) == .Some((.Left, .Three))
+    assert suppressor.should_suppress_scroll(0.055, sample_suppress_continuous(.Changed, -4.0, 6.0))
+
+    // Brief finger peel-off at release (3 -> 2 -> 0) keeps suppression intact into momentum.
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.07, sample_suppress_fingers(0.40, 0.51, 2)).is_none()
+    assert suppressor.should_suppress_scroll(0.072, sample_suppress_continuous(.Changed, -2.0, 1.0))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.08, empty).is_none()
+
+    // Trailing Ended, post-lift Changed tail, and inertial momentum are all suppressed.
+    assert suppressor.should_suppress_scroll(0.082, sample_suppress_continuous(.Ended, 0.0, 0.0))
+    assert suppressor.should_suppress_scroll(0.09, sample_suppress_continuous(.Changed, -1.0, 0.0))
+    assert suppressor.should_suppress_scroll(0.10, sample_suppress_momentum(.Begin, -18.0, 1.0))
+    assert suppressor.should_suppress_scroll(0.25, sample_suppress_momentum(.Continue, -8.0, 0.5))
+    assert suppressor.should_suppress_scroll(0.40, sample_suppress_momentum(.End, 0.0, 0.0))
+
+    // MomentumPhase.End immediately disarms the gate.
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.42, sample_suppress_continuous(.Began, 0.0, 10.0))
+}
+
+test "four finger mode suppresses only four finger swipes and ignores three finger gestures" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Four)
+    let empty: Vec<(f64, f64)> = []
+
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 3)).is_none()
+    assert !suppressor.is_armed()
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.03, sample_suppress_fingers(0.4, 0.5, 3)) == .Some((.Left, .Three))
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.035, sample_suppress_continuous(.Changed, -20.0, 0.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.05, empty)
+
+    // Staggered 3 -> 4 landing followed by a four-finger horizontal swipe suppresses cleanly.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.20, sample_suppress_fingers(0.2, 0.5, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.21, sample_suppress_fingers(0.2, 0.5, 4))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.23, sample_suppress_fingers(0.24, 0.5, 4))
+    assert suppressor.should_suppress_scroll(0.235, sample_suppress_continuous(.Began, 15.0, 1.0))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.26, sample_suppress_fingers(0.40, 0.5, 4)) == .Some((.Right, .Four))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.28, empty)
+    assert suppressor.should_suppress_scroll(0.30, sample_suppress_momentum(.Begin, 12.0, 0.0))
+    assert suppressor.should_suppress_scroll(0.45, sample_suppress_momentum(.End, 0.0, 0.0))
+    assert !suppressor.is_armed()
+}
+
+test "four fingers and four to three drop never suppress in three finger mode" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 4))
+    assert !suppressor.is_armed()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.02, sample_suppress_fingers(0.55, 0.5, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.05, sample_suppress_fingers(0.35, 0.5, 3))
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.055, sample_suppress_continuous(.Changed, -20.0, 0.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.08, empty)
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.20, sample_suppress_fingers(0.6, 0.5, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.22, sample_suppress_fingers(0.55, 0.5, 5))
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.23, sample_suppress_continuous(.Changed, -20.0, 0.0))
+}
+
+test "vertical gestures and unfired nudges do not suppress scroll or post lift momentum" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.5, 0.3, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.02, sample_suppress_fingers(0.505, 0.42, 3))
+    assert !suppressor.should_suppress_scroll(0.022, sample_suppress_continuous(.MayBegin, 0.0, 0.0))
+    assert !suppressor.should_suppress_scroll(0.025, sample_suppress_continuous(.Began, 2.0, 24.0))
+    assert !suppressor.should_suppress_scroll(0.04, sample_suppress_continuous(.Changed, 5.0, 1.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.06, empty)
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.07, sample_suppress_momentum(.Begin, 1.0, 16.0))
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.20, sample_suppress_fingers(0.50, 0.50, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.22, sample_suppress_fingers(0.47, 0.50, 3))
+    assert suppressor.should_suppress_scroll(0.225, sample_suppress_continuous(.Began, -8.0, 0.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.25, empty)
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.26, sample_suppress_momentum(.Begin, -6.0, 0.0))
+}
+
+test "fresh two finger scroll immediately interrupts post swipe momentum" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.04, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.06, empty)
+    assert suppressor.should_suppress_scroll(0.08, sample_suppress_momentum(.Begin, -15.0, 0.0))
+    assert !suppressor.should_suppress_scroll(0.12, sample_suppress_continuous(.Began, 0.0, 14.0))
+    assert !suppressor.is_armed()
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.30, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.34, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.36, empty)
+    assert suppressor.is_armed()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.40, sample_suppress_fingers(0.5, 0.5, 2))
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.405, sample_suppress_continuous(.Changed, 0.0, 12.0))
+}
+
+test "missed lift and partial hold never trap fresh two finger scroll or stale input" {
+    let filter = TouchFilter.default()
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+    let first_ids: [u64; 3] = [1, 2, 3]
+    let next_ids: [u64; 2] = [4, 5]
+
+    // 1a: 3-finger swipe fires, then BOTH lift and landing phases are lost (began = 0),
+    // and 2 new finger identities [4, 5] appear -> disarms immediately at 0 ms.
+    sample_suppress_feed_raw(
+        mut filter,
+        mut tracker,
+        mut suppressor,
+        0.0,
+        TouchReport.new(sample_suppress_fingers(0.6, 0.5, 3), 3, .None, first_ids),
+    )
+    sample_suppress_feed_raw(
+        mut filter,
+        mut tracker,
+        mut suppressor,
+        0.03,
+        TouchReport.new(sample_suppress_fingers(0.4, 0.5, 3), 0, .None, first_ids),
+    )
+    assert suppressor.is_armed()
+    sample_suppress_feed_raw(
+        mut filter,
+        mut tracker,
+        mut suppressor,
+        0.07,
+        TouchReport.new(sample_suppress_fingers(0.5, 0.5, 2), 0, .None, next_ids),
+    )
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.075, sample_suppress_continuous(.Began, 0.0, 10.0))
+
+    // Stale active swipe (> 0.5 s without frames) fails open automatically.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 1.03, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    assert !suppressor.should_suppress_scroll(1.60, sample_suppress_continuous(.Changed, -10.0, 0.0))
+    assert !suppressor.is_armed()
+
+    // Missing MomentumPhase.End fails open strictly past SCROLL_MOMENTUM_DEADLINE_SECONDS (600 ms).
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 2.03, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.05, empty)
+    assert suppressor.should_suppress_scroll(2.64, sample_suppress_momentum(.Continue, -3.0, 0.0))
+    assert !suppressor.should_suppress_scroll(2.66, sample_suppress_momentum(.Continue, -2.0, 0.0))
+    assert !suppressor.is_armed()
+}
+
+test "continuous two finger scroll after fired swipe disarms via peel cap and began guards" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+
+    // 1b: 3-finger swipe fires, then user lifts 1 finger (3 -> 2) and keeps scrolling
+    // with the remaining 2 fingers: bounded peel expires past 150 ms.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.03, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.05, sample_suppress_fingers(0.39, 0.5, 2))
+    assert suppressor.should_suppress_scroll(0.12, sample_suppress_continuous(.Changed, 0.0, 12.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.21, sample_suppress_fingers(0.39, 0.55, 2))
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.22, sample_suppress_continuous(.Changed, 0.0, 12.0))
+
+    // 1c (part 1): swipe fires with zero ScrollWheel events (e.g. macOS Spaces ate it),
+    // lift is missed, and a vertical ScrollPhase.Began arrives -> disarms immediately.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 1.03, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    assert !suppressor.should_suppress_scroll(1.08, sample_suppress_continuous(.Began, 0.0, 14.0))
+    assert !suppressor.is_armed()
+
+    // 1c (part 2): swipe emits horizontal Began (saw_scroll_began = true), lift is missed,
+    // and a new scroll gesture begins with ScrollPhase.MayBegin -> disarms immediately.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.0, sample_suppress_fingers(0.6, 0.5, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.01, sample_suppress_fingers(0.57, 0.5, 3))
+    assert suppressor.should_suppress_scroll(2.015, sample_suppress_continuous(.Began, -10.0, 0.5))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 2.03, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    assert !suppressor.should_suppress_scroll(2.08, sample_suppress_continuous(.MayBegin, 0.0, 0.0))
+    assert !suppressor.is_armed()
+}
+
+test "cross stream timestamp skew within fifty ms preserves active and momentum suppression" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    // Active touch updated at 1.050 s; ScrollWheel arrives with slightly earlier 1.035 s
+    // timestamp and hold(1.040) runs -> stays armed and keeps last_at = 1.050.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.000, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 1.050, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    suppressor.hold(1.040)
+    assert suppressor.should_suppress_scroll(1.035, sample_suppress_continuous(.Began, -16.0, 1.0))
+    assert suppressor.is_armed()
+
+    // Lift at 1.100 s; trailing Changed and MomentumPhase.Begin carry 1.085 s / 1.090 s
+    // timestamps (10-15 ms skew) -> momentum_window survives and suppresses full stream.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.100, empty)
+    assert suppressor.should_suppress_scroll(1.085, sample_suppress_continuous(.Changed, -4.0, 0.0))
+    assert suppressor.should_suppress_scroll(1.090, sample_suppress_momentum(.Begin, -12.0, 0.0))
+    assert suppressor.should_suppress_scroll(1.250, sample_suppress_momentum(.Continue, -6.0, 0.0))
+    assert suppressor.should_suppress_scroll(1.350, sample_suppress_momentum(.End, 0.0, 0.0))
+    assert !suppressor.is_armed()
+
+    // Large backward jump (> 50 ms) still fails open cleanly.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.000, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 2.040, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 2.060, empty)
+    assert !suppressor.should_suppress_scroll(1.950, sample_suppress_momentum(.Begin, -8.0, 0.0))
+    assert !suppressor.is_armed()
+}
+
+test "new active touch scroll phases clear leftover zero inertia momentum window" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    // Swipe 1 fires and lifts at 0.06 s with zero inertia (no MomentumPhase.End).
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.04, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.06, empty)
+    assert suppressor.is_armed()
+
+    // Touch 2 lands at 0.15 s and flicks vertically (Began, Changed, Ended) before 0.66 s.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.15, sample_suppress_fingers(0.5, 0.3, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.17, sample_suppress_fingers(0.505, 0.45, 3))
+    assert !suppressor.should_suppress_scroll(0.175, sample_suppress_continuous(.Began, 1.0, 22.0))
+    assert !suppressor.should_suppress_scroll(0.19, sample_suppress_continuous(.Changed, 0.5, 28.0))
+    assert !suppressor.should_suppress_scroll(0.21, sample_suppress_continuous(.Ended, 0.0, 0.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.22, empty)
+
+    // Touch 2's vertical momentum at 0.23 s passes through untouched.
+    assert !suppressor.is_armed()
+    assert !suppressor.should_suppress_scroll(0.23, sample_suppress_momentum(.Begin, 0.0, 20.0))
+    assert !suppressor.should_suppress_scroll(0.30, sample_suppress_momentum(.Continue, 0.0, 12.0))
+}
+
+test "early diagonal began receives closing zero delta ended while momentum stays suppressed" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    // Case A: diagonal Began passes through, touch straightens horizontal and fires, lifts,
+    // then zero-delta Ended arrives in momentum_window -> passes through once, momentum suppressed.
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.60, 0.50, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.008, sample_suppress_fingers(0.595, 0.504, 3))
+    assert !suppressor.should_suppress_scroll(0.009, sample_suppress_continuous(.Began, -3.0, 2.0))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.04, sample_suppress_fingers(0.42, 0.508, 3)) == .Some((.Left, .Three))
+    assert suppressor.should_suppress_scroll(0.05, sample_suppress_continuous(.Changed, -18.0, 1.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.06, empty)
+    // Non-zero-delta Ended would still be suppressed:
+    assert suppressor.should_suppress_scroll(0.061, sample_suppress_continuous(.Ended, -2.0, 0.0))
+    // Zero-delta Ended passes through to close AppKit/Chromium's scroll phase:
+    assert !suppressor.should_suppress_scroll(0.062, sample_suppress_continuous(.Ended, 0.0, 0.0))
+    // Subsequent momentum remains suppressed until MomentumPhase.End:
+    assert suppressor.should_suppress_scroll(0.07, sample_suppress_momentum(.Begin, -14.0, 0.0))
+    assert suppressor.should_suppress_scroll(0.20, sample_suppress_momentum(.End, 0.0, 0.0))
+    assert !suppressor.is_armed()
+
+    // Case B: zero-delta Cancelled arrives BEFORE touch lift (while still in Active).
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.0, sample_suppress_fingers(0.60, 0.50, 3))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.008, sample_suppress_fingers(0.595, 0.504, 3))
+    assert !suppressor.should_suppress_scroll(1.009, sample_suppress_continuous(.Began, -3.0, 2.0))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 1.04, sample_suppress_fingers(0.42, 0.508, 3)).is_some()
+    assert !suppressor.should_suppress_scroll(1.05, sample_suppress_continuous(.Cancelled, 0.0, 0.0))
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 1.06, empty)
+    assert suppressor.should_suppress_scroll(1.07, sample_suppress_momentum(.Begin, -10.0, 0.0))
+    assert suppressor.should_suppress_scroll(1.15, sample_suppress_momentum(.End, 0.0, 0.0))
+}
+
+test "rapid consecutive swipes absorb prior momentum end without disarming next swipe" {
+    let tracker = Swipe.Tracker.default()
+    let suppressor = ScrollSuppressor.new(.Three)
+    let empty: Vec<(f64, f64)> = []
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.0, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.04, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.06, empty)
+    assert suppressor.should_suppress_scroll(0.08, sample_suppress_momentum(.Begin, -14.0, 0.0))
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.15, sample_suppress_fingers(0.6, 0.5, 3))
+    assert suppressor.should_suppress_scroll(0.152, sample_suppress_momentum(.End, 0.0, 0.0))
+
+    assert suppressor.is_armed()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.17, sample_suppress_fingers(0.56, 0.5, 3))
+    assert suppressor.should_suppress_scroll(0.175, sample_suppress_continuous(.Began, -10.0, 0.5))
+
+    suppressor.pointer_pressed()
+    assert !suppressor.is_armed()
+
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.40, sample_suppress_fingers(0.6, 0.5, 3))
+    assert sample_suppress_step_touch(mut tracker, mut suppressor, 0.44, sample_suppress_fingers(0.4, 0.5, 3)).is_some()
+    let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.46, empty)
+    assert suppressor.is_armed()
+    suppressor.reset()
+    assert !suppressor.is_armed()
+}
+
+test "scroll suppressor is zero alloc and maps raw phases and scrub hold" {
+    assert ScrollPhase.from_raw(0) == .None
+    assert ScrollPhase.from_raw(1) == .Began
+    assert ScrollPhase.from_raw(2) == .Changed
+    assert ScrollPhase.from_raw(4) == .Ended
+    assert ScrollPhase.from_raw(8) == .Cancelled
+    assert ScrollPhase.from_raw(128) == .MayBegin
+    assert ScrollPhase.from_raw(99) == .Other(99)
+
+    assert MomentumPhase.from_raw(0) == .None
+    assert MomentumPhase.from_raw(1) == .Begin
+    assert MomentumPhase.from_raw(2) == .Continue
+    assert MomentumPhase.from_raw(3) == .End
+    assert MomentumPhase.from_raw(7) == .Other(7)
+
+    let suppressor = ScrollSuppressor.default()
+    let start: [(f64, f64); 3] = [(0.6, 0.5), (0.65, 0.5), (0.7, 0.5)]
+    let moved: [(f64, f64); 3] = [(0.4, 0.5), (0.45, 0.5), (0.5, 0.5)]
+    let began = sample_suppress_continuous(.Began, -12.0, 0.5)
+    let coast = sample_suppress_momentum(.Begin, -10.0, 0.0)
+    let coast_end = sample_suppress_momentum(.End, 0.0, 0.0)
+
+    suppress_frame_no_alloc(mut suppressor, 0.0, start, .None)
+    suppress_frame_no_alloc(mut suppressor, 0.03, moved, .Fired)
+    assert suppress_scroll_no_alloc(mut suppressor, 0.035, began)
+    suppress_frame_no_alloc(mut suppressor, 0.05, start[0..0], .None)
+    assert suppress_scroll_no_alloc(mut suppressor, 0.07, coast)
+    assert suppress_scroll_no_alloc(mut suppressor, 0.12, coast_end)
+    assert !suppressor.is_armed()
+
+    // Scrub hold extends the motionless active timeout past 0.5s, and note_scrub_committed arms momentum.
+    suppress_frame_no_alloc(mut suppressor, 1.0, start, .None)
+    suppress_frame_no_alloc(mut suppressor, 1.02, moved, .Fired)
+    suppressor.set_scrub_hold(.Enabled)
+    assert suppress_scroll_no_alloc(mut suppressor, 2.5, sample_suppress_continuous(.Changed, -2.0, 0.0))
+    suppressor.note_scrub_committed(2.6, start[0..0])
+    assert suppress_scroll_no_alloc(mut suppressor, 2.65, coast)
+    assert suppress_scroll_no_alloc(mut suppressor, 2.70, coast_end)
+    assert !suppressor.is_armed()
+}

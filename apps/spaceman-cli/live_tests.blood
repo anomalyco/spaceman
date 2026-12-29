@@ -1,0 +1,306 @@
+namespace spaceman_cli
+
+priv fn sample_app_id() -> spaceman.AppInstanceId {
+    spaceman.AppInstanceId { pid: 420, launched_at: 1_000 }
+}
+
+priv fn sample_window_id(window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: sample_app_id(), window_id }
+}
+
+priv fn sample_snapshot_output(
+    move apply_results: Option<Vec<spaceman.runtime.ApplyResult>>,
+) -> SnapshotOutput fails { spaceman.StaleCycle } {
+    let frame = spaceman.Rect.new(0, 25, 1440, 875)
+    let window = spaceman.ObservedWindow {
+        id: sample_window_id(77)
+        frame
+        resizable: true
+        title: .Some("SECRET_WINDOW_TITLE")
+        document: .Some("file:///private/SECRET_DOCUMENT.txt")
+    }
+    let observation = spaceman.NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: sample_app_id()
+                    bundle_id: "com.example.editor"
+                }
+                focused: .Some(sample_window_id(77))
+                windows: [move window]
+            },
+        ]
+    }
+    let settings = spaceman.Settings.for_output(frame)
+    let engine = spaceman.Engine.default()
+    let ticket = engine.begin_cycle()
+    let reconciliation = engine.accept(ticket, observation, settings)?
+    SnapshotOutput {
+        observation: move observation
+        reconciliation: move reconciliation
+        apply_results: move apply_results
+    }
+}
+
+test "live command argument parsing matches oracle grammar and error order" {
+    let empty: Vec<str> = []
+    assert parse_live_command("snapshot", empty.view_of())? == .Some(.Snapshot)
+    assert parse_live_command("snapshot", ["--apply"])? == .None
+    assert parse_live_command("displays", empty.view_of())? == .Some(.Displays)
+    assert parse_live_command("displays", ["extra"])? == .None
+    assert parse_live_command("hud", empty.view_of())? == .Some(.Hud)
+    assert parse_live_command("hud", ["extra"])? == .None
+
+    assert parse_live_command("ctl", empty.view_of())? == .Some(.Ctl { arguments: [] })
+    assert parse_live_command("ctl", ["switch", "2"])? == .Some(.Ctl {
+        arguments: ["switch", "2"]
+    })
+    assert parse_live_command("ctl", ["restore-command-tab"])? == .Some(.Ctl {
+        arguments: ["restore-command-tab"]
+    })
+
+    assert parse_live_command("open", empty.view_of())? == .None
+    assert parse_live_command("open", ["rules"])? == .Some(.Open { target: "rules" })
+    assert parse_live_command("open", ["rules", "extra"])? == .None
+
+    assert parse_live_command("retile", empty.view_of())? == .Some(.Retile { mode: .DryRun })
+    assert parse_live_command("retile", ["--apply"])? == .Some(.Retile { mode: .Apply })
+    assert parse_live_command("retile", ["--other"])? == .None
+
+    assert parse_live_command("run", empty.view_of())? == .Some(.Run { mode: .DryRun })
+    assert parse_live_command("run", ["--apply"])? == .Some(.Run { mode: .Apply })
+    assert parse_live_command("run", ["--apply", "extra"])? == .None
+
+    assert parse_live_command("watch", empty.view_of())? == .None
+    assert parse_live_command("watch", ["3"])? == .Some(.Watch { cycles: 3, mode: .DryRun })
+    assert parse_live_command("watch", ["+4", "--apply"])? == .Some(.Watch {
+        cycles: 4
+        mode: .Apply
+    })
+    assert parse_live_command("watch", ["3", "--other"])? == .None
+
+    assert parse_live_command("watch-window", ["10"])? == .None
+    assert parse_live_command("watch-window", ["10", "2"])? == .Some(.WatchWindow {
+        window_id: 10
+        cycles: 2
+        mode: .DryRun
+    })
+    assert parse_live_command("watch-window", ["4294967295", "5", "--apply"])? == .Some(
+        .WatchWindow { window_id: std.u32.MAX, cycles: 5, mode: .Apply },
+    )
+    assert parse_live_command("watch-window", ["10", "2", "--other"])? == .None
+    assert parse_live_command("unknown", empty.view_of())? == .None
+
+    // Lone positional "--apply" fails cycle parsing with the exact oracle message.
+    match try parse_live_command("watch", ["--apply"]) {
+        .Err(error) => assert error.to_str() == "cycles must be a positive integer"
+        .Ok(_) => assert false
+    }
+    match try parse_live_command("watch", ["0"]) {
+        .Err(error) => assert error.to_str() == "cycles must be a positive integer"
+        .Ok(_) => assert false
+    }
+    // Window ID is validated before cycles, and rejects 0 and u32 overflow.
+    match try parse_live_command("watch-window", ["0", "bad"]) {
+        .Err(error) => assert error.to_str() == "window ID must be a positive integer"
+        .Ok(_) => assert false
+    }
+    match try parse_live_command("watch-window", ["4294967296", "1"]) {
+        .Err(error) => assert error.to_str() == "window ID must be a positive integer"
+        .Ok(_) => assert false
+    }
+    match try parse_live_command("watch-window", ["10", "--apply"]) {
+        .Err(error) => assert error.to_str() == "cycles must be a positive integer"
+        .Ok(_) => assert false
+    }
+}
+
+test "retile refuses incomplete observations only when applying" {
+    let incomplete = spaceman.NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Unavailable {
+                app: sample_app_id()
+                error: "timed out"
+            },
+        ]
+    }
+    validate_retile_observation(incomplete, .DryRun)?
+    match try validate_retile_observation(incomplete, .Apply) {
+        .Err(error) => {
+            assert error.to_str() == "refusing to apply an incomplete window observation"
+        }
+        .Ok(()) => assert false
+    }
+}
+
+test "live JSON encoders match oracle shapes and omit window title and document" {
+    let displays: Vec<spaceman.runtime.DisplayOutput> = [
+        spaceman.runtime.DisplayOutput {
+            id: "main-1"
+            name: "Studio Display"
+            frame: spaceman.Rect.new(0, 25, 2560, 1415)
+            is_main: true
+        },
+    ]
+    let displays_json = encode_displays_json(displays.view_of())?
+    assert !displays_json.ends_with("\n")
+    let parsed_displays = std.json.Value.parse(displays_json)?
+    assert parsed_displays.is_array()
+    assert parsed_displays.len() == 1
+    let first_display = parsed_displays.at(0)?
+    assert first_display.get("id")?.as_str() == .Some("main-1")
+    assert first_display.get("name")?.as_str() == .Some("Studio Display")
+    assert first_display.get("is_main")?.as_bool() == .Some(true)
+    assert first_display.get("frame")?.get("width")?.as_i64() == .Some(2560)
+
+    let dry = sample_snapshot_output(.None)?
+    let dry_json = encode_snapshot_json(dry)?
+    assert !dry_json.ends_with("\n")
+    assert !dry_json.contains("SECRET_WINDOW_TITLE")
+    assert !dry_json.contains("SECRET_DOCUMENT")
+    let parsed_dry = std.json.Value.parse(dry_json)?
+    assert json_has_key(parsed_dry, "observation")
+    assert json_has_key(parsed_dry, "reconciliation")
+    assert !json_has_key(parsed_dry, "apply_results")
+
+    let target = spaceman.Rect.new(0, 25, 1440, 875)
+    let results: Vec<spaceman.runtime.ApplyResult> = [
+        spaceman.runtime.ApplyResult {
+            window: sample_window_id(77)
+            target
+            actual: .Some(target)
+            outcome: .Applied
+        },
+        spaceman.runtime.ApplyResult {
+            window: sample_window_id(78)
+            target
+            actual: .None
+            outcome: .Constrained
+        },
+    ]
+    let applied = sample_snapshot_output(.Some(move results))?
+    let applied_json = encode_snapshot_json(applied)?
+    let parsed_applied = std.json.Value.parse(applied_json)?
+    let parsed_results = parsed_applied.get("apply_results")?
+    assert parsed_results.len() == 2
+    assert parsed_results.at(0)?.get("outcome")?.as_str() == .Some("applied")
+    assert parsed_results.at(0)?.get("actual")?.get("height")?.as_i64() == .Some(875)
+    assert parsed_results.at(1)?.get("outcome")?.as_str() == .Some("constrained")
+    assert parsed_results.at(1)?.get("actual")?.is_null()
+
+    assert apply_outcome_name(.Gone) == "gone"
+    assert apply_outcome_name(.Unavailable) == "unavailable"
+    assert apply_outcome_name(.Deferred) == "deferred"
+
+    let watch = WatchOutput { steps: [sample_snapshot_output(.None)?] }
+    let watch_json = encode_watch_json(watch)?
+    let parsed_watch = std.json.Value.parse(watch_json)?
+    assert parsed_watch.get("steps")?.len() == 1
+
+    let cycle_line = encode_cycle_line(sample_snapshot_output(.None)?)
+    assert !cycle_line.contains("\n")
+    assert !cycle_line.contains("SECRET_WINDOW_TITLE")
+    let parsed_cycle = std.json.Value.parse(cycle_line)?
+    assert parsed_cycle.get("type")?.as_str() == .Some("cycle")
+    assert json_has_key(parsed_cycle, "step")
+
+    let err_line = encode_snapshot_error_line(7, "the on-screen window list is unavailable")
+    assert !err_line.contains("\n")
+    let parsed_err = std.json.Value.parse(err_line)?
+    assert parsed_err.get("type")?.as_str() == .Some("snapshot_error")
+    assert parsed_err.get("cycle")?.as_u64() == .Some(7)
+    assert parsed_err.get("error")?.as_str() == .Some("the on-screen window list is unavailable")
+
+    let stopped_line = encode_stopped_line(3, 9)
+    assert stopped_line == "{\"type\":\"stopped\",\"cycles\":3,\"revision\":9}"
+}
+
+test "hud ANSI frame renders displays, tiles, focus marker, and directional targets" {
+    let payload = "{\"displays\":[{\"name\":\"Main\",\"workspace\":1,\"axis\":\"horizontal\",\"fullscreen_layout\":false,\"frame\":{\"x\":0,\"y\":25,\"width\":1440,\"height\":875}},{\"workspace\":\"work\",\"fullscreen_layout\":true,\"frame\":{\"x\":1440,\"y\":0,\"width\":1920,\"height\":1080}}],\"tiles\":[{\"workspace\":1,\"window\":{\"window_id\":11,\"app\":{\"pid\":100,\"launched_at\":5}},\"frame\":{\"x\":0,\"y\":25,\"width\":720,\"height\":875}},{\"workspace\":1,\"window\":{\"app\":{\"pid\":200,\"launched_at\":6},\"window_id\":12},\"frame\":{\"x\":720,\"y\":25,\"width\":720,\"height\":875}},{\"workspace\":\"work\",\"window\":{\"app\":{\"pid\":300,\"launched_at\":7},\"window_id\":13},\"frame\":{\"x\":1440,\"y\":0,\"width\":1920,\"height\":1080}}],\"focused\":{\"app\":{\"launched_at\":5,\"pid\":100},\"window_id\":11},\"targets\":{\"left\":null,\"down\":{\"window_id\":12,\"app\":{\"pid\":200}},\"right\":{\"window_id\":13,\"app\":{\"pid\":300}}}}"
+    let debug = std.json.Value.parse(payload)?
+    let rendered = render_hud_frame(debug)
+    let expected = "\u{001b}[2J\u{001b}[HSpaceman HUD  (Ctrl-C to close)\n\nMain  workspace 1  horizontal  @ 0,25 1440x875\n  * window 11 (pid 100)  0,25 720x875\n    window 12 (pid 200)  720,25 720x875\n\nDisplay  workspace work  Fullscreen Layout  @ 1440,0 1920x1080\n    window 13 (pid 300)  1440,0 1920x1080\n\nDirectional targets:\n   left: none\n   down: window 12 (pid 200)\n     up: none\n  right: window 13 (pid 300)\n"
+    assert rendered == expected
+}
+
+test "doctor secure input formatting matches oracle and appends live section when empty" {
+    assert format_secure_input(spaceman.macos.SecureInputState {
+        enabled: false
+        holder: .None
+    }) == "off"
+    assert format_secure_input(spaceman.macos.SecureInputState {
+        enabled: true
+        holder: .None
+    }) == "active (macOS reports no holder)"
+    assert format_secure_input(spaceman.macos.SecureInputState {
+        enabled: true
+        holder: .Some(spaceman.SecureInputHolder { pid: 8570, name: .Some("Terminal") })
+    }) == "active (pid 8570, Terminal)"
+    assert format_secure_input(spaceman.macos.SecureInputState {
+        enabled: true
+        holder: .Some(spaceman.SecureInputHolder { pid: 99, name: .None })
+    }) == "active (pid 99, unknown app)"
+
+    let empty_lines: Vec<spaceman.JournalLine> = []
+    let input = spaceman.LiveInput {
+        secure_input: "off"
+        modifier_immune: .Some(false)
+        paused_bindings: 0
+        command_tab: ""
+    }
+    let report = format_doctor_report(
+        "/tmp/arrangement.jsonl",
+        empty_lines.view_of(),
+        0,
+        0,
+        1_000,
+        .Some(move input),
+    )
+    assert report.starts_with(
+        "No arrangement journal at /tmp/arrangement.jsonl yet. It is written by a running Spaceman agent.",
+    )
+    assert report.contains("Input & Shortcuts:")
+    assert report.contains("  secure_input: off\n")
+}
+
+test "non-macOS targets reject all 9 macOS-only commands with exit 2" {
+    if std.os.target() is .MacOs {
+        return
+    }
+    let commands: [str; 9] = [
+        "snapshot",
+        "displays",
+        "ctl",
+        "open",
+        "hud",
+        "retile",
+        "watch",
+        "watch-window",
+        "run",
+    ]
+    let usage = root_usage("spaceman")
+    for command in commands {
+        provide {
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Unix.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            spaceman.macos.MainNative,
+            spaceman.macos.WorkerNative,
+            spaceman.macos.Host.Live,
+            spaceman.macos.Platform.Live,
+        } {
+            let code = run_live_as("spaceman", [raw_arg(command)])
+            assert code == 2
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "unknown command: $command\n$usage\n"
+        }
+    }
+}

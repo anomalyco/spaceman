@@ -1,0 +1,474 @@
+/// Integer rectangle geometry, display ownership, and off-screen parking target math.
+namespace spaceman
+
+/// Split direction for a layout container or resize command.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Axis {
+    Horizontal
+    Vertical
+}
+
+pub fn Axis.default() -> Axis { .Horizontal }
+
+pub fn Axis.flipped(axis: Axis) -> Axis {
+    match axis {
+        .Horizontal => .Vertical
+        .Vertical => .Horizontal
+    }
+}
+
+pub fn Axis.to_str(axis: Axis) -> str {
+    match axis {
+        .Horizontal => "horizontal"
+        .Vertical => "vertical"
+    }
+}
+
+pub fn Axis.parse(value: str) -> Option<Axis> {
+    if value == "horizontal" { .Some(.Horizontal) }
+    else if value == "vertical" { .Some(.Vertical) }
+    else { .None }
+}
+
+impl std.Default for Axis {
+    fn default() -> Axis { .Horizontal }
+}
+
+/// Screen-space rectangle in whole points (top-left origin, matching Accessibility/CoreGraphics).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Rect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// How much of a display's usable area a first floating window takes, per axis (percent).
+priv const FLOAT_LIFT_PERCENT_WIDTH: i64 = 72
+priv const FLOAT_LIFT_PERCENT_HEIGHT: i64 = 78
+
+/// The largest first float, so an ultrawide or 5K display still shows a card.
+pub const FLOAT_LIFT_MAX_WIDTH: i32 = 1280
+pub const FLOAT_LIFT_MAX_HEIGHT: i32 = 860
+
+impl std.Default for Rect {
+    fn default() -> Rect { Rect {} }
+}
+
+pub fn Rect.new(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+priv fn abs_diff_i32(a: i32, b: i32) -> i64 {
+    let diff = a.to_i64() - b.to_i64()
+    if diff < 0 { -diff } else { diff }
+}
+
+priv fn clamp_i64_to_i32(value: i64) -> i32 {
+    std.num.clamp(value, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn scale_percent(value: i32, pct: i64) -> i32 {
+    ((value.to_i64() * pct + 50) / 100).to_i32()
+}
+
+pub fn Rect.approximately_equals(rect: Rect, other: Rect, tolerance: i32) -> bool {
+    rect.position_approximately_equals(other, tolerance)
+        && rect.size_approximately_equals(other, tolerance)
+}
+
+/// Position-only tolerance comparison; sizes may differ when an app constrains its own dimensions.
+pub fn Rect.position_approximately_equals(rect: Rect, other: Rect, tolerance: i32) -> bool {
+    if tolerance < 0 { return false }
+    let limit = tolerance.to_i64()
+    abs_diff_i32(rect.x, other.x) <= limit && abs_diff_i32(rect.y, other.y) <= limit
+}
+
+/// Size-only tolerance comparison.
+pub fn Rect.size_approximately_equals(rect: Rect, other: Rect, tolerance: i32) -> bool {
+    if tolerance < 0 { return false }
+    let limit = tolerance.to_i64()
+    abs_diff_i32(rect.width, other.width) <= limit && abs_diff_i32(rect.height, other.height) <= limit
+}
+
+priv fn Rect.contains_i64(rect: Rect, x: i64, y: i64, margin: i64) -> bool {
+    let left = rect.x.to_i64()
+    let top = rect.y.to_i64()
+    x >= left - margin
+        && x < left + rect.width.to_i64() + margin
+        && y >= top - margin
+        && y < top + rect.height.to_i64() + margin
+}
+
+pub fn Rect.contains(rect: Rect, x: i32, y: i32) -> bool {
+    rect.contains_i64(x.to_i64(), y.to_i64(), 0)
+}
+
+/// Like `contains`, expanded outward by `margin` points on every edge in `i64` so extreme
+/// coordinates never wrap or saturate.
+pub fn Rect.contains_within(rect: Rect, x: i32, y: i32, margin: i32) -> bool {
+    rect.contains_i64(x.to_i64(), y.to_i64(), margin.to_i64())
+}
+
+pub fn Rect.contains_center(rect: Rect, other: Rect) -> bool {
+    let cx = other.x.to_i64() + other.width.to_i64() / 2
+    let cy = other.y.to_i64() + other.height.to_i64() / 2
+    rect.contains_i64(cx, cy, 0)
+}
+
+pub fn Rect.extent(rect: Rect, axis: Axis) -> i32 {
+    match axis {
+        .Horizontal => rect.width
+        .Vertical => rect.height
+    }
+}
+
+pub fn Rect.leading(rect: Rect, axis: Axis) -> i32 {
+    match axis {
+        .Horizontal => rect.x
+        .Vertical => rect.y
+    }
+}
+
+pub fn Rect.trailing(rect: Rect, axis: Axis) -> i32 {
+    rect.leading(axis) + rect.extent(axis)
+}
+
+priv fn Rect.right_i64(rect: Rect) -> i64 {
+    rect.x.to_i64() + rect.width.to_i64()
+}
+
+priv fn Rect.bottom_i64(rect: Rect) -> i64 {
+    rect.y.to_i64() + rect.height.to_i64()
+}
+
+priv fn centered_inside(size: Rect, area: Rect) -> Rect {
+    let width = std.num.min(size.width, area.width)
+    let height = std.num.min(size.height, area.height)
+    Rect {
+        x: area.x + (area.width - width) / 2
+        y: area.y + (area.height - height) / 2
+        width
+        height
+    }
+}
+
+/// A first float's frame in `area`: 72% by 78% of it, capped at the float-lift maximum and never
+/// wider or taller than the `tiled` frame it leaves, centered in `area`.
+pub fn Rect.centered_float(area: Rect, tiled: Rect) -> Rect {
+    let raw_width = std.num.min(scale_percent(area.width, FLOAT_LIFT_PERCENT_WIDTH), FLOAT_LIFT_MAX_WIDTH)
+    let raw_height = std.num.min(scale_percent(area.height, FLOAT_LIFT_PERCENT_HEIGHT), FLOAT_LIFT_MAX_HEIGHT)
+    let size = Rect {
+        width: std.num.max(std.num.min(raw_width, tiled.width), 1)
+        height: std.num.max(std.num.min(raw_height, tiled.height), 1)
+        ..area
+    }
+    centered_inside(size, area)
+}
+
+/// `frame` moved and shrunk just enough to sit inside `area`.
+pub fn Rect.clamped_to(frame: Rect, area: Rect) -> Rect {
+    let width = std.num.max(std.num.min(frame.width, area.width), 1)
+    let height = std.num.max(std.num.min(frame.height, area.height), 1)
+    let max_x = area.x + std.num.max(area.width - width, 0)
+    let max_y = area.y + std.num.max(area.height - height, 0)
+    Rect {
+        x: std.num.clamp(frame.x, area.x, max_x)
+        y: std.num.clamp(frame.y, area.y, max_y)
+        width
+        height
+    }
+}
+
+/// Width and height of the intersection of two rectangles; not positive when disjoint.
+pub fn Rect.overlap(a: Rect, b: Rect) -> (i64, i64) {
+    let width = std.num.min(a.right_i64(), b.right_i64()) - std.num.max(a.x, b.x).to_i64()
+    let height = std.num.min(a.bottom_i64(), b.bottom_i64()) - std.num.max(a.y, b.y).to_i64()
+    (width, height)
+}
+
+/// Smallest bounding rectangle containing both `left` and `right`, clamped to `i32` extents.
+pub fn Rect.union(left: Rect, right: Rect) -> Rect {
+    let x = std.num.min(left.x, right.x)
+    let y = std.num.min(left.y, right.y)
+    let right_edge = std.num.max(left.right_i64(), right.right_i64())
+    let bottom_edge = std.num.max(left.bottom_i64(), right.bottom_i64())
+    Rect {
+        x
+        y
+        width: clamp_i64_to_i32(right_edge - x.to_i64())
+        height: clamp_i64_to_i32(bottom_edge - y.to_i64())
+    }
+}
+
+/// Finds the display owning `frame`: the first one containing its center, else the display with
+/// the largest overlapping area whose overlap width strictly exceeds `min_overlap_width`
+/// (pass `1` to ignore a 1-pixel off-screen parking strip, or `0` for any overlap).
+/// Ties in overlap area pick the last matching display, matching the oracle.
+pub fn Rect.owning_display(frame: Rect, displays: [Rect], min_overlap_width: i64) -> Option<Rect> {
+    for display in displays {
+        if display.contains_center(frame) {
+            return .Some(display)
+        }
+    }
+    let best: Option<Rect> = .None
+    let best_area: i64 = 0
+    for display in displays {
+        let (width, height) = frame.overlap(display)
+        if width > min_overlap_width && height > 0 {
+            let area = width * height
+            if best.is_none() || area >= best_area {
+                best = .Some(display)
+                best_area = area
+            }
+        }
+    }
+    best
+}
+
+priv fn axis_cuts(reaching: [Rect], start: i64, end: i64, axis: Axis) -> Vec<i64> {
+    let at = Vec.with_capacity<i64>(reaching.len() * 2 + 2)
+    at.push(start)
+    at.push(end)
+    for cover in reaching {
+        let lo = match axis {
+            .Horizontal => cover.x.to_i64()
+            .Vertical => cover.y.to_i64()
+        }
+        let hi = match axis {
+            .Horizontal => cover.right_i64()
+            .Vertical => cover.bottom_i64()
+        }
+        at.push(std.num.clamp(lo, start, end))
+        at.push(std.num.clamp(hi, start, end))
+    }
+    at.sort_unstable()
+    at.dedup()
+    at
+}
+
+/// Whether `covers` together hide every pixel of `frame`. An empty frame is hidden.
+pub fn Rect.is_covered_by(frame: Rect, covers: [Rect]) -> bool {
+    if frame.width <= 0 || frame.height <= 0 {
+        return true
+    }
+    let reaching: Vec<Rect> = []
+    for cover in covers {
+        let (width, height) = frame.overlap(cover)
+        if width > 0 && height > 0 {
+            reaching.push(cover)
+        }
+    }
+    if reaching.is_empty() {
+        return false
+    }
+    let columns = axis_cuts(reaching, frame.x.to_i64(), frame.right_i64(), .Horizontal)
+    let rows = axis_cuts(reaching, frame.y.to_i64(), frame.bottom_i64(), .Vertical)
+    for ci in 0..(columns.len() - 1) {
+        let x0 = columns[ci]
+        let x1 = columns[ci + 1]
+        for ri in 0..(rows.len() - 1) {
+            let y0 = rows[ri]
+            let y1 = rows[ri + 1]
+            let cell_hidden = reaching.any { cover =>
+                cover.x.to_i64() <= x0
+                    && cover.right_i64() >= x1
+                    && cover.y.to_i64() <= y0
+                    && cover.bottom_i64() >= y1
+            }
+            if !cell_hidden {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether more of `frame` than the one-pixel parking strip shows on any display.
+pub fn Rect.shows_on(frame: Rect, displays: [Rect]) -> bool {
+    frame.shows_wider_than(displays, 1)
+}
+
+/// Whether a column of `frame` wider than `strip` pixels shows on any display.
+pub fn Rect.shows_wider_than(frame: Rect, displays: [Rect], strip: i64) -> bool {
+    for display in displays {
+        let (width, height) = frame.overlap(display)
+        if width > strip && height > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// `frame` itself while its center sits on a connected display, otherwise moved (size kept)
+/// inside `fallback`.
+pub fn Rect.onto_displays(frame: Rect, displays: [Rect], fallback: Rect) -> Rect {
+    for display in displays {
+        if display.contains_center(frame) {
+            return frame
+        }
+    }
+    let max_x = fallback.x + std.num.max(fallback.width - frame.width, 0)
+    let max_y = fallback.y + std.num.max(fallback.height - frame.height, 0)
+    Rect {
+        x: std.num.clamp(frame.x, fallback.x, max_x)
+        y: std.num.clamp(frame.y, fallback.y, max_y)
+        ..frame
+    }
+}
+
+/// Places `frame` centered inside `output`, keeping its top-left on screen when `frame` is larger
+/// than `output`.
+pub fn Rect.centered_on(frame: Rect, output: Rect) -> Rect {
+    let x = output.x + std.num.max((output.width - frame.width) / 2, 0)
+    let y = output.y + std.num.max((output.height - frame.height) / 2, 0)
+    let empty: Vec<Rect> = []
+    Rect { x, y, ..frame }.onto_displays(empty, output)
+}
+
+/// Whether a window at `actual` sits where parking it at `target` leaves it. macOS may hold a
+/// titled window above the requested bottom corner to keep its title bar on screen; the
+/// horizontal position is what hides it.
+pub fn Rect.is_parked_at(actual: Rect, target: Rect, tolerance: i32) -> bool {
+    if tolerance < 0 { return false }
+    let limit = tolerance.to_i64()
+    abs_diff_i32(actual.x, target.x) <= limit
+        && actual.y.to_i64() <= target.y.to_i64() + limit
+}
+
+@derive(Copy, Eq)
+priv enum ParkSide {
+    Right
+    Left
+}
+
+@derive(Copy, Eq)
+priv enum ParkKind {
+    Corner
+    Strip
+}
+
+@derive(Copy)
+priv struct ParkChoice {
+    priv frame: Rect
+    priv distance: i64
+    priv strip_rank: u8
+}
+
+priv fn consider_park_display(
+    display: Rect,
+    output: Rect,
+    screens: [Rect],
+    window: Rect,
+    mut best: Option<ParkChoice>,
+) {
+    let distance = abs_diff_i32(display.x, output.x) + abs_diff_i32(display.y, output.y)
+    let inset_x = std.num.clamp(window.width, 0, 2) / 2
+    let inset_y = std.num.clamp(window.height, 0, 2) / 2
+    let slots: [(ParkSide, ParkKind); 4] = [
+        (.Right, .Corner),
+        (.Left, .Corner),
+        (.Right, .Strip),
+        (.Left, .Strip),
+    ]
+    for slot in slots {
+        let (side, kind) = slot
+        let strip_rank: u8 = match kind {
+            .Corner => 0
+            .Strip => 1
+        }
+        let beats = match best {
+            .None => true
+            .Some(current) => distance < current.distance
+                || (distance == current.distance && strip_rank < current.strip_rank)
+        }
+        if !beats { continue }
+        let held_x = match side {
+            .Right => display.x + display.width - inset_x
+            .Left => display.x - window.width + inset_x
+        }
+        let held = Rect {
+            x: held_x
+            y: display.y + std.num.max(display.height - window.height, 0)
+            ..window
+        }
+        let frame = match kind {
+            .Strip => held
+            .Corner => Rect { y: display.y + display.height - inset_y, ..held }
+        }
+        let swept = Rect {
+            height: frame.y + frame.height - held.y
+            ..held
+        }
+        if swept.shows_on(screens) { continue }
+        let center_visible = screens.any { screen =>
+            screen.contains_center(frame) || screen.contains_center(held)
+        }
+        if !center_visible {
+            best = .Some(ParkChoice { frame, distance, strip_rank })
+        }
+    }
+}
+
+/// `parked_frame_clear_of` when the displays' full bounds equal their visible frames.
+pub fn Rect.parked_frame(output: Rect, displays: [Rect], window: Rect) -> Rect {
+    Rect.parked_frame_clear_of(output, displays, displays, window)
+}
+
+/// Where to park `window` beyond an edge of one of `displays` (visible frames), nearest `output`,
+/// clear of every display's full bounds in `screens` (menu bar and Dock included).
+pub fn Rect.parked_frame_clear_of(
+    output: Rect,
+    displays: [Rect],
+    screens: [Rect],
+    window: Rect,
+) -> Rect {
+    let best: Option<ParkChoice> = .None
+    consider_park_display(output, output, screens, window, mut best)
+    for display in displays {
+        consider_park_display(display, output, screens, window, mut best)
+    }
+    if best is .Some(choice) {
+        return choice.frame
+    }
+    let outer_right = output.x + output.width
+    for display in displays {
+        outer_right = std.num.max(outer_right, display.x + display.width)
+    }
+    for screen in screens {
+        outer_right = std.num.max(outer_right, screen.x + screen.width)
+    }
+    Rect { x: outer_right, y: output.y, ..window }
+}
+
+/// Partitions `frame` along `axis` in proportion to `weights`. Non-final children truncate in
+/// `i64`; the final child always reaches the exact end of `frame`. Returns empty when weights sum
+/// to zero.
+pub fn Rect.partition_weights(frame: Rect, axis: Axis, weights: [u32]) -> Vec<Rect> {
+    let total: u64 = 0
+    for weight in weights {
+        total += weight.to_u64()
+    }
+    if total == 0 {
+        return []
+    }
+    let length = frame.extent(axis)
+    let cursor: i32 = 0
+    let cumulative: u64 = 0
+    let out = Vec.with_capacity<Rect>(weights.len())
+    for index in 0..weights.len() {
+        cumulative += weights[index].to_u64()
+        let end = if index + 1 == weights.len() {
+            length
+        } else {
+            (length.to_i64() * cumulative.to_i64() / total.to_i64()).to_i32()
+        }
+        let cell = match axis {
+            .Horizontal => Rect { x: frame.x + cursor, width: end - cursor, ..frame }
+            .Vertical => Rect { y: frame.y + cursor, height: end - cursor, ..frame }
+        }
+        out.push(cell)
+        cursor = end
+    }
+    out
+}

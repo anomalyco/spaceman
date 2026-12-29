@@ -1,0 +1,487 @@
+/// Pure `std.sys.Fs` persistence under `Application Support/Spaceman/updates/` (compatible with
+/// Rust `0.3.11`), bounded streaming SHA-256, and fail-closed stale staging/fetch cleanup.
+namespace spaceman_agent
+
+priv const UPDATER_BUCKET_FILE: str = "bucket"
+priv const UPDATER_RECEIPT_FILE: str = "installed.json"
+priv const UPDATER_RETAINED_FILE: str = "retained-recovery"
+priv const UPDATER_MAX_BUCKET_BYTES: u64 = 64u64
+priv const UPDATER_MAX_RECEIPT_BYTES: u64 = 4_096u64
+priv const UPDATER_MAX_RETAINED_BYTES: u64 = 65_536u64
+priv const UPDATER_HASH_CHUNK_BYTES: u64 = 65_536u64
+priv const UPDATER_DIR_MODE: u32 = 0o700u32
+
+/// Exact 3-field `updates/installed.json` receipt shared with Rust `0.3.11`.
+@derive(Eq, Show)
+pub struct Updater.Receipt {
+    priv sha256: str
+    priv version: str
+    priv executable: str
+}
+
+/// Ensures `dir` exists as a real (non-symlink) directory with mode `0700`.
+priv fn ensure_updates_dir(dir: str) -> std.Result<(), str> needs { std.sys.Fs } {
+    if !is_safe_abs_path(dir) {
+        return .Err("updates directory must be an absolute path")
+    }
+    match try std.sys.Fs.stat(dir) {
+        .Ok(dir_stat) => {
+            if !(dir_stat.kind is .Dir) {
+                return .Err("updates path is not a directory")
+            }
+        }
+        .Err(error) => {
+            if !(error.kind is .NotFound) {
+                return .Err(
+                    "could not inspect updates directory: ${spaceman.store.format_os_error(error)}",
+                )
+            }
+            match try std.sys.Fs.create_dir_mode(dir, UPDATER_DIR_MODE) {
+                .Ok(()) => {}
+                .Err(create_error) => {
+                    if !(create_error.kind is .Exists) {
+                        return .Err(
+                            "could not create updates directory: ${spaceman.store.format_os_error(create_error)}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    let opened = try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(handle) => handle
+        .Err(error) => return .Err(
+            "could not open updates directory: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fd_stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(meta) => meta
+        .Err(error) => return .Err(
+            "could not stat updates directory: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+    if !(fd_stat.kind is .Dir) {
+        return .Err("updates path is not a directory")
+    }
+    match try std.sys.set_file_mode(fd, UPDATER_DIR_MODE) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(
+            "could not set updates directory mode: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+}
+
+/// Reads a bounded, non-symlink regular file. Returns `.Ok(.None)` when `path` does not exist.
+priv fn read_optional_regular(
+    path: str,
+    limit: u64,
+) -> std.Result<Option<std.bytes.Bytes>, str> needs { std.sys.Fs } {
+    if !is_safe_abs_path(path) {
+        return .Err("invalid file path")
+    }
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, limit) {
+        .Ok(bytes) => .Ok(.Some(move bytes))
+        .Err(error) => if error.kind is .NotFound {
+            .Ok(.None)
+        } else {
+            .Err(spaceman.store.format_os_error(error))
+        }
+    }
+}
+
+/// Streams the lowercase hex SHA-256 of a non-symlink regular file bounded by `limit` bytes.
+priv fn sha256_file_bounded(
+    path: str,
+    limit: u64,
+) -> std.Result<str, str> needs { std.sys.Fs } {
+    if !is_safe_abs_path(path) {
+        return .Err("invalid executable path")
+    }
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(handle) => handle
+        .Err(error) => return .Err(spaceman.store.format_os_error(error))
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(meta) => meta
+        .Err(error) => return .Err(spaceman.store.format_os_error(error))
+    }
+    if !(file_stat.kind is .File) {
+        return .Err("executable is not a regular file")
+    }
+    let size = file_stat.len
+    if size > limit {
+        return .Err("executable exceeds size limit")
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk_cap = if size < UPDATER_HASH_CHUNK_BYTES { size } else { UPDATER_HASH_CHUNK_BYTES }
+    let chunk = std.bytes.Bytes.with_capacity(chunk_cap)
+    let read_total: u64 = 0u64
+    while read_total < size {
+        let remaining = size - read_total
+        let want = if remaining < UPDATER_HASH_CHUNK_BYTES {
+            remaining
+        } else {
+            UPDATER_HASH_CHUNK_BYTES
+        }
+        chunk.clear()
+        match try std.sys.Fs.read_some_max(fd, mut chunk, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    return .Err("executable changed size while hashing")
+                }
+                std.crypto.Sha256.update(mut hasher, chunk.view_of())
+                read_total = read_total + got
+            }
+            .Err(error) => return .Err(spaceman.store.format_os_error(error))
+        }
+    }
+    let after_stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(meta) => meta
+        .Err(error) => return .Err(spaceman.store.format_os_error(error))
+    }
+    if after_stat.len != size {
+        return .Err("executable changed size while hashing")
+    }
+    let digest = std.crypto.Sha256.finish(mut hasher)
+    .Ok(std.enc.hex_32(digest))
+}
+
+/// Parses a Rust-compatible `updates/bucket` file containing a raw decimal `u32` (values `>= 100`
+/// are preserved) and returns `number % 100`.
+priv fn parse_bucket_text(raw: str) -> Option<u8> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        if !std.text.is_ascii_digit(trimmed.byte(i)) {
+            return .None
+        }
+    }
+    let number = std.num.parse_u64(trimmed) ?? return .None
+    if number > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some((number % 100u64).to_u8())
+}
+
+/// Loads the sticky rollout bucket (`0..99`) from `updates/bucket`, or writes a new random raw
+/// `u32` + `"\n"` (mode `0600`) when missing or invalid.
+priv fn load_or_create_bucket(
+    updates_dir: str,
+) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(updates_dir, UPDATER_BUCKET_FILE)
+    if read_optional_regular(path, UPDATER_MAX_BUCKET_BYTES) is .Ok(.Some(bytes)) {
+        if (try bytes.to_str()) is .Ok(text) {
+            if parse_bucket_text(text) is .Some(bucket) {
+                return .Ok(bucket)
+            }
+        }
+    }
+    let random_bytes = match try std.sys.Random.bytes(4u64) {
+        .Ok(drawn) => drawn
+        .Err(errno) => return .Err("could not read random bytes (errno ${errno.code})")
+    }
+    if random_bytes.len() < 4u64 {
+        return .Err("short random read for rollout bucket")
+    }
+    let number = std.bytes.load_u32_le(random_bytes.view_of(), 0u64)
+    let encoded = "$number\n"
+    match try spaceman.store.write_atomic_owner_only(path, encoded) {
+        .Ok(()) => .Ok((number.to_u64() % 100u64).to_u8())
+        .Err(error) => .Err(
+            "could not write rollout bucket: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+}
+
+pub fn Updater.Receipt.is_valid(receipt: Updater.Receipt) -> bool {
+    release.is_sha256(receipt.sha256)
+        && release.is_version(receipt.version)
+        && release.is_sha256(receipt.executable)
+}
+
+priv fn encode_installed_receipt(receipt: Updater.Receipt) -> str {
+    "{\"sha256\":\"${receipt.sha256}\",\"version\":\"${receipt.version}\",\"executable\":\"${receipt.executable}\"}"
+}
+
+priv fn decode_installed_receipt(raw: [u8]) -> Option<Updater.Receipt> {
+    let scan = std.json.Cursor.new(raw)
+    let .Ok(.Some(_)) = try scan.next_doc() else { return .None }
+    let .Ok(.None) = try scan.next_doc() else { return .None }
+    let root = std.json.Cursor.new(raw)
+    let .Ok(kind) = try root.kind() else { return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let seen = std.BTreeSet.new<str>()
+    let iter = root
+    loop {
+        let .Ok(next) = try iter.next_field() else { return .None }
+        let .Some(field) = next else { break }
+        let .Ok(name) = try field.key_str() else { return .None }
+        if name != "sha256" && name != "version" && name != "executable" {
+            return .None
+        }
+        if !seen.insert(move name) {
+            return .None
+        }
+    }
+    if seen.len() != 3u64 {
+        return .None
+    }
+    let .Ok(sha_field) = try root.field("sha256") else { return .None }
+    let .Ok(sha256) = try sha_field.as_str() else { return .None }
+    let .Ok(ver_field) = try root.field("version") else { return .None }
+    let .Ok(version) = try ver_field.as_str() else { return .None }
+    let .Ok(exe_field) = try root.field("executable") else { return .None }
+    let .Ok(executable) = try exe_field.as_str() else { return .None }
+    let receipt = Updater.Receipt {
+        sha256: sha256.clone()
+        version: version.clone()
+        executable: executable.clone()
+    }
+    if !receipt.is_valid() {
+        return .None
+    }
+    .Some(move receipt)
+}
+
+/// Atomically writes `updates/installed.json` (mode `0600`) with the exact 3-field oracle schema.
+priv fn write_installed_receipt(
+    updates_dir: str,
+    receipt: Updater.Receipt,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    if !receipt.is_valid() {
+        return .Err("invalid update receipt fields")
+    }
+    if ensure_updates_dir(updates_dir) is .Err(message) {
+        return .Err(message)
+    }
+    let path = std.path.join(updates_dir, UPDATER_RECEIPT_FILE)
+    let encoded = encode_installed_receipt(receipt)
+    match try spaceman.store.write_atomic_owner_only(path, encoded) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(
+            "could not write update receipt: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+}
+
+/// Returns the installed archive SHA-256 from `updates/installed.json` iff its `executable` digest
+/// matches the running `exe_path` in constant time.
+priv fn read_running_receipt_sha(
+    updates_dir: str,
+    exe_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(updates_dir, UPDATER_RECEIPT_FILE)
+    let .Ok(.Some(bytes)) = read_optional_regular(path, UPDATER_MAX_RECEIPT_BYTES) else {
+        return .None
+    }
+    let .Some(receipt) = decode_installed_receipt(bytes.view_of()) else {
+        return .None
+    }
+    let .Ok(running_sha) = sha256_file_bounded(exe_path, UPDATER_MAX_EXE_BYTES) else {
+        return .None
+    }
+    if !std.crypto.ct_eq(receipt.executable, running_sha) {
+        return .None
+    }
+    .Some(receipt.sha256)
+}
+
+/// Reads `updates/retained-recovery` into a sorted, deduplicated set.
+/// Returns `.Err` (fail closed) if the file exists and is unreadable, non-regular, `> 64 KiB`,
+/// invalid UTF-8, missing its trailing newline, or contains any blank or malformed entry.
+priv fn read_retained_recovery(
+    updates_dir: str,
+) -> std.Result<std.BTreeSet<str>, str> needs { std.sys.Fs } {
+    let path = std.path.join(updates_dir, UPDATER_RETAINED_FILE)
+    let bytes = match read_optional_regular(path, UPDATER_MAX_RETAINED_BYTES) {
+        .Ok(.None) => return .Ok(std.BTreeSet.new<str>())
+        .Ok(.Some(found)) => found
+        .Err(message) => return .Err(message)
+    }
+    let text = match try bytes.to_str() {
+        .Ok(decoded) => decoded
+        .Err(_) => return .Err("retained-recovery is not valid UTF-8")
+    }
+    if text.is_empty() {
+        return .Err("retained-recovery is empty")
+    }
+    let entries = std.BTreeSet.new<str>()
+    if !text.ends_with("\n") {
+        return .Err("retained-recovery is truncated")
+    }
+    let body = text[0u64..text.len() - 1u64].clone()
+    if body.is_empty() {
+        return .Err("retained-recovery contains an invalid entry")
+    }
+    for line in body.split("\n") {
+        if !is_valid_retained_entry(line) {
+            return .Err("retained-recovery contains an invalid entry")
+        }
+        let _ = entries.insert(line.clone())
+    }
+    .Ok(move entries)
+}
+
+priv fn write_retained_recovery(
+    updates_dir: str,
+    entries: std.BTreeSet<str>,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    let rendered = ""
+    for item in entries.to_vec_cloned() {
+        rendered.push(item)
+        rendered.push("\n")
+    }
+    if rendered.is_empty() {
+        return .Err("retained-recovery cannot be written empty")
+    }
+    if rendered.len() > UPDATER_MAX_RETAINED_BYTES {
+        return .Err("retained-recovery exceeds maximum size")
+    }
+    let path = std.path.join(updates_dir, UPDATER_RETAINED_FILE)
+    match try spaceman.store.write_atomic_owner_only(path, rendered) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(
+            "could not write retained-recovery: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+}
+
+/// Durably records `stage_dir` (plus its basename and resolved path) in `updates/retained-recovery`
+/// (mode `0600`). Refuses to overwrite an existing unreadable or corrupt `retained-recovery` file.
+priv fn record_retained_recovery(
+    updates_dir: str,
+    stage_dir: str,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    if !is_valid_retained_entry(stage_dir) {
+        return .Err("invalid retained recovery path")
+    }
+    if ensure_updates_dir(updates_dir) is .Err(message) {
+        return .Err(message)
+    }
+    let entries = match read_retained_recovery(updates_dir) {
+        .Ok(existing) => existing
+        .Err(message) => return .Err(message)
+    }
+    let _ = entries.insert(stage_dir.clone())
+    if (try std.path.file_name(stage_dir)) is .Ok(name) {
+        if is_staging_dir_name(name) {
+            let _ = entries.insert(move name)
+        }
+    }
+    if (try std.sys.Fs.resolve(stage_dir)) is .Ok(resolved) {
+        if is_valid_retained_entry(resolved) {
+            let _ = entries.insert(move resolved)
+        }
+    }
+    write_retained_recovery(updates_dir, entries)
+}
+
+/// Removes `stage_dir` (plus its basename and resolved path) from `updates/retained-recovery`.
+/// Refuses to overwrite a corrupt file; deletes the file when no retained entries remain.
+priv fn remove_retained_recovery(
+    updates_dir: str,
+    stage_dir: str,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    let entries = match read_retained_recovery(updates_dir) {
+        .Ok(existing) => existing
+        .Err(message) => return .Err(message)
+    }
+    let _ = entries.remove(stage_dir)
+    if (try std.path.file_name(stage_dir)) is .Ok(name) {
+        let _ = entries.remove(name)
+        if (try std.path.parent(stage_dir)) is .Ok(parent) {
+            if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_parent) {
+                let _ = entries.remove(std.path.join(resolved_parent, name))
+            }
+        }
+    }
+    if (try std.sys.Fs.resolve(stage_dir)) is .Ok(resolved) {
+        let _ = entries.remove(resolved)
+    }
+    if entries.is_empty() {
+        let path = std.path.join(updates_dir, UPDATER_RETAINED_FILE)
+        return match try std.sys.Fs.remove(path) {
+            .Ok(()) => .Ok(())
+            .Err(error) => if error.kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(
+                    "could not remove retained-recovery: ${spaceman.store.format_os_error(error)}",
+                )
+            }
+        }
+    }
+    write_retained_recovery(updates_dir, entries)
+}
+
+/// Removes stale `.spaceman-update-*` and legacy `.Spaceman-update-*` real directories beside
+/// `bundle_path`. Skips symlinks, non-directories, `retained-recovery` entries, `running_parent`,
+/// and `keep`. Fails closed (does nothing) if `retained-recovery` exists and cannot be read.
+priv fn cleanup_stale_staging(
+    bundle_path: str,
+    updates_dir: str,
+    keep: Option<str>,
+) needs { std.sys.Fs } {
+    let .Ok(retained) = read_retained_recovery(updates_dir) else { return }
+    let .Ok(raw_parent) = try std.path.parent(bundle_path) else { return }
+    let .Ok(parent) = try std.sys.Fs.resolve(raw_parent) else { return }
+    let running_parent: Option<str> = match try std.sys.Fs.resolve(bundle_path) {
+        .Ok(resolved) => match try std.path.parent(resolved) {
+            .Ok(dir) => .Some(dir)
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+    let .Ok(entries) = try std.sys.Fs.list(parent) else { return }
+    for entry in entries {
+        let name = entry.name
+        if !is_staging_dir_name(name) {
+            continue
+        }
+        let full_path = std.path.join(parent, name)
+        if retained.contains(name) || retained.contains(full_path) {
+            continue
+        }
+        if running_parent is .Some(running_dir) && running_dir == full_path {
+            continue
+        }
+        if keep is .Some(kept_name) && kept_name == name {
+            continue
+        }
+        let .Ok(entry_stat) = try std.sys.Fs.stat(full_path) else { continue }
+        if !(entry_stat.kind is .Dir) {
+            continue
+        }
+        match try std.sys.Fs.remove_tree(full_path) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}
+
+/// Removes stale `.spaceman-fetch-*` real directories under `updates_dir`, leaving symlinks,
+/// regular files, and Rust's 64-hex download directories untouched.
+priv fn cleanup_stale_fetches(updates_dir: str) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(updates_dir) else { return }
+    for entry in entries {
+        let name = entry.name
+        if !is_fetch_dir_name(name) {
+            continue
+        }
+        let full_path = std.path.join(updates_dir, name)
+        let .Ok(entry_stat) = try std.sys.Fs.stat(full_path) else { continue }
+        if !(entry_stat.kind is .Dir) {
+            continue
+        }
+        match try std.sys.Fs.remove_tree(full_path) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}

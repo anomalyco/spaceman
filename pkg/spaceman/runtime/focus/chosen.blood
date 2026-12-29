@@ -1,0 +1,217 @@
+/// Empty-workspace focus intent across displays: entered when directional focus (Option+H/J/K/L)
+/// lands on an empty monitor or when an explicit workspace switch shows an empty workspace on
+/// another display.
+///
+/// Showing an empty workspace focuses no `AXWindow`, so the window on the display the user came
+/// from stays reported as focused by Accessibility; while the choice stands, commands treat that
+/// lagging report as no focus and act on the chosen empty workspace (including adopting newly
+/// opened windows there).
+namespace spaceman.runtime
+
+/// The empty workspace chosen last and the focus report(s) left behind when it was chosen.
+@derive(Eq, Show)
+priv struct EmptyChoice {
+    priv workspace: spaceman.WorkspaceId
+    priv stale: Vec<Option<spaceman.PhysicalWindowId>>
+    priv always_on: bool
+    priv chosen_at: std.time.Instant
+}
+
+priv fn empty_choice_explains(
+    choice: EmptyChoice,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> bool {
+    (reported.is_none() && choice.always_on) || choice.stale.contains(reported)
+}
+
+priv fn focus_tracker_empty_choice(tracker: FocusTracker) -> Option<view EmptyChoice> {
+    match tracker.empty_choice {
+        .Some(choice) => .Some(choice)
+        .None => .None
+    }
+}
+
+priv fn focus_tracker_set_empty_choice(
+    mut tracker: FocusTracker,
+    move choice: Option<EmptyChoice>,
+) {
+    tracker.empty_choice = move choice
+}
+
+priv fn record_stale_empty_choice(
+    mut tracker: FocusTracker,
+    window: spaceman.PhysicalWindowId,
+) {
+    if tracker.empty_choice.take() is .Some(choice) {
+        let entry: Option<spaceman.PhysicalWindowId> = .Some(window)
+        if !choice.stale.contains(entry) {
+            choice.stale.push(entry)
+        }
+        tracker.empty_choice = .Some(move choice)
+    }
+}
+
+/// Records `workspace` as the focused empty display after `Focus(direction)` crossed onto it.
+priv fn note_directional_empty_choice(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    reported: Option<spaceman.PhysicalWindowId>,
+    origin: Option<spaceman.PhysicalWindowId>,
+    move in_flight: Vec<Option<spaceman.PhysicalWindowId>>,
+) needs { Backend } {
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+    if origin.is_some() && !stale.contains(origin) {
+        stale.push(origin)
+    }
+    for entry in in_flight {
+        if !stale.contains(entry) {
+            stale.push(entry)
+        }
+    }
+    let chosen_at = Backend.now()
+    focus_tracker_set_empty_choice(
+        mut runtime.focus,
+        .Some(EmptyChoice {
+            workspace
+            stale: move stale
+            always_on: true
+            chosen_at
+        }),
+    )
+}
+
+priv fn active_always_on_choice(runtime: WorkspaceRuntime) -> Option<EmptyChoice> {
+    match focus_tracker_empty_choice(runtime.focus) {
+        .Some(choice) if choice.always_on => .Some(choice.to_owned())
+        _ => .None
+    }
+}
+
+/// After an explicit switch to `workspace` (a key, `ctl switch`, the menu, or the HUD), remembers
+/// it as chosen when it shows empty while a window of another visible workspace kept focus (or
+/// continues an already-active directional empty choice).
+priv fn note_workspace_choice(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+    move prior_always_on: Option<EmptyChoice>,
+) needs { Backend } {
+    let previous_always_on: Option<EmptyChoice> = match move prior_always_on {
+        .Some(choice) => .Some(move choice)
+        .None => active_always_on_choice(runtime)
+    }
+    let always_on = previous_always_on.is_some() || runtime.config.per_display_workspaces()
+    let left = Backend.focused_window()
+    let kept_elsewhere = match left {
+        .Some(window) => focus_chosen_kept_elsewhere(mut runtime, window, workspace, outputs)
+        .None => previous_always_on.is_some()
+    }
+    let chosen = focus_tracker_history(runtime.focus).current == .Some(workspace)
+        && is_workspace_visible(runtime, workspace, outputs)
+        && runtime.workspaces.windows(workspace).is_empty()
+        && kept_elsewhere
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = [left]
+    if previous_always_on is .Some(previous) {
+        for entry in previous.stale {
+            if !stale.contains(entry) {
+                stale.push(entry)
+            }
+        }
+    }
+    let chosen_at = Backend.now()
+    let next: Option<EmptyChoice> = if chosen {
+        .Some(EmptyChoice {
+            workspace
+            stale: move stale
+            always_on
+            chosen_at
+        })
+    } else {
+        .None
+    }
+    focus_tracker_set_empty_choice(mut runtime.focus, move next)
+}
+
+/// Whether `window`, still focused, is seen on another visible workspace than `workspace` (whether
+/// managed, pinned, or unmanaged, #532).
+priv fn focus_chosen_kept_elsewhere(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> bool needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    match shown_workspace_for(mut runtime, window, visible.view_of(), outputs) {
+        .Some(entry) => entry.workspace != workspace
+        .None => false
+    }
+}
+
+/// Ends the choice once its workspace leaves the screen, or when the user clicks on another
+/// display (such as clicking back on the window that already kept macOS focus).
+priv fn settle_empty_choice(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let .Some(choice_view) = focus_tracker_empty_choice(runtime.focus) else {
+        return
+    }
+    let choice = choice_view.to_owned()
+    if !is_workspace_visible(runtime, choice.workspace, outputs) {
+        focus_tracker_set_empty_choice(mut runtime.focus, .None)
+        return
+    }
+    let choice_display = outputs.resolve(runtime.workspaces.assignment(choice.workspace))
+    if Backend.pointer_location() is .Some(point)
+        && outputs.display_for_point(point).id != choice_display.id
+    {
+        let elapsed_secs = spaceman.duration_to_secs_f64(
+            spaceman.elapsed_since(choice.chosen_at, Backend.now()),
+        )
+        let clicked_since = Backend.mouse_down() || match Backend.recent_input() {
+            .Some(input) => input.mouse_down < elapsed_secs
+            .None => false
+        }
+        if clicked_since {
+            focus_tracker_set_empty_choice(mut runtime.focus, .None)
+            focus_tracker_clear_guard(mut runtime.focus)
+        }
+    }
+}
+
+/// Whether the empty workspace chosen last still stands for focus given what Accessibility reports
+/// now, without settling anything.
+priv fn empty_choice_stands(
+    runtime: WorkspaceRuntime,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> bool {
+    let .Some(choice) = focus_tracker_empty_choice(runtime.focus) else {
+        return false
+    }
+    let workspace = choice.workspace
+    if !empty_choice_explains(choice, reported)
+        || focus_tracker_history(runtime.focus).current != .Some(workspace)
+        || !runtime.workspaces.windows(workspace).is_empty()
+    {
+        return false
+    }
+    for (_, active) in runtime.workspaces.active_lanes() {
+        if active == workspace {
+            return true
+        }
+    }
+    false
+}
+
+/// `empty_choice_stands`, ending the choice when it no longer does: a different report, or the
+/// workspace gaining a window or leaving the screen.
+priv fn holds_empty_choice(
+    mut runtime: WorkspaceRuntime,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> bool {
+    let holds = empty_choice_stands(runtime, reported)
+    if !holds {
+        focus_tracker_set_empty_choice(mut runtime.focus, .None)
+    }
+    holds
+}

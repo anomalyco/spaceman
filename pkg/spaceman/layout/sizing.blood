@@ -1,0 +1,815 @@
+/// Drag resize, keyboard resize, exact-extent resize, balancing, and minimum-size fitting.
+namespace spaceman
+
+/// Shortfalls this small are readback noise, not a refused size.
+priv const LAYOUT_MINIMUM_TOLERANCE: i32 = 2
+
+/// The smallest cell each tile may be given by a size edit: a known minimum
+/// window size (its cell, gap included) or else the floor every tile keeps.
+@derive(Eq, Show)
+pub struct Minimums {
+    pub known: Option<std.BTreeMap<SlotId, (i32, i32)>> = .None
+    pub floor: i32 = MIN_TILE_EXTENT
+}
+
+pub fn Minimums.floor_only() -> Minimums {
+    Minimums {}
+}
+
+pub fn Minimums.with_floor(floor: i32) -> Minimums {
+    Minimums { known: .None, floor }
+}
+
+pub fn Minimums.with_known(
+    move known: std.BTreeMap<SlotId, (i32, i32)>,
+    floor: i32,
+) -> Minimums {
+    Minimums { known: .Some(move known), floor }
+}
+
+priv fn Minimums.leaf(minimums: Minimums, slot: SlotId, axis: Axis) -> i32 {
+    let known = match minimums.known {
+        .Some(map) => match map.get_cloned(slot) {
+            .Some((width, height)) => match axis {
+                .Horizontal => width
+                .Vertical => height
+            }
+            .None => 0
+        }
+        .None => 0
+    }
+    std.num.max(known, minimums.floor)
+}
+
+@derive(Eq, Show)
+priv struct LayoutResizeCandidate {
+    priv path: Vec<u64>
+    priv boundary: u64
+    priv coordinate: i32
+    priv delta: i32
+}
+
+@derive(Eq, Show)
+priv struct LayoutSplitSnapshot {
+    priv frame: Rect
+    priv axis: Axis
+    priv frames: Vec<Rect>
+    priv minimums: Vec<i32>
+}
+
+pub fn LayoutTree.resize(mut tree: LayoutTree, slot: SlotId, current: Rect, output: Rect) -> bool {
+    let floor = Minimums.floor_only()
+    tree.resize_within(slot, current, output, floor)
+}
+
+pub fn LayoutTree.resize_by(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    direction: ResizeDirection,
+    amount: i32,
+    output: Rect,
+) -> bool {
+    let floor = Minimums.floor_only()
+    tree.resize_by_within(slot, direction, amount, output, floor)
+}
+
+pub fn LayoutTree.resize_to(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    axis: Axis,
+    target: i32,
+    output: Rect,
+) -> bool {
+    let floor = Minimums.floor_only()
+    tree.resize_to_within(slot, axis, target, output, floor)
+}
+
+pub fn LayoutTree.balance(mut tree: LayoutTree, slot: SlotId, output: Rect) -> bool {
+    let floor = Minimums.floor_only()
+    tree.balance_within(slot, output, floor)
+}
+
+/// Reads a tile the user resized to `current` as the split boundaries it moved.
+pub fn LayoutTree.resize_within(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    current: Rect,
+    output: Rect,
+    minimums: Minimums,
+) -> bool {
+    let expected_opt: Option<Rect> = .None
+    for entry in tree.placements(output) {
+        let (candidate, frame) = entry
+        if candidate == slot {
+            expected_opt = .Some(frame)
+            break
+        }
+    }
+    let .Some(expected) = expected_opt else {
+        return false
+    }
+    // A corner drag can cross one boundary on each axis. The two edits
+    // affect independent coordinates, even when one split contains the other.
+    let changed = false
+    for axis in [Axis.Horizontal, .Vertical] {
+        let start_path: Vec<u64> = []
+        if sizing_resize_candidate(tree.root, slot, current, expected, output, move start_path, axis) is .Some(candidate) {
+            if sizing_apply_resize(mut tree, candidate, output, minimums) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn sizing_apply_resize(
+    mut tree: LayoutTree,
+    candidate: LayoutResizeCandidate,
+    output: Rect,
+    minimums: Minimums,
+) -> bool {
+    if std.i64.abs(candidate.delta.to_i64()) <= 2 {
+        return false
+    }
+    let .Some(snap) = sizing_snapshot_at(tree.root, output, candidate.path, 0, minimums) else {
+        return false
+    }
+    let before = candidate.boundary
+    let after = before + 1
+    if after >= snap.frames.len() || after >= snap.minimums.len() {
+        return false
+    }
+    let pair_start = snap.frames[before].leading(snap.axis).to_i64()
+    let pair_end = snap.frames[after].trailing(snap.axis).to_i64()
+    let before_minimum = snap.minimums[before].to_i64()
+    let after_minimum = snap.minimums[after].to_i64()
+    if pair_end - pair_start < before_minimum + after_minimum {
+        return false
+    }
+    let boundary = std.num.clamp(
+        candidate.coordinate.to_i64(),
+        pair_start + before_minimum,
+        pair_end - after_minimum,
+    )
+    let weights = sizing_pair_weights(
+        snap.frames,
+        snap.axis,
+        (before, (boundary - pair_start).to_i32()),
+        (after, (pair_end - boundary).to_i32()),
+    )
+    sizing_apply_weights(mut tree, candidate.path, weights)
+    true
+}
+
+pub fn LayoutTree.resize_by_within(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    direction: ResizeDirection,
+    amount: i32,
+    output: Rect,
+    minimums: Minimums,
+) -> bool {
+    let start_path: Vec<u64> = []
+    let .Some((path, index)) = sizing_immediate_parent(tree.root, slot, move start_path) else {
+        return false
+    }
+    let .Some(snap) = sizing_snapshot_at(tree.root, output, path, 0, minimums) else {
+        return false
+    }
+    let count = snap.frames.len()
+    let neighbor = if index + 1 < count {
+        index + 1
+    } else if index > 0 {
+        index - 1
+    } else {
+        return false
+    }
+    let current_extent = snap.frames[index].extent(snap.axis).to_i64()
+    let neighbor_extent = snap.frames[neighbor].extent(snap.axis).to_i64()
+    let pair_extent = current_extent + neighbor_extent
+    let focused_minimum = snap.minimums[index].to_i64()
+    let neighbor_minimum = snap.minimums[neighbor].to_i64()
+    if pair_extent < focused_minimum + neighbor_minimum {
+        return false
+    }
+    let delta = match direction {
+        .Shrink => -amount.to_i64()
+        .Grow => amount.to_i64()
+    }
+    let focused_extent = std.num.clamp(
+        current_extent + delta,
+        focused_minimum,
+        pair_extent - neighbor_minimum,
+    )
+    if focused_extent == current_extent {
+        return false
+    }
+    let weights = sizing_pair_weights(
+        snap.frames,
+        snap.axis,
+        (index, focused_extent.to_i32()),
+        (neighbor, (pair_extent - focused_extent).to_i32()),
+    )
+    sizing_apply_weights(mut tree, path, weights)
+    true
+}
+
+/// Set the focused tile's extent along `axis` at the nearest split on that axis. The
+/// split's other children give or take the difference in proportion to their size (or to
+/// what each can spare above its nested minimum), so their relative sizes hold.
+pub fn LayoutTree.resize_to_within(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    axis: Axis,
+    target: i32,
+    output: Rect,
+    minimums: Minimums,
+) -> bool {
+    let start_path: Vec<u64> = []
+    let .Some((path, index)) = sizing_nearest_split_on(tree.root, slot, axis, move start_path) else {
+        return false
+    }
+    let .Some(snap) = sizing_snapshot_at(tree.root, output, path, 0, minimums) else {
+        return false
+    }
+    let extents = Vec.with_capacity<i32>(snap.frames.len())
+    for frame in snap.frames {
+        extents.push(frame.extent(axis))
+    }
+    let .Some(sized) = sizing_extents_with(extents, snap.minimums, index, target) else {
+        return false
+    }
+    if sized == extents {
+        return false
+    }
+    let weights = Vec.with_capacity<u32>(sized.len())
+    for ext in sized {
+        weights.push(sizing_pixel_weight(ext))
+    }
+    sizing_apply_weights(mut tree, path, weights)
+    true
+}
+
+pub fn LayoutTree.balance_within(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    output: Rect,
+    minimums: Minimums,
+) -> bool {
+    let start_path: Vec<u64> = []
+    let .Some((path, _)) = sizing_immediate_parent(tree.root, slot, move start_path) else {
+        return false
+    }
+    let .Some(snap) = sizing_snapshot_at(tree.root, output, path, 0, minimums) else {
+        return false
+    }
+    let total = snap.frame.extent(snap.axis).to_i64()
+    let min_sum: i64 = 0
+    for minimum in snap.minimums {
+        min_sum += minimum.to_i64()
+    }
+    if min_sum > total {
+        return false
+    }
+    let low: i64 = 0
+    let high: i64 = total
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        let needed: i64 = 0
+        for minimum in snap.minimums {
+            needed += std.num.max(minimum.to_i64(), middle)
+        }
+        if needed <= total {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    let extents = Vec.with_capacity<i32>(snap.minimums.len())
+    let used: i64 = 0
+    for minimum in snap.minimums {
+        let ext = std.num.max(minimum.to_i64(), low)
+        extents.push(ext.to_i32())
+        used += ext
+    }
+    let remainder = total - used
+    let low_i32 = low.to_i32()
+    for index in 0..extents.len() {
+        if remainder == 0 {
+            break
+        }
+        if extents[index] == low_i32 {
+            extents[index] = extents[index] + 1
+            remainder -= 1
+        }
+    }
+    if !sizing_any_extent_differs(snap.frames, snap.axis, extents) {
+        return false
+    }
+    let weights = Vec.with_capacity<u32>(extents.len())
+    for ext in extents {
+        weights.push(sizing_pixel_weight(ext))
+    }
+    sizing_apply_weights(mut tree, path, weights)
+    true
+}
+
+/// Give every tile at least its window's known minimum `(width, height)`,
+/// taking the space from siblings in proportion to what each can spare.
+/// Splits whose minimums cannot all fit are left unchanged.
+pub fn LayoutTree.fit_minimums(
+    mut tree: LayoutTree,
+    output: Rect,
+    minimums: std.BTreeMap<SlotId, (i32, i32)>,
+) -> bool {
+    let root = layout_take_root(mut tree, .Horizontal)
+    let (next, changed) = sizing_fit_node(move root, output, minimums)
+    layout_set_root(mut tree, move next)
+    changed
+}
+
+priv fn sizing_snapshot_at(
+    node: LayoutNode,
+    frame: Rect,
+    path: [u64],
+    depth: u64,
+    minimums: Minimums,
+) -> Option<LayoutSplitSnapshot> {
+    let .Split { axis, children, .. } = node else {
+        return .None
+    }
+    let frames = layout_partition_children(frame, axis, children)
+    if depth == path.len() {
+        let child_mins = Vec.with_capacity<i32>(children.len())
+        for child in children {
+            child_mins.push(sizing_minimum_extent(child.node, axis, minimums))
+        }
+        return .Some(LayoutSplitSnapshot {
+            frame
+            axis
+            frames: move frames
+            minimums: move child_mins
+        })
+    }
+    let index = path[depth]
+    if index >= children.len() || index >= frames.len() {
+        return .None
+    }
+    sizing_snapshot_at(children[index].node, frames[index], path, depth + 1, minimums)
+}
+
+priv fn sizing_apply_weights(mut tree: LayoutTree, path: [u64], weights: [u32]) {
+    let root = layout_take_root(mut tree, .Horizontal)
+    layout_set_root(mut tree, sizing_set_weights_at(move root, path, 0, weights))
+}
+
+priv fn sizing_set_weights_at(
+    move node: LayoutNode,
+    path: [u64],
+    depth: u64,
+    weights: [u32],
+) -> LayoutNode {
+    match move node {
+        .Leaf(slot) => .Leaf(slot)
+        .Split { axis, auto_axis, children } => {
+            if depth == path.len() {
+                let out = Vec.with_capacity<LayoutChild>(children.len())
+                let index: u64 = 0
+                for child in move children {
+                    let updated = move child
+                    if index < weights.len() {
+                        layout_child_set_weight(mut updated, weights[index])
+                    }
+                    out.push(move updated)
+                    index += 1
+                }
+                return .Split { axis, auto_axis, children: move out }
+            }
+            let target = path[depth]
+            let out = Vec.with_capacity<LayoutChild>(children.len())
+            let index: u64 = 0
+            for child in move children {
+                if index == target {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    out.push(layout_child(weight, sizing_set_weights_at(move child_node, path, depth + 1, weights)))
+                } else {
+                    out.push(move child)
+                }
+                index += 1
+            }
+            .Split { axis, auto_axis, children: move out }
+        }
+    }
+}
+
+priv fn sizing_resize_candidate(
+    node: LayoutNode,
+    slot: SlotId,
+    current: Rect,
+    expected: Rect,
+    frame: Rect,
+    move path: Vec<u64>,
+    drag_axis: Axis,
+) -> Option<LayoutResizeCandidate> {
+    let .Split { axis, children, .. } = node else {
+        return .None
+    }
+    let frames = layout_partition_children(frame, axis, children)
+    let index = (children.find_index { child => layout_node_contains(child.node, slot) })?
+    if index >= frames.len() {
+        return .None
+    }
+    let child_frame = frames[index]
+    let candidates: Vec<LayoutResizeCandidate> = []
+    if axis == drag_axis && index > 0 && expected.leading(axis) == child_frame.leading(axis) {
+        let coordinate = current.leading(axis)
+        candidates.push(LayoutResizeCandidate {
+            path: path.clone()
+            boundary: index - 1
+            coordinate
+            delta: coordinate - child_frame.leading(axis)
+        })
+    }
+    if axis == drag_axis
+        && index + 1 < children.len()
+        && expected.trailing(axis) == child_frame.trailing(axis)
+    {
+        let coordinate = current.trailing(axis)
+        candidates.push(LayoutResizeCandidate {
+            path: path.clone()
+            boundary: index
+            coordinate
+            delta: coordinate - child_frame.trailing(axis)
+        })
+    }
+    let child_path = move path
+    child_path.push(index)
+    if sizing_resize_candidate(
+        children[index].node,
+        slot,
+        current,
+        expected,
+        child_frame,
+        move child_path,
+        drag_axis,
+    ) is .Some(nested) {
+        candidates.push(move nested)
+    }
+    // Match Rust `Iterator::max_by_key`: ties pick the last candidate.
+    let best: Option<LayoutResizeCandidate> = .None
+    let best_abs: i64 = -1
+    for candidate in move candidates {
+        let abs_delta = std.i64.abs(candidate.delta.to_i64())
+        if abs_delta >= best_abs {
+            best_abs = abs_delta
+            best = .Some(move candidate)
+        }
+    }
+    best
+}
+
+/// `extents` with child `index` set to `target`, clamped so every child keeps its minimum.
+/// The others grow in proportion to their extents, or shrink in proportion to their slack.
+/// `.None` when the minimums cannot all fit.
+priv fn sizing_extents_with(
+    extents: [i32],
+    minimums: [i32],
+    index: u64,
+    target: i32,
+) -> Option<Vec<i32>> {
+    if index >= extents.len() || extents.len() != minimums.len() {
+        return .None
+    }
+    let total: i64 = 0
+    for ext in extents {
+        total += ext.to_i64()
+    }
+    let min_sum: i64 = 0
+    for minimum in minimums {
+        min_sum += minimum.to_i64()
+    }
+    let own_min = minimums[index].to_i64()
+    let others_minimum = min_sum - own_min
+    if own_min + others_minimum > total {
+        return .None
+    }
+    let focused = std.num.clamp(target.to_i64(), own_min, total - others_minimum)
+    // Positive: the others grow by this much; negative: they shrink.
+    let change = (total - focused) - (total - extents[index].to_i64())
+    let others: Vec<u64> = []
+    let weights: Vec<i64> = []
+    let caps: Vec<i64> = []
+    for other in 0..extents.len() {
+        if other == index {
+            continue
+        }
+        others.push(other)
+        if change > 0 {
+            weights.push(std.num.max(extents[other], 1).to_i64())
+            caps.push(std.i64.MAX)
+        } else {
+            let slack = std.num.max(extents[other].to_i64() - minimums[other].to_i64(), 0i64)
+            weights.push(slack)
+            caps.push(slack)
+        }
+    }
+    let shares = sizing_spread(std.i64.abs(change), weights, caps)
+    let sized = Vec.with_capacity<i32>(extents.len())
+    for ext in extents {
+        sized.push(ext)
+    }
+    sized[index] = focused.to_i32()
+    for pos in 0..others.len() {
+        let other = others[pos]
+        let share_i64 = std.num.min(shares[pos], std.i32.MAX.to_i64())
+        let share = share_i64.to_i32()
+        sized[other] = if change > 0 { sized[other] + share } else { sized[other] - share }
+    }
+    .Some(move sized)
+}
+
+/// `amount` split over `weights` in proportion, in whole points, no share above its cap.
+priv fn sizing_spread(amount: i64, weights: [i64], caps: [i64]) -> Vec<i64> {
+    let total: i64 = 0
+    for weight in weights {
+        total += weight
+    }
+    let shares = Vec.with_capacity<i64>(weights.len())
+    let used: i64 = 0
+    for index in 0..weights.len() {
+        let share = if total == 0 {
+            0i64
+        } else {
+            std.num.min(amount * weights[index] / total, caps[index])
+        }
+        shares.push(share)
+        used += share
+    }
+    let left = amount - used
+    while left > 0 {
+        let before = left
+        for index in 0..shares.len() {
+            if left > 0 && shares[index] < caps[index] {
+                shares[index] = shares[index] + 1
+                left -= 1
+            }
+        }
+        if left == before {
+            break
+        }
+    }
+    shares
+}
+
+/// The deepest split on `axis` with more than one child that contains `slot`, and the index of
+/// the child holding it: the split whose boundaries set the tile's extent along `axis`.
+priv fn sizing_nearest_split_on(
+    node: LayoutNode,
+    slot: SlotId,
+    axis: Axis,
+    move path: Vec<u64>,
+) -> Option<(Vec<u64>, u64)> {
+    let .Split { axis: split_axis, children, .. } = node else {
+        return .None
+    }
+    let index = (children.find_index { child => layout_node_contains(child.node, slot) })?
+    let child_path = path.clone()
+    child_path.push(index)
+    if sizing_nearest_split_on(children[index].node, slot, axis, move child_path) is .Some(found) {
+        return .Some(move found)
+    }
+    if split_axis == axis && children.len() > 1 {
+        .Some((move path, index))
+    } else {
+        .None
+    }
+}
+
+priv fn sizing_pixel_weight(ext: i32) -> u32 {
+    if ext <= 1 {
+        1
+    } else {
+        ext.to_u32()
+    }
+}
+
+priv fn sizing_pair_weights(
+    frames: [Rect],
+    axis: Axis,
+    first: (u64, i32),
+    second: (u64, i32),
+) -> Vec<u32> {
+    let weights = Vec.with_capacity<u32>(frames.len())
+    for frame in frames {
+        weights.push(sizing_pixel_weight(frame.extent(axis)))
+    }
+    weights[first.0] = sizing_pixel_weight(first.1)
+    weights[second.0] = sizing_pixel_weight(second.1)
+    weights
+}
+
+/// The split a keyboard resize or balance of `slot` acts on, and the index of the child that
+/// holds it: the split directly holding the tile, or, when that is a one-child split kept for
+/// its direction (#611), the nearest ancestor where the tile has a sibling.
+priv fn sizing_immediate_parent(
+    node: LayoutNode,
+    slot: SlotId,
+    move path: Vec<u64>,
+) -> Option<(Vec<u64>, u64)> {
+    let (found_path, index, _) = sizing_parent(node, slot, move path)?
+    .Some((move found_path, index))
+}
+
+priv fn sizing_parent(
+    node: LayoutNode,
+    slot: SlotId,
+    move path: Vec<u64>,
+) -> Option<(Vec<u64>, u64, u64)> {
+    let .Split { children, .. } = node else {
+        return .None
+    }
+    let index = (children.find_index { child => layout_node_contains(child.node, slot) })?
+    if layout_node_is_leaf(children[index].node, slot) {
+        return .Some((move path, index, children.len()))
+    }
+    let child_path = path.clone()
+    child_path.push(index)
+    let nested = sizing_parent(children[index].node, slot, move child_path)?
+    if nested.2 == 1 && children.len() > 1 {
+        .Some((move path, index, children.len()))
+    } else {
+        .Some(move nested)
+    }
+}
+
+priv fn sizing_split_extent(node: LayoutNode, axis: Axis, leaf: SlotId -> i32) -> i32 {
+    match node {
+        .Leaf(slot) => leaf(slot)
+        .Split { axis: split_axis, children, .. } => {
+            if split_axis == axis {
+                let total: i32 = 0
+                for child in children {
+                    total = std.i32.saturating_add(total, sizing_split_extent(child.node, axis, leaf))
+                }
+                total
+            } else {
+                let best: i32 = 0
+                let seen = false
+                for child in children {
+                    let ext = sizing_split_extent(child.node, axis, leaf)
+                    if !seen || ext > best {
+                        best = ext
+                        seen = true
+                    }
+                }
+                best
+            }
+        }
+    }
+}
+
+priv fn sizing_minimum_extent(node: LayoutNode, axis: Axis, minimums: Minimums) -> i32 {
+    sizing_split_extent(node, axis) { slot => minimums.leaf(slot, axis) }
+}
+
+priv fn layout_required_extent(
+    node: LayoutNode,
+    axis: Axis,
+    minimums: std.BTreeMap<SlotId, (i32, i32)>,
+) -> i32 {
+    sizing_split_extent(node, axis) { slot =>
+        let known = match minimums.get_cloned(slot) {
+            .Some((width, height)) => match axis {
+                .Horizontal => width
+                .Vertical => height
+            }
+            .None => 0
+        }
+        std.num.max(known, MIN_TILE_EXTENT)
+    }
+}
+
+priv fn sizing_fit_node(
+    move node: LayoutNode,
+    frame: Rect,
+    minimums: std.BTreeMap<SlotId, (i32, i32)>,
+) -> (LayoutNode, bool) {
+    match move node {
+        .Leaf(slot) => (.Leaf(slot), false)
+        .Split { axis, auto_axis, children } => {
+            let initial_frames = layout_partition_children(frame, axis, children)
+            let extents = Vec.with_capacity<i32>(initial_frames.len())
+            for child_frame in initial_frames {
+                extents.push(child_frame.extent(axis))
+            }
+            let required = Vec.with_capacity<i32>(children.len())
+            for child in children {
+                required.push(layout_required_extent(child.node, axis, minimums))
+            }
+            let changed = false
+            let updated = move children
+            if sizing_redistribute(extents, required) is .Some(fitted) {
+                let reweighted = Vec.with_capacity<LayoutChild>(updated.len())
+                let index: u64 = 0
+                for child in move updated {
+                    let item = move child
+                    if index < fitted.len() {
+                        layout_child_set_weight(mut item, sizing_pixel_weight(fitted[index]))
+                    }
+                    reweighted.push(move item)
+                    index += 1
+                }
+                updated = move reweighted
+                changed = true
+            }
+            let frames = layout_partition_children(frame, axis, updated)
+            let out = Vec.with_capacity<LayoutChild>(updated.len())
+            let index: u64 = 0
+            for child in move updated {
+                if index < frames.len() {
+                    let (weight, child_node) = layout_child_into_parts(move child)
+                    let (next_node, child_changed) = sizing_fit_node(move child_node, frames[index], minimums)
+                    if child_changed {
+                        changed = true
+                    }
+                    out.push(layout_child(weight, move next_node))
+                } else {
+                    out.push(move child)
+                }
+                index += 1
+            }
+            (.Split { axis, auto_axis, children: move out }, changed)
+        }
+    }
+}
+
+priv fn sizing_any_extent_differs(frames: [Rect], axis: Axis, extents: [i32]) -> bool {
+    let count = std.num.min(frames.len(), extents.len())
+    for index in 0..count {
+        if frames[index].extent(axis) != extents[index] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sizing_any_short(extents: [i32], required: [i32]) -> bool {
+    let count = std.num.min(extents.len(), required.len())
+    for index in 0..count {
+        if extents[index].to_i64() + LAYOUT_MINIMUM_TOLERANCE.to_i64() < required[index].to_i64() {
+            return true
+        }
+    }
+    false
+}
+
+/// Raise each extent short of its requirement and take the difference from
+/// the others in proportion to their slack. `.None` when nothing is short or
+/// the requirements do not fit.
+priv fn sizing_redistribute(extents: [i32], required: [i32]) -> Option<Vec<i32>> {
+    let count = std.num.min(extents.len(), required.len())
+    if !sizing_any_short(extents, required) {
+        return .None
+    }
+    let req_sum: i64 = 0
+    for req in required {
+        req_sum += req.to_i64()
+    }
+    let ext_sum: i64 = 0
+    for ext in extents {
+        ext_sum += ext.to_i64()
+    }
+    if req_sum > ext_sum {
+        return .None
+    }
+    let fitted = Vec.with_capacity<i32>(count)
+    let fitted_sum: i64 = 0
+    let slack = Vec.with_capacity<i32>(count)
+    let total_slack: i64 = 0
+    for index in 0..count {
+        let value = std.num.max(extents[index], required[index])
+        fitted.push(value)
+        fitted_sum += value.to_i64()
+        let spare = value - required[index]
+        slack.push(spare)
+        total_slack += spare.to_i64()
+    }
+    let deficit = fitted_sum - ext_sum
+    let taken: i64 = 0
+    for index in 0..count {
+        let share = deficit * slack[index].to_i64() / total_slack
+        fitted[index] = fitted[index] - share.to_i32()
+        taken += share
+    }
+    deficit -= taken
+    for index in 0..count {
+        if deficit == 0 {
+            break
+        }
+        if fitted[index] > required[index] {
+            fitted[index] = fitted[index] - 1
+            deficit -= 1
+        }
+    }
+    .Some(move fitted)
+}

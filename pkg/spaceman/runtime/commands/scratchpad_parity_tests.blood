@@ -1,0 +1,793 @@
+/// Ported remaining frozen oracle tests for `[labs] scratchpad`.
+///
+/// Oracle source: `src/app/tests/scratchpad.rs` (10 remaining of 21 tests; the first 11 core
+/// tests live in `pkg/spaceman/runtime/window_overlay_tests.blood`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ScratchpadParitySuite {
+}
+
+priv fn ScratchpadParitySuite.lab() -> spaceman.config.Config {
+    match (try spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n")) {
+        .Ok(config) => config
+        .Err(_) => {
+            assert false
+            spaceman.config.Config.default()
+        }
+    }
+}
+
+priv fn ScratchpadParitySuite.run_on_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn ScratchpadParitySuite.run_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    ScratchpadParitySuite.run_on_ok(mut runtime, move action, test_outputs())
+}
+
+priv fn ScratchpadParitySuite.scratchpad_ok(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.Scratchpad.Command,
+) -> CycleStatus needs { Backend } {
+    ScratchpadParitySuite.run_ok(mut runtime, .Scratchpad { command })
+}
+
+priv fn ScratchpadParitySuite.is_on_screen(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let rect = test_frame_of(window)
+    for display in test_outputs().frames() {
+        if display.contains_center(rect) {
+            return true
+        }
+    }
+    false
+}
+
+/// Where a window without a remembered size is summoned on the main display.
+priv fn ScratchpadParitySuite.summoned() -> spaceman.Rect {
+    spaceman.Scratchpad.summon_frame(test_outputs().main().frame, .None)
+}
+
+priv fn ScratchpadParitySuite.contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for window in windows {
+        if window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ScratchpadParitySuite.assert_hidden(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let pad = runtime.workspaces.scratchpad()
+    assert pad.contains(window)
+    let .Some(entry) = pad.entry(window) else {
+        assert false
+        return
+    }
+    assert entry.shown_on == .None
+    assert park_table_contains(runtime.parked, window)
+    assert Backend.TestControl.persisted_parked().contains(window)
+    assert runtime.workspaces.workspace_of_any(window) == .None
+    assert !ScratchpadParitySuite.is_on_screen(window)
+}
+
+/// Windows 10 and 20 tiled on workspace 1 and window 30 parked on workspace 2, all on the main
+/// display; window 10 is focused.
+priv fn ScratchpadParitySuite.scratchpad_runtime(
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let windows = [(w10, test_frame(50)), (w20, test_frame(500)), (w30, test_frame(200))]
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_frame(w30, test_frame(200))
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frontmost(.Some(w10.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        w10,
+        windows,
+    )))
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+    test_bind(mut runtime, spaceman.WorkspaceId.two(), w30)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert park_table_contains(runtime.parked, w30)
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+priv fn ScratchpadParitySuite.distinct_window(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(id.to_i32()), id)
+}
+
+priv fn ScratchpadParitySuite.report_focus(id: u32) needs { Backend.TestControl } {
+    let win = ScratchpadParitySuite.distinct_window(id)
+    Backend.TestControl.set_focused(.Some(win))
+    Backend.TestControl.set_frontmost(.Some(win.app))
+}
+
+priv fn ScratchpadParitySuite.act_multi_app(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend, Backend.TestControl } {
+    let focused_now = test_focused()
+    let applications: Vec<spaceman.AppObservation> = []
+    for id in [10u32, 20u32, 30u32] {
+        let win = ScratchpadParitySuite.distinct_window(id)
+        let rect = test_frame_of(win)
+        let app_focused: Option<spaceman.PhysicalWindowId> =
+            if focused_now == .Some(win) { .Some(win) } else { .None }
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: win.app
+                bundle_id: "com.example.App$id"
+            }
+            focused: app_focused
+            windows: [test_observed(win, rect)]
+        })
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+    ScratchpadParitySuite.run_ok(mut runtime, move action)
+}
+
+priv fn ScratchpadParitySuite.lag_setup() -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = ScratchpadParitySuite.distinct_window(10)
+    let w20 = ScratchpadParitySuite.distinct_window(20)
+    let w30 = ScratchpadParitySuite.distinct_window(30)
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_frame(w30, test_frame(1050))
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frontmost(.Some(w10.app))
+    let runtime = test_runtime_with_config(ScratchpadParitySuite.lab())
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+    test_bind(mut runtime, spaceman.WorkspaceId.six(), w30)
+    runtime
+}
+
+priv fn ScratchpadParitySuite.lag_shown() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = ScratchpadParitySuite.lag_setup()
+    ScratchpadParitySuite.report_focus(20)
+    let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Scratchpad { command: .Mark })
+    let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Scratchpad { command: .Toggle })
+    let w20 = ScratchpadParitySuite.distinct_window(20)
+    let .Some(entry) = runtime.workspaces.scratchpad().entry(w20) else {
+        assert false
+        return runtime
+    }
+    assert entry.shown_on == .Some(spaceman.WorkspaceId.one())
+    runtime
+}
+
+priv fn ScratchpadParitySuite.assert_hidden_ids(runtime: WorkspaceRuntime, expected: [u32]) {
+    let seen = std.BTreeSet.new<u32>()
+    let count: u64 = 0
+    for entry in runtime.workspaces.scratchpad().entries() {
+        if entry.shown_on.is_none() {
+            let _ = seen.insert(entry.window.window_id)
+            count += 1
+        }
+    }
+    assert count == expected.len()
+    assert seen.len() == expected.len()
+    for id in expected {
+        assert seen.contains(id)
+    }
+}
+
+test "scratchpad: adding a display reparks hidden windows without dropping membership" {
+    provide { Backend.Memory } {
+        let single = test_single_output()
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w10 = test_window(10)
+
+        let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, single.clone())
+        let _ = ScratchpadParitySuite.run_on_ok(
+            mut runtime,
+            .Scratchpad { command: .Mark },
+            single.clone(),
+        )
+        let hidden_before = runtime.workspaces.scratchpad().hidden()
+        assert ScratchpadParitySuite.contains_window(hidden_before.view_of(), w10)
+        let single_frames = single.frames()
+        assert !test_frame_of(w10).shows_on(single_frames.view_of())
+
+        // Connect a second display over the right parking edge: hidden scratchpad window stays hidden.
+        let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, test_outputs())
+
+        let all_displays = test_outputs().frames()
+        assert !test_frame_of(w10).shows_on(all_displays.view_of())
+        let hidden_after = runtime.workspaces.scratchpad().hidden()
+        assert ScratchpadParitySuite.contains_window(hidden_after.view_of(), w10)
+        assert runtime.workspaces.workspace_of_any(w10) == .None
+        assert park_table_contains(runtime.parked, w10)
+
+        // Summoning it still reveals it cleanly.
+        let _ = ScratchpadParitySuite.run_on_ok(
+            mut runtime,
+            .Scratchpad { command: .Toggle },
+            test_outputs(),
+        )
+        let .Some(entry) = runtime.workspaces.scratchpad().entry(w10) else {
+            assert false
+            return
+        }
+        assert entry.shown_on.is_some()
+        assert test_frame_of(w10).shows_on(all_displays.view_of())
+    }
+}
+
+test "scratchpad: delayed summon stays centered when a later cycle confirms it" {
+    provide { Backend.Memory } {
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w = test_window(10)
+
+        // Tile and then hide into scratchpad.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        assert park_table_contains(runtime.parked, w)
+        let parked_pos = test_frame_of(w)
+
+        // Simulate a lagging window server: reports the old parked frame during summon's check.
+        Backend.TestControl.set_server_frame(w, parked_pos)
+        fake_update_state { mut s => s.frozen_server_frames = true }
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        fake_update_state { mut s => s.frozen_server_frames = false }
+        let centered = test_frame_of(w)
+        assert centered == test_rect(125, 100, 750, 600)
+        assert park_table_contains(runtime.parked, w)
+        assert park_table_summon_destination(runtime.parked, w) == .Some(centered)
+
+        // Expire the retry throttle and let the window server catch up to the centered frame.
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        Backend.TestControl.set_server_frame(w, centered)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert test_frame_of(w) == centered
+        assert !park_table_contains(runtime.parked, w)
+        assert park_table_summon_destination(runtime.parked, w) == .None
+    }
+}
+
+test "scratchpad: second toggle supersedes unconfirmed summon with a park write" {
+    provide { Backend.Memory } {
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w = test_window(10)
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+
+        let parked = test_frame_of(w)
+        Backend.TestControl.set_server_frame(w, parked)
+        fake_update_state { mut s => s.frozen_server_frames = true }
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        assert park_table_summon_destination(runtime.parked, w).is_some()
+
+        let _ = Backend.TestControl.take_calls()
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        let displays = test_outputs().frames()
+        let wrote_offscreen_park = false
+        for call in Backend.TestControl.recorded_calls() {
+            if call is .SetPosition { window: target_window, target } {
+                if target_window == w && !target.shows_on(displays.view_of()) {
+                    wrote_offscreen_park = true
+                }
+            }
+        }
+        assert wrote_offscreen_park
+        assert park_table_summon_destination(runtime.parked, w) == .None
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+    }
+}
+
+test "scratchpad: background bounds reassertion reparks hidden window while frontmost honors it" {
+    provide { Backend.Memory } {
+        let target = test_window(10)
+        let other = test_window_for(test_app(2), 20)
+        let snapshot = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: target.app
+                        bundle_id: "com.example.Target"
+                    }
+                    focused: .Some(target)
+                    windows: [test_observed(target, test_frame(50))]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: other.app
+                        bundle_id: "com.example.Other"
+                    }
+                    focused: .Some(other)
+                    windows: [test_observed(other, test_frame(500))]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(target, test_frame(50))
+        Backend.TestControl.set_frame(other, test_frame(500))
+        Backend.TestControl.set_focused(.Some(target))
+        Backend.TestControl.set_frontmost(.Some(target.app))
+        Backend.TestControl.set_observation(.Some(move snapshot))
+        let runtime = test_runtime_with_config(ScratchpadParitySuite.lab())
+        let _ = ScratchpadParitySuite.run_ok(mut runtime, .Retile)
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        ScratchpadParitySuite.assert_hidden(runtime, target)
+        let .Some(recovery) = park_table_get(runtime.parked, target) else {
+            assert false
+            return
+        }
+
+        // Expire settle grace and simulate a background app reasserting saved bounds while another
+        // app stays frontmost.
+        Backend.TestControl.set_focused(.Some(other))
+        Backend.TestControl.set_frontmost(.Some(other.app))
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        Backend.TestControl.set_frame(target, recovery)
+        Backend.TestControl.set_server_frame(target, recovery)
+
+        for _ in 0..3 {
+            let _ = ScratchpadParitySuite.run_ok(mut runtime, .Retile)
+        }
+        ScratchpadParitySuite.assert_hidden(runtime, target)
+        assert park_table_get(runtime.parked, target) == .Some(recovery)
+        assert Backend.TestControl.persisted_parked().get_cloned(target) == .Some(recovery)
+        assert runtime.workspaces.workspace_of_any(target) == .None
+
+        // Still summonable via Toggle.
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        let .Some(shown_entry) = runtime.workspaces.scratchpad().entry(target) else {
+            assert false
+            return
+        }
+        assert shown_entry.shown_on == .Some(spaceman.WorkspaceId.one())
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        ScratchpadParitySuite.assert_hidden(runtime, target)
+
+        // Control: frontmost activation still honors the reappearance and adopts it.
+        let .Some(next_recovery) = park_table_get(runtime.parked, target) else {
+            assert false
+            return
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        Backend.TestControl.set_frame(target, next_recovery)
+        Backend.TestControl.set_server_frame(target, next_recovery)
+        Backend.TestControl.set_focused(.Some(target))
+        Backend.TestControl.set_frontmost(.Some(target.app))
+        let _ = ScratchpadParitySuite.run_ok(mut runtime, .Retile)
+        assert !runtime.workspaces.scratchpad().contains(target)
+        assert !park_table_contains(runtime.parked, target)
+        assert runtime.workspaces.workspace_of_any(target) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "scratchpad: tiling an unconfirmed summon keeps tiles separate after arrival" {
+    provide { Backend.Memory } {
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w = test_window(10)
+        let sibling = test_window(20)
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+        Backend.TestControl.set_server_frame(w, test_frame_of(w))
+        fake_update_state { mut s => s.frozen_server_frames = true }
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        assert park_table_summon_destination(runtime.parked, w).is_some()
+
+        // Tile while the summon is still unconfirmed.
+        let _ = ScratchpadParitySuite.run_ok(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.workspace_of(w) == .Some(spaceman.WorkspaceId.one())
+        assert !runtime.workspaces.scratchpad().contains(w)
+        let tile_frame = test_frame_of(w)
+        assert tile_frame != test_frame_of(sibling)
+
+        // Delayed tile move arrives and retry throttle expires: later cycle must not overwrite the
+        // tile with its pre-summon recovery frame.
+        Backend.TestControl.set_server_frame(w, tile_frame)
+        fake_update_state { mut s => s.frozen_server_frames = false }
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        let _ = ScratchpadParitySuite.run_ok(mut runtime, .Retile)
+        assert test_frame_of(w) == tile_frame
+        assert test_frame_of(w) != test_frame_of(sibling)
+        assert !park_table_contains(runtime.parked, w)
+        assert !Backend.TestControl.persisted_parked().contains(w)
+    }
+}
+
+test "scratchpad: switching away before delayed summon confirmation remembers floated size" {
+    provide { Backend.Memory } {
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w = test_window(10)
+        let expected_summoned = ScratchpadParitySuite.summoned()
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+        Backend.TestControl.set_server_frame(w, test_frame_of(w))
+        fake_update_state { mut s => s.frozen_server_frames = true }
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        assert test_frame_of(w) == expected_summoned
+        assert park_table_summon_destination(runtime.parked, w).is_some()
+
+        // Summon arrives on the window server, then the user switches away before a cycle confirms.
+        fake_update_state { mut s => s.frozen_server_frames = false }
+        Backend.TestControl.set_server_frame(w, expected_summoned)
+        let _ = ScratchpadParitySuite.run_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+        let .Some(entry) = runtime.workspaces.scratchpad().entry(w) else {
+            assert false
+            return
+        }
+        let expected_size: (i32, i32) = (750, 600)
+        assert entry.size == .Some(expected_size)
+
+        let _ = ScratchpadParitySuite.run_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.one() },
+        )
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle)
+        let _ = ScratchpadParitySuite.run_ok(mut runtime, .Retile)
+        assert test_frame_of(w) == expected_summoned
+        let server_frame = fake_inspect_state { s => s.server_frames.get_cloned(w) }
+        assert server_frame == .Some(expected_summoned)
+        assert park_table_summon_destination(runtime.parked, w) == .None
+        assert !park_table_contains(runtime.parked, w)
+    }
+}
+
+test "scratchpad: actions honor and track pending focus during activation lag" {
+    provide { Backend.Memory } {
+        let w10 = ScratchpadParitySuite.distinct_window(10)
+        let w20 = ScratchpadParitySuite.distinct_window(20)
+        for stale in [true, false] {
+            // 1. Focus right 10 -> 20, then Mark hides 20.
+            let rt1 = ScratchpadParitySuite.lag_setup()
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt1, .Focus { direction: .Right })
+            if stale {
+                ScratchpadParitySuite.report_focus(10)
+            }
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt1, .Scratchpad { command: .Mark })
+            ScratchpadParitySuite.assert_hidden_ids(rt1, [20u32])
+
+            // 2. Hide 20, focus right 10 -> 30 on secondary, Toggle summons onto workspace 6.
+            let rt2 = ScratchpadParitySuite.lag_setup()
+            ScratchpadParitySuite.report_focus(20)
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt2, .Scratchpad { command: .Mark })
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt2, .Focus { direction: .Right })
+            if stale {
+                ScratchpadParitySuite.report_focus(10)
+            }
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt2, .Scratchpad { command: .Toggle })
+            let .Some(entry2) = rt2.workspaces.scratchpad().entry(w20) else {
+                assert false
+                return
+            }
+            assert entry2.shown_on == .Some(spaceman.WorkspaceId.six())
+
+            // 3. Summon 20, then Mark tiles 20 instead of hiding 10.
+            let rt3 = ScratchpadParitySuite.lag_shown()
+            if stale {
+                ScratchpadParitySuite.report_focus(10)
+            }
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt3, .Scratchpad { command: .Mark })
+            ScratchpadParitySuite.assert_hidden_ids(rt3, [])
+            assert rt3.workspaces.workspace_of(w20) == .Some(spaceman.WorkspaceId.one())
+
+            // 4. Summon 20, then ToggleFloat tiles 20 instead of floating 10.
+            let rt4 = ScratchpadParitySuite.lag_shown()
+            if stale {
+                ScratchpadParitySuite.report_focus(10)
+            }
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt4, .ToggleFloat)
+            assert rt4.workspaces.workspace_of(w20) == .Some(spaceman.WorkspaceId.one())
+            assert rt4.workspaces.floating_workspace_of(w10) == .None
+
+            // 5. Hide shown 20 (focuses 10), then Mark hides 10 while AX still reports 20.
+            let rt5 = ScratchpadParitySuite.lag_shown()
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt5, .Scratchpad { command: .Toggle })
+            if stale {
+                ScratchpadParitySuite.report_focus(20)
+            }
+            let _ = ScratchpadParitySuite.act_multi_app(mut rt5, .Scratchpad { command: .Mark })
+            ScratchpadParitySuite.assert_hidden_ids(rt5, [10u32, 20u32])
+        }
+    }
+}
+
+test "scratchpad: mark after quick focus and summon ignores intermediate focus report" {
+    provide { Backend.Memory } {
+        let w10 = ScratchpadParitySuite.distinct_window(10)
+        let w20 = ScratchpadParitySuite.distinct_window(20)
+        let w30 = ScratchpadParitySuite.distinct_window(30)
+        for reported_after_summon in [20u32, 30u32] {
+            Backend.TestControl.reset_state()
+            Backend.TestControl.set_frame(w10, test_frame(50))
+            Backend.TestControl.set_frame(w20, test_frame(500))
+            Backend.TestControl.set_frame(w30, test_frame(200))
+            Backend.TestControl.set_focused(.Some(w10))
+            Backend.TestControl.set_frontmost(.Some(w10.app))
+            let runtime = test_runtime_with_config(ScratchpadParitySuite.lab())
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+            test_bind(mut runtime, spaceman.WorkspaceId.two(), w30)
+            let _ = ScratchpadParitySuite.act_multi_app(
+                mut runtime,
+                .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+            )
+            ScratchpadParitySuite.report_focus(30)
+            let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Scratchpad { command: .Mark })
+            let _ = ScratchpadParitySuite.act_multi_app(
+                mut runtime,
+                .SwitchWorkspace { workspace: spaceman.WorkspaceId.one() },
+            )
+            ScratchpadParitySuite.report_focus(10)
+            // 10 -> 20, AX lags at 10, summon 30, AX catches up only to intermediate 20 before Mark.
+            let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Focus { direction: .Right })
+            ScratchpadParitySuite.report_focus(10)
+            let _ = ScratchpadParitySuite.act_multi_app(
+                mut runtime,
+                .Scratchpad { command: .Toggle },
+            )
+            ScratchpadParitySuite.report_focus(reported_after_summon)
+            let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Scratchpad { command: .Mark })
+            ScratchpadParitySuite.report_focus(30)
+            let _ = ScratchpadParitySuite.act_multi_app(mut runtime, .Retile)
+            let pad = runtime.workspaces.scratchpad()
+            assert !pad.contains(w30)
+            assert !pad.contains(w20)
+            assert runtime.workspaces.workspace_of(w30) == .Some(spaceman.WorkspaceId.one())
+            assert runtime.workspaces.workspace_of(w20) == .Some(spaceman.WorkspaceId.one())
+            assert park_table_is_empty(runtime.parked)
+        }
+    }
+}
+
+test "scratchpad: settled summon confirms translated target after display removal" {
+    provide { Backend.Memory } {
+        let w = test_window(10)
+        let other = test_window(20)
+        let windows = [(w, test_frame(500)), (other, test_frame(1050))]
+        Backend.TestControl.set_frame(w, test_frame(500))
+        Backend.TestControl.set_frame(other, test_frame(1050))
+        Backend.TestControl.set_focused(.Some(w))
+        Backend.TestControl.set_frontmost(.Some(w.app))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w,
+            windows,
+        )))
+        let runtime = test_runtime_with_config(ScratchpadParitySuite.lab())
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), w)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), other)
+
+        let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, test_outputs())
+        let _ = ScratchpadParitySuite.run_on_ok(
+            mut runtime,
+            .Scratchpad { command: .Mark },
+            test_outputs(),
+        )
+        let parked = test_frame_of(w)
+        Backend.TestControl.set_server_frame(w, parked)
+        fake_update_state { mut s => s.frozen_server_frames = true }
+        Backend.TestControl.set_focused(.Some(other))
+        Backend.TestControl.set_frontmost(.Some(other.app))
+        let _ = ScratchpadParitySuite.run_on_ok(
+            mut runtime,
+            .Scratchpad { command: .Toggle },
+            test_outputs(),
+        )
+        let .Some(target) = park_table_summon_destination(runtime.parked, w) else {
+            assert false
+            return
+        }
+
+        // Secondary display disconnects and the window settles at the translated frame on main.
+        fake_update_state { mut s => s.frozen_server_frames = false }
+        let main_only = test_single_output()
+        let settled = test_rect(250, 100, target.width, target.height)
+        Backend.TestControl.set_frame(w, settled)
+        Backend.TestControl.set_server_frame(w, settled)
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, main_only.clone())
+        assert park_table_summon_destination(runtime.parked, w) == .None
+        assert !park_table_contains(runtime.parked, w)
+
+        // A subsequent drag and pause both preserve the dragged frame.
+        let dragged = test_rect(100, 150, target.width, target.height)
+        Backend.TestControl.set_frame(w, dragged)
+        Backend.TestControl.set_server_frame(w, dragged)
+        Backend.TestControl.set_focused(.Some(w))
+        Backend.TestControl.set_frontmost(.Some(w.app))
+        let drop_point: (i32, i32) = (150, 200)
+        let gesture = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(w, drop_point)
+            phase: .Commit
+            outputs: main_only.clone()
+        })
+        match gesture {
+            .Some(.Status { result: .Ok(_), .. }) => {}
+            _ => {
+                assert false
+            }
+        }
+        let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, main_only.clone())
+        assert test_frame_of(w) == dragged
+        let restored = runtime.execute(.RestoreAll { outputs: .Some(move main_only) })
+        assert restored == .Some(.Restored { failed: 0 })
+        assert test_frame_of(w) == dragged
+    }
+}
+
+test "scratchpad: moving unconfirmed float preserves summoned position" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_frame = outputs.main().frame
+        let .Some(secondary) = outputs.secondary() else {
+            assert false
+            return
+        }
+        let secondary_frame = secondary.frame
+        let targets = [spaceman.WorkspaceId.six(), test_ws(7)]
+        for target in targets {
+            for arrived in [true, false] {
+                let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+                let w = test_window(10)
+                let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+                Backend.TestControl.set_server_frame(w, test_frame_of(w))
+                fake_update_state { mut s => s.frozen_server_frames = true }
+                assert ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle).failed == 0
+                let summoned = test_frame_of(w)
+                assert park_table_summon_destination(runtime.parked, w).is_some()
+                fake_update_state { mut s => s.frozen_server_frames = false }
+                if arrived {
+                    Backend.TestControl.set_server_frame(w, summoned)
+                }
+                assert ScratchpadParitySuite.run_ok(
+                    mut runtime,
+                    .MoveFocused { workspace: target },
+                ).failed == 0
+                assert !runtime.workspaces.scratchpad().contains(w)
+                assert runtime.workspaces.floating_workspace_of(w) == .Some(target)
+                if !is_workspace_visible(runtime, target, test_outputs()) {
+                    assert ScratchpadParitySuite.run_ok(
+                        mut runtime,
+                        .SwitchWorkspace { workspace: target },
+                    ).failed == 0
+                }
+                Backend.TestControl.advance(spaceman.duration_from_secs(5))
+                for _ in 0..2 {
+                    assert ScratchpadParitySuite.run_ok(mut runtime, .Retile).failed == 0
+                }
+                let expected = translate_frame_to_output(summoned, main_frame, secondary_frame)
+                assert test_frame_of(w) == expected
+                assert !park_table_contains(runtime.parked, w)
+                assert !Backend.TestControl.persisted_parked().contains(w)
+            }
+        }
+    }
+}
+
+test "scratchpad: hiding while own process is frontmost does not guard own process" {
+    provide { Backend.Memory } {
+        let runtime = ScratchpadParitySuite.scratchpad_runtime(ScratchpadParitySuite.lab())
+        let w = test_window(10)
+        let parked = test_window(30)
+        let own_app = test_app(999)
+        let own_win = test_window_for(own_app, 999)
+        let _ = ScratchpadParitySuite.scratchpad_ok(mut runtime, .Mark)
+        assert ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle).failed == 0
+
+        fake_update_state { mut s =>
+            s.pid = 999
+            s.focused = .Some(own_win)
+            s.frontmost = .Some(own_app)
+        }
+        assert ScratchpadParitySuite.scratchpad_ok(mut runtime, .Toggle).failed == 0
+        ScratchpadParitySuite.assert_hidden(runtime, w)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(w)
+
+        // With no hidden fallback, own-process focus preserves any prior departure guard.
+        fake_update_state { mut s =>
+            s.focused = .Some(own_win)
+            s.frontmost = .Some(own_app)
+        }
+        guard_departure(mut runtime, .Some(parked), .Some(parked.app))
+        let none_hidden: Vec<spaceman.PhysicalWindowId> = []
+        focus_after_scratchpad(mut runtime, spaceman.WorkspaceId.one(), none_hidden.view_of())
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(parked)
+    }
+}
+
+test "scratchpad: closing an already-parked window retires its park record before dropping ownership" {
+    provide { Backend.Memory } {
+        // 1. mark_scratchpad on an already-parked, now-closed window on a visible workspace.
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let w = test_window(10)
+        let original = test_frame(100)
+        let runtime = test_runtime_with_config(ScratchpadParitySuite.lab())
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, one, w)
+        assert mark_parked(mut runtime, w, original)
+        fake_update_state { mut s =>
+            s.focused = .Some(w)
+            s.frontmost = .Some(w.app)
+            s.fail_persist_parked = true
+        }
+        assert test_run_action(mut runtime, .Scratchpad { command: .Mark }, outputs.clone()).is_err()
+        assert park_table_contains(runtime.parked, w)
+        assert runtime.workspaces.workspace_of_any(w) == .Some(one)
+
+        fake_update_state { mut s => s.fail_persist_parked = false }
+        assert test_run_action(mut runtime, .Scratchpad { command: .Mark }, outputs.clone()).is_err()
+        assert !park_table_contains(runtime.parked, w)
+        assert Backend.TestControl.persisted_parked().get_cloned(w) == .None
+        assert runtime.workspaces.workspace_of_any(w) == .None
+        assert !runtime.workspaces.scratchpad().contains(w)
+
+        // 2. park_scratchpad_window on a shown scratchpad window with a pending summon that closed.
+        let s_win = test_window(11)
+        assert mark_parked(mut runtime, s_win, original)
+        assert runtime.workspaces.stash(s_win, .Some((300, 300)))
+        runtime.workspaces.show_scratchpad(s_win, one)
+        park_table_summon_written(mut runtime.parked, s_win, test_frame(200), Backend.now())
+        assert park_scratchpad_window(mut runtime, s_win, outputs.main().frame, outputs) == .Gone
+        assert !park_table_contains(runtime.parked, s_win)
+        assert !runtime.workspaces.scratchpad().contains(s_win)
+
+        // 3. sync_scratchpad keeps a hidden entry while locked or on persist failure, then retires.
+        let h_win = test_window(12)
+        assert mark_parked(mut runtime, h_win, original)
+        assert runtime.workspaces.stash(h_win, .Some((300, 300)))
+        fake_update_state { mut s => s.screen_locked = true }
+        let _ = sync_scratchpad(mut runtime, outputs)
+        assert park_table_contains(runtime.parked, h_win)
+        assert runtime.workspaces.scratchpad().contains(h_win)
+
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.fail_persist_parked = true
+        }
+        let _ = sync_scratchpad(mut runtime, outputs)
+        assert park_table_contains(runtime.parked, h_win)
+        assert runtime.workspaces.scratchpad().contains(h_win)
+
+        fake_update_state { mut s => s.fail_persist_parked = false }
+        let _ = sync_scratchpad(mut runtime, outputs)
+        assert !park_table_contains(runtime.parked, h_win)
+        assert !runtime.workspaces.scratchpad().contains(h_win)
+    }
+}

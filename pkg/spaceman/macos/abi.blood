@@ -1,0 +1,804 @@
+/// Raw C ABI constants, `@repr(C)` structs, and `@target(os: "macos")` `extern service` bindings
+/// matching `mac/spaceman_mac.h`. Zero `std.Unsafe`, zero C-to-Blood callbacks.
+///
+/// `MainNative` is intentionally non-shareable so the compiler statically forbids calling AppKit,
+/// Carbon hotkey, TIS, `NSStatusItem`, or `NSPanel` operations from any `fork` task.
+/// `WorkerNative` is `shareable` and holds only thread-safe operations.
+///
+/// Every caller of `MainNative` or `WorkerNative` must guard its own function body directly with
+/// `if !(std.os.target() is .MacOs) { ... }` so non-Darwin builds strip all `spaceman_mac_*` calls.
+namespace spaceman.macos
+
+// Status codes (`int32_t`).
+priv const SM_OK: i32 = 0i32
+priv const SM_ERR_UNSUPPORTED: i32 = -1i32
+priv const SM_ERR_PERMISSION: i32 = -2i32
+priv const SM_ERR_INVALID: i32 = -3i32
+priv const SM_ERR_NOT_FOUND: i32 = -4i32
+priv const SM_ERR_BUFFER_TOO_SMALL: i32 = -5i32
+priv const SM_ERR_CANCELLED: i32 = -6i32
+priv const SM_ERR_UNAVAILABLE: i32 = -7i32
+priv const SM_ERR_GONE: i32 = -8i32
+priv const SM_ERR_MAIN_THREAD: i32 = -9i32
+priv const SM_ERR_FAILED: i32 = -10i32
+priv const SM_RESTORE_READBACK_OFF: i32 = 1i32
+
+// SMW1 envelope and message kinds.
+priv const SM_WIRE_MAGIC: u32 = 0x3157_4D53u32
+priv const SM_WIRE_VERSION: u16 = 1u16
+
+priv const SM_WIRE_DISPLAYS: u16 = 1u16
+priv const SM_WIRE_OBSERVATION: u16 = 2u16
+priv const SM_WIRE_WINDOW_FRAMES: u16 = 3u16
+priv const SM_WIRE_MODAL_CANDIDATES: u16 = 4u16
+priv const SM_WIRE_WINDOW_OWNERS: u16 = 5u16
+priv const SM_WIRE_WINDOW_RULE_PROBE: u16 = 6u16
+priv const SM_WIRE_KEYBOARD_LAYOUT: u16 = 7u16
+priv const SM_WIRE_SECURE_INPUT: u16 = 8u16
+priv const SM_WIRE_STATUS_ITEM: u16 = 9u16
+priv const SM_WIRE_HUD_COMMAND: u16 = 10u16
+priv const SM_WIRE_WINDOW_OVERLAY: u16 = 11u16
+priv const SM_WIRE_WINDOWS_AT_POINT: u16 = 13u16
+priv const SM_WIRE_SETTINGS: u16 = 14u16
+
+// Observation per-app tags.
+priv const SM_APP_OBS_COMPLETE: u8 = 0u8
+priv const SM_APP_OBS_UNAVAILABLE: u8 = 1u8
+priv const SM_APP_OBS_TERMINATED: u8 = 2u8
+
+// Keyboard layout key-output flags.
+priv const SM_KEY_FLAG_SHIFT: u8 = 1u8
+priv const SM_KEY_FLAG_DEAD: u8 = 2u8
+
+// Login item status and operations.
+priv const SM_LOGIN_DISABLED: i32 = 0i32
+priv const SM_LOGIN_ENABLED: i32 = 1i32
+priv const SM_LOGIN_REQUIRES_APPROVAL: i32 = 2i32
+
+priv const SM_LOGIN_OP_TOGGLE: u8 = 0u8
+priv const SM_LOGIN_OP_ENABLE: u8 = 1u8
+priv const SM_LOGIN_OP_DISABLE: u8 = 2u8
+priv const SM_LOGIN_OP_OPEN_SETTINGS: u8 = 3u8
+
+// Status item content kinds.
+priv const SM_STATUS_CONTENT_PAUSED: u8 = 0u8
+priv const SM_STATUS_CONTENT_NUMBERS: u8 = 1u8
+priv const SM_STATUS_CONTENT_LAYOUTS: u8 = 2u8
+
+// HUD wire enums.
+priv const SM_HUD_OP_SYNC_DISPLAYS: u8 = 0u8
+priv const SM_HUD_OP_TOAST: u8 = 1u8
+priv const SM_HUD_OP_SET_CONFIG: u8 = 3u8
+priv const SM_HUD_OP_SHOW_APP_MENU: u8 = 4u8
+
+priv const SM_HUD_STYLE_ICONS: u8 = 0u8
+priv const SM_HUD_STYLE_LAYOUTS: u8 = 1u8
+
+priv const SM_HUD_POS_BOTTOM: u8 = 0u8
+priv const SM_HUD_POS_TOP: u8 = 1u8
+
+priv const SM_HUD_PANEL_HIDE: u8 = 0u8
+priv const SM_HUD_PANEL_HIDE_INSTANT: u8 = 1u8
+priv const SM_HUD_PANEL_SHOW: u8 = 2u8
+priv const SM_HUD_PANEL_UPDATE: u8 = 3u8
+
+priv const SM_HUD_MENU_SEPARATOR: u8 = 0u8
+priv const SM_HUD_MENU_TOGGLE_FLOAT: u8 = 1u8
+priv const SM_HUD_MENU_TOGGLE_PIN: u8 = 2u8
+priv const SM_HUD_MENU_TOGGLE_ROUTE: u8 = 3u8
+priv const SM_HUD_MENU_CLEAR_ROUTE: u8 = 4u8
+
+// Window overlay wire enums and bitmasks.
+priv const SM_OVERLAY_OP_HIDE: u8 = 0u8
+priv const SM_OVERLAY_OP_SHOW: u8 = 1u8
+
+priv const SM_OVERLAY_WIN_FLOATING: u8 = 1u8
+priv const SM_OVERLAY_WIN_PINNED: u8 = 2u8
+priv const SM_OVERLAY_WIN_FOCUSED: u8 = 4u8
+
+priv const SM_DIR_LEFT: u8 = 0u8
+priv const SM_DIR_UP: u8 = 1u8
+priv const SM_DIR_DOWN: u8 = 2u8
+priv const SM_DIR_RIGHT: u8 = 3u8
+
+priv const SM_SWAP_MASK_LEFT: u8 = 1u8
+priv const SM_SWAP_MASK_UP: u8 = 2u8
+priv const SM_SWAP_MASK_DOWN: u8 = 4u8
+priv const SM_SWAP_MASK_RIGHT: u8 = 8u8
+
+// ApplyOutcome codes.
+priv const SM_OUTCOME_APPLIED: u32 = 0u32
+priv const SM_OUTCOME_CONSTRAINED: u32 = 1u32
+priv const SM_OUTCOME_DEFERRED: u32 = 2u32
+priv const SM_OUTCOME_UNAVAILABLE: u32 = 3u32
+priv const SM_OUTCOME_GONE: u32 = 4u32
+
+// Window frame write modes.
+priv const SM_FRAME_MODE_POSITION: u8 = 0u8
+priv const SM_FRAME_MODE_RESTORE: u8 = 1u8
+priv const SM_FRAME_MODE_FLOAT: u8 = 2u8
+priv const SM_FRAME_MODE_PARKED: u8 = 3u8
+
+// Tab detach return codes.
+priv const SM_TAB_DETACHED: i32 = 0i32
+priv const SM_TAB_SINGLE_OR_UNSUPPORTED: i32 = 1i32
+
+// Swipe note kinds.
+priv const SM_SWIPE_NOTE_HOLD: u8 = 0u8
+priv const SM_SWIPE_NOTE_SCRUB_COMMIT: u8 = 1u8
+priv const SM_SWIPE_NOTE_RESET: u8 = 2u8
+
+// Bitmasks.
+priv const SM_RECENT_INPUT_COMMAND_HELD: u64 = 1u64
+priv const SM_DRAG_FLAG_VISIBLE: u32 = 1u32
+priv const SM_DRAG_FLAG_REDUCE_MOTION: u32 = 2u32
+priv const SM_SETTINGS_FRONTMOST: i32 = 2i32
+priv const SM_SETTINGS_SPACEMAN_ACTIVE: i32 = 4i32
+
+// Preview scene IDs.
+priv const SM_PREVIEW_STATUS_ITEM: u32 = 1u32
+priv const SM_PREVIEW_HUD: u32 = 2u32
+priv const SM_PREVIEW_WINDOW_OVERLAY: u32 = 3u32
+priv const SM_PREVIEW_DRAG_OUTLINE: u32 = 4u32
+priv const SM_PREVIEW_GUIDE_LEGACY: u32 = 5u32
+priv const SM_PREVIEW_GUIDE_PROTECTED: u32 = 6u32
+priv const SM_PREVIEW_SETTINGS: u32 = 7u32
+
+// Sticky atomic bitmask.
+priv const SM_STICKY_TERMINATE: u32 = 1u32 << 0
+priv const SM_STICKY_SIGNAL_QUIT: u32 = 1u32 << 1
+priv const SM_STICKY_AX_DIRTY: u32 = 1u32 << 2
+priv const SM_STICKY_AX_WINDOW_CREATED: u32 = 1u32 << 3
+priv const SM_STICKY_AX_TITLE_CHANGED: u32 = 1u32 << 4
+priv const SM_STICKY_FRONTMOST_CHANGED: u32 = 1u32 << 5
+priv const SM_STICKY_ACTIVE_SPACE_CHANGED: u32 = 1u32 << 6
+// Bit 7 (1u32 << 7) is reserved (formerly SM_STICKY_APP_UNHIDDEN).
+priv const SM_STICKY_DISPLAYS_CHANGED: u32 = 1u32 << 8
+priv const SM_STICKY_SWIPE_TAP_DISABLED: u32 = 1u32 << 9
+priv const SM_STICKY_SESSION_LOCKED: u32 = 1u32 << 10
+
+// Event ring kinds.
+priv const SM_EVENT_HOTKEY: u16 = 1u16
+priv const SM_EVENT_KEY: u16 = 2u16
+priv const SM_EVENT_TOUCH_REPORT: u16 = 3u16
+priv const SM_EVENT_STATUS_ACTION: u16 = 4u16
+priv const SM_EVENT_OPEN_URL: u16 = 5u16
+priv const SM_EVENT_HUD: u16 = 6u16
+priv const SM_EVENT_OVERLAY_ACTION: u16 = 7u16
+priv const SM_EVENT_SETTINGS_ACTION: u16 = 8u16
+
+// Key event sub-kinds.
+priv const SM_KEY_SUB_OPTION_CHORD: u8 = 0u8
+priv const SM_KEY_SUB_OPTION_DOWN: u8 = 1u8
+priv const SM_KEY_SUB_COMMAND_UP: u8 = 2u8
+priv const SM_KEY_SUB_TAP_DISABLED_TIMEOUT: u8 = 3u8
+priv const SM_KEY_SUB_TAP_DISABLED_USER: u8 = 4u8
+
+// Touch report flags.
+priv const SM_TOUCH_FLAG_LIFTED: u8 = 1u8 << 0
+priv const SM_TOUCH_FLAG_BUTTON_DOWN: u8 = 1u8 << 1
+priv const SM_TOUCH_FLAG_NATURAL_SCROLL: u8 = 1u8 << 2
+priv const SM_TOUCH_FLAG_HAS_IDS: u8 = 1u8 << 3
+priv const SM_TOUCH_FLAG_POINTER_PRESSED: u8 = 1u8 << 4
+priv const SM_TOUCH_FLAG_POINTER_RELEASED: u8 = 1u8 << 5
+priv const SM_TOUCH_FLAG_TAP_RESET: u8 = 1u8 << 6
+
+// Status action commands.
+priv const SM_STATUS_CMD_TOGGLE_AUTO: u8 = 1u8
+priv const SM_STATUS_CMD_TOGGLE_HUD: u8 = 2u8
+priv const SM_STATUS_CMD_TOGGLE_LOGIN: u8 = 3u8
+priv const SM_STATUS_CMD_OPEN_SETTINGS: u8 = 4u8
+priv const SM_STATUS_CMD_OPEN_SHORTCUTS: u8 = 5u8
+priv const SM_STATUS_CMD_OPEN_SETUP: u8 = 6u8
+priv const SM_STATUS_CMD_CHECK_UPDATES: u8 = 7u8
+priv const SM_STATUS_CMD_INSTALL_UPDATE: u8 = 8u8
+priv const SM_STATUS_CMD_QUIT: u8 = 9u8
+priv const SM_STATUS_CMD_SWITCH_WORKSPACE: u8 = 10u8
+
+// HUD event sub-kinds.
+priv const SM_HUD_EV_HOVER_CAPSULE: u8 = 0u8
+priv const SM_HUD_EV_SWITCH_WORKSPACE: u8 = 1u8
+priv const SM_HUD_EV_SECONDARY_CLICK: u8 = 2u8
+priv const SM_HUD_EV_MENU_CLOSED: u8 = 3u8
+priv const SM_HUD_EV_MENU_PICK: u8 = 4u8
+priv const SM_HUD_EV_DRAWN: u8 = 5u8
+priv const SM_HUD_EV_DISPLAY_DISCONNECTED: u8 = 6u8
+
+// Overlay action commands.
+priv const SM_OVERLAY_CMD_MOVE_TO: u8 = 1u8
+priv const SM_OVERLAY_CMD_TOGGLE_FLOAT: u8 = 2u8
+priv const SM_OVERLAY_CMD_TOGGLE_PIN: u8 = 3u8
+priv const SM_OVERLAY_CMD_TOGGLE_FULLSCREEN: u8 = 4u8
+priv const SM_OVERLAY_CMD_SWAP: u8 = 5u8
+
+// Settings wire ops, panes, appearance, bitmasks, enums, caps, and action commands.
+priv const SM_SETTINGS_OP_OPEN: u8 = 0u8
+priv const SM_SETTINGS_OP_UPDATE: u8 = 1u8
+priv const SM_SETTINGS_OP_CLOSE: u8 = 2u8
+
+priv const SM_SETTINGS_PANE_GENERAL: u8 = 0u8
+priv const SM_SETTINGS_PANE_LAYOUT: u8 = 1u8
+priv const SM_SETTINGS_PANE_WORKSPACES: u8 = 2u8
+priv const SM_SETTINGS_PANE_RULES: u8 = 3u8
+priv const SM_SETTINGS_PANE_SHORTCUTS: u8 = 4u8
+priv const SM_SETTINGS_PANE_ACTIVITY: u8 = 5u8
+priv const SM_SETTINGS_PANE_LABS: u8 = 6u8
+priv const SM_SETTINGS_PANE_KEEP: u8 = 255u8
+
+priv const SM_SETTINGS_APPEARANCE_SYSTEM: u8 = 0u8
+priv const SM_SETTINGS_APPEARANCE_DARK: u8 = 1u8
+priv const SM_SETTINGS_APPEARANCE_LIGHT: u8 = 2u8
+
+priv const SM_SETTINGS_F0_REDUCE_MOTION: u8 = 1u8 << 0
+priv const SM_SETTINGS_F0_ACCESSIBILITY: u8 = 1u8 << 1
+priv const SM_SETTINGS_F0_AUTOMATIC: u8 = 1u8 << 2
+priv const SM_SETTINGS_F0_HAS_BUILTIN: u8 = 1u8 << 3
+priv const SM_SETTINGS_F0_PAUSE_ON_BUILTIN: u8 = 1u8 << 4
+priv const SM_SETTINGS_F0_HUD_ENABLED: u8 = 1u8 << 5
+priv const SM_SETTINGS_F0_PER_DISPLAY_WS: u8 = 1u8 << 6
+priv const SM_SETTINGS_F0_FLOAT_NEW_WINDOWS: u8 = 1u8 << 7
+
+priv const SM_SETTINGS_F1_TRACKPAD_SWIPE: u8 = 1u8 << 0
+priv const SM_SETTINGS_F1_SUPPRESS_SCROLL: u8 = 1u8 << 1
+priv const SM_SETTINGS_F1_SHORTCUT_DEFAULTS: u8 = 1u8 << 2
+priv const SM_SETTINGS_F1_CUSTOM_SHORTCUTS: u8 = 1u8 << 3
+priv const SM_SETTINGS_F1_PREV_SHORTCUTS: u8 = 1u8 << 4
+priv const SM_SETTINGS_F1_OPTION_CLICK_KEEP: u8 = 1u8 << 5
+priv const SM_SETTINGS_F1_CUSTOM_WS_ORDER: u8 = 1u8 << 6
+priv const SM_SETTINGS_F1_ACTIVITY_LOADED: u8 = 1u8 << 7
+
+priv const SM_SETTINGS_PREVIEW_NONE: u8 = 0u8
+priv const SM_SETTINGS_PREVIEW_SEARCH: u8 = 1u8
+priv const SM_SETTINGS_PREVIEW_FILTER: u8 = 2u8
+priv const SM_SETTINGS_PREVIEW_RECORDING: u8 = 3u8
+
+priv const SM_SETTINGS_ERR_NONE: u8 = 0u8
+priv const SM_SETTINGS_ERR_CONFIG: u8 = 1u8
+priv const SM_SETTINGS_ERR_UI: u8 = 2u8
+priv const SM_SETTINGS_ERR_AGENT: u8 = 3u8
+
+priv const SM_SETTINGS_LOGIN_FAILED: u8 = 3u8
+
+priv const SM_SETTINGS_HUD_OFF: u8 = 0u8
+priv const SM_SETTINGS_HUD_ICONS: u8 = 1u8
+priv const SM_SETTINGS_HUD_LAYOUTS: u8 = 2u8
+
+priv const SM_SETTINGS_MENU_FULL: u8 = 0u8
+priv const SM_SETTINGS_MENU_COMPACT: u8 = 1u8
+priv const SM_SETTINGS_MENU_OFF: u8 = 2u8
+
+priv const SM_SETTINGS_MFF_OFF: u8 = 0u8
+priv const SM_SETTINGS_MFF_DISPLAY: u8 = 1u8
+priv const SM_SETTINGS_MFF_WINDOW: u8 = 2u8
+
+priv const SM_SETTINGS_LAYOUT_DWINDLE: u8 = 0u8
+priv const SM_SETTINGS_LAYOUT_COLUMNS: u8 = 1u8
+
+priv const SM_SETTINGS_SWIPE_OFF: u8 = 0u8
+priv const SM_SETTINGS_SWIPE_THREE: u8 = 1u8
+priv const SM_SETTINGS_SWIPE_FOUR: u8 = 2u8
+
+priv const SM_SETTINGS_RULE_ROUTE: u8 = 0u8
+priv const SM_SETTINGS_RULE_FLOAT: u8 = 1u8
+priv const SM_SETTINGS_RULE_PIN: u8 = 2u8
+priv const SM_SETTINGS_RULE_TILE: u8 = 3u8
+priv const SM_SETTINGS_RULE_IGNORE: u8 = 4u8
+
+priv const SM_SETTINGS_DEFAULT_FLOAT: u8 = 0u8
+priv const SM_SETTINGS_DEFAULT_TILE: u8 = 1u8
+priv const SM_SETTINGS_DEFAULT_PIN: u8 = 2u8
+priv const SM_SETTINGS_DEFAULT_OTHER: u8 = 3u8
+
+priv const SM_SETTINGS_SHORTCUT_SEC_SWITCH: u8 = 0u8
+priv const SM_SETTINGS_SHORTCUT_SEC_TILING: u8 = 1u8
+
+priv const SM_SETTINGS_RECORDER_IDLE: u8 = 0u8
+priv const SM_SETTINGS_RECORDER_SAVED: u8 = 1u8
+priv const SM_SETTINGS_RECORDER_REFUSED: u8 = 2u8
+
+priv const SM_SETTINGS_TONE_NEUTRAL: u8 = 0u8
+priv const SM_SETTINGS_TONE_OK: u8 = 1u8
+priv const SM_SETTINGS_TONE_WARNING: u8 = 2u8
+
+priv const SM_SETTINGS_UPDATE_UNAVAILABLE: u8 = 0u8
+priv const SM_SETTINGS_UPDATE_SOURCE_BUILD: u8 = 1u8
+priv const SM_SETTINGS_UPDATE_IDLE: u8 = 2u8
+priv const SM_SETTINGS_UPDATE_CHECKING: u8 = 3u8
+priv const SM_SETTINGS_UPDATE_UP_TO_DATE: u8 = 4u8
+priv const SM_SETTINGS_UPDATE_DOWNLOADING: u8 = 5u8
+priv const SM_SETTINGS_UPDATE_READY: u8 = 6u8
+priv const SM_SETTINGS_UPDATE_DOWNLOAD: u8 = 7u8
+priv const SM_SETTINGS_UPDATE_INSTALLING: u8 = 8u8
+priv const SM_SETTINGS_UPDATE_NEEDS_REOPEN: u8 = 9u8
+priv const SM_SETTINGS_UPDATE_FAILED: u8 = 10u8
+
+priv const SM_SETTINGS_CHANNEL_NONE: u8 = 0u8
+priv const SM_SETTINGS_CHANNEL_BETA: u8 = 1u8
+priv const SM_SETTINGS_CHANNEL_STABLE: u8 = 2u8
+priv const SM_SETTINGS_CHANNEL_DEV: u8 = 3u8
+
+priv const SM_SETTINGS_MOD_CONTROL: u8 = 1u8 << 0
+priv const SM_SETTINGS_MOD_OPTION: u8 = 1u8 << 1
+priv const SM_SETTINGS_MOD_SHIFT: u8 = 1u8 << 2
+priv const SM_SETTINGS_MOD_COMMAND: u8 = 1u8 << 3
+priv const SM_SETTINGS_MOD_ALL: u8 = 0x0Fu8
+
+priv const SM_SETTINGS_MAX_ACTIVE_WS: u64 = 64u64
+priv const SM_SETTINGS_MAX_DISPLAYS: u64 = 16u64
+priv const SM_SETTINGS_MAX_WORKSPACES: u64 = 64u64
+priv const SM_SETTINGS_MAX_LAUNCHES: u64 = 32u64
+priv const SM_SETTINGS_MAX_RULES: u64 = 512u64
+priv const SM_SETTINGS_MAX_DEFAULT_FLOATS: u64 = 64u64
+priv const SM_SETTINGS_MAX_SHORTCUTS: u64 = 128u64
+priv const SM_SETTINGS_MAX_KEYCAPS: u64 = 8u64
+priv const SM_SETTINGS_MAX_LABS: u64 = 16u64
+priv const SM_SETTINGS_MAX_ACTIVITY: u64 = 16u64
+priv const SM_EVENT_MAX_PAYLOAD: u64 = 4_096u64
+
+priv const SM_SETTINGS_CMD_CLOSED: u8 = 1u8
+priv const SM_SETTINGS_CMD_SELECT_PANE: u8 = 2u8
+priv const SM_SETTINGS_CMD_TOGGLE_AUTOMATIC: u8 = 3u8
+priv const SM_SETTINGS_CMD_OPEN_ACCESSIBILITY: u8 = 4u8
+priv const SM_SETTINGS_CMD_TOGGLE_LAUNCH_AT_LOGIN: u8 = 5u8
+priv const SM_SETTINGS_CMD_OPEN_LOGIN_ITEMS: u8 = 6u8
+priv const SM_SETTINGS_CMD_SET_PAUSE_ON_BUILTIN: u8 = 7u8
+priv const SM_SETTINGS_CMD_SET_HUD_MODE: u8 = 8u8
+priv const SM_SETTINGS_CMD_SET_HUD_POSITION: u8 = 9u8
+priv const SM_SETTINGS_CMD_SET_MENU_BAR_ICON: u8 = 10u8
+priv const SM_SETTINGS_CMD_SET_MOUSE_FOLLOWS: u8 = 11u8
+priv const SM_SETTINGS_CMD_OPEN_CONFIG: u8 = 12u8
+priv const SM_SETTINGS_CMD_REVEAL_CONFIG: u8 = 13u8
+priv const SM_SETTINGS_CMD_QUIT: u8 = 14u8
+priv const SM_SETTINGS_CMD_SET_LAYOUT: u8 = 15u8
+priv const SM_SETTINGS_CMD_SET_SPACING: u8 = 16u8
+priv const SM_SETTINGS_CMD_SET_PER_DISPLAY_WS: u8 = 17u8
+priv const SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR: u8 = 18u8
+priv const SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH: u8 = 19u8
+priv const SM_SETTINGS_CMD_ADD_RULE: u8 = 20u8
+priv const SM_SETTINGS_CMD_UPDATE_RULE: u8 = 21u8
+priv const SM_SETTINGS_CMD_REMOVE_RULE: u8 = 22u8
+priv const SM_SETTINGS_CMD_SET_DEFAULT_FLOAT: u8 = 23u8
+priv const SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER: u8 = 24u8
+priv const SM_SETTINGS_CMD_RESET_SHORTCUTS: u8 = 25u8
+priv const SM_SETTINGS_CMD_SET_RECORDING: u8 = 26u8
+priv const SM_SETTINGS_CMD_RECORD_SHORTCUT: u8 = 27u8
+priv const SM_SETTINGS_CMD_UNBIND_SHORTCUT: u8 = 28u8
+priv const SM_SETTINGS_CMD_SET_SWIPE_MODE: u8 = 29u8
+priv const SM_SETTINGS_CMD_SET_SWIPE_THRESHOLD: u8 = 30u8
+priv const SM_SETTINGS_CMD_SET_LAB: u8 = 31u8
+priv const SM_SETTINGS_CMD_SAVE_SNAPSHOT: u8 = 32u8
+priv const SM_SETTINGS_CMD_REVEAL_JOURNAL: u8 = 33u8
+priv const SM_SETTINGS_CMD_REFRESH_ACTIVITY: u8 = 34u8
+priv const SM_SETTINGS_CMD_DISMISS_ERROR: u8 = 35u8
+priv const SM_SETTINGS_CMD_CHECK_UPDATES: u8 = 36u8
+priv const SM_SETTINGS_CMD_INSTALL_UPDATE: u8 = 37u8
+priv const SM_SETTINGS_CMD_DOWNLOAD_UPDATE: u8 = 38u8
+
+// Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding).
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmRect {
+    priv x: i32
+    priv y: i32
+    priv width: i32
+    priv height: i32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmPoint {
+    priv x: i32
+    priv y: i32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmAppId {
+    priv launched_at: u64
+    priv pid: i32
+    priv reserved: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmWindowId {
+    priv launched_at: u64
+    priv pid: i32
+    priv window_id: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmPlacement {
+    priv window: SmWindowId
+    priv frame: SmRect
+    priv slot_id: u64
+    priv flags: u32
+    priv reserved: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmApplyResult {
+    priv window: SmWindowId
+    priv target: SmRect
+    priv actual: SmRect
+    priv outcome: u32
+    priv has_actual: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmApplyOptions {
+    priv output: SmRect
+    priv dragged: SmWindowId
+    priv first_app: SmAppId
+    priv frame_tolerance: i32
+    priv has_dragged: u8
+    priv has_first_app: u8
+    priv observed_only: u8
+    priv cancel_interruptible: u8
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmHotkeySpec {
+    priv id: u32
+    priv key_code: u32
+    priv modifiers: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmTopology {
+    priv builtin: u32
+    priv external: u32
+}
+
+@derive(Copy, Show)
+@repr(C)
+priv struct SmRecentInput {
+    priv key_down: f64
+    priv mouse_down: f64
+    priv modifiers_changed: f64
+    priv flags: u64
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmSpaceTimes {
+    priv now_ns: u64
+    priv changed_ns: u64
+    priv gesture_ns: u64
+    priv mission_control_ns: u64
+    priv unhidden_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmSwipeConfig {
+    priv enabled: u8
+    priv fingers: u8
+    priv threshold_pct: u8
+    priv scrub_mode: u8
+    priv suppress_scroll: u8
+    priv pad0: u8
+    priv pad1: u8
+    priv pad2: u8
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmDragOutline {
+    priv flags: u32
+    priv reserved: u32
+    priv screen: SmRect
+    priv frame: SmRect
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+priv struct SmPollHeader {
+    priv sticky_bits: u32
+    priv dropped: u32
+    priv written: u64
+}
+
+/// Operating system version reported by `Host.os_version`.
+@derive(Copy, Eq, Ord, Hash, Show)
+@repr(C)
+pub struct OsVersion {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+}
+
+priv fn abi_rect_zero() -> SmRect {
+    SmRect { x: 0, y: 0, width: 0, height: 0 }
+}
+
+priv fn abi_rect_from(rect: spaceman.Rect) -> SmRect {
+    SmRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+priv fn abi_rect_to(rect: SmRect) -> spaceman.Rect {
+    spaceman.Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+priv fn abi_app_zero() -> SmAppId {
+    SmAppId { launched_at: 0, pid: 0, reserved: 0 }
+}
+
+priv fn abi_app_from(app: spaceman.AppInstanceId) -> SmAppId {
+    SmAppId { launched_at: app.launched_at, pid: app.pid, reserved: 0 }
+}
+
+priv fn abi_app_to(app: SmAppId) -> spaceman.AppInstanceId {
+    spaceman.AppInstanceId { pid: app.pid, launched_at: app.launched_at }
+}
+
+priv fn abi_window_zero() -> SmWindowId {
+    SmWindowId { launched_at: 0, pid: 0, window_id: 0 }
+}
+
+priv fn abi_window_from(window: spaceman.PhysicalWindowId) -> SmWindowId {
+    SmWindowId {
+        launched_at: window.app.launched_at
+        pid: window.app.pid
+        window_id: window.window_id
+    }
+}
+
+priv fn abi_window_to(window: SmWindowId) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId {
+        app: spaceman.AppInstanceId { pid: window.pid, launched_at: window.launched_at }
+        window_id: window.window_id
+    }
+}
+
+priv fn abi_apply_outcome_from_raw(raw: u32) -> spaceman.runtime.ApplyOutcome {
+    if raw == SM_OUTCOME_APPLIED {
+        .Applied
+    } else if raw == SM_OUTCOME_CONSTRAINED {
+        .Constrained
+    } else if raw == SM_OUTCOME_DEFERRED {
+        .Deferred
+    } else if raw == SM_OUTCOME_GONE {
+        .Gone
+    } else {
+        .Unavailable
+    }
+}
+
+priv fn abi_login_status_from_raw(raw: i32) -> spaceman.runtime.LoginItemStatus fails { Error } {
+    if raw == SM_LOGIN_DISABLED {
+        .Disabled
+    } else if raw == SM_LOGIN_ENABLED {
+        .Enabled
+    } else if raw == SM_LOGIN_REQUIRES_APPROVAL {
+        .RequiresApproval
+    } else {
+        fail error_from_status(raw, "login_item_status")
+    }
+}
+
+/// Main-thread-only (non-shareable) macOS C ABI bindings backing `Host.Live`.
+@target(os: "macos")
+pub extern service MainNative {
+    // 1. App and main loop
+    priv fn app_init() -> i32 = "spaceman_mac_app_init"
+    priv fn app_set_dock_icon(visible: u8) = "spaceman_mac_app_set_dock_icon"
+    priv fn pump(timeout_ms: u32, tolerance_ms: u32) -> i32 = "spaceman_mac_pump"
+    priv fn poll_sticky_if_empty(mut header: SmPollHeader) -> u8 = "spaceman_mac_poll_sticky_if_empty"
+    priv fn poll_events(mut header: SmPollHeader, mut out: [u8]) -> i32 = "spaceman_mac_poll_events"
+    priv fn terminate_allow_next() = "spaceman_mac_terminate_allow_next"
+    priv fn terminate_reply(should_terminate: u8) = "spaceman_mac_terminate_reply"
+    priv fn terminate_cancel() = "spaceman_mac_terminate_cancel"
+    priv fn force_exit(code: i32) = "spaceman_mac_force_exit"
+    priv fn bundle_id(mut out: [u8], mut out_len: u64) -> i32 = "spaceman_mac_bundle_id"
+    priv fn bundle_path(mut out: [u8], mut out_len: u64) -> i32 = "spaceman_mac_bundle_path"
+    priv fn bundle_info_string(
+        key: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_bundle_info_string"
+    priv fn path_writable(path: [u8]) -> u8 = "spaceman_mac_path_writable"
+    priv fn os_version(mut out: OsVersion) = "spaceman_mac_os_version"
+    priv fn redirect_stderr(path: [u8]) -> i32 = "spaceman_mac_redirect_stderr"
+    priv fn open_url(url: [u8]) -> i32 = "spaceman_mac_open_url"
+    priv fn open_file(path: [u8]) -> i32 = "spaceman_mac_open_file"
+    priv fn reveal_file(path: [u8]) -> i32 = "spaceman_mac_reveal_file"
+    priv fn reduce_motion() -> u8 = "spaceman_mac_reduce_motion"
+    priv fn install_stop_signals() = "spaceman_mac_install_stop_signals"
+    priv fn stop_requested() -> u8 = "spaceman_mac_stop_requested"
+    priv fn app_name(bundle_id: [u8], mut out: [u8], mut out_len: u64) -> i32 = "spaceman_mac_app_name"
+
+    // 2. Displays and AX event monitor
+    priv fn displays_snapshot(mut out: [u8], mut out_len: u64) -> i32 = "spaceman_mac_displays_snapshot"
+    priv fn events_start() -> i32 = "spaceman_mac_events_start"
+    priv fn events_stop() = "spaceman_mac_events_stop"
+    priv fn events_refresh_apps() = "spaceman_mac_events_refresh_apps"
+    priv fn events_invalidate() = "spaceman_mac_events_invalidate"
+
+    // 3. Hotkeys, keyboard layout, and input taps
+    priv fn hotkeys_replace(
+        specs: [SmHotkeySpec],
+        mut statuses: [i32],
+        mut out_generation: u64,
+    ) -> i32 = "spaceman_mac_hotkeys_replace"
+    priv fn hotkeys_unregister(generation: u64) = "spaceman_mac_hotkeys_unregister"
+    priv fn hotkeys_clear() = "spaceman_mac_hotkeys_clear"
+    priv fn keyboard_layout(
+        fingerprint_only: u8,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_keyboard_layout"
+    priv fn keys_set_enabled(enabled: u8) -> i32 = "spaceman_mac_keys_set_enabled"
+    priv fn option_click_set_enabled(enabled: u8) -> i32 = "spaceman_mac_option_click_set_enabled"
+    priv fn swipes_configure(config: SmSwipeConfig) -> i32 = "spaceman_mac_swipes_configure"
+    priv fn swipes_is_healthy() -> u8 = "spaceman_mac_swipes_is_healthy"
+    priv fn swipes_note(kind: u8, at_sec: f64) = "spaceman_mac_swipes_note"
+
+    // 4. UI surfaces and offscreen preview
+    priv fn status_item_apply(payload: [u8]) -> i32 = "spaceman_mac_status_item_apply"
+    priv fn hud_apply(payload: [u8]) -> i32 = "spaceman_mac_hud_apply"
+    priv fn window_overlay_apply(payload: [u8]) -> i32 = "spaceman_mac_window_overlay_apply"
+    priv fn settings_apply(payload: [u8]) -> i32 = "spaceman_mac_settings_apply"
+    priv fn drag_overlay_apply(
+        display_id: [u8],
+        outline: SmDragOutline,
+    ) -> i32 = "spaceman_mac_drag_overlay_apply"
+    priv fn permission_guide_show() = "spaceman_mac_permission_guide_show"
+    priv fn permission_guide_close() = "spaceman_mac_permission_guide_close"
+    priv fn permission_guide_active() -> u8 = "spaceman_mac_permission_guide_active"
+    priv fn permission_guide_settings_state() -> i32 = "spaceman_mac_permission_guide_settings_state"
+    priv fn permission_guide_prompt_trust() -> u8 = "spaceman_mac_permission_guide_prompt_trust"
+    priv fn render_preview_png(
+        scene: u32,
+        payload: [u8],
+        width_pt: u32,
+        height_pt: u32,
+        scale: u32,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_render_preview_png"
+}
+
+/// Thread-safe (`shareable`) macOS C ABI bindings backing `Platform.Live` and `copy_pending`.
+@target(os: "macos")
+pub shareable extern service WorkerNative {
+    // 5. Runtime and common
+    priv fn copy_pending(mut out: [u8]) -> i32 = "spaceman_mac_copy_pending"
+    priv fn discard_pending() = "spaceman_mac_discard_pending"
+    priv fn wake_main() = "spaceman_mac_wake_main"
+    priv fn cancel_open_menus() = "spaceman_mac_cancel_open_menus"
+    priv fn log_write(bytes: [u8]) -> u8 = "spaceman_mac_log_write"
+    priv fn now_ns() -> u64 = "spaceman_mac_now_ns"
+    priv fn sleep_ms(ms: u64) = "spaceman_mac_sleep_ms"
+    priv fn cancel_set(cancelled: u8) = "spaceman_mac_cancel_set"
+    priv fn cancel_get() -> u8 = "spaceman_mac_cancel_get"
+    priv fn accessibility_trusted() -> u8 = "spaceman_mac_accessibility_trusted"
+    priv fn permission_guide_drag_supported() -> u8 = "spaceman_mac_permission_guide_drag_supported"
+    priv fn permission_guide_list_name(
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_permission_guide_list_name"
+    priv fn displays_asleep() -> u8 = "spaceman_mac_displays_asleep"
+    priv fn display_topology(mut out: SmTopology) -> i32 = "spaceman_mac_display_topology"
+    priv fn screen_locked() -> u8 = "spaceman_mac_screen_locked"
+    priv fn space_times(mut out: SmSpaceTimes) = "spaceman_mac_space_times"
+    priv fn secure_input_enabled() -> u8 = "spaceman_mac_secure_input_enabled"
+    priv fn secure_input(mut out: [u8], mut out_len: u64) -> i32 = "spaceman_mac_secure_input"
+    priv fn command_tab_enabled() -> i32 = "spaceman_mac_command_tab_enabled"
+    priv fn restore_command_tab(
+        mut out_hotkey: u32,
+        mut out_cg_error: i32,
+    ) -> i32 = "spaceman_mac_restore_command_tab"
+    priv fn process_alive(pid: u32) -> u8 = "spaceman_mac_process_alive"
+    priv fn launch_application(bundle_id: [u8]) -> u8 = "spaceman_mac_launch_application"
+    priv fn login_item_status() -> i32 = "spaceman_mac_login_item_status"
+    priv fn login_item_set(
+        op: u8,
+        mut err_out: [u8],
+        mut err_len: u64,
+    ) -> i32 = "spaceman_mac_login_item_set"
+
+    // 6. Observe and WindowServer
+    priv fn observe_snapshot(
+        cycle: u64,
+        output: SmRect,
+        cancel_interruptible: u8,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_observe_snapshot"
+    priv fn is_process_running(app: SmAppId) -> u8 = "spaceman_mac_is_process_running"
+    priv fn app_bundle_id(
+        app: SmAppId,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_app_bundle_id"
+    priv fn confirms_no_windows(app: SmAppId) -> u8 = "spaceman_mac_confirms_no_windows"
+    priv fn confirms_set_aside(window: SmWindowId) -> u8 = "spaceman_mac_confirms_set_aside"
+    priv fn confirms_native_fullscreen(window: SmWindowId) -> u8 = "spaceman_mac_confirms_native_fullscreen"
+    priv fn confirms_app_native_fullscreen(app: SmAppId) -> u8 = "spaceman_mac_confirms_app_native_fullscreen"
+    priv fn window_frame(window: SmWindowId, mut out_frame: SmRect) -> i32 = "spaceman_mac_window_frame"
+    priv fn window_server_frame(
+        window: SmWindowId,
+        mut out_frame: SmRect,
+        mut out_layer: i64,
+    ) -> i32 = "spaceman_mac_window_server_frame"
+    priv fn modal_window_frame(
+        window: SmWindowId,
+        mut out_frame: SmRect,
+        mut out_layer: i64,
+    ) -> i32 = "spaceman_mac_modal_window_frame"
+    priv fn window_server_frames(
+        onscreen_only: u8,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_window_server_frames"
+    priv fn onscreen_window_order(
+        mut out: [u32],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_onscreen_window_order"
+    priv fn window_owners(
+        ids: [u32],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_window_owners"
+    priv fn modal_window_candidates(
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_modal_window_candidates"
+    priv fn windows_at_point(
+        point: SmPoint,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_windows_at_point"
+    priv fn is_rescuable_offscreen(
+        window: SmWindowId,
+        mut out_rescuable: u8,
+    ) -> i32 = "spaceman_mac_is_rescuable_offscreen"
+    priv fn window_rule_probe(
+        window: SmWindowId,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_window_rule_probe"
+    priv fn focused_window(mut out_window: SmWindowId) -> i32 = "spaceman_mac_focused_window"
+    priv fn frontmost_app(mut out_app: SmAppId) -> i32 = "spaceman_mac_frontmost_app"
+    priv fn frontmost_is_desktop() -> u8 = "spaceman_mac_frontmost_is_desktop"
+    priv fn mission_control_active(screens: [SmRect]) -> u8 = "spaceman_mac_mission_control_active"
+    priv fn pointer_location(mut out_point: SmPoint) -> i32 = "spaceman_mac_pointer_location"
+    priv fn hover_window_at(
+        point: SmPoint,
+        screens: [SmRect],
+        mut out_window_id: u32,
+    ) -> i32 = "spaceman_mac_hover_window_at"
+    priv fn left_mouse_down() -> u8 = "spaceman_mac_left_mouse_down"
+    priv fn mouse_buttons() -> u32 = "spaceman_mac_mouse_buttons"
+    priv fn held_modifiers() -> u32 = "spaceman_mac_held_modifiers"
+    priv fn recent_input(mut out: SmRecentInput) -> i32 = "spaceman_mac_recent_input"
+
+    // 7. Apply, focus, and tabs
+    priv fn apply_managed(
+        placements: [SmPlacement],
+        options: SmApplyOptions,
+        mut results: [SmApplyResult],
+        mut out_count: u64,
+    ) -> i32 = "spaceman_mac_apply_managed"
+    priv fn set_window_frame(
+        window: SmWindowId,
+        target: SmRect,
+        mode: u8,
+    ) -> u32 = "spaceman_mac_set_window_frame"
+    priv fn raise_window(window: SmWindowId) -> u8 = "spaceman_mac_raise_window"
+    priv fn focus_window(window: SmWindowId) -> u8 = "spaceman_mac_focus_window"
+    priv fn warp_pointer(point: SmPoint) -> u8 = "spaceman_mac_warp_pointer"
+    priv fn window_has_multiple_tabs(window: SmWindowId) -> u8 = "spaceman_mac_window_has_multiple_tabs"
+    priv fn detach_tab(
+        window: SmWindowId,
+        mut err_out: [u8],
+        mut err_len: u64,
+    ) -> i32 = "spaceman_mac_detach_tab"
+}

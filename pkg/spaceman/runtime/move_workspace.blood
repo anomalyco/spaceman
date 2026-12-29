@@ -1,0 +1,995 @@
+/// Moving a workspace to another display (with transactional rollback and config persistence)
+/// and resolving the focused visible workspace across displays.
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum MoveRelocation {
+    Unmoved
+    Relocated
+}
+
+@derive(Copy, Eq, Show)
+priv enum NamedWorkspacePolicy {
+    Exclude
+    Allow
+}
+
+@derive(Copy, Eq, Show)
+priv enum SelectorMatchPolicy {
+    Any
+    ExactOnly
+}
+
+@derive(Copy, Eq, Show)
+priv struct MoveRollback {
+    priv moved_workspace: spaceman.WorkspaceId
+    priv relocation: MoveRelocation
+    priv source_output: spaceman.Rect
+}
+
+priv fn move_workspace_to_display(
+    mut runtime: WorkspaceRuntime,
+    move target: spaceman.DisplayTarget,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    match move_per_display_workspace(mut runtime, target.clone(), outputs.clone())? {
+        .Some(status) => return status
+        .None => {}
+    }
+    if outputs.displays().len() <= 1 {
+        fail .Message("Only one display is connected")
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    let reported_focused = Backend.focused_window()
+    let (source_resolved, focused_window) = focused_visible_workspace(
+        mut runtime,
+        visible.view_of(),
+        outputs,
+    )?
+    // `move-workspace` still moves a float's own workspace when it is shown, even
+    // after the float was dragged to another display without joining it (#561, #652).
+    if focused_window is .Some(window) {
+        if runtime.workspaces.floating_workspace_of(window) is .Some(home) {
+            match MoveRollback.find_visible_workspace(visible.view_of(), home) {
+                .Some(home_resolved) => {
+                    source_resolved = home_resolved
+                }
+                .None => {}
+            }
+        }
+    }
+    let moved_workspace = source_resolved.workspace
+    let source_display_id = source_resolved.display_id.clone()
+    let source_output = source_resolved.output
+    let old_selector = ensure_managed_workspace(runtime, moved_workspace)?
+    // The moved workspace is the focused one, and it keeps focus on the
+    // target display. Record it before assignments change so Option+Tab's
+    // history names the workspace focused before it, never the workspace
+    // this move displaces on the target display.
+    record_focused_workspace(mut runtime, moved_workspace)
+
+    let ordered = outputs.ordered()
+    let found_source = std.slice.find_index(ordered.view_of()) { display =>
+        display.id == source_display_id
+    }
+    let .Some(source_index) = found_source else {
+        fail .Message("Focused display is unavailable")
+    }
+    let source_display_name = ordered[source_index].name.clone()
+    let target_display: DisplayOutput = match target {
+        .Next => ordered[(source_index + 1) % ordered.len()].clone()
+        .Prev => ordered[(source_index + ordered.len() - 1) % ordered.len()].clone()
+        .Selector(selector) => match outputs.resolve_exact(selector) {
+            .Some(display) => display.to_owned()
+            .None => {
+                let quoted = spaceman.format_debug_str(selector.to_str())
+                fail .Message("Display $quoted is not connected")
+            }
+        }
+    }
+    if target_display.id == source_display_id {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let target_selector = outputs.selector_for(target_display)
+    if !runtime.scope.manages_selector(target_selector) {
+        fail .Message("Display ${target_display.name} is outside the managed display scope")
+    }
+    let target_display_id = target_display.id.clone()
+    let target_display_name = target_display.name.clone()
+    let target_output = target_display.frame
+
+    let displaced = MoveRollback.find_workspace_on_display(visible.view_of(), target_display_id)
+    let source_replacement = MoveRollback.pick_source_replacement(
+        runtime,
+        moved_workspace,
+        old_selector,
+        source_display_id,
+        outputs,
+    )
+
+    let frontmost_before = Backend.frontmost_application()
+    let moved_windows_before = runtime.workspaces.windows(moved_workspace)
+    if focused_window is .Some(focused) {
+        if moved_windows_before.contains(focused) {
+            runtime.workspaces.remember_focus(moved_workspace, focused)
+        }
+    }
+
+    let move_started = Backend.now()
+    let source_incoming: Vec<spaceman.PhysicalWindowId> = match source_replacement {
+        .Some(workspace) => runtime.workspaces.windows(workspace)
+        .None => []
+    }
+    let source_incoming_originals = std.BTreeMap.new<spaceman.PhysicalWindowId, ParkRecord>()
+    for window in source_incoming {
+        if park_table_record(runtime.parked, window) is .Some(record) {
+            source_incoming_originals.insert(window, record.to_owned())
+        }
+    }
+    let displaced_outgoing: Vec<spaceman.PhysicalWindowId> = match displaced {
+        .Some(workspace) => runtime.workspaces.windows(workspace)
+        .None => []
+    }
+    order_back_to_front(mut runtime, mut displaced_outgoing) { window => window.window_id }
+    let moved_floating: Vec<spaceman.PhysicalWindowId> = []
+    for (window, owner) in runtime.workspaces.floating_entries() {
+        if owner == moved_workspace {
+            moved_floating.push(window)
+        }
+    }
+    Backend.log(
+        "move-workspace: workspace $moved_workspace ($source_display_name -> $target_display_name, source replacement $source_replacement, displaced $displaced)",
+    )
+
+    // Capture displaced child dialogs before Phase 1 reveals/relocates windows so a
+    // rollback preserves `source_incoming`'s `parked_app_dialogs` and `moved_workspace` dialogs
+    // are never attributed to `displaced_outgoing`.
+    let departing_displaced = capture_departing_app_dialogs(
+        mut runtime,
+        displaced_outgoing.view_of(),
+        target_output,
+        displaced,
+        outputs,
+    )
+
+    let empty_floats: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let empty_windows: Vec<spaceman.PhysicalWindowId> = []
+    let unmoved_state = MoveRollback {
+        moved_workspace
+        relocation: .Unmoved
+        source_output
+    }
+    let relocated_state = MoveRollback {
+        moved_workspace
+        relocation: .Relocated
+        source_output
+    }
+
+    // Phase 1: reveal and lay out the source display's replacement workspace
+    // beneath moved_workspace before moving anything off the source display.
+    let restored_source: Vec<spaceman.PhysicalWindowId> = []
+    let gone_source: Vec<spaceman.PhysicalWindowId> = []
+    for window in source_incoming {
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(
+                mut runtime,
+                unmoved_state,
+                empty_floats.view_of(),
+                empty_windows.view_of(),
+                restored_source.view_of(),
+                source_incoming_originals,
+                outputs,
+            )
+            fail .Cancelled
+        }
+        if !park_table_contains(runtime.parked, window) {
+            continue
+        }
+        match restore_incoming_window(mut runtime, window, outputs) {
+            .Applied => restored_source.push(window)
+            .Gone => {
+                if source_replacement is .Some(replacement)
+                    && !park_table_contains(runtime.parked, window)
+                {
+                    forget_window(mut runtime, replacement, window)
+                }
+                gone_source.push(window)
+            }
+            outcome => {
+                restored_source.push(window)
+                Backend.log("move-workspace rollback: could not restore $window ($outcome)")
+                MoveRollback.apply(
+                    mut runtime,
+                    unmoved_state,
+                    empty_floats.view_of(),
+                    empty_windows.view_of(),
+                    restored_source.view_of(),
+                    source_incoming_originals,
+                    outputs,
+                )
+                if outcome == .Unavailable {
+                    let single: Vec<spaceman.PhysicalWindowId> = [window]
+                    rescue_blocking_modals(
+                        mut runtime,
+                        single.view_of(),
+                        .None,
+                        empty_windows.view_of(),
+                        .None,
+                        source_output,
+                        outputs,
+                    )
+                }
+                fail .Message(
+                    "Workspace $moved_workspace stayed on $source_display_name because the replacement workspace could not restore all of its windows",
+                )
+            }
+        }
+    }
+    if !gone_source.is_empty() {
+        source_incoming.retain { window => !gone_source.contains(window) }
+    }
+    if !wait_for_reveal(mut runtime, source_incoming.view_of(), outputs) {
+        let pending: Vec<spaceman.PhysicalWindowId> = []
+        for window in restored_source {
+            if park_table_contains(runtime.parked, window) {
+                pending.push(window)
+            }
+        }
+        MoveRollback.apply(
+            mut runtime,
+            unmoved_state,
+            empty_floats.view_of(),
+            empty_windows.view_of(),
+            restored_source.view_of(),
+            source_incoming_originals,
+            outputs,
+        )
+        if runtime_is_cancelled(runtime) {
+            fail .Cancelled
+        }
+        rescue_blocking_modals(
+            mut runtime,
+            pending.view_of(),
+            .None,
+            empty_windows.view_of(),
+            .None,
+            source_output,
+            outputs,
+        )
+        fail .Message(
+            "Workspace $moved_workspace stayed on $source_display_name because replacement windows did not finish restoring",
+        )
+    }
+
+    // A window minimized or hidden while the replacement was away stays
+    // set aside, as on an explicit switch (#496, #682).
+    if source_replacement is .Some(replacement) {
+        let set_aside = release_set_aside(mut runtime, replacement, mut source_incoming)
+        restored_source.retain { window =>
+            !set_aside.contains(window) && source_incoming.contains(window)
+        }
+    }
+
+    let failed: u64 = 0
+    if source_replacement is .Some(replacement) {
+        let source_layout = layout_workspace(mut runtime, replacement, source_output)
+        if runtime_is_cancelled(runtime) || source_layout.blocked {
+            if !runtime_is_cancelled(runtime) {
+                Backend.log(
+                    "move-workspace rollback: replacement workspace ${replacement.to_str()} layout blocked (cut_short=${source_layout.cut_short}, gone=${source_layout.gone}, unavailable=${source_layout.unavailable})",
+                )
+            }
+            MoveRollback.apply(
+                mut runtime,
+                unmoved_state,
+                empty_floats.view_of(),
+                empty_windows.view_of(),
+                source_incoming.view_of(),
+                source_incoming_originals,
+                outputs,
+            )
+            if runtime_is_cancelled(runtime) {
+                fail .Cancelled
+            }
+            rescue_blocking_modals(
+                mut runtime,
+                source_layout.unavailable.view_of(),
+                .Some(restored_source.view_of()),
+                empty_windows.view_of(),
+                .None,
+                source_output,
+                outputs,
+            )
+            fail .Message(
+                "Workspace $moved_workspace stayed on $source_display_name because replacement windows could not be laid out",
+            )
+        }
+        failed = failed + source_layout.failed
+        let surviving = runtime.workspaces.windows(replacement)
+        restored_source.retain { window => surviving.contains(window) }
+    }
+
+    // Phase 2: lay out moved_workspace on the target display (beneath any
+    // displaced workspace) and relocate its on-screen floating windows.
+    let moved_layout = layout_workspace(mut runtime, moved_workspace, target_output)
+    if runtime_is_cancelled(runtime) || moved_layout.blocked {
+        if !runtime_is_cancelled(runtime) {
+            Backend.log(
+                "move-workspace rollback: workspace ${moved_workspace.to_str()} layout blocked (cut_short=${moved_layout.cut_short}, gone=${moved_layout.gone}, unavailable=${moved_layout.unavailable})",
+            )
+        }
+        MoveRollback.apply(
+            mut runtime,
+            relocated_state,
+            empty_floats.view_of(),
+            empty_windows.view_of(),
+            source_incoming.view_of(),
+            source_incoming_originals,
+            outputs,
+        )
+        if runtime_is_cancelled(runtime) {
+            fail .Cancelled
+        }
+        fail .Message(
+            "Workspace $moved_workspace stayed on $source_display_name because its windows could not be laid out on $target_display_name",
+        )
+    }
+    failed = failed + moved_layout.failed
+
+    let display_frames = outputs.frames()
+    let moved_floating_originals: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for window in moved_floating {
+        if park_table_contains(runtime.parked, window) {
+            continue
+        }
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(
+                mut runtime,
+                relocated_state,
+                moved_floating_originals.view_of(),
+                empty_windows.view_of(),
+                source_incoming.view_of(),
+                source_incoming_originals,
+                outputs,
+            )
+            fail .Cancelled
+        }
+        let frame = match try Backend.frame(window) {
+            .Ok(ax_frame) => match Backend.window_server_frame(window) {
+                .Some(server_frame) => server_frame
+                .None => ax_frame
+            }
+            .Err(.Gone) => {
+                forget_window(mut runtime, moved_workspace, window)
+                continue
+            }
+            .Err(.Unavailable) => {
+                MoveRollback.apply(
+                    mut runtime,
+                    relocated_state,
+                    moved_floating_originals.view_of(),
+                    empty_windows.view_of(),
+                    source_incoming.view_of(),
+                    source_incoming_originals,
+                    outputs,
+                )
+                fail .Message(
+                    "Workspace $moved_workspace stayed on $source_display_name because a floating window could not be moved",
+                )
+            }
+        }
+        // A float taller than a display it was carried to has its center
+        // off every display; it is on the display it covers most (#403).
+        if display_for_frame(frame, display_frames.view_of()) != .Some(source_output) {
+            continue
+        }
+        let target_frame = translate_frame_to_output(frame, source_output, target_output)
+        moved_floating_originals.push((window, frame))
+        match Backend.set_position(window, target_frame) {
+            .Applied => {}
+            .Gone => {
+                let _ = moved_floating_originals.try_pop()
+                forget_window(mut runtime, moved_workspace, window)
+            }
+            _ => {
+                MoveRollback.apply(
+                    mut runtime,
+                    relocated_state,
+                    moved_floating_originals.view_of(),
+                    empty_windows.view_of(),
+                    source_incoming.view_of(),
+                    source_incoming_originals,
+                    outputs,
+                )
+                fail .Message(
+                    "Workspace $moved_workspace stayed on $source_display_name because a floating window could not be moved",
+                )
+            }
+        }
+    }
+
+    // Phase 3: park the displaced workspace's windows on the target display.
+    let parked_displaced: Vec<spaceman.PhysicalWindowId> = []
+    for window in displaced_outgoing {
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(
+                mut runtime,
+                relocated_state,
+                moved_floating_originals.view_of(),
+                parked_displaced.view_of(),
+                source_incoming.view_of(),
+                source_incoming_originals,
+                outputs,
+            )
+            fail .Cancelled
+        }
+        match park_window_with_capture(mut runtime, window, target_output, .Keep, outputs, .Skip) {
+            .Applied => parked_displaced.push(window)
+            .Gone => {
+                if displaced is .Some(displaced_workspace) {
+                    let _ = retire_gone_window(mut runtime, displaced_workspace, window)
+                }
+            }
+            outcome => {
+                Backend.log("move-workspace rollback: could not park $window ($outcome)")
+                MoveRollback.apply(
+                    mut runtime,
+                    relocated_state,
+                    moved_floating_originals.view_of(),
+                    parked_displaced.view_of(),
+                    source_incoming.view_of(),
+                    source_incoming_originals,
+                    outputs,
+                )
+                fail .Message(
+                    "Workspace $moved_workspace stayed on $source_display_name because a window could not be parked",
+                )
+            }
+        }
+    }
+
+    // Phase 4: persist the assignment in config.toml before committing
+    // in-memory state so a config save failure rolls back cleanly.
+    if (try Backend.persist_workspace_monitor(moved_workspace, target_selector)) is .Err(error) {
+        Backend.log(
+            "move-workspace rollback: could not persist config for workspace $moved_workspace: $error",
+        )
+        MoveRollback.apply(
+            mut runtime,
+            relocated_state,
+            moved_floating_originals.view_of(),
+            parked_displaced.view_of(),
+            source_incoming.view_of(),
+            source_incoming_originals,
+            outputs,
+        )
+        fail .Message(
+            "Workspace $moved_workspace stayed on $source_display_name because config could not be saved: $error",
+        )
+    }
+
+    runtime.config.set_workspace_monitor(moved_workspace, target_selector)
+    runtime.workspaces.move_to_display(
+        moved_workspace,
+        target_selector,
+        source_replacement,
+    )
+    // The target lane's own active workspace may not be the one shown: a
+    // UUID selector and `secondary` can name the same display.
+    if displaced is .Some(shown) {
+        if runtime.workspaces.assignment(shown) != target_selector {
+            runtime.workspaces.set_previous(target_selector, shown)
+        }
+    }
+    runtime.workspaces.bring_forward(target_display_id, target_selector)
+    match source_replacement {
+        .Some(replacement) => {
+            runtime.workspaces.show_on(source_display_id, replacement)
+            if runtime.workspaces.deck(replacement).is_monocle() {
+                if runtime.workspaces.preferred_focus(replacement) is .Some(front) {
+                    if !Backend.confirms_set_aside(front) {
+                        let _ = Backend.raise_window(front)
+                    }
+                }
+            }
+        }
+        .None => runtime.workspaces.forget_display_front(source_display_id)
+    }
+
+    // Translate any floating window still waiting on a pending recovery frame
+    // from the old display onto the new display so restore lands there (#286, #304).
+    let restored_moved_floating: Vec<spaceman.PhysicalWindowId> = []
+    for window in moved_floating {
+        let .Some(recovery) = park_table_get(runtime.parked, window) else {
+            continue
+        }
+        let current = match park_table_summon_destination(runtime.parked, window) {
+            .Some(summon) => restore_target(runtime, summon)
+            .None => recovery
+        }
+        if display_for_frame(current, display_frames.view_of()) == .Some(source_output) {
+            let relocated = translate_frame_to_output(current, source_output, target_output)
+            let _ = record_recovery(mut runtime, window, relocated)
+            park_table_move_summon(mut runtime.parked, window, relocated)
+        }
+        let outcome = restore_incoming_window(mut runtime, window, outputs)
+        let restored_or_reachable = match outcome {
+            .Applied => true
+            .Unavailable => !runtime.inaccessible_since.contains(window)
+            _ => false
+        }
+        if !Backend.confirms_set_aside(window) && restored_or_reachable {
+            restored_moved_floating.push(window)
+        }
+        match outcome {
+            .Applied => {}
+            .Gone => {
+                if !park_table_contains(runtime.parked, window) {
+                    forget_window(mut runtime, moved_workspace, window)
+                }
+            }
+            _ => {
+                failed = failed + 1
+            }
+        }
+    }
+    record_parked_app_dialogs(mut runtime, move departing_displaced, parked_displaced.view_of())
+    failed = failed + reconcile_moved_workspace_modals(
+        mut runtime,
+        restored_source.view_of(),
+        restored_moved_floating.view_of(),
+        parked_displaced.view_of(),
+        moved_workspace,
+        source_output,
+        target_output,
+        outputs,
+    )
+
+    let moved_windows = shown_focus_candidates(mut runtime, moved_workspace)
+    let outcome = focus_workspace_entry(
+        mut runtime,
+        moved_workspace,
+        moved_windows.view_of(),
+        reported_focused,
+        frontmost_before,
+        .Replace,
+        outputs,
+    )
+    follow_pointer_for_workspace(
+        mut runtime,
+        .Explicit,
+        moved_workspace,
+        target_output,
+        outcome,
+        outputs,
+    )
+    persist_workspace_state_if_changed(mut runtime)?
+    let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(move_started, Backend.now()))
+    Backend.log(
+        "move-workspace complete: workspace $moved_workspace -> $target_display_name in ${elapsed_ms}ms",
+    )
+    let status = runtime_status(runtime, failed, outputs)
+    status.hud = .Some(hud_for(runtime, moved_workspace, .Workspace, displaced, outputs))
+    status
+}
+
+priv fn focused_visible_workspace(
+    mut runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> (ResolvedWorkspace, Option<spaceman.PhysicalWindowId>) needs { Backend } fails { Error } {
+    let focused = current_focus(mut runtime)
+    visible_workspace_of_focus(mut runtime, focused, visible, outputs)?
+}
+
+/// `focused_visible_workspace` for a focus already read, settling nothing:
+/// the Desk Switcher's snapshot asks it after every command.
+priv fn visible_workspace_of_focus(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> (ResolvedWorkspace, Option<spaceman.PhysicalWindowId>) needs { Backend } fails { Error } {
+    // A float keeps its workspace when dragged to another display (always for a pin,
+    // and for any float while Dragged Floats Follow Their Display is off), so the focused
+    // display is the one it is on (#652). A shown Scratchpad window is not a float here:
+    // it stays with the workspace it was summoned onto, so a toggle still hides it.
+    if focused is .Some(window) {
+        if !park_table_contains(runtime.parked, window)
+            && runtime.workspaces.residency(window) is .Some(.Floating)
+        {
+            match visible_workspace_under(mut runtime, window, visible) {
+                .Some(resolved) => return (resolved, .Some(window))
+                .None => {}
+            }
+        }
+        match shown_workspace_for(mut runtime, window, visible, outputs) {
+            .Some(resolved) => return (resolved, .Some(window))
+            .None => {}
+        }
+    }
+    // No visible window has focus, as on an empty workspace: the one
+    // switched to last is the focused one, wherever it shows.
+    let last_focused = focus_tracker_history(runtime.focus).current
+    for entry in visible {
+        if last_focused == .Some(entry.workspace) {
+            return (entry.clone(), focused)
+        }
+    }
+    let main_display = outputs.main().to_owned()
+    for entry in visible {
+        if entry.display_id == main_display.id {
+            return (entry.clone(), focused)
+        }
+    }
+    if !visible.is_empty() {
+        return (visible[0].clone(), focused)
+    }
+    fail .Message("No active workspace is available")
+}
+
+/// The visible workspace whose display holds `window`'s live frame center, counting a
+/// center in that display's menu bar or Dock strip as on it (#606).
+priv fn visible_workspace_under(
+    mut _runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    visible: [ResolvedWorkspace],
+) -> Option<ResolvedWorkspace> needs { Backend } {
+    let frame = match Backend.window_server_frame(window) {
+        .Some(server_frame) => server_frame
+        .None => match try Backend.frame(window) {
+            .Ok(ax_frame) => ax_frame
+            .Err(_) => return .None
+        }
+    }
+    for resolved in visible {
+        if resolved.output.contains_center(frame) {
+            return .Some(resolved.clone())
+        }
+    }
+    for resolved in visible {
+        if resolved.screen.contains_center(frame) {
+            return .Some(resolved.clone())
+        }
+    }
+    .None
+}
+
+priv fn MoveRollback.is_eligible_replacement(
+    runtime: WorkspaceRuntime,
+    candidate: spaceman.WorkspaceId,
+    moved_workspace: spaceman.WorkspaceId,
+    source_display_id: str,
+    outputs: DisplayOutputs,
+) -> bool {
+    if candidate == moved_workspace || !runtime.workspaces.is_enabled(candidate) {
+        return false
+    }
+    let assignment = runtime.workspaces.assignment(candidate)
+    runtime.scope.manages_selector(assignment)
+        && outputs.resolve(assignment).id == source_display_id
+}
+
+priv fn MoveRollback.workspace_order_lt(
+    left: spaceman.WorkspaceId,
+    right: spaceman.WorkspaceId,
+) -> bool {
+    match std.Ord.cmp(left.canonical(), right.canonical()) {
+        .Less => true
+        .Greater => false
+        .Equal => std.Ord.cmp(left, right) is .Less
+    }
+}
+
+priv fn MoveRollback.min_workspace(
+    current: Option<spaceman.WorkspaceId>,
+    candidate: spaceman.WorkspaceId,
+) -> Option<spaceman.WorkspaceId> {
+    match current {
+        .None => .Some(candidate)
+        .Some(best) => {
+            if MoveRollback.workspace_order_lt(candidate, best) {
+                .Some(candidate)
+            } else {
+                .Some(best)
+            }
+        }
+    }
+}
+
+priv fn MoveRollback.pick_on_old_selector(
+    runtime: WorkspaceRuntime,
+    moved_workspace: spaceman.WorkspaceId,
+    old_selector: spaceman.DisplaySelector,
+    source_display_id: str,
+    outputs: DisplayOutputs,
+    named: NamedWorkspacePolicy,
+) -> Option<spaceman.WorkspaceId> {
+    let best: Option<spaceman.WorkspaceId> = .None
+    for candidate in spaceman.WorkspaceId.all_slots() {
+        let named_ok = named is .Allow || candidate.letter().is_none()
+        if named_ok
+            && MoveRollback.is_eligible_replacement(
+                runtime,
+                candidate,
+                moved_workspace,
+                source_display_id,
+                outputs,
+            )
+            && runtime.workspaces.assignment(candidate) == old_selector
+        {
+            best = MoveRollback.min_workspace(best, candidate)
+        }
+    }
+    best
+}
+
+priv fn MoveRollback.pick_any_replacement(
+    runtime: WorkspaceRuntime,
+    moved_workspace: spaceman.WorkspaceId,
+    source_display_id: str,
+    outputs: DisplayOutputs,
+    named: NamedWorkspacePolicy,
+    selector_match: SelectorMatchPolicy,
+) -> Option<spaceman.WorkspaceId> {
+    let best: Option<spaceman.WorkspaceId> = .None
+    for candidate in spaceman.WorkspaceId.all_slots() {
+        let named_ok = named is .Allow || candidate.letter().is_none()
+        if !named_ok {
+            continue
+        }
+        if !MoveRollback.is_eligible_replacement(
+            runtime,
+            candidate,
+            moved_workspace,
+            source_display_id,
+            outputs,
+        ) {
+            continue
+        }
+        if selector_match is .ExactOnly
+            && outputs.resolve_exact(runtime.workspaces.assignment(candidate)).is_none()
+        {
+            continue
+        }
+        best = MoveRollback.min_workspace(best, candidate)
+    }
+    best
+}
+
+priv fn MoveRollback.pick_source_replacement(
+    runtime: WorkspaceRuntime,
+    moved_workspace: spaceman.WorkspaceId,
+    old_selector: spaceman.DisplaySelector,
+    source_display_id: str,
+    outputs: DisplayOutputs,
+) -> Option<spaceman.WorkspaceId> {
+    if runtime.workspaces.previous_for(old_selector) is .Some(previous) {
+        if MoveRollback.is_eligible_replacement(
+            runtime,
+            previous,
+            moved_workspace,
+            source_display_id,
+            outputs,
+        ) {
+            return .Some(previous)
+        }
+    }
+    let per_display_extra = runtime.workspaces.is_per_display()
+        && source_display_id != outputs.main().id
+    if per_display_extra {
+        let preferred_source: spaceman.DisplaySelector = .Preferred(source_display_id.clone())
+        if preferred_source != old_selector {
+            if runtime.workspaces.active_for(preferred_source) is .Some(active) {
+                if active.letter().is_none()
+                    && MoveRollback.is_eligible_replacement(
+                        runtime,
+                        active,
+                        moved_workspace,
+                        source_display_id,
+                        outputs,
+                    )
+                {
+                    return .Some(active)
+                }
+            }
+        }
+    }
+    for source_display in outputs.displays() {
+        if source_display.id == source_display_id {
+            let source_selector = outputs.selector_for(source_display)
+            if source_selector != old_selector {
+                if runtime.workspaces.active_for(source_selector) is .Some(active) {
+                    let active_allowed = !per_display_extra || active.letter().is_none()
+                    if active_allowed
+                        && MoveRollback.is_eligible_replacement(
+                            runtime,
+                            active,
+                            moved_workspace,
+                            source_display_id,
+                            outputs,
+                        )
+                    {
+                        return .Some(active)
+                    }
+                }
+            }
+            break
+        }
+    }
+    let initial_named: NamedWorkspacePolicy = if per_display_extra { .Exclude } else { .Allow }
+    let on_old = MoveRollback.pick_on_old_selector(
+        runtime,
+        moved_workspace,
+        old_selector,
+        source_display_id,
+        outputs,
+        initial_named,
+    )
+    if on_old.is_some() {
+        return on_old
+    }
+    let best_lane: Option<spaceman.WorkspaceId> = .None
+    for (selector, workspace) in runtime.workspaces.active_lanes() {
+        let active_allowed = !per_display_extra || workspace.letter().is_none()
+        if selector == old_selector || !active_allowed {
+            continue
+        }
+        if !MoveRollback.is_eligible_replacement(
+            runtime,
+            workspace,
+            moved_workspace,
+            source_display_id,
+            outputs,
+        ) {
+            continue
+        }
+        let matches_source = match outputs.resolve_exact(selector) {
+            .Some(display) => display.id == source_display_id
+            .None => false
+        }
+        if matches_source {
+            best_lane = MoveRollback.min_workspace(best_lane, workspace)
+        }
+    }
+    if best_lane.is_some() {
+        return best_lane
+    }
+    if per_display_extra {
+        if MoveRollback.pick_any_replacement(
+            runtime,
+            moved_workspace,
+            source_display_id,
+            outputs,
+            .Exclude,
+            .ExactOnly,
+        ) is .Some(found) {
+            return .Some(found)
+        }
+        if MoveRollback.pick_any_replacement(
+            runtime,
+            moved_workspace,
+            source_display_id,
+            outputs,
+            .Exclude,
+            .Any,
+        ) is .Some(found) {
+            return .Some(found)
+        }
+        if MoveRollback.pick_on_old_selector(
+            runtime,
+            moved_workspace,
+            old_selector,
+            source_display_id,
+            outputs,
+            .Allow,
+        ) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if MoveRollback.pick_any_replacement(
+        runtime,
+        moved_workspace,
+        source_display_id,
+        outputs,
+        .Allow,
+        .ExactOnly,
+    ) is .Some(found) {
+        return .Some(found)
+    }
+    MoveRollback.pick_any_replacement(
+        runtime,
+        moved_workspace,
+        source_display_id,
+        outputs,
+        .Allow,
+        .Any,
+    )
+}
+
+priv fn MoveRollback.apply(
+    mut runtime: WorkspaceRuntime,
+    state: MoveRollback,
+    moved_floating_originals: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    parked_displaced: [spaceman.PhysicalWindowId],
+    revealed_source: [spaceman.PhysicalWindowId],
+    source_incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let previous_cancel = set_cancel_policy(mut runtime, .Uninterruptible)
+    guard_reported_focus(mut runtime)
+    for window in parked_displaced {
+        let _ = restore_window(mut runtime, window)
+    }
+    if state.relocation is .Relocated {
+        let _ = layout_workspace(mut runtime, state.moved_workspace, state.source_output)
+        for (window, original) in moved_floating_originals {
+            let _ = Backend.set_position(window, original)
+        }
+    }
+    for window in revealed_source {
+        if source_incoming_originals.get_cloned(window) is .Some(original) {
+            if !reinstate_parked(mut runtime, window, original) {
+                Backend.log("rollback reinstate_parked failed for $window")
+            }
+        }
+        let outcome = park_window_with_capture(
+            mut runtime,
+            window,
+            state.source_output,
+            .Keep,
+            outputs,
+            .Skip,
+        )
+        if outcome is .Gone {
+            retire_rollback_gone_window(mut runtime, window)
+            continue
+        }
+        if !(outcome is .Applied) {
+            let _ = park_from_recovery(mut runtime, window, state.source_output, outputs)
+        }
+        park_table_park_issued(mut runtime.parked, window, Backend.now())
+    }
+    let _ = set_cancel_policy(mut runtime, previous_cancel)
+}
+
+priv fn MoveRollback.find_visible_workspace(
+    visible: [ResolvedWorkspace],
+    workspace: spaceman.WorkspaceId,
+) -> Option<ResolvedWorkspace> {
+    for entry in visible {
+        if entry.workspace == workspace {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn MoveRollback.find_workspace_on_display(
+    visible: [ResolvedWorkspace],
+    display_id: str,
+) -> Option<spaceman.WorkspaceId> {
+    for resolved in visible {
+        if resolved.display_id == display_id {
+            return .Some(resolved.workspace)
+        }
+    }
+    .None
+}
+
+priv fn translate_frame_to_output(
+    frame: spaceman.Rect,
+    source_output: spaceman.Rect,
+    target_output: spaceman.Rect,
+) -> spaceman.Rect {
+    let offset_x = frame.x - source_output.x
+    let offset_y = frame.y - source_output.y
+    let max_x = target_output.x + std.num.max(target_output.width - frame.width, 0)
+    let max_y = target_output.y + std.num.max(target_output.height - frame.height, 0)
+    spaceman.Rect {
+        x: std.num.clamp(target_output.x + offset_x, target_output.x, max_x)
+        y: std.num.clamp(target_output.y + offset_y, target_output.y, max_y)
+        width: frame.width
+        height: frame.height
+    }
+}

@@ -1,0 +1,99 @@
+/// What a registration holds, by Carbon hotkey ID: the shortcut Carbon delivers is looked up
+/// here, and so is the one the keyboard tap saw pressed. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// Registered global hotkeys indexed by their Carbon hotkey ID.
+@derive(Eq, Show)
+pub struct HotkeyTable {
+    priv layout_fingerprint: KeyboardLayout.Fingerprint
+    /// A hotkey's ID is its index here.
+    priv bindings: Vec<HotkeyPlan.Registration>
+    /// Shortcuts the plan or Carbon skipped while the rest registered, for the log.
+    priv skipped: Vec<str>
+}
+
+/// Creates an empty table tagged with the keyboard layout its registrations were planned for.
+pub fn HotkeyTable.new(move layout_fingerprint: KeyboardLayout.Fingerprint) -> HotkeyTable {
+    HotkeyTable {
+        layout_fingerprint: move layout_fingerprint
+        bindings: []
+        skipped: []
+    }
+}
+
+/// Every shortcut `plan` holds, as if Carbon registered them all.
+pub fn HotkeyTable.registered(move plan: HotkeyPlan) -> HotkeyTable {
+    let HotkeyPlan { registrations, layout_fingerprint, warnings } = move plan
+    HotkeyTable {
+        layout_fingerprint: move layout_fingerprint
+        bindings: move registrations
+        skipped: move warnings
+    }
+}
+
+/// Appends a registered hotkey; its Carbon ID is its index (`len()` before this call).
+pub fn HotkeyTable.push(mut table: HotkeyTable, move registration: HotkeyPlan.Registration) {
+    table.bindings.push(move registration)
+}
+
+/// Records the reasons each skipped shortcut was skipped.
+pub fn HotkeyTable.set_skipped(mut table: HotkeyTable, move skipped: Vec<str>) {
+    table.skipped = move skipped
+}
+
+/// Number of registered hotkeys in this table.
+pub fn HotkeyTable.len(table: HotkeyTable) -> u64 {
+    table.bindings.len()
+}
+
+/// Whether this table holds no registered hotkeys.
+pub fn HotkeyTable.is_empty(table: HotkeyTable) -> bool {
+    table.bindings.is_empty()
+}
+
+/// Why each skipped shortcut was skipped, such as a `[shortcuts]` binding this keyboard layout
+/// cannot type or a chord another app already owns.
+pub fn HotkeyTable.skipped(table: HotkeyTable) -> [str] {
+    table.skipped.view_of()
+}
+
+/// The keyboard layout these shortcuts were planned for.
+pub fn HotkeyTable.fingerprint(table: HotkeyTable) -> view KeyboardLayout.Fingerprint {
+    table.layout_fingerprint
+}
+
+/// The action and description of the hotkey Carbon delivered as `id`.
+pub fn HotkeyTable.binding(table: HotkeyTable, id: u32) -> Option<(WorkerAction, str)> {
+    let index = id.to_u64()
+    if index >= table.bindings.len() {
+        return .None
+    }
+    let entry = table.bindings[index]
+    .Some((entry.action.clone(), entry.description.clone()))
+}
+
+
+/// The hotkey ID registered for this virtual key code and these Carbon modifiers.
+pub fn HotkeyTable.id_for(table: HotkeyTable, key_code: u32, modifiers: u32) -> Option<u32> {
+    for index in 0..table.bindings.len() {
+        let entry = table.bindings[index]
+        if entry.key_code == key_code && entry.modifiers == modifiers {
+            if index > std.u32.MAX.to_u64() {
+                return .None
+            }
+            return .Some(index.to_u32())
+        }
+    }
+    .None
+}
+
+
+/// Whether any registered shortcut stops working while Secure Event Input is held.
+pub fn HotkeyTable.pauses_under_secure_input(table: HotkeyTable) -> bool {
+    for entry in table.bindings {
+        if pauses_under_secure_input(entry.modifiers) {
+            return true
+        }
+    }
+    false
+}

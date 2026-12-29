@@ -1,0 +1,240 @@
+/// CLI parity tests for `workspaces` (oracle: `src/cli/tests/workspaces.rs`).
+namespace spaceman_cli
+
+test "workspaces_list_assign_and_clear_round_trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspaces")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        // Default list has 1..=10 (1-5 main, 6-10 secondary).
+        let initial = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let entries = initial.get("workspaces")?
+        assert entries.is_array()
+        assert entries.len() == 10
+        assert entries.at(0)?.get("workspace")?.as_i64() == .Some(1)
+        assert entries.at(0)?.get("monitor")?.as_str() == .Some("main")
+        assert entries.at(0)?.get("configured")?.as_bool() == .Some(false)
+        assert entries.at(5)?.get("workspace")?.as_i64() == .Some(6)
+        assert entries.at(5)?.get("monitor")?.as_str() == .Some("secondary")
+        assert entries.at(5)?.get("configured")?.as_bool() == .Some(false)
+
+        // Assign workspace 9 to main and workspace D to a named display.
+        let assign_9 = run_command_at(path, "workspaces", ["assign", "9", "main", "--json"])?
+        assert assign_9.exit_code == 0
+        let assign_d = run_command_at(path, "workspaces", ["assign", "d", "Studio Display"])?
+        assert assign_d.exit_code == 0
+        assert assign_d.stdout == .Some("assigned workspace D -> Studio Display")
+
+        // Updating existing workspace replaces in place without creating duplicates.
+        let update_9 = run_command_at(path, "workspaces", ["assign", "9", "secondary"])?
+        assert update_9.exit_code == 0
+
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        let workspaces = spaceman.Workspaces.default()
+        parsed.configure_workspaces(mut workspaces)
+        let expected_selector: spaceman.DisplaySelector = .Preferred { value: "Studio Display" }
+        assert workspaces.assignment(spaceman.WorkspaceId.named('D')?) == expected_selector
+
+        // List now includes workspace D.
+        let after_assign = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let after_entries = after_assign.get("workspaces")?
+        assert after_entries.is_array()
+        assert after_entries.len() == 11
+        assert after_entries.at(8)?.get("workspace")?.as_i64() == .Some(9)
+        assert after_entries.at(8)?.get("monitor")?.as_str() == .Some("secondary")
+        assert after_entries.at(8)?.get("configured")?.as_bool() == .Some(true)
+        assert after_entries.at(10)?.get("workspace")?.as_str() == .Some("D")
+        assert after_entries.at(10)?.get("monitor")?.as_str() == .Some("Studio Display")
+        assert after_entries.at(10)?.get("configured")?.as_bool() == .Some(true)
+
+        // Clear workspace 9.
+        let clear_9 = run_command_at(path, "workspaces", ["clear", "9", "--json"])?
+        assert clear_9.exit_code == 0
+        let clear_9_json = parse_stdout_json(clear_9)?
+        assert clear_9_json.get("cleared")?.as_bool() == .Some(true)
+        assert clear_9_json.get("monitor")?.as_str() == .Some("secondary")
+
+        // Clearing again is idempotent.
+        let clear_9_again = run_command_at(path, "workspaces", ["clear", "9", "--json"])?
+        assert clear_9_again.exit_code == 0
+        let clear_9_again_json = parse_stdout_json(clear_9_again)?
+        assert clear_9_again_json.get("cleared")?.as_bool() == .Some(false)
+
+        assert (try spaceman.config.Config.parse(read_test_config(path)?)).is_ok()
+    }
+}
+
+test "workspaces_rejects_invalid_inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspaces-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        assert run_command_at(path, "workspaces", ["assign", "11", "main"])?.exit_code == 1
+        assert run_command_at(path, "workspaces", ["assign", "1", "   "])?.exit_code == 1
+        assert run_command_at(path, "workspaces", ["clear", "AA"])?.exit_code == 1
+        assert run_command_at(path, "workspaces", ["launch", "2", "not a bundle"])?.exit_code == 1
+        assert run_command_at(path, "workspaces", ["launch", "2", "-a"])?.exit_code == 1
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "workspaces_launch_sets_preserves_across_monitor_edits_and_clears" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspaces-launch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let set_two = run_command_at(
+            path,
+            "workspaces",
+            ["launch", "2", "com.tinyspeck.slackmacgap", "--json"],
+        )?
+        assert set_two.exit_code == 0
+        let set_two_json = parse_stdout_json(set_two)?
+        assert set_two_json.get("workspace")?.as_i64() == .Some(2)
+        assert set_two_json.get("launch")?.as_str() == .Some("com.tinyspeck.slackmacgap")
+
+        // Assigning and clearing monitor keeps launch intact.
+        assert run_command_at(path, "workspaces", ["assign", "2", "secondary"])?.exit_code == 0
+        assert run_command_at(path, "workspaces", ["clear", "2"])?.exit_code == 0
+        let listed = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let two_entry = listed.get("workspaces")?.at(1)?
+        assert two_entry.get("monitor")?.as_str() == .Some("main")
+        assert two_entry.get("launch")?.as_str() == .Some("com.tinyspeck.slackmacgap")
+        assert two_entry.get("configured")?.as_bool() == .Some(true)
+
+        // Named workspace declared solely via launch stays enabled when launch is cleared.
+        assert run_command_at(path, "workspaces", ["launch", "M", "com.apple.Music"])?.exit_code == 0
+        let clear_m = run_command_at(path, "workspaces", ["launch", "M", "--clear", "--json"])?
+        assert clear_m.exit_code == 0
+        let clear_m_json = parse_stdout_json(clear_m)?
+        assert clear_m_json.get("cleared")?.as_bool() == .Some(true)
+        let expected_m: Vec<spaceman.WorkspaceId> = [spaceman.WorkspaceId.named('M')?]
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.named_workspaces() == expected_m
+
+        // Clearing launch on numbered workspace 2 removes its now-empty [[workspaces]] entry.
+        let clear_two = run_command_at(path, "workspaces", ["launch", "2", "--clear", "--json"])?
+        assert clear_two.exit_code == 0
+        let clear_two_json = parse_stdout_json(clear_two)?
+        assert clear_two_json.get("cleared")?.as_bool() == .Some(true)
+        assert spaceman.config.Config.parse(read_test_config(path)?)?
+            .workspace_launch(spaceman.WorkspaceId.two())
+            .is_none()
+    }
+}
+
+test "workspaces_clear_keeps_solely_declared_named_workspace_on_main" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspaces-clear-named")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        write_test_config(dir, path, "version = 1\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n")?
+
+        let clear_d = run_command_at(path, "workspaces", ["clear", "D"])?
+        assert clear_d.exit_code == 0
+        assert clear_d.stdout == .Some("cleared workspace D (default: main)")
+
+        let after_clear = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let d_entry = find_workspace_entry(after_clear, "D")?
+        assert d_entry.get("monitor")?.as_str() == .Some("main")
+        assert d_entry.get("configured")?.as_bool() == .Some(true)
+
+        let d = spaceman.WorkspaceId.named('D')?
+        let expected_d: Vec<spaceman.WorkspaceId> = [d]
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.named_workspaces() == expected_d
+
+        // Clearing again is idempotent and still preserves D on main.
+        let clear_again = run_command_at(path, "workspaces", ["clear", "D", "--json"])?
+        assert clear_again.exit_code == 0
+        let clear_again_json = parse_stdout_json(clear_again)?
+        assert clear_again_json.get("cleared")?.as_bool() == .Some(false)
+        assert clear_again_json.get("monitor")?.as_str() == .Some("main")
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.named_workspaces() == expected_d
+
+        // Clearing an unconfigured named workspace does not declare it.
+        let clear_z = run_command_at(path, "workspaces", ["clear", "Z", "--json"])?
+        assert clear_z.exit_code == 0
+        let clear_z_json = parse_stdout_json(clear_z)?
+        assert clear_z_json.get("cleared")?.as_bool() == .Some(false)
+        assert spaceman.config.Config.parse(read_test_config(path)?)?.named_workspaces() == expected_d
+
+        // When a route rule also references D, clearing removes the redundant [[workspaces]] entry.
+        assert run_command_at(
+            path,
+            "rules",
+            ["add", "--app", "com.example.App", "--workspace", "D"],
+        )?.exit_code == 0
+        let clear_routed = run_command_at(path, "workspaces", ["clear", "D", "--json"])?
+        assert clear_routed.exit_code == 0
+        let clear_routed_json = parse_stdout_json(clear_routed)?
+        assert clear_routed_json.get("cleared")?.as_bool() == .Some(true)
+        let saved = read_test_config(path)?
+        assert !saved.contains("[[workspaces]]")
+        assert spaceman.config.Config.parse(saved)?.named_workspaces() == expected_d
+    }
+}
+
+test "workspaces_launch_supports_multi_app_arrays_and_keeps_single_string_toml_format" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-workspaces-multi-launch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let single = run_command_at(
+            path,
+            "workspaces",
+            ["launch", "2", "com.tinyspeck.slackmacgap", "--json"],
+        )?
+        assert single.exit_code == 0
+        assert read_test_config(path)?.contains("launch = \"com.tinyspeck.slackmacgap\"")
+
+        let multi = run_command_at(
+            path,
+            "workspaces",
+            [
+                "launch",
+                "3",
+                "com.mitchellh.ghostty",
+                "com.apple.Notes",
+                "com.brave.Browser",
+                "--json",
+            ],
+        )?
+        assert multi.exit_code == 0
+        let expected_apps: Vec<str> = [
+            "com.mitchellh.ghostty",
+            "com.apple.Notes",
+            "com.brave.Browser",
+        ]
+        let multi_json = parse_stdout_json(multi)?
+        assert json_str_list(multi_json.get("launch")?)? == expected_apps
+
+        // Case-insensitive duplicates are rejected cleanly.
+        let dup = run_command_at(
+            path,
+            "workspaces",
+            ["launch", "3", "com.brave.Browser", "com.BRAVE.browser"],
+        )?
+        assert dup.exit_code == 1
+
+        // Listing preserves single string for ws 2 and array for ws 3.
+        let listed = parse_stdout_json(run_command_at(path, "workspaces", ["list", "--json"])?)?
+        let entries = listed.get("workspaces")?
+        assert entries.at(1)?.get("launch")?.as_str() == .Some("com.tinyspeck.slackmacgap")
+        assert json_str_list(entries.at(2)?.get("launch")?)? == expected_apps
+
+        // Unrelated `config set` preserves both single-string and array launches intact.
+        assert run_command_at(path, "config", ["set", "hud_position", "top"])?.exit_code == 0
+        let parsed = spaceman.config.Config.parse(read_test_config(path)?)?
+        assert parsed.workspace_launch(spaceman.WorkspaceId.two()) == .Some("com.tinyspeck.slackmacgap")
+        assert std.slice.eq(parsed.workspace_launches(spaceman.WorkspaceId.three()), expected_apps)
+    }
+}

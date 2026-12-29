@@ -1,0 +1,176 @@
+/// Shared workspace selectors, step directions, deck projection modes, and focus intent.
+namespace spaceman
+
+/// Target display selector for workspace assignment and `move-workspace`.
+///
+/// JSON uses Rust serde's default externally tagged encoding (`"Main"`, `"Secondary"`,
+/// `{"Preferred":"..."}`) for exact `workspace-state.json` parity.
+@derive(Eq, Ord, Hash, Show)
+pub enum DisplaySelector {
+    Main
+    Secondary
+    Preferred { value: str }
+}
+
+/// Default display assignment: numbered workspaces 6..=10 go to secondary; 1..=5 and A..=Z go to main.
+pub fn DisplaySelector.default_for(workspace: WorkspaceId) -> DisplaySelector {
+    match workspace.number() {
+        .Some(number) if number >= 6 => .Secondary
+        .Some(_) | .None => .Main
+    }
+}
+
+pub fn DisplaySelector.parse(value: str) -> DisplaySelector {
+    if value == "main" { .Main }
+    else if value == "secondary" { .Secondary }
+    else { .Preferred(value.clone()) }
+}
+
+pub fn DisplaySelector.to_str(selector: DisplaySelector) -> str {
+    match selector {
+        .Main => "main"
+        .Secondary => "secondary"
+        .Preferred(value) => value.clone()
+    }
+}
+
+pub fn DisplaySelector.write_json(selector: DisplaySelector, mut w: std.json.Writer) {
+    match selector {
+        .Main => w.str("Main")
+        .Secondary => w.str("Secondary")
+        .Preferred(value) => {
+            w.object { w =>
+                w.field_str("Preferred", value)
+            }
+        }
+    }
+}
+
+pub fn DisplaySelector.from_json_cursor(cursor: std.json.Cursor) -> DisplaySelector fails { JsonError } {
+    match read_kind(cursor)? {
+        .Str => {
+            let tag = read_str(cursor)?
+            if tag == "Main" { .Main }
+            else if tag == "Secondary" { .Secondary }
+            else { fail json_fail(json_unknown_variant(tag, ["Main", "Secondary", "Preferred"])) }
+        }
+        .Object => {
+            let key = read_variant_key(cursor, "DisplaySelector")?
+            if key == "Preferred" {
+                .Preferred(read_str(read_field(cursor, "Preferred")?)?)
+            } else {
+                fail json_fail(json_unknown_variant(key, ["Main", "Secondary", "Preferred"]))
+            }
+        }
+        .Null | .Bool | .Number | .Array => {
+            fail json_fail("expected DisplaySelector string or object")
+        }
+    }
+}
+
+/// Destination for `move-workspace`.
+@derive(Eq, Ord, Hash, Show)
+pub enum DisplayTarget {
+    Next
+    Prev
+    Selector { selector: DisplaySelector }
+}
+
+/// One step along a display's workspaces, stopping at either end.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WorkspaceStep {
+    Next
+    Prev
+}
+
+pub fn WorkspaceStep.parse(value: str) -> Option<WorkspaceStep> {
+    if value == "next" { .Some(.Next) }
+    else if value == "prev" { .Some(.Prev) }
+    else { .None }
+}
+
+pub fn WorkspaceStep.to_str(step: WorkspaceStep) -> str {
+    match step {
+        .Next => "next"
+        .Prev => "prev"
+    }
+}
+
+/// The workspace one step from `current` in `ordered`, or `.None` past either end or when absent.
+pub fn WorkspaceStep.target(step: WorkspaceStep, ordered: [WorkspaceId], current: WorkspaceId) -> Option<WorkspaceId> {
+    let .Some(index) = (ordered.find_index { ws => ws == current }) else { return .None }
+    match step {
+        .Next => if index + 1 < ordered.len() { .Some(ordered[index + 1]) } else { .None }
+        .Prev => if index > 0 { .Some(ordered[index - 1]) } else { .None }
+    }
+}
+
+/// How a workspace projects its split tree onto its display.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DeckMode {
+    /// Tiles share the display along the split tree.
+    Split
+    /// Fullscreen Layout: every tile fills the display and the focused one sits in front.
+    Monocle
+}
+
+impl std.Default for DeckMode {
+    fn default() -> DeckMode { .Split }
+}
+
+pub fn DeckMode.is_monocle(mode: DeckMode) -> bool {
+    mode is .Monocle
+}
+
+pub fn DeckMode.toggled(mode: DeckMode) -> DeckMode {
+    match mode {
+        .Split => .Monocle
+        .Monocle => .Split
+    }
+}
+
+/// Projects split-tree placements onto `whole` when in `Monocle` mode.
+pub fn DeckMode.place(mode: DeckMode, mut placements: Vec<Placement>, whole: Rect) {
+    if mode is .Monocle {
+        for placement in mut placements {
+            placement.frame = whole
+        }
+    }
+}
+
+/// Why a split-tree edit was refused by the active deck mode.
+@derive(Eq)
+pub struct DeckMode.Error {
+    pub message: str
+}
+
+pub fn DeckMode.Error.to_str(error: DeckMode.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for DeckMode.Error {
+    fn show(error: DeckMode.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Ensures the workspace is showing its split layout before editing it.
+pub fn DeckMode.require_split(mode: DeckMode, verb: str) fails { DeckMode.Error } {
+    if mode is .Monocle {
+        fail DeckMode.Error { message: "Exit Fullscreen Layout before $verb the split layout" }
+    }
+}
+
+/// Whether each display owns an independent `1..=10` workspace pool.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WorkspacePoolMode {
+    Shared
+    PerDisplay
+}
+
+/// The tile and float a workspace remembers as focused.
+@derive(Copy, Eq, Show)
+pub struct FocusIntent {
+    pub tile: Option<SlotId> = .None
+    pub float: Option<PhysicalWindowId> = .None
+}

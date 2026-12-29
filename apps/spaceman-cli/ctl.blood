@@ -1,0 +1,271 @@
+/// macOS-only control-socket CLI subcommands (`ctl`, `open`, and `hud`) matching the frozen
+/// Spaceman 0.3.11 oracle.
+namespace spaceman_cli
+
+priv const HUD_INTERVAL_MS: u64 = 150
+priv const HUD_DIRECTION_WIDTH: u64 = 5
+priv const HUD_DIRECTIONS: [str; 4] = ["left", "down", "up", "right"]
+
+priv fn send_control(
+    arguments: [str],
+) -> str needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { Error } {
+    match try spaceman.control.send(arguments) {
+        .Ok(reply) => reply
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+}
+
+/// `spaceman ctl restore-command-tab`: asks a running agent to release and re-enable native
+/// Command-Tab; if no agent is running or answering, re-enables it directly in this process.
+priv fn restore_command_tab(
+    arguments: [str],
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    spaceman.macos.Platform,
+} fails { Error } {
+    match try spaceman.control.send(arguments) {
+        .Ok(message) => message
+        .Err(_) => match try spaceman.macos.Platform.restore_command_tab() {
+            .Ok(.Enabled) => {
+                spaceman.store.remove_command_tab_marker()
+                spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE.clone()
+            }
+            .Ok(.ReadbackOff) => {
+                spaceman.store.remove_command_tab_marker()
+                fail Error { message: spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE.clone() }
+            }
+            .Err(error) => fail Error { message: error.to_str() }
+        }
+    }
+}
+
+/// Sends `spaceman ctl <args...>` over the local control socket, with direct fallback for
+/// `restore-command-tab`.
+priv fn run_ctl(
+    arguments: [str],
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    spaceman.macos.Platform,
+} fails { Error } {
+    if arguments.len() == 1 && arguments[0] == "restore-command-tab" {
+        return restore_command_tab(arguments)?
+    }
+    send_control(arguments)?
+}
+
+/// Parses a `spaceman://` URL or shorthand target and forwards its canonical URL to the agent.
+priv fn run_open(
+    target: str,
+) -> str needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { Error } {
+    let link = match try spaceman.DeepLink.parse_input(target) {
+        .Ok(parsed) => parsed
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    let canonical = link.canonical_url()
+    let arguments: [str; 2] = ["open", canonical]
+    send_control(arguments)?
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> std.json.Value {
+    if !value.is_object() {
+        return .Null
+    }
+    match try value.get(key) {
+        .Ok(found) => found
+        .Err(_) => .Null
+    }
+}
+
+/// Compares two JSON values with key-order-independent object equality (matching `serde_json`).
+priv fn json_values_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => right is .Null
+        .Bool { value: left_bool } => match right {
+            .Bool { value: right_bool } => left_bool == right_bool
+            _ => false
+        }
+        .Number { value: left_number } => match right {
+            .Number { value: right_number } => left_number.text == right_number.text
+            _ => false
+        }
+        .Str { value: left_text } => match right {
+            .Str { value: right_text } => left_text == right_text
+            _ => false
+        }
+        .List { items: left_items } => match right {
+            .List { items: right_items } => {
+                if left_items.len() != right_items.len() {
+                    return false
+                }
+                for i in 0..left_items.len() {
+                    if !json_values_equal(left_items[i], right_items[i]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .Object { keys: left_keys, values: left_values } => {
+            if !right.is_object() || left_keys.len() != right.len() {
+                return false
+            }
+            for i in 0..left_keys.len() {
+                let right_value = match try right.get(left_keys[i]) {
+                    .Ok(found) => found
+                    .Err(_) => return false
+                }
+                if !json_values_equal(left_values[i], right_value) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn pad_left_ascii(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = ""
+    let spaces = width - text.len()
+    for _ in 0..spaces {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+/// Renders one ANSI-cleared terminal HUD frame from a parsed `ctl debug` JSON payload.
+/// Never reads or prints window titles or document paths.
+priv fn render_hud_frame(debug: std.json.Value) -> str {
+    let out = "\u{001b}[2J\u{001b}[HSpaceman HUD  (Ctrl-C to close)\n\n"
+    let displays = json_field(debug, "displays")
+    let tiles = json_field(debug, "tiles")
+    let focused_window = json_field(debug, "focused")
+
+    if displays.is_array() {
+        for display_index in 0..displays.len() {
+            let display = match try displays.at(display_index) {
+                .Ok(item) => item
+                .Err(_) => continue
+            }
+            let frame = json_field(display, "frame")
+            let layout = if json_field(display, "fullscreen_layout").as_bool() == .Some(true) {
+                "Fullscreen Layout"
+            } else {
+                json_field(display, "axis").as_str() ?? "unknown"
+            }
+            let display_workspace = json_field(display, "workspace")
+            let workspace = match display_workspace.as_str() {
+                .Some(text) => text
+                .None => display_workspace.encode()
+            }
+            let name = json_field(display, "name").as_str() ?? "Display"
+            let x = json_field(frame, "x").as_i64() ?? 0
+            let y = json_field(frame, "y").as_i64() ?? 0
+            let width = json_field(frame, "width").as_i64() ?? 0
+            let height = json_field(frame, "height").as_i64() ?? 0
+            out.push("$name  workspace $workspace  $layout  @ $x,$y ${width}x$height\n")
+
+            if tiles.is_array() {
+                for tile_index in 0..tiles.len() {
+                    let tile = match try tiles.at(tile_index) {
+                        .Ok(item) => item
+                        .Err(_) => continue
+                    }
+                    let tile_workspace = json_field(tile, "workspace")
+                    if !json_values_equal(tile_workspace, display_workspace) {
+                        continue
+                    }
+                    let tile_frame = json_field(tile, "frame")
+                    let window = json_field(tile, "window")
+                    let marker = if json_values_equal(window, focused_window) {
+                        "*"
+                    } else {
+                        " "
+                    }
+                    let window_id = json_field(window, "window_id").as_u64() ?? 0
+                    let app = json_field(window, "app")
+                    let pid = json_field(app, "pid").as_i64() ?? 0
+                    let tx = json_field(tile_frame, "x").as_i64() ?? 0
+                    let ty = json_field(tile_frame, "y").as_i64() ?? 0
+                    let tw = json_field(tile_frame, "width").as_i64() ?? 0
+                    let th = json_field(tile_frame, "height").as_i64() ?? 0
+                    out.push("  $marker window $window_id (pid $pid)  $tx,$ty ${tw}x$th\n")
+                }
+            }
+            out.push("\n")
+        }
+    }
+
+    out.push("Directional targets:\n")
+    let targets = json_field(debug, "targets")
+    for direction in HUD_DIRECTIONS {
+        let label = pad_left_ascii(direction, HUD_DIRECTION_WIDTH)
+        let target = json_field(targets, direction)
+        if target.is_null() {
+            out.push("  $label: none\n")
+        } else {
+            let window_id = json_field(target, "window_id").as_u64() ?? 0
+            let app = json_field(target, "app")
+            let pid = json_field(app, "pid").as_i64() ?? 0
+            out.push("  $label: window $window_id (pid $pid)\n")
+        }
+    }
+    out
+}
+
+/// Streams the live terminal HUD every 150 ms until interrupted or stdout closes (`EPIPE`).
+priv fn run_hud() -> str needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Error } {
+    loop {
+        let source = send_control(["debug"])?
+        let debug = match try std.json.Value.parse(source) {
+            .Ok(value) => value
+            .Err(bad) => fail Error { message: bad.format() }
+        }
+        let frame = render_hud_frame(debug)
+        let wrote = try {
+            std.sys.Stdio.write_out_or_broken_pipe(frame)?
+        } catch {
+            error => fail Error {
+                kind: .Io
+                message: "failed to render HUD: ${spaceman.store.format_os_error(error)}"
+            }
+        }
+        if !wrote {
+            return ""
+        }
+        std.sys.Clock.sleep(spaceman.duration_from_ms(HUD_INTERVAL_MS))
+    }
+}

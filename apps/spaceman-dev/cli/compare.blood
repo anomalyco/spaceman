@@ -1,0 +1,902 @@
+/// Differential CLI comparison types, allowlist, unified diff, semantic JSON/TOML equality,
+/// and red-witness self-checks for `spaceman-dev parity-cli`.
+namespace spaceman_dev
+
+priv const CLI_MAX_FAILURES_SHOWN: u64 = 15
+priv const CLI_DIFF_CONTEXT: u64 = 3
+priv const CLI_DIFF_MAX_LINES: u64 = 40
+
+/// Explicit allowlist for deterministic byte-level divergences against the frozen Rust oracle.
+/// Permitted strictly for third-party Rust `toml`-crate parse-error caret/snippet formatting
+/// (never for missing-file errors, semantic error wording, or config writes).
+priv const CLI_ALLOWED_NON_EXACT: [(str, str); 3] = [
+    (
+        "config_check_sub_invalid",
+        "third-party Rust toml crate renders a multi-line caret/snippet parse error; Blood pkg/toml reports a single-line line/column message",
+    ),
+    (
+        "config_check_invalid_toml",
+        "third-party Rust toml crate renders a multi-line caret/snippet parse error; Blood pkg/toml reports a single-line line/column message",
+    ),
+    (
+        "config_check_unknown_field",
+        "third-party Rust toml crate wraps serde unknown-field errors in a multi-line caret/snippet header; Blood pkg/toml Value carries no key spans, so the exact serde unknown-field message line is asserted via stderr_contains",
+    ),
+]
+
+@derive(Copy, Eq)
+priv enum CliStderrMode {
+    Exact
+    NonEmpty
+    Contains
+}
+
+@derive(Copy, Eq)
+priv enum CliCaseSetup {
+    None
+    Journal { now_ms: i64 }
+}
+
+priv struct CliExtraFile {
+    priv path: str
+    priv content: Vec<u8>
+}
+
+priv struct CliCase {
+    priv name: str
+    priv args: Vec<str>
+    priv initial_config: Option<Vec<u8>> = .None
+    priv argv0: str = "spaceman"
+    priv is_json: bool = false
+    priv stderr_mode: CliStderrMode = .Exact
+    priv stderr_contains: Vec<str> = Vec.new()
+    priv expected_comments: Vec<str> = Vec.new()
+    priv extra_files: Vec<CliExtraFile> = Vec.new()
+    priv symlink_config: bool = false
+    priv allow_second_tick: bool = false
+    priv expect_write: bool = false
+    priv invalid_config: bool = false
+    priv setup: CliCaseSetup = .None
+}
+
+priv struct CliRunResult {
+    priv returncode: i32
+    priv stdout: Vec<u8>
+    priv stderr: Vec<u8>
+    priv config_bytes: Option<Vec<u8>>
+    priv config_is_symlink: bool = false
+    priv config_dir_entries: Vec<str> = Vec.new()
+}
+
+priv struct CliCompareOutcome {
+    priv ok: bool
+    priv exact: bool
+    priv json_checked: bool = false
+    priv json_exact: bool = false
+    priv config_written: bool = false
+    priv config_exact: bool = false
+    priv config_ws_only: bool = false
+    priv diff: str = ""
+}
+
+
+priv struct CliSecondsScan {
+    priv normalized: std.bytes.Bytes
+    priv values: Vec<u64>
+    priv overflowed: bool
+}
+
+priv fn cli_allowed_non_exact_reason(name: str) -> Option<str> {
+    for entry in CLI_ALLOWED_NON_EXACT {
+        let (key, reason) = entry
+        if key == name {
+            return .Some(reason.clone())
+        }
+    }
+    .None
+}
+
+/// Replaces every occurrence of `env_root`'s UTF-8 bytes in `data` with `<ROOT>`.
+priv fn cli_normalize_root(data: [u8], env_root: str) -> Vec<u8> {
+    let needle: [u8] = env_root
+    let nlen = needle.len()
+    let dlen = data.len()
+    if nlen == 0 || dlen < nlen {
+        let copy = Vec.with_capacity<u8>(dlen)
+        for i in 0..dlen {
+            copy.push(data[i])
+        }
+        return copy
+    }
+    let replacement: [u8] = "<ROOT>"
+    let out = Vec.with_capacity<u8>(dlen)
+    let i: u64 = 0
+    while i < dlen {
+        if i + nlen <= dlen && std.bytes.eq(data[i..(i + nlen)], needle) {
+            for j in 0..replacement.len() {
+                out.push(replacement[j])
+            }
+            i = i + nlen
+        } else {
+            out.push(data[i])
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Formats raw bytes with ASCII escapes for diagnostic output.
+priv fn cli_format_bytes(data: [u8]) -> str {
+    let hex: str = "0123456789abcdef"
+    let out: str = "b'"
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\'' {
+            out.push("\\'")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            let hi = (b >> 4u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("\\x")
+            out.push_byte(hex.byte(hi) & 127u8)
+            out.push_byte(hex.byte(lo) & 127u8)
+        }
+    }
+    out.push_byte('\'')
+    out
+}
+
+priv fn CliCompareOutcome.format_quoted_str(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_byte('\'')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\'' {
+            out.push_str("\\'")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cli_format_str_list(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(CliCompareOutcome.format_quoted_str(items[i]))
+    }
+    out.push_byte(']')
+    out
+}
+
+/// Renders a 3-line-context unified diff via `pkg/diff`, capped at 40 lines, with a raw-byte
+/// fallback when either side is not valid UTF-8 or produces an empty patch.
+priv fn cli_unified_diff(label: str, expected: [u8], actual: [u8]) -> str {
+    let valid_utf8 = match try std.text.from_utf8_slice(expected) {
+        .Ok(_) => (try std.text.from_utf8_slice(actual)) is .Ok(_)
+        .Err(_) => false
+    }
+    if !valid_utf8 {
+        let exp_fmt = cli_format_bytes(expected)
+        let act_fmt = cli_format_bytes(actual)
+        return "  $label: byte mismatch (oracle=$exp_fmt, blood=$act_fmt)"
+    }
+    let patch = diff.format_unified(
+        expected,
+        actual,
+        "oracle:$label",
+        "blood:$label",
+        CLI_DIFF_CONTEXT,
+    )
+    if patch.is_empty() {
+        let exp_fmt = cli_format_bytes(expected)
+        let act_fmt = cli_format_bytes(actual)
+        return "  $label: byte mismatch (oracle=$exp_fmt, blood=$act_fmt)"
+    }
+    let patch_bytes = patch.view_of()
+    let len = patch_bytes.len()
+    let out: str = ""
+    let at: u64 = 0
+    let lines: u64 = 0
+    let omitted: u64 = 0
+    while at < len {
+        let nl = std.bytes.find_byte(patch_bytes, at, len, '\n')
+        let next = if nl < len { nl + 1 } else { len }
+        if lines < CLI_DIFF_MAX_LINES {
+            out.push("  ")
+            out.push(std.text.from_utf8_lossy(patch_bytes[at..nl]))
+            out.push_byte('\n')
+            lines = lines + 1
+        } else {
+            omitted = omitted + 1
+        }
+        at = next
+    }
+    if omitted > 0 {
+        out.push("  ... ($omitted more diff lines truncated)\n")
+    }
+    std.text.trim_end(out)
+}
+
+priv fn CliCompareOutcome.is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+priv fn CliCompareOutcome.is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn CliCompareOutcome.scan_seconds_ago(text: str) -> CliSecondsScan {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let suffix: [u8] = "s ago"
+    let slen = suffix.len()
+    let normalized = std.bytes.Bytes.with_capacity(len)
+    let values = Vec.new<u64>()
+    let overflowed = false
+    let i: u64 = 0
+    while i < len {
+        let at_boundary = i == 0 || !CliCompareOutcome.is_word_byte(bytes[i - 1])
+        if at_boundary && CliCompareOutcome.is_digit_byte(bytes[i]) {
+            let j = i
+            while j < len && CliCompareOutcome.is_digit_byte(bytes[j]) {
+                j = j + 1
+            }
+            let end = j + slen
+            let matches_suffix = end <= len && std.bytes.eq(bytes[j..end], suffix)
+            if matches_suffix && (end == len || !CliCompareOutcome.is_word_byte(bytes[end])) {
+                let parsed: u64 = 0
+                for k in i..j {
+                    let digit = (bytes[k] - '0').to_u64()
+                    if parsed > 1_844_674_407_370_955_161u64
+                        || (parsed == 1_844_674_407_370_955_161u64 && digit > 5u64)
+                    {
+                        overflowed = true
+                        parsed = std.u64.MAX
+                    } else {
+                        parsed = parsed * 10u64 + digit
+                    }
+                }
+                values.push(parsed)
+                normalized.push_str("<S>s ago")
+                i = end
+                continue
+            }
+        }
+        normalized.push_byte(bytes[i])
+        i = i + 1
+    }
+    CliSecondsScan { normalized, values, overflowed }
+}
+
+/// Returns true iff `oracle_text` and `blood_text` match identically except `\b(\d+)s ago\b`
+/// values differing by at most `max_delta`.
+priv fn cli_seconds_ago_close(oracle_text: str, blood_text: str, max_delta: u64) -> bool {
+    let oracle_scan = CliCompareOutcome.scan_seconds_ago(oracle_text)
+    let blood_scan = CliCompareOutcome.scan_seconds_ago(blood_text)
+    if oracle_scan.overflowed || blood_scan.overflowed {
+        return false
+    }
+    if oracle_scan.values.len() != blood_scan.values.len() {
+        return false
+    }
+    if !std.bytes.eq(oracle_scan.normalized.view_of(), blood_scan.normalized.view_of()) {
+        return false
+    }
+    for i in 0..oracle_scan.values.len() {
+        let a = oracle_scan.values[i]
+        let b = blood_scan.values[i]
+        let delta = if a >= b { a - b } else { b - a }
+        if delta > max_delta {
+            return false
+        }
+    }
+    true
+}
+
+priv fn CliCompareOutcome.collapse_whitespace(text: str) -> Vec<str> {
+    let normalized = std.text.replace(text, "\r\n", "\n")
+    let raw_lines = std.text.lines(normalized)
+    let out = Vec.new<str>()
+    for line in raw_lines {
+        let trimmed = std.text.trim(line)
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+priv fn CliCompareOutcome.str_slices_equal(left: [str], right: [str]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn CliCompareOutcome.bytes_blank(data: [u8]) -> bool {
+    for i in 0..data.len() {
+        let b = data[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 0x0bu8 && b != 0x0cu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn CliCompareOutcome.find_toml_entry(entries: [toml.Entry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Semantic equality for parsed `toml.Value` trees: tables ignore key order, arrays preserve
+/// order, and scalars (strings, ints, floats by IEEE-754 bits, bools, datetimes) match strictly.
+priv fn cli_toml_equal(left: toml.Value, right: toml.Value) -> bool {
+    match left {
+        .Str { v: ls } => match right {
+            .Str { v: rs } => ls == rs
+            _ => false
+        }
+        .Int { v: li } => match right {
+            .Int { v: ri } => li == ri
+            _ => false
+        }
+        .Float { v: lf } => match right {
+            .Float { v: rf } => std.f64.to_bits(lf) == std.f64.to_bits(rf)
+            _ => false
+        }
+        .Bool { v: lb } => match right {
+            .Bool { v: rb } => lb == rb
+            _ => false
+        }
+        .DateTime { raw: lraw, kind: lkind } => match right {
+            .DateTime { raw: rraw, kind: rkind } => lkind == rkind && lraw == rraw
+            _ => false
+        }
+        .Array { items: litems } => match right {
+            .Array { items: ritems } => {
+                if litems.len() != ritems.len() {
+                    return false
+                }
+                for i in 0..litems.len() {
+                    if !cli_toml_equal(litems[i], ritems[i]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .Table { entries: lentries } => match right {
+            .Table { entries: rentries } => {
+                if lentries.len() != rentries.len() {
+                    return false
+                }
+                for i in 0..lentries.len() {
+                    let .Some(ri) = CliCompareOutcome.find_toml_entry(
+                        rentries.view_of(),
+                        lentries[i].key,
+                    ) else {
+                        return false
+                    }
+                    if !cli_toml_equal(lentries[i].value, rentries[ri].value) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn CliCompareOutcome.parse_json_utf8(data: [u8]) -> std.Result<std.json.Value, str> {
+    let text = match try std.text.from_utf8_slice(data) {
+        .Ok(value) => value
+        .Err(err) => return .Err("invalid UTF-8 at byte ${err.at}")
+    }
+    match try std.json.Value.parse(text) {
+        .Ok(value) => .Ok(value)
+        .Err(bad) => .Err("at byte ${bad.at}: expected ${bad.expected}")
+    }
+}
+
+priv fn CliCompareOutcome.parse_toml_utf8(data: [u8]) -> std.Result<toml.Value, str> {
+    let text = match try std.text.from_utf8_slice(data) {
+        .Ok(value) => value
+        .Err(err) => return .Err("invalid UTF-8 at byte ${err.at}")
+    }
+    match try toml.parse_with(text, .V1_0) {
+        .Ok(value) => .Ok(value)
+        .Err(err) => .Err("line ${err.line}, col ${err.col}: ${err.msg}")
+    }
+}
+
+priv fn CliCompareOutcome.option_bytes_equal(actual: [u8], initial: Option<Vec<u8>>) -> bool {
+    match initial {
+        .Some(expected) => std.bytes.eq(actual, expected.view_of())
+        .None => false
+    }
+}
+
+/// Strictly compares oracle and Blood `CliRunResult` values for a single `CliCase`.
+priv fn cli_compare_case(
+    item: CliCase,
+    oracle: CliRunResult,
+    blood: CliRunResult,
+) -> CliCompareOutcome {
+    let reasons = Vec.new<str>()
+    let non_exact_diffs = Vec.new<str>()
+    let allow_reason = cli_allowed_non_exact_reason(item.name)
+    let exact = true
+    let json_checked = false
+    let json_exact = false
+    let config_written = false
+    let config_exact = false
+    let config_ws_only = false
+
+    let o_out = oracle.stdout.view_of()
+    let b_out = blood.stdout.view_of()
+    let o_err = oracle.stderr.view_of()
+    let b_err = blood.stderr.view_of()
+
+    if oracle.returncode != blood.returncode {
+        reasons.push("  exit code: oracle=${oracle.returncode} blood=${blood.returncode}")
+        exact = false
+    }
+
+    // stdout comparison
+    if oracle.returncode == 0 && blood.returncode == 0 {
+        if item.is_json {
+            json_checked = true
+            let o_parsed = CliCompareOutcome.parse_json_utf8(o_out)
+            let b_parsed = CliCompareOutcome.parse_json_utf8(b_out)
+            match o_parsed {
+                .Err(msg) => {
+                    reasons.push("  stdout JSON decode failed: $msg")
+                    exact = false
+                }
+                .Ok(o_json) => match b_parsed {
+                    .Err(msg) => {
+                        reasons.push("  stdout JSON decode failed: $msg")
+                        exact = false
+                    }
+                    .Ok(b_json) => {
+                        if !json_equal(o_json, b_json) {
+                            reasons.push("  stdout JSON differs:")
+                            reasons.push(cli_unified_diff("stdout", o_out, b_out))
+                            exact = false
+                        } else if std.bytes.eq(o_out, b_out) {
+                            json_exact = true
+                        } else {
+                            reasons.push("  stdout JSON equal but not byte-identical:")
+                            reasons.push(cli_unified_diff("stdout", o_out, b_out))
+                            exact = false
+                        }
+                    }
+                }
+            }
+        } else if !std.bytes.eq(o_out, b_out) {
+            if item.allow_second_tick && cli_seconds_ago_close(
+                std.text.from_utf8_lossy(o_out),
+                std.text.from_utf8_lossy(b_out),
+                2,
+            ) {
+                exact = false
+                non_exact_diffs.push(cli_unified_diff("stdout", o_out, b_out))
+            } else {
+                reasons.push(cli_unified_diff("stdout", o_out, b_out))
+                exact = false
+            }
+        }
+    } else if !std.bytes.eq(o_out, b_out) {
+        reasons.push(cli_unified_diff("stdout", o_out, b_out))
+        exact = false
+    }
+
+    // stderr comparison
+    if oracle.returncode == 0 && blood.returncode == 0 {
+        if !std.bytes.eq(o_err, b_err) {
+            reasons.push(cli_unified_diff("stderr", o_err, b_err))
+            exact = false
+        }
+    } else {
+        match item.stderr_mode {
+            .Exact => {
+                if !std.bytes.eq(o_err, b_err) {
+                    reasons.push(cli_unified_diff("stderr", o_err, b_err))
+                    exact = false
+                }
+            }
+            .NonEmpty => {
+                if CliCompareOutcome.bytes_blank(b_err) {
+                    reasons.push("  stderr: expected non-empty stderr from blood")
+                    exact = false
+                } else if !std.bytes.eq(o_err, b_err) {
+                    exact = false
+                    let diff = cli_unified_diff("stderr", o_err, b_err)
+                    if allow_reason is .Some {
+                        non_exact_diffs.push(diff)
+                    } else {
+                        reasons.push(diff)
+                    }
+                }
+            }
+            .Contains => {
+                let b_err_text = std.text.from_utf8_lossy(b_err)
+                if std.text.trim(b_err_text).is_empty() {
+                    reasons.push("  stderr: expected non-empty stderr from blood")
+                    exact = false
+                }
+                for needle in item.stderr_contains {
+                    if !std.text.contains(b_err_text, needle) {
+                        let q_needle = CliCompareOutcome.format_quoted_str(needle)
+                        let q_err = CliCompareOutcome.format_quoted_str(b_err_text)
+                        reasons.push("  stderr: missing $q_needle in $q_err")
+                        exact = false
+                    }
+                }
+                if !std.bytes.eq(o_err, b_err) {
+                    exact = false
+                    let diff = cli_unified_diff("stderr", o_err, b_err)
+                    if allow_reason is .Some {
+                        non_exact_diffs.push(diff)
+                    } else {
+                        reasons.push(diff)
+                    }
+                }
+            }
+        }
+    }
+
+    // Symlink and sidecar invariant
+    if item.symlink_config {
+        if !blood.config_is_symlink {
+            reasons.push("  config.toml: symlink was replaced with a regular file")
+            exact = false
+        }
+        let expected_entries: [str; 2] = ["config.toml", "dotfiles.toml"]
+        if !CliCompareOutcome.str_slices_equal(blood.config_dir_entries.view_of(), expected_entries) {
+            let entries_fmt = cli_format_str_list(blood.config_dir_entries.view_of())
+            reasons.push(
+                "  config dir: unexpected entries $entries_fmt (expected only config.toml and dotfiles.toml)",
+            )
+            exact = false
+        }
+    }
+
+    // config.toml comparison
+    let o_has_config = oracle.config_bytes is .Some
+    let b_has_config = blood.config_bytes is .Some
+    if o_has_config != b_has_config {
+        reasons.push("  config.toml existence: oracle=$o_has_config blood=$b_has_config")
+        exact = false
+    } else if oracle.config_bytes is .Some(o_config_vec) && blood.config_bytes is .Some(b_config_vec) {
+        let o_config = o_config_vec.view_of()
+        let b_config = b_config_vec.view_of()
+        let did_write = item.expect_write
+            || !CliCompareOutcome.option_bytes_equal(o_config, item.initial_config)
+            || !CliCompareOutcome.option_bytes_equal(b_config, item.initial_config)
+        if did_write {
+            config_written = true
+            if std.bytes.eq(o_config, b_config) {
+                config_exact = true
+            } else {
+                exact = false
+                let o_txt = std.text.from_utf8_lossy(o_config)
+                let b_txt = std.text.from_utf8_lossy(b_config)
+                let o_ws = CliCompareOutcome.collapse_whitespace(o_txt)
+                let b_ws = CliCompareOutcome.collapse_whitespace(b_txt)
+                if CliCompareOutcome.str_slices_equal(o_ws.view_of(), b_ws.view_of()) {
+                    config_ws_only = true
+                }
+            }
+        }
+
+        if !item.invalid_config && oracle.returncode == 0 && blood.returncode == 0 {
+            let o_parsed = CliCompareOutcome.parse_toml_utf8(o_config)
+            let b_parsed = CliCompareOutcome.parse_toml_utf8(b_config)
+            match o_parsed {
+                .Err(msg) => {
+                    reasons.push("  config.toml TOML parse failed: $msg")
+                    reasons.push(cli_unified_diff("config.toml", o_config, b_config))
+                }
+                .Ok(o_toml) => match b_parsed {
+                    .Err(msg) => {
+                        reasons.push("  config.toml TOML parse failed: $msg")
+                        reasons.push(cli_unified_diff("config.toml", o_config, b_config))
+                    }
+                    .Ok(b_toml) => {
+                        if !cli_toml_equal(o_toml, b_toml) {
+                            reasons.push("  config.toml parsed TOML differs:")
+                            reasons.push(cli_unified_diff("config.toml", o_config, b_config))
+                        } else if !std.bytes.eq(o_config, b_config) {
+                            let diff = cli_unified_diff("config.toml", o_config, b_config)
+                            if allow_reason is .Some {
+                                non_exact_diffs.push(diff)
+                            } else {
+                                reasons.push("  config.toml byte mismatch (parsed TOML equal):")
+                                reasons.push(diff)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !std.bytes.eq(o_config, b_config) {
+            reasons.push("  config.toml changed unexpectedly on error/invalid case:")
+            reasons.push(cli_unified_diff("config.toml", o_config, b_config))
+        }
+
+        if !item.expected_comments.is_empty() {
+            let b_text = std.text.from_utf8_lossy(b_config)
+            let normalized = std.text.replace(b_text, "\r\n", "\n")
+            let b_lines = std.BTreeSet.new<str>()
+            for line in std.text.lines(normalized) {
+                let _ = b_lines.insert(std.text.trim(line))
+            }
+            for comment in item.expected_comments {
+                let trimmed = std.text.trim(comment)
+                if !b_lines.contains(trimmed) && !std.text.contains(b_text, comment) {
+                    let q_comment = CliCompareOutcome.format_quoted_str(comment)
+                    reasons.push("  config.toml: dropped expected comment $q_comment")
+                }
+            }
+        }
+    }
+
+    if !reasons.is_empty() {
+        let args_fmt = cli_format_str_list(item.args.view_of())
+        let parts = Vec.with_capacity<str>(reasons.len() + 1)
+        parts.push(
+            "FAIL ${item.name} (args=$args_fmt, rc oracle=${oracle.returncode} blood=${blood.returncode})",
+        )
+        for reason in reasons {
+            parts.push(reason.clone())
+        }
+        return CliCompareOutcome {
+            ok: false,
+            exact: false,
+            json_checked,
+            json_exact: false,
+            config_written,
+            config_exact: false,
+            config_ws_only: false,
+            diff: std.text.join(parts, "\n"),
+        }
+    }
+
+    let non_exact_report: str = ""
+    if !exact {
+        let note = match allow_reason {
+            .Some(reason) => reason
+            .None => "doctor clock delta <= 2s"
+        }
+        let parts = Vec.with_capacity<str>(non_exact_diffs.len() + 1)
+        parts.push("NON-EXACT ${item.name}: $note")
+        for diff in non_exact_diffs {
+            parts.push(diff.clone())
+        }
+        non_exact_report = std.text.join(parts, "\n")
+    }
+
+    CliCompareOutcome {
+        ok: true,
+        exact,
+        json_checked,
+        json_exact,
+        config_written,
+        config_exact,
+        config_ws_only,
+        diff: non_exact_report,
+    }
+}
+
+/// Verifies the comparator rejects mutated exit codes, stdout, stderr, TOML, CRLF, and comments.
+/// Returns `.None` when every witness behaves as expected, or `.Some(message)` on the first failure.
+priv fn cli_verify_red_witness() -> Option<str> {
+    let base_case = CliCase {
+        name: "witness",
+        args: ["config", "set", "hud", "false"],
+        initial_config: .Some(std.bytes.of_str("# keep me\nversion = 1\n")),
+        expected_comments: ["# keep me"],
+        expect_write: true,
+    }
+    let good_config = "# keep me\nversion = 1\n[settings]\nhud = false\n"
+    let good = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(good_config)),
+    }
+    if !cli_compare_case(base_case, good, good).ok {
+        return .Some("red-witness: identical result must pass")
+    }
+
+    let bad_rc = CliRunResult {
+        returncode: 1,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(good_config)),
+    }
+    if cli_compare_case(base_case, good, bad_rc).ok {
+        return .Some("red-witness: missed exit code mismatch")
+    }
+
+    let bad_out = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = true\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(good_config)),
+    }
+    if cli_compare_case(base_case, good, bad_out).ok {
+        return .Some("red-witness: missed stdout mismatch")
+    }
+
+    let bad_comment = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str("version = 1\n[settings]\nhud = false\n")),
+    }
+    if cli_compare_case(base_case, good, bad_comment).ok {
+        return .Some("red-witness: missed dropped comment")
+    }
+
+    let good_with_unlisted = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(
+            "# keep me\n# unlisted note\nversion = 1\n[settings]\nhud = false\n",
+        )),
+    }
+    if cli_compare_case(base_case, good_with_unlisted, good).ok {
+        return .Some("red-witness: missed dropped unlisted comment (text-only config diff)")
+    }
+
+    let bad_crlf = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str(std.text.replace(good_config, "\n", "\r\n"))),
+    }
+    if cli_compare_case(base_case, good, bad_crlf).ok {
+        return .Some("red-witness: missed CRLF-vs-LF config byte mismatch")
+    }
+
+    let bad_toml = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("set hud = false\n"),
+        stderr: Vec.new(),
+        config_bytes: .Some(std.bytes.of_str("# keep me\nversion = 1\n[settings]\nhud = true\n")),
+    }
+    if cli_compare_case(base_case, good, bad_toml).ok {
+        return .Some("red-witness: missed TOML value diff")
+    }
+
+    let json_case = CliCase {
+        name: "witness-json",
+        args: ["config", "get", "hud", "--json"],
+        is_json: true,
+    }
+    let j_good = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("{\n  \"key\": \"hud\",\n  \"value\": true\n}\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let j_bad = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("{\n  \"key\": \"hud\",\n  \"value\": false\n}\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    if cli_compare_case(json_case, j_good, j_bad).ok {
+        return .Some("red-witness: missed JSON mismatch")
+    }
+
+    let err_case = CliCase {
+        name: "witness-err",
+        args: ["bogus"],
+    }
+    let e_good = CliRunResult {
+        returncode: 2,
+        stdout: Vec.new(),
+        stderr: std.bytes.of_str("unknown command: bogus\n"),
+        config_bytes: .None,
+    }
+    let e_bad = CliRunResult {
+        returncode: 2,
+        stdout: Vec.new(),
+        stderr: std.bytes.of_str("unknown command: other\n"),
+        config_bytes: .None,
+    }
+    if cli_compare_case(err_case, e_good, e_bad).ok {
+        return .Some("red-witness: missed stderr mismatch")
+    }
+
+    let nonempty_case = CliCase {
+        name: "witness-nonempty",
+        args: ["bogus"],
+        stderr_mode: .NonEmpty,
+    }
+    if cli_compare_case(nonempty_case, e_good, e_bad).ok {
+        return .Some("red-witness: non-allowlisted nonempty stderr mismatch must fail")
+    }
+
+    let contains_case = CliCase {
+        name: "witness-contains",
+        args: ["bogus"],
+        stderr_mode: .Contains,
+        stderr_contains: ["unknown"],
+    }
+    if cli_compare_case(contains_case, e_good, e_bad).ok {
+        return .Some("red-witness: non-allowlisted contains stderr mismatch must fail")
+    }
+
+    let tick_case = CliCase {
+        name: "witness-tick",
+        args: ["doctor"],
+        allow_second_tick: true,
+    }
+    let t_a = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("marked wrong 30s ago\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let t_b = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("marked wrong 31s ago\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    let t_far = CliRunResult {
+        returncode: 0,
+        stdout: std.bytes.of_str("marked wrong 45s ago\n"),
+        stderr: Vec.new(),
+        config_bytes: .None,
+    }
+    if !cli_compare_case(tick_case, t_a, t_b).ok {
+        return .Some("red-witness: 1s tick should be tolerated")
+    }
+    if cli_compare_case(tick_case, t_a, t_far).ok {
+        return .Some("red-witness: missed 15s age drift")
+    }
+
+    .None
+}

@@ -1,0 +1,272 @@
+namespace spaceman
+
+priv fn sample_engine_slot(id: u64) -> Slot {
+    Slot.bound(
+        SlotId.new(id),
+        PhysicalWindowId {
+            app: AppInstanceId { pid: 1, launched_at: 1 }
+            window_id: id.to_u32()
+        },
+    )
+}
+
+priv fn sample_engine_observation(cycle: u64, window_id: u32) -> NativeObservation {
+    let app = AppInstanceId { pid: 10, launched_at: 1 }
+    let window = PhysicalWindowId { app, window_id }
+    NativeObservation {
+        cycle
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: ObservedApplication {
+                    id: app
+                    bundle_id: "com.example.Editor"
+                }
+                focused: .Some(window)
+                windows: [
+                    ObservedWindow {
+                        id: window
+                        frame: Rect { width: 100, height: 100 }
+                        resizable: true
+                        title: .None
+                        document: .None
+                    },
+                ]
+            },
+        ]
+    }
+}
+
+priv fn sample_engine_settings() -> Settings {
+    Settings {
+        output: Rect { width: 100, height: 100 }
+        frame_tolerance: 2
+        spacing: Spacing.none()
+        layout: LayoutMode.default()
+    }
+}
+
+test "new window joins the focused nested split" {
+    let engine = Engine.default()
+    for i in [1u64, 2, 3] {
+        engine.insert_slot(sample_engine_slot(i))
+    }
+    let windows = engine.bound_windows()
+    assert engine.move_window_relative(windows[0], windows[1], .Up)
+    engine.remember_insertion_focus(windows[0])
+    let ticket = engine.begin_cycle()
+    let columns = sample_engine_settings().with_layout(.Columns)
+    let _ = engine.accept(ticket, sample_engine_observation(ticket.cycle, 4), columns)?
+    let output = Rect { width: 1200, height: 800 }
+    let tiles = engine.layout().placements(output)
+    let ids = [pair.0.raw for pair in tiles]
+    assert ids == [1u64, 4, 2, 3]
+    assert tiles[0].1.width == 600
+    assert tiles[1].1.width == 600
+    assert tiles[3].1 == Rect { x: 600, width: 600, ..output }
+}
+
+test "focus recency orders tiles and ignores floats" {
+    let engine = Engine.default()
+    for i in [1u64, 2, 3] {
+        engine.insert_slot(sample_engine_slot(i))
+    }
+    let windows = engine.bound_windows()
+    assert engine.focus_recency(windows[1]) == .None
+    engine.remember_insertion_focus(windows[2])
+    engine.remember_insertion_focus(windows[1])
+    engine.remember_insertion_focus(windows[0])
+    let floating = PhysicalWindowId {
+        app: AppInstanceId { pid: 9, launched_at: 1 }
+        window_id: 99
+    }
+    engine.remember_insertion_focus(floating)
+    assert engine.focus_recency(windows[0]) == .Some(0)
+    assert engine.focus_recency(windows[1]) == .Some(1)
+    assert engine.focus_recency(windows[2]) == .Some(2)
+    engine.remember_insertion_focus(windows[2])
+    assert engine.focus_recency(windows[2]) == .Some(0)
+    assert engine.focus_recency(windows[0]) == .Some(1)
+}
+
+test "a reused slot id starts unranked" {
+    let engine = Engine.default()
+    for i in [1u64, 2] {
+        engine.insert_slot(sample_engine_slot(i))
+    }
+    let windows = engine.bound_windows()
+    engine.remember_insertion_focus(windows[1])
+    engine.remember_insertion_focus(windows[0])
+    assert engine.focus_recency(windows[1]) == .Some(1)
+    assert engine.take_slot(windows[1]).is_some()
+
+    // A tile moved in from another workspace keeps its ID, here the closed tile's.
+    let window = PhysicalWindowId {
+        app: AppInstanceId { pid: 7, launched_at: 1 }
+        window_id: 70
+    }
+    let arriving = Slot.bound(SlotId.new(2), window)
+    engine.insert_slot(move arriving)
+    assert engine.slot_for_window(window) == .Some(SlotId.new(2))
+    assert engine.focus_recency(window) == .None
+    assert engine.focus_recency(windows[0]) == .Some(0)
+}
+
+test "dwindle splits the focused tile along its longer side" {
+    let engine = Engine.default()
+    for i in [1u64, 2, 3] {
+        engine.insert_slot(sample_engine_slot(i))
+    }
+    let windows = engine.bound_windows()
+    assert engine.move_window_relative(windows[0], windows[1], .Up)
+    engine.remember_insertion_focus(windows[0])
+    let output = Rect { width: 1200, height: 800 }
+    let ticket = engine.begin_cycle()
+    let _ = engine.accept(
+        ticket,
+        sample_engine_observation(ticket.cycle, 4),
+        Settings.for_output(output),
+    )?
+    // Tile 1 was 600x400 (wider than tall), so window 4 splits it horizontally.
+    let tiles = engine.layout().placements(output)
+    let ids = [pair.0.raw for pair in tiles]
+    assert ids == [1u64, 4, 2, 3]
+    assert tiles[0].1 == Rect.new(0, 0, 300, 400)
+    assert tiles[1].1 == Rect.new(300, 0, 300, 400)
+}
+
+test "structural layout edits commit axis and slot weights" {
+    let engine = Engine.default()
+    for i in [1u64, 2, 3] {
+        engine.insert_slot(sample_engine_slot(i))
+    }
+    let windows = engine.bound_windows()
+    let output = Rect { width: 1000, height: 800 }
+    let no_minimums = std.BTreeMap.new<PhysicalWindowId, (i32, i32)>()
+    assert engine.resize_focused_tile(
+        windows[0],
+        .Grow,
+        50,
+        Settings.for_output(output),
+        no_minimums,
+    )
+    assert engine.create_implicit_split(windows[1], .Up)
+    assert engine.layout().root_axis() == .Vertical
+    assert engine.layout().weight(SlotId.new(2)) == .Some(1)
+
+    assert engine.move_window_relative(windows[2], windows[0], .Right)
+    assert engine.layout().weight(SlotId.new(3)) == .Some(1)
+}
+
+test "implicit split returns false when saved shape is unchanged" {
+    let output = Rect { width: 1000, height: 800 }
+    for mode in [LayoutMode.Columns, .Dwindle] {
+        let engine = Engine.default()
+        engine.insert_slot_with(sample_engine_slot(1), mode, output, .None)
+        engine.insert_slot_with(sample_engine_slot(2), mode, output, .Some(SlotId.new(1)))
+        let windows = engine.bound_windows()
+        let before = engine.layout().to_owned()
+        let revision = engine.revision()
+
+        assert !engine.create_implicit_split(windows[0], .Left)
+        assert !engine.create_implicit_split(windows[1], .Right)
+        assert engine.layout() == before
+        assert engine.revision() == revision
+
+        // Reversing the pair or re-orienting vertically changes the shape.
+        assert engine.create_implicit_split(windows[0], .Up)
+        assert engine.layout().root_axis() == .Vertical
+    }
+}
+
+test "accepted cycle commits model and evidence" {
+    let engine = Engine.default()
+    engine.invalidate()
+    let ticket = engine.begin_cycle()
+    let result = engine.accept(ticket, sample_engine_observation(ticket.cycle, 1), sample_engine_settings())?
+
+    assert result.model.workspace.slots.len() == 1
+    assert engine.model().workspace.slots.len() == 1
+}
+
+test "invalidation rejects an in flight cycle without mutation" {
+    let engine = Engine.default()
+    engine.invalidate()
+    let ticket = engine.begin_cycle()
+    engine.invalidate()
+
+    let outcome = try engine.accept(ticket, sample_engine_observation(ticket.cycle, 1), sample_engine_settings())
+    let error = outcome.error()?
+    assert error.current_revision == 2
+    assert engine.model().workspace.slots.is_empty()
+}
+
+test "mismatched observation cycle is rejected" {
+    let engine = Engine.default()
+    let ticket = engine.begin_cycle()
+
+    assert (try engine.accept(ticket, sample_engine_observation(ticket.cycle + 1, 1), sample_engine_settings())).is_err()
+}
+
+test "newer cycle supersedes an older ticket in the same revision" {
+    let engine = Engine.default()
+    let older = engine.begin_cycle()
+    let current = engine.begin_cycle()
+
+    assert (try engine.accept(older, sample_engine_observation(older.cycle, 1), sample_engine_settings())).is_err()
+    assert (try engine.accept(current, sample_engine_observation(current.cycle, 1), sample_engine_settings())).is_ok()
+}
+
+test "accepted ticket cannot be committed twice" {
+    let engine = Engine.default()
+    let ticket = engine.begin_cycle()
+    let observation = sample_engine_observation(ticket.cycle, 1)
+
+    assert (try engine.accept(ticket, observation, sample_engine_settings())).is_ok()
+    assert (try engine.accept(ticket, observation, sample_engine_settings())).is_err()
+}
+
+test "reordering a window invalidates pending work" {
+    let first = PhysicalWindowId {
+        app: AppInstanceId { pid: 1, launched_at: 1 }
+        window_id: 1
+    }
+    let second = PhysicalWindowId { window_id: 2, ..first }
+    let engine = Engine.default()
+    engine.insert_slot(Slot.bound(SlotId.new(1), first))
+    engine.insert_slot(Slot.bound(SlotId.new(2), second))
+    let pending = engine.begin_cycle()
+
+    assert engine.swap_windows(second, first)
+    assert engine.bound_windows() == [second, first]
+    assert (try engine.accept(pending, sample_engine_observation(pending.cycle, 1), sample_engine_settings())).is_err()
+}
+
+test "taking a slot invalidates pending work" {
+    let window = PhysicalWindowId {
+        app: AppInstanceId { pid: 1, launched_at: 1 }
+        window_id: 1
+    }
+    let engine = Engine.default()
+    engine.insert_slot(Slot.bound(SlotId.new(1), window))
+    let pending = engine.begin_cycle()
+
+    assert engine.take_slot(window).is_some()
+    assert (try engine.accept(pending, sample_engine_observation(pending.cycle, 1), sample_engine_settings())).is_err()
+    assert engine.model().workspace.slots.is_empty()
+}
+
+test "inserting a slot invalidates pending work" {
+    let engine = Engine.default()
+    let pending = engine.begin_cycle()
+    engine.insert_slot(Slot.bound(
+        SlotId.new(1),
+        PhysicalWindowId {
+            app: AppInstanceId { pid: 1, launched_at: 1 }
+            window_id: 1
+        },
+    ))
+
+    assert (try engine.accept(pending, sample_engine_observation(pending.cycle, 1), sample_engine_settings())).is_err()
+    assert engine.model().workspace.slots.len() == 1
+}

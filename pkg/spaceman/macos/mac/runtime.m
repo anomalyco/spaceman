@@ -1,0 +1,1643 @@
+/* AppKit lifecycle, main-loop pump, coalesced wakeup, 256 KiB framed event ring,
+ * sticky atomic bitmask, TLS pending-reply slot (with `memset_s` wipe on exit),
+ * stop-signal dispatch sources, rotating owner-only stderr log, and app launch.
+ *
+ * Compiled with `-std=gnu11 -fobjc-arc -O2 -Wall -Wextra -Werror`.
+ */
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+
+#import "internal.h"
+#include <Carbon/Carbon.h>
+
+#include <crt_externs.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------------- */
+/* Constants                                                                 */
+/* ------------------------------------------------------------------------- */
+
+#define SM_RING_CAP              (256u * 1024u)
+#define SM_RING_PRIORITY_RESERVE (32u * 1024u)
+#define SM_RING_NORMAL_LIMIT     (SM_RING_CAP - SM_RING_PRIORITY_RESERVE)
+#define SM_RING_SLOT_PREFIX      1u /* internal priority byte (0 or 1) */
+#define SM_PUMP_MAX_EVENTS          64u
+#define SM_PUMP_TIMER_DISTANT       1.0e9
+/* Distinct from `SM_WAKE_EVENT_SUBTYPE` (0x534D) so timer wakes never touch `g_wake_pending`. */
+#define SM_TIMER_WAKE_EVENT_SUBTYPE 0x5354 /* "ST" */
+#define SM_PENDING_RETAIN_CAP    (256u * 1024u)
+
+#define SM_LOG_LIMIT             (5ull * 1024ull * 1024ull)
+#define SM_LOG_CHECK_EVERY       (64ull * 1024ull)
+#define SM_LOG_STACK_BYTES       2048u
+#define SM_LOG_MAX_BYTES         16384u
+
+/* ------------------------------------------------------------------------- */
+/* Main-thread guard, clock, sleep, and cancellation                         */
+/* ------------------------------------------------------------------------- */
+
+static _Atomic uint8_t g_cancelled = 0;
+static _Atomic uint8_t g_stop_requested = 0;
+static _Atomic bool g_app_ready = false;
+static _Atomic bool g_wake_pending = false;
+static _Atomic uint32_t g_sticky_bits = 0;
+static _Atomic uint32_t g_own_key_window_id = 0;
+
+uint32_t sm_own_key_window_id(void) {
+    return atomic_load_explicit(&g_own_key_window_id, memory_order_acquire);
+}
+
+bool sm_is_main_thread(void) {
+    return pthread_main_np() != 0;
+}
+
+uint64_t spaceman_mac_now_ns(void) {
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    /* Reserve 0 to mean "never observed" in `SmSpaceTimes`. */
+    return ns == 0 ? 1u : ns;
+}
+
+void spaceman_mac_sleep_ms(uint64_t ms) {
+    if (ms == 0) {
+        return;
+    }
+    uint64_t secs = ms / 1000ull;
+    uint64_t rem_ms = ms % 1000ull;
+    if (secs > (uint64_t)INT_MAX) {
+        secs = (uint64_t)INT_MAX;
+        rem_ms = 0;
+    }
+    struct timespec req;
+    req.tv_sec = (time_t)secs;
+    req.tv_nsec = (long)(rem_ms * 1000000ull);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+void spaceman_mac_cancel_set(uint8_t cancelled) {
+    atomic_store_explicit(&g_cancelled, cancelled != 0 ? 1u : 0u, memory_order_release);
+}
+
+uint8_t spaceman_mac_cancel_get(void) {
+    return atomic_load_explicit(&g_cancelled, memory_order_acquire);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Own-process identity                                                      */
+/* ------------------------------------------------------------------------- */
+
+bool sm_is_own_pid(int32_t pid) {
+    return pid > 0 && pid == (int32_t)getpid();
+}
+
+static const char *sm_cached_main_bundle_id(void) {
+    static dispatch_once_t once;
+    static char *cached = NULL;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+            const char *utf8 = bid.UTF8String;
+            if (utf8 != NULL && utf8[0] != '\0') {
+                cached = strdup(utf8);
+            }
+        }
+    });
+    return cached;
+}
+
+bool sm_is_own_bundle_id(const char *bundle_id) {
+    if (bundle_id == NULL || bundle_id[0] == '\0') {
+        return false;
+    }
+    if (strcmp(bundle_id, "anomaly.spaceman") == 0
+        || strcmp(bundle_id, "anomaly.spaceman.blood-dev") == 0) {
+        return true;
+    }
+    const char *main_id = sm_cached_main_bundle_id();
+    return main_id != NULL && strcmp(bundle_id, main_id) == 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-thread pending-reply slot (`wire.h`)                                  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct SmPendingSlot {
+    SmBuf buf;
+    bool pending;
+} SmPendingSlot;
+
+static pthread_once_t g_pending_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_pending_key;
+static bool g_pending_key_ok = false;
+static _Thread_local SmBuf g_pending_oom_buf;
+
+static void sm_pending_destroy(void *ptr) {
+    SmPendingSlot *slot = (SmPendingSlot *)ptr;
+    if (slot == NULL) {
+        return;
+    }
+    sm_buf_free(&slot->buf);
+    sm_mem_wipe(slot, sizeof(*slot));
+    free(slot);
+}
+
+static void sm_pending_init_key(void) {
+    g_pending_key_ok = (pthread_key_create(&g_pending_key, sm_pending_destroy) == 0);
+}
+
+static SmPendingSlot *sm_pending_slot_get(bool create) {
+    pthread_once(&g_pending_once, sm_pending_init_key);
+    if (!g_pending_key_ok) {
+        return NULL;
+    }
+    SmPendingSlot *slot = (SmPendingSlot *)pthread_getspecific(g_pending_key);
+    if (slot == NULL && create) {
+        slot = (SmPendingSlot *)calloc(1, sizeof(SmPendingSlot));
+        if (slot == NULL) {
+            return NULL;
+        }
+        sm_buf_init(&slot->buf, false);
+        slot->pending = false;
+        if (pthread_setspecific(g_pending_key, slot) != 0) {
+            free(slot);
+            return NULL;
+        }
+    }
+    return slot;
+}
+
+static void sm_pending_release_buf(SmBuf *b) {
+    if (b->cap > SM_PENDING_RETAIN_CAP) {
+        sm_buf_free(b);
+        sm_buf_init(b, false);
+    } else {
+        sm_buf_reset(b, false);
+    }
+}
+
+SmBuf *sm_pending_begin(bool sensitive) {
+    SmPendingSlot *slot = sm_pending_slot_get(true);
+    if (slot == NULL) {
+        sm_buf_init(&g_pending_oom_buf, sensitive);
+        g_pending_oom_buf.oom = true;
+        return &g_pending_oom_buf;
+    }
+    slot->pending = false;
+    if (slot->buf.cap > SM_PENDING_RETAIN_CAP) {
+        sm_buf_free(&slot->buf);
+        sm_buf_init(&slot->buf, sensitive);
+    } else {
+        sm_buf_reset(&slot->buf, sensitive);
+    }
+    return &slot->buf;
+}
+
+int32_t sm_pending_finish(SmBuf *b, uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (b == NULL || b == &g_pending_oom_buf || b->oom) {
+        if (b != NULL && b != &g_pending_oom_buf) {
+            SmPendingSlot *slot = sm_pending_slot_get(false);
+            if (slot != NULL && &slot->buf == b) {
+                slot->pending = false;
+            }
+            sm_pending_release_buf(b);
+        }
+        return SM_ERR_FAILED;
+    }
+    SmPendingSlot *slot = sm_pending_slot_get(false);
+    if (out_len != NULL) {
+        *out_len = (uint64_t)b->len;
+    }
+    if (b->len == 0) {
+        if (slot != NULL && &slot->buf == b) {
+            slot->pending = false;
+        }
+        sm_pending_release_buf(b);
+        return SM_OK;
+    }
+    if ((uint64_t)b->len <= out_cap && out != NULL) {
+        memcpy(out, b->data, b->len);
+        if (slot != NULL && &slot->buf == b) {
+            slot->pending = false;
+        }
+        sm_pending_release_buf(b);
+        return SM_OK;
+    }
+    if (slot != NULL && &slot->buf == b) {
+        slot->pending = true;
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    sm_pending_release_buf(b);
+    return SM_ERR_FAILED;
+}
+
+int32_t sm_pending_return_bytes(
+    const void *src, size_t len, bool sensitive,
+    uint8_t *out, uint64_t out_cap, uint64_t *out_len
+) {
+    SmBuf *b = sm_pending_begin(sensitive);
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (len == 0) {
+        sm_buf_reset(b, false);
+        return SM_OK;
+    }
+    if (src == NULL) {
+        sm_buf_reset(b, false);
+        return SM_ERR_INVALID;
+    }
+    if ((uint64_t)len <= out_cap && out != NULL) {
+        memcpy(out, src, len);
+        if (out_len != NULL) {
+            *out_len = (uint64_t)len;
+        }
+        sm_buf_reset(b, false);
+        return SM_OK;
+    }
+    sm_buf_put_bytes(b, src, len);
+    return sm_pending_finish(b, out, out_cap, out_len);
+}
+
+int32_t spaceman_mac_copy_pending(uint8_t *out, uint64_t out_cap) {
+    SmPendingSlot *slot = sm_pending_slot_get(false);
+    if (slot == NULL || !slot->pending || slot->buf.oom) {
+        return SM_ERR_NOT_FOUND;
+    }
+    size_t len = slot->buf.len;
+    if (len > 0 && (out == NULL || out_cap < (uint64_t)len)) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (len > 0) {
+        memcpy(out, slot->buf.data, len);
+    }
+    slot->pending = false;
+    sm_pending_release_buf(&slot->buf);
+    return SM_OK;
+}
+
+void spaceman_mac_discard_pending(void) {
+    SmPendingSlot *slot = sm_pending_slot_get(false);
+    if (slot == NULL) {
+        return;
+    }
+    slot->pending = false;
+    sm_pending_release_buf(&slot->buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Coalesced main-loop wakeup & sticky bitmask                               */
+/* ------------------------------------------------------------------------- */
+
+/* Only quit/termination sticky bits interrupt an idle pump immediately; AX, display, frontmost,
+ * and Space sticky bits coalesce onto the 25 ms tick, matching the oracle's NSTimer loop. */
+#define SM_STICKY_URGENT_MASK (SM_STICKY_TERMINATE | SM_STICKY_SIGNAL_QUIT)
+
+/* Main-thread only. Posts an application-defined wake event when `NSApp` is ready. */
+static bool sm_post_app_event(short subtype) {
+    if (!atomic_load_explicit(&g_app_ready, memory_order_acquire)) {
+        return false;
+    }
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:0.0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:subtype
+                                           data1:0
+                                           data2:0];
+    if (event == nil) {
+        return false;
+    }
+    [NSApp postEvent:event atStart:NO];
+    return true;
+}
+
+void sm_wake_main(void) {
+    if (atomic_exchange_explicit(&g_wake_pending, true, memory_order_acq_rel)) {
+        return;
+    }
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (!atomic_load_explicit(&g_app_ready, memory_order_acquire)) {
+                (void)atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
+                return;
+            }
+            if (!atomic_load_explicit(&g_wake_pending, memory_order_acquire)) {
+                return;
+            }
+            if (!sm_post_app_event((short)SM_WAKE_EVENT_SUBTYPE)) {
+                (void)atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
+            }
+        }
+    });
+}
+
+void spaceman_mac_wake_main(void) {
+    sm_wake_main();
+}
+
+void sm_sticky_set(uint32_t bits) {
+    if (bits == 0) {
+        return;
+    }
+    atomic_fetch_or_explicit(&g_sticky_bits, bits, memory_order_acq_rel);
+    if ((bits & SM_STICKY_URGENT_MASK) != 0) {
+        sm_wake_main();
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* 256 KiB mutex-protected framed byte event ring                            */
+/* ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_ring_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_ring_data[SM_RING_CAP];
+static uint8_t g_ring_scratch[SM_RING_CAP];
+static size_t g_ring_head = 0;
+static size_t g_ring_used = 0;
+static uint32_t g_ring_dropped = 0;
+
+static void sm_ring_inc_dropped(void) {
+    if (g_ring_dropped < UINT32_MAX) {
+        g_ring_dropped += 1u;
+    }
+}
+
+static void sm_ring_read_at(size_t offset, uint8_t *dst, size_t n) {
+    size_t pos = (g_ring_head + offset) % SM_RING_CAP;
+    size_t first = SM_RING_CAP - pos;
+    if (first >= n) {
+        memcpy(dst, g_ring_data + pos, n);
+    } else {
+        memcpy(dst, g_ring_data + pos, first);
+        memcpy(dst + first, g_ring_data, n - first);
+    }
+}
+
+static void sm_ring_write_tail(const uint8_t *src, size_t n) {
+    size_t pos = (g_ring_head + g_ring_used) % SM_RING_CAP;
+    size_t first = SM_RING_CAP - pos;
+    if (first >= n) {
+        memcpy(g_ring_data + pos, src, n);
+    } else {
+        memcpy(g_ring_data + pos, src, first);
+        memcpy(g_ring_data, src + first, n - first);
+    }
+    g_ring_used += n;
+}
+
+static uint32_t sm_decode_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+/* Evicts oldest non-priority records until at least `need` bytes are freed
+ * (or no non-priority records remain). Caller holds `g_ring_mutex`. */
+static void sm_ring_evict_non_priority(size_t need) {
+    size_t freed = 0;
+    const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
+
+    /* Fast path: drop contiguous non-priority records from the head. */
+    while (freed < need && g_ring_used >= meta_len) {
+        uint8_t meta[SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE];
+        sm_ring_read_at(0, meta, meta_len);
+        if (meta[0] != 0) {
+            break;
+        }
+        uint32_t payload_len = sm_decode_u32_le(meta + SM_RING_SLOT_PREFIX + 4u);
+        size_t slot_len = meta_len + (size_t)payload_len;
+        if (slot_len > g_ring_used) {
+            g_ring_head = 0;
+            g_ring_used = 0;
+            return;
+        }
+        g_ring_head = (g_ring_head + slot_len) % SM_RING_CAP;
+        g_ring_used -= slot_len;
+        freed += slot_len;
+        sm_ring_inc_dropped();
+    }
+
+    if (freed >= need || g_ring_used < meta_len) {
+        return;
+    }
+
+    /* Slow path: compact in FIFO order while skipping oldest non-priority records. */
+    size_t src_off = 0;
+    size_t dst_off = 0;
+    bool evicted_any = false;
+    while (src_off + meta_len <= g_ring_used) {
+        uint8_t meta[SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE];
+        sm_ring_read_at(src_off, meta, meta_len);
+        uint32_t payload_len = sm_decode_u32_le(meta + SM_RING_SLOT_PREFIX + 4u);
+        size_t slot_len = meta_len + (size_t)payload_len;
+        if (src_off + slot_len > g_ring_used) {
+            break;
+        }
+        if (meta[0] == 0 && freed < need) {
+            freed += slot_len;
+            evicted_any = true;
+            sm_ring_inc_dropped();
+        } else {
+            sm_ring_read_at(src_off, g_ring_scratch + dst_off, slot_len);
+            dst_off += slot_len;
+        }
+        src_off += slot_len;
+    }
+    if (evicted_any) {
+        if (dst_off > 0) {
+            memcpy(g_ring_data, g_ring_scratch, dst_off);
+        }
+        g_ring_head = 0;
+        g_ring_used = dst_off;
+    }
+}
+
+bool sm_event_push(
+    uint16_t kind, uint16_t flags, const void *payload, uint32_t len, bool priority
+) {
+    if (len > SM_EVENT_MAX_PAYLOAD || (len > 0 && payload == NULL)) {
+        return false;
+    }
+    const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
+    const size_t slot_len = meta_len + (size_t)len;
+    const size_t limit = priority ? SM_RING_CAP : SM_RING_NORMAL_LIMIT;
+
+    uint8_t meta[SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE];
+    meta[0] = priority ? 1u : 0u;
+    meta[1] = (uint8_t)(kind & 0xffu);
+    meta[2] = (uint8_t)((kind >> 8) & 0xffu);
+    meta[3] = (uint8_t)(flags & 0xffu);
+    meta[4] = (uint8_t)((flags >> 8) & 0xffu);
+    meta[5] = (uint8_t)(len & 0xffu);
+    meta[6] = (uint8_t)((len >> 8) & 0xffu);
+    meta[7] = (uint8_t)((len >> 16) & 0xffu);
+    meta[8] = (uint8_t)((len >> 24) & 0xffu);
+
+    pthread_mutex_lock(&g_ring_mutex);
+    if (g_ring_used + slot_len > limit) {
+        size_t need = (g_ring_used + slot_len) - limit;
+        sm_ring_evict_non_priority(need);
+    }
+    if (g_ring_used + slot_len > limit) {
+        sm_ring_inc_dropped();
+        pthread_mutex_unlock(&g_ring_mutex);
+        return false;
+    }
+    sm_ring_write_tail(meta, meta_len);
+    if (len > 0) {
+        sm_ring_write_tail((const uint8_t *)payload, (size_t)len);
+    }
+    pthread_mutex_unlock(&g_ring_mutex);
+
+    sm_wake_main();
+    return true;
+}
+
+uint8_t spaceman_mac_poll_sticky_if_empty(SmPollHeader *header) {
+    if (header == NULL) {
+        return 0u;
+    }
+    if (!sm_is_main_thread()) {
+        header->sticky_bits = 0u;
+        header->dropped = 0u;
+        header->written = 0ull;
+        return 0u;
+    }
+    pthread_mutex_lock(&g_ring_mutex);
+    if (g_ring_used > 0) {
+        header->sticky_bits = 0u;
+        header->dropped = 0u;
+        header->written = (uint64_t)g_ring_used;
+        pthread_mutex_unlock(&g_ring_mutex);
+        return 0u;
+    }
+    uint32_t sticky = atomic_exchange_explicit(&g_sticky_bits, 0u, memory_order_acq_rel);
+    uint32_t dropped = g_ring_dropped;
+    g_ring_dropped = 0;
+    pthread_mutex_unlock(&g_ring_mutex);
+
+    header->sticky_bits = sticky;
+    header->dropped = dropped;
+    header->written = 0ull;
+    return 1u;
+}
+
+int32_t spaceman_mac_poll_events(SmPollHeader *header, uint8_t *out, uint64_t out_cap) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (header == NULL) {
+        return SM_ERR_INVALID;
+    }
+    uint32_t sticky = atomic_exchange_explicit(&g_sticky_bits, 0u, memory_order_acq_rel);
+    const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
+
+    pthread_mutex_lock(&g_ring_mutex);
+    uint32_t dropped = g_ring_dropped;
+    g_ring_dropped = 0;
+
+    uint64_t written = 0;
+    while (g_ring_used >= meta_len && out != NULL) {
+        uint8_t meta[SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE];
+        sm_ring_read_at(0, meta, meta_len);
+        uint32_t payload_len = sm_decode_u32_le(meta + SM_RING_SLOT_PREFIX + 4u);
+        size_t frame_len = SM_EVENT_HEADER_SIZE + (size_t)payload_len;
+        size_t slot_len = SM_RING_SLOT_PREFIX + frame_len;
+        if (slot_len > g_ring_used) {
+            g_ring_head = 0;
+            g_ring_used = 0;
+            break;
+        }
+        if ((uint64_t)frame_len > out_cap - written) {
+            break;
+        }
+        sm_ring_read_at(SM_RING_SLOT_PREFIX, out + written, frame_len);
+        written += (uint64_t)frame_len;
+        g_ring_head = (g_ring_head + slot_len) % SM_RING_CAP;
+        g_ring_used -= slot_len;
+    }
+    bool more_pending = (g_ring_used > 0);
+    pthread_mutex_unlock(&g_ring_mutex);
+
+    if (more_pending) {
+        sm_wake_main();
+    }
+
+    header->sticky_bits = sticky;
+    header->dropped = dropped;
+    header->written = written;
+    return SM_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Rotating owner-only stderr log (`agent.log`) & `sm_log`                   */
+/* ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char *g_log_path = NULL;
+static int g_log_fd = -1;
+static bool g_log_tty = false;
+static uint64_t g_log_unchecked = 0;
+
+static bool sm_log_move_aside(const char *path) {
+    size_t len = strlen(path);
+    const char *suffix = ".prev";
+    size_t suffix_len = strlen(suffix);
+    char *prev = (char *)malloc(len + suffix_len + 1u);
+    if (prev == NULL) {
+        return false;
+    }
+    memcpy(prev, path, len);
+    memcpy(prev + len, suffix, suffix_len + 1u);
+    bool ok = (rename(path, prev) == 0);
+    if (ok) {
+        (void)chmod(prev, 0600);
+    }
+    free(prev);
+    return ok;
+}
+
+static int sm_log_open(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)fchmod(fd, 0600);
+    }
+    return fd;
+}
+
+static void sm_log_write_all(int fd, const char *bytes, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, bytes + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+int32_t spaceman_mac_redirect_stderr(const uint8_t *path, uint64_t path_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (path == NULL || path_len == 0 || path_len > PATH_MAX * 4u) {
+        return SM_ERR_INVALID;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        return SM_ERR_INVALID;
+    }
+    if (isatty(STDERR_FILENO) != 0) {
+        pthread_mutex_lock(&g_log_mutex);
+        g_log_tty = true;
+        pthread_mutex_unlock(&g_log_mutex);
+        return SM_OK;
+    }
+    char *cpath = (char *)malloc((size_t)path_len + 1u);
+    if (cpath == NULL) {
+        return SM_ERR_FAILED;
+    }
+    memcpy(cpath, path, (size_t)path_len);
+    cpath[path_len] = '\0';
+
+    @autoreleasepool {
+        NSString *ns_path = [[NSString alloc] initWithBytes:path
+                                                     length:(NSUInteger)path_len
+                                                   encoding:NSUTF8StringEncoding];
+        if (ns_path != nil) {
+            NSString *parent = [ns_path stringByDeletingLastPathComponent];
+            if (parent.length > 0) {
+                (void)[[NSFileManager defaultManager] createDirectoryAtPath:parent
+                                                withIntermediateDirectories:YES
+                                                                 attributes:nil
+                                                                      error:nil];
+            }
+        }
+    }
+
+    pthread_mutex_lock(&g_log_mutex);
+    struct stat st;
+    if (stat(cpath, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size > SM_LOG_LIMIT) {
+        (void)sm_log_move_aside(cpath);
+    }
+    int fd = sm_log_open(cpath);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_log_mutex);
+        free(cpath);
+        return SM_ERR_FAILED;
+    }
+    if (dup2(fd, STDERR_FILENO) < 0) {
+        if (fd != STDERR_FILENO) {
+            (void)close(fd);
+        }
+        pthread_mutex_unlock(&g_log_mutex);
+        free(cpath);
+        return SM_ERR_FAILED;
+    }
+    if (g_log_fd >= 0 && g_log_fd != STDERR_FILENO) {
+        (void)close(g_log_fd);
+    }
+    free(g_log_path);
+    g_log_fd = fd;
+    g_log_path = cpath;
+    g_log_tty = false;
+    g_log_unchecked = 0;
+    pthread_mutex_unlock(&g_log_mutex);
+    return SM_OK;
+}
+
+static void sm_log_write_locked(const char *bytes, size_t len) {
+    sm_log_write_all(STDERR_FILENO, bytes, len);
+    if (g_log_fd < 0 || g_log_path == NULL) {
+        return;
+    }
+    if (UINT64_MAX - g_log_unchecked < (uint64_t)len) {
+        g_log_unchecked = UINT64_MAX;
+    } else {
+        g_log_unchecked += (uint64_t)len;
+    }
+    if (g_log_unchecked < SM_LOG_CHECK_EVERY) {
+        return;
+    }
+    g_log_unchecked = 0;
+    struct stat st;
+    if (fstat(g_log_fd, &st) != 0
+        || st.st_size <= 0
+        || (uint64_t)st.st_size <= SM_LOG_LIMIT) {
+        return;
+    }
+    struct stat path_st;
+    bool path_exists = (stat(g_log_path, &path_st) == 0);
+    bool same_inode = path_exists && path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino;
+    bool ready_for_fresh = !same_inode || sm_log_move_aside(g_log_path);
+    int fresh = ready_for_fresh ? sm_log_open(g_log_path) : -1;
+    if (ready_for_fresh && fresh >= 0 && dup2(fresh, STDERR_FILENO) >= 0) {
+        if (g_log_fd != STDERR_FILENO) {
+            (void)close(g_log_fd);
+        }
+        g_log_fd = fresh;
+    } else {
+        if (fresh >= 0 && fresh != STDERR_FILENO) {
+            (void)close(fresh);
+        }
+        if (!ready_for_fresh || (uint64_t)st.st_size > 2u * SM_LOG_LIMIT) {
+            /* Truncate in place when rename failed (still `g_log_path`), or once a moved-aside
+             * `agent.log.prev` exceeds `2 * SM_LOG_LIMIT` so a transient reopen failure keeps
+             * `agent.log.prev` while a sustained failure cannot grow without bound. */
+            (void)ftruncate(g_log_fd, 0);
+        }
+    }
+}
+
+uint8_t spaceman_mac_log_write(const uint8_t *bytes, uint64_t len) {
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_fd < 0 && !g_log_tty) {
+        pthread_mutex_unlock(&g_log_mutex);
+        return 0u;
+    }
+    if (bytes != NULL && len > 0) {
+        sm_log_write_locked((const char *)bytes, (size_t)len);
+    }
+    pthread_mutex_unlock(&g_log_mutex);
+    return 1u;
+}
+
+void sm_log(const char *fmt, ...) {
+    if (fmt == NULL) {
+        return;
+    }
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+    }
+    long long secs = tv.tv_sec >= 0 ? (long long)tv.tv_sec : 0;
+    int millis = tv.tv_usec >= 0 ? (int)(tv.tv_usec / 1000) : 0;
+
+    char stack_buf[SM_LOG_STACK_BYTES];
+    int prefix_len = snprintf(stack_buf, sizeof(stack_buf), "[%lld.%03d] ", secs, millis);
+    if (prefix_len < 0 || (size_t)prefix_len >= sizeof(stack_buf) - 2u) {
+        return;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    va_list args_copy;
+    va_copy(args_copy, args);
+    int msg_len = vsnprintf(
+        stack_buf + prefix_len,
+        sizeof(stack_buf) - (size_t)prefix_len - 1u,
+        fmt,
+        args
+    );
+    va_end(args);
+
+    if (msg_len < 0) {
+        va_end(args_copy);
+        return;
+    }
+
+    char *line = stack_buf;
+    char *heap_buf = NULL;
+    size_t total = (size_t)prefix_len + (size_t)msg_len;
+    if (total + 1u >= sizeof(stack_buf)) {
+        size_t cap = total + 2u;
+        if (cap > SM_LOG_MAX_BYTES) {
+            cap = SM_LOG_MAX_BYTES;
+        }
+        heap_buf = (char *)malloc(cap);
+        if (heap_buf != NULL) {
+            memcpy(heap_buf, stack_buf, (size_t)prefix_len);
+            int wrote = vsnprintf(
+                heap_buf + prefix_len,
+                cap - (size_t)prefix_len - 1u,
+                fmt,
+                args_copy
+            );
+            if (wrote < 0) {
+                free(heap_buf);
+                va_end(args_copy);
+                return;
+            }
+            size_t body = (size_t)wrote;
+            size_t max_body = cap - (size_t)prefix_len - 2u;
+            if (body > max_body) {
+                body = max_body;
+            }
+            total = (size_t)prefix_len + body;
+            line = heap_buf;
+        } else {
+            total = sizeof(stack_buf) - 2u;
+        }
+    }
+    va_end(args_copy);
+
+    if (total == 0 || line[total - 1u] != '\n') {
+        line[total++] = '\n';
+    }
+    line[total] = '\0';
+
+    pthread_mutex_lock(&g_log_mutex);
+    sm_log_write_locked(line, total);
+    pthread_mutex_unlock(&g_log_mutex);
+
+    free(heap_buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stop signals (`SIGINT` / `SIGTERM`)                                       */
+/* ------------------------------------------------------------------------- */
+
+static dispatch_source_t g_sigint_source = nil;
+static dispatch_source_t g_sigterm_source = nil;
+static dispatch_source_t g_sighup_source = nil;
+
+static void sm_cancel_open_menus_on_main(void) {
+    if (!atomic_load_explicit(&g_app_ready, memory_order_acquire)) {
+        return;
+    }
+    if (sm_is_main_thread()) {
+        sm_status_item_cancel_tracking();
+        sm_hud_cancel_menu_tracking();
+        sm_settings_cancel_tracking();
+        return;
+    }
+    CFRunLoopRef main_rl = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(main_rl, kCFRunLoopCommonModes, ^{
+        @autoreleasepool {
+            sm_status_item_cancel_tracking();
+            sm_hud_cancel_menu_tracking();
+            sm_settings_cancel_tracking();
+        }
+    });
+    CFRunLoopWakeUp(main_rl);
+}
+
+void spaceman_mac_cancel_open_menus(void) {
+    sm_cancel_open_menus_on_main();
+}
+
+static dispatch_source_t sm_make_stop_signal_source(int sig) {
+    /* Run on a global concurrent queue so CLI callers polling `stop_requested`
+     * without pumping the main run loop still observe SIGINT/SIGTERM/SIGHUP immediately. */
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_source_t source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0, queue
+    );
+    if (source == nil) {
+        return nil;
+    }
+    dispatch_source_set_event_handler(source, ^{
+        atomic_store_explicit(&g_stop_requested, 1u, memory_order_release);
+        sm_cancel_open_menus_on_main();
+        sm_sticky_set(SM_STICKY_SIGNAL_QUIT);
+    });
+    (void)signal(sig, SIG_IGN);
+    dispatch_resume(source);
+    return source;
+}
+
+void spaceman_mac_install_stop_signals(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_sigint_source = sm_make_stop_signal_source(SIGINT);
+        g_sigterm_source = sm_make_stop_signal_source(SIGTERM);
+        g_sighup_source = sm_make_stop_signal_source(SIGHUP);
+    });
+}
+
+uint8_t spaceman_mac_stop_requested(void) {
+    return atomic_load_explicit(&g_stop_requested, memory_order_acquire);
+}
+
+/* ------------------------------------------------------------------------- */
+/* `SpacemanAppDelegate` & termination gate (no swizzling)                   */
+/* ------------------------------------------------------------------------- */
+
+typedef enum SmTermGate {
+    SM_TERM_IDLE = 0,
+    SM_TERM_PENDING = 1,
+    SM_TERM_ALLOWED = 2,
+} SmTermGate;
+
+static SmTermGate g_term_gate = SM_TERM_IDLE;
+static NSAppleEventManagerSuspensionID g_quit_suspensions[8];
+static size_t g_quit_suspension_count = 0;
+
+static void sm_request_terminate_on_main(void) {
+    sm_status_item_cancel_tracking();
+    sm_hud_cancel_menu_tracking();
+    sm_settings_cancel_tracking();
+    if (g_term_gate == SM_TERM_IDLE) {
+        g_term_gate = SM_TERM_PENDING;
+        sm_sticky_set(SM_STICKY_TERMINATE);
+    }
+}
+
+static void sm_resume_quit_apple_events(bool allow) {
+    NSAppleEventManager *mgr = [NSAppleEventManager sharedAppleEventManager];
+    size_t count = g_quit_suspension_count;
+    g_quit_suspension_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        NSAppleEventManagerSuspensionID sid = g_quit_suspensions[i];
+        g_quit_suspensions[i] = NULL;
+        if (sid == NULL) {
+            continue;
+        }
+        if (!allow) {
+            NSAppleEventDescriptor *reply = [mgr replyAppleEventForSuspensionID:sid];
+            NSAppleEventDescriptor *code =
+                [NSAppleEventDescriptor descriptorWithInt32:(SInt32)userCanceledErr];
+            [reply setParamDescriptor:code forKeyword:keyErrorNumber];
+        }
+        [mgr resumeWithSuspensionID:sid];
+    }
+}
+
+@interface SpacemanAppDelegate : NSObject <NSApplicationDelegate>
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
+@end
+
+@implementation SpacemanAppDelegate
+
+/* Suspend `kAEQuitApplication` (Dock Quit, Cmd+Tab+Q, AppleScript, logout)
+ * instead of letting AppKit enter `-[NSApplication terminate:]` with
+ * `NSTerminateLater`, whose nested `NSModalPanelRunLoopMode` loop would
+ * deadlock the zero-callback Blood pull loop before `spaceman_mac_pump` can
+ * return. `spaceman_mac_terminate_reply` / `_cancel` resumes the reply. */
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    if (g_term_gate == SM_TERM_ALLOWED) {
+        return;
+    }
+    if (g_quit_suspension_count < (sizeof(g_quit_suspensions) / sizeof(g_quit_suspensions[0]))) {
+        NSAppleEventManagerSuspensionID sid =
+            [[NSAppleEventManager sharedAppleEventManager] suspendCurrentAppleEvent];
+        if (sid != NULL) {
+            g_quit_suspensions[g_quit_suspension_count++] = sid;
+        }
+    } else if (replyEvent != nil) {
+        NSAppleEventDescriptor *code =
+            [NSAppleEventDescriptor descriptorWithInt32:(SInt32)userCanceledErr];
+        [replyEvent setParamDescriptor:code forKeyword:keyErrorNumber];
+    }
+    sm_request_terminate_on_main();
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    if (g_term_gate == SM_TERM_ALLOWED) {
+        return NSTerminateNow;
+    }
+    /* Return `NSTerminateCancel` (never `NSTerminateLater`) so a direct
+     * `-[NSApplication terminate:]` call unwinds back to `spaceman_mac_pump`
+     * and Blood restores parked windows before exiting. */
+    sm_request_terminate_on_main();
+    return NSTerminateCancel;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    (void)flag;
+    uint8_t payload[2] = { (uint8_t)SM_STATUS_CMD_OPEN_SETTINGS, (uint8_t)SM_WORKSPACE_NONE };
+    (void)sm_event_push(SM_EVENT_STATUS_ACTION, 0, payload, sizeof(payload), true);
+    return YES;
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    @autoreleasepool {
+        for (NSURL *url in urls) {
+            NSString *raw = url.absoluteString;
+            if (raw == nil) {
+                continue;
+            }
+            const char *utf8 = raw.UTF8String;
+            if (utf8 == NULL) {
+                continue;
+            }
+            size_t len = strlen(utf8);
+            if (len > SM_EVENT_MAX_PAYLOAD - 4u) {
+                continue;
+            }
+            uint8_t payload[SM_EVENT_MAX_PAYLOAD];
+            uint32_t ulen = (uint32_t)len;
+            payload[0] = (uint8_t)(ulen & 0xffu);
+            payload[1] = (uint8_t)((ulen >> 8) & 0xffu);
+            payload[2] = (uint8_t)((ulen >> 16) & 0xffu);
+            payload[3] = (uint8_t)((ulen >> 24) & 0xffu);
+            if (len > 0) {
+                memcpy(payload + 4u, utf8, len);
+            }
+            (void)sm_event_push(SM_EVENT_OPEN_URL, 0, payload, 4u + ulen, true);
+        }
+    }
+}
+
+@end
+
+static SpacemanAppDelegate *g_app_delegate = nil;
+static id g_key_win_become_observer = nil;
+static id g_key_win_resign_observer = nil;
+static id g_key_win_close_observer = nil;
+
+static void sm_clear_own_key_window(NSNotification *note) {
+    id obj = note.object;
+    if (![obj isKindOfClass:[NSWindow class]]) {
+        return;
+    }
+    NSInteger num = ((NSWindow *)obj).windowNumber;
+    if (num <= 0 || num > (NSInteger)UINT32_MAX) {
+        return;
+    }
+    uint32_t expected = (uint32_t)num;
+    (void)atomic_compare_exchange_strong_explicit(
+        &g_own_key_window_id, &expected, 0u, memory_order_acq_rel, memory_order_relaxed
+    );
+}
+
+int32_t spaceman_mac_app_init(void) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (atomic_load_explicit(&g_app_ready, memory_order_acquire)) {
+        return SM_OK;
+    }
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        /* Set Accessory policy before `finishLaunching` so the Dock never flashes. */
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        g_app_delegate = [[SpacemanAppDelegate alloc] init];
+        [app setDelegate:g_app_delegate];
+        g_term_gate = SM_TERM_IDLE;
+        (void)sm_cached_main_bundle_id();
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        g_key_win_become_observer = [nc addObserverForName:NSWindowDidBecomeKeyNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification *note) {
+            id obj = note.object;
+            if (![obj isKindOfClass:[NSWindow class]]) {
+                return;
+            }
+            NSInteger num = ((NSWindow *)obj).windowNumber;
+            if (num > 0 && num <= (NSInteger)UINT32_MAX) {
+                atomic_store_explicit(&g_own_key_window_id, (uint32_t)num, memory_order_release);
+            }
+        }];
+        g_key_win_resign_observer = [nc addObserverForName:NSWindowDidResignKeyNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification *note) {
+            sm_clear_own_key_window(note);
+        }];
+        g_key_win_close_observer = [nc addObserverForName:NSWindowWillCloseNotification
+                                                   object:nil
+                                                    queue:nil
+                                               usingBlock:^(NSNotification *note) {
+            sm_clear_own_key_window(note);
+        }];
+        atomic_store_explicit(&g_app_ready, true, memory_order_release);
+        spaceman_mac_install_stop_signals();
+        [app finishLaunching];
+        /* Install after `finishLaunching` so we replace AppKit's default quit handler. */
+        [[NSAppleEventManager sharedAppleEventManager]
+            setEventHandler:g_app_delegate
+                andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
+              forEventClass:kCoreEventClass
+                 andEventID:kAEQuitApplication];
+    }
+    return SM_OK;
+}
+
+void spaceman_mac_app_set_dock_icon(uint8_t visible) {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    @autoreleasepool {
+        NSApplicationActivationPolicy policy = (visible != 0)
+            ? NSApplicationActivationPolicyRegular
+            : NSApplicationActivationPolicyAccessory;
+        [[NSApplication sharedApplication] setActivationPolicy:policy];
+    }
+}
+
+/* Returns true when `event` was a pure pump-timer wake. */
+static bool sm_dispatch_app_event(NSEvent *event) {
+    if (event.type == NSEventTypeApplicationDefined) {
+        if (event.subtype == (short)SM_TIMER_WAKE_EVENT_SUBTYPE) {
+            return true;
+        }
+        if (event.subtype == (short)SM_WAKE_EVENT_SUBTYPE) {
+            (void)atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
+            return false;
+        }
+    }
+    [NSApp sendEvent:event];
+    [NSApp updateWindows];
+    return false;
+}
+
+/* `CFRunLoopStop` does not exit `nextEventMatchingMask:untilDate:`, so coalescing via
+ * `g_pump_timer` must post a synthetic `NSEvent` (converted to a `CGEvent` and routed through
+ * HIToolbox). At 40 Hz with 5-12 ms awake tolerance that costs ~40% more CPU and more interrupt
+ * wakeups than passing `untilDate` directly; reserve `g_pump_timer` for coarse sleep/lock pacing
+ * (e.g. 100 ms tolerance at 250 ms). */
+#define SM_PUMP_TIMER_MIN_TOLERANCE_MS 50u
+
+static CFRunLoopTimerRef g_pump_timer = NULL;
+static bool g_pump_timer_fired = false;
+/* Matches `CFRunLoopTimerCreate`'s initial 0.0 tolerance; only used when `g_pump_timer` is armed. */
+static uint32_t g_pump_timer_tolerance_ms = 0u;
+
+static void sm_pump_timer_fired(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    if (sm_is_main_thread()) {
+        g_pump_timer_fired = true;
+        @autoreleasepool {
+            if (!sm_post_app_event((short)SM_TIMER_WAKE_EVENT_SUBTYPE)) {
+                CFRunLoopStop(CFRunLoopGetMain());
+            }
+        }
+        return;
+    }
+    sm_wake_main();
+}
+
+int32_t spaceman_mac_pump(uint32_t timeout_ms, uint32_t tolerance_ms) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (!atomic_load_explicit(&g_app_ready, memory_order_acquire)) {
+        return SM_ERR_UNAVAILABLE;
+    }
+    @autoreleasepool {
+        bool was_woken = atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
+        uint32_t sticky = atomic_load_explicit(&g_sticky_bits, memory_order_acquire);
+        bool immediate = was_woken
+            || timeout_ms == 0
+            || (sticky & SM_STICKY_URGENT_MASK) != 0;
+        bool armed_timer = false;
+        NSDate *until = nil;
+        if (immediate) {
+            until = [NSDate distantPast];
+        } else if (tolerance_ms >= SM_PUMP_TIMER_MIN_TOLERANCE_MS) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (g_pump_timer == NULL) {
+                g_pump_timer = CFRunLoopTimerCreate(
+                    kCFAllocatorDefault,
+                    now + SM_PUMP_TIMER_DISTANT,
+                    SM_PUMP_TIMER_DISTANT,
+                    0,
+                    0,
+                    sm_pump_timer_fired,
+                    NULL
+                );
+                if (g_pump_timer != NULL) {
+                    CFRunLoopAddTimer(CFRunLoopGetMain(), g_pump_timer, kCFRunLoopDefaultMode);
+                    g_pump_timer_tolerance_ms = 0u;
+                }
+            }
+            if (g_pump_timer != NULL) {
+                if (tolerance_ms != g_pump_timer_tolerance_ms) {
+                    CFRunLoopTimerSetTolerance(
+                        g_pump_timer, (CFTimeInterval)tolerance_ms / 1000.0
+                    );
+                    g_pump_timer_tolerance_ms = tolerance_ms;
+                }
+                g_pump_timer_fired = false;
+                CFRunLoopTimerSetNextFireDate(
+                    g_pump_timer, now + (CFTimeInterval)timeout_ms / 1000.0
+                );
+                armed_timer = true;
+                until = [NSDate distantFuture];
+            } else {
+                until = [NSDate dateWithTimeIntervalSinceNow:
+                    ((double)timeout_ms + (double)tolerance_ms) / 1000.0];
+            }
+        } else {
+            until = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)timeout_ms / 1000.0];
+        }
+        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                            untilDate:until
+                                               inMode:NSDefaultRunLoopMode
+                                              dequeue:YES];
+        if (armed_timer && !g_pump_timer_fired) {
+            CFRunLoopTimerSetNextFireDate(
+                g_pump_timer, CFAbsoluteTimeGetCurrent() + SM_PUMP_TIMER_DISTANT
+            );
+        }
+        if (event != nil) {
+            bool is_timer_wake = sm_dispatch_app_event(event);
+            if (!is_timer_wake) {
+                NSDate *past = [NSDate distantPast];
+                for (uint32_t drained = 1u; drained < SM_PUMP_MAX_EVENTS; drained++) {
+                    @autoreleasepool {
+                        NSEvent *next = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                           untilDate:past
+                                                              inMode:NSDefaultRunLoopMode
+                                                             dequeue:YES];
+                        if (next == nil) {
+                            break;
+                        }
+                        (void)sm_dispatch_app_event(next);
+                    }
+                }
+            }
+        }
+        /* The caller polls all event queues and ready flags immediately on return, so consume any
+         * wake that arrived during this pump (acq_rel synchronizes with `sm_wake_main`) instead of
+         * causing a redundant 0 ms pump on the next iteration. */
+        (void)atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
+    }
+    return SM_OK;
+}
+
+void spaceman_mac_terminate_allow_next(void) {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    g_term_gate = SM_TERM_ALLOWED;
+    @autoreleasepool {
+        sm_resume_quit_apple_events(true);
+    }
+}
+
+void spaceman_mac_terminate_reply(uint8_t should_terminate) {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    @autoreleasepool {
+        bool allow = (should_terminate != 0);
+        if (allow) {
+            g_term_gate = SM_TERM_ALLOWED;
+        } else if (g_term_gate == SM_TERM_PENDING) {
+            g_term_gate = SM_TERM_IDLE;
+        }
+        sm_resume_quit_apple_events(allow);
+    }
+}
+
+void spaceman_mac_terminate_cancel(void) {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    if (g_term_gate == SM_TERM_PENDING) {
+        g_term_gate = SM_TERM_IDLE;
+        @autoreleasepool {
+            sm_resume_quit_apple_events(false);
+        }
+    }
+}
+
+void spaceman_mac_force_exit(int32_t code) {
+    _exit((int)code);
+}
+
+uint8_t spaceman_mac_process_alive(uint32_t pid) {
+    if (pid == 0u || pid > (uint32_t)INT32_MAX) {
+        return 0u;
+    }
+    return kill((pid_t)pid, 0) == 0 ? 1u : 0u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bundle info, URL/file opening, Reduce Motion, and application launch      */
+/* ------------------------------------------------------------------------- */
+
+/* Resolve the enclosing .app bundle from the realpath of the running executable
+ * so symlinked binaries (for example a CLI symlinked onto PATH) still report
+ * their enclosing bundle's identifier, path, and Info.plist keys. */
+static NSBundle *sm_enclosing_bundle(void) {
+    char stack_buf[PATH_MAX];
+    uint32_t size = (uint32_t)sizeof(stack_buf);
+    char *raw = stack_buf;
+    char *heap_buf = NULL;
+    if (_NSGetExecutablePath(raw, &size) != 0) {
+        heap_buf = malloc((size_t)size);
+        if (heap_buf == NULL || _NSGetExecutablePath(heap_buf, &size) != 0) {
+            free(heap_buf);
+            return NSBundle.mainBundle;
+        }
+        raw = heap_buf;
+    }
+    char resolved[PATH_MAX];
+    char *ok = realpath(raw, resolved);
+    free(heap_buf);
+    if (ok != NULL) {
+        NSString *exe = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved
+                                                                                 length:strlen(resolved)];
+        NSString *macosDir = exe.stringByDeletingLastPathComponent;
+        NSString *contentsDir = macosDir.stringByDeletingLastPathComponent;
+        if ([macosDir.lastPathComponent isEqualToString:@"MacOS"]
+            && [contentsDir.lastPathComponent isEqualToString:@"Contents"]) {
+            NSString *appRoot = contentsDir.stringByDeletingLastPathComponent;
+            NSBundle *bundle = [NSBundle bundleWithPath:appRoot];
+            if (bundle != nil && bundle.bundleIdentifier.length > 0) {
+                return bundle;
+            }
+        }
+    }
+    return NSBundle.mainBundle;
+}
+
+int32_t spaceman_mac_bundle_id(uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    @autoreleasepool {
+        NSString *bid = sm_enclosing_bundle().bundleIdentifier;
+        const char *utf8 = bid.UTF8String;
+        if (utf8 == NULL || utf8[0] == '\0') {
+            return SM_ERR_NOT_FOUND;
+        }
+        return sm_pending_return_bytes(utf8, strlen(utf8), false, out, out_cap, out_len);
+    }
+}
+
+int32_t spaceman_mac_bundle_path(uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    @autoreleasepool {
+        NSBundle *bundle = sm_enclosing_bundle();
+        NSString *bid = bundle.bundleIdentifier;
+        if (bid == nil || bid.length == 0) {
+            return SM_ERR_NOT_FOUND;
+        }
+        const char *utf8 = bundle.bundlePath.UTF8String;
+        if (utf8 == NULL || utf8[0] == '\0') {
+            return SM_ERR_NOT_FOUND;
+        }
+        return sm_pending_return_bytes(utf8, strlen(utf8), false, out, out_cap, out_len);
+    }
+}
+
+int32_t spaceman_mac_bundle_info_string(
+    const uint8_t *key, uint64_t key_len,
+    uint8_t *out, uint64_t out_cap, uint64_t *out_len
+) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (key == NULL || key_len == 0 || memchr(key, '\0', (size_t)key_len) != NULL) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *nsKey = [[NSString alloc] initWithBytes:key
+                                                   length:(NSUInteger)key_len
+                                                 encoding:NSUTF8StringEncoding];
+        if (nsKey == nil || nsKey.length == 0) {
+            return SM_ERR_INVALID;
+        }
+        id val = sm_enclosing_bundle().infoDictionary[nsKey];
+        if (![val isKindOfClass:[NSString class]]) {
+            return SM_ERR_NOT_FOUND;
+        }
+        const char *utf8 = ((NSString *)val).UTF8String;
+        if (utf8 == NULL || utf8[0] == '\0') {
+            return SM_ERR_NOT_FOUND;
+        }
+        return sm_pending_return_bytes(utf8, strlen(utf8), false, out, out_cap, out_len);
+    }
+}
+
+uint8_t spaceman_mac_path_writable(const uint8_t *path, uint64_t path_len) {
+    if (!sm_is_main_thread()) {
+        return 0u;
+    }
+    if (path == NULL || path_len == 0 || path_len >= (uint64_t)PATH_MAX) {
+        return 0u;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        return 0u;
+    }
+    char buf[PATH_MAX];
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+    return access(buf, W_OK) == 0 ? 1u : 0u;
+}
+
+static uint32_t sm_clamp_os_version_part(NSInteger value) {
+    if (value <= 0) {
+        return 0u;
+    }
+    if ((uint64_t)value > (uint64_t)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)value;
+}
+
+void spaceman_mac_os_version(SmOsVersion *out) {
+    if (out == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
+        out->major = sm_clamp_os_version_part(version.majorVersion);
+        out->minor = sm_clamp_os_version_part(version.minorVersion);
+        out->patch = sm_clamp_os_version_part(version.patchVersion);
+    }
+}
+
+int32_t spaceman_mac_open_url(const uint8_t *url, uint64_t url_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (url == NULL || url_len == 0) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:url
+                                                 length:(NSUInteger)url_len
+                                               encoding:NSUTF8StringEncoding];
+        if (str == nil || str.length == 0) {
+            return SM_ERR_INVALID;
+        }
+        NSURL *parsed = [NSURL URLWithString:str];
+        if (parsed == nil) {
+            return SM_ERR_INVALID;
+        }
+        BOOL ok = [[NSWorkspace sharedWorkspace] openURL:parsed];
+        return ok ? SM_OK : SM_ERR_FAILED;
+    }
+}
+
+int32_t spaceman_mac_open_file(const uint8_t *path, uint64_t path_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (path == NULL || path_len == 0) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:path
+                                                 length:(NSUInteger)path_len
+                                               encoding:NSUTF8StringEncoding];
+        if (str == nil || str.length == 0) {
+            return SM_ERR_INVALID;
+        }
+        NSURL *file_url = [NSURL fileURLWithPath:str];
+        if (file_url == nil) {
+            return SM_ERR_INVALID;
+        }
+        BOOL ok = [[NSWorkspace sharedWorkspace] openURL:file_url];
+        return ok ? SM_OK : SM_ERR_FAILED;
+    }
+}
+
+int32_t spaceman_mac_reveal_file(const uint8_t *path, uint64_t path_len) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (path == NULL || path_len == 0) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:path
+                                                 length:(NSUInteger)path_len
+                                               encoding:NSUTF8StringEncoding];
+        if (str == nil) {
+            return SM_ERR_INVALID;
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:str]) {
+            NSURL *file_url = [NSURL fileURLWithPath:str];
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[file_url]];
+            return SM_OK;
+        }
+        NSString *parent = [str stringByDeletingLastPathComponent];
+        if (parent.length == 0 || ![fm fileExistsAtPath:parent]) {
+            return SM_ERR_NOT_FOUND;
+        }
+        NSURL *dir_url = [NSURL fileURLWithPath:parent isDirectory:YES];
+        BOOL ok = [[NSWorkspace sharedWorkspace] openURL:dir_url];
+        return ok ? SM_OK : SM_ERR_FAILED;
+    }
+}
+
+uint8_t spaceman_mac_reduce_motion(void) {
+    @autoreleasepool {
+        return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1u : 0u;
+    }
+}
+
+static bool sm_is_ascii_alnum(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* Matches oracle `config::validate_bundle_id`. */
+bool sm_valid_bundle_id(const uint8_t *bytes, uint64_t len) {
+    if (bytes == NULL || len == 0 || len > 255u) {
+        return false;
+    }
+    size_t core_len = (size_t)len;
+    if (bytes[core_len - 1u] == '/') {
+        core_len -= 1u;
+    }
+    if (core_len == 0 || !sm_is_ascii_alnum(bytes[0])) {
+        return false;
+    }
+    bool saw_dot = false;
+    size_t seg_len = 0;
+    for (size_t i = 0; i < core_len; i++) {
+        uint8_t c = bytes[i];
+        if (c == '.') {
+            if (seg_len == 0) {
+                return false;
+            }
+            saw_dot = true;
+            seg_len = 0;
+        } else if (sm_is_ascii_alnum(c) || c == '-' || c == '_') {
+            seg_len += 1u;
+        } else {
+            return false;
+        }
+    }
+    return saw_dot && seg_len > 0;
+}
+
+uint8_t spaceman_mac_launch_application(const uint8_t *bundle_id, uint64_t bundle_id_len) {
+    if (!sm_valid_bundle_id(bundle_id, bundle_id_len)) {
+        return 0u;
+    }
+    char bid[256];
+    memcpy(bid, bundle_id, (size_t)bundle_id_len);
+    bid[bundle_id_len] = '\0';
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return 0u;
+    }
+    int fa_rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (fa_rc == 0) {
+        fa_rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+    if (fa_rc == 0) {
+        fa_rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+    if (fa_rc != 0) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+        return 0u;
+    }
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+        return 0u;
+    }
+    sigset_t sigdef;
+    sigemptyset(&sigdef);
+    sigaddset(&sigdef, SIGINT);
+    sigaddset(&sigdef, SIGTERM);
+    sigaddset(&sigdef, SIGHUP);
+    sigaddset(&sigdef, SIGPIPE);
+    short flags = (short)(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT);
+    int attr_rc = posix_spawnattr_setsigdefault(&attr, &sigdef);
+    if (attr_rc == 0) {
+        attr_rc = posix_spawnattr_setflags(&attr, flags);
+    }
+    if (attr_rc != 0) {
+        (void)posix_spawnattr_destroy(&attr);
+        (void)posix_spawn_file_actions_destroy(&actions);
+        return 0u;
+    }
+
+    char arg0[] = "/usr/bin/open";
+    char arg1[] = "-b";
+    char *argv[] = { arg0, arg1, bid, NULL };
+    char **envp = *_NSGetEnviron();
+    pid_t child = 0;
+    int rc = posix_spawn(&child, "/usr/bin/open", &actions, &attr, argv, envp);
+    (void)posix_spawnattr_destroy(&attr);
+    (void)posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0 || child <= 0) {
+        return 0u;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int status = 0;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+    });
+    return 1u;
+}

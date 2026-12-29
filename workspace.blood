@@ -1,0 +1,16 @@
+/// Spaceman workspace (Blood rewrite of Spaceman on the `blood` branch).
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/spaceman",
+        "pkg/spaceman/config",
+        "pkg/spaceman/store",
+        "pkg/spaceman/runtime",
+        "pkg/spaceman/control",
+        "pkg/spaceman/macos",
+        "apps/spaceman-cli",
+        "apps/spaceman-agent",
+        "apps/spaceman-dev",
+        "vendor/release",
+    ]
+}

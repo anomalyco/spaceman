@@ -1,0 +1,839 @@
+/// Durable, local-only memory of where each application's windows lived.
+///
+/// Physical window identity (process, launch time, window number) does not
+/// survive an application relaunch or a reboot, so it cannot carry workspace
+/// ownership across one. This memory keys on the bundle identifier instead and
+/// records, per application, each managed window's workspace, tiling kind, last
+/// on-screen frame, tiled layout neighbors and split weights, and optional local
+/// `AXDocument` path and window title (stored strictly in mode-`0600`
+/// `window-memory.json`, never in logs, `spaceman doctor`, `std.Show` output,
+/// HUD output, fixtures, snapshots, or control responses).
+///
+/// A relaunched application's new windows claim those placements in order:
+/// 1. Exact `AXDocument` match
+/// 2. Exact normalized title match (case-insensitive trimmed equality)
+/// 3. Fuzzy title similarity match (unread counters stripped, shared tokens or
+///    project/site segments)
+/// 4. Exact frame match (within `MEMORY_FRAME_MATCH_TOLERANCE`)
+/// 5. Size-only match (within `MEMORY_FRAME_MATCH_TOLERANCE`)
+/// 6. Window creation order
+///
+/// The memory is advisory. It never proves a window exists, never moves a
+/// window on its own, and an invalid file is ignored rather than blocking
+/// recovery.
+namespace spaceman
+
+/// One remembered placement for an application's window.
+///
+/// Privacy invariant: `std.Show` intentionally omits `document` and `title`.
+/// Only the `WindowMemory` JSON codec reads and writes them (for mode-`0600`
+/// `window-memory.json`).
+@derive(Eq)
+pub struct RememberedWindow {
+    pub workspace: WorkspaceId
+    pub frame: Rect
+    pub floating: bool = false
+    pub tile: Option<RememberedTile> = .None
+    pub document: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+impl std.Show for RememberedWindow {
+    fn show(window: RememberedWindow, mut out: str) {
+        out.push("RememberedWindow { workspace: ")
+        std.Show.show(window.workspace, mut out)
+        out.push(", frame: ")
+        std.Show.show(window.frame, mut out)
+        out.push(", floating: ")
+        std.Show.show(window.floating, mut out)
+        out.push(", tile: ")
+        std.Show.show(window.tile, mut out)
+        out.push(" }")
+    }
+}
+
+/// Whether two remembered placements occupy the same workspace, frame,
+/// floating state, and layout tile placement, ignoring document and title
+/// enrichment.
+pub fn RememberedWindow.same_placement(window: RememberedWindow, other: RememberedWindow) -> bool {
+    window.workspace == other.workspace
+        && window.frame == other.frame
+        && window.floating == other.floating
+        && window.tile == other.tile
+}
+
+/// Whether two remembered placements represent the same settled state for
+/// dirty-checking: placement, document, and counter-stripped normalized title
+/// all agree.
+pub fn RememberedWindow.same_identity(window: RememberedWindow, other: RememberedWindow) -> bool {
+    window.same_placement(other)
+        && window.document == other.document
+        && normalized_identity_title(window.title) == normalized_identity_title(other.title)
+}
+
+/// Borrowed equivalent of `same_identity` so steady-state cycles can verify
+/// unchanged windows before constructing a `RememberedWindow`.
+pub fn RememberedWindow.matches_borrowed(
+    window: RememberedWindow,
+    workspace: WorkspaceId,
+    frame: Rect,
+    floating: bool,
+    tile: Option<RememberedTile>,
+    document: Option<str>,
+    title: Option<str>,
+) -> bool {
+    window.workspace == workspace
+        && window.frame == frame
+        && window.floating == floating
+        && window.tile == tile
+        && window.document == document
+        && normalized_identity_title(window.title) == normalized_identity_title(title)
+}
+
+priv fn RememberedWindow.normalize(mut window: RememberedWindow) {
+    let drop_tile = window.floating || match window.tile {
+        .Some(tile) => (try tile.validate("normalized")).is_err()
+        .None => false
+    }
+    if drop_tile {
+        window.tile = .None
+    }
+    let next_document: Option<str> = match window.document {
+        .Some(document) => normalize_document(document)
+        .None => .None
+    }
+    let next_title: Option<str> = match window.title {
+        .Some(title) => normalize_title(title)
+        .None => .None
+    }
+    window.document = move next_document
+    window.title = move next_title
+}
+
+pub fn RememberedWindow.write_json(window: RememberedWindow, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("workspace")
+        window.workspace.write_json(mut w)
+        w.key("frame")
+        window.frame.write_json(mut w)
+        if window.floating {
+            w.field_bool("floating", true)
+        }
+        if window.tile is .Some(tile) {
+            w.key("tile")
+            tile.write_json(mut w)
+        }
+        if window.document is .Some(document) {
+            w.field_str("document", document)
+        }
+        if window.title is .Some(title) {
+            w.field_str("title", title)
+        }
+    }
+}
+
+pub fn RememberedWindow.from_json_cursor(cursor: std.json.Cursor) -> RememberedWindow fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let workspace = WorkspaceId.from_json_cursor(read_field(cursor, "workspace")?)?
+    let frame = Rect.from_json_cursor(read_field(cursor, "frame")?)?
+    let floating = match find_field(cursor, "floating")? {
+        .Some(field) => read_bool(field)?
+        .None => false
+    }
+    let tile: Option<RememberedTile> = match find_field(cursor, "tile")? {
+        .Some(field) => {
+            if read_kind(field)? is .Null {
+                .None
+            } else {
+                .Some(RememberedTile.from_json_cursor(field)?)
+            }
+        }
+        .None => .None
+    }
+    let document = read_optional_str(cursor, "document")?
+    let title = read_optional_str(cursor, "title")?
+    RememberedWindow {
+        workspace
+        frame
+        floating
+        tile: move tile
+        document: move document
+        title: move title
+    }
+}
+
+/// Trims and bounds an observed `AXDocument` value to `MEMORY_MAX_DOCUMENT_LEN`
+/// Unicode scalar values, returning `.None` when empty.
+pub fn normalize_document(raw: str) -> Option<str> {
+    normalize_bounded(raw, MEMORY_MAX_DOCUMENT_LEN)
+}
+
+/// Trims and bounds an observed window title to `MEMORY_MAX_TITLE_LEN`
+/// Unicode scalar values, returning `.None` when empty.
+pub fn normalize_title(raw: str) -> Option<str> {
+    normalize_bounded(raw, MEMORY_MAX_TITLE_LEN)
+}
+
+priv fn normalize_bounded(raw: str, max_chars: u64) -> Option<str> {
+    let trimmed = trimmed_unicode(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < trimmed.len() && count < max_chars {
+        let decoded = std.text.decode_char(trimmed, at)
+        at += decoded.len
+        count += 1
+    }
+    let bounded = if at < trimmed.len() {
+        let prefix: view str = trimmed[0..at]
+        trimmed_unicode(prefix.to_owned())
+    } else {
+        move trimmed
+    }
+    if bounded.is_empty() { .None } else { .Some(move bounded) }
+}
+
+/// Trims, bounds to `MEMORY_MAX_TITLE_LEN` Unicode scalars, and lowercases an
+/// optional window title for exact Tier 2 matching, returning `.None` when
+/// absent or blank.
+pub fn normalized_exact_title(raw: Option<str>) -> Option<str> {
+    if raw is .Some(text) {
+        if normalize_title(text) is .Some(bounded) {
+            .Some(lowercased_unicode(bounded))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Whether two slices of remembered windows share the same placements
+/// (workspace, frame, floating state, and tile placement), ignoring document
+/// and title churn.
+pub fn same_placement_list(left: [RememberedWindow], right: [RememberedWindow]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if !left[i].same_placement(right[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether two slices of remembered windows are unchanged under
+/// `RememberedWindow.same_identity`.
+pub fn same_window_list(left: [RememberedWindow], right: [RememberedWindow]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if !left[i].same_identity(right[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Remembered window placements for one application bundle identifier.
+@derive(Eq, Show)
+pub struct RememberedApp {
+    /// Unix seconds when these placements last changed; drives eviction.
+    pub updated_at: u64 = 0
+    /// Ordered by window creation (window-server ID) when recorded.
+    pub windows: Vec<RememberedWindow> = []
+}
+
+impl std.Default for RememberedApp {
+    fn default() -> RememberedApp { RememberedApp {} }
+}
+
+pub fn RememberedApp.write_json(app: RememberedApp, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("updated_at", app.updated_at)
+        w.field_array("windows") { w =>
+            for window in app.windows {
+                window.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn RememberedApp.from_json_cursor(cursor: std.json.Cursor) -> RememberedApp fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let updated_at = read_u64(read_field(cursor, "updated_at")?)?
+    let list = read_field(cursor, "windows")?
+    expect_array(list)?
+    let iter = list
+    let windows: Vec<RememberedWindow> = []
+    while step_elem(mut iter)? is .Some(item) {
+        windows.push(RememberedWindow.from_json_cursor(item)?)
+    }
+    RememberedApp { updated_at, windows: move windows }
+}
+
+/// Durable, bounded map of bundle identifiers to their last remembered windows.
+@derive(Eq, Show)
+pub struct WindowMemory {
+    priv apps: std.BTreeMap<str, RememberedApp>
+    /// Bundles whose new instances always recall their placements.
+    priv returning: std.BTreeSet<str>
+}
+
+pub fn WindowMemory.default() -> WindowMemory {
+    WindowMemory {
+        apps: std.BTreeMap.new()
+        returning: std.BTreeSet.new()
+    }
+}
+
+impl std.Default for WindowMemory {
+    fn default() -> WindowMemory { WindowMemory.default() }
+}
+
+priv fn WindowMemory.validate_app(bundle_id: str, app: RememberedApp) fails { WindowMemory.Error } {
+    if bundle_id.is_empty() || bundle_id.len() > MEMORY_MAX_BUNDLE_ID_LEN {
+        fail WindowMemory.Error {
+            message: "window memory has an invalid bundle identifier"
+        }
+    }
+    if app.windows.is_empty() || app.windows.len() > MEMORY_MAX_WINDOWS_PER_APP {
+        fail WindowMemory.Error {
+            message: "window memory for $bundle_id must hold 1 through $MEMORY_MAX_WINDOWS_PER_APP windows"
+        }
+    }
+    for window in app.windows {
+        if window.floating && window.tile.is_some() {
+            fail WindowMemory.Error {
+                message: "window memory for $bundle_id has tile metadata on a floating window"
+            }
+        }
+        if window.tile is .Some(tile) {
+            tile.validate(bundle_id)?
+        }
+        if window.document is .Some(document) {
+            if trimmed_unicode(document).is_empty()
+                || std.text.char_count(document) > MEMORY_MAX_DOCUMENT_LEN
+            {
+                fail WindowMemory.Error {
+                    message: "window memory for $bundle_id has an invalid document entry"
+                }
+            }
+        }
+        if window.title is .Some(title) {
+            if trimmed_unicode(title).is_empty()
+                || std.text.char_count(title) > MEMORY_MAX_TITLE_LEN
+            {
+                fail WindowMemory.Error {
+                    message: "window memory for $bundle_id has an invalid title entry"
+                }
+            }
+        }
+    }
+}
+
+pub fn WindowMemory.validate(memory: WindowMemory) fails { WindowMemory.Error } {
+    if memory.apps.len() > MEMORY_MAX_APPS {
+        fail WindowMemory.Error {
+            message: "window memory holds more than $MEMORY_MAX_APPS applications"
+        }
+    }
+    let first_error: Option<WindowMemory.Error> = .None
+    memory.apps.for_each { bundle_id, app =>
+        if first_error.is_none() {
+            first_error = (try WindowMemory.validate_app(bundle_id, app)).err()
+        }
+    }
+    if move first_error is .Some(err) {
+        fail err
+    }
+    if memory.returning.len() > MEMORY_MAX_APPS {
+        fail WindowMemory.Error {
+            message: "window memory marks more than $MEMORY_MAX_APPS applications as returning"
+        }
+    }
+    let invalid_returning = false
+    memory.returning.for_each { bundle_id =>
+        if bundle_id.is_empty() || bundle_id.len() > MEMORY_MAX_BUNDLE_ID_LEN {
+            invalid_returning = true
+        }
+    }
+    if invalid_returning {
+        fail WindowMemory.Error {
+            message: "window memory has an invalid returning bundle identifier"
+        }
+    }
+}
+
+/// Whether every new instance of `bundle_id` recalls its placements.
+pub fn WindowMemory.returns(memory: WindowMemory, bundle_id: str) -> bool {
+    memory.returning.contains(bundle_id)
+}
+
+priv fn WindowMemory.stale_returning(memory: WindowMemory) -> Option<str> {
+    let missing: Option<str> = .None
+    let oldest: Option<str> = .None
+    let oldest_at: u64 = 0
+    memory.returning.for_each { candidate =>
+        if missing.is_none() {
+            match memory.apps.get_view(candidate) {
+                .None => missing = .Some(candidate.clone())
+                .Some(app) => {
+                    if oldest.is_none() || app.updated_at < oldest_at {
+                        oldest = .Some(candidate.clone())
+                        oldest_at = app.updated_at
+                    }
+                }
+            }
+        }
+    }
+    match move missing {
+        .Some(found) => .Some(move found)
+        .None => move oldest
+    }
+}
+
+/// Marks `bundle_id` as returning. Returns whether the memory changed.
+pub fn WindowMemory.mark_returning(mut memory: WindowMemory, bundle_id: str) -> bool {
+    if bundle_id.is_empty()
+        || bundle_id.len() > MEMORY_MAX_BUNDLE_ID_LEN
+        || memory.returning.contains(bundle_id)
+    {
+        return false
+    }
+    if memory.returning.len() >= MEMORY_MAX_APPS {
+        let .Some(stale) = memory.stale_returning() else { return false }
+        let _ = memory.returning.remove(stale)
+    }
+    memory.returning.insert(bundle_id.clone())
+}
+
+/// Borrows the remembered entry for `bundle_id`, if present.
+pub fn WindowMemory.get(memory: WindowMemory, bundle_id: str) -> Option<view RememberedApp> {
+    memory.apps.get_view(bundle_id)
+}
+
+
+pub fn WindowMemory.len(memory: WindowMemory) -> u64 {
+    memory.apps.len()
+}
+
+pub fn WindowMemory.is_empty(memory: WindowMemory) -> bool {
+    memory.apps.is_empty()
+}
+
+priv fn WindowMemory.oldest_app_except(memory: WindowMemory, keep: str) -> Option<str> {
+    let oldest: Option<str> = .None
+    let oldest_at: u64 = 0
+    memory.apps.for_each { candidate, app =>
+        if candidate != keep {
+            if oldest.is_none() || app.updated_at < oldest_at {
+                oldest = .Some(candidate.clone())
+                oldest_at = app.updated_at
+            }
+        }
+    }
+    oldest
+}
+
+/// Replaces an application's remembered placements. Returns whether the memory
+/// changed. Empty placements are ignored: an application with no managed
+/// windows keeps its previous memory for its next launch.
+pub fn WindowMemory.record(
+    mut memory: WindowMemory,
+    bundle_id: str,
+    move windows: Vec<RememberedWindow>,
+    now_secs: u64,
+) -> bool {
+    if bundle_id.is_empty() || bundle_id.len() > MEMORY_MAX_BUNDLE_ID_LEN || windows.is_empty() {
+        return false
+    }
+    windows.truncate(MEMORY_MAX_WINDOWS_PER_APP)
+    for window in mut windows {
+        window.normalize()
+    }
+    if memory.apps.get_view(bundle_id) is .Some(existing) {
+        if same_window_list(existing.windows, windows) {
+            return false
+        }
+    }
+    memory.apps.insert(
+        bundle_id.clone(),
+        RememberedApp {
+            updated_at: now_secs
+            windows: move windows
+        },
+    )
+    while memory.apps.len() > MEMORY_MAX_APPS {
+        let .Some(oldest) = memory.oldest_app_except(bundle_id) else { break }
+        let _ = memory.apps.remove(oldest)
+        let _ = memory.returning.remove(oldest)
+    }
+    true
+}
+
+pub fn WindowMemory.write_json(memory: WindowMemory, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_object("apps") { w =>
+            memory.apps.for_each { bundle_id, app =>
+                w.key(bundle_id)
+                app.write_json(mut w)
+            }
+        }
+        if !memory.returning.is_empty() {
+            w.field_array("returning") { w =>
+                memory.returning.for_each { bundle_id =>
+                    w.str(bundle_id)
+                }
+            }
+        }
+    }
+}
+
+pub fn WindowMemory.to_json_str(memory: WindowMemory) -> str {
+    let w = std.json.Writer.new()
+    memory.write_json(mut w)
+    w.finish()
+}
+
+pub fn WindowMemory.to_json_pretty(memory: WindowMemory) -> str fails { JsonError } {
+    format_json_pretty(memory.to_json_str())?
+}
+
+pub fn WindowMemory.from_json_cursor(cursor: std.json.Cursor) -> WindowMemory fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let apps = std.BTreeMap.new<str, RememberedApp>()
+    if find_field(cursor, "apps")? is .Some(apps_cursor) {
+        check_no_duplicate_keys(apps_cursor)?
+        let iter = apps_cursor
+        while step_field(mut iter)? is .Some(field) {
+            let bundle_id = try { field.key_str()? } catch { bad => fail json_bad(bad) }
+            let app = RememberedApp.from_json_cursor(field.value)?
+            apps.insert(move bundle_id, move app)
+        }
+    }
+    let returning = std.BTreeSet.new<str>()
+    if find_field(cursor, "returning")? is .Some(ret_cursor) {
+        expect_array(ret_cursor)?
+        let iter = ret_cursor
+        while step_elem(mut iter)? is .Some(item) {
+            let _ = returning.insert(read_str(item)?)
+        }
+    }
+    WindowMemory { apps: move apps, returning: move returning }
+}
+
+pub fn WindowMemory.from_json_str(text: str) -> WindowMemory fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    WindowMemory.from_json_cursor(root)?
+}
+
+/// An observed window competing to claim a remembered placement.
+///
+/// Privacy invariant: `std.Show` intentionally omits `document` and `title`.
+@derive(Eq)
+pub struct WindowCandidate<K> {
+    pub id: K
+    pub frame: Rect
+    pub document: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+impl<K: std.Show> std.Show for WindowCandidate<K> {
+    fn show(candidate: WindowCandidate<K>, mut out: str) {
+        out.push("WindowCandidate { id: ")
+        std.Show.show(candidate.id, mut out)
+        out.push(", frame: ")
+        std.Show.show(candidate.frame, mut out)
+        out.push(" }")
+    }
+}
+
+/// Assigns remembered placements to newly observed windows.
+///
+/// `windows` carry keys ordered by creation alongside each window's frame and
+/// optional `AXDocument` and title. Each remembered placement is claimed at
+/// most once, tier by tier:
+/// 1. Exact `AXDocument` match
+/// 2. Exact normalized title match (case-insensitive trimmed equality)
+/// 3. Fuzzy title similarity match (highest-scoring pair first)
+/// 4. Exact frame match within `MEMORY_FRAME_MATCH_TOLERANCE`
+/// 5. Size-only match within `MEMORY_FRAME_MATCH_TOLERANCE`
+/// 6. Creation order fallback
+///
+/// Returns `(window, index into remembered)` pairs sorted by `id`; windows
+/// beyond the remembered count receive nothing.
+pub fn WindowMemory.assign<K: std.Ord + std.Clone>(
+    remembered: [RememberedWindow],
+    windows: [WindowCandidate<K>],
+) -> Vec<(K, u64)> {
+    WindowMemory.assign_with(remembered, windows) { _, _ => true }
+}
+
+/// Like `WindowMemory.assign`, restricting each candidate to remembered
+/// placements that `allows` accepts (for example, keeping a `route` rule's
+/// chosen workspace while claiming a remembered placement on that same
+/// workspace).
+pub fn WindowMemory.assign_with<K: std.Ord + std.Clone>(
+    remembered: [RememberedWindow],
+    windows: [WindowCandidate<K>],
+    allows: (WindowCandidate<K>, RememberedWindow) -> bool,
+) -> Vec<(K, u64)> {
+    if remembered.is_empty() || windows.is_empty() {
+        return []
+    }
+    let pending = std.slice.to_vec(windows)
+    pending.sort_by { left, right => std.Ord.cmp(left.id, right.id) }
+    let rem_len = remembered.len()
+    let cand_claimed = Vec.filled<bool>(pending.len(), false)
+    let rem_claimed = Vec.filled<bool>(rem_len, false)
+    let assignments: Vec<(K, u64)> = []
+
+    let allowed = Vec.with_capacity<bool>(pending.len() * rem_len)
+    for cand in pending {
+        for entry in remembered {
+            allowed.push(allows(cand, entry))
+        }
+    }
+
+    let rem_docs = Vec.with_capacity<Option<str>>(rem_len)
+    let rem_exact_titles = Vec.with_capacity<Option<str>>(rem_len)
+    for entry in remembered {
+        let doc: Option<str> = match entry.document {
+            .Some(raw) => normalize_document(raw)
+            .None => .None
+        }
+        rem_docs.push(move doc)
+        rem_exact_titles.push(normalized_exact_title(entry.title))
+    }
+
+    // Tier 1: exact AXDocument match.
+    let cand_docs = Vec.with_capacity<Option<str>>(pending.len())
+    for cand in pending {
+        let doc: Option<str> = match cand.document {
+            .Some(raw) => normalize_document(raw)
+            .None => .None
+        }
+        cand_docs.push(move doc)
+    }
+    claim_best_pairs(
+        pending,
+        remembered,
+        allowed,
+        mut cand_claimed,
+        mut rem_claimed,
+        mut assignments,
+        { cand_idx, _, rem_idx, _ =>
+            if cand_docs[cand_idx] is .Some(cand_doc) {
+                if rem_docs[rem_idx] is .Some(rem_doc) && cand_doc == rem_doc {
+                    .Some(1)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    )
+
+    // Tier 2: exact normalized title match (case-insensitive trimmed equality).
+    let cand_exact_titles = Vec.with_capacity<Option<str>>(pending.len())
+    for idx in 0..pending.len() {
+        let title: Option<str> = if !cand_claimed[idx] {
+            normalized_exact_title(pending[idx].title)
+        } else {
+            .None
+        }
+        cand_exact_titles.push(move title)
+    }
+    claim_best_pairs(
+        pending,
+        remembered,
+        allowed,
+        mut cand_claimed,
+        mut rem_claimed,
+        mut assignments,
+        { cand_idx, _, rem_idx, _ =>
+            if cand_exact_titles[cand_idx] is .Some(cand_title) {
+                if rem_exact_titles[rem_idx] is .Some(rem_title) && cand_title == rem_title {
+                    .Some(1)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    )
+
+    // Tier 3: fuzzy title similarity match.
+    let has_pending = cand_claimed.any { is_claimed => !is_claimed }
+    let has_unclaimed = rem_claimed.any { is_claimed => !is_claimed }
+    if has_pending && has_unclaimed {
+        let cand_segs = Vec.with_capacity<Option<Vec<str>>>(pending.len())
+        for idx in 0..pending.len() {
+            let segs: Option<Vec<str>> = if !cand_claimed[idx] {
+                match pending[idx].title {
+                    .Some(raw) => clean_title_segments(raw)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            cand_segs.push(move segs)
+        }
+        let rem_segs = Vec.with_capacity<Option<Vec<str>>>(rem_len)
+        for idx in 0..rem_len {
+            let segs: Option<Vec<str>> = if !rem_claimed[idx] {
+                match remembered[idx].title {
+                    .Some(raw) => clean_title_segments(raw)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            rem_segs.push(move segs)
+        }
+        strip_common_chrome_segments(mut cand_segs, mut rem_segs)
+        claim_best_pairs(
+            pending,
+            remembered,
+            allowed,
+            mut cand_claimed,
+            mut rem_claimed,
+            mut assignments,
+            { cand_idx, _, rem_idx, _ =>
+                if cand_segs[cand_idx] is .Some(left) {
+                    if rem_segs[rem_idx] is .Some(right) {
+                        fuzzy_segments_score(left, right)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            },
+        )
+    }
+
+    // Tier 4: exact frame match (within MEMORY_FRAME_MATCH_TOLERANCE).
+    claim_best_pairs(
+        pending,
+        remembered,
+        allowed,
+        mut cand_claimed,
+        mut rem_claimed,
+        mut assignments,
+        { _, cand, _, entry =>
+            if entry.frame.approximately_equals(cand.frame, MEMORY_FRAME_MATCH_TOLERANCE) {
+                .Some(1)
+            } else {
+                .None
+            }
+        },
+    )
+
+    // Tier 5: size-only match (within MEMORY_FRAME_MATCH_TOLERANCE).
+    claim_best_pairs(
+        pending,
+        remembered,
+        allowed,
+        mut cand_claimed,
+        mut rem_claimed,
+        mut assignments,
+        { _, cand, _, entry =>
+            if entry.frame.size_approximately_equals(cand.frame, MEMORY_FRAME_MATCH_TOLERANCE) {
+                .Some(1)
+            } else {
+                .None
+            }
+        },
+    )
+
+    // Tier 6: creation order fallback.
+    for cand_idx in 0..pending.len() {
+        if cand_claimed[cand_idx] { continue }
+        let found: Option<u64> = for rem_idx in 0..rem_len {
+            if !rem_claimed[rem_idx] && allowed[cand_idx * rem_len + rem_idx] {
+                break .Some(rem_idx)
+            }
+        } else {
+            .None
+        }
+        if found is .Some(index) {
+            cand_claimed[cand_idx] = true
+            rem_claimed[index] = true
+            assignments.push((pending[cand_idx].id.clone(), index))
+        }
+    }
+
+    assignments.sort_by { left, right =>
+        let (left_id, _) = left
+        let (right_id, _) = right
+        std.Ord.cmp(left_id, right_id)
+    }
+    assignments
+}
+
+@derive(Copy, Eq)
+priv struct ScoredMemoryPair {
+    priv score: u32
+    priv distance: u64
+    priv cand_idx: u64
+    priv rem_idx: u64
+}
+
+priv fn claim_best_pairs<K: std.Clone>(
+    pending: [WindowCandidate<K>],
+    remembered: [RememberedWindow],
+    allowed: [bool],
+    mut cand_claimed: Vec<bool>,
+    mut rem_claimed: Vec<bool>,
+    mut assignments: Vec<(K, u64)>,
+    score_pair: (u64, WindowCandidate<K>, u64, RememberedWindow) -> Option<u32>,
+) {
+    let rem_len = remembered.len()
+    let pairs: Vec<ScoredMemoryPair> = []
+    for cand_idx in 0..pending.len() {
+        if cand_claimed[cand_idx] { continue }
+        for rem_idx in 0..rem_len {
+            if rem_claimed[rem_idx] || !allowed[cand_idx * rem_len + rem_idx] {
+                continue
+            }
+            if score_pair(cand_idx, pending[cand_idx], rem_idx, remembered[rem_idx]) is .Some(score) {
+                pairs.push(ScoredMemoryPair {
+                    score
+                    distance: memory_frame_distance(remembered[rem_idx].frame, pending[cand_idx].frame)
+                    cand_idx
+                    rem_idx
+                })
+            }
+        }
+    }
+    pairs.sort_by { a, b =>
+        std.Ord.cmp(b.score, a.score)
+            .then(std.Ord.cmp(a.distance, b.distance))
+            .then(std.Ord.cmp(a.cand_idx, b.cand_idx))
+            .then(std.Ord.cmp(a.rem_idx, b.rem_idx))
+    }
+    for pair in pairs {
+        if cand_claimed[pair.cand_idx] || rem_claimed[pair.rem_idx] {
+            continue
+        }
+        cand_claimed[pair.cand_idx] = true
+        rem_claimed[pair.rem_idx] = true
+        assignments.push((pending[pair.cand_idx].id.clone(), pair.rem_idx))
+    }
+}
+
+priv fn memory_frame_distance(left: Rect, right: Rect) -> u64 {
+    abs_diff_i32(left.x, right.x).to_u64()
+        + abs_diff_i32(left.y, right.y).to_u64()
+        + abs_diff_i32(left.width, right.width).to_u64()
+        + abs_diff_i32(left.height, right.height).to_u64()
+}

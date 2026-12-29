@@ -1,0 +1,440 @@
+/// Shared Unicode text, Rust-compatible `char`/`str` debug formatting, and exact integer parsing helpers.
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// Trims leading and trailing Unicode `White_Space` scalars, matching Rust `str::trim`.
+pub fn trimmed_unicode(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let decoded = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(decoded.c) {
+            break
+        }
+        start += decoded.len
+    }
+    let end: u64 = text.len()
+    while end > start {
+        let prev = std.text.char_start_before(text, end)
+        let decoded = std.text.decode_char(text, prev)
+        if !std.text.is_whitespace(decoded.c) {
+            break
+        }
+        end = prev
+    }
+    let trimmed: view str = text[start..end]
+    trimmed.to_owned()
+}
+
+/// Trims trailing Unicode `White_Space` scalars, matching Rust `str::trim_end`.
+pub fn trimmed_unicode_end(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0 {
+        let prev = std.text.char_start_before(text, end)
+        let decoded = std.text.decode_char(text, prev)
+        if !std.text.is_whitespace(decoded.c) {
+            break
+        }
+        end = prev
+    }
+    let trimmed: view str = text[0..end]
+    trimmed.to_owned()
+}
+
+/// Splits `text` on runs of Unicode `White_Space` scalars, matching Rust `str::split_whitespace`.
+pub fn split_unicode_whitespace(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if std.text.is_whitespace(decoded.c) {
+            at += decoded.len
+            continue
+        }
+        let start = at
+        at += decoded.len
+        while at < text.len() {
+            let next_decoded = std.text.decode_char(text, at)
+            if std.text.is_whitespace(next_decoded.c) {
+                break
+            }
+            at += next_decoded.len
+        }
+        let token: view str = text[start..at]
+        parts.push(token.to_owned())
+    }
+    parts
+}
+
+/// UCD 16.0.0 `Case_Ignorable` (452 ranges, 2749 scalars), encoded as 5-bit base-64 delta-varints
+/// of strictly sorted inclusive `(low, high)` ranges (matching `anomalyco/blood`'s
+/// `pkg/regex/ucd/unicode16_props.blood`).
+priv const UNICODE_CASE_IGNORABLE_RANGES: str = "h1060B0d1010h2040104021xF/541409110X76p6050r1m110111110m10B5AA10d10AKG0f371913b1010UQX2AW1A4020ONl12m107158j1z1x1010474036A1D0F0W104380K1Q021z1041412230U130B1z10441140K1M510W1020138071B1U0Z10C0s1030x1012521371B1T0W10206051K1S1z114380K1T0i207210W2026B8c30289016j21R01010x1D14115A1d190g33151121P142G3D02160F0+20aJ2sT2T1U1U1a2116802A3050n14t10b21c10w32419062X6120W10161010276920h108Ur13q10141050i18C1a132112y10113012W1721a25s221C16406031s1+1D0c1e3ZD012B2D2D2D1C481A02024r141910D0GCt1a1lY21r32Z30F0a3Vp10vE0e133450Z25Z22wyR0ch15o80c331910S3q21Eb1o20N2h3231803040P150x41QHD0g17PAo12q102321H0L1c252121C080d10B0t1012215110R0E15110e3492z302040qzJ0t4GZHF30CFc1020j507060B0d1010p10n11d20L2bG0c70v44fa151j118gI21153i1240f51ZH3g10Q410X91p23g2Ar13X30w1Ej1021A2r13212040A0s12e1417+10C1u18A320/2220116020Z4037L1z1130f1634g25D01010E1v272210N0u25104111o736111R1v272011k30102510f30102314d8811a811040q432140a19i1523809522o1C11wC61510s2L261111W3530111610i213010XA1B1u145010N0vg5G6EigBB32ao24X1693YF2i11cF0/1Ga2111laG31611+e3113Ys4n12MaH29F26U3u42XZ1w14r180E0M41Eqk161G2611145Z1b10a5DqB0Z13XF4+71aN6n37pv24badO0U/2a4p7"
+
+/// UCD 16.0.0 `Cased` (159 ranges, 4578 scalars), encoded in the same 5-bit base-64 delta-varint
+/// format as `UNICODE_CASE_IGNORABLE_RANGES`.
+priv const UNICODE_CASED_RANGES: str = "b2P6Pp10A0405M1U1c6134p61d171U4a30k132123106012101J1s21k48f51f19i1xy2f110502k113aLv225ce2A5k122a2/5a2v8252f125271010101U2u11610321633254C5216u30D0GCf3040291034601010131540235440HV31rPt1wy1e76331Cf11050siUn1ITe4f3331Z1211017L412vPk11D6p2aWJ6C4ja1P6Pff1p2a3d14d1u3A1E16111A1E1611dE0221j118fg1s1Ds1Z2LALWy2/1alL/1amPu21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O17uz191J65f8Z1se2d2m/1P6P6P"
+
+/// Decodes one 5-bit base-64 varint byte into `(value << 1) | continuation`.
+priv fn unicode_varint_digit(byte: u8) -> u64 {
+    if byte >= '0' && byte <= '9' {
+        (byte.to_u64() - 48) << 1
+    } else if byte >= 'A' && byte <= 86u8 {
+        (byte.to_u64() - 55) << 1
+    } else if byte >= 'a' && byte <= 'z' {
+        ((byte.to_u64() - 97) << 1) | 1
+    } else if byte >= 87u8 && byte <= 'Z' {
+        ((byte.to_u64() - 61) << 1) | 1
+    } else if byte == '+' {
+        (30 << 1) | 1
+    } else {
+        (31 << 1) | 1
+    }
+}
+
+priv fn unicode_read_varint(table: str, mut at: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let raw = unicode_varint_digit(table.byte(at))
+        at += 1
+        value = value | ((raw >> 1) << shift)
+        if (raw & 1) == 0 {
+            break value
+        }
+        shift += 5
+    }
+}
+
+priv fn unicode_ranges_contain(table: str, scalar: u32) -> bool {
+    let target = scalar.to_u64()
+    let at: u64 = 0
+    let previous: u64 = 0
+    while at < table.len() {
+        let gap = unicode_read_varint(table, mut at)
+        let span = unicode_read_varint(table, mut at)
+        let low = previous + gap
+        if target < low {
+            return false
+        }
+        let high = low + span
+        if target <= high {
+            return true
+        }
+        previous = high + 1
+    }
+    false
+}
+
+priv fn is_cased_scalar(character: std.text.Char) -> bool {
+    let code: u32 = character
+    if code < 0x80 {
+        return (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A)
+    }
+    std.text.lower_char(character) != character
+        || std.text.upper_char(character) != character
+        || unicode_ranges_contain(UNICODE_CASED_RANGES, code)
+}
+
+priv fn is_case_ignorable(character: std.text.Char) -> bool {
+    let code: u32 = character
+    unicode_ranges_contain(UNICODE_CASE_IGNORABLE_RANGES, code)
+}
+
+priv fn is_final_sigma(text: str, start: u64, after: u64) -> bool {
+    let preceded_by_cased = false
+    let back = start
+    while back > 0 {
+        let prev = std.text.char_start_before(text, back)
+        let decoded = std.text.decode_char(text, prev)
+        if !is_case_ignorable(decoded.c) {
+            preceded_by_cased = is_cased_scalar(decoded.c)
+            break
+        }
+        back = prev
+    }
+    if !preceded_by_cased {
+        return false
+    }
+    let forward = after
+    while forward < text.len() {
+        let decoded = std.text.decode_char(text, forward)
+        if !is_case_ignorable(decoded.c) {
+            return !is_cased_scalar(decoded.c)
+        }
+        forward += decoded.len
+    }
+    true
+}
+
+/// Lowercases `text` matching Rust `str::to_lowercase`, including Unicode SpecialCasing for
+/// `U+0130` (`i` + combining dot above) and contextual Greek final sigma (`U+03A3` -> `U+03C2`).
+pub fn lowercased_unicode(text: str) -> str {
+    if std.text.is_ascii(text) {
+        return std.text.ascii_lower_str(text)
+    }
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        if code == 0x0130 {
+            out.push("i\u{0307}")
+        } else if code == 0x03A3 {
+            if is_final_sigma(text, at, at + decoded.len) {
+                std.text.push_scalar(mut out, 0x03C2)
+            } else {
+                std.text.push_scalar(mut out, 0x03C3)
+            }
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(decoded.c))
+        }
+        at += decoded.len
+    }
+    out
+}
+
+/// Uppercases `text` matching Rust `str::to_uppercase`, including all unconditional Unicode
+/// SpecialCasing multi-scalar expansions (such as `U+00DF` -> `"SS"`, ligatures, and Greek
+/// ypogegrammeni).
+pub fn uppercased_unicode(text: str) -> str {
+    if std.text.is_ascii(text) {
+        return std.text.ascii_upper_str(text)
+    }
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        push_upper_char(mut out, decoded.c)
+        at += decoded.len
+    }
+    out
+}
+
+priv fn push_upper_char(mut out: str, character: std.text.Char) {
+    let code: u32 = character
+    if code >= 0x1F80 && code <= 0x1FAF {
+        let base: u32 = if code <= 0x1F8F {
+            0x1F08
+        } else if code <= 0x1F9F {
+            0x1F28
+        } else {
+            0x1F68
+        }
+        std.text.push_scalar(mut out, base + (code & 7))
+        std.text.push_scalar(mut out, 0x0399)
+        return
+    }
+    match code {
+        0x00DF => out.push("SS")
+        0x0149 => out.push("\u{02BC}N")
+        0x01F0 => out.push("J\u{030C}")
+        0x0390 => out.push("\u{0399}\u{0308}\u{0301}")
+        0x03B0 => out.push("\u{03A5}\u{0308}\u{0301}")
+        0x0587 => out.push("\u{0535}\u{0552}")
+        0x1E96 => out.push("H\u{0331}")
+        0x1E97 => out.push("T\u{0308}")
+        0x1E98 => out.push("W\u{030A}")
+        0x1E99 => out.push("Y\u{030A}")
+        0x1E9A => out.push("A\u{02BE}")
+        0x1E9E => out.push("\u{1E9E}")
+        0x1F50 => out.push("\u{03A5}\u{0313}")
+        0x1F52 => out.push("\u{03A5}\u{0313}\u{0300}")
+        0x1F54 => out.push("\u{03A5}\u{0313}\u{0301}")
+        0x1F56 => out.push("\u{03A5}\u{0313}\u{0342}")
+        0x1FB2 => out.push("\u{1FBA}\u{0399}")
+        0x1FB3 | 0x1FBC => out.push("\u{0391}\u{0399}")
+        0x1FB4 => out.push("\u{0386}\u{0399}")
+        0x1FB6 => out.push("\u{0391}\u{0342}")
+        0x1FB7 => out.push("\u{0391}\u{0342}\u{0399}")
+        0x1FC2 => out.push("\u{1FCA}\u{0399}")
+        0x1FC3 | 0x1FCC => out.push("\u{0397}\u{0399}")
+        0x1FC4 => out.push("\u{0389}\u{0399}")
+        0x1FC6 => out.push("\u{0397}\u{0342}")
+        0x1FC7 => out.push("\u{0397}\u{0342}\u{0399}")
+        0x1FD2 => out.push("\u{0399}\u{0308}\u{0300}")
+        0x1FD3 => out.push("\u{0399}\u{0308}\u{0301}")
+        0x1FD6 => out.push("\u{0399}\u{0342}")
+        0x1FD7 => out.push("\u{0399}\u{0308}\u{0342}")
+        0x1FE2 => out.push("\u{03A5}\u{0308}\u{0300}")
+        0x1FE3 => out.push("\u{03A5}\u{0308}\u{0301}")
+        0x1FE4 => out.push("\u{03A1}\u{0313}")
+        0x1FE6 => out.push("\u{03A5}\u{0342}")
+        0x1FE7 => out.push("\u{03A5}\u{0308}\u{0342}")
+        0x1FF2 => out.push("\u{1FFA}\u{0399}")
+        0x1FF3 | 0x1FFC => out.push("\u{03A9}\u{0399}")
+        0x1FF4 => out.push("\u{038F}\u{0399}")
+        0x1FF6 => out.push("\u{03A9}\u{0342}")
+        0x1FF7 => out.push("\u{03A9}\u{0342}\u{0399}")
+        0xFB00 => out.push("FF")
+        0xFB01 => out.push("FI")
+        0xFB02 => out.push("FL")
+        0xFB03 => out.push("FFI")
+        0xFB04 => out.push("FFL")
+        0xFB05 | 0xFB06 => out.push("ST")
+        0xFB13 => out.push("\u{0544}\u{0546}")
+        0xFB14 => out.push("\u{0544}\u{0535}")
+        0xFB15 => out.push("\u{0544}\u{053B}")
+        0xFB16 => out.push("\u{054E}\u{0546}")
+        0xFB17 => out.push("\u{0544}\u{053D}")
+        _ => std.text.push_char(mut out, std.text.upper_char(character))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DebugQuote {
+    Single
+    Double
+}
+
+/// Formats a Unicode scalar like Rust's `char` `Debug` output (for example `'h'`, `'\\'`,
+/// `'\u{301}'`). Escapes `'`, `\`, `\t`, `\n`, `\r`, `\0`, C0/C1 controls, non-ASCII whitespace,
+/// combining marks and grapheme extenders, zero-width/format scalars, and non-printable Unicode.
+pub fn format_debug_char(scalar: u32) -> str {
+    let out = std.text.with_capacity(10)
+    out.push("'")
+    push_debug_scalar(mut out, scalar, .Single)
+    out.push("'")
+    out
+}
+
+/// Formats `text` like Rust's `str` `Debug` output (for example `"x\"y"`, `"a\\b\n"`). Escapes
+/// `"`, `\`, `\t`, `\n`, `\r`, `\0`, C0/C1 controls, non-ASCII whitespace, combining marks and
+/// grapheme extenders, zero-width/format scalars, and non-printable Unicode, leaving `'` bare.
+pub fn format_debug_str(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 2)
+    out.push("\"")
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        push_debug_scalar(mut out, code, .Double)
+        at += decoded.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_debug_scalar(mut out: str, scalar: u32, quote: DebugQuote) {
+    if scalar == 0x09 { out.push("\\t") }
+    else if scalar == 0x0D { out.push("\\r") }
+    else if scalar == 0x0A { out.push("\\n") }
+    else if scalar == 0x5C { out.push("\\\\") }
+    else if scalar == 0x27 && quote is .Single { out.push("\\'") }
+    else if scalar == 0x22 && quote is .Double { out.push("\\\"") }
+    else if scalar == 0 { out.push("\\0") }
+    else if scalar >= 0x20 && scalar <= 0x7E {
+        std.text.push_scalar(mut out, scalar)
+    } else if is_debug_escaped_scalar(scalar) {
+        out.push("\\u{")
+        std.text.push_hex_u64(mut out, scalar.to_u64(), 1)
+        out.push("}")
+    } else {
+        std.text.push_scalar(mut out, scalar)
+    }
+}
+
+priv fn is_debug_escaped_scalar(scalar: u32) -> bool {
+    if scalar < 0x20 || (scalar >= 0x7F && scalar <= 0x9F) {
+        return true
+    }
+    if scalar >= 0x110000 || (scalar >= 0xD800 && scalar <= 0xDFFF) {
+        return true
+    }
+    if scalar == 0x00AD
+        || (scalar >= 0x0300 && scalar <= 0x036F)
+        || (scalar >= 0x0483 && scalar <= 0x0489)
+        || (scalar >= 0x0600 && scalar <= 0x0605)
+        || scalar == 0x061C
+        || scalar == 0x06DD
+        || scalar == 0x070F
+        || scalar == 0x08E2
+        || (scalar >= 0x115F && scalar <= 0x1160)
+        || scalar == 0x180E
+        || (scalar >= 0x1AB0 && scalar <= 0x1AFF)
+        || (scalar >= 0x1DC0 && scalar <= 0x1DFF)
+        || (scalar >= 0x200B && scalar <= 0x200F)
+        || (scalar >= 0x202A && scalar <= 0x202E)
+        || (scalar >= 0x2060 && scalar <= 0x206F)
+        || (scalar >= 0x20D0 && scalar <= 0x20FF)
+        || scalar == 0x3164
+        || (scalar >= 0xE000 && scalar <= 0xF8FF)
+        || (scalar >= 0xFDD0 && scalar <= 0xFDEF)
+        || (scalar >= 0xFE00 && scalar <= 0xFE0F)
+        || (scalar >= 0xFE20 && scalar <= 0xFE2F)
+        || scalar == 0xFEFF
+        || scalar == 0xFFA0
+        || (scalar >= 0xFFF0 && scalar <= 0xFFFB)
+        || (scalar & 0xFFFE) == 0xFFFE
+        || (scalar >= 0x1BCA0 && scalar <= 0x1BCA3)
+        || (scalar >= 0x1D173 && scalar <= 0x1D17A)
+        || (scalar >= 0xE0000 && scalar <= 0xE0FFF)
+        || scalar >= 0xF0000
+    {
+        return true
+    }
+    let character = std.text.Char(scalar)
+    std.text.is_whitespace(character) || std.text.char_width(character) == 0
+}
+
+/// Parses `text` with exact Rust `str::parse::<u64>` semantics: optional leading `+`, one or more
+/// ASCII digits, no whitespace or underscores, and `.None` on overflow.
+pub fn parse_rust_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = if text.byte(0) == '+' { 1 } else { 0 }
+    if start >= text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..text.len() {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Parses `text` with exact Rust `str::parse::<i64>` semantics: optional leading `+` or `-`, one or
+/// more ASCII digits, handles `i64.MIN` (`-9223372036854775808`), no whitespace or underscores,
+/// and `.None` on overflow.
+pub fn parse_rust_i64(text: str) -> Option<i64> {
+    if text.is_empty() {
+        return .None
+    }
+    let first = text.byte(0)
+    let negative = first == '-'
+    let start: u64 = if negative || first == '+' { 1 } else { 0 }
+    if start >= text.len() {
+        return .None
+    }
+    let min_magnitude = std.i64.MAX.to_u64() + 1
+    let limit: u64 = if negative { min_magnitude } else { std.i64.MAX.to_u64() }
+    let magnitude: u64 = 0
+    for i in start..text.len() {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if magnitude > (limit - digit) / 10 {
+            return .None
+        }
+        magnitude = magnitude * 10 + digit
+    }
+    if negative {
+        if magnitude == min_magnitude {
+            .Some(std.i64.MIN)
+        } else {
+            .Some(0i64 - magnitude.to_i64())
+        }
+    } else {
+        .Some(magnitude.to_i64())
+    }
+}

@@ -1,0 +1,188 @@
+/// Applied-frame bounce readback and per-target attempt tracking.
+namespace spaceman.runtime
+
+/// How long a freshly applied target stays armed for bounce readback (ms). Electron apps accept
+/// `AXSize` writes synchronously and emit `AXResized` before their async resize clamp (~40-100 ms
+/// later) snaps the window back; wiping `applied` on an early matching tick would miss that
+/// snap-back and restart an infinite resize-flicker loop.
+priv const ASYNC_BOUNCE_SETTLE_MS: u64 = 500
+
+/// Consecutive bounced or rejected applications for the same target frame before Spaceman stops
+/// retrying that target (even when rejected frames vary each cycle), preventing infinite
+/// resize-fight flicker loops.
+priv const APPLY_ATTEMPT_LIMIT: u8 = 3
+
+/// Initial retry cooldown (ms) after a transient `ApplyOutcome.Unavailable` (such as
+/// `kAXErrorCannotComplete` during app startup), doubling per consecutive failure on the same
+/// target up to `UNAVAILABLE_RETRY_MAX_MS`.
+priv const UNAVAILABLE_RETRY_BASE_MS: u64 = 250
+priv const UNAVAILABLE_RETRY_MAX_MS: u64 = 8_000
+
+/// Points within which a clamped frame's edge meets a display's edge.
+priv const READBACK_DISPLAY_EDGE_TOLERANCE: i32 = 2
+
+@derive(Copy, Eq, Show)
+priv struct AppliedFrame {
+    priv target: spaceman.Rect
+    priv at: std.time.Instant
+}
+
+priv fn applied_frame_is_settling(
+    frame: AppliedFrame,
+    target: spaceman.Rect,
+    now: std.time.Instant,
+) -> bool {
+    frame.target == target
+        && spaceman.duration_lt(
+            spaceman.elapsed_since(frame.at, now),
+            spaceman.duration_from_ms(ASYNC_BOUNCE_SETTLE_MS),
+        )
+}
+
+priv fn record_results(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    results: [ApplyResult],
+) needs { Backend } {
+    let now = Backend.now()
+    let display_frames: Option<Vec<spaceman.Rect>> =
+        match display_watch_known_outputs(runtime.displays) {
+            .Some(displays) => .Some(displays.frames())
+            .None => .None
+        }
+    let index = workspace.index()
+    for result in results {
+        match (result.outcome, result.actual) {
+            (.Constrained, .Some(actual)) => {
+                let _ = runtime.frame_state[index].applied.remove(result.window)
+                let _ = runtime.frame_state[index].unavailable_retry.remove(result.window)
+                if !AppliedFrame.clamped_to_departed_display(display_frames, result.target, actual) {
+                    runtime.frame_state[index].constrained.insert(
+                        result.window,
+                        (result.target, actual),
+                    )
+                }
+                record_apply_attempt(
+                    mut runtime.frame_state[index].apply_attempts,
+                    workspace,
+                    result.window,
+                    result.target,
+                )
+            }
+            (.Applied, _) => {
+                let _ = runtime.frame_state[index].constrained.remove(result.window)
+                let _ = runtime.frame_state[index].unavailable_retry.remove(result.window)
+                if runtime.frame_state[index].apply_attempts.get_cloned(result.window)
+                    is .Some((target, _))
+                    && target != result.target
+                {
+                    let _ = runtime.frame_state[index].apply_attempts.remove(result.window)
+                }
+                runtime.frame_state[index].applied.insert(
+                    result.window,
+                    AppliedFrame { target: result.target, at: now },
+                )
+            }
+            (.Gone, _) => {
+                let _ = runtime.frame_state[index].applied.remove(result.window)
+                let _ = runtime.frame_state[index].constrained.remove(result.window)
+                let _ = runtime.frame_state[index].apply_attempts.remove(result.window)
+                let _ = runtime.frame_state[index].unavailable_retry.remove(result.window)
+            }
+            (.Deferred, _) => {
+                let _ = runtime.frame_state[index].applied.remove(result.window)
+            }
+            (.Unavailable, _) => {
+                let _ = runtime.frame_state[index].applied.remove(result.window)
+                record_unavailable_retry(
+                    mut runtime.frame_state[index].unavailable_retry,
+                    result.window,
+                    result.target,
+                    now,
+                )
+            }
+            _ => {
+                let _ = runtime.frame_state[index].applied.remove(result.window)
+                let _ = runtime.frame_state[index].unavailable_retry.remove(result.window)
+                record_apply_attempt(
+                    mut runtime.frame_state[index].apply_attempts,
+                    workspace,
+                    result.window,
+                    result.target,
+                )
+            }
+        }
+    }
+}
+
+/// macOS fits a size write to the display a window is on when the write lands: a window moved onto
+/// a taller display keeps the bottom edge of the display it left until the app sees its new screen
+/// (#428). That frame is no refusal by the app, so it is not frozen as one; the next cycle writes
+/// the frame again, within the usual attempt limit.
+priv fn AppliedFrame.clamped_to_departed_display(
+    displays: Option<Vec<spaceman.Rect>>,
+    target: spaceman.Rect,
+    actual: spaceman.Rect,
+) -> bool {
+    let .Some(frames) = displays else {
+        return false
+    }
+    if !actual.position_approximately_equals(target, READBACK_DISPLAY_EDGE_TOLERANCE)
+        || actual.height + READBACK_DISPLAY_EDGE_TOLERANCE >= target.height
+    {
+        return false
+    }
+    let bottom = actual.y.to_i64() + actual.height.to_i64()
+    let tolerance = READBACK_DISPLAY_EDGE_TOLERANCE.to_i64()
+    frames.any { display =>
+        !display.contains_center(target)
+            && std.i64.abs(display.y.to_i64() + display.height.to_i64() - bottom) <= tolerance
+    }
+}
+
+priv fn record_apply_attempt(
+    mut attempts: std.BTreeMap<spaceman.PhysicalWindowId, (spaceman.Rect, u8)>,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) needs { Backend } {
+    let previous: u8 = match attempts.get_cloned(window) {
+        .Some((existing_target, count)) if existing_target == target => count
+        _ => 0
+    }
+    let next = std.u8.saturating_add(previous, 1)
+    attempts.insert(window, (target, next))
+    if previous < APPLY_ATTEMPT_LIMIT && next >= APPLY_ATTEMPT_LIMIT {
+        Backend.log(
+            "workspace $workspace: freezing $window after $APPLY_ATTEMPT_LIMIT bounced/rejected applications for $target",
+        )
+    }
+}
+
+priv fn unavailable_retry_delay_ms(attempts: u8) -> u64 {
+    let delay = UNAVAILABLE_RETRY_BASE_MS
+    let step: u8 = 1
+    while step < attempts && delay < UNAVAILABLE_RETRY_MAX_MS {
+        delay = delay * 2
+        step = step + 1
+    }
+    if delay > UNAVAILABLE_RETRY_MAX_MS { UNAVAILABLE_RETRY_MAX_MS } else { delay }
+}
+
+priv fn record_unavailable_retry(
+    mut retries: std.BTreeMap<spaceman.PhysicalWindowId, UnavailableRetry>,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    now: std.time.Instant,
+) {
+    let previous: u8 = match retries.get_cloned(window) {
+        .Some(existing) if existing.target == target => existing.attempts
+        _ => 0
+    }
+    let attempts = std.u8.saturating_add(previous, 1)
+    let retry_at = spaceman.instant_add(
+        now,
+        spaceman.duration_from_ms(unavailable_retry_delay_ms(attempts)),
+    )
+    retries.insert(window, UnavailableRetry { target, attempts, retry_at })
+}

@@ -1,0 +1,853 @@
+/// Seeded, virtual-time state machine over the whole worker (ported from oracle
+/// `src/app/tests/state_machine.rs`): thousands of random switches, moves, floats, pins,
+/// scratchpad toggles, drags, resizes, display changes, macOS Space slides, restorations, window
+/// opens and closes, and outside focus changes, with every core invariant checked after every
+/// step.
+namespace spaceman.runtime
+
+priv const STATE_MACHINE_STEPS: u64 = 1_500
+priv const STATE_MACHINE_SEEDS: [u64; 3] = [0x5eed_5ace_0001u64, 0x0dd_ba11_c0deu64, 112u64]
+priv const STATE_MACHINE_FAULT_STEPS: u64 = 1_000
+priv const STATE_MACHINE_FAULT_SEEDS: [u64; 3] = [0x50AC_FA11u64, 0x50AC_FA12u64, 60u64]
+
+@derive(Copy)
+priv struct StateMachineSuite {
+}
+
+@derive(Copy, Eq)
+priv enum StateMachineSuite.Mode {
+    Shared
+    PerDisplay
+}
+
+/// The desktop the machine drives: which windows are open, which sit on another macOS desktop,
+/// and the displays currently connected.
+priv struct StateMachineSuite.World {
+    priv rng: std.rand.Rng
+    priv open: Vec<spaceman.PhysicalWindowId>
+    priv away: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv next_id: u32
+    priv outputs: DisplayOutputs
+}
+
+/// The states a run reached, so a machine that stopped exercising one fails.
+@derive(Copy, Eq, Show)
+priv struct StateMachineSuite.Coverage {
+    priv tiled_on_two_workspaces: bool
+    priv parked: bool
+    priv floating: bool
+    priv pinned: bool
+    priv scratchpad: bool
+    priv slide_held: bool
+    priv three_displays: bool
+}
+
+/// Uses modulo rather than `std.rand.Rng.below` (rejection sampling) to match the oracle's exact
+/// SplitMix64 draw sequence.
+priv fn StateMachineSuite.rng_below(mut rng: std.rand.Rng, bound: u64) -> u64 {
+    rng.next() % bound
+}
+
+priv fn StateMachineSuite.rng_pick_window(
+    mut rng: std.rand.Rng,
+    items: [spaceman.PhysicalWindowId],
+) -> Option<spaceman.PhysicalWindowId> {
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(items[StateMachineSuite.rng_below(mut rng, items.len())])
+    }
+}
+
+priv fn StateMachineSuite.pick_display_frame(mut world: StateMachineSuite.World) -> spaceman.Rect {
+    let count = world.outputs.displays().len()
+    let index = StateMachineSuite.rng_below(mut world.rng, count)
+    world.outputs.displays()[index].frame
+}
+
+priv fn StateMachineSuite.rng_workspace(mut rng: std.rand.Rng) -> spaceman.WorkspaceId {
+    let number = (1u64 + StateMachineSuite.rng_below(mut rng, 4)).to_u8()
+    test_ws(number)
+}
+
+priv fn StateMachineSuite.rng_direction(mut rng: std.rand.Rng) -> spaceman.Direction {
+    match StateMachineSuite.rng_below(mut rng, 4) {
+        0 => .Left
+        1 => .Right
+        2 => .Up
+        _ => .Down
+    }
+}
+
+priv fn StateMachineSuite.sim_window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(id.to_i32(), 1), id)
+}
+
+/// Drops unused append-only audit buffers on `FakeBackendState` so `snapshot_state` stays O(1)
+/// across thousands of simulated steps.
+priv fn StateMachineSuite.clear_audit_buffers(mut state: FakeBackendState) {
+    state.calls.clear()
+    state.logs.clear()
+    state.journal.clear()
+    state.journal_lines.clear()
+    state.pauses.clear()
+    state.parked_writes.clear()
+    state.restore_writes.clear()
+    state.float_writes.clear()
+    state.close_probes.clear()
+    state.native_fullscreen_probes.clear()
+    state.app_bundle_id_calls.clear()
+    state.rule_probe_calls.clear()
+}
+
+priv fn StateMachineSuite.open_window(
+    mut world: StateMachineSuite.World,
+) needs { Backend.TestControl } {
+    let window = StateMachineSuite.sim_window(world.next_id)
+    world.next_id = world.next_id + 1u32
+    let display = StateMachineSuite.pick_display_frame(mut world)
+    let x = display.x + StateMachineSuite.rng_below(mut world.rng, 400).to_i32()
+    let y = display.y + 20 + StateMachineSuite.rng_below(mut world.rng, 300).to_i32()
+    let width = 300 + StateMachineSuite.rng_below(mut world.rng, 300).to_i32()
+    let height = 200 + StateMachineSuite.rng_below(mut world.rng, 200).to_i32()
+    let frame = spaceman.Rect.new(x, y, width, height)
+    Backend.TestControl.set_frame(window, frame)
+    Backend.TestControl.set_focused(.Some(window))
+    Backend.TestControl.set_frontmost(.Some(window.app))
+    world.open.push(window)
+}
+
+priv fn StateMachineSuite.world_new(
+    seed: u64,
+    mode: StateMachineSuite.Mode,
+) -> (StateMachineSuite.World, WorkspaceRuntime) needs { Backend.TestControl } {
+    let world = StateMachineSuite.World {
+        rng: std.rand.seeded(seed)
+        open: []
+        away: std.BTreeSet.new()
+        next_id: 10u32
+        outputs: test_outputs()
+    }
+    let per_display = match mode {
+        .Shared => "false"
+        .PerDisplay => "true"
+    }
+    let config = test_parse_config(
+        "version = 1\n[settings]\nper_display_workspaces = $per_display\n[labs]\nscratchpad = true\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    for _ in 0u64..5u64 {
+        StateMachineSuite.open_window(mut world)
+    }
+    (move world, move runtime)
+}
+
+priv fn StateMachineSuite.here(world: StateMachineSuite.World) -> Vec<spaceman.PhysicalWindowId> {
+    let present: Vec<spaceman.PhysicalWindowId> = []
+    for window in world.open {
+        if !world.away.contains(window) {
+            present.push(window)
+        }
+    }
+    present
+}
+
+/// What Accessibility lists: every app, with its windows on this desktop.
+priv fn StateMachineSuite.observe(
+    world: StateMachineSuite.World,
+) needs { Backend, Backend.TestControl } {
+    let focused = Backend.focused_window()
+    let applications: Vec<spaceman.AppObservation> = []
+    for id in 10u32..world.next_id {
+        let window = StateMachineSuite.sim_window(id)
+        if world.away.contains(window) {
+            continue
+        }
+        let is_open = world.open.contains(window)
+        let app_focused: Option<spaceman.PhysicalWindowId> =
+            if is_open && focused == .Some(window) { .Some(window) } else { .None }
+        let windows: Vec<spaceman.ObservedWindow> = if is_open {
+            [test_observed(window, test_frame_of(window))]
+        } else {
+            []
+        }
+        let bucket = window.window_id % 3u32
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: "com.example.Sim$bucket"
+            }
+            focused: app_focused
+            windows: move windows
+        })
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+}
+
+priv fn StateMachineSuite.point(mut world: StateMachineSuite.World) -> (i32, i32) {
+    let display = StateMachineSuite.pick_display_frame(mut world)
+    let width = if display.width < 0 { (0 - display.width).to_u64() } else { display.width.to_u64() }
+    let height = if display.height < 0 { (0 - display.height).to_u64() } else { display.height.to_u64() }
+    let dx = StateMachineSuite.rng_below(mut world.rng, width).to_i32()
+    let dy = StateMachineSuite.rng_below(mut world.rng, height).to_i32()
+    (display.x + dx, display.y + dy)
+}
+
+/// One random step; returns what it did, for the failure message.
+priv fn StateMachineSuite.step(
+    mut world: StateMachineSuite.World,
+    mut runtime: WorkspaceRuntime,
+) -> str needs { Backend, Backend.TestControl } {
+    let outputs = world.outputs.clone()
+    let here = StateMachineSuite.here(world)
+    let window = StateMachineSuite.rng_pick_window(mut world.rng, here.view_of())
+    let action: spaceman.WorkerAction = match StateMachineSuite.rng_below(mut world.rng, 24) {
+        0 | 1 | 2 => .Retile
+        3 | 4 => .SwitchWorkspace { workspace: StateMachineSuite.rng_workspace(mut world.rng) }
+        5 => .WorkspaceBackAndForth
+        6 => .MoveFocused { workspace: StateMachineSuite.rng_workspace(mut world.rng) }
+        7 => .MoveFocusedFollow { workspace: StateMachineSuite.rng_workspace(mut world.rng) }
+        8 => .Focus { direction: StateMachineSuite.rng_direction(mut world.rng) }
+        9 => .Reorder { direction: StateMachineSuite.rng_direction(mut world.rng) }
+        10 => .ToggleFloat
+        11 => .TogglePin
+        12 => {
+            let command: spaceman.Scratchpad.Command =
+                if StateMachineSuite.rng_below(mut world.rng, 2) == 0 { .Toggle } else { .Mark }
+            .Scratchpad { command }
+        }
+        13 => match StateMachineSuite.rng_below(mut world.rng, 6) {
+            0 => .ToggleLayout
+            1 => .ToggleFullscreenLayout
+            2 => .Balance
+            3 => .Resize { direction: .Grow }
+            4 => .ResizeTo { axis: .Horizontal, points: 400 }
+            _ => .CycleFocus
+        }
+        14 => {
+            let .Some(target) = window else {
+                return "drop (no window)"
+            }
+            let point = StateMachineSuite.point(mut world)
+            let preview = StateMachineSuite.rng_below(mut world.rng, 2) == 0
+            let phase: GesturePhase = if preview { .Preview } else { .Commit }
+            let _ = runtime.execute(.Gesture {
+                gesture: FinalGesture.drop(target, point)
+                phase
+                outputs: move outputs
+            })
+            return "drop $target at (${point.0}, ${point.1}) preview=$preview"
+        }
+        15 => {
+            let .Some(target) = window else {
+                return "resize (no window)"
+            }
+            let frame = test_frame_of(target)
+            let raw_width = frame.width + StateMachineSuite.rng_below(mut world.rng, 300).to_i32() - 150
+            let width = if raw_width < 50 { 50 } else { raw_width }
+            let resized = spaceman.Rect { width, ..frame }
+            let preview = StateMachineSuite.rng_below(mut world.rng, 2) == 0
+            let phase: GesturePhase = if preview { .Preview } else { .Commit }
+            let _ = runtime.execute(.Gesture {
+                gesture: .Resize { window: target, frame: resized }
+                phase
+                outputs: move outputs
+            })
+            return "resize $target to $resized preview=$preview"
+        }
+        16 => {
+            world.outputs = match StateMachineSuite.rng_below(mut world.rng, 3) {
+                0 => test_single_output()
+                1 => test_outputs()
+                _ => test_three_outputs()
+            }
+            runtime.note_outputs(world.outputs)
+            let count = world.outputs.displays().len()
+            return "displays now $count"
+        }
+        17 => {
+            // A macOS Space slide carries one window to or from the other desktop.
+            let open_count = world.open.len()
+            if open_count == 0 {
+                return "space slide (no window)"
+            }
+            let moved = world.open[StateMachineSuite.rng_below(mut world.rng, open_count)]
+            let went_away = !world.away.remove(moved)
+            if went_away {
+                let _ = world.away.insert(moved)
+            }
+            fake_update_state { mut s =>
+                if went_away {
+                    let _ = s.ordered_out.insert(moved.window_id)
+                } else {
+                    let _ = s.ordered_out.remove(moved.window_id)
+                }
+                s.space_changed_at = .Some(s.clock)
+                StateMachineSuite.clear_audit_buffers(mut s)
+            }
+            return "space slide moves $moved"
+        }
+        18 => {
+            let restored = runtime.execute(.RestoreAll { outputs: .Some(move outputs) })
+            let has_result = restored.is_some()
+            return "restore all: $has_result"
+        }
+        19 => {
+            if world.open.len() < 9 {
+                StateMachineSuite.open_window(mut world)
+            }
+            return "open window"
+        }
+        20 => {
+            let .Some(closed) = window else {
+                return "close (kept)"
+            }
+            if world.open.len() <= 2 {
+                return "close (kept)"
+            }
+            let remaining: Vec<spaceman.PhysicalWindowId> = []
+            for entry in world.open {
+                if entry != closed {
+                    remaining.push(entry)
+                }
+            }
+            world.open = move remaining
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(closed)
+                let _ = s.server_frames.remove(closed)
+                StateMachineSuite.clear_audit_buffers(mut s)
+            }
+            return "close $closed"
+        }
+        21 => {
+            if window is .Some(target) {
+                Backend.TestControl.set_frontmost(.Some(target.app))
+                Backend.TestControl.set_focused(.Some(target))
+            }
+            return "outside focus change"
+        }
+        _ => {
+            let millis = world.rng.next() % 1_500u64
+            Backend.TestControl.advance_ms(millis)
+            return "advance ${millis}ms"
+        }
+    }
+    let label = "$action"
+    let _ = runtime.execute(.Action { action: move action, outputs: move outputs })
+    label
+}
+
+/// The invariants every step must keep.
+priv fn StateMachineSuite.check(
+    runtime: WorkspaceRuntime,
+    all_slots: [spaceman.WorkspaceId],
+) -> Option<str> needs { Backend.TestControl } {
+    // One residency per window: a tile on one workspace, or one record.
+    let tiled = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.WorkspaceId>()
+    for workspace in all_slots {
+        let engine = runtime.workspaces.engine(workspace)
+        for window in engine.bound_windows() {
+            if tiled.get_cloned(window) is .Some(other) {
+                return .Some("$window tiled on $other and $workspace")
+            }
+            tiled.insert(window, workspace)
+        }
+        // Layout tree integrity: its leaves are exactly the workspace's slots.
+        if (try engine.layout().validate(engine.slots())) is .Err(error) {
+            return .Some("workspace $workspace layout: $error")
+        }
+    }
+    for (window, workspace) in runtime.workspaces.floating_entries() {
+        if tiled.get_cloned(window) is .Some(tile) {
+            return .Some("$window floats on $workspace and tiles on $tile")
+        }
+    }
+    let scratchpad = runtime.workspaces.scratchpad()
+    for window in tiled.keys_cloned() {
+        if scratchpad.contains(window) {
+            return .Some("$window is tiled and in the scratchpad")
+        }
+    }
+    if (try runtime.workspaces.state().validate()) is .Err(error) {
+        return .Some("persisted workspace state: $error")
+    }
+    // No orphaned parks: a parked window belongs somewhere and its recovery frame was persisted
+    // before it moved.
+    if !park_table_is_empty(runtime.parked) {
+        let persisted = Backend.TestControl.persisted_parked()
+        for window in park_table_keys(runtime.parked) {
+            if runtime.workspaces.workspace_of_any(window).is_none()
+                && !scratchpad.contains(window)
+            {
+                return .Some("$window is parked but owned by nothing")
+            }
+            if !persisted.contains(window) {
+                return .Some("$window is parked without a persisted recovery frame")
+            }
+        }
+    }
+    // FocusTracker consistency.
+    let history = focus_tracker_history(runtime.focus)
+    if history.current.is_some() && history.current == history.previous {
+        return .Some("focus history repeats ${history.current}")
+    }
+    if runtime.focus.phase is .InFlight { request, .. } {
+        if request.stale.contains(.Some(request.target)) {
+            return .Some("${request.target} is both the focus target and stale")
+        }
+    }
+    .None
+}
+
+priv fn StateMachineSuite.coverage_empty() -> StateMachineSuite.Coverage {
+    StateMachineSuite.Coverage {
+        tiled_on_two_workspaces: false
+        parked: false
+        floating: false
+        pinned: false
+        scratchpad: false
+        slide_held: false
+        three_displays: false
+    }
+}
+
+priv fn StateMachineSuite.coverage_note(
+    mut coverage: StateMachineSuite.Coverage,
+    mut runtime: WorkspaceRuntime,
+    world: StateMachineSuite.World,
+    all_slots: [spaceman.WorkspaceId],
+) needs { Backend } {
+    if !coverage.tiled_on_two_workspaces {
+        let tiled: u64 = 0
+        for workspace in all_slots {
+            if !runtime.workspaces.engine(workspace).bound_windows().is_empty() {
+                tiled = tiled + 1
+                if tiled >= 2 {
+                    coverage.tiled_on_two_workspaces = true
+                    break
+                }
+            }
+        }
+    }
+    if !coverage.parked && !park_table_is_empty(runtime.parked) {
+        coverage.parked = true
+    }
+    if !coverage.floating && !runtime.workspaces.floating_entries().is_empty() {
+        coverage.floating = true
+    }
+    if !coverage.pinned {
+        coverage.pinned = world.open.any { window => runtime.workspaces.is_pinned(window) }
+    }
+    if !coverage.scratchpad {
+        let scratchpad = runtime.workspaces.scratchpad()
+        coverage.scratchpad = world.open.any { window => scratchpad.contains(window) }
+    }
+    if !coverage.slide_held && space_transition_until(mut runtime).is_some() {
+        coverage.slide_held = true
+    }
+    if !coverage.three_displays && world.outputs.displays().len() == 3 {
+        coverage.three_displays = true
+    }
+}
+
+priv fn StateMachineSuite.coverage_complete(coverage: StateMachineSuite.Coverage) -> bool {
+    coverage.tiled_on_two_workspaces
+        && coverage.parked
+        && coverage.floating
+        && coverage.pinned
+        && coverage.scratchpad
+        && coverage.slide_held
+        && coverage.three_displays
+}
+
+priv fn StateMachineSuite.run_seed(
+    seed: u64,
+    steps: u64,
+    mode: StateMachineSuite.Mode,
+    label: str,
+    all_slots: [spaceman.WorkspaceId],
+) -> str {
+    provide { Backend.Memory } {
+        let (world, runtime) = StateMachineSuite.world_new(seed, mode)
+        let coverage = StateMachineSuite.coverage_empty()
+        let found = ""
+        for step in 0u64..steps {
+            StateMachineSuite.observe(world)
+            let op = StateMachineSuite.step(mut world, mut runtime)
+            if StateMachineSuite.check(runtime, all_slots) is .Some(violation) {
+                found = "${label}seed $seed, step $step ($op): $violation"
+                break
+            }
+            StateMachineSuite.coverage_note(mut coverage, mut runtime, world, all_slots)
+            if step % 64u64 == 63u64 {
+                fake_update_state { mut s => StateMachineSuite.clear_audit_buffers(mut s) }
+            }
+        }
+        if found == "" && !StateMachineSuite.coverage_complete(coverage) {
+            found = "${label}seed $seed missed a state: $coverage"
+        }
+        found
+    }
+}
+
+priv fn StateMachineSuite.run(mode: StateMachineSuite.Mode, label: str) -> str {
+    let all_slots = spaceman.WorkspaceId.all_slots()
+    for seed in STATE_MACHINE_SEEDS {
+        let failure = StateMachineSuite.run_seed(
+            seed,
+            STATE_MACHINE_STEPS,
+            mode,
+            label,
+            all_slots.view_of(),
+        )
+        if failure != "" {
+            return failure
+        }
+    }
+    ""
+}
+
+test "state_machine: thousands of random steps keep every core invariant" {
+    assert StateMachineSuite.run(.Shared, "") == ""
+}
+
+test "state_machine: thousands of random steps keep every core invariant in per display mode" {
+    assert StateMachineSuite.run(.PerDisplay, "per-display ") == ""
+}
+
+test "state_machine: per display seed 229 scratchpad mark on closed parked window" {
+    let all_slots = spaceman.WorkspaceId.all_slots()
+    assert StateMachineSuite.run_seed(229u64, 2_250u64, .PerDisplay, "per-display ", all_slots.view_of()) == ""
+}
+
+priv fn StateMachineSuite.run_faulty_seed(
+    seed: u64,
+    steps: u64,
+    mode: StateMachineSuite.Mode,
+    label: str,
+    all_slots: [spaceman.WorkspaceId],
+) -> str {
+    provide { Backend.Memory } {
+        let (world, runtime) = StateMachineSuite.world_new(seed, mode)
+        let fault_rng = std.rand.seeded(seed ^ 0x9E37_79B9_7F4A_7C15u64)
+        let found = ""
+        for step in 0u64..steps {
+            StateMachineSuite.observe(world)
+            let fail_parked = StateMachineSuite.rng_below(mut fault_rng, 100) < 10
+            let fail_snapshot = StateMachineSuite.rng_below(mut fault_rng, 100) < 5
+            let fail_managed = StateMachineSuite.rng_below(mut fault_rng, 100) < 5
+            let shrink_parked = StateMachineSuite.rng_below(mut fault_rng, 100) < 5
+            let fail_workspace = StateMachineSuite.rng_below(mut fault_rng, 100) < 5
+            let any_fault =
+                fail_parked || fail_snapshot || fail_managed || shrink_parked || fail_workspace
+            let saved_server_frames: Vec<(
+                spaceman.PhysicalWindowId,
+                spaceman.Rect,
+                Option<spaceman.Rect>,
+            )> = []
+            if any_fault {
+                let s = Backend.TestControl.snapshot_state()
+                s.fail_persist_parked = fail_parked
+                s.server_snapshot_unavailable = fail_snapshot
+                if fail_managed {
+                    s.managed_outcome = .Some(.Unavailable)
+                }
+                s.fail_persist_workspace_state = fail_workspace
+                if shrink_parked {
+                    // Simulate a transient unlock-zoom WindowServer shrink on parked windows.
+                    // `FakeBackendState.window_server_frames` overlays `server_frames` on `frames`.
+                    for window in park_table_keys(runtime.parked) {
+                        if s.frames.get_cloned(window) is .Some(frame)
+                            && frame.width >= 200
+                            && frame.height >= 200
+                        {
+                            let previous = s.server_frames.get_cloned(window)
+                            let shrunk = spaceman.Rect.new(
+                                frame.x + 4,
+                                frame.y + 2,
+                                frame.width - 8,
+                                frame.height - 4,
+                            )
+                            s.server_frames.insert(window, shrunk)
+                            saved_server_frames.push((window, shrunk, previous))
+                        }
+                    }
+                }
+                Backend.TestControl.replace_state(move s)
+            }
+            let op = StateMachineSuite.step(mut world, mut runtime)
+            if any_fault {
+                let s = Backend.TestControl.snapshot_state()
+                s.fail_persist_parked = false
+                s.server_snapshot_unavailable = false
+                s.managed_outcome = .None
+                s.fail_persist_workspace_state = false
+                for (window, shrunk, previous) in saved_server_frames {
+                    match previous {
+                        .None => {
+                            let _ = s.server_frames.remove(window)
+                        }
+                        .Some(saved) => {
+                            if s.frames.contains(window)
+                                && s.server_frames.get_cloned(window) == .Some(shrunk)
+                            {
+                                s.server_frames.insert(window, saved)
+                            }
+                        }
+                    }
+                }
+                StateMachineSuite.clear_audit_buffers(mut s)
+                Backend.TestControl.replace_state(move s)
+            } else if step % 64u64 == 63u64 {
+                fake_update_state { mut s => StateMachineSuite.clear_audit_buffers(mut s) }
+            }
+            if StateMachineSuite.check(runtime, all_slots) is .Some(violation) {
+                found = "${label}seed $seed, step $step ($op): $violation"
+                break
+            }
+            let persisted = Backend.TestControl.persisted_parked()
+            let parked_keys = park_table_keys(runtime.parked)
+            if persisted.len() != parked_keys.len() {
+                let persisted_len = persisted.len()
+                let parked_len = parked_keys.len()
+                found = "${label}seed $seed, step $step ($op): persisted parked count $persisted_len != memory $parked_len"
+                break
+            }
+        }
+        if found == "" {
+            fake_update_state { mut s =>
+                s.fail_persist_parked = false
+                s.server_snapshot_unavailable = false
+                s.managed_outcome = .None
+                s.fail_persist_workspace_state = false
+                StateMachineSuite.clear_audit_buffers(mut s)
+            }
+            StateMachineSuite.observe(world)
+            let _ = runtime.execute(.RestoreAll { outputs: .Some(world.outputs.clone()) })
+            if !park_table_is_empty(runtime.parked) {
+                let remaining = park_table_len(runtime.parked)
+                found = "${label}seed $seed, final RestoreAll left $remaining parked window(s) in memory"
+            } else if !Backend.TestControl.persisted_parked().is_empty() {
+                let remaining = Backend.TestControl.persisted_parked().len()
+                found = "${label}seed $seed, final RestoreAll left $remaining persisted parked window(s)"
+            } else if StateMachineSuite.check(runtime, all_slots) is .Some(violation) {
+                found = "${label}seed $seed, final RestoreAll: $violation"
+            }
+        }
+        found
+    }
+}
+
+priv fn StateMachineSuite.run_faulty(mode: StateMachineSuite.Mode, label: str) -> str {
+    let all_slots = spaceman.WorkspaceId.all_slots()
+    for seed in STATE_MACHINE_FAULT_SEEDS {
+        let failure = StateMachineSuite.run_faulty_seed(
+            seed,
+            STATE_MACHINE_FAULT_STEPS,
+            mode,
+            label,
+            all_slots.view_of(),
+        )
+        if failure != "" {
+            return failure
+        }
+    }
+    ""
+}
+
+test "state_machine: fault injection keeps every core invariant" {
+    assert StateMachineSuite.run_faulty(.Shared, "faulty ") == ""
+}
+
+test "state_machine: fault injection keeps every core invariant in per display mode" {
+    assert StateMachineSuite.run_faulty(.PerDisplay, "faulty per-display ") == ""
+}
+
+test "state_machine: durable unpark keeps ownership until park record removal persists" {
+    provide { Backend.Memory } {
+        let all_slots = spaceman.WorkspaceId.all_slots()
+        let hidden = test_ws(3)
+        let dead_tile = StateMachineSuite.sim_window(101u32)
+        let dead_float = StateMachineSuite.sim_window(102u32)
+        let runtime = test_runtime_with_parked([
+            (dead_tile, test_frame(50)),
+            (dead_float, test_frame(500)),
+        ])
+        test_bind(mut runtime, hidden, dead_tile)
+        runtime.known_apps[hidden.index()].insert(dead_tile.app, "com.example.DeadTile")
+        runtime.workspaces.float(dead_float, hidden, .Manual)
+
+        fake_update_state { mut s =>
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: []
+            })
+            s.running_apps = .Some(std.BTreeSet.new())
+            s.fail_persist_parked = true
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.workspace_of(dead_tile) == .Some(hidden)
+        assert runtime.known_apps[hidden.index()].contains(dead_tile.app)
+        assert runtime.workspaces.floating_workspace_of(dead_float) == .Some(hidden)
+        assert park_table_contains(runtime.parked, dead_tile)
+        assert park_table_contains(runtime.parked, dead_float)
+        assert Backend.TestControl.persisted_parked().len() == 2
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+
+        fake_update_state { mut s =>
+            s.fail_persist_parked = false
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.workspace_of(dead_tile) == .None
+        assert !runtime.known_apps[hidden.index()].contains(dead_tile.app)
+        assert runtime.workspaces.floating_workspace_of(dead_float) == .None
+        assert park_table_is_empty(runtime.parked)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+
+        // Failed initial float park whose rollback cannot retire its persisted ParkRecord keeps
+        // floating ownership instead of orphaning the record.
+        let routed_float = StateMachineSuite.sim_window(103u32)
+        let routed_frame = test_frame(100)
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(routed_float.app)
+        fake_update_state { mut s =>
+            s.frames.insert(routed_float, routed_frame)
+            s.running_apps = .Some(running.clone())
+            s.park_outcomes = [.Unavailable]
+            s.restore_outcomes = [.Unavailable]
+        }
+        runtime.workspaces.float(routed_float, hidden, .Manual)
+        let outputs = test_single_output()
+        let main_frame = outputs.displays()[0].frame
+        let visible_workspaces = std.BTreeSet.new<spaceman.WorkspaceId>()
+        let _ = visible_workspaces.insert(test_ws(1))
+        let policy_windows = std.BTreeMap.new<spaceman.PhysicalWindowId, FrozenWindowAffinity>()
+        policy_windows.insert(routed_float, .Floating)
+        let policy = FrozenAffinityPolicy {
+            windows: move policy_windows
+            float_homes: [FloatHome {
+                window: routed_float
+                observed: routed_frame
+                remembered: .None
+                workspace: hidden
+                resizable: true
+                rollback_on_fail: true
+            }]
+            visible_workspaces: move visible_workspaces
+            fullscreen_hud: .None
+            held_apps: std.BTreeSet.new()
+            handoff_recheck: .None
+            deferred_default_floats: std.BTreeSet.new()
+            launch_candidates: []
+        }
+        let visible: Vec<ResolvedWorkspace> = [ResolvedWorkspace {
+            workspace: test_ws(1)
+            selector: .Main
+            display_id: "main-id"
+            output: main_frame
+            screen: main_frame
+        }]
+        let observation = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [.Complete {
+                app: spaceman.ObservedApplication {
+                    id: routed_float.app
+                    bundle_id: "com.example.RoutedFloat"
+                }
+                focused: .None
+                windows: [test_observed(routed_float, routed_frame)]
+            }]
+        }
+        let failed: u64 = 0
+        route_before_reconcile(
+            mut runtime,
+            mut policy,
+            observation,
+            visible.view_of(),
+            outputs,
+            mut failed,
+        )
+
+        assert failed == 1
+        assert park_table_contains(runtime.parked, routed_float)
+        assert Backend.TestControl.persisted_parked().contains(routed_float)
+        assert runtime.workspaces.floating_workspace_of(routed_float) == .Some(hidden)
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+
+        // Once the app exits, retirement still waits for persistence to succeed.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(routed_float)
+            s.running_apps = .Some(std.BTreeSet.new())
+            s.fail_persist_parked = true
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.floating_workspace_of(routed_float) == .Some(hidden)
+        assert park_table_contains(runtime.parked, routed_float)
+
+        fake_update_state { mut s =>
+            s.fail_persist_parked = false
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.floating_workspace_of(routed_float) == .None
+        assert park_table_is_empty(runtime.parked)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+    }
+}
+
+test "state_machine: visible parked tile stays owned when unpark persistence fails" {
+    provide { Backend.Memory } {
+        let all_slots = spaceman.WorkspaceId.all_slots()
+        let one = spaceman.WorkspaceId.one()
+        let anchor = StateMachineSuite.sim_window(201u32)
+        let closed_sibling = spaceman.PhysicalWindowId.new(anchor.app, 202u32)
+        let exited_tile = StateMachineSuite.sim_window(203u32)
+        let anchor_frame = test_frame(50)
+        let runtime = test_runtime_with_parked([
+            (closed_sibling, test_frame(300)),
+            (exited_tile, test_frame(600)),
+        ])
+        test_bind(mut runtime, one, anchor)
+        test_bind(mut runtime, one, closed_sibling)
+        test_bind(mut runtime, one, exited_tile)
+        runtime.known_apps[one.index()].insert(anchor.app, "com.example.Anchor")
+        runtime.known_apps[one.index()].insert(exited_tile.app, "com.example.Exited")
+        park_table_restore_written(mut runtime.parked, closed_sibling, Backend.now())
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(anchor.app)
+        fake_update_state { mut s =>
+            s.frames.insert(anchor, anchor_frame)
+            s.server_frames.insert(anchor, anchor_frame)
+            s.observation = .Some(test_observation_for("com.example.Anchor", anchor, anchor_frame))
+            s.running_apps = .Some(running.clone())
+            s.fail_persist_parked = true
+        }
+        Backend.TestControl.advance_ms(100)
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(closed_sibling) == .Some(one)
+        assert runtime.workspaces.workspace_of(exited_tile) == .Some(one)
+        assert runtime.known_apps[one.index()].contains(exited_tile.app)
+        assert park_table_contains(runtime.parked, closed_sibling)
+        assert park_table_contains(runtime.parked, exited_tile)
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+
+        fake_update_state { mut s => s.fail_persist_parked = false }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of_any(closed_sibling) == .None
+        assert runtime.workspaces.workspace_of_any(exited_tile) == .None
+        assert !runtime.known_apps[one.index()].contains(exited_tile.app)
+        assert park_table_is_empty(runtime.parked)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert StateMachineSuite.check(runtime, all_slots.view_of()).is_none()
+    }
+}

@@ -1,0 +1,678 @@
+/// macOS-only live observation and reconciliation CLI subcommands (`displays`, `snapshot`,
+/// `retile`, `watch`, `watch-window`, and `run`), plus shared argument parsing and JSON encoding
+/// matching the frozen Spaceman 0.3.11 oracle.
+namespace spaceman_cli
+
+priv const WATCH_INTERVAL_MS: u64 = 250
+priv const RUN_SLEEP_SLICE_MS: u64 = 25
+priv const RUN_SLEEP_SLICES: u64 = 10
+
+/// Whether a live reconciliation probe applies computed frames or performs a dry run.
+@derive(Copy, Eq, Show)
+priv enum ApplyMode {
+    DryRun
+    Apply
+}
+
+priv fn ApplyMode.from_args(rest: [str]) -> ApplyMode {
+    if !rest.is_empty() && rest[rest.len() - 1] == "--apply" {
+        .Apply
+    } else {
+        .DryRun
+    }
+}
+
+priv fn ApplyMode.should_apply(mode: ApplyMode) -> bool {
+    mode is .Apply
+}
+
+/// Parsed macOS-only CLI subcommand.
+@derive(Eq, Show)
+priv enum LiveCommand {
+    Snapshot
+    Displays
+    Ctl { arguments: Vec<str> }
+    Open { target: str }
+    Hud
+    Retile { mode: ApplyMode }
+    Watch { cycles: u64, mode: ApplyMode }
+    WatchWindow { window_id: u32, cycles: u64, mode: ApplyMode }
+    Run { mode: ApplyMode }
+}
+
+/// One serialized observation and reconciliation step (`snapshot`, `retile`, `watch`, `run`).
+@derive(Eq, Show)
+priv struct SnapshotOutput {
+    priv observation: spaceman.NativeObservation
+    priv reconciliation: spaceman.Reconciliation
+    priv apply_results: Option<Vec<spaceman.runtime.ApplyResult>>
+}
+
+/// Serialized output of `watch` and `watch-window`.
+@derive(Eq, Show)
+priv struct WatchOutput {
+    priv steps: Vec<SnapshotOutput>
+}
+
+priv fn parse_window_id(value: str) -> u32 fails { Error } {
+    match spaceman.parse_rust_u64(value) {
+        .Some(parsed) if parsed > 0 && parsed <= std.u32.MAX_U64 => parsed.to_u32()
+        _ => fail Error { message: "window ID must be a positive integer" }
+    }
+}
+
+priv fn parse_cycles(value: str) -> u64 fails { Error } {
+    match spaceman.parse_rust_u64(value) {
+        .Some(parsed) if parsed > 0 => parsed
+        _ => fail Error { message: "cycles must be a positive integer" }
+    }
+}
+
+/// Parses one of the 9 macOS-only CLI commands.
+///
+/// Returns `.None` when the command name or argument shape does not match (so the caller prints
+/// usage and exits `2`), and fails with `Error` (exit `1`) when a matched `watch` or
+/// `watch-window` invocation supplies a non-positive or invalid integer.
+priv fn parse_live_command(command: str, rest: [str]) -> Option<LiveCommand> fails { Error } {
+    let mode = ApplyMode.from_args(rest)
+    match command {
+        "snapshot" => {
+            if rest.is_empty() { .Some(.Snapshot) } else { .None }
+        }
+        "displays" => {
+            if rest.is_empty() { .Some(.Displays) } else { .None }
+        }
+        "ctl" => {
+            let arguments = Vec.with_capacity<str>(rest.len())
+            for arg in rest {
+                arguments.push(arg.clone())
+            }
+            .Some(.Ctl { arguments: move arguments })
+        }
+        "open" => {
+            if rest.len() == 1 {
+                .Some(.Open { target: rest[0].clone() })
+            } else {
+                .None
+            }
+        }
+        "hud" => {
+            if rest.is_empty() { .Some(.Hud) } else { .None }
+        }
+        "retile" => {
+            if rest.is_empty() || (rest.len() == 1 && rest[0] == "--apply") {
+                .Some(.Retile { mode })
+            } else {
+                .None
+            }
+        }
+        "watch" => {
+            // A lone positional "--apply" sets `mode` but always fails cycle parsing first.
+            if rest.len() == 1 || (rest.len() == 2 && rest[1] == "--apply") {
+                let cycles = parse_cycles(rest[0])?
+                .Some(.Watch { cycles, mode })
+            } else {
+                .None
+            }
+        }
+        "watch-window" => {
+            if rest.len() == 2 || (rest.len() == 3 && rest[2] == "--apply") {
+                let window_id = parse_window_id(rest[0])?
+                let cycles = parse_cycles(rest[1])?
+                .Some(.WatchWindow { window_id, cycles, mode })
+            } else {
+                .None
+            }
+        }
+        "run" => {
+            if rest.is_empty() || (rest.len() == 1 && rest[0] == "--apply") {
+                .Some(.Run { mode })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn apply_outcome_name(outcome: spaceman.runtime.ApplyOutcome) -> str {
+    match outcome {
+        .Applied => "applied"
+        .Constrained => "constrained"
+        .Gone => "gone"
+        .Unavailable => "unavailable"
+        .Deferred => "deferred"
+    }
+}
+
+priv fn write_display_output_json(
+    display: spaceman.runtime.DisplayOutput,
+    mut w: std.json.Writer,
+) {
+    w.object { w =>
+        w.field_str("id", display.id)
+        w.field_str("name", display.name)
+        w.key("frame")
+        display.frame.write_json(mut w)
+        w.field_bool("is_main", display.is_main)
+    }
+}
+
+priv fn write_apply_result_json(
+    result: spaceman.runtime.ApplyResult,
+    mut w: std.json.Writer,
+) {
+    w.object { w =>
+        w.key("window")
+        result.window.write_json(mut w)
+        w.key("target")
+        result.target.write_json(mut w)
+        w.key("actual")
+        match result.actual {
+            .Some(rect) => rect.write_json(mut w)
+            .None => w.null()
+        }
+        w.field_str("outcome", apply_outcome_name(result.outcome))
+    }
+}
+
+priv fn SnapshotOutput.write_json(output: SnapshotOutput, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("observation")
+        output.observation.write_json(mut w)
+        w.key("reconciliation")
+        output.reconciliation.write_json(mut w)
+        if output.apply_results is .Some(results) {
+            w.field_array("apply_results", { w =>
+                for result in results {
+                    write_apply_result_json(result, mut w)
+                }
+            })
+        }
+    }
+}
+
+priv fn WatchOutput.write_json(output: WatchOutput, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_array("steps", { w =>
+            for step in output.steps {
+                step.write_json(mut w)
+            }
+        })
+    }
+}
+
+priv fn encode_live_json_pretty(compact: str) -> str fails { Error } {
+    let rendered = try {
+        spaceman.format_json_pretty(compact)?
+    } catch {
+        error => fail Error { message: "failed to encode output: $error" }
+    }
+    if rendered.ends_with("\n") {
+        let trimmed: view str = rendered[0..(rendered.len() - 1)]
+        trimmed.to_owned()
+    } else {
+        rendered
+    }
+}
+
+priv fn encode_displays_json(
+    displays: [spaceman.runtime.DisplayOutput],
+) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.array { w =>
+        for display in displays {
+            write_display_output_json(display, mut w)
+        }
+    }
+    encode_live_json_pretty(w.finish())?
+}
+
+priv fn encode_snapshot_json(output: SnapshotOutput) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    output.write_json(mut w)
+    encode_live_json_pretty(w.finish())?
+}
+
+priv fn encode_watch_json(output: WatchOutput) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    output.write_json(mut w)
+    encode_live_json_pretty(w.finish())?
+}
+
+priv fn encode_cycle_line(step: SnapshotOutput) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("type", "cycle")
+        w.key("step")
+        step.write_json(mut w)
+    }
+    w.finish()
+}
+
+priv fn encode_snapshot_error_line(cycle: u64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("type", "snapshot_error")
+        w.field_u64("cycle", cycle)
+        w.field_str("error", message)
+    }
+    w.finish()
+}
+
+priv fn encode_stopped_line(cycles: u64, revision: u64) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("type", "stopped")
+        w.field_u64("cycles", cycles)
+        w.field_u64("revision", revision)
+    }
+    w.finish()
+}
+
+/// The probes tile like the agent: with `config.toml`'s spacing, or none when it cannot be read.
+priv fn configured_spacing() -> spaceman.Spacing needs { std.sys.Env, std.sys.Fs } {
+    match try spaceman.store.load_config() {
+        .Ok(config) => config.spacing()
+        .Err(_) => spaceman.Spacing.none()
+    }
+}
+
+priv fn configured_layout() -> spaceman.LayoutMode needs { std.sys.Env, std.sys.Fs } {
+    match try spaceman.store.load_config() {
+        .Ok(config) => config.layout()
+        .Err(_) => spaceman.LayoutMode.default()
+    }
+}
+
+priv fn has_unavailable_application(observation: spaceman.NativeObservation) -> bool {
+    for app in observation.applications {
+        if app is .Unavailable {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_retile_observation(
+    observation: spaceman.NativeObservation,
+    mode: ApplyMode,
+) fails { Error } {
+    if mode.should_apply() && has_unavailable_application(observation) {
+        fail Error { message: "refusing to apply an incomplete window observation" }
+    }
+}
+
+priv fn snapshot_error_message(
+    error: spaceman.macos.Error,
+) -> str needs { spaceman.macos.Platform } {
+    match error.kind {
+        .PermissionRequired => {
+            let list = spaceman.macos.Platform.permission_list_name()
+            "$list permission is required for live snapshots"
+        }
+        .MainThread => "snapshot must run on the main thread"
+        .Cancelled => "snapshot cancelled"
+        _ => error.to_str()
+    }
+}
+
+priv fn capture_snapshot_in_output(
+    cycle: u64,
+    output: spaceman.Rect,
+) -> (spaceman.NativeObservation, spaceman.Settings) needs {
+    spaceman.macos.Platform,
+} fails { spaceman.macos.Error } {
+    if !spaceman.macos.Platform.accessibility_trusted() {
+        fail spaceman.macos.Error.new(.PermissionRequired, "Accessibility permission is required")
+    }
+    let observation = spaceman.macos.Platform.snapshot_in_output(cycle, output)?
+    (move observation, spaceman.Settings.for_output(output))
+}
+
+priv fn capture_main_snapshot(
+    cycle: u64,
+) -> (spaceman.NativeObservation, spaceman.Settings) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { spaceman.macos.Error } {
+    if !spaceman.macos.Platform.accessibility_trusted() {
+        fail spaceman.macos.Error.new(.PermissionRequired, "Accessibility permission is required")
+    }
+    let outputs = spaceman.macos.Host.outputs()?
+    let main_frame = outputs.main().frame
+    capture_snapshot_in_output(cycle, main_frame)?
+}
+
+priv fn find_observed_window_frame(
+    observation: spaceman.NativeObservation,
+    window_id: u32,
+) -> Option<spaceman.Rect> {
+    for app in observation.applications {
+        if app is .Complete { windows, .. } {
+            for window in windows {
+                if window.id.window_id == window_id {
+                    return .Some(window.frame)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn capture_snapshot_for_window(
+    cycle: u64,
+    window_id: u32,
+) -> (spaceman.NativeObservation, spaceman.Settings) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { Error } {
+    if !spaceman.macos.Platform.accessibility_trusted() {
+        let list = spaceman.macos.Platform.permission_list_name()
+        fail Error { message: "$list permission is required for live snapshots" }
+    }
+    let outputs = match try spaceman.macos.Host.outputs() {
+        .Ok(found) => found
+        .Err(error) => fail Error { message: snapshot_error_message(error) }
+    }
+    let (observation, _) = match try capture_snapshot_in_output(cycle, outputs.union()) {
+        .Ok(pair) => pair
+        .Err(error) => fail Error { message: snapshot_error_message(error) }
+    }
+    let .Some(frame) = find_observed_window_frame(observation, window_id) else {
+        fail Error { message: "the target window is unavailable on attached displays" }
+    }
+    let matched_output: Option<spaceman.Rect> = for candidate in outputs.frames() {
+        if candidate.contains_center(frame) {
+            break .Some(candidate)
+        }
+    } else {
+        .None
+    }
+    let .Some(output) = matched_output else {
+        fail Error { message: "the target window is unavailable on attached displays" }
+    }
+    match try capture_snapshot_in_output(cycle, output) {
+        .Ok(pair) => pair
+        .Err(error) => fail Error { message: snapshot_error_message(error) }
+    }
+}
+
+/// Records `Complete` applications in `known_apps` and appends `Terminated` or `Unavailable`
+/// entries for previously known applications absent from `observation` (matching oracle
+/// `spaceman::live::add_absent_applications`).
+priv fn append_absent_applications(
+    mut observation: spaceman.NativeObservation,
+    mut known_apps: std.BTreeMap<spaceman.AppInstanceId, str>,
+) needs { spaceman.macos.Platform } {
+    // Precompute liveness because `append_absent_applications_with`'s probe closure is pure.
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app_obs in observation.applications {
+        let _ = present.insert(app_obs.app_id())
+    }
+    let liveness = std.BTreeMap.new<spaceman.AppInstanceId, spaceman.AppLiveness>()
+    for app in known_apps.keys_cloned() {
+        if !present.contains(app) {
+            let state: spaceman.AppLiveness = if spaceman.macos.Platform.is_process_running(app) {
+                .AbsentWithEvidence
+            } else {
+                .Terminated
+            }
+            liveness.insert(app, state)
+        }
+    }
+    spaceman.append_absent_applications_with(mut observation, mut known_apps) { app =>
+        match liveness.get_cloned(app) {
+            .Some(state) => state
+            .None => .AbsentWithEvidence
+        }
+    }
+}
+
+priv fn run_displays() -> str needs { spaceman.macos.Host } fails { Error } {
+    let outputs = match try spaceman.macos.Host.outputs() {
+        .Ok(found) => found
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    encode_displays_json(outputs.displays())?
+}
+
+priv fn run_retile(
+    mode: ApplyMode,
+) -> SnapshotOutput needs {
+    std.sys.Env,
+    std.sys.Fs,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { Error } {
+    let (observation, base_settings) = match try capture_main_snapshot(1) {
+        .Ok(pair) => pair
+        .Err(error) => fail Error { message: snapshot_error_message(error) }
+    }
+    let settings = base_settings
+        .with_spacing(configured_spacing())
+        .with_layout(configured_layout())
+    validate_retile_observation(observation, mode)?
+    let engine = spaceman.Engine.default()
+    let ticket = engine.begin_cycle()
+    let reconciliation = match try engine.accept(ticket, observation, settings) {
+        .Ok(result) => result
+        .Err(error) => fail Error { message: "reconciliation rejected stale cycle: $error" }
+    }
+    reconciliation.placements = engine.placements(settings)
+    let apply_results: Option<Vec<spaceman.runtime.ApplyResult>> = if mode.should_apply() {
+        .Some(spaceman.macos.Platform.apply_observed(
+            reconciliation.placements.view_of(),
+            settings,
+            .Uninterruptible,
+        ))
+    } else {
+        .None
+    }
+    SnapshotOutput {
+        observation: move observation
+        reconciliation: move reconciliation
+        apply_results: move apply_results
+    }
+}
+
+priv fn run_watch(
+    cycles: u64,
+    mode: ApplyMode,
+    initial_window_id: Option<u32>,
+) -> WatchOutput needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { Error } {
+    let engine = spaceman.Engine.default()
+    let known_apps = std.BTreeMap.new<spaceman.AppInstanceId, str>()
+    let scope: Option<spaceman.WindowScope> = .None
+    let steps: Vec<SnapshotOutput> = []
+
+    let cycle: u64 = 1
+    loop {
+        engine.invalidate()
+        let ticket = engine.begin_cycle()
+        let (observation, settings) = if initial_window_id is .Some(window_id) {
+            if scope is .Some(existing) {
+                match try capture_snapshot_in_output(ticket.cycle, existing.output) {
+                    .Ok(pair) => pair
+                    .Err(error) => fail Error { message: snapshot_error_message(error) }
+                }
+            } else {
+                capture_snapshot_for_window(ticket.cycle, window_id)?
+            }
+        } else {
+            match try capture_main_snapshot(ticket.cycle) {
+                .Ok(pair) => pair
+                .Err(error) => fail Error { message: snapshot_error_message(error) }
+            }
+        }
+        settings.spacing = configured_spacing()
+        settings.layout = configured_layout()
+        if initial_window_id is .Some(window_id) {
+            let active_scope = match scope.take() {
+                .Some(existing) => existing
+                .None => match try spaceman.WindowScope.discover(
+                    observation,
+                    window_id,
+                    settings.output,
+                ) {
+                    .Ok(discovered) => discovered
+                    .Err(error) => fail Error { message: error.to_str() }
+                }
+            }
+            active_scope.filter(mut observation)
+            settings.output = active_scope.frame
+            scope = .Some(move active_scope)
+        } else {
+            append_absent_applications(mut observation, mut known_apps)
+        }
+        let reconciliation = match try engine.accept(ticket, observation, settings) {
+            .Ok(result) => result
+            .Err(error) => fail Error { message: "stale synchronous cycle: $error" }
+        }
+        let placements = spaceman.applicable_placements(observation, reconciliation, settings)
+        let apply_results: Option<Vec<spaceman.runtime.ApplyResult>> = if mode.should_apply() {
+            .Some(spaceman.macos.Platform.apply_observed(
+                placements.view_of(),
+                settings,
+                .Uninterruptible,
+            ))
+        } else {
+            .None
+        }
+        steps.push(SnapshotOutput {
+            observation: move observation
+            reconciliation: move reconciliation
+            apply_results: move apply_results
+        })
+
+        if cycle >= cycles {
+            break
+        }
+        std.sys.Clock.sleep(spaceman.duration_from_ms(WATCH_INTERVAL_MS))
+        cycle += 1
+    }
+    WatchOutput { steps: move steps }
+}
+
+priv fn run_persistent(
+    mode: ApplyMode,
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { Error } {
+    spaceman.macos.Host.install_stop_signals()
+
+    let engine = spaceman.Engine.default()
+    let known_apps = std.BTreeMap.new<spaceman.AppInstanceId, str>()
+    let spacing = configured_spacing()
+    let layout = configured_layout()
+    let completed_cycles: u64 = 0
+
+    while !spaceman.macos.Host.stop_requested() {
+        engine.invalidate()
+        let ticket = engine.begin_cycle()
+        let (observation, settings) = match try capture_main_snapshot(ticket.cycle) {
+            .Ok(pair) => pair
+            .Err(error) => {
+                if error.kind is .PermissionRequired {
+                    let list = spaceman.macos.Platform.permission_list_name()
+                    fail Error {
+                        message: "$list permission is required for the persistent runtime"
+                    }
+                }
+                let detail = snapshot_error_message(error)
+                std.sys.Stdio.eprintln(encode_snapshot_error_line(ticket.cycle, detail))
+                std.sys.Clock.sleep(spaceman.duration_from_ms(WATCH_INTERVAL_MS))
+                continue
+            }
+        }
+        if spaceman.macos.Host.stop_requested() {
+            engine.invalidate()
+            break
+        }
+        append_absent_applications(mut observation, mut known_apps)
+        settings.spacing = spacing
+        settings.layout = layout
+        let reconciliation = match try engine.accept(ticket, observation, settings) {
+            .Ok(result) => result
+            .Err(error) => fail Error { message: "stale synchronous cycle: $error" }
+        }
+        let placements = spaceman.applicable_placements(observation, reconciliation, settings)
+        let apply_results: Option<Vec<spaceman.runtime.ApplyResult>> =
+            if mode.should_apply() && !spaceman.macos.Host.stop_requested() {
+                .Some(spaceman.macos.Platform.apply_observed(
+                    placements.view_of(),
+                    settings,
+                    .Interruptible,
+                ))
+            } else {
+                .None
+            }
+        let step = SnapshotOutput {
+            observation: move observation
+            reconciliation: move reconciliation
+            apply_results: move apply_results
+        }
+        let line = "${encode_cycle_line(step)}\n"
+        let wrote = try {
+            std.sys.Stdio.write_out_or_broken_pipe(line)?
+        } catch {
+            error => fail Error {
+                kind: .Io
+                message: "failed to write runtime step: ${spaceman.store.format_os_error(error)}"
+            }
+        }
+        if !wrote {
+            return ""
+        }
+        completed_cycles += 1
+
+        for _ in 0..RUN_SLEEP_SLICES {
+            if spaceman.macos.Host.stop_requested() {
+                break
+            }
+            std.sys.Clock.sleep(spaceman.duration_from_ms(RUN_SLEEP_SLICE_MS))
+        }
+    }
+
+    encode_stopped_line(completed_cycles, engine.revision())
+}
+
+/// Executes a parsed macOS-only CLI subcommand.
+priv fn execute_live_command(
+    move command: LiveCommand,
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} fails { Error } {
+    match move command {
+        .Snapshot => encode_snapshot_json(run_retile(.DryRun)?)?
+        .Displays => run_displays()?
+        .Ctl { arguments } => run_ctl(arguments.view_of())?
+        .Open { target } => run_open(target)?
+        .Hud => run_hud()?
+        .Retile { mode } => encode_snapshot_json(run_retile(mode)?)?
+        .Watch { cycles, mode } => encode_watch_json(run_watch(cycles, mode, .None)?)?
+        .WatchWindow { window_id, cycles, mode } => {
+            encode_watch_json(run_watch(cycles, mode, .Some(window_id))?)?
+        }
+        .Run { mode } => run_persistent(mode)?
+    }
+}

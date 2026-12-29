@@ -1,0 +1,196 @@
+/// Keyboard edits of the focused tile's split: `resize shrink|grow`, `resize width|height`, and
+/// `balance`.
+namespace spaceman.runtime
+
+priv const SIZING_KEYBOARD_RESIZE_INCREMENT: i32 = 50
+
+@derive(Copy, Eq)
+priv enum SizingEdit {
+    Step { direction: spaceman.ResizeDirection }
+    Exact { axis: spaceman.Axis, points: i32 }
+    Balance
+}
+
+@derive(Copy, Eq)
+priv enum SizingStartPolicy {
+    Fresh
+    Fixed
+}
+
+priv fn SizingEdit.apply(
+    edit: SizingEdit,
+    mut engine: spaceman.Engine,
+    window: spaceman.PhysicalWindowId,
+    settings: spaceman.Settings,
+    minimums: std.BTreeMap<spaceman.PhysicalWindowId, (i32, i32)>,
+) -> bool {
+    match edit {
+        .Step { direction } => engine.resize_focused_tile(
+            window,
+            direction,
+            SIZING_KEYBOARD_RESIZE_INCREMENT,
+            settings,
+            minimums,
+        )
+        .Exact { axis, points } => engine.resize_focused_tile_to(
+            window,
+            axis,
+            points,
+            settings,
+            minimums,
+        )
+        .Balance => engine.balance_focused_parent(window, settings, minimums)
+    }
+}
+
+priv fn resize_focused(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.ResizeDirection,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)> = .None
+    let written: Option<CycleStatus> = .None
+    let rounds = learning_rounds(0)
+    let round: u64 = 0
+    while round < rounds {
+        let known = runtime.minimum_sizes.clone()
+        let edited = edit_focused_split_from(
+            mut runtime,
+            "resizing",
+            outputs,
+            .Fixed,
+            mut start,
+            .Step { direction },
+        )?
+        let .Some((workspace, status)) = move edited else {
+            break
+        }
+        let tiles = runtime.workspaces.engine(workspace).bound_windows().len()
+        rounds = std.num.max(rounds, learning_rounds(tiles))
+        written = .Some(move status)
+        // A grow or shrink is relative, so when its write reveals a minimum nobody knew, the refit
+        // around it moves seams the edit never touched. Make the same edit again from the same
+        // starting layout, now clamped by what was learned (#607).
+        if runtime.minimum_sizes == known || runtime_is_cancelled(runtime) {
+            break
+        }
+        round = round + 1
+    }
+    match move written {
+        .Some(status) => status
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}
+
+priv fn resize_focused_to(
+    mut runtime: WorkspaceRuntime,
+    axis: spaceman.Axis,
+    points: i32,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)> = .None
+    let written: Option<CycleStatus> = .None
+    let rounds = learning_rounds(0)
+    let round: u64 = 0
+    while round < rounds {
+        let known = runtime.minimum_sizes.clone()
+        let edited = edit_focused_split_from(
+            mut runtime,
+            "resizing",
+            outputs,
+            .Fresh,
+            mut start,
+            .Exact { axis, points },
+        )?
+        let .Some((workspace, status)) = move edited else {
+            break
+        }
+        let tiles = runtime.workspaces.engine(workspace).bound_windows().len()
+        rounds = std.num.max(rounds, learning_rounds(tiles))
+        written = .Some(move status)
+        // Writing the new split can reveal a sibling's minimum, and the refit around it takes space
+        // from the resized tile too. Ask again with what was learned so the request still lands
+        // when it fits (#492).
+        if runtime.minimum_sizes == known || runtime_is_cancelled(runtime) {
+            break
+        }
+        round = round + 1
+    }
+    match move written {
+        .Some(status) => status
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}
+
+priv fn balance_focused(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)> = .None
+    let edited = edit_focused_split_from(
+        mut runtime,
+        "balancing",
+        outputs,
+        .Fresh,
+        mut start,
+        .Balance,
+    )?
+    match move edited {
+        .Some((_, status)) => status
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}
+
+/// Apply a keyboard edit of the focused tile's split layout, then relayout and persist when it
+/// changed anything; returns `.None` when nothing changed and no layout was written. Fullscreen
+/// Layout has no split to edit. With `.Fixed`, the first call records the workspace's layout in
+/// `start`, and later calls put it back before editing, so an edit made again after learning a
+/// minimum starts where the first one did. A later call on another workspace edits nothing.
+priv fn edit_focused_split_from(
+    mut runtime: WorkspaceRuntime,
+    verb: str,
+    outputs: DisplayOutputs,
+    policy: SizingStartPolicy,
+    mut start: Option<(spaceman.WorkspaceId, spaceman.Engine.LayoutSnapshot)>,
+    edit: SizingEdit,
+) -> Option<(spaceman.WorkspaceId, CycleStatus)> needs { Backend } fails { Error } {
+    let (window, workspace) = commands_focused_active_workspace(mut runtime, outputs, .Skip)?
+    require_split(runtime, workspace, verb)?
+    let settings = layout_settings(runtime, output_for(runtime.workspaces, workspace, outputs))
+    let restored = false
+    if policy is .Fixed {
+        if start.is_none() {
+            let snapshot = runtime.workspaces.engine(workspace).layout_snapshot()
+            start = .Some((workspace, move snapshot))
+        } else {
+            let saved: Option<spaceman.Engine.LayoutSnapshot> = match start {
+                .Some((first, snapshot)) => if first == workspace {
+                    .Some(snapshot.clone())
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            let .Some(snapshot) = move saved else {
+                return .None
+            }
+            runtime.workspaces.with_engine(workspace) { engine =>
+                engine.restore_layout_snapshot(snapshot.clone())
+            }
+            restored = true
+        }
+    }
+    let minimums = runtime.minimum_sizes.clone()
+    let changed = runtime.workspaces.with_engine(workspace) { engine =>
+        SizingEdit.apply(edit, mut engine, window, settings, minimums)
+    }
+    // After a restore the windows still show the earlier attempt, so write the layout even when the
+    // edit itself now changes nothing.
+    if !changed && !restored {
+        return .None
+    }
+    // An explicit size is written exactly, even a point or two away (#412).
+    let _ = runtime.exact_spacing_workspaces.insert(workspace)
+    let status = commands_relayout_persist(mut runtime, workspace, outputs)?
+    .Some((workspace, move status))
+}

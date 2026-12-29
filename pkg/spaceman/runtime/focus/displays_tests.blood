@@ -1,0 +1,2937 @@
+/// Ported oracle tests for cross-display window moves, display disconnect and
+/// reconnect recovery, `move-workspace`, physical display ordering, dual-selector
+/// and per-display workspaces, reported regressions, and dual 2560x1410 Studio Displays.
+///
+/// Oracle sources (commit 611e2519): cross_display.rs, display_disconnect.rs,
+/// reconnect_unsettled.rs, move_workspace.rs, physical_displays.rs,
+/// empty_workspace_move.rs, dual_selector_move.rs, per_display_workspaces.rs,
+/// reported/reconnect_carries_floats.rs, reported/reconnect_dual_selector.rs,
+/// reported/restart_dual_selector.rs, reported/config_same_display_alias.rs,
+/// reported/config_removed_named.rs.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct DisplaysSuite {
+}
+
+@derive(Copy, Eq, Show)
+priv struct DisplaysSuite.ReconnectCase {
+    priv focus_secondary: bool = false
+    priv settle: bool = false
+    priv switch_away: bool = false
+}
+
+priv fn DisplaysSuite.parse_ws(label: str) -> spaceman.WorkspaceId {
+    match (try spaceman.WorkspaceId.parse(label)) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn DisplaysSuite.pool_ws(pool: u64, number: u8) -> spaceman.WorkspaceId {
+    match spaceman.WorkspaceId.for_pool(pool, number) {
+        .Some(id) => id
+        .None => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn DisplaysSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn DisplaysSuite.must_frame(
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    match Backend.TestControl.frame_of(window) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            spaceman.Rect {}
+        }
+    }
+}
+
+priv fn DisplaysSuite.warp_calls() -> Vec<(i32, i32)> needs { Backend.TestControl } {
+    let out: Vec<(i32, i32)> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .WarpPointer { point } {
+            out.push(point)
+        }
+    }
+    out
+}
+
+priv fn DisplaysSuite.has_focus_call(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } && window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn DisplaysSuite.has_focus_or_raise_call(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        match call {
+            .Focus { window } | .Raise { window } if window == target => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn DisplaysSuite.has_move_call(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        match call {
+            .Apply { window, .. } | .SetPosition { window, .. } if window == target => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn DisplaysSuite.act_clean(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let .Ok(status) = test_run_action(mut runtime, move action, outputs.clone()) else {
+        assert false
+        return
+    }
+    assert status.failed == 0
+}
+
+priv fn DisplaysSuite.act_active(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.WorkspaceId> needs { Backend } {
+    let .Ok(status) = test_run_action(mut runtime, move action, outputs.clone()) else {
+        assert false
+        return []
+    }
+    assert status.failed == 0
+    move status.active
+}
+
+priv fn DisplaysSuite.execute_debug(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    outputs: DisplayOutputs,
+) -> std.Result<DebugSnapshot, Error> needs { Backend } {
+    match test_run_action(mut runtime, move action, outputs.clone()) {
+        .Err(error) => .Err(move error)
+        .Ok(status) => {
+            assert status.failed == 0
+            match runtime.execute(.Debug { outputs: .Some(outputs.clone()) }) {
+                .Some(.Debug { snapshot: .Some(snapshot) }) => .Ok(move snapshot)
+                _ => {
+                    assert false
+                    .Err(.Message { message: "missing worker debug snapshot" })
+                }
+            }
+        }
+    }
+}
+
+priv fn DisplaysSuite.complete_app(
+    window: spaceman.PhysicalWindowId,
+    bundle_id: str,
+    rect: spaceman.Rect,
+    resizable: spaceman.ToggleState,
+    focused: spaceman.ToggleState,
+) -> spaceman.AppObservation {
+    let focused_window: Option<spaceman.PhysicalWindowId> = if focused is .On {
+        .Some(window)
+    } else {
+        .None
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: window.app
+            bundle_id: bundle_id.clone()
+        }
+        focused: focused_window
+        windows: [
+            spaceman.ObservedWindow {
+                id: window
+                frame: rect
+                resizable: resizable is .On
+                title: .None
+                document: .None
+            },
+        ]
+    }
+}
+
+priv fn DisplaysSuite.external_1080p() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "external-1080p"
+            name: "External"
+            frame: test_rect(0, 0, 1920, 1080)
+            is_main: true
+        },
+    ])
+}
+
+priv fn DisplaysSuite.builtin_1512() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "builtin-1512"
+            name: "Built-in"
+            frame: test_rect(0, 0, 1512, 982)
+            is_main: true
+        },
+    ])
+}
+
+priv fn DisplaysSuite.bottom_right_sliver() -> spaceman.Rect {
+    test_rect(1511, 950, 1502, 898)
+}
+
+priv fn DisplaysSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn DisplaysSuite.portrait_left() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "DELL U2720Q (1)"
+            frame: test_rect(0, 0, 1000, 800)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left-id"
+            name: "DELL U2720Q (2)"
+            frame: test_rect(-800, 0, 800, 1000)
+            is_main: false
+        },
+    ])
+}
+
+priv fn DisplaysSuite.shown_layouts(status: CycleStatus) -> Vec<(str, bool, Option<str>)> {
+    let out: Vec<(str, bool, Option<str>)> = []
+    for layout in status.layouts {
+        out.push((layout.workspace.clone(), layout.portrait, layout.display.clone()))
+    }
+    out
+}
+
+priv fn DisplaysSuite.third_display_float_setup(
+    x: i32,
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let id = test_window(20)
+    let initial = test_frame(1100)
+    let obs = spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [DisplaysSuite.complete_app(id, "com.example.Test", initial, .Off, .On)]
+    }
+    fake_update_state { mut s =>
+        s.focused = .Some(id)
+        s.frontmost = .Some(id.app)
+        s.frames.insert(id, initial)
+        s.refuses_position = .Some(.XLessThan { x: 0 })
+    }
+    Backend.TestControl.set_observation(.Some(move obs))
+    let runtime = test_runtime()
+    assert (try cycle_workspace(mut runtime, test_three_outputs())) is .Ok(_)
+    assert runtime.workspaces.floating_workspace_of(id) == .Some(spaceman.WorkspaceId.six())
+    Backend.TestControl.set_frame(id, test_frame(x))
+    assert (try cycle_workspace(mut runtime, test_three_outputs())) is .Ok(_)
+    assert runtime.workspaces.floating_workspace_of(id) == .Some(spaceman.WorkspaceId.six())
+    assert DisplaysSuite.must_frame(id) == test_frame(x)
+    (move runtime, id)
+}
+
+priv fn DisplaysSuite.dragged_float_pointer_setup(
+    pointer: (i32, i32),
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let f10 = test_frame(50)
+    let f20 = test_frame(500)
+    let f30 = test_frame(700)
+    fake_update_state { mut s =>
+        s.frames.insert(w10, f10)
+        s.frames.insert(w20, f20)
+        s.frames.insert(w30, f30)
+        s.focused = .Some(w30)
+        s.frontmost = .Some(w30.app)
+        s.pointer = .Some(pointer)
+        s.observation = .Some(test_observation_for_windows(
+            "com.example.Test",
+            w30,
+            [(w10, f10), (w20, f20), (w30, f30)],
+        ))
+    }
+    let config = test_parse_config(
+        "version = 1\n[settings]\nmouse_follows_focus = \"display\"\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    DisplaysSuite.act_clean(mut runtime, .Retile, test_outputs())
+    DisplaysSuite.act_clean(mut runtime, .ToggleFloat, test_outputs())
+    Backend.TestControl.set_frame(w30, test_frame(1050))
+    let _ = Backend.TestControl.take_calls()
+    move runtime
+}
+
+priv fn DisplaysSuite.move_app_closed_fixture(
+    other_app_win: spaceman.PhysicalWindowId,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let obs = test_observation_for_windows(
+        "com.example.Test",
+        w10,
+        [(w10, test_frame(50)), (w20, test_frame(350)), (w30, test_frame(650))],
+    )
+    obs.applications.push(DisplaysSuite.complete_app(
+        other_app_win,
+        "com.example.Other",
+        test_frame(50),
+        .On,
+        .On,
+    ))
+    fake_update_state { mut s =>
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(other_app_win.app)
+        let _ = running.insert(w10.app)
+        s.frames.insert(w10, test_frame(50))
+        s.frames.insert(w20, test_frame(350))
+        s.frames.insert(w30, test_frame(650))
+        s.frames.insert(other_app_win, test_frame(50))
+        s.focused = .Some(other_app_win)
+        s.frontmost = .Some(other_app_win.app)
+        s.running_apps = .Some(move running)
+    }
+    Backend.TestControl.set_observation(.Some(move obs))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    let two = spaceman.WorkspaceId.two()
+    test_bind(mut runtime, one, other_app_win)
+    test_bind(mut runtime, two, w10)
+    test_bind(mut runtime, two, w20)
+    test_bind(mut runtime, two, w30)
+    assert (try switch_workspace(mut runtime, two, test_outputs(), .Direct)) is .Ok(_)
+    assert (try switch_workspace(mut runtime, one, test_outputs(), .Direct)) is .Ok(_)
+    move runtime
+}
+
+priv fn DisplaysSuite.reconnect_retile(
+    mut runtime: WorkspaceRuntime,
+    one: spaceman.PhysicalWindowId,
+    six: spaceman.PhysicalWindowId,
+    displays: DisplayOutputs,
+) needs { Backend, Backend.TestControl } {
+    let f1 = DisplaysSuite.must_frame(one)
+    let f6 = DisplaysSuite.must_frame(six)
+    let obs = spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            DisplaysSuite.complete_app(one, "com.example.One", f1, .On, .On),
+            DisplaysSuite.complete_app(six, "com.example.Six", f6, .On, .On),
+        ]
+    }
+    Backend.TestControl.set_observation(.Some(move obs))
+    let _ = runtime.execute(.Action { action: .Retile, outputs: displays.clone() })
+}
+
+priv fn DisplaysSuite.tile_frame_after_reconnect(
+    case: DisplaysSuite.ReconnectCase,
+) -> spaceman.Rect needs { Backend, Backend.TestControl } {
+    let one = DisplaysSuite.app_window(1, 10)
+    let six = DisplaysSuite.app_window(6, 60)
+    let focused = if case.focus_secondary { six } else { one }
+    let alone = test_single_output()
+    fake_update_state { mut s =>
+        s.focused = .Some(focused)
+        s.frontmost = .Some(focused.app)
+        s.frames.insert(one, test_frame(100))
+        s.frames.insert(six, test_frame(1100))
+    }
+    let runtime = test_runtime()
+    for _ in 0..3 {
+        DisplaysSuite.reconnect_retile(mut runtime, one, six, test_outputs())
+    }
+    if case.settle {
+        Backend.TestControl.advance_ms(600)
+        DisplaysSuite.reconnect_retile(mut runtime, one, six, test_outputs())
+    }
+    Backend.TestControl.set_frame(six, test_frame(200))
+    for _ in 0..3 {
+        DisplaysSuite.reconnect_retile(mut runtime, one, six, alone)
+    }
+    Backend.TestControl.advance_ms(1300)
+    for _ in 0..6 {
+        DisplaysSuite.reconnect_retile(mut runtime, one, six, test_outputs())
+    }
+    if case.switch_away {
+        for n in [7u8, 6u8] {
+            let _ = runtime.execute(.Action {
+                action: .SwitchWorkspace { workspace: test_ws(n) }
+                outputs: test_outputs()
+            })
+        }
+    }
+    assert runtime.workspaces.workspace_of(six) == .Some(spaceman.WorkspaceId.six())
+    assert is_workspace_visible(runtime, spaceman.WorkspaceId.six(), test_outputs())
+    DisplaysSuite.must_frame(six)
+}
+
+priv fn DisplaysSuite.moved_empty_first(
+    occupied: u8,
+    empty: u8,
+    x: i32,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let main_win = test_window(10)
+    let other = test_window(60)
+    fake_update_state { mut s =>
+        s.focused = .Some(other)
+        s.frontmost = .Some(other.app)
+        s.frames.insert(main_win, test_frame(50))
+        s.frames.insert(other, test_frame(x))
+    }
+    let runtime = test_runtime()
+    test_bind(mut runtime, test_ws(1), main_win)
+    test_bind(mut runtime, test_ws(occupied), other)
+    for n in [occupied, empty] {
+        assert (try switch_workspace(mut runtime, test_ws(n), test_three_outputs(), .Direct)) is .Ok(_)
+    }
+    assert focus_tracker_history(runtime.focus).current == .Some(test_ws(empty))
+    assert (try move_workspace_to_display(mut runtime, .Next, test_three_outputs())) is .Ok(_)
+    let persisted = Backend.TestControl.persisted_workspace_monitors()
+    if persisted.is_empty() {
+        .None
+    } else {
+        .Some(persisted[0].0)
+    }
+}
+
+priv fn DisplaysSuite.nine_returns(nine_selector: str) -> bool needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let three = test_three_outputs()
+    let displays = three.displays()
+    let without_secondary = test_outputs_from([displays[0].clone(), displays[2].clone()])
+    let config = test_parse_config(
+        "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = '$nine_selector'",
+    )
+    let w10 = test_window(10)
+    let w60 = test_window(60)
+    let w90 = test_window(90)
+    fake_update_state { mut s =>
+        s.focused = .Some(w10)
+        s.frontmost = .Some(w10.app)
+        s.frames.insert(w10, test_frame(50))
+        s.frames.insert(w60, test_frame(1050))
+        s.frames.insert(w90, test_frame(2050))
+    }
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, test_ws(1), w10)
+    test_bind(mut runtime, test_ws(6), w60)
+    test_bind(mut runtime, test_ws(9), w90)
+    for n in [6u8, 9u8, 1u8] {
+        assert (try switch_workspace(mut runtime, test_ws(n), three.clone(), .Direct)) is .Ok(_)
+    }
+    for n in [6u8, 9u8, 1u8] {
+        assert (try switch_workspace(mut runtime, test_ws(n), without_secondary.clone(), .Direct)) is .Ok(_)
+    }
+    assert is_workspace_visible(runtime, test_ws(9), without_secondary)
+    for _ in 0..2 {
+        assert (try move_workspace_to_display(mut runtime, .Next, without_secondary.clone())) is .Ok(_)
+    }
+    assert is_workspace_visible(runtime, test_ws(1), without_secondary)
+    is_workspace_visible(runtime, test_ws(9), without_secondary)
+}
+
+priv fn DisplaysSuite.restart_trio() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput { id: "center", name: "center", frame: test_rect(0, 30, 2560, 1410), is_main: true },
+        DisplayOutput { id: "left", name: "left", frame: test_rect(-1440, -583, 1440, 2530), is_main: false },
+        DisplayOutput { id: "right", name: "right", frame: test_rect(2560, -539, 1440, 2530), is_main: false },
+    ])
+}
+
+priv fn DisplaysSuite.restart_config(six_monitor: str) -> spaceman.config.Config {
+    let text = "version = 1\n"
+    for (n, monitor) in [(4u8, "secondary"), (5u8, "secondary"), (6u8, six_monitor.clone()), (9u8, "right")] {
+        text.push("[[workspaces]]\nworkspace = $n\nmonitor = '$monitor'\n")
+    }
+    test_parse_config(text)
+}
+
+priv fn DisplaysSuite.restart_keeps_six(six_monitor: str) -> bool needs { Backend, Backend.TestControl } {
+    let left_rect = test_rect(-1440, -583, 1440, 2530)
+    let w60 = test_window(60)
+    Backend.TestControl.set_frame(w60, left_rect)
+    let runtime = test_runtime_with_config(DisplaysSuite.restart_config(six_monitor))
+    test_bind(mut runtime, test_ws(6), w60)
+    for n in [9u8, 4u8, 6u8] {
+        assert (try switch_workspace(mut runtime, test_ws(n), DisplaysSuite.restart_trio(), .Direct)) is .Ok(_)
+    }
+    let saved = runtime.workspaces.state().to_json_str()
+    let .Ok(decoded) = (try spaceman.WorkspaceState.from_json_str(saved)) else {
+        assert false
+        return false
+    }
+
+    Backend.TestControl.reset_state()
+    Backend.TestControl.set_frame(w60, left_rect)
+    let restarted = WorkspaceRuntime.new(
+        .Both,
+        std.BTreeMap.new(),
+        DisplaysSuite.restart_config(six_monitor),
+        .Some(move decoded),
+    )
+    let _ = restarted.execute(.Action { action: .Retile, outputs: DisplaysSuite.restart_trio() })
+    is_workspace_visible(restarted, test_ws(6), DisplaysSuite.restart_trio())
+}
+
+priv fn DisplaysSuite.portrait_trio() -> DisplayOutputs {
+    let base = test_three_outputs()
+    let list = base.displays()
+    let d0 = DisplayOutput { id: list[0].id.clone(), name: list[0].name.clone(), frame: test_rect(0, 30, 2560, 1410), is_main: true }
+    let d1 = DisplayOutput { id: list[1].id.clone(), name: list[1].name.clone(), frame: test_rect(-1440, -583, 1440, 2530), is_main: false }
+    let d2 = DisplayOutput { id: list[2].id.clone(), name: list[2].name.clone(), frame: test_rect(2560, -539, 1440, 2530), is_main: false }
+    let bounds: Vec<spaceman.Rect> = [
+        test_rect(0, 0, 2560, 1440),
+        test_rect(-1440, -613, 1440, 2560),
+        test_rect(2560, -569, 1440, 2560),
+    ]
+    DisplaysSuite.outputs_with_bounds([move d0, move d1, move d2], move bounds)
+}
+
+priv fn DisplaysSuite.configured_rig(
+    move config: spaceman.config.Config,
+    displays: DisplayOutputs,
+    tiles: [(u8, u32, u64)],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let list = displays.displays()
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (_, id, display_index) in tiles {
+        let win = test_window(id)
+        let output = list[display_index].frame
+        let rect = test_rect(output.x + 50, output.y + 50, 400, 300)
+        Backend.TestControl.set_frame(win, rect)
+        observed.push(test_observed(win, rect))
+    }
+    let applications: Vec<spaceman.AppObservation> = []
+    if !tiles.is_empty() {
+        let first = test_window(tiles[0].1)
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: first.app
+                bundle_id: "com.example.Test"
+            }
+            focused: .Some(first)
+            windows: move observed
+        })
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+    let runtime = test_runtime_with_config(move config)
+    for (n, id, _) in tiles {
+        test_bind(mut runtime, test_ws(n), test_window(id))
+    }
+    assert DisplaysSuite.execute_debug(mut runtime, .Retile, displays) is .Ok(_)
+    move runtime
+}
+
+priv fn DisplaysSuite.alias_config(
+    monitor: str,
+    layout: str,
+    inner: u32,
+) -> spaceman.config.Config {
+    let source = "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = 'display'\n[settings.gaps]\ninner = $inner\n"
+    for (n, selector) in [
+        (4u8, "secondary"),
+        (5u8, monitor.clone()),
+        (6u8, "secondary-id"),
+        (7u8, "third-id"),
+        (8u8, "third-id"),
+        (9u8, "third-id"),
+        (10u8, "third-id"),
+    ] {
+        source.push("\n[[workspaces]]\nworkspace = $n\nmonitor = '$selector'\n")
+    }
+    test_parse_config(source)
+}
+
+// ---------------------------------------------------------------------------
+// cross_display.rs (16 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: moving a window to the visible workspace on another display tiles it there" {
+    provide { Backend.Memory } {
+        let win = test_window(20)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frame(win, test_frame(1050))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, six, win)
+        record_focused_workspace(mut runtime, six)
+
+        assert (try move_focused(mut runtime, one, test_outputs())) is .Ok(_)
+
+        assert runtime.workspaces.workspace_of(win) == .Some(one)
+        assert DisplaysSuite.must_frame(win) == test_outputs().main().frame
+        assert !park_table_contains(runtime.parked, win)
+        assert test_focused() == .Some(win)
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+        assert focus_tracker_history(runtime.focus).previous == .Some(six)
+    }
+}
+
+test "displays: moving a window to a hidden workspace on another display parks it where it is" {
+    provide { Backend.Memory } {
+        let win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(win)
+            s.refuses_position = .Some(.XLessThan { x: 0 })
+            s.frames.insert(win, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), win)
+        let target = test_ws(2)
+
+        assert (try move_focused(mut runtime, target, test_outputs())) is .Ok(_)
+
+        assert runtime.workspaces.workspace_of(win) == .Some(target)
+        let outs = test_outputs()
+        let displays = outs.frames()
+        let secondary = outs.displays()[1].frame
+        assert DisplaysSuite.must_frame(win) == spaceman.Rect.parked_frame(
+            secondary,
+            displays.view_of(),
+            test_frame(1050),
+        )
+        assert park_table_get(runtime.parked, win) == .Some(test_frame(50))
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(test_frame(50))
+
+        assert (try switch_workspace(mut runtime, target, test_outputs(), .Direct)) is .Ok(_)
+        assert DisplaysSuite.must_frame(win) == outs.main().frame
+        assert !park_table_contains(runtime.parked, win)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "displays: a cross-display move that cannot park leaves the window where it was" {
+    provide { Backend.Memory } {
+        let win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(win)
+            s.refuses_position = .Some(.XNotEquals { x: 1050 })
+            s.frames.insert(win, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, six, win)
+
+        let .Err(error) = (try move_focused(mut runtime, test_ws(2), test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.to_str() == "Window could not be parked in the target workspace"
+        assert runtime.workspaces.workspace_of(win) == .Some(six)
+        assert DisplaysSuite.must_frame(win) == test_frame(1050)
+        assert park_table_is_empty(runtime.parked)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "displays: moving a floating window to a visible workspace on another display carries it" {
+    provide { Backend.Memory } {
+        let floating = test_window(20)
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frame(floating, test_frame(1100))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        runtime.workspaces.own_floating(floating, spaceman.WorkspaceId.six())
+
+        let .Ok(status) = (try move_focused(mut runtime, one, test_outputs())) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+        assert DisplaysSuite.must_frame(floating) == test_frame(100)
+    }
+}
+
+test "displays: a floating window moved to a hidden workspace on another display shows up there" {
+    provide { Backend.Memory } {
+        let floating = test_window(20)
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frame(floating, test_frame(1100))
+        let runtime = test_runtime()
+        runtime.workspaces.own_floating(floating, spaceman.WorkspaceId.six())
+        let target = test_ws(2)
+
+        assert (try move_focused(mut runtime, target, test_outputs())) is .Ok(_)
+        assert park_table_contains(runtime.parked, floating)
+
+        assert (try switch_workspace(mut runtime, target, test_outputs(), .Direct)) is .Ok(_)
+        assert DisplaysSuite.must_frame(floating) == test_frame(100)
+        assert !park_table_contains(runtime.parked, floating)
+    }
+}
+
+test "displays: move-app moves every managed window of the app" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        let other = test_window_for(test_app_launch(3, 3), 20)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(300))
+            s.frames.insert(other, test_frame(500))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        test_bind(mut runtime, one, other)
+        runtime.memory.bundles.insert(first.app, "com.example.Test")
+        runtime.memory.bundles.insert(other.app, "com.example.Other")
+
+        let .Ok(status) = (try move_app(mut runtime, "com.example.Test", six, test_outputs())) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+        assert runtime.workspaces.workspace_of(first) == .Some(six)
+        assert runtime.workspaces.workspace_of(second) == .Some(six)
+        assert runtime.workspaces.workspace_of(other) == .Some(one)
+    }
+}
+
+test "displays: move-app moves floating windows too" {
+    provide { Backend.Memory } {
+        let tile = test_window(10)
+        let floating = test_window(11)
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        Backend.TestControl.set_frame(floating, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.own_floating(floating, one)
+        runtime.memory.bundles.insert(tile.app, "com.example.Test")
+
+        assert (try move_app(mut runtime, "com.example.Test", six, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.workspace_of(tile) == .Some(six)
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+
+        forget_window(mut runtime, six, tile)
+        assert (try move_app(mut runtime, "com.example.Test", one, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+    }
+}
+
+test "displays: cross-display route and recall park off source display when target edge is refused" {
+    provide { Backend.Memory } {
+        let target = test_ws(2)
+        for recall in [false, true] {
+            Backend.TestControl.reset_state()
+            let id = test_window(20)
+            fake_update_state { mut s =>
+                s.frames.insert(id, test_frame(1050))
+                s.observation = .Some(test_observation(id, test_frame(1050)))
+                s.focused = .Some(id)
+                s.refuses_position = .Some(.XLessThan { x: 0 })
+            }
+            let config = if recall {
+                spaceman.config.Config.default()
+            } else {
+                test_parse_config(
+                    "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2",
+                )
+            }
+            let runtime = test_runtime_with_config(move config)
+            if recall {
+                let memory = spaceman.WindowMemory.default()
+                let _ = memory.record(
+                    "com.example.Test",
+                    [spaceman.RememberedWindow {
+                        workspace: target
+                        frame: test_frame(1050)
+                        floating: false
+                        tile: .None
+                        document: .None
+                        title: .None
+                    }],
+                    1,
+                )
+                runtime.restore_window_memory(move memory)
+            }
+
+            let .Ok(status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+                assert false
+                return
+            }
+            assert status.failed == 0
+            assert runtime.workspaces.workspace_of(id) == .Some(target)
+            assert park_table_contains(runtime.parked, id)
+            let frames = test_outputs().frames()
+            assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(id), frames.view_of())
+        }
+    }
+}
+
+test "displays: a recalled window keeps its placement across a refused first park" {
+    provide { Backend.Memory } {
+        let target = test_ws(7)
+        let remembered = test_rect(1300, 40, 400, 300)
+        for floating in [false, true] {
+            Backend.TestControl.reset_state()
+            let id = test_window(20)
+            fake_update_state { mut s =>
+                s.frames.insert(id, test_frame(100))
+                s.observation = .Some(test_observation(id, test_frame(100)))
+                s.focused = .Some(id)
+                s.refuses_position = .Some(.XNotEquals { x: 100 })
+            }
+            let runtime = test_runtime()
+            let memory = spaceman.WindowMemory.default()
+            let _ = memory.record(
+                "com.example.Test",
+                [spaceman.RememberedWindow {
+                    workspace: target
+                    frame: remembered
+                    floating
+                    tile: .None
+                    document: .None
+                    title: .None
+                }],
+                1,
+            )
+            runtime.restore_window_memory(move memory)
+
+            let .Ok(first_status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+                assert false
+                return
+            }
+            assert first_status.failed > 0
+            assert runtime.workspaces.workspace_of_any(id) == .None
+            assert !park_table_contains(runtime.parked, id)
+
+            fake_update_state { mut s =>
+                s.refuses_position = .None
+            }
+            let .Ok(second_status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+                assert false
+                return
+            }
+            assert second_status.failed == 0
+            if floating {
+                assert runtime.workspaces.floating_workspace_of(id) == .Some(target)
+                let .Some(recovery) = park_table_get(runtime.parked, id) else {
+                    assert false
+                    return
+                }
+                assert recovery.x == remembered.x && recovery.y == remembered.y
+            } else {
+                assert runtime.workspaces.workspace_of(id) == .Some(target)
+                assert park_table_contains(runtime.parked, id)
+            }
+            let frames = test_outputs().frames()
+            assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(id), frames.view_of())
+        }
+    }
+}
+
+test "displays: switching away parks a floating window dragged to another display off that display" {
+    provide { Backend.Memory } {
+        for refuse in [true, false] {
+            Backend.TestControl.reset_state()
+            let floating = test_window(20)
+            let config = test_parse_config(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+            )
+            let refusal: Option<FakePositionRefusal> = if refuse {
+                .Some(.XLessThan { x: 0 })
+            } else {
+                .None
+            }
+            fake_update_state { mut s =>
+                s.frames.insert(floating, test_frame(50))
+                s.observation = .Some(test_observation(floating, test_frame(50)))
+                s.refuses_position = refusal
+            }
+            let runtime = test_runtime_with_config(move config)
+            let one = spaceman.WorkspaceId.one()
+            let two = test_ws(2)
+            assert (try cycle_workspace(mut runtime, test_outputs())) is .Ok(_)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+
+            Backend.TestControl.set_frame(floating, test_frame(1050))
+            Backend.TestControl.set_observation(.Some(test_observation(floating, test_frame(1050))))
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+            let _ = Backend.TestControl.take_calls()
+
+            assert (try switch_workspace(mut runtime, two, test_outputs(), .Direct)) is .Ok(_)
+            let outs = test_outputs()
+            let displays = outs.frames()
+            let secondary = outs.displays()[1].frame
+            assert DisplaysSuite.must_frame(floating) == spaceman.Rect.parked_frame(
+                secondary,
+                displays.view_of(),
+                test_frame(1050),
+            )
+            assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(floating), displays.view_of())
+            assert park_table_get(runtime.parked, floating) == .Some(test_frame(1050))
+            assert Backend.TestControl.persisted_parked().get_cloned(floating) == .Some(test_frame(1050))
+
+            assert (try switch_workspace(mut runtime, one, test_outputs(), .Direct)) is .Ok(_)
+            assert DisplaysSuite.must_frame(floating) == test_frame(1050)
+            assert !park_table_contains(runtime.parked, floating)
+        }
+    }
+}
+
+test "displays: moving a dragged floating window to hidden workspace on main parks off actual display" {
+    provide { Backend.Memory } {
+        let floating = test_window(20)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(floating)
+            s.frames.insert(floating, test_frame(50))
+            s.observation = .Some(test_observation(floating, test_frame(50)))
+            s.refuses_position = .Some(.XLessThan { x: 0 })
+        }
+        let runtime = test_runtime_with_config(move config)
+        assert (try cycle_workspace(mut runtime, test_outputs())) is .Ok(_)
+        Backend.TestControl.set_frame(floating, test_frame(1050))
+        Backend.TestControl.set_observation(.Some(test_observation(floating, test_frame(1050))))
+        let dropped = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(floating, (1250, 30))
+            phase: .Commit
+            outputs: test_outputs()
+        })
+        assert dropped is .Some(.Status { result: .Ok(_), .. })
+
+        let two = test_ws(2)
+        assert (try move_focused(mut runtime, two, test_outputs())) is .Ok(_)
+        let outs = test_outputs()
+        let displays = outs.frames()
+        let secondary = outs.displays()[1].frame
+        assert DisplaysSuite.must_frame(floating) == spaceman.Rect.parked_frame(
+            secondary,
+            displays.view_of(),
+            test_frame(1050),
+        )
+        assert park_table_get(runtime.parked, floating) == .Some(test_frame(50))
+
+        assert (try switch_workspace(mut runtime, two, test_outputs(), .Direct)) is .Ok(_)
+        assert DisplaysSuite.must_frame(floating) == test_frame(50)
+        assert !park_table_contains(runtime.parked, floating)
+    }
+}
+
+test "displays: moving a floating window dragged to a third display restores on target display" {
+    provide { Backend.Memory } {
+        let target = test_ws(2)
+        let (runtime, id) = DisplaysSuite.third_display_float_setup(2500)
+        let .Ok(moved) = (try move_focused(mut runtime, target, test_three_outputs())) else {
+            assert false
+            return
+        }
+        assert moved.failed == 0
+        assert runtime.workspaces.floating_workspace_of(id) == .Some(target)
+        let three = test_three_outputs()
+        let displays = three.frames()
+        let third = three.displays()[2].frame
+        assert DisplaysSuite.must_frame(id) == spaceman.Rect.parked_frame(
+            third,
+            displays.view_of(),
+            test_frame(2500),
+        )
+        assert park_table_get(runtime.parked, id) == .Some(test_frame(500))
+        assert Backend.TestControl.persisted_parked().get_cloned(id) == .Some(test_frame(500))
+
+        let .Ok(switched) = (try switch_workspace(mut runtime, target, test_three_outputs(), .Direct)) else {
+            assert false
+            return
+        }
+        assert switched.failed == 0
+        assert DisplaysSuite.must_frame(id) == test_frame(500)
+        assert !park_table_contains(runtime.parked, id)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert (try cycle_workspace(mut runtime, test_three_outputs())) is .Ok(_)
+        assert DisplaysSuite.must_frame(id) == test_frame(500)
+        assert runtime.workspaces.floating_workspace_of(id) == .Some(target)
+
+        let (visible_rt, visible_id) = DisplaysSuite.third_display_float_setup(2500)
+        let .Ok(vis_moved) = (try move_focused(
+            mut visible_rt,
+            spaceman.WorkspaceId.one(),
+            test_three_outputs(),
+        )) else {
+            assert false
+            return
+        }
+        assert vis_moved.failed == 0
+        assert DisplaysSuite.must_frame(visible_id) == test_frame(500)
+    }
+}
+
+test "displays: moving floating window back before cross-display park settles restores on main" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        fake_update_state { mut s =>
+            s.frames.insert(win, test_frame(50))
+            s.server_frames.insert(win, test_frame(50))
+            s.focused = .Some(win)
+            s.frontmost = .Some(win.app)
+            s.observation = .Some(test_observation(win, test_frame(50)))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, win)
+        runtime.memory.bundles.insert(win.app, "com.example.Test")
+
+        DisplaysSuite.act_clean(mut runtime, .ToggleFloat, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(one)
+        let floated = DisplaysSuite.must_frame(win)
+        let lifted = spaceman.Rect.centered_float(test_outputs().main().frame, test_frame(50))
+        assert floated == lifted
+
+        fake_update_state { mut s =>
+            s.frozen_server_frames = true
+        }
+        DisplaysSuite.act_clean(
+            mut runtime,
+            .MoveApp { bundle_id: "com.example.Test", workspace: test_ws(7) },
+            test_outputs(),
+        )
+        let park = DisplaysSuite.must_frame(win)
+        assert park_table_get(runtime.parked, win) == .Some(spaceman.Rect {
+            x: lifted.x + 1000
+            y: lifted.y
+            width: lifted.width
+            height: lifted.height
+        })
+        Backend.TestControl.set_frame(win, test_frame(50))
+        Backend.TestControl.set_focused(.None)
+
+        DisplaysSuite.act_clean(
+            mut runtime,
+            .MoveApp { bundle_id: "com.example.Test", workspace: one },
+            test_outputs(),
+        )
+        let newer = DisplaysSuite.must_frame(win)
+        assert newer == lifted
+
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.server_frames.insert(win, park)
+            s.server_frames.insert(win, newer)
+            s.observation = .Some(test_observation(win, newer))
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        let .Ok(status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(one)
+        assert !park_table_contains(runtime.parked, win)
+        assert (fake_inspect_state { s => s.server_frames.get_cloned(win) }) == .Some(lifted)
+        assert DisplaysSuite.must_frame(win) == lifted
+    }
+}
+
+test "displays: moving workspace relocates pending parked float onto target display" {
+    provide { Backend.Memory } {
+        for temporarily_unavailable in [true, false] {
+            Backend.TestControl.reset_state()
+            let win = test_window(10)
+            fake_update_state { mut s =>
+                s.focused = .Some(win)
+                s.frontmost = .Some(win.app)
+                s.frames.insert(win, test_frame(50))
+                s.observation = .Some(test_observation(win, test_frame(50)))
+            }
+            let config = test_parse_config(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+            )
+            let runtime = test_runtime_with_config(move config)
+            let one = spaceman.WorkspaceId.one()
+            let two = spaceman.WorkspaceId.two()
+            DisplaysSuite.act_clean(mut runtime, .Retile, test_outputs())
+            DisplaysSuite.act_clean(
+                mut runtime,
+                .MoveApp { bundle_id: "com.example.Test", workspace: two },
+                test_outputs(),
+            )
+            let injected: Option<ApplyOutcome> = if temporarily_unavailable {
+                .Some(.Unavailable)
+            } else {
+                .None
+            }
+            fake_update_state { mut s =>
+                s.focused = .None
+                s.position_outcome = injected
+            }
+            let .Ok(back) = test_run_action(
+                mut runtime,
+                .MoveApp { bundle_id: "com.example.Test", workspace: one },
+                test_outputs(),
+            ) else {
+                assert false
+                return
+            }
+            let expected_failed: u64 = if temporarily_unavailable { 1 } else { 0 }
+            assert back.failed == expected_failed
+
+            fake_update_state { mut s =>
+                s.position_outcome = .None
+            }
+            DisplaysSuite.act_clean(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: .Next },
+                test_outputs(),
+            )
+            assert runtime.workspaces.assignment(one) == .Secondary
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+            for _ in 0..2 {
+                let current = DisplaysSuite.must_frame(win)
+                Backend.TestControl.set_observation(.Some(test_observation(win, current)))
+                DisplaysSuite.act_clean(mut runtime, .Retile, test_outputs())
+            }
+            assert !park_table_contains(runtime.parked, win)
+            assert !Backend.TestControl.persisted_parked().contains(win)
+            assert DisplaysSuite.must_frame(win) == test_frame(1050)
+        }
+    }
+}
+
+test "displays: display pointer follow uses dragged float actual display" {
+    provide { Backend.Memory } {
+        let rt1 = DisplaysSuite.dragged_float_pointer_setup((100, 100))
+        Backend.TestControl.set_focused(.Some(test_window(20)))
+        let _ = rt1.execute(.Action { action: .CycleFocus, outputs: test_outputs() })
+        assert DisplaysSuite.warp_calls() == [(1250, 170)]
+
+        let rt2 = DisplaysSuite.dragged_float_pointer_setup((1500, 300))
+        Backend.TestControl.set_focused(.Some(test_window(20)))
+        let _ = rt2.execute(.Action { action: .CycleFocus, outputs: test_outputs() })
+        assert DisplaysSuite.warp_calls().is_empty()
+
+        let rt3 = DisplaysSuite.dragged_float_pointer_setup((100, 100))
+        let _ = rt3.execute(.Action {
+            action: .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() }
+            outputs: test_outputs()
+        })
+        let _ = Backend.TestControl.take_calls()
+        let _ = rt3.execute(.Action {
+            action: .SwitchWorkspace { workspace: spaceman.WorkspaceId.one() }
+            outputs: test_outputs()
+        })
+        assert DisplaysSuite.warp_calls() == [(1250, 170)]
+    }
+}
+
+test "displays: move-app retires confirmed closed hidden window and moves live siblings" {
+    provide { Backend.Memory } {
+        let third = test_ws(3)
+        let other_app_win = test_window_for(test_app_launch(2, 2), 90)
+
+        for closed_id in [10u32, 20u32, 30u32] {
+            let runtime = DisplaysSuite.move_app_closed_fixture(other_app_win)
+            Backend.TestControl.remove_frame(test_window(closed_id))
+            for _ in 0..3 {
+                assert (try cycle_workspace(mut runtime, test_outputs())) is .Ok(_)
+            }
+            let .Ok(status) = (try move_app(mut runtime, "com.example.Test", third, test_outputs())) else {
+                assert false
+                return
+            }
+            assert status.failed == 0
+            assert status.hud.is_some()
+            assert runtime.workspaces.workspace_of(test_window(closed_id)) == .None
+            assert !park_table_contains(runtime.parked, test_window(closed_id))
+            assert !Backend.TestControl.persisted_parked().contains(test_window(closed_id))
+            for live_id in [10u32, 20u32, 30u32] {
+                if live_id != closed_id {
+                    assert runtime.workspaces.workspace_of(test_window(live_id)) == .Some(third)
+                    assert park_table_contains(runtime.parked, test_window(live_id))
+                }
+            }
+        }
+
+        let all_closed = DisplaysSuite.move_app_closed_fixture(other_app_win)
+        for id in [10u32, 20u32, 30u32] {
+            Backend.TestControl.remove_frame(test_window(id))
+        }
+        let .Err(error) = (try move_app(mut all_closed, "com.example.Test", third, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.to_str() == "No managed window found for com.example.Test"
+        for id in [10u32, 20u32, 30u32] {
+            assert all_closed.workspaces.workspace_of(test_window(id)) == .None
+            assert !park_table_contains(all_closed.parked, test_window(id))
+        }
+
+        let transient = DisplaysSuite.move_app_closed_fixture(other_app_win)
+        let w10 = test_window(10)
+        let w10_frame = DisplaysSuite.must_frame(w10)
+        Backend.TestControl.set_server_frame(w10, w10_frame)
+        Backend.TestControl.remove_frame(w10)
+        assert (try move_app(mut transient, "com.example.Test", third, test_outputs())) is .Ok(_)
+        assert transient.workspaces.workspace_of(w10) == .Some(third)
+        assert park_table_contains(transient.parked, w10)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// display_disconnect.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: visible tiled window left in bottom-right sliver keeps slot and retiles" {
+    provide { Backend.Memory } {
+        let external = DisplaysSuite.external_1080p()
+        let built_in = DisplaysSuite.builtin_1512()
+        let browser = DisplaysSuite.app_window(10, 100)
+        let parked_windows = [
+            (spaceman.WorkspaceId.one(), DisplaysSuite.app_window(20, 200)),
+            (test_ws(2), DisplaysSuite.app_window(21, 201)),
+            (test_ws(3), DisplaysSuite.app_window(22, 202)),
+            (test_ws(4), DisplaysSuite.app_window(23, 203)),
+        ]
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 'B'\nmonitor = 'main'",
+        )
+        let ws_b = DisplaysSuite.parse_ws("B")
+        let ext_displays = external.frames()
+        let parked_map = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        Backend.TestControl.set_frame(browser, external.main().frame)
+        for (_, win) in parked_windows {
+            let original = test_rect(0, 34, 1502, 898)
+            let parked_pos = spaceman.Rect.parked_frame(
+                external.main().frame,
+                ext_displays.view_of(),
+                original,
+            )
+            Backend.TestControl.set_frame(win, parked_pos)
+            parked_map.insert(win, original)
+        }
+        Backend.TestControl.seed_parked(parked_map.clone())
+        Backend.TestControl.set_focused(.Some(browser))
+        Backend.TestControl.set_frontmost(.Some(browser.app))
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            "com.example.Browser",
+            browser,
+            external.main().frame,
+        )))
+        let runtime = WorkspaceRuntime.new(.Both, move parked_map, move config, .None)
+        for (ws, win) in parked_windows {
+            test_bind(mut runtime, ws, win)
+        }
+        assert (try switch_workspace(mut runtime, ws_b, external.clone(), .Direct)) is .Ok(_)
+        assert (try cycle_workspace(mut runtime, external)) is .Ok(_)
+
+        let .Some(slot_before) = runtime.workspaces.engine(ws_b).slot_for_window(browser) else {
+            assert false
+            return
+        }
+        let sliver = DisplaysSuite.bottom_right_sliver()
+        assert !built_in.main().frame.contains_center(sliver)
+        Backend.TestControl.set_frame(browser, sliver)
+
+        assert (try cycle_workspace(mut runtime, built_in.clone())) is .Ok(_)
+        assert runtime.workspaces.workspace_of(browser) == .Some(ws_b)
+        assert runtime.workspaces.engine(ws_b).slot_for_window(browser) == .Some(slot_before)
+        assert DisplaysSuite.must_frame(browser) == built_in.main().frame
+        assert built_in.main().frame.contains_center(DisplaysSuite.must_frame(browser))
+
+        for (ws, win) in parked_windows {
+            assert runtime.workspaces.workspace_of(win) == .Some(ws)
+            assert park_table_contains(runtime.parked, win)
+            assert !built_in.main().frame.contains_center(DisplaysSuite.must_frame(win))
+        }
+    }
+}
+
+test "displays: transient recovery failure after disconnect preserves slot until window moves back" {
+    provide { Backend.Memory } {
+        let external = DisplaysSuite.external_1080p()
+        let built_in = DisplaysSuite.builtin_1512()
+        let browser = DisplaysSuite.app_window(10, 100)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_frame(browser, external.main().frame)
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            "com.example.Browser",
+            browser,
+            external.main().frame,
+        )))
+        let runtime = test_runtime()
+        assert (try cycle_workspace(mut runtime, external)) is .Ok(_)
+        let slot_before = runtime.workspaces.engine(one).slots()[0].id
+
+        fake_update_state { mut s =>
+            s.frames.insert(browser, DisplaysSuite.bottom_right_sliver())
+            s.managed_outcome = .Some(.Unavailable)
+        }
+        let .Ok(first) = (try cycle_workspace(mut runtime, built_in.clone())) else {
+            assert false
+            return
+        }
+        assert first.failed >= 1
+        assert runtime.workspaces.workspace_of(browser) == .Some(one)
+        assert runtime.omitted_windows.contains(browser)
+
+        fake_update_state { mut s =>
+            s.managed_outcome = .None
+        }
+        let .Ok(second) = (try cycle_workspace(mut runtime, built_in.clone())) else {
+            assert false
+            return
+        }
+        assert second.failed == 0
+        assert runtime.workspaces.workspace_of(browser) == .Some(one)
+        assert runtime.workspaces.engine(one).slots()[0].id == slot_before
+        assert DisplaysSuite.must_frame(browser) == built_in.main().frame
+        assert runtime.omitted_windows.is_empty()
+    }
+}
+
+test "displays: multi-window workspace keeps order when one tile is stranded after disconnect" {
+    provide { Backend.Memory } {
+        let external = DisplaysSuite.external_1080p()
+        let built_in = DisplaysSuite.builtin_1512()
+        let left = DisplaysSuite.app_window(10, 100)
+        let right = DisplaysSuite.app_window(10, 101)
+        let one = spaceman.WorkspaceId.one()
+        let left_rect = test_rect(0, 0, 960, 1080)
+        let right_rect = test_rect(960, 0, 960, 1080)
+        fake_update_state { mut s =>
+            s.frames.insert(left, left_rect)
+            s.frames.insert(right, right_rect)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Browser",
+                left,
+                [(left, left_rect), (right, right_rect)],
+            ))
+        }
+        let runtime = test_runtime()
+        assert (try cycle_workspace(mut runtime, external)) is .Ok(_)
+        let slots_before: Vec<(spaceman.SlotId, Option<spaceman.PhysicalWindowId>)> = []
+        for slot in runtime.workspaces.engine(one).slots() {
+            slots_before.push((slot.id, slot.bound_window()))
+        }
+
+        Backend.TestControl.set_frame(left, test_rect(0, 0, 960, 982))
+        Backend.TestControl.set_frame(right, DisplaysSuite.bottom_right_sliver())
+        assert (try cycle_workspace(mut runtime, built_in)) is .Ok(_)
+
+        let slots_after: Vec<(spaceman.SlotId, Option<spaceman.PhysicalWindowId>)> = []
+        for slot in runtime.workspaces.engine(one).slots() {
+            slots_after.push((slot.id, slot.bound_window()))
+        }
+        assert slots_after == slots_before
+        assert DisplaysSuite.must_frame(left) == test_rect(0, 0, 756, 982)
+        assert DisplaysSuite.must_frame(right) == test_rect(756, 0, 756, 982)
+    }
+}
+
+test "displays: stranded floating window on visible workspace returns to built-in display" {
+    provide { Backend.Memory } {
+        let external = DisplaysSuite.external_1080p()
+        let built_in = DisplaysSuite.builtin_1512()
+        let dialog = DisplaysSuite.app_window(10, 100)
+        let initial = test_rect(1200, 300, 500, 400)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Dialog'\naction = 'float'",
+        )
+        Backend.TestControl.set_frame(dialog, initial)
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            "com.example.Dialog",
+            dialog,
+            initial,
+        )))
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        assert (try cycle_workspace(mut runtime, external)) is .Ok(_)
+        assert runtime.workspaces.floating_workspace_of(dialog) == .Some(one)
+
+        Backend.TestControl.set_frame(dialog, test_rect(1511, 950, 500, 400))
+        assert (try cycle_workspace(mut runtime, built_in.clone())) is .Ok(_)
+        assert runtime.workspaces.floating_workspace_of(dialog) == .Some(one)
+        let recovered = DisplaysSuite.must_frame(dialog)
+        assert recovered.width == 500 && recovered.height == 400
+        assert built_in.main().frame.contains_center(recovered)
+    }
+}
+
+test "displays: off-display window being dragged with mouse down is not yanked back" {
+    provide { Backend.Memory } {
+        let built_in = DisplaysSuite.builtin_1512()
+        let browser = DisplaysSuite.app_window(10, 100)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_frame(browser, built_in.main().frame)
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            "com.example.Browser",
+            browser,
+            built_in.main().frame,
+        )))
+        let runtime = test_runtime()
+        assert (try cycle_workspace(mut runtime, built_in.clone())) is .Ok(_)
+
+        let sliver = DisplaysSuite.bottom_right_sliver()
+        let dragging_obs = test_observation_for("com.example.Browser", browser, built_in.main().frame)
+        dragging_obs.mouse_down = true
+        fake_update_state { mut s =>
+            s.frames.insert(browser, sliver)
+            s.mouse_down = true
+        }
+        Backend.TestControl.set_observation(.Some(move dragging_obs))
+        let _ = Backend.TestControl.take_calls()
+
+        assert (try cycle_workspace(mut runtime, built_in.clone())) is .Ok(_)
+        assert DisplaysSuite.must_frame(browser) == sliver
+        assert runtime.workspaces.workspace_of(browser) == .Some(one)
+        assert !runtime.omitted_windows.contains(browser)
+
+        let released_obs = test_observation_for("com.example.Browser", browser, built_in.main().frame)
+        Backend.TestControl.set_mouse_down(.Off)
+        Backend.TestControl.set_observation(.Some(move released_obs))
+        assert (try cycle_workspace(mut runtime, built_in.clone())) is .Ok(_)
+        assert DisplaysSuite.must_frame(browser) == built_in.main().frame
+        assert runtime.workspaces.workspace_of(browser) == .Some(one)
+    }
+}
+
+test "displays: ordered-out window off display is not moved by stranded recovery" {
+    provide { Backend.Memory } {
+        let external = DisplaysSuite.external_1080p()
+        let built_in = DisplaysSuite.builtin_1512()
+        let win = DisplaysSuite.app_window(10, 100)
+        Backend.TestControl.set_frame(win, external.main().frame)
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            "com.example.App",
+            win,
+            external.main().frame,
+        )))
+        let runtime = test_runtime()
+        assert (try cycle_workspace(mut runtime, external)) is .Ok(_)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(win)
+            s.server_frames.insert(win, DisplaysSuite.bottom_right_sliver())
+            let _ = s.ordered_out.insert(win.window_id)
+        }
+        let _ = Backend.TestControl.take_calls()
+
+        assert (try cycle_workspace(mut runtime, built_in)) is .Ok(_)
+        assert !DisplaysSuite.has_move_call(win)
+    }
+}
+
+test "displays: clamshell display change does not adopt hidden windows when repark is transiently gone" {
+    provide { Backend.Memory } {
+        let before = DisplaysSuite.builtin_1512()
+        let after = DisplaysSuite.external_1080p()
+        let external = after.main().frame
+        let active = test_window(10)
+        let hidden_win = test_window(11)
+        let hidden_ws = test_ws(2)
+        let original = test_rect(0, 31, 1512, 951)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, original))
+            s.frontmost = .Some(active.app)
+            s.frames.insert(active, original)
+            s.server_frames.insert(hidden_win, external)
+        }
+        let runtime = test_runtime_with_parked([(hidden_win, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), active)
+        test_bind(mut runtime, hidden_ws, hidden_win)
+        runtime.note_outputs(before)
+
+        let iterations = REPARK_ATTEMPT_LIMIT.to_u64() + 3
+        for _ in 0..=iterations {
+            follow_displays(mut runtime, after)
+            let .Some(server_frames) = Backend.window_server_frames() else {
+                assert false
+                return
+            }
+            let visible = visible_workspaces(runtime, after)
+            let failed: u64 = 0
+            let _ = park_inactive(mut runtime, after, visible.view_of(), server_frames, mut failed)
+        }
+
+        assert runtime.workspaces.workspace_of(hidden_win) == .Some(hidden_ws)
+        assert park_table_contains(runtime.parked, hidden_win)
+        assert park_table_awaits_display(runtime.parked, hidden_win)
+
+        Backend.TestControl.set_frame(hidden_win, external)
+        follow_displays(mut runtime, after)
+        assert !park_table_awaits_display(runtime.parked, hidden_win)
+        assert runtime.workspaces.workspace_of(hidden_win) == .Some(hidden_ws)
+        let expected = spaceman.Rect.parked_frame(external, [external], external)
+        assert DisplaysSuite.must_frame(hidden_win).x == expected.x
+    }
+}
+
+test "displays: restore-all sends a window from an unplugged display to main" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let displays = all.displays()
+        let original = test_frame(displays[1].frame.x + 100)
+        let win = test_window(60)
+        for remaining_covers_it in [false, true] {
+            Backend.TestControl.reset_state()
+            fake_update_state { mut s =>
+                s.frames.insert(win, original)
+                s.observation = .Some(test_observation(win, original))
+                s.focused = .Some(win)
+                s.frontmost = .Some(win.app)
+            }
+            let runtime = test_runtime()
+            Backend.TestControl.set_frame(win, original)
+            DisplaysSuite.act_clean(mut runtime, .Retile, all)
+            Backend.TestControl.set_frame(win, original)
+            DisplaysSuite.act_clean(mut runtime, .ToggleFloat, all)
+            Backend.TestControl.set_frame(win, original)
+            DisplaysSuite.act_clean(mut runtime, .SelectWorkspace { workspace: test_ws(7) }, all)
+            assert park_table_get(runtime.parked, win) == .Some(original)
+
+            let remaining = displays[2].clone()
+            if remaining_covers_it {
+                remaining.frame = displays[1].frame
+            }
+            let connected = test_outputs_from([displays[0].clone(), move remaining])
+            assert runtime.execute(.RestoreAll { outputs: .Some(move connected) }) == .Some(.Restored { failed: 0 })
+            assert !Backend.TestControl.persisted_parked().contains(win)
+            assert all.main().frame.contains_center(DisplaysSuite.must_frame(win))
+        }
+    }
+}
+
+test "displays: two-to-one unplug recovers zero-px visible and parks newly hidden workspace" {
+    provide { Backend.Memory } {
+        let built_in_output = DisplayOutput {
+            id: "builtin-1512"
+            name: "Built-in"
+            frame: test_rect(0, 0, 1512, 982)
+            is_main: true
+        }
+        let external_output = DisplayOutput {
+            id: "external-1080p"
+            name: "External"
+            frame: test_rect(1512, 0, 1920, 1080)
+            is_main: false
+        }
+        let two_displays = test_outputs_from([built_in_output.clone(), external_output])
+        let one_display = test_outputs_from([built_in_output.clone()])
+
+        let visible_tile = DisplaysSuite.app_window(10, 100)
+        let visible_float = DisplaysSuite.app_window(11, 101)
+        let hidden_ext_win = DisplaysSuite.app_window(12, 102)
+        let minimized_tile = DisplaysSuite.app_window(13, 103)
+        let on_builtin = test_rect(50, 50, 700, 600)
+        let on_external = test_rect(1700, 100, 800, 600)
+
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 1\nmonitor = 'main'\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary'",
+        )
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                DisplaysSuite.complete_app(visible_tile, "com.example.Tile", on_builtin, .On, .On),
+                DisplaysSuite.complete_app(visible_float, "com.example.Float", on_builtin, .Off, .Off),
+                DisplaysSuite.complete_app(hidden_ext_win, "com.example.External", on_external, .On, .Off),
+                DisplaysSuite.complete_app(minimized_tile, "com.example.Minimized", on_builtin, .On, .Off),
+            ]
+        }
+        fake_update_state { mut s =>
+            s.frames.insert(visible_tile, on_builtin)
+            s.frames.insert(visible_float, on_builtin)
+            s.frames.insert(hidden_ext_win, on_external)
+            s.frames.insert(minimized_tile, on_builtin)
+            s.focused = .Some(visible_tile)
+            s.frontmost = .Some(visible_tile.app)
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        let ws6 = test_ws(6)
+        assert (try cycle_workspace(mut runtime, two_displays)) is .Ok(_)
+        runtime.workspaces.show_on("builtin-1512", one)
+        assert runtime.workspaces.workspace_of(visible_tile) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(visible_float) == .Some(one)
+        assert runtime.workspaces.workspace_of(hidden_ext_win) == .Some(ws6)
+        assert runtime.workspaces.workspace_of(minimized_tile) == .Some(one)
+
+        let zero_px_off = test_rect(2000, 120, 800, 600)
+        assert !spaceman.Rect.shows_on(zero_px_off, [built_in_output.frame])
+        fake_update_state { mut s =>
+            for win in [visible_tile, visible_float, hidden_ext_win, minimized_tile] {
+                s.frames.insert(win, zero_px_off)
+                let _ = s.ordered_out.insert(win.window_id)
+            }
+            let _ = s.set_aside.insert(minimized_tile)
+        }
+        let _ = Backend.TestControl.take_calls()
+
+        assert (try cycle_workspace(mut runtime, one_display)) is .Ok(_)
+        assert runtime.workspaces.workspace_of(visible_tile) == .Some(one)
+        assert built_in_output.frame.contains_center(DisplaysSuite.must_frame(visible_tile))
+        assert runtime.workspaces.floating_workspace_of(visible_float) == .Some(one)
+        assert built_in_output.frame.contains_center(DisplaysSuite.must_frame(visible_float))
+        assert !DisplaysSuite.has_move_call(minimized_tile)
+
+        assert runtime.workspaces.workspace_of(hidden_ext_win) == .Some(ws6)
+        let .Some(recorded) = park_table_get(runtime.parked, hidden_ext_win) else {
+            assert false
+            return
+        }
+        assert built_in_output.frame.contains_center(recorded)
+        assert Backend.TestControl.persisted_parked().get_cloned(hidden_ext_win) == .Some(recorded)
+
+        assert runtime.restore_all() == 0
+        assert built_in_output.frame.contains_center(DisplaysSuite.must_frame(hidden_ext_win))
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "displays: restore-all clamps two-px sliver recovery frame onto remaining display" {
+    provide { Backend.Memory } {
+        let built_in = DisplaysSuite.builtin_1512()
+        let win = DisplaysSuite.app_window(10, 100)
+        let two_px_sliver = test_rect(1510, 100, 800, 600)
+        assert spaceman.Rect.shows_on(two_px_sliver, [built_in.main().frame])
+        assert !built_in.main().frame.contains_center(two_px_sliver)
+
+        let parked_pos = spaceman.Rect.parked_frame(
+            built_in.main().frame,
+            [built_in.main().frame],
+            two_px_sliver,
+        )
+        Backend.TestControl.set_frame(win, parked_pos)
+        let runtime = test_runtime_with_parked([(win, two_px_sliver)])
+        runtime.note_outputs(built_in)
+
+        assert runtime.restore_all() == 0
+        assert built_in.main().frame.contains_center(DisplaysSuite.must_frame(win))
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "displays: window stranded on unplugged display still parks when ignore rule matches" {
+    provide { Backend.Memory } {
+        let built_in = DisplaysSuite.builtin_1512().displays()[0].clone()
+        let external = DisplayOutput {
+            id: "external-1080p"
+            name: "External"
+            frame: test_rect(1512, 0, 1920, 1080)
+            is_main: false
+        }
+        let two_displays = test_outputs_from([built_in.clone(), external])
+        let one_display = DisplaysSuite.builtin_1512()
+        let stranded = DisplaysSuite.app_window(12, 102)
+        let on_external = test_rect(1700, 100, 800, 600)
+        fake_update_state { mut s =>
+            s.frames.insert(stranded, on_external)
+            s.rule_probes.insert(102u32, WindowRuleProbe {
+                bundle_id: "com.example.Test"
+                title: .Some("Keep Visible")
+                resolved: true
+            })
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'ignore'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, stranded)
+        runtime.note_outputs(two_displays)
+        runtime.note_outputs(one_display)
+
+        let failed: u64 = 0
+        let visible = visible_workspaces(runtime, one_display)
+        let .Some(server_frames) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let _ = park_inactive(mut runtime, one_display, visible.view_of(), server_frames, mut failed)
+
+        assert runtime.workspaces.workspace_of_any(stranded) == .Some(hidden)
+        let .Some(recorded) = park_table_get(runtime.parked, stranded) else {
+            assert false
+            return
+        }
+        assert built_in.frame.contains_center(recorded)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reconnect_unsettled.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: a tile returns to its reconnected display" {
+    provide { Backend.Memory } {
+        let actual = DisplaysSuite.tile_frame_after_reconnect(DisplaysSuite.ReconnectCase {})
+        assert actual == test_outputs().displays()[1].frame
+    }
+}
+
+test "displays: control a settled layout returns to its reconnected display" {
+    provide { Backend.Memory } {
+        let actual = DisplaysSuite.tile_frame_after_reconnect(DisplaysSuite.ReconnectCase {
+            settle: true
+        })
+        assert actual == test_outputs().displays()[1].frame
+    }
+}
+
+test "displays: control a focused tile returns to its reconnected display" {
+    provide { Backend.Memory } {
+        let actual = DisplaysSuite.tile_frame_after_reconnect(DisplaysSuite.ReconnectCase {
+            focus_secondary: true
+        })
+        assert actual == test_outputs().displays()[1].frame
+    }
+}
+
+test "displays: a display change disarms readback but keeps a refusing app frozen" {
+    provide { Backend.Memory } {
+        let huddle = test_window(11)
+        let runtime = test_runtime()
+        let outs = test_outputs()
+        let target = outs.main().frame
+        let one = spaceman.WorkspaceId.one().index()
+        runtime.note_outputs(outs)
+        runtime.frame_state[one].applied.insert(huddle, AppliedFrame {
+            target
+            at: Backend.now()
+        })
+        runtime.frame_state[one].constrained.insert(huddle, (target, test_frame(350)))
+        runtime.frame_state[one].apply_attempts.insert(huddle, (target, APPLY_ATTEMPT_LIMIT))
+
+        runtime.note_outputs(outs)
+        assert runtime.frame_state[one].applied.contains(huddle)
+
+        runtime.note_outputs(test_single_output())
+        assert runtime.frame_state[one].applied.is_empty()
+        assert runtime.frame_state[one].constrained.get_cloned(huddle) == .Some((target, test_frame(350)))
+        assert runtime.frame_state[one].apply_attempts.get_cloned(huddle) == .Some((target, APPLY_ATTEMPT_LIMIT))
+    }
+}
+
+test "displays: switching away and back returns a tile to its reconnected display" {
+    provide { Backend.Memory } {
+        let actual = DisplaysSuite.tile_frame_after_reconnect(DisplaysSuite.ReconnectCase {
+            switch_away: true
+        })
+        assert actual == test_outputs().displays()[1].frame
+    }
+}
+
+// ---------------------------------------------------------------------------
+// move_workspace.rs (13 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: move workspace to occupied display promotes source previous and parks displaced" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w3 = test_window(20)
+        let w6 = test_window(30)
+        let w3_normal = test_frame(100)
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.frames.insert(w1, test_frame(50))
+            s.frames.insert(w3, test_main_parked_frame(w3_normal))
+            s.frames.insert(w6, test_frame(1050))
+        }
+        let runtime = test_runtime_with_parked([(w3, w3_normal)])
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, w1)
+        test_bind(mut runtime, three, w3)
+        test_bind(mut runtime, six, w6)
+        let _ = runtime.workspaces.switch(three)
+        let _ = runtime.workspaces.switch(one)
+
+        let .Ok(status) = (try move_workspace_to_display(mut runtime, .Next, test_outputs())) else {
+            assert false
+            return
+        }
+        let outs = test_outputs()
+        let secondary_frame = outs.displays()[1].frame
+        assert runtime.workspaces.assignment(one) == .Secondary
+        assert runtime.workspaces.active_for(.Secondary) == .Some(one)
+        assert runtime.workspaces.previous_for(.Secondary) == .Some(six)
+        assert runtime.workspaces.active_for(.Main) == .Some(three)
+        assert test_focused() == .Some(w1)
+        assert DisplaysSuite.must_frame(w1) == secondary_frame
+        assert DisplaysSuite.must_frame(w3) == outs.main().frame
+        assert park_table_contains(runtime.parked, w6)
+        assert !park_table_contains(runtime.parked, w3)
+        let expected_monitors: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [(one, .Secondary)]
+        assert Backend.TestControl.persisted_workspace_monitors() == expected_monitors
+
+        let calls = Backend.TestControl.recorded_calls()
+        let .Some(reveal_source) = (calls.find_index { c =>
+            c is .SetPosition { window, target } && window == w3 && target == w3_normal
+        }) else {
+            assert false
+            return
+        }
+        let .Some(layout_source) = (calls.find_index { c =>
+            c is .Apply { window, .. } && window == w3
+        }) else {
+            assert false
+            return
+        }
+        let .Some(layout_moved) = (calls.find_index { c =>
+            c is .Apply { window, .. } && window == w1
+        }) else {
+            assert false
+            return
+        }
+        let .Some(park_displaced) = (calls.find_index { c =>
+            c is .SetPosition { window, .. } && window == w6
+        }) else {
+            assert false
+            return
+        }
+        assert reveal_source < layout_source
+        assert layout_source < layout_moved
+        assert layout_moved < park_displaced
+
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.workspace == one
+        assert hud.displays.len() == 2
+        assert hud.displays[0].visible == .Some(three)
+        assert hud.displays[1].visible == .Some(one)
+        assert hud.displays[1].from == .Some(six)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(w3)
+        assert runtime.workspaces.active_for(.Main) == .Some(three)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(one)
+        assert park_table_contains(runtime.parked, w6)
+        assert !park_table_contains(runtime.parked, w1)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(w1)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(one)
+        assert !park_table_contains(runtime.parked, w1)
+    }
+}
+
+test "displays: option-tab after moving focused workspace never reveals the displaced one" {
+    provide { Backend.Memory } {
+        let b = test_window(10)
+        let c = test_window(20)
+        let c_normal = test_frame(100)
+        fake_update_state { mut s =>
+            s.focused = .Some(b)
+            s.frames.insert(b, test_frame(50))
+            s.frames.insert(c, test_main_parked_frame(c_normal))
+        }
+        let runtime = test_runtime_with_parked([(c, c_normal)])
+        let two = spaceman.WorkspaceId.two()
+        let three = spaceman.WorkspaceId.three()
+        let nine = test_ws(9)
+        test_bind(mut runtime, two, b)
+        test_bind(mut runtime, three, c)
+
+        assert (try switch_workspace(mut runtime, nine, test_outputs(), .Direct)) is .Ok(_)
+        assert (try switch_workspace(mut runtime, two, test_outputs(), .Direct)) is .Ok(_)
+        assert test_focused() == .Some(b)
+
+        assert (try switch_workspace(mut runtime, three, test_outputs(), .Direct)) is .Ok(_)
+        assert test_focused() == .Some(c)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(three)
+        assert test_focused() == .Some(c)
+        assert focus_tracker_history(runtime.focus).previous == .Some(two)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(b)
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(three)
+        assert !park_table_contains(runtime.parked, c)
+        assert test_outputs().displays()[1].frame.contains_center(DisplaysSuite.must_frame(c))
+        assert runtime.workspaces.previous_for(.Secondary) == .Some(nine)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(c)
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(three)
+        assert !park_table_contains(runtime.parked, b)
+    }
+}
+
+test "displays: move workspace to empty display and three-display wrap around" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        Backend.TestControl.set_focused(.Some(w1))
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, w1)
+        let three = test_three_outputs()
+
+        assert (try move_workspace_to_display(mut runtime, .Next, three.clone())) is .Ok(_)
+        assert runtime.workspaces.assignment(one) == .Secondary
+        assert DisplaysSuite.must_frame(w1) == three.displays()[1].frame
+
+        assert (try move_workspace_to_display(mut runtime, .Next, three.clone())) is .Ok(_)
+        assert runtime.workspaces.assignment(one) == .Preferred { value: "third-id" }
+        assert DisplaysSuite.must_frame(w1) == three.displays()[2].frame
+
+        assert (try move_workspace_to_display(mut runtime, .Next, three.clone())) is .Ok(_)
+        assert runtime.workspaces.assignment(one) == .Main
+        assert DisplaysSuite.must_frame(w1) == three.displays()[0].frame
+
+        assert (try move_workspace_to_display(mut runtime, .Prev, three.clone())) is .Ok(_)
+        assert runtime.workspaces.assignment(one) == .Preferred { value: "third-id" }
+
+        assert (try move_workspace_to_display(
+            mut runtime,
+            .Selector { selector: .Secondary },
+            three.clone(),
+        )) is .Ok(_)
+        assert runtime.workspaces.assignment(one) == .Secondary
+
+        let count_before = Backend.TestControl.persisted_workspace_monitors().len()
+        assert (try move_workspace_to_display(
+            mut runtime,
+            .Selector { selector: .Secondary },
+            three,
+        )) is .Ok(_)
+        assert Backend.TestControl.persisted_workspace_monitors().len() == count_before
+    }
+}
+
+test "displays: move workspace on single display is a no-op error" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        Backend.TestControl.set_focused(.Some(w1))
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, w1)
+
+        let .Err(error) = (try move_workspace_to_display(mut runtime, .Next, test_single_output())) else {
+            assert false
+            return
+        }
+        assert error.to_str() == "Only one display is connected"
+        assert Backend.TestControl.persisted_workspace_monitors().is_empty()
+        assert runtime.workspaces.assignment(one) == .Main
+    }
+}
+
+test "displays: move workspace preserves fullscreen layout and focused tile" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        runtime.workspaces.set_deck(one, .Monocle)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        let secondary_frame = test_outputs().displays()[1].frame
+        assert runtime.workspaces.deck(one).is_monocle()
+        assert DisplaysSuite.must_frame(first) == secondary_frame
+        assert DisplaysSuite.must_frame(second) == secondary_frame
+        assert test_focused() == .Some(second)
+    }
+}
+
+test "displays: move workspace persisted assignment survives config reload" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.config_toml = .Some("version = 1\n")
+            s.frames.insert(w1, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, w1)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        let .Some(saved_one) = (fake_inspect_state { s => s.config_toml.clone() }) else {
+            assert false
+            return
+        }
+        runtime.replace_config(test_parse_config(saved_one))
+        assert runtime.workspaces.assignment(one) == .Secondary
+        assert runtime.workspaces.active_for(.Secondary) == .Some(one)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        let .Some(saved_two) = (fake_inspect_state { s => s.config_toml.clone() }) else {
+            assert false
+            return
+        }
+        runtime.replace_config(test_parse_config(saved_two))
+        assert runtime.workspaces.assignment(one) == .Main
+        assert !std.text.contains(saved_two, "[[workspaces]]")
+    }
+}
+
+test "displays: move workspace replaces unplugged assignment and rolls back on error" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w9 = test_window(20)
+        let w1_normal = test_frame(50)
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = \"unplugged-id\"\n",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(w9)
+            s.frames.insert(w1, test_main_parked_frame(w1_normal))
+            s.frames.insert(w9, test_frame(100))
+        }
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(w1, w1_normal)
+        Backend.TestControl.seed_parked(parked.clone())
+        let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+        let one = spaceman.WorkspaceId.one()
+        let nine = test_ws(9)
+        test_bind(mut runtime, one, w1)
+        test_bind(mut runtime, nine, w9)
+        runtime.workspaces.bring_forward("main-id", .Preferred { value: "unplugged-id" })
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.assignment(nine) == .Secondary
+        assert runtime.workspaces.active_for(.Secondary) == .Some(nine)
+        assert DisplaysSuite.must_frame(w1) == test_outputs().main().frame
+
+        Backend.TestControl.reset_state()
+        let w6 = test_window(30)
+        let w2 = test_window(40)
+        let w2_normal = test_frame(80)
+        let outs = test_outputs()
+        let secondary_frame = outs.displays()[1].frame
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.fail_persist_workspace_monitor = true
+            s.frames.insert(w1, outs.main().frame)
+            s.frames.insert(w2, test_main_parked_frame(w2_normal))
+            s.frames.insert(w6, secondary_frame)
+        }
+        let rt2 = test_runtime_with_parked([(w2, w2_normal)])
+        let two = spaceman.WorkspaceId.two()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut rt2, one, w1)
+        test_bind(mut rt2, two, w2)
+        test_bind(mut rt2, six, w6)
+
+        assert (try move_workspace_to_display(mut rt2, .Next, test_outputs())) is .Err(_)
+        assert rt2.workspaces.assignment(one) == .Main
+        assert rt2.workspaces.active_for(.Main) == .Some(one)
+        assert rt2.workspaces.active_for(.Secondary) == .Some(six)
+        assert DisplaysSuite.must_frame(w1) == outs.main().frame
+        assert DisplaysSuite.must_frame(w6) == secondary_frame
+        assert !park_table_contains(rt2.parked, w6)
+        assert park_table_get(rt2.parked, w2) == .Some(w2_normal)
+    }
+}
+
+test "displays: cycle records a click on another display for option-tab" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let clicked = test_window(11)
+        let secondary = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(clicked, test_frame(500))
+            s.frames.insert(secondary, test_frame(1050))
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(50)), (clicked, test_frame(500)), (secondary, test_frame(1050))],
+            ))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, clicked)
+        test_bind(mut runtime, six, secondary)
+
+        assert (try switch_workspace(mut runtime, six, test_outputs(), .Direct)) is .Ok(_)
+        Backend.TestControl.advance_ms(300)
+        Backend.TestControl.set_focused(.Some(clicked))
+        assert (try cycle_workspace(mut runtime, test_outputs())) is .Ok(_)
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+        assert focus_tracker_history(runtime.focus).previous == .Some(six)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(secondary)
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(six)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(clicked)
+    }
+}
+
+test "displays: workspace back-and-forth switches a hidden workspace on another display" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let six_win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(six_win, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, main_win)
+        test_bind(mut runtime, six, six_win)
+
+        assert (try switch_workspace(mut runtime, six, test_outputs(), .Direct)) is .Ok(_)
+        assert (try switch_workspace(mut runtime, one, test_outputs(), .Direct)) is .Ok(_)
+        runtime.workspaces.move_to_display(spaceman.WorkspaceId.three(), .Secondary, .None)
+        assert focus_tracker_history(runtime.focus).previous == .Some(six)
+
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(six)
+        assert test_focused() == .Some(six_win)
+    }
+}
+
+test "displays: move workspace leaves a replacement tile minimized while away alone" {
+    provide { Backend.Memory } {
+        let moved = test_window(10)
+        let minimized = test_window(20)
+        let kept = test_window(21)
+        let minimized_normal = test_frame(100)
+        let kept_normal = test_frame(600)
+        fake_update_state { mut s =>
+            s.focused = .Some(moved)
+            s.frames.insert(moved, test_frame(50))
+            s.frames.insert(minimized, test_main_parked_frame(minimized_normal))
+            s.frames.insert(kept, test_main_parked_frame(kept_normal))
+            let _ = s.set_aside.insert(minimized)
+            let _ = s.ordered_out.insert(minimized.window_id)
+        }
+        let runtime = test_runtime_with_parked([
+            (minimized, minimized_normal),
+            (kept, kept_normal),
+        ])
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        test_bind(mut runtime, one, moved)
+        test_bind(mut runtime, three, minimized)
+        test_bind(mut runtime, three, kept)
+        runtime.workspaces.set_deck(three, .Monocle)
+        runtime.workspaces.remember_focus(three, minimized)
+        let _ = runtime.workspaces.switch(three)
+        let _ = runtime.workspaces.switch(one)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(three)
+        assert !park_table_contains(runtime.parked, minimized)
+        assert runtime.workspaces.workspace_of(minimized) == .None
+        assert runtime.workspaces.workspace_of(kept) == .Some(three)
+        assert DisplaysSuite.must_frame(kept) == test_outputs().main().frame
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .Focus { window } | .Raise { window } | .Apply { window, .. } => {
+                    assert window != minimized
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+test "displays: minimized window is not refocused or raised by reclaim restore or move workspace" {
+    provide { Backend.Memory } {
+        let app = test_app(42)
+        let target = test_window_for(app, 401)
+        let sibling_ws2 = test_window_for(app, 402)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+
+        // Case 1: reclaim_from_sibling skips set-aside target.
+        fake_update_state { mut s =>
+            s.focused = .Some(sibling_ws2)
+            s.frontmost = .Some(app)
+            s.observation = .Some(spaceman.NativeObservation { cycle: 1 })
+            s.frames.insert(target, test_frame(1))
+            s.frames.insert(sibling_ws2, test_frame(2))
+            let _ = s.set_aside.insert(target)
+        }
+        let rt1 = test_runtime()
+        test_bind(mut rt1, one, target)
+        test_bind(mut rt1, two, sibling_ws2)
+        let empty_left: Vec<Option<spaceman.PhysicalWindowId>> = []
+        focus_tracker_request(mut rt1.focus, Backend.now(), target, empty_left.view_of())
+        let visible = visible_workspaces(rt1, test_outputs())
+        reclaim_from_sibling(mut rt1, sibling_ws2, visible.view_of())
+        assert !DisplaysSuite.has_focus_call(target)
+
+        // Case 2: fullscreen restore in cycle skips set-aside tile and settles flag.
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 1
+                mouse_down: false
+                applications: [.Unavailable { app, error: "busy" }]
+            })
+            s.frames.insert(target, test_frame(1))
+            let _ = s.set_aside.insert(target)
+        }
+        let rt2 = test_runtime()
+        test_bind(mut rt2, one, target)
+        rt2.workspaces.set_deck(one, .Monocle)
+        rt2.workspaces.remember_focus(one, target)
+        let _ = rt2.focus.fullscreen_restore.insert(one)
+        assert (try cycle_workspace(mut rt2, test_outputs())) is .Ok(_)
+        assert !DisplaysSuite.has_focus_or_raise_call(target)
+        assert rt2.workspaces.windows(one).contains(target)
+        assert rt2.workspaces.deck(one).is_monocle()
+        assert !focus_tracker_restores_fullscreen(rt2.focus, one)
+
+        // Case 3: move_workspace_to_display does not raise a set-aside replacement monocle tile.
+        Backend.TestControl.reset_state()
+        let moved = test_window(50)
+        fake_update_state { mut s =>
+            s.focused = .Some(moved)
+            s.frontmost = .Some(moved.app)
+            s.frames.insert(moved, test_frame(10))
+            s.frames.insert(target, test_frame(1))
+            let _ = s.set_aside.insert(target)
+        }
+        let rt3 = test_runtime()
+        test_bind(mut rt3, one, moved)
+        test_bind(mut rt3, two, target)
+        rt3.workspaces.set_deck(two, .Monocle)
+        rt3.workspaces.remember_focus(two, target)
+        assert (try move_workspace_to_display(mut rt3, .Next, test_outputs())) is .Ok(_)
+        assert !DisplaysSuite.has_focus_or_raise_call(target)
+    }
+}
+
+test "displays: minimized float is skipped by move workspace move window and cycle focus" {
+    provide { Backend.Memory } {
+        let app = test_app(43)
+        let visible_tile = test_window(60)
+        let min_float = test_window_for(app, 431)
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+
+        fake_update_state { mut s =>
+            s.frames.insert(min_float, test_frame(1))
+            let _ = s.set_aside.insert(min_float)
+            let _ = s.ordered_out.insert(min_float.window_id)
+        }
+        let rt1 = test_runtime()
+        rt1.workspaces.float(min_float, one, .Manual)
+        assert (try move_workspace_to_display(mut rt1, .Next, test_outputs())) is .Ok(_)
+        assert !DisplaysSuite.has_focus_call(min_float)
+
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.frames.insert(min_float, test_frame(1))
+            let _ = s.set_aside.insert(min_float)
+        }
+        let rt2 = test_runtime()
+        rt2.workspaces.float(min_float, one, .Manual)
+        assert (try move_window(mut rt2, min_float, six, test_outputs())) is .Ok(_)
+        assert !DisplaysSuite.has_focus_call(min_float)
+
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.focused = .Some(visible_tile)
+            s.frontmost = .Some(visible_tile.app)
+            s.frames.insert(visible_tile, test_frame(10))
+            s.frames.insert(min_float, test_frame(1))
+            let _ = s.set_aside.insert(min_float)
+            let _ = s.ordered_out.insert(min_float.window_id)
+        }
+        let rt3 = test_runtime()
+        test_bind(mut rt3, one, visible_tile)
+        rt3.workspaces.float(min_float, one, .Manual)
+        assert (try cycle_focus(mut rt3, test_outputs())) is .Ok(_)
+        assert !DisplaysSuite.has_focus_call(min_float)
+    }
+}
+
+test "displays: rollback move workspace preserves original display across same-coords replacement" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let displays = all.displays()
+        let main = displays[0].clone()
+        let old_secondary = displays[1].clone()
+        let replacement = displays[2].clone()
+        replacement.frame = old_secondary.frame
+        let connected = test_outputs_from([main.clone(), replacement.clone()])
+
+        let original = test_rect(old_secondary.frame.x + 120, 120, 400, 300)
+        let moved = test_window(70)
+        let floated = test_window(71)
+        let displaced = test_window(72)
+        let displaced_frame = test_rect(replacement.frame.x + 40, 40, 500, 400)
+        fake_update_state { mut s =>
+            s.frames.insert(moved, test_frame(40))
+            s.frames.insert(floated, test_main_parked_frame(original))
+            s.frames.insert(displaced, displaced_frame)
+            s.focused = .Some(moved)
+            s.frontmost = .Some(moved.app)
+            let _ = s.refuses_parking.insert(displaced)
+        }
+        let runtime = test_runtime()
+        runtime.note_outputs(all)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moved)
+        runtime.workspaces.own_floating(floated, spaceman.WorkspaceId.two())
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), displaced)
+        let _ = park_table_insert(mut runtime.parked, floated, original, .Some(old_secondary.id.clone()))
+        assert (try Backend.persist_parked(park_table_recovery_frames(runtime.parked))) is .Ok(_)
+
+        runtime.note_outputs(connected)
+        let _ = Backend.TestControl.take_calls()
+
+        let .Err(error) = (try move_workspace_to_display(mut runtime, .Next, connected.clone())) else {
+            assert false
+            return
+        }
+        assert error.contains("could not be parked")
+
+        let .Some(record) = park_table_record(runtime.parked, floated) else {
+            assert false
+            return
+        }
+        assert record.original == original
+        assert record.original_display == .Some(old_secondary.id.clone())
+        assert !park_table_is_restoring(runtime.parked, floated)
+        assert park_table_reparks(runtime.parked, floated) == 0u8
+        assert Backend.TestControl.persisted_parked().get_cloned(floated) == .Some(original)
+
+        let .Some(rec_target) = recovery_target(runtime, floated) else {
+            assert false
+            return
+        }
+        let .Some(inc_target) = incoming_recovery_target(runtime, floated, connected) else {
+            assert false
+            return
+        }
+        assert main.frame.contains_center(rec_target)
+        assert main.frame.contains_center(inc_target)
+
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(displaced)
+        }
+        assert (try move_workspace_to_display(mut runtime, .Next, connected)) is .Ok(_)
+        assert !park_table_contains(runtime.parked, floated)
+        assert main.frame.contains_center(DisplaysSuite.must_frame(floated))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// physical_displays.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: menu bar follows the physical order and shape" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let status = runtime_status(runtime, 0, DisplaysSuite.portrait_left())
+        let expected: Vec<(str, bool, Option<str>)> = [
+            ("6", true, .Some("DELL U2720Q (left)")),
+            ("1", false, .Some("DELL U2720Q (right)")),
+        ]
+        assert DisplaysSuite.shown_layouts(status) == expected
+        let names: Vec<str> = []
+        for entry in status.menu {
+            names.push(entry.display.clone())
+        }
+        assert names == ["DELL U2720Q (left)", "DELL U2720Q (right)"]
+    }
+}
+
+test "displays: a compact menu bar icon shows only the focused display" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nmenu_bar_icon = \"compact\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let initial = runtime_status(runtime, 0, DisplaysSuite.portrait_left())
+        let expected_left: Vec<(str, bool, Option<str>)> = [
+            ("6", true, .Some("DELL U2720Q (left)")),
+        ]
+        assert DisplaysSuite.shown_layouts(initial) == expected_left
+
+        record_focused_workspace(mut runtime, spaceman.WorkspaceId.one())
+        let status = runtime_status(runtime, 0, DisplaysSuite.portrait_left())
+        let expected_right: Vec<(str, bool, Option<str>)> = [
+            ("1", false, .Some("DELL U2720Q (right)")),
+        ]
+        assert DisplaysSuite.shown_layouts(status) == expected_right
+        assert status.menu.len() == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// empty_workspace_move.rs (key subset: 2 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: move workspace moves the empty workspace on secondary and main" {
+    provide { Backend.Memory } {
+        assert DisplaysSuite.moved_empty_first(6, 7, 1050) == .Some(test_ws(7))
+        assert DisplaysSuite.moved_empty_first(2, 3, 60) == .Some(test_ws(3))
+    }
+}
+
+test "displays: moving with follow switches and focuses the moved window" {
+    provide { Backend.Memory } {
+        let moved = test_window(10)
+        let existing = test_window(20)
+        let target = test_ws(2)
+        fake_update_state { mut s =>
+            s.focused = .Some(moved)
+            s.observation = .Some(test_observation(moved, test_frame(50)))
+            s.frames.insert(moved, test_frame(50))
+            s.frames.insert(existing, test_main_parked_frame(test_frame(100)))
+        }
+        let runtime = test_runtime_with_parked([(existing, test_frame(100))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moved)
+        test_bind(mut runtime, target, existing)
+        runtime.workspaces.remember_focus(target, existing)
+
+        assert (try move_focused_follow(mut runtime, target, test_outputs())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert runtime.workspaces.workspace_of(moved) == .Some(target)
+        assert !park_table_contains(runtime.parked, moved)
+        assert test_focused() == .Some(moved)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dual_selector_move.rs (key subset: 2 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: previous workspace returns when assigned by uuid" {
+    provide { Backend.Memory } {
+        assert DisplaysSuite.nine_returns("third-id")
+    }
+}
+
+test "displays: control previous workspace returns when assigned as secondary" {
+    provide { Backend.Memory } {
+        assert DisplaysSuite.nine_returns("secondary")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// per_display_workspaces.rs (key subset: 2 tests)
+// ---------------------------------------------------------------------------
+
+test "displays: each display gets independent workspaces one through ten" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_win = DisplaysSuite.app_window(2, 20)
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                DisplaysSuite.complete_app(main_win, "com.example.Main", test_frame(50), .On, .On),
+                DisplaysSuite.complete_app(sec_win, "com.example.Sec", test_frame(1050), .On, .Off),
+            ]
+        }
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(sec_win, test_frame(1050))
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let sec1 = DisplaysSuite.pool_ws(1, 1)
+        let sec2 = DisplaysSuite.pool_ws(1, 2)
+
+        let .Ok(status) = test_run_action(mut runtime, .Retile, test_outputs()) else {
+            assert false
+            return
+        }
+        assert runtime.workspaces.workspace_of(main_win) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_win) == .Some(sec1)
+        assert status.active == [test_ws(1), sec1]
+        assert status.layouts.len() == 2
+        assert status.layouts[0].workspace == "1"
+        assert status.layouts[1].workspace == "1"
+        assert status.menu.len() == 2
+        assert status.menu[0].workspaces[0].workspace.to_str() == "1"
+        assert status.menu[1].workspaces[0].workspace.to_str() == "1"
+        assert status.menu[0].workspaces[0].workspace.index() != status.menu[1].workspaces[0].workspace.index()
+
+        assert DisplaysSuite.act_active(mut runtime, .SwitchWorkspace { workspace: test_ws(2) }, test_outputs()) == [test_ws(2), sec1]
+        assert park_table_contains(runtime.parked, main_win)
+        assert !park_table_contains(runtime.parked, sec_win)
+
+        DisplaysSuite.act_clean(mut runtime, .Focus { direction: .Right }, test_outputs())
+        assert test_focused() == .Some(sec_win)
+        assert DisplaysSuite.act_active(mut runtime, .SwitchWorkspace { workspace: test_ws(2) }, test_outputs()) == [test_ws(2), sec2]
+        assert park_table_contains(runtime.parked, sec_win)
+
+        assert DisplaysSuite.act_active(mut runtime, .SwitchWorkspace { workspace: test_ws(1) }, test_outputs()) == [test_ws(2), sec1]
+        assert !park_table_contains(runtime.parked, sec_win)
+
+        assert DisplaysSuite.act_active(mut runtime, .SelectWorkspace { workspace: test_ws(1) }, test_outputs()) == [test_ws(1), sec1]
+        assert !park_table_contains(runtime.parked, main_win)
+    }
+}
+
+test "displays: move focused and move workspace work in per-display mode" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_win = DisplaysSuite.app_window(2, 20)
+        fake_update_state { mut s =>
+            s.focused = .Some(sec_win)
+            s.frontmost = .Some(sec_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(sec_win, test_frame(1050))
+        }
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        let sec1 = DisplaysSuite.pool_ws(1, 1)
+        let sec7 = DisplaysSuite.pool_ws(1, 7)
+        test_bind(mut runtime, test_ws(1), main_win)
+        test_bind(mut runtime, sec1, sec_win)
+
+        let moved = DisplaysSuite.act_active(
+            mut runtime,
+            .MoveFocusedFollow { workspace: test_ws(7) },
+            test_outputs(),
+        )
+        assert runtime.workspaces.workspace_of(sec_win) == .Some(sec7)
+        assert moved == [test_ws(1), sec7]
+
+        fake_update_state { mut s =>
+            s.parked_writes.clear()
+        }
+        let across = DisplaysSuite.act_active(
+            mut runtime,
+            .MoveWorkspaceToDisplay { target: .Next },
+            test_outputs(),
+        )
+        assert runtime.workspaces.workspace_of(sec_win) == .Some(test_ws(7))
+        assert across == [test_ws(7), sec7]
+        let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+        assert !parked_writes.contains(sec_win)
+        assert Backend.TestControl.persisted_workspace_monitors().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/ regressions (7 tests across 5 files)
+// ---------------------------------------------------------------------------
+
+test "displays: reported float returns to its reconnected display" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let list = all.displays()
+        let side = list[1].frame
+        let reduced = test_outputs_from([list[0].clone(), list[2].clone()])
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let six = spaceman.WorkspaceId.six()
+        let floating = test_window(60)
+        let tile = test_window(61)
+        let first = test_frame(side.x + 100)
+        let second = test_frame(side.x + 500)
+
+        for unplug in [false, true] {
+            Backend.TestControl.reset_state()
+            fake_update_state { mut s =>
+                s.frames.insert(floating, first)
+                s.frames.insert(tile, second)
+                s.focused = .Some(floating)
+                s.frontmost = .Some(floating.app)
+                s.observation = .Some(test_observation_for_windows(
+                    "com.example.Test",
+                    floating,
+                    [(floating, first), (tile, second)],
+                ))
+            }
+            let runtime = test_runtime_with_config(config.clone())
+            DisplaysSuite.act_clean(mut runtime, .Retile, all)
+            DisplaysSuite.act_clean(mut runtime, .ToggleFloat, all)
+            Backend.TestControl.set_frame(floating, first)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert runtime.workspaces.workspace_of(tile) == .Some(six)
+
+            if unplug {
+                Backend.TestControl.set_frame(floating, test_frame(100))
+                Backend.TestControl.set_frame(tile, test_frame(500))
+                DisplaysSuite.act_clean(mut runtime, .Retile, reduced)
+                assert is_workspace_visible(runtime, six, reduced)
+            }
+            for _ in 0..3 {
+                DisplaysSuite.act_clean(mut runtime, .Retile, all)
+            }
+            assert is_workspace_visible(runtime, six, all)
+            assert runtime.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert runtime.workspaces.workspace_of(tile) == .Some(six)
+            assert side.contains_center(DisplaysSuite.must_frame(tile))
+            assert side.contains_center(DisplaysSuite.must_frame(floating))
+        }
+    }
+}
+
+test "displays: reported active workspace returns after live reconnect" {
+    provide { Backend.Memory } {
+        let all = test_three_outputs()
+        let list = all.displays()
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary'\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let expected: Vec<spaceman.WorkspaceId> = [test_ws(1), test_ws(6), test_ws(9)]
+        for removed in [2u64, 1u64] {
+            Backend.TestControl.reset_state()
+            Backend.TestControl.set_observation(.Some(spaceman.NativeObservation { cycle: 0 }))
+            let runtime = test_runtime_with_config(config.clone())
+            for number in [4u8, 6u8, 9u8] {
+                DisplaysSuite.act_clean(mut runtime, .SelectWorkspace { workspace: test_ws(number) }, all)
+            }
+            assert DisplaysSuite.act_active(mut runtime, .Retile, all) == expected
+            let reduced = test_outputs_from([list[0].clone(), list[3 - removed].clone()])
+            DisplaysSuite.act_clean(mut runtime, .Retile, reduced)
+            let after = DisplaysSuite.act_active(mut runtime, .Retile, all)
+            let selected = DisplaysSuite.act_active(mut runtime, .SelectWorkspace { workspace: test_ws(6) }, all)
+            assert selected == expected
+            assert after == expected
+        }
+    }
+}
+
+test "displays: reported restart keeps workspace assigned by uuid" {
+    provide { Backend.Memory } {
+        assert DisplaysSuite.restart_keeps_six("left")
+    }
+}
+
+test "displays: reported control restart keeps workspace assigned as secondary" {
+    provide { Backend.Memory } {
+        assert DisplaysSuite.restart_keeps_six("secondary")
+    }
+}
+
+test "displays: reported same-display selector alias keeps workspace in front" {
+    provide { Backend.Memory } {
+        let displays = DisplaysSuite.portrait_trio()
+        for layout in ["columns", "dwindle"] {
+            for (monitor, inner) in [("secondary", 8u32), ("secondary-id", 0u32)] {
+                let runtime = DisplaysSuite.configured_rig(
+                    DisplaysSuite.alias_config("secondary", layout, 0),
+                    displays,
+                    [(1u8, 10u32, 0u64), (4u8, 40u32, 1u64), (5u8, 50u32, 1u64), (6u8, 60u32, 1u64), (9u8, 90u32, 2u64)],
+                )
+                for n in [9u8, 6u8, 5u8, 1u8] {
+                    assert DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: test_ws(n) }, displays) is .Ok(_)
+                }
+                assert is_workspace_visible(runtime, test_ws(5), displays)
+                assert displays.resolve(.Secondary).id == displays.resolve(spaceman.DisplaySelector.parse(monitor)).id
+
+                runtime.replace_config(DisplaysSuite.alias_config(monitor, layout, inner))
+                let .Ok(debug) = DisplaysSuite.execute_debug(mut runtime, .Retile, displays) else {
+                    assert false
+                    return
+                }
+                assert debug.active_workspaces == [test_ws(1), test_ws(5), test_ws(9)]
+                assert !park_table_contains(runtime.parked, test_window(50))
+                for n in [4u8, 6u8] {
+                    let .Ok(shown) = DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: test_ws(n) }, displays) else {
+                        assert false
+                        return
+                    }
+                    assert shown.active_workspaces == [test_ws(1), test_ws(n), test_ws(9)]
+                }
+            }
+        }
+    }
+}
+
+test "displays: reported hidden workspace selector edit keeps the shown one in front" {
+    provide { Backend.Memory } {
+        let displays = DisplaysSuite.portrait_trio()
+        for (s1, s2, s3, edited, selector, shown) in [
+            (6u8, 5u8, 7u8, 6u8, "secondary", 5u8),
+            (5u8, 6u8, 7u8, 5u8, "secondary-id", 6u8),
+        ] {
+            let runtime = DisplaysSuite.configured_rig(
+                DisplaysSuite.alias_config("secondary", "dwindle", 0),
+                displays,
+                [(1u8, 10u32, 0u64), (5u8, 50u32, 1u64), (6u8, 60u32, 1u64), (7u8, 70u32, 2u64)],
+            )
+            for n in [s1, s2, s3] {
+                assert DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: test_ws(n) }, displays) is .Ok(_)
+            }
+            assert is_workspace_visible(runtime, test_ws(shown), displays)
+            let config = DisplaysSuite.alias_config("secondary", "dwindle", 0)
+            config.set_workspace_monitor(test_ws(edited), spaceman.DisplaySelector.parse(selector))
+            runtime.replace_config(move config)
+            let .Ok(debug) = DisplaysSuite.execute_debug(mut runtime, .Retile, displays) else {
+                assert false
+                return
+            }
+            assert debug.active_workspaces == [test_ws(1), test_ws(shown), test_ws(7)]
+            assert !park_table_contains(runtime.parked, test_window(shown.to_u32() * 10))
+            assert park_table_contains(runtime.parked, test_window(edited.to_u32() * 10))
+
+            let .Ok(switched) = DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: test_ws(edited) }, displays) else {
+                assert false
+                return
+            }
+            assert switched.active_workspaces == [test_ws(1), test_ws(edited), test_ws(7)]
+        }
+    }
+}
+
+test "displays: reported removed unused named workspace stops being a switch target" {
+    provide { Backend.Memory } {
+        let displays = DisplaysSuite.portrait_trio()
+        let original_src = "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 'Z'\nmonitor = 'third-id'\n"
+        let removed_src = "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        let z = DisplaysSuite.parse_ws("Z")
+        let runtime = DisplaysSuite.configured_rig(
+            test_parse_config(original_src),
+            displays,
+            [(1u8, 10u32, 0u64), (6u8, 60u32, 1u64), (9u8, 90u32, 2u64)],
+        )
+        assert !runtime.workspaces.state().named_workspaces_in_use().contains(z)
+        runtime.replace_config(test_parse_config(removed_src))
+        assert DisplaysSuite.execute_debug(mut runtime, .Retile, displays) is .Ok(_)
+
+        let .Err(error) = DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: z }, displays) else {
+            assert false
+            return
+        }
+        assert error.contains("Workspace Z is not configured")
+        let .Ok(status) = DisplaysSuite.execute_debug(mut runtime, .Retile, displays) else {
+            assert false
+            return
+        }
+        assert status.active_workspaces == [test_ws(1), test_ws(6), test_ws(9)]
+        assert !park_table_contains(runtime.parked, test_window(10))
+
+        runtime.replace_config(test_parse_config(original_src))
+        assert DisplaysSuite.execute_debug(mut runtime, .SwitchWorkspace { workspace: z }, displays) is .Ok(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dual 2560x1410 Studio Displays (fullscreen_layout on both + re-parking)
+// ---------------------------------------------------------------------------
+
+test "displays: dual 2560x1410 studio displays keep fullscreen layout pinned main and repark on change" {
+    provide { Backend.Memory } {
+        let base = test_studio_outputs()
+        let base_list = base.displays()
+        let main_inset = DisplayOutput {
+            id: base_list[0].id.clone()
+            name: base_list[0].name.clone()
+            frame: test_rect(0, 30, base_list[0].frame.width, base_list[0].frame.height)
+            is_main: true
+        }
+        let secondary_inset = DisplayOutput {
+            id: base_list[1].id.clone()
+            name: base_list[1].name.clone()
+            frame: test_rect(2560, 30, base_list[1].frame.width, base_list[1].frame.height)
+            is_main: false
+        }
+        let dual = DisplaysSuite.outputs_with_bounds(
+            [main_inset.clone(), secondary_inset.clone()],
+            [test_rect(0, 0, 2560, 1440), test_rect(2560, 0, 2560, 1440)],
+        )
+        let main_only = DisplaysSuite.outputs_with_bounds(
+            [main_inset.clone()],
+            [test_rect(0, 0, 2560, 1440)],
+        )
+
+        // Pin workspaces 1, 2, and 7 (normally secondary) onto main; keep 6 on secondary.
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 1\nmonitor = 'main'\n[[workspaces]]\nworkspace = 2\nmonitor = 'main'\n[[workspaces]]\nworkspace = 7\nmonitor = 'main'\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary'\n",
+        )
+        let main_a = DisplaysSuite.app_window(1, 10)
+        let main_b = DisplaysSuite.app_window(1, 11)
+        let hidden_main = DisplaysSuite.app_window(2, 20)
+        let pinned_seven = DisplaysSuite.app_window(3, 70)
+        let sec_a = DisplaysSuite.app_window(4, 60)
+        let sec_b = DisplaysSuite.app_window(4, 61)
+
+        let normal_main = test_rect(100, 80, 1200, 900)
+        let normal_sec = test_rect(2700, 80, 1200, 900)
+        let dual_frames = dual.frames()
+        let dual_screens = dual.screens()
+        let parked_hidden = spaceman.Rect.parked_frame_clear_of(
+            main_inset.frame,
+            dual_frames.view_of(),
+            dual_screens.view_of(),
+            normal_main,
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(main_a, normal_main)
+            s.frames.insert(main_b, normal_main)
+            s.frames.insert(hidden_main, parked_hidden)
+            s.frames.insert(pinned_seven, parked_hidden)
+            s.frames.insert(sec_a, normal_sec)
+            s.frames.insert(sec_b, normal_sec)
+            s.focused = .Some(main_a)
+            s.frontmost = .Some(main_a.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication { id: main_a.app, bundle_id: "com.example.Main" }
+                        focused: .Some(main_a)
+                        windows: [test_observed(main_a, normal_main), test_observed(main_b, normal_main)]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication { id: sec_a.app, bundle_id: "com.example.Sec" }
+                        focused: .None
+                        windows: [test_observed(sec_a, normal_sec), test_observed(sec_b, normal_sec)]
+                    },
+                ]
+            })
+        }
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(hidden_main, normal_main)
+        parked.insert(pinned_seven, normal_main)
+        Backend.TestControl.seed_parked(parked.clone())
+        let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+
+        let ws1 = test_ws(1)
+        let ws2 = test_ws(2)
+        let ws6 = test_ws(6)
+        let ws7 = test_ws(7)
+        assert runtime.workspaces.assignment(ws1) == .Main
+        assert runtime.workspaces.assignment(ws2) == .Main
+        assert runtime.workspaces.assignment(ws7) == .Main
+        assert runtime.workspaces.assignment(ws6) == .Secondary
+
+        test_bind(mut runtime, ws1, main_a)
+        test_bind(mut runtime, ws1, main_b)
+        test_bind(mut runtime, ws2, hidden_main)
+        test_bind(mut runtime, ws7, pinned_seven)
+        test_bind(mut runtime, ws6, sec_a)
+        test_bind(mut runtime, ws6, sec_b)
+
+        // Enable Fullscreen Layout on both displays.
+        DisplaysSuite.act_clean(mut runtime, .ToggleFullscreenLayout, dual)
+        Backend.TestControl.set_focused(.Some(sec_a))
+        Backend.TestControl.set_frontmost(.Some(sec_a.app))
+        DisplaysSuite.act_clean(mut runtime, .ToggleFullscreenLayout, dual)
+        assert runtime.workspaces.deck(ws1).is_monocle()
+        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert DisplaysSuite.must_frame(main_a) == test_rect(0, 30, 2560, 1410)
+        assert DisplaysSuite.must_frame(main_b) == test_rect(0, 30, 2560, 1410)
+        assert DisplaysSuite.must_frame(sec_a) == test_rect(2560, 30, 2560, 1410)
+        assert DisplaysSuite.must_frame(sec_b) == test_rect(2560, 30, 2560, 1410)
+
+        let .Ok(debug) = DisplaysSuite.execute_debug(mut runtime, .Retile, dual) else {
+            assert false
+            return
+        }
+        assert debug.displays.len() == 2
+        assert debug.displays[0].frame == test_rect(0, 30, 2560, 1410)
+        assert debug.displays[1].frame == test_rect(2560, 30, 2560, 1410)
+        assert debug.displays[0].fullscreen_layout
+        assert debug.displays[1].fullscreen_layout
+
+        // Keep workspace 1 in front on main, disconnect secondary, and verify hidden
+        // windows (including a parked window pushed onto main) re-park off main's screen.
+        Backend.TestControl.set_focused(.Some(main_a))
+        Backend.TestControl.set_frontmost(.Some(main_a.app))
+        runtime.workspaces.show_on(main_inset.id, ws1)
+        Backend.TestControl.set_frame(hidden_main, normal_main)
+        Backend.TestControl.set_frame(pinned_seven, normal_main)
+        follow_displays(mut runtime, main_only)
+        let main_screens = main_only.screens()
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(hidden_main), main_screens.view_of())
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(pinned_seven), main_screens.view_of())
+        assert !park_table_awaits_display(runtime.parked, hidden_main)
+        assert !park_table_awaits_display(runtime.parked, pinned_seven)
+        assert Backend.TestControl.persisted_parked().contains(hidden_main)
+        assert Backend.TestControl.persisted_parked().contains(pinned_seven)
+
+        // Reconnect secondary (and also transition through test_studio_outputs() y=0 -> y=30):
+        // hidden windows re-park clear of both 2560x1440 screens and both displays stay monocle.
+        follow_displays(mut runtime, base)
+        let base_screens = base.screens()
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(hidden_main), base_screens.view_of())
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(pinned_seven), base_screens.view_of())
+
+        follow_displays(mut runtime, dual)
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(hidden_main), dual_screens.view_of())
+        assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(pinned_seven), dual_screens.view_of())
+        assert runtime.workspaces.deck(ws1).is_monocle()
+        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert runtime.workspaces.assignment(ws7) == .Main
+    }
+}

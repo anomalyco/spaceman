@@ -1,0 +1,965 @@
+/// Remaining ported frozen-oracle drag-path and portrait drag-row tests from
+/// `src/app/tests/drag_path.rs` (15 of 18; 3 already live in `float_drag_tests.blood`) and
+/// `src/app/tests/drag_rows.rs` (10 of 13; 3 already live in `float_drag_tests.blood`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct DragParitySuite {
+}
+
+priv fn DragParitySuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn DragParitySuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => DragParitySuite.require_ok(move result)
+        _ => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn DragParitySuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+/// A landscape main display and a portrait display to its left.
+priv fn DragParitySuite.path_displays() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main"
+            name: "main"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "left"
+            frame: test_rect(-1440, -583, 1440, 2530)
+            is_main: false
+        },
+    ])
+}
+
+/// A portrait main display with tiled area `main` inside full 1440x2560 bounds, and a landscape
+/// display above it.
+priv fn DragParitySuite.row_displays_with_main(main: spaceman.Rect) -> DisplayOutputs {
+    DragParitySuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main"
+                name: "main"
+                frame: main
+                is_main: true
+            },
+            DisplayOutput {
+                id: "above"
+                name: "above"
+                frame: test_rect(-560, -1440, 2560, 1440)
+                is_main: false
+            },
+        ],
+        [
+            test_rect(0, 0, 1440, 2560),
+            test_rect(-560, -1440, 2560, 1440),
+        ],
+    )
+}
+
+/// A portrait main display with a 25-point menu bar, and a landscape display above it.
+priv fn DragParitySuite.row_displays() -> DisplayOutputs {
+    DragParitySuite.row_displays_with_main(test_rect(0, 25, 1440, 2535))
+}
+
+priv fn DragParitySuite.setup_with_config(
+    windows: [u32],
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    Backend.TestControl.set_focused(.Some(test_window(windows[0])))
+    for id in windows {
+        Backend.TestControl.set_frame(test_window(id), test_frame(50))
+    }
+    let runtime = test_runtime_with_config(move config)
+    let one = spaceman.WorkspaceId.one()
+    for id in windows {
+        test_bind(mut runtime, one, test_window(id))
+    }
+    runtime
+}
+
+priv fn DragParitySuite.setup(windows: [u32]) -> WorkspaceRuntime needs { Backend.TestControl } {
+    DragParitySuite.setup_with_config(windows, spaceman.config.Config.default())
+}
+
+/// 10 over 20, both full width.
+priv fn DragParitySuite.stacked_with_config(
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = DragParitySuite.setup_with_config([10u32, 20u32], move config)
+    let one = spaceman.WorkspaceId.one()
+    let moved = runtime.workspaces.with_engine(one) { engine =>
+        engine.move_window_relative(test_window(20), test_window(10), .Down)
+    }
+    assert moved
+    let _ = layout_workspace(mut runtime, one, DragParitySuite.path_displays().main().frame)
+    runtime
+}
+
+priv fn DragParitySuite.stacked() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    DragParitySuite.stacked_with_config(spaceman.config.Config.default())
+}
+
+/// 10 on the left, 20 over 30 on the right.
+priv fn DragParitySuite.one_beside_two() -> WorkspaceRuntime needs { Backend.TestControl } {
+    let runtime = DragParitySuite.setup([10u32, 20u32, 30u32])
+    let one = spaceman.WorkspaceId.one()
+    let moved = runtime.workspaces.with_engine(one) { engine =>
+        engine.move_window_relative(test_window(30), test_window(20), .Down)
+    }
+    assert moved
+    assert DragParitySuite.path_layout(runtime) == [
+        (10u32, test_rect(0, 30, 1280, 1410)),
+        (20u32, test_rect(1280, 30, 1280, 705)),
+        (30u32, test_rect(1280, 735, 1280, 705)),
+    ]
+    runtime
+}
+
+/// `ids` side by side as columns on workspace 1 of `outputs`.
+priv fn DragParitySuite.columns_on(
+    ids: [u32],
+    move config: spaceman.config.Config,
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = DragParitySuite.setup_with_config(ids, move config)
+    let one = spaceman.WorkspaceId.one()
+    for index in 1u64..ids.len() {
+        let previous = test_window(ids[index - 1])
+        let current = test_window(ids[index])
+        let moved = runtime.workspaces.with_engine(one) { engine =>
+            engine.move_window_relative(current, previous, .Right)
+        }
+        assert moved
+    }
+    let _ = layout_workspace(mut runtime, one, outputs.main().frame)
+    runtime
+}
+
+priv fn DragParitySuite.columns(
+    ids: [u32],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    DragParitySuite.columns_on(
+        ids,
+        spaceman.config.Config.default(),
+        DragParitySuite.row_displays(),
+    )
+}
+
+/// 20 on top of 10 as rows on the portrait display.
+priv fn DragParitySuite.rows_first() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = DragParitySuite.columns([10u32, 20u32])
+    DragParitySuite.drag_row(mut runtime, 20, (1080, 1200), [], (720, 5))
+    assert DragParitySuite.row_layout(runtime) == DragParitySuite.rows(20, 10)
+    runtime
+}
+
+/// Sends optional previews, then mouse-up, through the worker command the app uses.
+priv fn DragParitySuite.drag(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    let displays = DragParitySuite.path_displays()
+    for point in previews {
+        let _ = DragParitySuite.run_command(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(test_window(id), point)
+            phase: .Preview
+            outputs: displays.clone()
+        })
+    }
+    let _ = DragParitySuite.run_command(mut runtime, .Gesture {
+        gesture: FinalGesture.drop(test_window(id), end)
+        phase: .Commit
+        outputs: move displays
+    })
+}
+
+priv fn DragParitySuite.drag_tracked_on(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    let bounds = PointerBounds.point(start)
+    for point in previews {
+        bounds.extend(point)
+        let _ = DragParitySuite.run_command(mut runtime, .Gesture {
+            gesture: .Drop {
+                window: test_window(id)
+                point
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Preview
+            outputs: outputs.clone()
+        })
+    }
+    bounds.extend(end)
+    let _ = DragParitySuite.run_command(mut runtime, .Gesture {
+        gesture: .Drop {
+            window: test_window(id)
+            point: end
+            bounds: .Some(bounds)
+            pressed_at: .None
+        }
+        phase: .Commit
+        outputs: outputs.clone()
+    })
+}
+
+priv fn DragParitySuite.drag_tracked(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    DragParitySuite.drag_tracked_on(
+        mut runtime,
+        DragParitySuite.path_displays(),
+        id,
+        start,
+        previews,
+        end,
+    )
+}
+
+priv fn DragParitySuite.drag_row(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    DragParitySuite.drag_tracked_on(
+        mut runtime,
+        DragParitySuite.row_displays(),
+        id,
+        start,
+        previews,
+        end,
+    )
+}
+
+priv fn DragParitySuite.layout_on(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Vec<(u32, spaceman.Rect)> {
+    let settings = layout_settings(runtime, outputs.main().frame)
+    let placements = runtime.workspaces.engine(spaceman.WorkspaceId.one()).placements(settings)
+    let result: Vec<(u32, spaceman.Rect)> = []
+    for placement in placements {
+        match placement.window {
+            .Some(win) => result.push((win.window_id, placement.frame))
+            .None => assert false
+        }
+    }
+    result
+}
+
+priv fn DragParitySuite.path_layout(runtime: WorkspaceRuntime) -> Vec<(u32, spaceman.Rect)> {
+    DragParitySuite.layout_on(runtime, DragParitySuite.path_displays())
+}
+
+priv fn DragParitySuite.row_layout(runtime: WorkspaceRuntime) -> Vec<(u32, spaceman.Rect)> {
+    DragParitySuite.layout_on(runtime, DragParitySuite.row_displays())
+}
+
+priv fn DragParitySuite.path_columns(left_id: u32, right_id: u32) -> Vec<(u32, spaceman.Rect)> {
+    [
+        (left_id, test_rect(0, 30, 1280, 1410)),
+        (right_id, test_rect(1280, 30, 1280, 1410)),
+    ]
+}
+
+priv fn DragParitySuite.portrait_columns(
+    left_id: u32,
+    right_id: u32,
+) -> Vec<(u32, spaceman.Rect)> {
+    [
+        (left_id, test_rect(0, 25, 720, 2535)),
+        (right_id, test_rect(720, 25, 720, 2535)),
+    ]
+}
+
+/// `upper` in a full-width top row over `lower`.
+priv fn DragParitySuite.rows(upper: u32, lower: u32) -> Vec<(u32, spaceman.Rect)> {
+    [
+        (upper, test_rect(0, 25, 1440, 1267)),
+        (lower, test_rect(0, 1292, 1440, 1268)),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// drag_path.rs (remaining 15 of 18): #340 non-destructive drag previews
+// ---------------------------------------------------------------------------
+
+test "drag_path: control drop on left edge without previews" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.stacked()
+        DragParitySuite.drag(mut runtime, 20, [], (100, 380))
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(20, 10)
+    }
+}
+
+test "drag_path: control drop on other display without previews" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.one_beside_two()
+        DragParitySuite.drag(mut runtime, 30, [], (-700, 1300))
+        assert runtime.workspaces.workspace_of(test_window(30)) == .Some(spaceman.WorkspaceId.six())
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: control slow drag to other display" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.one_beside_two()
+        let path: Vec<(i32, i32)> = []
+        let step: i32 = 0
+        while step < 38 {
+            path.push((1900 - step * 50, 735))
+            step = step + 1
+        }
+        DragParitySuite.drag(mut runtime, 30, path.view_of(), (-700, 1300))
+        assert runtime.workspaces.workspace_of(test_window(30)) == .Some(spaceman.WorkspaceId.six())
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: control entering through the left quarter" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.stacked()
+        let path: Vec<(i32, i32)> = []
+        let step: i32 = 0
+        while step < 8 {
+            path.push((300, 700 - step * 40))
+            step = step + 1
+        }
+        DragParitySuite.drag(mut runtime, 20, path.view_of(), (100, 380))
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(20, 10)
+    }
+}
+
+test "drag_path: drop on other display after a preview over a sibling" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.one_beside_two()
+        DragParitySuite.drag(mut runtime, 30, [(640, 735)], (-700, 1300))
+        assert runtime.workspaces.workspace_of(test_window(30)) == .Some(spaceman.WorkspaceId.six())
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: control layout toggle restores side by side" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.stacked()
+        let _ = runtime.execute(.Action {
+            action: .ToggleLayout
+            outputs: DragParitySuite.path_displays()
+        })
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: preview crossing to another display or cancelling restores siblings" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.one_beside_two()
+        let before = DragParitySuite.path_layout(runtime)
+        let w10 = test_window(10)
+        let w30 = test_window(30)
+
+        // Preview over A's middle slides A into C's slot on screen, without mutating layout.
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(w30, (640, 735))
+            phase: .Preview
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w10) == test_rect(1280, 735, 1280, 705)
+        assert DragParitySuite.path_layout(runtime) == before
+
+        // Preview moving onto the left display immediately restores A to its pre-drag frame.
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(w30, (-700, 735))
+            phase: .Preview
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w10) == test_rect(0, 30, 1280, 1410)
+        assert DragParitySuite.path_layout(runtime) == before
+
+        // Cancelling the drag (another command arrives without mouse-up) leaves no ghost swap.
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(w30, (640, 735))
+            phase: .Preview
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w10) == test_rect(1280, 735, 1280, 705)
+
+        let _ = runtime.execute(.Action {
+            action: .CycleFocus
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w10) == test_rect(0, 30, 1280, 1410)
+        assert DragParitySuite.path_layout(runtime) == before
+    }
+}
+
+// ---------------------------------------------------------------------------
+// drag_path.rs: #341 outer left/right display edge drop bands
+// ---------------------------------------------------------------------------
+
+test "drag_path: full left and right edge bands dock either row into columns" {
+    provide { Backend.Memory } {
+        let output = DragParitySuite.path_displays().main().frame
+        let checked: u64 = 0
+        for dragged_id in [10u32, 20u32] {
+            let other_id: u32 = if dragged_id == 10 { 20 } else { 10 }
+            let edges: [(i32, u32, u32); 2] = [
+                (output.x + 1, dragged_id, other_id),
+                (output.x + output.width - 1, other_id, dragged_id),
+            ]
+            for (edge_x, left_id, right_id) in edges {
+                let expected = DragParitySuite.path_columns(left_id, right_id)
+                let y = output.y
+                while y < output.y + output.height {
+                    let runtime = DragParitySuite.stacked()
+                    DragParitySuite.drag_tracked(mut runtime, dragged_id, (1280, 45), [], (edge_x, y))
+                    assert DragParitySuite.path_layout(runtime) == expected
+                    checked = checked + 1
+                    y = y + 5
+                }
+            }
+        }
+        assert checked > 0
+    }
+}
+
+test "drag_path: edge band with three tiles keeps remaining nesting and relative weights" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.one_beside_two()
+        let one = spaceman.WorkspaceId.one()
+        let w20 = test_window(20)
+        let settings = layout_settings(runtime, DragParitySuite.path_displays().main().frame)
+        // Give 20 and 30 unequal vertical weights (405 vs 1005) before docking 10 on the right
+        // edge, and also test docking 30 on the left edge.
+        let resized = runtime.workspaces.with_engine(one) { engine =>
+            engine.resize_window(w20, test_rect(1280, 30, 1280, 405), settings, std.BTreeMap.new())
+        }
+        assert resized
+        let placements = runtime.workspaces.engine(one).placements(settings)
+        let before_20: spaceman.Rect = for placement in placements {
+            if placement.window == .Some(w20) {
+                break placement.frame
+            }
+        } else {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+        assert before_20.height == 405
+
+        // Dock 10 on the right edge -> 10 gets full-height right half, 20/30 keep vertical nesting
+        // and their 405:1005 height ratio in the left half.
+        DragParitySuite.drag_tracked(mut runtime, 10, (640, 45), [], (2550, 100))
+        assert DragParitySuite.path_layout(runtime) == [
+            (20u32, test_rect(0, 30, 1280, 405)),
+            (30u32, test_rect(0, 435, 1280, 1005)),
+            (10u32, test_rect(1280, 30, 1280, 1410)),
+        ]
+
+        // Dock 30 on the left edge -> 30 gets full-height left half (1280), 20 | 10 keep their
+        // horizontal arrangement in the right half.
+        DragParitySuite.drag_tracked(mut runtime, 30, (640, 800), [], (10, 100))
+        assert DragParitySuite.path_layout(runtime) == [
+            (30u32, test_rect(0, 30, 1280, 1410)),
+            (20u32, test_rect(1280, 30, 640, 1410)),
+            (10u32, test_rect(1920, 30, 640, 1410)),
+        ]
+    }
+}
+
+test "drag_path: existing left or right column dropped in its own edge band becomes half width" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.setup([10u32, 20u32])
+        let one = spaceman.WorkspaceId.one()
+        let settings = layout_settings(runtime, DragParitySuite.path_displays().main().frame)
+        // Resize 10 narrow (700px) and 20 wide (1860px).
+        let resized_left = runtime.workspaces.with_engine(one) { engine =>
+            engine.resize_window(
+                test_window(10),
+                test_rect(0, 30, 700, 1410),
+                settings,
+                std.BTreeMap.new(),
+            )
+        }
+        assert resized_left
+        assert DragParitySuite.path_layout(runtime) == [
+            (10u32, test_rect(0, 30, 700, 1410)),
+            (20u32, test_rect(700, 30, 1860, 1410)),
+        ]
+
+        // Dropping 10 in the left edge band resets it to half width (1280).
+        DragParitySuite.drag_tracked(mut runtime, 10, (350, 45), [], (10, 45))
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+
+        // Resize 20 narrow (600px) on the right, then drop 20 in the right edge band -> 1280.
+        let resized_right = runtime.workspaces.with_engine(one) { engine =>
+            engine.resize_window(
+                test_window(20),
+                test_rect(1960, 30, 600, 1410),
+                settings,
+                std.BTreeMap.new(),
+            )
+        }
+        assert resized_right
+        assert DragParitySuite.path_layout(runtime) == [
+            (10u32, test_rect(0, 30, 1960, 1410)),
+            (20u32, test_rect(1960, 30, 600, 1410)),
+        ]
+        DragParitySuite.drag_tracked(mut runtime, 20, (2200, 45), [], (2550, 45))
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: edge band counts only after pointer has been outside it" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.stacked()
+        let before = DragParitySuite.path_layout(runtime)
+        let w10 = test_window(10)
+
+        // Grabbed inside the left edge band and nudged inside it -> does NOT snap.
+        DragParitySuite.drag_tracked(mut runtime, 10, (10, 45), [(16, 45)], (20, 45))
+        assert DragParitySuite.path_layout(runtime) == before
+
+        // Same via GestureTracker: nudging inside the band stays unarmed; leaving the band while
+        // the worker is busy and returning arms it.
+        let start_frame = test_rect(0, 30, 2560, 705)
+        let nudged = test_rect(10, 30, 2560, 705)
+        let nudge_tracker = gesture_tracker_default()
+        gesture_tracker_begin_at(mut nudge_tracker, [(w10, start_frame)], .Some((10, 45)))
+        gesture_tracker_observe_point_at(mut nudge_tracker, (20, 45), Backend.now())
+        let .Some(nudge_gesture) = gesture_tracker_finish(
+            mut nudge_tracker,
+            { _ => .Some(nudged) },
+            .Some((20, 45)),
+        ) else {
+            assert false
+            return
+        }
+        let _ = runtime.execute(.Gesture {
+            gesture: nudge_gesture
+            phase: .Commit
+            outputs: DragParitySuite.path_displays()
+        })
+        assert DragParitySuite.path_layout(runtime) == before
+
+        // Now grab at (10, 45), leave the left band, and return to (20, 45) -> snaps.
+        let armed_tracker = gesture_tracker_default()
+        gesture_tracker_begin_at(mut armed_tracker, [(w10, start_frame)], .Some((10, 45)))
+        gesture_tracker_observe_point_at(
+            mut armed_tracker,
+            (DISPLAY_EDGE_DROP_BAND + 40, 45),
+            Backend.now(),
+        )
+        gesture_tracker_observe_point_at(mut armed_tracker, (20, 45), Backend.now())
+        let .Some(armed_gesture) = gesture_tracker_finish(
+            mut armed_tracker,
+            { _ => .Some(nudged) },
+            .Some((20, 45)),
+        ) else {
+            assert false
+            return
+        }
+        let _ = runtime.execute(.Gesture {
+            gesture: armed_gesture
+            phase: .Commit
+            outputs: DragParitySuite.path_displays()
+        })
+        assert DragParitySuite.path_layout(runtime) == DragParitySuite.path_columns(10, 20)
+    }
+}
+
+test "drag_path: entering and leaving an edge band before release restores original layout" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.stacked()
+        let before = DragParitySuite.path_layout(runtime)
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+
+        // Preview enters left edge band -> sibling 20 slides to the right half.
+        let bounds = PointerBounds.point((1280, 45))
+        bounds.extend((10, 45))
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: w10
+                point: (10, 45)
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Preview
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w20) == test_rect(1280, 30, 1280, 1410)
+        assert DragParitySuite.path_layout(runtime) == before
+
+        // Leaving the band back over 10's own tile undoes the preview; releasing keeps stacked rows.
+        bounds.extend((1280, 100))
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: w10
+                point: (1280, 100)
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Preview
+            outputs: DragParitySuite.path_displays()
+        })
+        assert test_frame_of(w20) == test_rect(0, 735, 2560, 705)
+
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: w10
+                point: (1280, 100)
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Commit
+            outputs: DragParitySuite.path_displays()
+        })
+        assert DragParitySuite.path_layout(runtime) == before
+    }
+}
+
+test "drag_path: edge band includes outer gaps and stops at adjacent display boundary" {
+    provide { Backend.Memory } {
+        let config = test_parse_config("version = 1\n[settings.gaps]\nouter = 24\n")
+        let runtime = DragParitySuite.stacked_with_config(config.clone())
+        let output = DragParitySuite.path_displays().main().frame
+        let usable = layout_settings(runtime, output).usable()
+        let (left_band, right_band) = display_edge_bands(output, usable)
+        assert left_band.x == output.x
+        assert left_band.width == 24 + DISPLAY_EDGE_DROP_BAND
+        assert right_band.x + right_band.width == output.x + output.width
+        assert right_band.width == 24 + DISPLAY_EDGE_DROP_BAND
+
+        // Dropping inside the outer left gap (x = 4, still inside main display) snaps here.
+        DragParitySuite.drag_tracked(mut runtime, 10, (1280, 100), [], (4, 100))
+        let docked = DragParitySuite.path_layout(runtime)
+        assert docked.len() == 2
+        assert docked[0].0 == 10
+        assert docked[1].0 == 20
+        assert docked[0].1.width == docked[1].1.width
+        assert docked[0].1.height == usable.height
+
+        // Crossing onto the adjacent left display (x = -1) moves the window there instead.
+        let crossing = DragParitySuite.stacked_with_config(move config)
+        DragParitySuite.drag_tracked(mut crossing, 10, (1280, 100), [(4, 100)], (-1, 100))
+        assert crossing.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "drag_path: edge band leaves lone tile and fullscreen layout unchanged" {
+    provide { Backend.Memory } {
+        // 1. Lone tile is unchanged.
+        let lone = DragParitySuite.setup([10u32])
+        let lone_before = DragParitySuite.path_layout(lone)
+        DragParitySuite.drag_tracked(mut lone, 10, (1280, 45), [], (10, 45))
+        assert DragParitySuite.path_layout(lone) == lone_before
+
+        // 2. Fullscreen Layout still ignores drags, including edge bands.
+        let one = spaceman.WorkspaceId.one()
+        let fullscreen = DragParitySuite.stacked()
+        let fullscreen_before = DragParitySuite.path_layout(fullscreen)
+        fullscreen.workspaces.set_deck(one, .Monocle)
+        DragParitySuite.drag_tracked(mut fullscreen, 10, (1280, 45), [], (10, 45))
+        assert fullscreen.workspaces.deck(one).is_monocle()
+        fullscreen.workspaces.set_deck(one, .Split)
+        assert DragParitySuite.path_layout(fullscreen) == fullscreen_before
+    }
+}
+
+test "drag_path: edge band drop while temporarily stacked edits saved layout" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let w30 = test_window(30)
+        let one = spaceman.WorkspaceId.one()
+        fake_update_state { mut s =>
+            s.focused = .Some(w10)
+            let minimums: [(spaceman.PhysicalWindowId, i32); 3] = [
+                (w10, 400),
+                (w20, 250),
+                (w30, 450),
+            ]
+            for (win, minimum) in minimums {
+                s.frames.insert(win, test_frame(0))
+                s.minimum_widths.insert(win, minimum)
+            }
+        }
+        let runtime = test_runtime()
+        for win in [w10, w20, w30] {
+            test_bind(mut runtime, one, win)
+        }
+        for _ in 0..2 {
+            let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+        }
+        // B and C start temporarily stacked.
+        assert test_frame_of(w20).x == test_frame_of(w30).x
+
+        // Drop C in the left edge band of the 1000x800 display.
+        let bounds = PointerBounds.point((750, 600))
+        bounds.extend((10, 600))
+        let _ = runtime.execute(.Gesture {
+            gesture: .Drop {
+                window: w30
+                point: (10, 600)
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Commit
+            outputs: test_outputs()
+        })
+
+        // On a wide display where the saved layout fits, C fills the left half and A | B share the
+        // right.
+        let wide = test_rect(0, 0, 1600, 800)
+        let _ = layout_workspace(mut runtime, one, wide)
+        assert test_frame_of(w30) == test_rect(0, 0, 800, 800)
+        assert test_frame_of(w10) == test_rect(800, 0, 400, 800)
+        assert test_frame_of(w20) == test_rect(1200, 0, 400, 800)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// drag_rows.rs (remaining 10 of 13): #366 portrait top/bottom edge drop bands
+// ---------------------------------------------------------------------------
+
+test "drag_rows: either column dropped at the top or bottom edge becomes that row" {
+    provide { Backend.Memory } {
+        let initial_columns = DragParitySuite.portrait_columns(10, 20)
+        let checked: u64 = 0
+        for dragged in [10u32, 20u32] {
+            let other = 30u32 - dragged
+            let start: (i32, i32) = if dragged == 10 { (360, 1200) } else { (1080, 1200) }
+            // Every tenth point across the width between the side bands: in the menu bar, in the
+            // top band, and in the bottom band.
+            let x = DISPLAY_EDGE_DROP_BAND
+            while x < 1440 - DISPLAY_EDGE_DROP_BAND {
+                let targets: [(i32, u32, u32); 3] = [
+                    (5, dragged, other),
+                    (28, dragged, other),
+                    (2557, other, dragged),
+                ]
+                for (y, upper, lower) in targets {
+                    let runtime = DragParitySuite.columns([10u32, 20u32])
+                    assert DragParitySuite.row_layout(runtime) == initial_columns
+                    DragParitySuite.drag_row(mut runtime, dragged, start, [], (x, y))
+                    assert DragParitySuite.row_layout(runtime) == DragParitySuite.rows(upper, lower)
+                    checked = checked + 1
+                }
+                x = x + 10
+            }
+        }
+        assert checked > 0
+    }
+}
+
+test "drag_rows: entering and leaving the band before release keeps the columns" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.columns([10u32, 20u32])
+        DragParitySuite.drag_row(mut runtime, 10, (360, 1200), [(360, 30), (360, 1200)], (360, 1210))
+        assert DragParitySuite.row_layout(runtime) == DragParitySuite.portrait_columns(10, 20)
+    }
+}
+
+test "drag_rows: the side band wins in a menu bar corner" {
+    provide { Backend.Memory } {
+        // 20 dropped in the menu bar 20 points from the left edge docks into the left column, like
+        // a drop at the same x just below the menu bar (#504).
+        let ends: [(i32, i32); 2] = [(20, 5), (20, 28)]
+        for end in ends {
+            let runtime = DragParitySuite.columns([10u32, 20u32])
+            DragParitySuite.drag_row(mut runtime, 20, (1080, 1200), [], end)
+            assert DragParitySuite.row_layout(runtime) == DragParitySuite.portrait_columns(20, 10)
+        }
+        // And on the right: 10 dropped in the menu bar near the right edge docks on the right.
+        let right_runtime = DragParitySuite.columns([10u32, 20u32])
+        DragParitySuite.drag_row(mut right_runtime, 10, (360, 1200), [], (1420, 5))
+        assert DragParitySuite.row_layout(right_runtime) == DragParitySuite.portrait_columns(20, 10)
+        // The middle of the menu bar is still a top row.
+        let middle_runtime = DragParitySuite.columns([10u32, 20u32])
+        DragParitySuite.drag_row(mut middle_runtime, 20, (1080, 1200), [], (720, 5))
+        assert DragParitySuite.row_layout(middle_runtime) == DragParitySuite.rows(20, 10)
+    }
+}
+
+test "drag_rows: a side dock strip is a band only in its corners" {
+    provide { Backend.Memory } {
+        // An 80-point Dock on the left of the portrait display, below the menu bar.
+        let outputs = DragParitySuite.row_displays_with_main(test_rect(80, 25, 1360, 2535))
+        let expected_columns: Vec<(u32, spaceman.Rect)> = [
+            (10u32, test_rect(80, 25, 680, 2535)),
+            (20u32, test_rect(760, 25, 680, 2535)),
+        ]
+        // The middle of the Dock strip is no band: the columns stay as they were.
+        let middle = DragParitySuite.columns_on(
+            [10u32, 20u32],
+            spaceman.config.Config.default(),
+            outputs,
+        )
+        assert DragParitySuite.layout_on(middle, outputs) == expected_columns
+        DragParitySuite.drag_tracked_on(mut middle, outputs, 20, (1100, 1200), [], (40, 1200))
+        assert DragParitySuite.layout_on(middle, outputs) == expected_columns
+        // Its top corner, under the menu bar, docks 20 into the left column.
+        let corner = DragParitySuite.columns_on(
+            [10u32, 20u32],
+            spaceman.config.Config.default(),
+            outputs,
+        )
+        DragParitySuite.drag_tracked_on(mut corner, outputs, 20, (1100, 1200), [], (40, 5))
+        assert DragParitySuite.layout_on(corner, outputs) == [
+            (20u32, test_rect(80, 25, 680, 2535)),
+            (10u32, test_rect(760, 25, 680, 2535)),
+        ]
+    }
+}
+
+test "drag_rows: an unarmed side band keeps its menu bar corner" {
+    provide { Backend.Memory } {
+        // Never out of the left band, up into its menu bar corner: neither a column nor a row.
+        let runtime = DragParitySuite.columns([10u32, 20u32])
+        DragParitySuite.drag_row(mut runtime, 10, (20, 1200), [(20, 600)], (20, 5))
+        assert DragParitySuite.row_layout(runtime) == DragParitySuite.portrait_columns(10, 20)
+    }
+}
+
+test "drag_rows: an unarmed side band still keeps its corner" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.columns([10u32, 20u32])
+        // Grabbed inside the left band and moved up into the top-left corner without leaving the
+        // left band: the side band is not armed yet, and the corner is not a top row either.
+        DragParitySuite.drag_row(mut runtime, 10, (20, 1200), [(20, 600)], (20, 30))
+        assert DragParitySuite.row_layout(runtime) == DragParitySuite.portrait_columns(10, 20)
+    }
+}
+
+test "drag_rows: crossing onto the display above still moves the window there" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.columns([10u32, 20u32])
+        DragParitySuite.drag_row(mut runtime, 10, (360, 1200), [(360, 10)], (360, -100))
+        assert runtime.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.six())
+        assert DragParitySuite.row_layout(runtime) == [(20u32, test_rect(0, 25, 1440, 2535))]
+    }
+}
+
+test "drag_rows: three tiles keep their nesting below a top row" {
+    provide { Backend.Memory } {
+        // 10 | 20 | 30 as columns; dock 30 on top, 10 | 20 keep their columns beneath.
+        let runtime = DragParitySuite.columns([10u32, 20u32, 30u32])
+        DragParitySuite.drag_row(mut runtime, 30, (1200, 1200), [], (720, 30))
+        assert DragParitySuite.row_layout(runtime) == [
+            (30u32, test_rect(0, 25, 1440, 1267)),
+            (10u32, test_rect(0, 1292, 720, 1268)),
+            (20u32, test_rect(720, 1292, 720, 1268)),
+        ]
+    }
+}
+
+test "drag_rows: toggling split mid drag after starting in fullscreen does not drop" {
+    provide { Backend.Memory } {
+        let runtime = DragParitySuite.columns([10u32, 20u32])
+        let displays = DragParitySuite.row_displays()
+        let one = spaceman.WorkspaceId.one()
+        let _ = runtime.execute(.Action {
+            action: .ToggleFullscreenLayout
+            outputs: displays.clone()
+        })
+        assert runtime.workspaces.deck(one).is_monocle()
+
+        // Begin dragging window 10 while Fullscreen Layout is active (button held).
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(test_window(10), (1080, 1200))
+            phase: .Preview
+            outputs: displays.clone()
+        })
+        // Toggle back to Split mid-drag, then release over window 20's slot.
+        let _ = runtime.execute(.Action {
+            action: .ToggleFullscreenLayout
+            outputs: displays.clone()
+        })
+        assert !runtime.workspaces.deck(one).is_monocle()
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(test_window(10), (1080, 1200))
+            phase: .Commit
+            outputs: move displays
+        })
+
+        // Releasing a drag that started in Fullscreen must not swap tiles.
+        assert DragParitySuite.row_layout(runtime) == DragParitySuite.portrait_columns(10, 20)
+        assert runtime.gesture.is_none()
+    }
+}
+
+test "drag_rows: a side band crossing its menu bar strip stays unarmed" {
+    provide { Backend.Memory } {
+        // 20 on top of 10 as rows, then dragged by a point inside the right band.
+        let docked_right = DragParitySuite.portrait_columns(10, 20)
+        // Up into the menu bar strip above the band and back: never out of the side band (#612).
+        let into_menu = DragParitySuite.rows_first()
+        DragParitySuite.drag_row(
+            mut into_menu,
+            20,
+            (1420, 600),
+            [(1420, 700), (1420, 5)],
+            (1420, 650),
+        )
+        assert DragParitySuite.row_layout(into_menu) == DragParitySuite.rows(20, 10)
+        // The control that stays below the menu bar holds the rows too.
+        let below_menu = DragParitySuite.rows_first()
+        DragParitySuite.drag_row(
+            mut below_menu,
+            20,
+            (1420, 600),
+            [(1420, 700), (1420, 40)],
+            (1420, 650),
+        )
+        assert DragParitySuite.row_layout(below_menu) == DragParitySuite.rows(20, 10)
+        // Leaving the band sideways still arms it.
+        let sideways = DragParitySuite.rows_first()
+        DragParitySuite.drag_row(mut sideways, 20, (1420, 600), [(1000, 600)], (1420, 650))
+        assert DragParitySuite.row_layout(sideways) == docked_right
+    }
+}

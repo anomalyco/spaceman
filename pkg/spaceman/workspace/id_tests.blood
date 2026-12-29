@@ -1,0 +1,101 @@
+namespace spaceman
+
+test "workspace IDs cover numbered 1..10, named A..Z, and 7 extra display pools" {
+    assert WorkspaceId.numbered().len() == 10
+    assert WorkspaceId.all().len() == 36
+    assert WorkspaceId.all_slots().len() == 106
+
+    assert WorkspaceId.one().number() == .Some(1)
+    assert WorkspaceId.one().pool() == .Some(0)
+    assert WorkspaceId.one().letter().is_none()
+    assert WorkspaceId.new(10)?.to_str() == "10"
+    assert (try WorkspaceId.new(0)).is_err()
+    assert (try WorkspaceId.new(11)).is_err()
+
+    let a = WorkspaceId.parse("a")?
+    let z = WorkspaceId.parse("Z")?
+    assert a.to_str() == "A"
+    assert z.to_str() == "Z"
+    assert a.unique_key() == 11
+    assert z.unique_key() == 36
+    assert a.letter() == .Some('A')
+    assert a.number().is_none()
+    assert a.pool().is_none()
+    assert a.canonical() == a
+
+    assert (try WorkspaceId.parse("")).is_err()
+    assert (try WorkspaceId.parse("AB")).is_err()
+    assert (try WorkspaceId.parse("11")).is_err()
+    assert (try WorkspaceId.parse("256")).is_err()
+    assert (try WorkspaceId.parse("!")).is_err()
+
+    let p1_3 = WorkspaceId.for_pool(1, 3) ?? WorkspaceId.one()
+    assert p1_3.unique_key() == 39
+    assert p1_3.pool() == .Some(1)
+    assert p1_3.number() == .Some(3)
+    assert p1_3.canonical() == WorkspaceId.three()
+    assert p1_3.with_number(7) == WorkspaceId.for_pool(1, 7)
+    assert a.with_number(2) == .Some(WorkspaceId.two())
+
+    let p7_10 = WorkspaceId.for_pool(7, 10) ?? WorkspaceId.one()
+    assert p7_10.unique_key() == 106
+    assert p7_10.index() == 105
+    assert p7_10.pool() == .Some(7)
+    assert p7_10.number() == .Some(10)
+    assert WorkspaceId.for_pool(8, 1).is_none()
+    assert WorkspaceId.for_pool(0, 0).is_none()
+    assert WorkspaceId.for_pool(0, 11).is_none()
+    assert WorkspaceId.from_index(999).unique_key() == 106
+}
+
+test "workspace IDs encode and decode with exact untagged JSON parity" {
+    assert WorkspaceId.one().to_json_str() == "1"
+    assert WorkspaceId.new(10)?.to_json_str() == "10"
+    assert WorkspaceId.named('q')?.to_json_str() == "\"Q\""
+    let pooled = WorkspaceId.for_pool(3, 5) ?? WorkspaceId.one()
+    assert pooled.to_json_str() == "5"
+
+    assert WorkspaceId.from_json_str("1")? == WorkspaceId.one()
+    assert WorkspaceId.from_json_str("10")? == WorkspaceId.new(10)?
+    assert WorkspaceId.from_json_str("\"7\"")? == WorkspaceId.new(7)?
+    assert WorkspaceId.from_json_str("\"m\"")? == WorkspaceId.named('M')?
+    assert (try WorkspaceId.from_json_str("0")).is_err()
+    assert (try WorkspaceId.from_json_str("11")).is_err()
+    assert (try WorkspaceId.from_json_str("true")).is_err()
+    assert (try WorkspaceId.from_json_str("1 2")).is_err()
+}
+
+priv fn workspace_id_parse_error(raw: str) -> str {
+    match try WorkspaceId.parse(raw) {
+        .Err(error) => error.to_str()
+        .Ok(id) => "unexpected ok: $id"
+    }
+}
+
+priv fn workspace_id_named_error(letter: u8) -> str {
+    match try WorkspaceId.named(letter) {
+        .Err(error) => error.to_str()
+        .Ok(id) => "unexpected ok: $id"
+    }
+}
+
+test "workspace ID errors escape invalid letters and text like Rust Debug" {
+    let prefix = "workspace must be 1 through 10 or A through Z, got "
+    assert workspace_id_parse_error("0") == "${prefix}0"
+    assert workspace_id_parse_error("\"") == "${prefix}'\"'"
+    assert workspace_id_parse_error("'") == "${prefix}'\\''"
+    assert workspace_id_parse_error("\\") == "${prefix}'\\\\'"
+    assert workspace_id_parse_error("\t") == "${prefix}'\\t'"
+    assert workspace_id_parse_error("\n") == "${prefix}'\\n'"
+    assert workspace_id_parse_error("\r") == "${prefix}'\\r'"
+    assert workspace_id_named_error(0) == "${prefix}'\\0'"
+    assert workspace_id_named_error(1) == "${prefix}'\\u{1}'"
+    assert workspace_id_named_error(0x7f) == "${prefix}'\\u{7f}'"
+    assert workspace_id_parse_error("\u{0085}") == "${prefix}'\\u{85}'"
+
+    assert workspace_id_parse_error("") == "${prefix}\"\""
+    assert workspace_id_parse_error("a\"b") == "${prefix}\"a\\\"b\""
+    assert workspace_id_parse_error("a'b") == "${prefix}\"a'b\""
+    assert workspace_id_parse_error("a\\b") == "${prefix}\"a\\\\b\""
+    assert workspace_id_parse_error("a\tb\nc\r") == "${prefix}\"a\\tb\\nc\\r\""
+}

@@ -1,0 +1,847 @@
+/// Pure, deterministic main-thread coordinator (`AppLoop`) driving `spaceman.InputSupervisor`,
+/// bounded input queueing, worker dispatch, `spaceman ctl` commands, setup-tour holds, built-in
+/// display auto-pause, window overlay latching, UI publishing, and bounded quit/restart
+/// restoration. Zero capabilities, zero FFI, zero unsafe, zero `Backend` dependency.
+namespace spaceman.runtime
+
+priv const APP_LOOP_SETUP_IN_PROGRESS_STATUS: str =
+    "Setup in progress \u{00b7} tiling starts when you finish"
+
+/// Whether the ordinary worker command currently in flight is a `.Retile`, and if so whether it is
+/// the #770 pass that must finish before held focused input runs.
+@derive(Copy, Eq, Show)
+priv enum InFlightRetile {
+    None
+    Regular
+    BeforeInput
+}
+
+/// Main-thread agent state machine driven through `LoopHost` and `spaceman.InputPort`.
+pub struct AppLoop {
+    priv worker: WorkerDispatch
+    /// True once `WorkerPoll.Disconnected` teardown has run, so repeated polls do not churn UI
+    /// snapshots or overwrite later status text.
+    priv worker_disconnect_handled: bool
+    priv scope: ManagementScope
+    priv build_version: str
+    /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the Window
+    /// overlay's chord.
+    priv input: spaceman.InputSupervisor
+    priv accessibility: bool
+    priv automatic: bool
+    priv hud: bool
+    /// Whether workspace swipes are enabled (`Config.trackpad_swipe`).
+    priv trackpad_swipe: bool
+    /// The only finger count whose swipes are queued for the worker.
+    priv swipe_fingers: spaceman.Fingers
+    /// Horizontal travel threshold applied to the swipe monitor live on config reload.
+    priv swipe_threshold: spaceman.Swipe.Threshold
+    /// Whether active workspace swipes suppress application `ScrollWheel` events.
+    priv trackpad_swipe_suppress_scroll: bool
+    /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
+    priv focus_follows_mouse: bool
+    priv hover: HoverTracker
+    /// What the worker read for the Window overlay Lab.
+    priv window_overlay: OverlayLatch
+    priv last_drag_outline: Option<UiDragOutline>
+    priv latest_ghost_displays: Vec<UiGhostDisplay>
+    priv last_ghost_displays: Vec<UiGhostDisplay>
+    priv focus_border: bool
+    priv dim_inactive_displays: bool
+    priv latest_focus_cues: UiFocusCues
+    priv published_focus_cues: UiFocusCues
+    priv worker_gesture_in_flight: bool
+    /// The workspace a queued switch in flight goes to, so a failed switch drops the presses
+    /// queued behind it for the same workspace (#899).
+    priv switch_in_flight: Option<spaceman.WorkspaceId>
+    priv pause_on_builtin_display: bool
+    priv builtin_display: BuiltinDisplayPolicy
+    priv last_display_topology_check: std.time.Instant
+    priv display_topology_dirty: bool
+    priv awaiting_accessibility: bool
+    priv startup_tiling: TilingStartup
+    priv accessibility_requested: bool
+    priv last_accessibility_poll: std.time.Instant
+    priv return_from_settings: ReturnFromSettings
+    priv exit_intent: Option<ExitIntent>
+    priv pending_restart: Option<PendingRestart>
+    priv pending_quit: Option<PendingQuit>
+    priv next_restore_retry: Option<std.time.Instant>
+    priv active_workspaces: Vec<spaceman.WorkspaceId>
+    priv last_error: Option<str>
+    priv debug_requests: DebugRequests
+    priv last_mc_probe: Option<std.time.Instant>
+    priv last_expose_active: bool
+    priv pending_inputs: InputQueue
+    /// A command waited out a Space slide's layout hold; retile before it runs (#770).
+    priv retile_before_input: bool
+    priv retile_in_flight: InFlightRetile
+    priv space_hold_until: Option<std.time.Instant>
+    priv gesture_tracker: GestureTracker
+    priv last_refresh: std.time.Instant
+    priv observation_recheck: Option<std.time.Instant>
+    priv opening_until: Option<std.time.Instant>
+    /// Retile every `WINDOW_OPENING_RECHECK_MS` until then after a cancelled cycle.
+    priv cancelled_retry_until: Option<std.time.Instant>
+    /// Last input, activation, or window event; idle loops retile less often.
+    priv last_activity: std.time.Instant
+    priv last_frontmost_check: std.time.Instant
+    priv last_ui_refresh: std.time.Instant
+    /// Most recent monotonic timestamp observed by `AppLoop`, used by pure `timer_tolerance`.
+    priv last_tick_now: std.time.Instant
+    priv config_stamp: Option<std.time.Timestamp>
+    priv launch_at_login: UiLaunchAtLogin
+    priv ui_dirty: bool
+    priv mouse_was_down: bool
+    priv frontmost_application: Option<spaceman.AppInstanceId>
+    priv activation_refresh_at: Option<std.time.Instant>
+    /// Whether the current locked or display-asleep span has already been queued for the worker.
+    priv session_lock_noted: bool
+    /// Earliest lock/sleep instant waiting to be sent before the next retile or queued input.
+    priv pending_session_lock_at: Option<std.time.Instant>
+    /// Last swipe monitor configuration applied to `LoopHost`.
+    priv last_swipe_config: SwipeMonitorConfig
+    /// Next trackpad tap health check while tiling (#1033).
+    priv swipe_health_at: std.time.Instant
+    /// The last tap install failed; retries stay quiet in the log until one succeeds.
+    priv swipe_install_failed: bool
+    /// Whether the active Option-click event tap is currently installed.
+    priv option_click_active: bool
+    /// The updater revision last shown.
+    priv update_revision: u64
+    /// Tiling was on when Install & restart began, so a failed install resumes it.
+    priv resume_after_update: bool
+    /// An internal start is pending (e.g. failed-update recovery) and runs as non-manual.
+    priv pending_automatic_start: bool
+    priv setup: SetupRequests
+}
+
+/// Initializes the main-thread coordinator, starting automatic tiling (or restoring parked
+/// windows when paused/untrusted/in-setup/auto-paused) and publishing the initial UI snapshot.
+pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman.InputPort } {
+    let scope = init.scope
+    let trusted = init.trusted
+    let setup_tour_open = init.setup_tour_open
+    let paused_after_skip = init.paused_after_skip
+    let config_stamp = init.config_stamp
+    let hotkey_workspaces = move init.hotkey_workspaces
+    let settings = move init.settings
+    let launch_status = move init.launch_status
+    let build_version = move init.build_version
+
+    let hud = settings.hud
+    let trackpad_swipe = settings.trackpad_swipe
+    let swipe_fingers = settings.swipe_fingers
+    let swipe_threshold = settings.swipe_threshold
+    let suppress_scroll = settings.trackpad_swipe_suppress_scroll
+    let labs = settings.labs
+    let pause_on_builtin = settings.pause_on_builtin_display
+    let shortcuts = move settings.shortcuts
+
+    let builtin_display = builtin_display_policy_default()
+    let initial_topology: Option<DisplayTopology> = if pause_on_builtin {
+        LoopHost.display_topology()
+    } else {
+        .None
+    }
+    let startup_tiling = tiling_startup_new(TilingStartup.Options {
+        trusted
+        setup_tour_open
+        paused_after_skip
+    })
+    let pause_state: spaceman.ToggleState = if pause_on_builtin { .On } else { .Off }
+    let start_auto_paused = trusted
+        && !tiling_startup_prevents_startup(startup_tiling)
+        && builtin_display_should_start_auto_paused(
+            mut builtin_display,
+            pause_state,
+            initial_topology,
+        )
+    let overlay_lab: spaceman.OverlayLab = if labs.window_overlay { .Enabled } else { .Disabled }
+    let input = spaceman.InputSupervisor.new(move hotkey_workspaces, move shortcuts, overlay_lab)
+    let hotkey_error: Option<str> = if !trusted {
+        .Some(LoopHost.permission_required_error())
+    } else if start_auto_paused || (paused_after_skip && !setup_tour_open) {
+        .None
+    } else {
+        match try input.start() {
+            .Ok(()) => .None
+            .Err(error) => .Some(move error.message)
+        }
+    }
+    let automatic = input.has_shortcuts()
+        && !tiling_startup_prevents_startup(startup_tiling)
+        && !start_auto_paused
+    let worker = worker_dispatch_new()
+    let initial_retile: InFlightRetile = .None
+
+    LoopHost.set_status_automatic(if automatic { .On } else { .Off })
+    if automatic {
+        LoopHost.set_status_text("Automatic tiling enabled")
+        if app_loop_outputs_for_send() is .Some(outputs) {
+            if worker_dispatch_send(
+                mut worker,
+                .Action { action: .Retile, outputs: move outputs },
+            ) {
+                initial_retile = .Regular
+            }
+        }
+    } else {
+        let status = match hotkey_error {
+            .Some(error) => error.clone()
+            .None => {
+                if setup_tour_open {
+                    APP_LOOP_SETUP_IN_PROGRESS_STATUS
+                } else if start_auto_paused {
+                    BUILTIN_PAUSED_STATUS
+                } else {
+                    "Paused"
+                }
+            }
+        }
+        LoopHost.set_status_text(status)
+        let _ = worker_dispatch_send_restore(mut worker)
+    }
+
+    let now = LoopHost.now()
+    let initial_refresh = spaceman.instant_sub(
+        now,
+        spaceman.duration_from_secs(FALLBACK_REFRESH_INTERVAL_SECS),
+    )
+    let agent = AppLoop {
+        worker
+        worker_disconnect_handled: false
+        scope
+        build_version: move build_version
+        input: move input
+        accessibility: trusted
+        automatic
+        hud
+        trackpad_swipe
+        swipe_fingers
+        swipe_threshold
+        trackpad_swipe_suppress_scroll: suppress_scroll
+        focus_follows_mouse: labs.focus_follows_mouse
+        hover: hover_tracker_default()
+        window_overlay: overlay_latch_default()
+        last_drag_outline: .None
+        latest_ghost_displays: []
+        last_ghost_displays: []
+        focus_border: labs.focus_border
+        dim_inactive_displays: labs.dim_inactive_displays
+        latest_focus_cues: UiFocusCues.default()
+        published_focus_cues: UiFocusCues.default()
+        worker_gesture_in_flight: false
+        switch_in_flight: .None
+        pause_on_builtin_display: pause_on_builtin
+        builtin_display
+        last_display_topology_check: now
+        display_topology_dirty: false
+        awaiting_accessibility: !trusted
+        startup_tiling
+        accessibility_requested: false
+        last_accessibility_poll: initial_refresh
+        return_from_settings: ReturnFromSettings {}
+        exit_intent: .None
+        pending_restart: .None
+        pending_quit: .None
+        next_restore_retry: .None
+        active_workspaces: scope.initial_workspaces()
+        last_error: move hotkey_error
+        debug_requests: debug_requests_default()
+        last_mc_probe: .None
+        last_expose_active: false
+        pending_inputs: input_queue_default()
+        retile_before_input: false
+        retile_in_flight: initial_retile
+        space_hold_until: .None
+        gesture_tracker: gesture_tracker_default()
+        last_refresh: initial_refresh
+        observation_recheck: .None
+        opening_until: .None
+        cancelled_retry_until: .None
+        last_activity: now
+        last_frontmost_check: now
+        last_ui_refresh: now
+        last_tick_now: now
+        config_stamp
+        launch_at_login: UiLaunchAtLogin.from_result(launch_status)
+        ui_dirty: true
+        mouse_was_down: LoopHost.mouse_down()
+        frontmost_application: LoopHost.frontmost_application()
+        activation_refresh_at: .None
+        session_lock_noted: false
+        pending_session_lock_at: .None
+        last_swipe_config: SwipeMonitorConfig {
+            mode: .Off
+            fingers: swipe_fingers
+            threshold: swipe_threshold
+        }
+        swipe_health_at: now
+        swipe_install_failed: false
+        option_click_active: false
+        update_revision: 0
+        resume_after_update: false
+        pending_automatic_start: false
+        setup: setup_requests_default()
+    }
+    LoopHost.set_status_update(app_loop_ready_version(LoopHost.updater_status()))
+    if automatic {
+        agent_listen_for_input(mut agent)
+        agent_sync_option_click_guard(mut agent)
+    } else if start_auto_paused {
+        LoopHost.log("auto-paused tiling at startup: built-in display only")
+        LoopHost.publish_toast(UiHudEvent.Toast.paused(TOAST_PAUSED))
+    }
+    agent_publish_ui(agent, .Unchanged)
+    agent
+}
+
+/// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey fires:
+/// drains completed worker results, handles queued actions, and dispatches pending input
+/// immediately instead of waiting for the 25 ms timer tick.
+pub fn AppLoop.drain_fast_actions(
+    mut agent: AppLoop,
+) -> TickOutcome needs { LoopHost, spaceman.InputPort } {
+    agent.last_tick_now = LoopHost.now()
+    if agent.exit_intent.is_some() {
+        agent_drain_actions(mut agent)
+    }
+    if agent_drain_results(mut agent) is .Some(outcome) {
+        return outcome
+    }
+    agent_drain_actions(mut agent)
+    if agent.automatic {
+        agent_dispatch_pending_input(mut agent)
+    }
+    agent.last_tick_now = LoopHost.now()
+    .Continue
+}
+
+/// Runs one 25 ms main-thread tick.
+pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spaceman.InputPort } {
+    if agent.exit_intent.is_some() {
+        agent_drain_actions(mut agent)
+    }
+    let now = LoopHost.now()
+    agent.last_tick_now = now
+    agent_check_restart_deadline(mut agent, now)
+    if agent_check_quit_deadline(mut agent, now) is .Some(outcome) {
+        return outcome
+    }
+    if agent_drain_results(mut agent) is .Some(outcome) {
+        return outcome
+    }
+
+    if agent_drain_controls(mut agent) is .Some(outcome) {
+        return outcome
+    }
+    agent_drain_actions(mut agent)
+    agent_tick_input(mut agent)
+
+    let retry_due = match agent.next_restore_retry {
+        .Some(retry) => spaceman.instant_ge(LoopHost.now(), retry)
+        .None => false
+    }
+    if worker_dispatch_is_restoring(agent.worker)
+        && !worker_dispatch_is_busy(agent.worker)
+        && retry_due
+    {
+        agent.next_restore_retry = .None
+        if !worker_dispatch_send_restore(mut agent.worker) {
+            if agent.exit_intent.is_some() {
+                agent_cancel_unavailable_exit(mut agent)
+            } else {
+                LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+            }
+        }
+    }
+
+    agent_send_wanted_inventory(mut agent)
+    agent_tick_builtin_display(mut agent)
+    if agent.automatic {
+        agent_tick_automatic(mut agent)
+    } else {
+        let _ = LoopHost.take_session_locked()
+    }
+    agent_dispatch_pending_debug(mut agent)
+
+    let revision = LoopHost.updater_revision()
+    if revision != agent.update_revision {
+        agent.update_revision = revision
+        let update_status = LoopHost.updater_status()
+        LoopHost.set_status_update(app_loop_ready_version(update_status))
+        if update_status != .Failed {
+            agent_clear_update_failed_error(mut agent)
+        }
+        agent.ui_dirty = true
+    }
+    agent_maybe_publish_ui(mut agent)
+    agent.last_tick_now = LoopHost.now()
+    .Continue
+}
+
+/// Suggested `NSTimer` leeway for the next tick so macOS can coalesce idle wakeups while keeping
+/// live gestures, overlays, and in-flight work responsive.
+pub fn AppLoop.timer_tolerance(agent: AppLoop) -> std.time.Duration {
+    agent_timer_tolerance(agent)
+}
+
+/// Whether the pump timer may slow down for display sleep or a locked screen without delaying
+/// restores, exits, interactive gestures, overlays, or recent activity. Ignores
+/// `focus_follows_mouse` because pointer hover cannot move focus while asleep or locked.
+pub fn AppLoop.can_pace_for_sleep(agent: AppLoop) -> bool {
+    agent_can_pace_for_sleep(agent)
+}
+
+/// Whether a session lock or display-sleep edge has been recorded for the current sleep span.
+pub fn AppLoop.is_session_lock_noted(agent: AppLoop) -> bool {
+    agent.session_lock_noted
+}
+
+/// Applies a `[shortcuts]` table read from `config.toml`, on a Settings save or a hand edit.
+/// A table that cannot be registered leaves the previous hotkeys working and says why.
+pub fn AppLoop.apply_shortcuts(
+    mut agent: AppLoop,
+    move shortcuts: spaceman.Shortcuts,
+) needs { LoopHost, spaceman.InputPort } {
+    agent_apply_shortcuts(mut agent, move shortcuts)
+}
+
+/// Holds the hotkeys off for this tick, or lets them back.
+pub fn AppLoop.hold_hotkeys(
+    mut agent: AppLoop,
+    request: spaceman.InputSupervisor.HoldRequest,
+) needs { LoopHost, spaceman.InputPort } {
+    agent_hold_hotkeys(mut agent, request)
+}
+
+priv fn app_loop_ready_version(status: UiUpdateStatus) -> Option<str> {
+    match status.ready_version() {
+        .Some(version) => .Some(version.to_owned())
+        .None => .None
+    }
+}
+
+priv fn agent_listen_for_input(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    agent_sync_swipe_monitor(mut agent)
+    agent.input.listen()
+}
+
+priv fn agent_drain_results(
+    mut agent: AppLoop,
+) -> Option<TickOutcome> needs { LoopHost, spaceman.InputPort } {
+    loop {
+        let item = match LoopHost.try_recv_worker() {
+            .Empty => return .None
+            .Disconnected => {
+                if agent.worker_disconnect_handled {
+                    agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+                    if agent.exit_intent.is_some() {
+                        agent_cancel_unavailable_exit(mut agent)
+                    }
+                    return .None
+                }
+                agent.worker_disconnect_handled = true
+                agent_release_hotkeys(mut agent)
+                input_queue_clear(mut agent.pending_inputs)
+                agent.retile_before_input = false
+                agent.retile_in_flight = .None
+                gesture_tracker_clear(mut agent.gesture_tracker)
+                agent.worker_gesture_in_flight = false
+                agent.switch_in_flight = .None
+                agent_reset_window_overlay(mut agent)
+                agent.window_overlay.in_flight_generation = .None
+                agent_set_drag_outline(mut agent, .None)
+                agent_clear_ghost_displays(mut agent)
+                agent_clear_focus_cues(mut agent)
+                builtin_display_clear_auto_pause(mut agent.builtin_display)
+                LoopHost.set_status_automatic(.Off)
+                agent.automatic = false
+                agent_sync_swipe_monitor(mut agent)
+                agent_sync_option_click_guard(mut agent)
+                worker_dispatch_reset_disconnected(mut agent.worker)
+                agent.pending_restart = .None
+                agent.pending_automatic_start = false
+                agent.session_lock_noted = false
+                agent.pending_session_lock_at = .None
+                agent.next_restore_retry = .None
+                agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+                agent.ui_dirty = true
+                if agent.exit_intent.is_some() {
+                    agent_cancel_unavailable_exit(mut agent)
+                } else {
+                    LoopHost.set_status_text("Worker stopped unexpectedly")
+                }
+                return .None
+            }
+            .Item { result } => move result
+        }
+        match move item {
+            .Status { result, focus_cues } => {
+                if agent.automatic {
+                    agent_handle_automatic_status(mut agent, move result, move focus_cues)
+                } else {
+                    worker_dispatch_finish_command(mut agent.worker)
+                    agent.worker_gesture_in_flight = false
+                    agent.retile_in_flight = .None
+                    agent.window_overlay.in_flight_generation = .None
+                    agent.switch_in_flight = .None
+                    hover_tracker_finished(mut agent.hover, .None)
+                    agent_set_drag_outline(mut agent, .None)
+                    agent_clear_ghost_displays(mut agent)
+                    agent_clear_focus_cues(mut agent)
+                    if move result is .Err(error) {
+                        if status_record_paused_worker_error(mut agent.last_error, move error) {
+                            agent.ui_dirty = true
+                        }
+                    }
+                }
+            }
+            .Debug { snapshot } => {
+                worker_dispatch_finish_command(mut agent.worker)
+                agent_respond_pending_debug(mut agent, snapshot)
+            }
+            .Inventory { inventory } => {
+                worker_dispatch_finish_command(mut agent.worker)
+                LoopHost.publish_inventory(move inventory)
+            }
+            .SessionLockNoted => {
+                worker_dispatch_finish_command(mut agent.worker)
+                if agent.automatic
+                    && agent.session_lock_noted
+                    && !LoopHost.displays_asleep()
+                    && !LoopHost.screen_locked()
+                {
+                    agent_clear_session_locked(mut agent)
+                    LoopHost.invalidate_events()
+                }
+            }
+            .Restored { failed } => {
+                if worker_dispatch_is_cancelling_restore(agent.worker) {
+                    agent_finish_cancelled_restore(mut agent)
+                } else if failed == 0 {
+                    agent.next_restore_retry = .None
+                    if agent.exit_intent == .Some(.Update) {
+                        // Every parked window is back on screen: only now may the bundle be
+                        // swapped and Spaceman relaunch into it.
+                        match try LoopHost.updater_install() {
+                            .Ok(.Installed { version }) => {
+                                LoopHost.log("update $version installed; relaunching")
+                                worker_dispatch_stop()
+                                LoopHost.allow_next_termination()
+                                return .Some(.Quit)
+                            }
+                            .Ok(.NeedsReopen { version, error }) => {
+                                LoopHost.log(
+                                    "update $version installed; manual reopen required: $error",
+                                )
+                                let message =
+                                    "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
+                                agent_finish_update_without_exit(mut agent, message, .StayPaused)
+                            }
+                            .Err(error) => agent_update_failed(mut agent, error.message)
+                        }
+                    } else if agent.exit_intent == .Some(.Terminate) {
+                        LoopHost.updater_install_on_quit()
+                        worker_dispatch_stop()
+                        return .Some(.TerminateAppKit)
+                    } else if agent.exit_intent.is_some() {
+                        LoopHost.updater_install_on_quit()
+                        worker_dispatch_stop()
+                        LoopHost.allow_next_termination()
+                        return .Some(.Quit)
+                    } else {
+                        worker_dispatch_finish_restore(mut agent.worker)
+                        LoopHost.set_status_text(agent_paused_status(agent))
+                        agent.ui_dirty = true
+                    }
+                } else {
+                    worker_dispatch_defer_restore_retry(mut agent.worker)
+                    agent.next_restore_retry = .Some(spaceman.instant_add(
+                        LoopHost.now(),
+                        spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS),
+                    ))
+                    LoopHost.set_status_text("Restoring windows \u{00b7} $failed failed")
+                }
+            }
+        }
+        if worker_dispatch_start_pending_restore(mut agent.worker) is .Some(sent) {
+            agent.next_restore_retry = .None
+            if !sent && agent.exit_intent.is_some() {
+                agent_cancel_unavailable_exit(mut agent)
+            }
+        }
+    }
+}
+
+priv fn agent_handle_automatic_status(
+    mut agent: AppLoop,
+    move result: std.Result<CycleStatus, Error>,
+    move focus_cues: UiFocusCues,
+) needs { LoopHost } {
+    worker_dispatch_finish_command(mut agent.worker)
+    if agent.session_lock_noted
+        && agent.pending_session_lock_at.is_none()
+        && !LoopHost.displays_asleep()
+        && !LoopHost.screen_locked()
+    {
+        agent_clear_session_locked(mut agent)
+    }
+    agent.worker_gesture_in_flight = false
+    let retile_kind = std.mem.replace(mut agent.retile_in_flight, .None)
+    let switch = agent.switch_in_flight.take()
+    let hold_until: Option<std.time.Instant> = match result {
+        .Ok(status) => status.space_hold_until
+        .Err(_) => .None
+    }
+    hover_tracker_finished(mut agent.hover, hold_until)
+    LoopHost.set_cancelled(.Off)
+    agent.latest_focus_cues = move focus_cues
+    // Newer input routinely cancels background work; only genuine failures are worth a log line.
+    if result is .Err(.Message { message }) {
+        let same_error = match agent.last_error {
+            .Some(previous) => previous == message
+            .None => false
+        }
+        if !same_error {
+            LoopHost.log("worker error: $message")
+        }
+        if switch is .Some(workspace) {
+            let dropped = input_queue_drop_switches_to(mut agent.pending_inputs, workspace)
+            if dropped > 0 {
+                LoopHost.log(
+                    "switch to workspace ${workspace.to_str()} failed; dropped $dropped queued switches to it",
+                )
+            }
+        }
+    }
+    let retention: ShortcutErrorRetention =
+        if agent_has_shortcuts_not_applied(agent) { .Keep } else { .Clear }
+    let summary: std.Result<u64, Error> = match result {
+        .Ok(status) => .Ok(status.failed)
+        .Err(error) => .Err(error.clone())
+    }
+    let status_text = status_worker_update(mut agent.last_error, retention, summary)
+    let now = LoopHost.now()
+    let is_cancelled = result is .Err(.Cancelled)
+    if is_cancelled {
+        // Re-arm the #770 retile if an activation or Space change cancelled it before it bound the
+        // arriving desktop's windows, so held focused input does not run against unbound windows.
+        if retile_kind is .BeforeInput && !input_queue_is_empty(agent.pending_inputs) {
+            agent.retile_before_input = true
+        }
+        agent.cancelled_retry_until = .Some(spaceman.instant_add(
+            now,
+            spaceman.duration_from_ms(CANCELLED_CYCLE_RETRY_MS),
+        ))
+    }
+    let cancelled_retry = cancelled_cycle_recheck(now, agent.cancelled_retry_until)
+    if cancelled_retry.is_none() {
+        agent.cancelled_retry_until = .None
+    }
+    agent.observation_recheck =
+        spaceman.instant_optional_min(agent.observation_recheck, cancelled_retry)
+    let live_drag =
+        gesture_tracker_has_drop_preview(agent.gesture_tracker) && LoopHost.mouse_down()
+    let overlay_result: std.Result<Option<UiWindowOverlay>, ()> = match move result {
+        .Ok(status) => {
+            // Only `.Retile` evaluates `active_space_hold`; non-retile commands such as
+            // `WindowOverlay(.Snapshot)` or `MarkWrong` report `.None` and must not clear an
+            // active activation-detected Space-slide hold.
+            if retile_kind != .None {
+                agent.space_hold_until = status.space_hold_until
+            } else {
+                let combined = spaceman.instant_optional_max(
+                    agent.space_hold_until,
+                    status.space_hold_until,
+                )
+                agent.space_hold_until = match combined {
+                    .Some(until) =>
+                        if spaceman.instant_ge(now, until) { .None } else { .Some(until) }
+                    .None => .None
+                }
+            }
+            let opening = opening_recheck(
+                LoopHost.now(),
+                agent.opening_until,
+                agent.frontmost_application,
+                status.missing_frontmost_window,
+            )
+            agent.observation_recheck = spaceman.instant_optional_min(
+                spaceman.instant_optional_min(agent.observation_recheck, status.close_recheck),
+                opening,
+            )
+            let active = move status.active
+            let layouts = move status.layouts
+            let menu = move status.menu
+            let hud = move status.hud
+            let window_overlay = move status.window_overlay
+            let drag_outline = move status.drag_outline
+            let ghost_displays = move status.ghost_displays
+            agent.active_workspaces = move active
+            if agent.hud {
+                if move hud is .Some(event) {
+                    LoopHost.publish_hud(move event)
+                }
+            }
+            let next_outline: Option<UiDragOutline> =
+                if live_drag { move drag_outline } else { .None }
+            agent_set_drag_outline(mut agent, move next_outline)
+            agent_set_ghost_displays(mut agent, move ghost_displays)
+            LoopHost.set_status_layouts(layouts.view_of())
+            LoopHost.set_status_menu(menu.view_of())
+            .Ok(move window_overlay)
+        }
+        .Err(_) => {
+            if !live_drag {
+                agent_set_drag_outline(mut agent, .None)
+            }
+            if !is_cancelled {
+                agent_clear_ghost_displays(mut agent)
+            }
+            .Err(())
+        }
+    }
+    agent_window_overlay_result(mut agent, move overlay_result)
+    agent_sync_focus_cues(mut agent)
+    agent.ui_dirty = true
+    match status_text {
+        .Some(text) => LoopHost.set_status_text(text)
+        .None => LoopHost.clear_status_text()
+    }
+}
+
+/// What the menu reports while tiling has not started.
+priv fn agent_paused_status(agent: AppLoop) -> str {
+    // A cycle's window-operation failure belongs to tiling, not to the paused state (#694).
+    if agent.last_error is .Some(error) && !is_window_operations_failed_error(error) {
+        return error.clone()
+    }
+    if tiling_startup_is_held(agent.startup_tiling) {
+        APP_LOOP_SETUP_IN_PROGRESS_STATUS
+    } else if agent.builtin_display.auto_paused_for_builtin {
+        BUILTIN_PAUSED_STATUS
+    } else {
+        "Paused"
+    }
+}
+
+priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    status_clear_window_operations_failed(mut agent.last_error)
+    agent.automatic = false
+    agent_sync_swipe_monitor(mut agent)
+    agent_sync_option_click_guard(mut agent)
+    agent.pending_automatic_start = false
+    let _ = setup_requests_take_pending_start(mut agent.setup)
+    builtin_display_clear_auto_pause(mut agent.builtin_display)
+    LoopHost.set_cancelled(.On)
+    agent_release_hotkeys(mut agent)
+    input_queue_clear(mut agent.pending_inputs)
+    agent.retile_before_input = false
+    agent.retile_in_flight = .None
+    agent.space_hold_until = .None
+    agent.session_lock_noted = false
+    agent.pending_session_lock_at = .None
+    let _ = LoopHost.take_session_locked()
+    gesture_tracker_clear(mut agent.gesture_tracker)
+    agent.worker_gesture_in_flight = false
+    agent_reset_window_overlay(mut agent)
+    agent_set_drag_outline(mut agent, .None)
+    agent_clear_ghost_displays(mut agent)
+    agent_clear_focus_cues(mut agent)
+    if agent.exit_intent.is_some() {
+        agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
+    }
+    agent.ui_dirty = true
+    LoopHost.set_status_automatic(.Off)
+}
+
+priv fn agent_stop_automatic_and_restore(
+    mut agent: AppLoop,
+    kind: RestoreKind,
+) needs { LoopHost, spaceman.InputPort } {
+    agent_stop_automatic(mut agent)
+    worker_dispatch_request_restore(mut agent.worker, kind)
+}
+
+/// Leaves `ExitIntent.Update` without exiting after parked windows have restored, recording
+/// `message` and optionally resuming automatic tiling.
+priv fn agent_finish_update_without_exit(
+    mut agent: AppLoop,
+    message: str,
+    resume: ResumePolicy,
+) needs { LoopHost } {
+    worker_dispatch_finish_restore(mut agent.worker)
+    agent.next_restore_retry = .None
+    agent.exit_intent = .None
+    agent.pending_restart = .None
+    let was_resume = std.mem.replace(mut agent.resume_after_update, false)
+    let should_resume = was_resume && (resume is .Resume)
+    agent.last_error = .Some(message.clone())
+    agent.ui_dirty = true
+    LoopHost.set_status_text(message)
+    if should_resume {
+        agent.pending_automatic_start = true
+    }
+}
+
+priv fn agent_clear_update_failed_error(mut agent: AppLoop) needs { LoopHost } {
+    if status_is_update_failed(agent.last_error) {
+        agent.last_error = .None
+        agent.ui_dirty = true
+        if agent.automatic {
+            LoopHost.clear_status_text()
+        } else {
+            LoopHost.set_status_text(agent_paused_status(agent))
+        }
+    }
+}
+
+priv fn agent_queue_worker_input(
+    mut agent: AppLoop,
+    move input: QueuedInput,
+) needs { LoopHost } {
+    // A rejection is already in the log and the menu status.
+    let _ = agent_admit_worker_input(mut agent, move input)
+}
+
+/// Queues `input`, or reports that the queue is full and returns that error so a `spaceman ctl`
+/// caller sees it too (#712).
+priv fn agent_admit_worker_input(
+    mut agent: AppLoop,
+    move input: QueuedInput,
+) -> std.Result<(), str> needs { LoopHost } {
+    // A mark records the screen as the user saw it, not after a busy worker settles (#715).
+    let prepared: QueuedInput = match move input {
+        .Action { action: .MarkWrong { moment: .None } } => {
+            let captured: Option<spaceman.WrongMoment> = match LoopHost.window_server_frames() {
+                .Some(frames) => .Some(spaceman.WrongMoment {
+                    timestamp_ms: LoopHost.unix_millis()
+                    active: agent.active_workspaces.clone()
+                    frames: move frames
+                })
+                .None => .None
+            }
+            .Action { action: .MarkWrong { moment: move captured } }
+        }
+        other => move other
+    }
+    if prepared is .Action { action } {
+        hover_tracker_note_action(mut agent.hover, action)
+    }
+    agent.last_activity = LoopHost.now()
+    agent.ui_dirty = true
+    let queued_before: QueueOccupancy =
+        if input_queue_is_empty(agent.pending_inputs) { .Empty } else { .NonEmpty }
+    let admitted = input_queue_push(mut agent.pending_inputs, move prepared)
+    match admitted {
+        .Ok(()) => worker_dispatch_preempt_for_input(agent.worker, queued_before)
+        .Err(error) => {
+            LoopHost.log(error)
+            agent.last_error = .Some(error.clone())
+            LoopHost.set_status_text(error)
+        }
+    }
+    admitted
+}

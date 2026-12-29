@@ -1,0 +1,678 @@
+/// Parking orchestration, drift re-park, and reappearance healing.
+namespace spaceman.runtime
+
+/// Accessibility lookups fail transiently, notably right after Spaceman or an
+/// application launches. A window the window server still lists keeps its slot
+/// for this long (seconds) before an Accessibility "gone" is believed.
+priv const INACCESSIBLE_GRACE_SECS: u64 = 30
+/// A restore is confirmed when the window server reports the window near its
+/// target. Loose on purpose: apps may clamp the exact position, while a
+/// still-parked window sits a full display dimension away.
+priv const RESTORE_CONFIRM_TOLERANCE: i32 = 64
+/// Minimum shrink along both axes (beyond fractional HiDPI rounding) that marks
+/// a WindowServer frame as a scaled Mission Control / Expose thumbnail while
+/// Accessibility keeps the window parked off-screen.
+priv const EXPOSE_THUMBNAIL_MIN_SHRINK: i32 = 4
+/// After this many undone re-parks in a row the window's reappearance is
+/// honored (re-homed) instead of fought; repeated honors exempt it from parking.
+priv const REPARK_ATTEMPT_LIMIT: u8 = 3
+
+@derive(Copy, Eq, Show)
+priv enum BulkReappearance {
+    Single
+    Bulk
+}
+
+/// Shared per-cycle snapshot for parking decisions.
+@derive(Eq, Show)
+priv struct ParkContext {
+    priv displays: Vec<spaceman.Rect>
+    priv screens: Vec<spaceman.Rect>
+    priv frontmost: Option<spaceman.AppInstanceId>
+    priv focused: Option<spaceman.PhysicalWindowId>
+    priv bulk_reappeared_apps: std.BTreeSet<spaceman.AppInstanceId>
+}
+
+/// One inactive window selected for batch parking (exceeds the 64-byte `Copy` budget).
+@derive(Eq, Show)
+priv struct ParkCandidate {
+    priv workspace: spaceman.WorkspaceId
+    priv window: spaceman.PhysicalWindowId
+    priv recovery: spaceman.Rect
+    priv target: spaceman.Rect
+    priv from: spaceman.Rect
+}
+
+@derive(Eq, Show)
+priv struct ParkDisplayGroup {
+    priv display: spaceman.Rect
+    priv windows: Vec<spaceman.PhysicalWindowId>
+}
+
+priv fn note_set_aside_app(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) needs { Backend } {
+    let now = Backend.now()
+    park_table_note_set_aside_app(mut runtime.parked, app, now)
+}
+
+priv fn app_recently_set_aside(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) -> bool needs { Backend } {
+    let now = Backend.now()
+    park_table_app_recently_set_aside(mut runtime.parked, app, now)
+}
+
+/// Apps that have more than one parked window back on screen simultaneously
+/// (e.g. a Cmd+H bulk unhide clamping hidden-workspace siblings on screen, #787).
+priv fn bulk_reappeared_apps(
+    runtime: WorkspaceRuntime,
+    displays: [spaceman.Rect],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> std.BTreeSet<spaceman.AppInstanceId> {
+    let counts = std.BTreeMap.new<spaceman.AppInstanceId, u64>()
+    for window in park_table_keys(runtime.parked) {
+        if park_table_awaits_display(runtime.parked, window) || stays_on_screen(runtime, window) {
+            continue
+        }
+        if server_frames.get_cloned(window.window_id) is .Some(frame) && frame.shows_on(displays) {
+            let next = counts.get_cloned(window.app).unwrap_or(0) + 1
+            counts.insert(window.app, next)
+        }
+    }
+    let out = std.BTreeSet.new<spaceman.AppInstanceId>()
+    counts.for_each { app, count =>
+        if count > 1 {
+            let _ = out.insert(app)
+        }
+    }
+    out
+}
+
+/// Whether a parked window that reappeared on screen was intentionally
+/// summoned rather than clamped back by a background bounds restore, Space
+/// slide (#489), native fullscreen sibling (#795), or Cmd+H unhide (#787).
+/// Requires per-window focus when another window holds focus; when no focused
+/// window is reported, still honors a lone frontmost overlay unless the app is
+/// undergoing a bulk or post-hide unhide.
+priv fn is_intentionally_summoned(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focused: Option<spaceman.PhysicalWindowId>,
+    reappearance: BulkReappearance,
+) -> bool needs { Backend } {
+    if frontmost != .Some(window.app) || returned_by_space_slide(mut runtime, window) {
+        return false
+    }
+    match focused {
+        .Some(current) => current == window
+        .None => reappearance is .Single && !app_recently_set_aside(mut runtime, window.app)
+    }
+}
+
+/// Honor a window that will not stay parked: drop the recovery frame and
+/// re-home it to the workspace it insists on appearing on. A second honor
+/// within five minutes exempts it from further parking.
+priv fn honor_reappearance(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    original: spaceman.Rect,
+    target: ResolvedWorkspace,
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    let pending = stage_unpark(mut runtime, window)
+    Backend.log("heal: $window reappeared at $frame; dropping recovery frame $original")
+    commit_unpark(mut runtime, move pending)
+    if park_table_contains(runtime.parked, window) {
+        return .None
+    }
+    let repeatedly_unparked = park_table_note_heal(mut runtime.parked, window, Backend.now())
+    let workspace = target.workspace
+    let joined_fullscreen: Option<spaceman.WorkspaceId> = .None
+    if runtime.workspaces.floating_workspace_of(window).is_some() {
+        Backend.log("heal: re-home floating $window -> workspace $workspace")
+        runtime.workspaces.own_floating(window, workspace)
+    } else if move_tiled_to(mut runtime, window, workspace, target.output) is .Some(source) {
+        if runtime.workspaces.deck(workspace).is_monocle() {
+            joined_fullscreen = .Some(workspace)
+        }
+        clear_fullscreen_restore_if_inactive(mut runtime, source)
+        clear_relocation_evidence(mut runtime, source, workspace, window)
+        Backend.log("heal: re-home tiled $window workspace $source -> $workspace")
+    }
+    if repeatedly_unparked {
+        // The app insists on managing its saved position. Keep workspace
+        // ownership and tiling, but stop trying to hide this physical window
+        // across workspace switches for the rest of the session.
+        Backend.log("parking exemption: $window keeps un-parking itself; leaving it visible")
+    }
+    joined_fullscreen
+}
+
+priv fn is_expose_thumbnail(
+    ax: spaceman.Rect,
+    server: spaceman.Rect,
+    original: spaceman.Rect,
+    displays: [spaceman.Rect],
+) -> bool {
+    for display in displays {
+        if display.contains_center(ax) {
+            return false
+        }
+    }
+    if (server.width <= std.i32.saturating_sub(ax.width, EXPOSE_THUMBNAIL_MIN_SHRINK)
+        && server.height <= std.i32.saturating_sub(ax.height, EXPOSE_THUMBNAIL_MIN_SHRINK))
+        || (server.width < std.i32.saturating_sub(original.width, RESTORE_CONFIRM_TOLERANCE)
+            && server.height < std.i32.saturating_sub(original.height, RESTORE_CONFIRM_TOLERANCE))
+    {
+        return true
+    }
+    // macOS's unlock zoom briefly scales WindowServer bounds around the display
+    // center by a fraction of a percent (often 1-5 px and only one axis) while
+    // Accessibility stays parked off-screen. Re-parking from that shrunk width
+    // pulls the window a few pixels onto screen and triggers a second re-park
+    // once the zoom finishes.
+    let shrunk = server.width <= ax.width
+        && server.height <= ax.height
+        && (server.width < ax.width || server.height < ax.height)
+    shrunk
+        && !ax.shows_on(displays)
+        && server.position_approximately_equals(ax, RESTORE_CONFIRM_TOLERANCE)
+        && !(displays.any { display => display.contains_center(server) })
+}
+
+/// A parked window observed on-screen in the background re-asserted its saved
+/// bounds (Electron does this on screen-parameter changes). Push it back to its
+/// parked spot; the recovery frame is already recorded. A frontmost app's
+/// window is left for heal to re-home instead.
+priv fn repark_drifted_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    original: spaceman.Rect,
+    output: spaceman.Rect,
+    context: ParkContext,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    visible: [ResolvedWorkspace],
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    if park_table_awaits_display(runtime.parked, window) {
+        return .None
+    }
+    let .Some(server) = server_frames.get_cloned(window.window_id) else {
+        return .None
+    }
+    let now = Backend.now()
+    if !server.shows_on(context.displays.view_of()) {
+        // Only a window that STAYED parked past the settle grace ends a fight;
+        // right after a re-park write the app may still undo it.
+        park_table_stayed_parked(mut runtime.parked, window, now)
+        return .None
+    }
+    if Backend.displays_asleep() || Backend.screen_locked() {
+        return .None
+    }
+    // A stale readback right after a park still shows where the window was when
+    // the park was issued (not necessarily its recovery frame, which a
+    // cross-display park moves). A window that turns up somewhere else while
+    // its first park settles (a background unhide, #693) moved since the park;
+    // re-park it now instead of leaving it on screen for the rest of the grace.
+    let moved_since_park = match park_table_settling_from(runtime.parked, window, now) {
+        .Some(from) => !server.position_approximately_equals(from, RESTORE_CONFIRM_TOLERANCE)
+        .None => false
+    }
+    let bulk = context.bulk_reappeared_apps.contains(window.app)
+    let reappearance: BulkReappearance = if bulk { .Bulk } else { .Single }
+    let unhide_return = bulk || app_recently_set_aside(mut runtime, window.app)
+    if (park_table_is_settling(runtime.parked, window, now) && !moved_since_park)
+        || is_intentionally_summoned(
+            mut runtime,
+            window,
+            context.frontmost,
+            context.focused,
+            reappearance,
+        )
+    {
+        return .None
+    }
+    let ax_frame: Option<spaceman.Rect> = match try Backend.frame(window) {
+        .Ok(ax) => .Some(ax)
+        .Err(_) => .None
+    }
+    if ax_frame is .Some(ax)
+        && is_expose_thumbnail(ax, server, original, context.displays.view_of())
+    {
+        // Mission Control / Expose and the unlock zoom scale parked windows in
+        // the window server while their Accessibility position stays parked
+        // off-screen.
+        return .None
+    }
+    if !unhide_return && park_table_reparks(runtime.parked, window) >= REPARK_ATTEMPT_LIMIT {
+        // The app undoes every park. Fighting on would flicker forever; honor
+        // the reappearance instead (re-home, then exempt it from parking if it
+        // keeps happening).
+        Backend.log(
+            "re-park escalation: $window will not stay parked after $REPARK_ATTEMPT_LIMIT attempts",
+        )
+        let visible_outputs = std.Vec.with_capacity<spaceman.Rect>(visible.len())
+        for resolved in visible {
+            visible_outputs.push(resolved.output)
+        }
+        if display_for_frame(server, visible_outputs.view_of()) is .Some(matched_output) {
+            for resolved in visible {
+                if resolved.output == matched_output {
+                    return honor_reappearance(
+                        mut runtime,
+                        window,
+                        server,
+                        original,
+                        resolved,
+                    )
+                }
+            }
+        }
+        // Still unmatched (for example on an unmanaged display): settle without
+        // incrementing `reparks` so we do not probe AX and log every cycle.
+        park_table_park_issued(mut runtime.parked, window, now)
+        return .None
+    }
+    // Park by the size the window has now; the recovery frame's may be stale.
+    // Keep the larger of WindowServer and live Accessibility dimensions so a
+    // transiently scaled WindowServer frame cannot under-park the window.
+    let park_size = match ax_frame {
+        .Some(ax) => spaceman.Rect {
+            x: server.x
+            y: server.y
+            width: std.num.max(server.width, ax.width)
+            height: std.num.max(server.height, ax.height)
+        }
+        .None => server
+    }
+    let park_output = display_for_frame(server, context.displays.view_of()).unwrap_or(output)
+    let target = spaceman.Rect.parked_frame_clear_of(
+        park_output,
+        context.displays.view_of(),
+        context.screens.view_of(),
+        park_size,
+    )
+    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
+        return .None
+    }
+    let outcome = Backend.set_parked_position(move permit)
+    Backend.log("re-park: $window drifted back on-screen to $server ($outcome)")
+    if outcome == .Applied {
+        // Bulk or post-hide unhides (#787) re-park cleanly without counting
+        // toward re-park escalation or a parking exemption.
+        if unhide_return {
+            park_table_park_applied(mut runtime.parked, window, now)
+        } else {
+            // Only a confirmed park write that the app later undoes proves the
+            // app is fighting parking; transient Gone/Unavailable failures
+            // during display reconfiguration must not escalate and adopt the
+            // window.
+            park_table_repark_applied(mut runtime.parked, window, now)
+        }
+        let _ = runtime.omitted_windows.remove(window)
+    } else {
+        // Throttle retries of a failed re-park without incrementing `reparks`
+        // so a temporarily inaccessible or clamping app does not hammer AX and
+        // spam the log every cycle.
+        park_table_park_issued(mut runtime.parked, window, Backend.now())
+    }
+    .None
+}
+
+/// A window observed on-screen while still recorded as parked was brought back
+/// by its app or the user. Accessibility frames can be stale right after a
+/// park, so the reappearance must be confirmed by the window server before
+/// trusting it. Fighting a genuinely reappeared window back off-screen loses,
+/// so drop the stale recovery frame and re-home the window to the workspace it
+/// reappeared on.
+priv fn heal_reappeared_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.ObservedWindow,
+    visible: [ResolvedWorkspace],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    let .Some(original) = park_table_get(runtime.parked, window.id) else {
+        return .None
+    }
+    if park_table_awaits_display(runtime.parked, window.id)
+        || park_table_is_settling(runtime.parked, window.id, Backend.now())
+    {
+        // The park write may still be applying inside the app; wait it out.
+        return .None
+    }
+    // The observation may be stale; only the window server is trusted.
+    let .Some(frame) = server_frames.get_cloned(window.id.window_id) else {
+        return .None
+    }
+    let target_index: Option<u64> = for i in 0..visible.len() {
+        if visible[i].output.contains_center(frame) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(index) = target_index else {
+        return .None
+    }
+    let frontmost = Backend.frontmost_application()
+    let focused = Backend.focused_window()
+    let displays: Vec<spaceman.Rect> = []
+    for resolved in visible {
+        displays.push(resolved.output)
+    }
+    let bulk = bulk_reappeared_apps(runtime, displays.view_of(), server_frames)
+        .contains(window.id.app)
+    let reappearance: BulkReappearance = if bulk { .Bulk } else { .Single }
+    if !is_intentionally_summoned(
+        mut runtime,
+        window.id,
+        frontmost,
+        focused,
+        reappearance,
+    ) {
+        return .None
+    }
+    honor_reappearance(mut runtime, window.id, frame, original, visible[index])
+}
+
+priv fn park_inactive(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    visible: [ResolvedWorkspace],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut failed: u64,
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    let visible_workspaces = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for resolved in visible {
+        let _ = visible_workspaces.insert(resolved.workspace)
+    }
+    let inactive = runtime.workspaces.inactive_windows_except(visible_workspaces)
+    let displays = outputs.frames()
+    let screens = outputs.screens()
+    let frontmost = Backend.frontmost_application()
+    let focused = Backend.focused_window()
+    let bulk_reappeared_apps =
+        bulk_reappeared_apps(runtime, displays.view_of(), server_frames)
+    let context = ParkContext {
+        displays: move displays
+        screens: move screens
+        frontmost
+        focused
+        bulk_reappeared_apps: move bulk_reappeared_apps
+    }
+    let lost = std.slice.to_vec(display_watch_lost_displays(runtime.displays))
+    let fullscreen_hud: Option<spaceman.WorkspaceId> = .None
+    // Hidden scratchpad windows intentionally have no workspace owner, so
+    // re-park any background bounds reassertions here before affinity sees them.
+    for window in runtime.workspaces.scratchpad().hidden() {
+        if runtime_is_cancelled(runtime) {
+            return fullscreen_hud
+        }
+        if stays_on_screen(runtime, window) {
+            continue
+        }
+        if park_table_get(runtime.parked, window) is .Some(original) {
+            if repark_drifted_window(
+                mut runtime,
+                window,
+                original,
+                outputs.main().frame,
+                context,
+                server_frames,
+                visible,
+            ) is .Some(ws) {
+                fullscreen_hud = .Some(ws)
+            }
+        }
+    }
+    let candidates: Vec<ParkCandidate> = []
+    for (workspace, window) in inactive {
+        if runtime_is_cancelled(runtime) {
+            return fullscreen_hud
+        }
+        // Pinned windows show on every workspace; restore_visible brings back
+        // one pinned while it was parked.
+        if stays_on_screen(runtime, window) {
+            continue
+        }
+        let output = output_for(runtime.workspaces, workspace, outputs)
+        if park_table_get(runtime.parked, window) is .Some(original) {
+            // A parked window the window server stopped listing closed while
+            // its app kept running; forget it so its hidden workspace stops
+            // counting as occupied (#553). An empty snapshot means the server
+            // could not be read, and an app that quit is left to the exited-app
+            // path, which notes its departure for relaunch recall.
+            if !server_frames.is_empty()
+                && !server_frames.contains(window.window_id)
+                && !park_table_awaits_display(runtime.parked, window)
+                && Backend.is_process_running(window.app)
+                && (try Backend.frame(window)) is .Err(.Gone)
+                && retire_confirmed_gone_window_with(
+                    mut runtime,
+                    workspace,
+                    window,
+                    .Some(server_frames),
+                )
+            {
+                continue
+            }
+            if repark_drifted_window(
+                mut runtime,
+                window,
+                original,
+                output,
+                context,
+                server_frames,
+                visible,
+            ) is .Some(ws) {
+                fullscreen_hud = .Some(ws)
+            }
+            continue
+        }
+        let ax_frame = match try Backend.frame(window) {
+            .Ok(frame) => {
+                let _ = runtime.inaccessible_since.remove(window)
+                frame
+            }
+            .Err(.Gone) => {
+                if confirm_gone_with(mut runtime, window, .Some(server_frames)) {
+                    Backend.log("forget $window (workspace $workspace): window closed")
+                    forget_window(mut runtime, workspace, window)
+                } else {
+                    failed += 1
+                }
+                continue
+            }
+            .Err(.Unavailable) => {
+                failed += 1
+                continue
+            }
+        }
+        let frame = server_frames.get_cloned(window.window_id).unwrap_or(ax_frame)
+        let recovery = if !frame.shows_on(context.displays.view_of()) {
+            if !frame.shows_on(lost.view_of()) || Backend.confirms_set_aside(window) {
+                // The app keeps this window off-screen itself (or it is
+                // minimized / hidden). There is nothing to hide and no
+                // on-screen frame worth recording for recovery.
+                Backend.log("park skip: $window already off-screen at $frame")
+                continue
+            }
+            // A live managed window left off-screen by the display that just
+            // went away still needs a clamped recovery frame on `output` and an
+            // explicit park write, so Pause/Quit or returning to the workspace
+            // brings it back on screen.
+            let empty: Vec<spaceman.Rect> = []
+            frame.onto_displays(empty.view_of(), output)
+        } else {
+            frame
+        }
+        // A window still on screen that an `ignore` rule now matches (loaded
+        // during Pause, which restored it) is released where it is, not parked
+        // (#663). One left off-screen by a lost display still parks with its
+        // clamped recovery frame, so Pause or its workspace brings it back
+        // where the user can see it.
+        if frame.shows_on(context.displays.view_of())
+            && runtime.config.has_ignore_rules()
+            && stale_window_ignored(mut runtime, window, frame) == .Some(true)
+        {
+            Backend.log("release $window from workspace $workspace: ignored")
+            forget_window(mut runtime, workspace, window)
+            continue
+        }
+        let park_output = display_for_frame(frame, context.displays.view_of()).unwrap_or(output)
+        let target = spaceman.Rect.parked_frame_clear_of(
+            park_output,
+            context.displays.view_of(),
+            context.screens.view_of(),
+            frame,
+        )
+        candidates.push(ParkCandidate {
+            workspace
+            window
+            recovery
+            target
+            from: frame
+        })
+    }
+    if candidates.is_empty() {
+        return fullscreen_hud
+    }
+    order_back_to_front(mut runtime, mut candidates, { candidate => candidate.window.window_id })
+    let candidate_count = candidates.len()
+    let candidate_workspaces = std.Vec.with_capacity<spaceman.WorkspaceId>(candidate_count)
+    let plans = std.Vec.with_capacity<ParkPlan>(candidate_count)
+    let by_display: Vec<ParkDisplayGroup> = []
+    for candidate in candidates {
+        let from_display = match display_for_frame(candidate.from, context.displays.view_of()) {
+            .Some(display) => display
+            .None => output_for(runtime.workspaces, candidate.workspace, outputs)
+        }
+        for i in 0..by_display.len() {
+            if by_display[i].display == from_display {
+                by_display[i].windows.push(candidate.window)
+                break
+            }
+        } else {
+            by_display.push(ParkDisplayGroup {
+                display: from_display
+                windows: [candidate.window]
+            })
+        }
+        candidate_workspaces.push(candidate.workspace)
+        plans.push(ParkPlan {
+            window: candidate.window
+            frame: candidate.from
+            was_parked: false
+            original: candidate.recovery
+            recovery: candidate.recovery
+            target: candidate.target
+        })
+    }
+    let permits = match acquire_park_permits(mut runtime, move plans) {
+        .Ok(issued) => move issued
+        .Err(_) => {
+            failed += candidate_count
+            return fullscreen_hud
+        }
+    }
+
+    let all_departing: Vec<DepartingDialog> = []
+    for group in by_display {
+        let captured = capture_departing_app_dialogs(
+            mut runtime,
+            group.windows.view_of(),
+            group.display,
+            .None,
+            outputs,
+        )
+        for dialog in captured {
+            all_departing.push(dialog)
+        }
+    }
+
+    let restored = std.Vec.new<PendingUnpark>()
+    let gone_windows: Vec<(spaceman.WorkspaceId, spaceman.PhysicalWindowId)> = []
+    let applied_parks: Vec<spaceman.PhysicalWindowId> = []
+    let index: u64 = 0
+    for permit in move permits {
+        let workspace = candidate_workspaces[index]
+        index += 1
+        let window = permit.window
+        let frame = permit.recovery
+        let from = permit.frame
+        Backend.log("park inactive: $window (workspace $workspace) from $frame")
+        let outcome = Backend.set_parked_position(move permit)
+        if outcome == .Gone && !confirm_gone(mut runtime, window) {
+            outcome = .Unavailable
+        }
+        match outcome {
+            .Applied => {
+                park_table_park_applied_from(mut runtime.parked, window, Backend.now(), from)
+                let _ = runtime.omitted_windows.remove(window)
+                applied_parks.push(window)
+                clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+            }
+            .Gone => {
+                match stage_unpark(mut runtime, window) {
+                    .Some(entry) => restored.push(move entry)
+                    .None => {}
+                }
+                gone_windows.push((workspace, window))
+            }
+            _ => {
+                failed += 1
+                // Only an applied or gone restore retires the entry.
+                let (_, pending) = restore_window_uncommitted(mut runtime, window)
+                match move pending {
+                    .Some(entry) => restored.push(move entry)
+                    .None => {}
+                }
+            }
+        }
+    }
+    record_parked_app_dialogs(mut runtime, move all_departing, applied_parks.view_of())
+    commit_unparks(mut runtime, move restored)
+    for (workspace, window) in gone_windows {
+        if !park_table_contains(runtime.parked, window) {
+            forget_window(mut runtime, workspace, window)
+        }
+    }
+    fullscreen_hud
+}
+
+/// The connected display that currently owns `frame`: its center first, then
+/// the display with the largest on-screen overlap (ignoring the one-pixel
+/// parking strip).
+priv fn display_for_frame(
+    frame: spaceman.Rect,
+    displays: [spaceman.Rect],
+) -> Option<spaceman.Rect> {
+    frame.owning_display(displays, 1)
+}
+
+/// The connected display where `window` currently sits, falling back to its
+/// recorded recovery frame when it is already parked off-screen.
+priv fn window_display_output(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: DisplayOutputs,
+) -> Option<spaceman.Rect> needs { Backend } {
+    let displays = outputs.frames()
+    let current: Option<spaceman.Rect> = match Backend.window_server_frame(window) {
+        .Some(frame) => .Some(frame)
+        .None => (try Backend.frame(window)).ok()
+    }
+    if current is .Some(frame) {
+        if display_for_frame(frame, displays.view_of()) is .Some(display) {
+            return .Some(display)
+        }
+    }
+    match park_table_get(runtime.parked, window) {
+        .Some(frame) => display_for_frame(frame, displays.view_of())
+        .None => .None
+    }
+}

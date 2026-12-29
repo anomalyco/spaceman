@@ -1,0 +1,2150 @@
+/// Ported frozen-oracle native-tab parity tests from `src/app/tests/reported/`:
+/// - `route_all_native_tab.rs` (10 of 10)
+/// - `float_native_tab.rs` (8 of 8)
+/// - `native_tab_switch_gap.rs` (6 of 6)
+/// - `paused_tab_switch.rs` (5 of 5)
+/// - `move_app_tab_switch.rs` (3 of 3)
+/// - `native_tab_after_resize.rs` (1 of 1)
+/// - `native_tab_cli_resize_reorder.rs` (2 of 2)
+/// - `native_tab_during_drag.rs` (1 of 1)
+/// - `native_tab_second_group.rs` (1 of 1)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct NativeTabParitySuite {
+}
+
+@derive(Copy, Eq, Show)
+priv enum NativeTabParityGroup {
+    Present
+    Absent
+}
+
+@derive(Copy, Eq, Show)
+priv enum NativeTabParityReachability {
+    Reachable
+    Unreachable
+}
+
+@derive(Copy, Eq, Show)
+priv enum NativeTabParityRival {
+    Absent
+    Present
+}
+
+priv const NATIVE_TAB_PARITY_ROUTE_ALL_RULE: str = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\nwindows = 'all'"
+priv const NATIVE_TAB_PARITY_SCRATCHPAD_LAB: str = "version = 1\n[labs]\nscratchpad = true\n"
+priv const NATIVE_TAB_PARITY_COLUMNS_CONFIG: str = "version = 1\n[settings]\nlayout = 'columns'\n"
+priv const NATIVE_TAB_PARITY_TABS: str = "com.example.Tabs"
+priv const NATIVE_TAB_PARITY_OTHER: str = "com.example.Other"
+priv const NATIVE_TAB_PARITY_DOCUMENTS: str = "com.example.Documents"
+
+priv fn NativeTabParitySuite.app_window(
+    pid: i32,
+    launched_at: u64,
+    window_id: u32,
+) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app_launch(pid, launched_at), window_id)
+}
+
+priv fn NativeTabParitySuite.studio_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "studio-display-id"
+            name: "Studio Display"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+    ])
+}
+
+priv fn NativeTabParitySuite.portrait_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "left"
+            name: "Left"
+            frame: test_rect(-1440, -583, 1440, 2530)
+            is_main: true
+        },
+    ])
+}
+
+priv fn NativeTabParitySuite.landscape_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main"
+            name: "Main"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+    ])
+}
+
+priv fn NativeTabParitySuite.studio_column(x: i32, width: i32) -> spaceman.Rect {
+    test_rect(x, 30, width, 1410)
+}
+
+priv fn NativeTabParitySuite.main_column(x: i32, width: i32) -> spaceman.Rect {
+    test_rect(x, 0, width, 800)
+}
+
+priv fn NativeTabParitySuite.float_rect() -> spaceman.Rect {
+    test_rect(300, 120, 620, 420)
+}
+
+priv fn NativeTabParitySuite.with_width(rect: spaceman.Rect, width: i32) -> spaceman.Rect {
+    test_rect(rect.x, rect.y, width, rect.height)
+}
+
+priv fn NativeTabParitySuite.assert_span(rect: spaceman.Rect, x: i32, width: i32) {
+    assert rect.x == x
+    assert rect.width == width
+}
+
+priv fn NativeTabParitySuite.server_frame_of(
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    match (fake_inspect_state { s => s.server_frames.get_cloned(window) }) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+    }
+}
+
+priv fn NativeTabParitySuite.app_observation(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    app_id: spaceman.AppInstanceId,
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app_id
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+priv fn NativeTabParitySuite.app_observation_default(
+    bundle_id: str,
+    windows: [spaceman.PhysicalWindowId],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for window in windows {
+        observed.push(test_observed(window, test_rect(0, 0, 0, 0)))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: windows[0].app
+            bundle_id: bundle_id.clone()
+        }
+        focused: .None
+        windows: move observed
+    }
+}
+
+priv fn NativeTabParitySuite.observe(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn NativeTabParitySuite.focusless_observation(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    NativeTabParitySuite.observe([
+        NativeTabParitySuite.app_observation("com.example.Test", .None, [(window, rect)], window.app),
+    ])
+}
+
+priv fn NativeTabParitySuite.switch_to(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn NativeTabParitySuite.dispatch(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => {
+            assert result is .Ok(_)
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+priv fn NativeTabParitySuite.move_app_ok(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    let outcome = try move_app(mut runtime, bundle_id, target, move outputs)
+    assert outcome is .Ok(_)
+}
+
+priv fn NativeTabParitySuite.resize_to_ok(
+    mut runtime: WorkspaceRuntime,
+    axis: spaceman.Axis,
+    points: i32,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    let outcome = try resize_focused_to(mut runtime, axis, points, move outputs)
+    assert outcome is .Ok(_)
+}
+
+priv fn NativeTabParitySuite.reorder_ok(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.Direction,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    let outcome = try reorder_focused(mut runtime, direction, move outputs)
+    assert outcome is .Ok(_)
+}
+
+/// A runtime whose workspace 1 tiles `tab` after one settled cycle, as if moved there by hand.
+priv fn NativeTabParitySuite.tiled_on_one_with(
+    tab: spaceman.PhysicalWindowId,
+    config_source: str,
+) -> (WorkspaceRuntime, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    let initial = test_frame(50)
+    fake_update_state { mut s =>
+        s.observation = .Some(test_observation(tab, initial))
+        s.focused = .Some(tab)
+        s.frames.insert(tab, initial)
+    }
+    let runtime = test_runtime_with_config(test_parse_config(config_source))
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, tab)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let accepted = test_frame_of(tab)
+    Backend.TestControl.set_observation(.Some(test_observation(tab, accepted)))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(tab) == .Some(one)
+    (move runtime, accepted)
+}
+
+priv fn NativeTabParitySuite.tiled_on_one(
+    tab: spaceman.PhysicalWindowId,
+) -> (WorkspaceRuntime, spaceman.Rect) needs { Backend, Backend.TestControl } {
+    NativeTabParitySuite.tiled_on_one_with(tab, NATIVE_TAB_PARITY_ROUTE_ALL_RULE)
+}
+
+/// `tab` floated by hand over `neighbor`, the one tile; `next_tab` is the group's other tab.
+priv fn NativeTabParitySuite.floated_group() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let tab = NativeTabParitySuite.app_window(1, 1, 10)
+    let next_tab = NativeTabParitySuite.app_window(1, 1, 11)
+    let neighbor = NativeTabParitySuite.app_window(2, 1, 20)
+    let float_rect = NativeTabParitySuite.float_rect()
+    let full = NativeTabParitySuite.studio_column(0, 2560)
+    fake_update_state { mut s =>
+        s.frames.insert(tab, float_rect)
+        s.frames.insert(neighbor, full)
+        s.focused = .Some(tab)
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_TABS,
+                .Some(tab),
+                [(tab, float_rect)],
+                tab.app,
+            ),
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_OTHER,
+                .None,
+                [(neighbor, full)],
+                neighbor.app,
+            ),
+        ]))
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, neighbor)
+    runtime.workspaces.float(tab, one, .Manual)
+    let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+    assert test_frame_of(tab) == float_rect
+    let _ = Backend.TestControl.take_calls()
+    (move runtime, tab, next_tab, neighbor)
+}
+
+/// The window server orders `tab` out and `next_tab` is the group's selected, focused tab.
+priv fn NativeTabParitySuite.select_next_float_tab(
+    tab: spaceman.PhysicalWindowId,
+    next_tab: spaceman.PhysicalWindowId,
+    neighbor: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let float_rect = NativeTabParitySuite.float_rect()
+    let full = test_frame_of(neighbor)
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(tab)
+        s.server_frames.insert(tab, float_rect)
+        let _ = s.ordered_out.insert(tab.window_id)
+        s.frames.insert(next_tab, float_rect)
+        s.focused = .Some(next_tab)
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_TABS,
+                .Some(next_tab),
+                [(next_tab, float_rect)],
+                tab.app,
+            ),
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_OTHER,
+                .None,
+                [(neighbor, full)],
+                neighbor.app,
+            ),
+        ]))
+    }
+}
+
+priv fn NativeTabParitySuite.assert_float_moved_to(
+    runtime: WorkspaceRuntime,
+    tab: spaceman.PhysicalWindowId,
+    next_tab: spaceman.PhysicalWindowId,
+    neighbor: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let one = spaceman.WorkspaceId.one()
+    assert runtime.workspaces.workspace_of(next_tab) == .None
+    assert runtime.workspaces.floating_workspace_of(next_tab) == .Some(one)
+    assert runtime.workspaces.is_manual_float(next_tab)
+    assert runtime.workspaces.workspace_of_any(tab) == .None
+    assert test_frame_of(next_tab) == NativeTabParitySuite.float_rect()
+    assert runtime.workspaces.engine(one).bound_windows() == [neighbor]
+}
+
+/// `tab` tiled beside `neighbor`, then ordered out: the snapshot omits its app, which has no
+/// window on screen, and the app's AXWindows list is empty. With `.Present`, the window server
+/// still lists `next_tab`, ordered out at the group's corner with a narrower stale width.
+priv fn NativeTabParitySuite.mid_switch(
+    tab_group: NativeTabParityGroup,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let tab = NativeTabParitySuite.app_window(1, 1, 10)
+    let next_tab = NativeTabParitySuite.app_window(1, 1, 11)
+    let neighbor = NativeTabParitySuite.app_window(2, 1, 20)
+    let left = NativeTabParitySuite.studio_column(0, 1000)
+    let right = NativeTabParitySuite.studio_column(1000, 1560)
+    fake_update_state { mut s =>
+        s.frames.insert(tab, left)
+        s.frames.insert(neighbor, right)
+        s.focused = .Some(tab)
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(NATIVE_TAB_PARITY_TABS, .Some(tab), [(tab, left)], tab.app),
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_OTHER,
+                .None,
+                [(neighbor, right)],
+                neighbor.app,
+            ),
+        ]))
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, tab)
+    test_bind(mut runtime, one, neighbor)
+    let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+    let sized = test_frame_of(tab)
+
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(tab)
+        s.server_frames.insert(tab, sized)
+        let _ = s.ordered_out.insert(tab.window_id)
+        if tab_group is .Present {
+            let stale = NativeTabParitySuite.with_width(sized, sized.width - 76)
+            s.frames.insert(next_tab, stale)
+            let _ = s.ordered_out.insert(next_tab.window_id)
+        }
+        let _ = s.apps_confirming_no_windows.insert(tab.app)
+        s.focused = .None
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_OTHER,
+                .None,
+                [(neighbor, right)],
+                neighbor.app,
+            ),
+        ]))
+    }
+    (move runtime, tab, next_tab, neighbor)
+}
+
+/// #719: the window server already shows the incoming tab at the tile's frame, so the snapshot
+/// still lists the app, but Accessibility lists neither tab yet and the outgoing one is ordered
+/// out.
+priv fn NativeTabParitySuite.listed_mid_switch() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.mid_switch(.Present)
+    let tab_frame = NativeTabParitySuite.server_frame_of(tab)
+    let right = test_frame_of(neighbor)
+    fake_update_state { mut s =>
+        s.frames.insert(next_tab, tab_frame)
+        let _ = s.ordered_out.remove(next_tab.window_id)
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(NATIVE_TAB_PARITY_TABS, .None, [], tab.app),
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_OTHER,
+                .None,
+                [(neighbor, right)],
+                neighbor.app,
+            ),
+        ]))
+    }
+    (move runtime, tab, next_tab, neighbor)
+}
+
+priv fn NativeTabParitySuite.document_first_tab() -> spaceman.PhysicalWindowId {
+    NativeTabParitySuite.app_window(1, 1, 10)
+}
+
+priv fn NativeTabParitySuite.document_third_tab() -> spaceman.PhysicalWindowId {
+    NativeTabParitySuite.app_window(1, 1, 13)
+}
+
+priv fn NativeTabParitySuite.document_other() -> spaceman.PhysicalWindowId {
+    NativeTabParitySuite.app_window(2, 1, 20)
+}
+
+priv fn NativeTabParitySuite.document_shown() -> spaceman.PhysicalWindowId {
+    NativeTabParitySuite.app_window(3, 1, 30)
+}
+
+/// Workspace 2 holds the first tab of a document group and another app's window; workspace 3 is
+/// shown. Both workspace 2 windows are parked.
+priv fn NativeTabParitySuite.hidden_group() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let first = NativeTabParitySuite.document_first_tab()
+    let other = NativeTabParitySuite.document_other()
+    let shown = NativeTabParitySuite.document_shown()
+    fake_update_state { mut s =>
+        s.frames.insert(first, test_frame(0))
+        s.frames.insert(other, test_frame(500))
+        s.frames.insert(shown, test_frame(200))
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_DOCUMENTS, [first]),
+            NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_OTHER, [other]),
+            NativeTabParitySuite.app_observation_default("com.example.Shown", [shown]),
+        ]))
+    }
+    let runtime = test_runtime()
+    let two = spaceman.WorkspaceId.two()
+    let three = spaceman.WorkspaceId.three()
+    test_bind(mut runtime, two, first)
+    test_bind(mut runtime, two, other)
+    test_bind(mut runtime, three, shown)
+    let _ = NativeTabParitySuite.switch_to(mut runtime, three, test_single_output())
+    let _ = test_cycle_ok(mut runtime, test_single_output())
+    assert park_table_contains(runtime.parked, first)
+    assert park_table_contains(runtime.parked, other)
+    runtime
+}
+
+/// Pause restores the group, then another tab is selected: the first tab is ordered out and the
+/// group shows `incoming` at its frame.
+priv fn NativeTabParitySuite.select_tab_while_paused(
+    mut runtime: WorkspaceRuntime,
+    reachability: NativeTabParityReachability,
+    incoming: [spaceman.PhysicalWindowId],
+) needs { Backend, Backend.TestControl } {
+    assert runtime.restore_all() == 0
+    let first = NativeTabParitySuite.document_first_tab()
+    let other = NativeTabParitySuite.document_other()
+    let shown = NativeTabParitySuite.document_shown()
+    let group = test_frame_of(first)
+    let incoming_obs = NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_DOCUMENTS, incoming)
+    let incoming_copy: Vec<spaceman.PhysicalWindowId> = []
+    for window in incoming {
+        incoming_copy.push(window)
+    }
+    let state = Backend.TestControl.snapshot_state()
+    if reachability is .Unreachable {
+        let _ = state.frames.remove(first)
+    }
+    state.server_frames.insert(first, group)
+    let _ = state.ordered_out.insert(first.window_id)
+    for window in incoming_copy {
+        state.frames.insert(window, group)
+    }
+    state.observation = .Some(NativeTabParitySuite.observe([
+        move incoming_obs,
+        NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_OTHER, [other]),
+        NativeTabParitySuite.app_observation_default("com.example.Shown", [shown]),
+    ]))
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn NativeTabParitySuite.resume_keeps_group_on_workspace_two(
+    reachability: NativeTabParityReachability,
+) needs { Backend, Backend.TestControl } {
+    let first = NativeTabParitySuite.document_first_tab()
+    let third = NativeTabParitySuite.document_third_tab()
+    let other = NativeTabParitySuite.document_other()
+    let shown = NativeTabParitySuite.document_shown()
+    let two = spaceman.WorkspaceId.two()
+    let three = spaceman.WorkspaceId.three()
+    let runtime = NativeTabParitySuite.hidden_group()
+    let slot = runtime.workspaces.engine(two).slot_for_window(first)
+    NativeTabParitySuite.select_tab_while_paused(mut runtime, reachability, [third])
+
+    // Resume: the selected tab keeps the group's tile on workspace 2, and the first tab keeps no
+    // recovery entry of its own.
+    let _ = test_cycle_ok(mut runtime, test_single_output())
+    assert runtime.workspaces.engine(two).slot_for_window(third) == slot
+    assert runtime.workspaces.workspace_of_any(first) == .None
+    assert !park_table_contains(runtime.parked, first)
+    assert !Backend.TestControl.persisted_parked().contains(first)
+    let _ = test_cycle_ok(mut runtime, test_single_output())
+    assert park_table_contains(runtime.parked, third)
+    assert park_table_contains(runtime.parked, other)
+
+    // Workspace 2 opens with both of its windows, even with the first tab unreachable.
+    Backend.TestControl.remove_frame(first)
+    let _ = NativeTabParitySuite.switch_to(mut runtime, two, test_single_output())
+    assert !park_table_contains(runtime.parked, third)
+    assert !park_table_contains(runtime.parked, other)
+    assert runtime.workspaces.workspace_of(shown) == .Some(three)
+}
+
+/// Workspace 1 on Main holds the group's first tab beside another app's window; workspace 6 on
+/// Secondary holds a third app's window. One cycle has tiled both.
+priv fn NativeTabParitySuite.move_app_tiled_group() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let first = NativeTabParitySuite.document_first_tab()
+    let neighbor = NativeTabParitySuite.document_other()
+    let destination = NativeTabParitySuite.document_shown()
+    fake_update_state { mut s =>
+        s.frames.insert(first, test_frame(0))
+        s.frames.insert(neighbor, test_frame(500))
+        s.frames.insert(destination, test_frame(1200))
+        s.focused = .Some(first)
+        s.observation = .Some(NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_DOCUMENTS, [first]),
+            NativeTabParitySuite.app_observation_default("com.example.Neighbor", [neighbor]),
+            NativeTabParitySuite.app_observation_default("com.example.Destination", [destination]),
+        ]))
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    let six = spaceman.WorkspaceId.six()
+    test_bind(mut runtime, one, first)
+    test_bind(mut runtime, one, neighbor)
+    test_bind(mut runtime, six, destination)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    runtime
+}
+
+/// The group's next tab is selected: the first tab is ordered out where it was and the incoming
+/// one shows at the group's frame. `.Present` opens a second window of the app there.
+priv fn NativeTabParitySuite.select_next_move_app_tab(
+    rival: NativeTabParityRival,
+) needs { Backend.TestControl } {
+    let first = NativeTabParitySuite.document_first_tab()
+    let next = NativeTabParitySuite.document_third_tab()
+    let neighbor = NativeTabParitySuite.document_other()
+    let destination = NativeTabParitySuite.document_shown()
+    let group = test_frame_of(first)
+    let state = Backend.TestControl.snapshot_state()
+    state.server_frames.insert(first, group)
+    let _ = state.ordered_out.insert(first.window_id)
+    state.frames.insert(next, group)
+    let documents: Vec<spaceman.PhysicalWindowId> = [next]
+    if rival is .Present {
+        let fourth = NativeTabParitySuite.app_window(1, 1, 14)
+        state.frames.insert(fourth, group)
+        documents.push(fourth)
+    }
+    state.focused = .Some(next)
+    state.observation = .Some(NativeTabParitySuite.observe([
+        NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_DOCUMENTS, documents.view_of()),
+        NativeTabParitySuite.app_observation_default("com.example.Neighbor", [neighbor]),
+        NativeTabParitySuite.app_observation_default("com.example.Destination", [destination]),
+    ]))
+    Backend.TestControl.replace_state(move state)
+}
+
+// ---------------------------------------------------------------------------
+// route_all_native_tab.rs (10)
+// ---------------------------------------------------------------------------
+
+test "route_all_native_tab: an incoming native tab keeps its slot under a route all rule" {
+    provide { Backend.Memory } {
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(previous)
+        let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.focused = .Some(replacement)
+            s.observation = .Some(test_observation(replacement, accepted))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+        assert !park_table_contains(runtime.parked, replacement)
+        assert test_frame_of(replacement) == accepted
+    }
+}
+
+test "route_all_native_tab: a new window beside the tile still follows the route all rule" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let opened = test_window(11)
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(tiled)
+        let opened_frame = test_frame(100)
+        fake_update_state { mut s =>
+            s.frames.insert(opened, opened_frame)
+            s.focused = .Some(opened)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                opened,
+                [(tiled, accepted), (opened, opened_frame)],
+            ))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(opened) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "route_all_native_tab: an incoming native tab keeps its slot beside an ignored window of its app" {
+    provide { Backend.Memory } {
+        let rules = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Ignored'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\nwindows = 'all'"
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let ignored = test_window(12)
+        let one = spaceman.WorkspaceId.one()
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one_with(previous, rules)
+        let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+        let ignored_frame = test_frame(100)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.frames.insert(ignored, ignored_frame)
+            s.focused = .Some(replacement)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: replacement.app
+                        bundle_id: "com.example.Test"
+                    }
+                    focused: .Some(replacement)
+                    windows: [
+                        test_observed(replacement, accepted),
+                        spaceman.ObservedWindow {
+                            id: ignored
+                            frame: ignored_frame
+                            resizable: true
+                            title: .Some("Ignored")
+                            document: .None
+                        },
+                    ]
+                },
+            ]))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+        assert !park_table_contains(runtime.parked, replacement)
+        assert test_frame_of(replacement) == accepted
+        assert runtime.workspaces.workspace_of_any(ignored) == .None
+        assert test_frame_of(ignored) == ignored_frame
+    }
+}
+
+test "route_all_native_tab: a native tab caught mid handoff keeps its slot under a route all rule" {
+    for outgoing_still_listed in [true, false] {
+        provide { Backend.Memory } {
+            let previous = test_window(10)
+            let replacement = test_window(11)
+            let one = spaceman.WorkspaceId.one()
+            let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(previous)
+            let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+
+            // Mid-handoff: both tabs listed with focus still on the outgoing one, or the outgoing
+            // one gone before focus reaches the incoming one.
+            fake_update_state { mut s =>
+                s.frames.insert(replacement, accepted)
+                if outgoing_still_listed {
+                    s.observation = .Some(test_observation_for_windows(
+                        "com.example.Test",
+                        previous,
+                        [(previous, accepted), (replacement, accepted)],
+                    ))
+                } else {
+                    let _ = s.frames.remove(previous)
+                    s.focused = .None
+                    s.observation = .Some(
+                        NativeTabParitySuite.focusless_observation(replacement, accepted),
+                    )
+                }
+            }
+            let status = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of_any(replacement) == .None
+            assert runtime.workspaces.engine(one).slot_for_window(previous) == slot
+            assert status.close_recheck.is_some()
+
+            // Settled: the outgoing tab gone and focus on the incoming one.
+            Backend.TestControl.advance_ms(100)
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(previous)
+                s.focused = .Some(replacement)
+                s.observation = .Some(test_observation(replacement, accepted))
+            }
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+            assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+            assert !park_table_contains(runtime.parked, replacement)
+        }
+    }
+}
+
+test "route_all_native_tab: a new window at a tiles frame follows the route all rule after the settle" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let opened = test_window(11)
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(tiled)
+        fake_update_state { mut s =>
+            s.frames.insert(opened, accepted)
+            s.focused = .Some(opened)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                opened,
+                [(tiled, accepted), (opened, accepted)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of_any(opened) == .None
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(opened) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "route_all_native_tab: a native tab after a focusless snapshot keeps its slot under a route all rule" {
+    provide { Backend.Memory } {
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(previous)
+        let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+
+        // Mid-switch: the outgoing tab still listed, but the app reports no focused window.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.observation = .Some(NativeTabParitySuite.focusless_observation(previous, accepted))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Settled: the incoming tab focused at the tile's frame, the outgoing one gone.
+        Backend.TestControl.advance_ms(100)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.focused = .Some(replacement)
+            s.observation = .Some(test_observation(replacement, accepted))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance(spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+        assert !park_table_contains(runtime.parked, replacement)
+    }
+}
+
+test "route_all_native_tab: an app detached tab takes the route all rule and its group keeps the tile" {
+    provide { Backend.Memory } {
+        let detached = test_window(10)
+        let group = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(detached)
+        let slot = runtime.workspaces.engine(one).slot_for_window(detached)
+        fake_update_state { mut s =>
+            s.frames.insert(group, accepted)
+            s.focused = .Some(detached)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                detached,
+                [(detached, accepted), (group, accepted)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of_any(group) == .None
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(group) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(group) == slot
+        assert !park_table_contains(runtime.parked, group)
+        assert runtime.workspaces.workspace_of(detached) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "route_all_native_tab: a moved tile native tab keeps its workspace even without previous focused" {
+    provide { Backend.Memory } {
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let standalone = test_window(12)
+        let one = spaceman.WorkspaceId.one()
+        let initial = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(previous, initial))
+            s.focused = .Some(previous)
+            s.frames.insert(previous, initial)
+        }
+        let runtime = test_runtime_with_config(
+            test_parse_config(NATIVE_TAB_PARITY_ROUTE_ALL_RULE),
+        )
+        // Bind directly onto workspace 1 (simulating a cross-workspace move where workspace 1's
+        // continuity.previous_focused has never been observed yet) and lay it out so its placement
+        // target is recorded.
+        test_bind(mut runtime, one, previous)
+        let outputs = test_outputs()
+        let main_frame = outputs.main().frame
+        let _ = layout_workspace(mut runtime, one, main_frame)
+        let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+        let accepted = test_frame_of(previous)
+        assert runtime.workspaces.engine(one).model().continuity.get_cloned(previous.app) == .None
+
+        // Tab switch to `replacement` at the exact tile frame.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.focused = .Some(replacement)
+            s.observation = .Some(test_observation(replacement, accepted))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+        assert !park_table_contains(runtime.parked, replacement)
+
+        // A genuinely new standalone window from the same app still routes to workspace 6.
+        let standalone_frame = test_frame(120)
+        fake_update_state { mut s =>
+            s.frames.insert(standalone, standalone_frame)
+            s.focused = .Some(standalone)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                standalone,
+                [(replacement, accepted), (standalone, standalone_frame)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(standalone) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "route_all_native_tab: a frame matched tab with lagging focus does not bounce to route all after settle" {
+    provide { Backend.Memory } {
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one(previous)
+        let slot = runtime.workspaces.engine(one).slot_for_window(previous)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.focused = .None
+            s.observation = .Some(
+                NativeTabParitySuite.focusless_observation(replacement, accepted),
+            )
+        }
+
+        // Cycle 1 holds mid-handoff.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of_any(replacement) == .None
+
+        // Past settle with focus still lagging and outgoing tab gone: takes the slot on ws 1.
+        Backend.TestControl.advance(spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slot_for_window(replacement) == slot
+    }
+}
+
+test "route_all_native_tab: stale tab handoff on ignored sibling is dropped while other tab is held" {
+    provide { Backend.Memory } {
+        let rules = "version = 1\n[[rules]]\nbundle_id = \"com.example.Test\"\ntitle = \"IgnoreMe\"\naction = \"ignore\"\n[[rules]]\nbundle_id = \"com.example.Test\"\naction = \"route\"\nworkspace = 6\nwindows = \"all\"\n"
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let ignored = test_window(12)
+        let (runtime, accepted) = NativeTabParitySuite.tiled_on_one_with(previous, rules)
+        let ignored_frame = test_frame(200)
+
+        runtime.tab_handoffs.insert(
+            ignored,
+            spaceman.instant_sub(Backend.now(), spaceman.duration_from_secs(60)),
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(replacement, accepted)
+            s.frames.insert(ignored, ignored_frame)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: previous.app
+                        bundle_id: "com.example.Test"
+                    }
+                    focused: .Some(previous)
+                    windows: [
+                        test_observed(previous, accepted),
+                        test_observed(replacement, accepted),
+                        spaceman.ObservedWindow {
+                            id: ignored
+                            frame: ignored_frame
+                            resizable: true
+                            title: .Some("IgnoreMe")
+                            document: .None
+                        },
+                    ]
+                },
+            ]))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.tab_handoffs.contains(replacement)
+        assert !runtime.tab_handoffs.contains(ignored)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// float_native_tab.rs (8)
+// ---------------------------------------------------------------------------
+
+test "float_native_tab: the incoming tab of a floated group keeps the float" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        NativeTabParitySuite.select_next_float_tab(tab, next_tab, neighbor)
+
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        NativeTabParitySuite.assert_float_moved_to(runtime, tab, next_tab, neighbor)
+        let moved = false
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .Apply { window, .. } => {
+                    if window == next_tab {
+                        moved = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert !moved
+    }
+}
+
+test "float_native_tab: an incoming tab listed beside its outgoing float waits for the handoff" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        let full = test_frame_of(neighbor)
+        // Mid-switch: both tabs are listed at the group's frame.
+        fake_update_state { mut s =>
+            s.frames.insert(next_tab, float_rect)
+            s.focused = .Some(next_tab)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(next_tab),
+                    [(tab, float_rect), (next_tab, float_rect)],
+                    tab.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, full)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of_any(next_tab) == .None
+        assert test_frame_of(next_tab) == float_rect
+
+        Backend.TestControl.advance_ms(75)
+        NativeTabParitySuite.select_next_float_tab(tab, next_tab, neighbor)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        NativeTabParitySuite.assert_float_moved_to(runtime, tab, next_tab, neighbor)
+    }
+}
+
+test "float_native_tab: a new window at a float that stays listed is adopted after the wait" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        let full = test_frame_of(neighbor)
+        let one = spaceman.WorkspaceId.one()
+        fake_update_state { mut s =>
+            s.frames.insert(next_tab, float_rect)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(tab),
+                    [(tab, float_rect), (next_tab, float_rect)],
+                    tab.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, full)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of_any(next_tab) == .None
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(next_tab) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(tab) == .Some(one)
+    }
+}
+
+test "float_native_tab: the incoming tab of a shown scratchpad group stays in the scratchpad" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        let one = spaceman.WorkspaceId.one()
+        runtime.replace_config(
+            test_parse_config(NATIVE_TAB_PARITY_SCRATCHPAD_LAB),
+        )
+        let size: Option<(i32, i32)> = .Some((float_rect.width, float_rect.height))
+        assert runtime.workspaces.stash(tab, size)
+        runtime.workspaces.show_scratchpad(tab, one)
+        NativeTabParitySuite.select_next_float_tab(tab, next_tab, neighbor)
+
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        let pad = runtime.workspaces.scratchpad()
+        let .Some(entry) = pad.entry(next_tab) else {
+            assert false
+            return
+        }
+        assert entry.shown_on == .Some(one)
+        assert entry.size == size
+        assert pad.entry(tab).is_none()
+        assert runtime.workspaces.workspace_of(next_tab) == .None
+        assert test_frame_of(next_tab) == float_rect
+        assert runtime.workspaces.engine(one).bound_windows() == [neighbor]
+    }
+}
+
+test "float_native_tab: a window on the arriving desktop at a floats frame does not take the float" {
+    provide { Backend.Memory } {
+        let (runtime, tab, arriving, neighbor) = NativeTabParitySuite.floated_group()
+        let now = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(now)
+        }
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 100)
+        NativeTabParitySuite.select_next_float_tab(tab, arriving, neighbor)
+
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.floating_workspace_of(arriving) == .None
+        assert runtime.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "float_native_tab: two cycle tab switch in shown scratchpad group preserves scratchpad" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        let one = spaceman.WorkspaceId.one()
+        runtime.replace_config(
+            test_parse_config(NATIVE_TAB_PARITY_SCRATCHPAD_LAB),
+        )
+        let size: Option<(i32, i32)> = .Some((float_rect.width, float_rect.height))
+        assert runtime.workspaces.stash(tab, size)
+        runtime.workspaces.show_scratchpad(tab, one)
+        let full = test_frame_of(neighbor)
+
+        // Cycle 1: AppKit ordered `tab` out before `next_tab` enters AXWindows; the window server
+        // lists both surfaces at the group's corner, and AX reports an empty list for TABS.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(tab)
+            s.server_frames.insert(tab, float_rect)
+            let _ = s.ordered_out.insert(tab.window_id)
+            s.frames.insert(next_tab, float_rect)
+            let _ = s.ordered_out.insert(next_tab.window_id)
+            s.focused = .None
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(NATIVE_TAB_PARITY_TABS, .None, [], tab.app),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, full)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+
+        let status = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.scratchpad().entry(tab).is_some()
+        assert status.close_recheck.is_some()
+
+        // Cycle 2: 75ms later, `next_tab` enters AXWindows and takes focus.
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(next_tab.window_id)
+            s.focused = .Some(next_tab)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(next_tab),
+                    [(next_tab, float_rect)],
+                    tab.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, full)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        let .Some(entry) = runtime.workspaces.scratchpad().entry(next_tab) else {
+            assert false
+            return
+        }
+        assert entry.shown_on == .Some(one)
+        assert entry.size == size
+        assert runtime.workspaces.scratchpad().entry(tab).is_none()
+        assert runtime.workspaces.workspace_of(next_tab) == .None
+
+        // Toggle now hides the group instead of reporting "Scratchpad is empty".
+        let toggle = try scratchpad_command(
+            mut runtime,
+            .Toggle,
+            NativeTabParitySuite.studio_display(),
+        )
+        assert toggle is .Ok(_)
+        let shown_after: Option<spaceman.WorkspaceId> = match runtime.workspaces.scratchpad().entry(next_tab) {
+            .Some(item) => item.shown_on
+            .None => .None
+        }
+        assert shown_after == .None
+    }
+}
+
+test "float_native_tab: tab switch while scratchpad summon is pending preserves scratchpad" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        let one = spaceman.WorkspaceId.one()
+        runtime.replace_config(
+            test_parse_config(NATIVE_TAB_PARITY_SCRATCHPAD_LAB),
+        )
+        let size: Option<(i32, i32)> = .Some((float_rect.width, float_rect.height))
+        assert runtime.workspaces.stash(tab, size)
+        runtime.workspaces.show_scratchpad(tab, one)
+        let _ = park_table_insert(mut runtime.parked, tab, float_rect, .None)
+        park_table_summon_written(mut runtime.parked, tab, float_rect, Backend.now())
+
+        NativeTabParitySuite.select_next_float_tab(tab, next_tab, neighbor)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        let .Some(entry) = runtime.workspaces.scratchpad().entry(next_tab) else {
+            assert false
+            return
+        }
+        assert entry.shown_on == .Some(one)
+        assert entry.size == size
+        assert !park_table_contains(runtime.parked, tab)
+        assert runtime.workspaces.workspace_of(next_tab) == .None
+    }
+}
+
+test "float_native_tab: pending summon tab switch retries after failed unpark persistence" {
+    for arrived in [false, true] {
+        provide { Backend.Memory } {
+            let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.floated_group()
+            let float_rect = NativeTabParitySuite.float_rect()
+            let one = spaceman.WorkspaceId.one()
+            runtime.replace_config(test_parse_config(NATIVE_TAB_PARITY_SCRATCHPAD_LAB))
+            let size: Option<(i32, i32)> = .Some((float_rect.width, float_rect.height))
+            assert runtime.workspaces.stash(tab, size)
+            runtime.workspaces.show_scratchpad(tab, one)
+            let _ = park_table_insert(mut runtime.parked, tab, float_rect, .None)
+            Backend.TestControl.seed_parked_entry(tab, float_rect)
+            park_table_summon_written(mut runtime.parked, tab, float_rect, Backend.now())
+
+            NativeTabParitySuite.select_next_float_tab(tab, next_tab, neighbor)
+            fake_update_state { mut s =>
+                if !arrived {
+                    s.server_frames.insert(tab, test_main_parked_frame(float_rect))
+                }
+                s.fail_persist_parked = true
+            }
+            let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+            assert park_table_contains(runtime.parked, tab)
+            assert park_table_summon_destination(runtime.parked, tab) == .Some(float_rect)
+            assert runtime.workspaces.scratchpad().contains(tab)
+            assert runtime.workspaces.residency(next_tab).is_none()
+
+            fake_update_state { mut s => s.fail_persist_parked = false }
+            let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+            let .Some(entry) = runtime.workspaces.scratchpad().entry(next_tab) else {
+                assert false
+                return
+            }
+            assert entry.shown_on == .Some(one)
+            assert entry.size == size
+            assert !park_table_contains(runtime.parked, tab)
+            assert !Backend.TestControl.persisted_parked().contains(tab)
+            assert runtime.workspaces.workspace_of(next_tab) == .None
+        }
+    }
+}
+
+test "float_native_tab: float tab handover requires positive tab evidence when tracking window ids" {
+    // 1. Brand-new standalone window (unknown ID, not multi-tabbed) does not inherit the float.
+    provide { Backend.Memory } {
+        let (runtime, tab, fresh, neighbor) = NativeTabParitySuite.floated_group()
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+        }
+        NativeTabParitySuite.select_next_float_tab(tab, fresh, neighbor)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.floating_workspace_of(fresh) == .None
+        assert runtime.workspaces.workspace_of(fresh) == .Some(spaceman.WorkspaceId.one())
+    }
+
+    // 2. Brand-new Cmd+T tab (unknown ID, focused and multi-tabbed) keeps the float.
+    provide { Backend.Memory } {
+        let (runtime, tab, new_tab, neighbor) = NativeTabParitySuite.floated_group()
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+            let _ = s.multi_tab_windows.insert(new_tab)
+        }
+        NativeTabParitySuite.select_next_float_tab(tab, new_tab, neighbor)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        NativeTabParitySuite.assert_float_moved_to(runtime, tab, new_tab, neighbor)
+    }
+
+    // 3. Pre-existing inactive tab (known to WindowServer on prior cycle) keeps the float.
+    provide { Backend.Memory } {
+        let (runtime, tab, existing_tab, neighbor) = NativeTabParitySuite.floated_group()
+        let float_rect = NativeTabParitySuite.float_rect()
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+            s.server_frames.insert(existing_tab, float_rect)
+            let _ = s.ordered_out.insert(existing_tab.window_id)
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(existing_tab.window_id)
+        }
+        NativeTabParitySuite.select_next_float_tab(tab, existing_tab, neighbor)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        NativeTabParitySuite.assert_float_moved_to(runtime, tab, existing_tab, neighbor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native_tab_switch_gap.rs (6)
+// ---------------------------------------------------------------------------
+
+test "native_tab_switch_gap: a native tab arriving after its predecessor left the screen keeps the tile" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.mid_switch(.Present)
+        let one = spaceman.WorkspaceId.one()
+        let slot = runtime.workspaces.engine(one).slot_for_window(tab)
+        let tab_frame = NativeTabParitySuite.server_frame_of(tab)
+        let neighbor_frame = test_frame_of(neighbor)
+
+        let status = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of(tab) == .Some(one)
+        assert (fake_inspect_state { s => s.close_probes.is_empty() })
+        let .Some(recheck) = status.close_recheck else {
+            assert false
+            return
+        }
+        let limit = spaceman.instant_add(Backend.now(), spaceman.duration_from_ms(75))
+        assert spaceman.instant_le(recheck, limit)
+        assert test_frame_of(neighbor) == neighbor_frame
+
+        // The incoming tab is on screen at the tile's frame and focused.
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            s.frames.insert(next_tab, tab_frame)
+            let _ = s.ordered_out.remove(next_tab.window_id)
+            s.focused = .Some(next_tab)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(next_tab),
+                    [(next_tab, tab_frame)],
+                    tab.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, neighbor_frame)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.engine(one).slot_for_window(next_tab) == slot
+        assert test_frame_of(next_tab) == tab_frame
+        assert test_frame_of(neighbor) == neighbor_frame
+    }
+}
+
+test "native_tab_switch_gap: a tab group that never shows its next tab gives up the tile after the short wait" {
+    provide { Backend.Memory } {
+        let (runtime, tab, _, neighbor) = NativeTabParitySuite.mid_switch(.Present)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.one())
+
+        Backend.TestControl.advance_ms(300)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(tab) == .None
+        assert test_frame_of(neighbor) == NativeTabParitySuite.studio_column(0, 2560)
+    }
+}
+
+test "native_tab_switch_gap: a minimized tab gives up its tile at once" {
+    provide { Backend.Memory } {
+        let (runtime, tab, _, neighbor) = NativeTabParitySuite.mid_switch(.Present)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(tab)
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(tab) == .None
+        assert test_frame_of(neighbor) == NativeTabParitySuite.studio_column(0, 2560)
+    }
+}
+
+test "native_tab_switch_gap: a window closed by ordering it out gives up its tile at once" {
+    provide { Backend.Memory } {
+        let (runtime, tab, _, neighbor) = NativeTabParitySuite.mid_switch(.Absent)
+        let status = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        let probes = fake_inspect_state { s => s.close_probes.clone() }
+        assert probes == [tab.app]
+        assert runtime.workspaces.workspace_of(tab) == .None
+        assert test_frame_of(neighbor) == NativeTabParitySuite.studio_column(0, 2560)
+        assert status.close_recheck.is_none()
+    }
+}
+
+test "native_tab_switch_gap: a native tab not yet listed while its app is keeps the tile" {
+    provide { Backend.Memory } {
+        let (runtime, tab, next_tab, neighbor) = NativeTabParitySuite.listed_mid_switch()
+        let one = spaceman.WorkspaceId.one()
+        let slot = runtime.workspaces.engine(one).slot_for_window(tab)
+        let tab_frame = NativeTabParitySuite.server_frame_of(tab)
+        let neighbor_frame = test_frame_of(neighbor)
+
+        let status = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of(tab) == .Some(one)
+        assert runtime.workspaces.workspace_of(next_tab) == .None
+        let .Some(recheck) = status.close_recheck else {
+            assert false
+            return
+        }
+        let limit = spaceman.instant_add(Backend.now(), spaceman.duration_from_ms(75))
+        assert spaceman.instant_le(recheck, limit)
+        assert test_frame_of(neighbor) == neighbor_frame
+
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            s.focused = .Some(next_tab)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(next_tab),
+                    [(next_tab, tab_frame)],
+                    tab.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(neighbor, neighbor_frame)],
+                    neighbor.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.engine(one).slot_for_window(next_tab) == slot
+        assert test_frame_of(next_tab) == tab_frame
+        assert test_frame_of(neighbor) == neighbor_frame
+    }
+}
+
+test "native_tab_switch_gap: a listed app whose next tab never shows up gives up the tile after the short wait" {
+    provide { Backend.Memory } {
+        let (runtime, tab, _, neighbor) = NativeTabParitySuite.listed_mid_switch()
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.one())
+
+        Backend.TestControl.advance_ms(300)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(tab) == .None
+        assert test_frame_of(neighbor) == NativeTabParitySuite.studio_column(0, 2560)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// paused_tab_switch.rs (5)
+// ---------------------------------------------------------------------------
+
+test "paused_tab_switch: a tab selected while paused takes its tile on the hidden workspace" {
+    provide { Backend.Memory } {
+        NativeTabParitySuite.resume_keeps_group_on_workspace_two(.Unreachable)
+    }
+}
+
+test "paused_tab_switch: a tab selected while paused takes its tile after resume parks the old tab" {
+    provide { Backend.Memory } {
+        NativeTabParitySuite.resume_keeps_group_on_workspace_two(.Reachable)
+    }
+}
+
+test "paused_tab_switch: reachable paused tab retries handoff after failed unpark persistence" {
+    provide { Backend.Memory } {
+        let first = NativeTabParitySuite.document_first_tab()
+        let third = NativeTabParitySuite.document_third_tab()
+        let other = NativeTabParitySuite.document_other()
+        let two = spaceman.WorkspaceId.two()
+        let runtime = NativeTabParitySuite.hidden_group()
+        let slot = runtime.workspaces.engine(two).slot_for_window(first)
+        NativeTabParitySuite.select_tab_while_paused(mut runtime, .Reachable, [third])
+
+        // Let `park_inactive` persist (call +1), then fail `claim_hidden_tab_tile`'s removal (+2).
+        fake_update_state { mut s =>
+            s.fail_persist_parked_on_call = .Some(s.persist_parked_count + 2u64)
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert park_table_contains(runtime.parked, first)
+        assert park_table_contains(runtime.parked, other)
+        assert runtime.workspaces.engine(two).slot_for_window(first) == slot
+        assert runtime.workspaces.residency(third).is_none()
+
+        // Intervening Complete snapshot omits `third` while WindowServer still lists it on screen
+        // and `first` stays ordered out: the pending handoff must survive until `third` returns.
+        let shown = NativeTabParitySuite.document_shown()
+        let saved_observation = fake_inspect_state { s => s.observation.clone() }
+        let omitted_observation = NativeTabParitySuite.observe([
+            NativeTabParitySuite.app_observation(
+                NATIVE_TAB_PARITY_DOCUMENTS,
+                .None,
+                [],
+                third.app,
+            ),
+            NativeTabParitySuite.app_observation_default("com.example.Shown", [shown]),
+        ])
+        fake_update_state { mut s =>
+            s.fail_persist_parked_on_call = .None
+            s.observation = .Some(omitted_observation.clone())
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.pending_hidden_tab_handoffs.get_cloned(third) == .Some(first)
+        assert runtime.workspaces.engine(two).slot_for_window(first) == slot
+        assert runtime.workspaces.residency(third).is_none()
+
+        fake_update_state { mut s => s.observation = saved_observation.clone() }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.engine(two).slot_for_window(third) == slot
+        assert runtime.workspaces.workspace_of_any(first) == .None
+        assert !park_table_contains(runtime.parked, first)
+        assert !Backend.TestControl.persisted_parked().contains(first)
+        assert runtime.pending_hidden_tab_handoffs.is_empty()
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert park_table_contains(runtime.parked, third)
+        assert park_table_contains(runtime.parked, other)
+    }
+}
+
+test "paused_tab_switch: two new windows at the groups corner claim no tile" {
+    provide { Backend.Memory } {
+        let first = NativeTabParitySuite.document_first_tab()
+        let third = NativeTabParitySuite.document_third_tab()
+        let fourth = NativeTabParitySuite.app_window(1, 1, 14)
+        let two = spaceman.WorkspaceId.two()
+        let runtime = NativeTabParitySuite.hidden_group()
+        let slot = runtime.workspaces.engine(two).slot_for_window(first)
+        NativeTabParitySuite.select_tab_while_paused(mut runtime, .Unreachable, [third, fourth])
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.engine(two).slot_for_window(first) == slot
+        for window in [third, fourth] {
+            assert runtime.workspaces.workspace_of_any(window) != .Some(two)
+        }
+    }
+}
+
+test "paused_tab_switch: a window parked before resume keeps its tile and recovery frame" {
+    provide { Backend.Memory } {
+        let first = NativeTabParitySuite.document_first_tab()
+        let other = NativeTabParitySuite.document_other()
+        let shown = NativeTabParitySuite.document_shown()
+        let newer = NativeTabParitySuite.app_window(1, 1, 14)
+        let two = spaceman.WorkspaceId.two()
+        let runtime = NativeTabParitySuite.hidden_group()
+        let .Some(recovery) = park_table_get(runtime.parked, first) else {
+            assert false
+            return
+        }
+        let parked_at = test_frame_of(first)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(first)
+            s.server_frames.insert(first, parked_at)
+            let _ = s.ordered_out.insert(first.window_id)
+            s.frames.insert(newer, recovery)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_DOCUMENTS, [newer]),
+                NativeTabParitySuite.app_observation_default(NATIVE_TAB_PARITY_OTHER, [other]),
+                NativeTabParitySuite.app_observation_default("com.example.Shown", [shown]),
+            ]))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.workspace_of(first) == .Some(two)
+        assert park_table_get(runtime.parked, first) == .Some(recovery)
+        assert runtime.workspaces.workspace_of_any(newer) != .Some(two)
+    }
+}
+
+test "paused_tab_switch: hidden tab claim requires positive tab evidence when tracking window ids" {
+    let first = NativeTabParitySuite.document_first_tab()
+    let third = NativeTabParitySuite.document_third_tab()
+    let two = spaceman.WorkspaceId.two()
+    let three = spaceman.WorkspaceId.three()
+
+    provide { Backend.Memory } {
+        let runtime = NativeTabParitySuite.hidden_group()
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+        }
+        NativeTabParitySuite.select_tab_while_paused(mut runtime, .Unreachable, [third])
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(first) == .Some(two)
+        assert runtime.workspaces.workspace_of(third) == .Some(three)
+    }
+
+    // Pre-existing inactive tab known to WindowServer before Pause claims the tile.
+    provide { Backend.Memory } {
+        let runtime = NativeTabParitySuite.hidden_group()
+        fake_update_state { mut s =>
+            s.tracks_all_window_ids = true
+            s.server_frames.insert(third, test_frame(0))
+            let _ = s.ordered_out.insert(third.window_id)
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(third)
+            let _ = s.ordered_out.remove(third.window_id)
+        }
+        NativeTabParitySuite.select_tab_while_paused(mut runtime, .Unreachable, [third])
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(third) == .Some(two)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// move_app_tab_switch.rs (3)
+// ---------------------------------------------------------------------------
+
+test "move_app_tab_switch: a tab selected during move app takes the moved tile to the destination" {
+    provide { Backend.Memory } {
+        let first = NativeTabParitySuite.document_first_tab()
+        let next = NativeTabParitySuite.document_third_tab()
+        let neighbor = NativeTabParitySuite.document_other()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let runtime = NativeTabParitySuite.move_app_tiled_group()
+        NativeTabParitySuite.select_next_move_app_tab(.Absent)
+
+        NativeTabParitySuite.move_app_ok(
+            mut runtime,
+            NATIVE_TAB_PARITY_DOCUMENTS,
+            six,
+            test_outputs(),
+        )
+        let slot = runtime.workspaces.engine(six).slot_for_window(first)
+        assert slot.is_some()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // The incoming tab holds the group's tile on workspace 6, on Secondary; workspace 1 keeps
+        // only its neighbor.
+        assert runtime.workspaces.workspace_of(next) == .Some(six)
+        assert runtime.workspaces.engine(six).slot_for_window(next) == slot
+        assert runtime.workspaces.workspace_of_any(first) == .None
+        assert runtime.workspaces.workspace_of(neighbor) == .Some(one)
+        let outputs = test_outputs()
+        let secondary = outputs.displays()[1].frame
+        assert secondary.contains_center(test_frame_of(next))
+    }
+}
+
+test "move_app_tab_switch: two windows where the moved tile was claim nothing" {
+    provide { Backend.Memory } {
+        let next = NativeTabParitySuite.document_third_tab()
+        let six = spaceman.WorkspaceId.six()
+        let runtime = NativeTabParitySuite.move_app_tiled_group()
+        NativeTabParitySuite.select_next_move_app_tab(.Present)
+
+        NativeTabParitySuite.move_app_ok(
+            mut runtime,
+            NATIVE_TAB_PARITY_DOCUMENTS,
+            six,
+            test_outputs(),
+        )
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(next) != .Some(six)
+    }
+}
+
+test "move_app_tab_switch: a tab selected long after the move is a new window" {
+    provide { Backend.Memory } {
+        let next = NativeTabParitySuite.document_third_tab()
+        let six = spaceman.WorkspaceId.six()
+        let runtime = NativeTabParitySuite.move_app_tiled_group()
+        NativeTabParitySuite.select_next_move_app_tab(.Absent)
+
+        NativeTabParitySuite.move_app_ok(
+            mut runtime,
+            NATIVE_TAB_PARITY_DOCUMENTS,
+            six,
+            test_outputs(),
+        )
+        Backend.TestControl.advance_ms(MOVED_TAB_SETTLE_SECS * 1000 + 1)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(next) != .Some(six)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native_tab_after_resize.rs (1)
+// ---------------------------------------------------------------------------
+
+test "native_tab_after_resize: a native tab switch right after a resize release keeps the resized tile" {
+    provide { Backend.Memory } {
+        let tab = test_window(10)
+        let neighbor = test_window(20)
+        let next_tab = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let left = NativeTabParitySuite.main_column(0, 500)
+        let right = NativeTabParitySuite.main_column(500, 500)
+        fake_update_state { mut s =>
+            s.frames.insert(tab, left)
+            s.frames.insert(neighbor, right)
+            s.focused = .Some(tab)
+            s.observation = .Some(test_observation_for_windows(
+                NATIVE_TAB_PARITY_TABS,
+                tab,
+                [(tab, left), (neighbor, right)],
+            ))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, tab)
+        test_bind(mut runtime, one, neighbor)
+        NativeTabParitySuite.dispatch(
+            mut runtime,
+            .Action { action: .Retile, outputs: test_single_output() },
+        )
+        let start = test_frame_of(tab)
+        NativeTabParitySuite.assert_span(start, 0, 500)
+        NativeTabParitySuite.assert_span(test_frame_of(neighbor), 500, 500)
+        let slot = runtime.workspaces.engine(one).slot_for_window(tab)
+
+        // Drag the tab's right edge out to 580 and release.
+        let preview_frame = NativeTabParitySuite.with_width(start, 550)
+        fake_update_state { mut s =>
+            s.mouse_down = true
+            s.frames.insert(tab, preview_frame)
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: .Resize { window: tab, frame: preview_frame }
+            phase: .Preview
+            outputs: test_single_output()
+        })
+        let commit_frame = NativeTabParitySuite.with_width(start, 580)
+        fake_update_state { mut s =>
+            s.mouse_down = false
+            s.frames.insert(tab, commit_frame)
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: .Resize { window: tab, frame: commit_frame }
+            phase: .Commit
+            outputs: test_single_output()
+        })
+        let resized_neighbor = test_frame_of(neighbor)
+        NativeTabParitySuite.assert_span(resized_neighbor, 580, 420)
+
+        // Before any cycle observes the release, the next tab takes the old one's frame.
+        let resized = test_frame_of(tab)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(tab)
+            s.frames.insert(next_tab, resized)
+            s.focused = .Some(next_tab)
+            s.observation = .Some(test_observation_for_windows(
+                NATIVE_TAB_PARITY_TABS,
+                next_tab,
+                [(next_tab, resized), (neighbor, resized_neighbor)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.engine(one).slot_for_window(next_tab) == slot
+        NativeTabParitySuite.assert_span(test_frame_of(next_tab), 0, 580)
+        NativeTabParitySuite.assert_span(test_frame_of(neighbor), 580, 420)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native_tab_cli_resize_reorder.rs (2)
+// ---------------------------------------------------------------------------
+
+test "native_tab_cli_resize_reorder: tab switch after cli height resize with lagging focus preserves slot and weight" {
+    provide { Backend.Memory } {
+        let a1 = NativeTabParitySuite.app_window(1, 1, 10)
+        let a2 = NativeTabParitySuite.app_window(1, 1, 11)
+        let b1 = NativeTabParitySuite.app_window(2, 1, 20)
+        let one = spaceman.WorkspaceId.one()
+        let displays = NativeTabParitySuite.portrait_display()
+        let top = test_rect(-1440, -583, 1440, 1000)
+        let bottom = test_rect(-1440, 417, 1440, 1530)
+        fake_update_state { mut s =>
+            s.frames.insert(a1, top)
+            s.frames.insert(b1, bottom)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(NATIVE_TAB_PARITY_TABS, .Some(a1), [(a1, top)], a1.app),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(b1, bottom)],
+                    b1.app,
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_config(
+            test_parse_config(NATIVE_TAB_PARITY_COLUMNS_CONFIG),
+        )
+        test_bind(mut runtime, one, a1)
+        test_bind(mut runtime, one, b1)
+        runtime.workspaces.with_engine(one) { engine => engine.toggle_axis() }
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        let slot = runtime.workspaces.engine(one).slot_for_window(a1)
+
+        // CLI resize height 1450 on A1.
+        NativeTabParitySuite.resize_to_ok(mut runtime, .Vertical, 1450, displays.clone())
+        let resized_a = test_frame_of(a1)
+        let resized_b = test_frame_of(b1)
+        assert resized_a.height == 1450
+        assert resized_b.height == 1080
+
+        // Cycle 1: A1 leaves AXWindows and A2 appears at the exact 1450pt frame, while
+        // AXFocusedWindow lags (None). Must hold instead of retiring A1's slot.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            s.frames.insert(a2, resized_a)
+            s.focused = .None
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .None,
+                    [(a2, resized_a)],
+                    a1.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(b1, resized_b)],
+                    b1.app,
+                ),
+            ]))
+        }
+        let status = test_cycle_ok(mut runtime, displays.clone())
+        assert status.close_recheck.is_some()
+        assert runtime.workspaces.engine(one).slot_for_window(a1) == slot
+
+        // Cycle 2: focus catches up to A2 -> A2 inherits A1's slot, top row, and 1450/1080 split.
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            s.focused = .Some(a2)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(a2),
+                    [(a2, resized_a)],
+                    a1.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(b1, resized_b)],
+                    b1.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, move displays)
+
+        assert runtime.workspaces.engine(one).slot_for_window(a2) == slot
+        assert runtime.workspaces.engine(one).bound_windows() == [a2, b1]
+        assert test_frame_of(a2).height == 1450
+        assert test_frame_of(b1).height == 1080
+    }
+}
+
+test "native_tab_cli_resize_reorder: tab switch after cli reorder with both tabs listed preserves slot and order" {
+    provide { Backend.Memory } {
+        let a1 = NativeTabParitySuite.app_window(1, 1, 10)
+        let a2 = NativeTabParitySuite.app_window(1, 1, 11)
+        let b1 = NativeTabParitySuite.app_window(2, 1, 20)
+        let one = spaceman.WorkspaceId.one()
+        let displays = NativeTabParitySuite.landscape_display()
+        let left = test_rect(0, 30, 960, 1410)
+        let right = test_rect(960, 30, 1600, 1410)
+        fake_update_state { mut s =>
+            s.frames.insert(b1, left)
+            s.frames.insert(a1, right)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(a1.app)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(NATIVE_TAB_PARITY_OTHER, .None, [(b1, left)], b1.app),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(a1),
+                    [(a1, right)],
+                    a1.app,
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_config(
+            test_parse_config(NATIVE_TAB_PARITY_COLUMNS_CONFIG),
+        )
+        test_bind(mut runtime, one, b1)
+        test_bind(mut runtime, one, a1)
+        let _ = test_cycle_ok(mut runtime, displays.clone())
+        NativeTabParitySuite.resize_to_ok(mut runtime, .Horizontal, 1600, displays.clone())
+        let slot = runtime.workspaces.engine(one).slot_for_window(a1)
+
+        // CLI reorder left: A1 moves to the left slot.
+        NativeTabParitySuite.reorder_ok(mut runtime, .Left, displays.clone())
+        let left_a = test_frame_of(a1)
+        let right_b = test_frame_of(b1)
+        assert left_a.x < right_b.x
+
+        // Mid-switch: AX briefly lists both A1 (already ordered out) and A2 at left_a.
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(a1.window_id)
+            s.frames.insert(a2, left_a)
+            s.focused = .Some(a2)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(a2),
+                    [(a1, left_a), (a2, left_a)],
+                    a1.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(b1, right_b)],
+                    b1.app,
+                ),
+            ]))
+        }
+        let status = test_cycle_ok(mut runtime, displays.clone())
+        assert status.close_recheck.is_some()
+        assert runtime.workspaces.workspace_of(a2) == .None
+
+        // Next cycle: A1 leaves AXWindows -> A2 replaces A1 in the left slot with its width intact.
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(a2),
+                    [(a2, left_a)],
+                    a1.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(b1, right_b)],
+                    b1.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, move displays)
+
+        assert runtime.workspaces.engine(one).slot_for_window(a2) == slot
+        assert runtime.workspaces.engine(one).bound_windows() == [a2, b1]
+        assert test_frame_of(a2) == left_a
+        assert test_frame_of(b1) == right_b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native_tab_during_drag.rs (1)
+// ---------------------------------------------------------------------------
+
+test "native_tab_during_drag: a native tab switch during a held swap keeps the split sizes" {
+    provide { Backend.Memory } {
+        let tab = test_window(10)
+        let neighbor = test_window(20)
+        let next_tab = test_window(11)
+        let one = spaceman.WorkspaceId.one()
+        let left = NativeTabParitySuite.main_column(0, 500)
+        let right = NativeTabParitySuite.main_column(500, 500)
+        fake_update_state { mut s =>
+            s.frames.insert(tab, left)
+            s.frames.insert(neighbor, right)
+            s.focused = .Some(tab)
+            s.observation = .Some(test_observation_for_windows(
+                NATIVE_TAB_PARITY_TABS,
+                tab,
+                [(tab, left), (neighbor, right)],
+            ))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, tab)
+        test_bind(mut runtime, one, neighbor)
+        NativeTabParitySuite.dispatch(
+            mut runtime,
+            .Action { action: .Retile, outputs: test_single_output() },
+        )
+        let start = test_frame_of(tab)
+
+        // Resize the tab's tile to 400 wide, leaving its neighbor 600.
+        let preview_resize = NativeTabParitySuite.with_width(start, 380)
+        fake_update_state { mut s =>
+            s.mouse_down = true
+            s.frames.insert(tab, preview_resize)
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: .Resize { window: tab, frame: preview_resize }
+            phase: .Preview
+            outputs: test_single_output()
+        })
+        let commit_resize = NativeTabParitySuite.with_width(start, 400)
+        fake_update_state { mut s =>
+            s.mouse_down = false
+            s.frames.insert(tab, commit_resize)
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: .Resize { window: tab, frame: commit_resize }
+            phase: .Commit
+            outputs: test_single_output()
+        })
+        NativeTabParitySuite.assert_span(test_frame_of(neighbor), 400, 600)
+        let slot = runtime.workspaces.engine(one).slot_for_window(tab)
+
+        // Drag the tab over its neighbor and hold: the preview shows the swap.
+        let point: (i32, i32) = (700, 400)
+        let dragged = test_rect(550, commit_resize.y, commit_resize.width, commit_resize.height)
+        fake_update_state { mut s =>
+            s.mouse_down = true
+            s.frames.insert(tab, dragged)
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(tab, point)
+            phase: .Preview
+            outputs: test_single_output()
+        })
+        NativeTabParitySuite.assert_span(test_frame_of(neighbor), 0, 400)
+
+        // Still held, the app selects its next tab, which takes the dragged frame.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(tab)
+            s.frames.insert(next_tab, dragged)
+            s.focused = .Some(next_tab)
+            s.mouse_down = false
+        }
+        NativeTabParitySuite.dispatch(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(tab, point)
+            phase: .Commit
+            outputs: test_single_output()
+        })
+        let swapped_neighbor = test_frame_of(neighbor)
+        NativeTabParitySuite.assert_span(swapped_neighbor, 0, 400)
+        // The release's write went to the outgoing tab, now off screen with the group's other tabs.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(tab)
+            s.observation = .Some(test_observation_for_windows(
+                NATIVE_TAB_PARITY_TABS,
+                next_tab,
+                [(next_tab, dragged), (neighbor, swapped_neighbor)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.workspaces.engine(one).slot_for_window(next_tab) == slot
+        NativeTabParitySuite.assert_span(test_frame_of(neighbor), 0, 400)
+        NativeTabParitySuite.assert_span(test_frame_of(next_tab), 400, 600)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native_tab_second_group.rs (1)
+// ---------------------------------------------------------------------------
+
+test "native_tab_second_group: a tab switch in an apps second tab group keeps its slot in fullscreen layout" {
+    provide { Backend.Memory } {
+        let first = NativeTabParitySuite.app_window(1, 1, 10)
+        let second = NativeTabParitySuite.app_window(1, 1, 13)
+        let next = NativeTabParitySuite.app_window(1, 1, 14)
+        let other = NativeTabParitySuite.app_window(2, 1, 20)
+        let one = spaceman.WorkspaceId.one()
+        let deck = NativeTabParitySuite.studio_column(0, 2560)
+        fake_update_state { mut s =>
+            s.frames.insert(first, deck)
+            s.frames.insert(second, deck)
+            s.frames.insert(other, deck)
+            s.focused = .Some(second)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(second),
+                    [(first, deck), (second, deck)],
+                    first.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(other, deck)],
+                    other.app,
+                ),
+            ]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        test_bind(mut runtime, one, other)
+        runtime.workspaces.set_deck(one, .Monocle)
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        let first_slot = runtime.workspaces.engine(one).slot_for_window(first)
+        let second_slot = runtime.workspaces.engine(one).slot_for_window(second)
+        let other_slot = runtime.workspaces.engine(one).slot_for_window(other)
+        let deck_frame = test_frame_of(second)
+
+        // Previous Tab: the second group's tab is ordered out, the incoming one is listed at the
+        // same frame, and focus is on the first group for a moment.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(second)
+            s.server_frames.insert(second, deck_frame)
+            let _ = s.ordered_out.insert(second.window_id)
+            s.frames.insert(next, deck_frame)
+            s.focused = .Some(first)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(first),
+                    [(first, deck_frame), (next, deck_frame)],
+                    first.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(other, deck_frame)],
+                    other.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+        assert runtime.workspaces.workspace_of(second) == .Some(one)
+
+        Backend.TestControl.advance_ms(75)
+        fake_update_state { mut s =>
+            s.focused = .Some(next)
+            s.observation = .Some(NativeTabParitySuite.observe([
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_TABS,
+                    .Some(next),
+                    [(first, deck_frame), (next, deck_frame)],
+                    first.app,
+                ),
+                NativeTabParitySuite.app_observation(
+                    NATIVE_TAB_PARITY_OTHER,
+                    .None,
+                    [(other, deck_frame)],
+                    other.app,
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, NativeTabParitySuite.studio_display())
+
+        assert runtime.workspaces.engine(one).slot_for_window(first) == first_slot
+        assert runtime.workspaces.engine(one).slot_for_window(next) == second_slot
+        assert runtime.workspaces.engine(one).slot_for_window(other) == other_slot
+        assert runtime.workspaces.deck(one).is_monocle()
+    }
+}

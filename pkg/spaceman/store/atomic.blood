@@ -1,0 +1,215 @@
+/// Durable, atomic file replacement built on `std.sys.AtomicFile` (zero FFI, zero unsafe).
+///
+/// Uses `SyncMode.Ordered` on both the staging file and the parent directory (`fdatasync` on
+/// Linux, `F_BARRIERFSYNC` with `fsync` fallback on macOS). We publish through
+/// `AtomicFile.into_parts` instead of `AtomicFile.commit_durable` for two reasons:
+/// 1. In Blood `v0.0.22`, `commit_durable(..., .Ordered)` still flushes the parent directory via
+///    `Fs.sync_dir_os`, which calls `F_FULLFSYNC` on macOS and can stall workspace switches for
+///    seconds under unrelated disk load (tracked in `docs/blood-gaps.md`).
+/// 2. `KeepExisting` applies the existing target's exact `07777` mode bits via `set_file_mode`
+///    instead of letting the process `umask` strip them during `open`.
+namespace spaceman.store
+
+/// Permission policy for [`write_atomic_as`].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WriteMode {
+    /// Preserve an existing target's exact `07777` mode bits; default `0666` (umask-masked) when new.
+    KeepExisting
+    /// Create the replacement strictly owner-only (`0600`), even over a wider existing file.
+    OwnerOnly
+}
+
+priv const OWNER_ONLY_FILE_MODE: u32 = 0o600u32
+priv const OWNER_ONLY_DIR_MODE: u32 = 0o700u32
+priv const DEFAULT_FILE_MODE: u32 = 0o666u32
+priv const PERMISSION_BITS_MASK: u16 = 0o777u16
+priv const FULL_MODE_BITS_MASK: u16 = 0o7777u16
+
+/// Replaces `path` with `bytes` atomically, preserving existing permissions when present.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_as(path, bytes, .KeepExisting)?
+}
+
+/// Replaces `path` with `bytes` atomically as an owner-only (`0600`) file from creation.
+pub fn write_atomic_owner_only(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_as(path, bytes, .OwnerOnly)?
+}
+
+/// Replaces `path` with `bytes` atomically using `mode`, creating missing parent directories and
+/// tightening a newly created parent directory to `0700` when `mode` is `.OwnerOnly`.
+pub fn write_atomic_as(
+    path: str,
+    bytes: [u8],
+    mode: WriteMode,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_dir_or_dot(path)
+    let parent_created = (try stat_follow(parent)).is_err()
+    std.sys.Fs.make_dir_all(parent)?
+    if parent_created && mode is .OwnerOnly {
+        set_path_mode_quiet(parent, OWNER_ONLY_DIR_MODE)
+    }
+
+    let existing_mode: Option<u32> = match mode {
+        .OwnerOnly => .None
+        .KeepExisting => match try stat_follow(path) {
+            .Ok(meta) => .Some((meta.mode & FULL_MODE_BITS_MASK).to_u32())
+            .Err(_) => .None
+        }
+    }
+    let create_mode: u32 = match mode {
+        .OwnerOnly => OWNER_ONLY_FILE_MODE
+        .KeepExisting => existing_mode ?? DEFAULT_FILE_MODE
+    }
+
+    let staged = std.sys.AtomicFile.create(path, create_mode)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    publish_staged_ordered(move tmp, move fd, path, bytes, existing_mode)?
+    sync_dir_ordered(parent)?
+}
+
+priv fn publish_staged_ordered(
+    move tmp: std.path.OsPath,
+    move fd: std.os.Fd,
+    path: str,
+    bytes: [u8],
+    existing_mode: Option<u32>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer {
+        let _ = try std.sys.Fs.remove_os(tmp)
+    }
+    let stage_err: Option<std.sys.IoError> = try {
+        if existing_mode is .Some(bits) {
+            std.sys.set_file_mode(fd, bits)?
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if stage_err is .Some(error) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(error.kind, path)
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        error => fail std.sys.io(error.kind, path)
+    }
+    try {
+        std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(path))?
+    } catch {
+        error => fail std.sys.io(error.kind, path)
+    }
+}
+
+priv fn sync_dir_ordered(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    let sync_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if sync_err is .Some(error) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(error.kind, dir)
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        error => fail std.sys.io(error.kind, dir)
+    }
+}
+
+priv const LOCKED_APPEND_ATTEMPTS: u64 = 64
+
+/// Whether [`open_append_fd`] and [`open_locked_append`] create missing parent directories when
+/// `open` reports `NotFound`.
+@derive(Copy, Eq)
+priv enum MissingParent {
+    Fail
+    Create
+}
+
+/// Stage at which [`open_locked_append`] failed, so callers keep their exact error kinds and copy.
+priv enum LockedAppendError {
+    Open(std.sys.IoError)
+    Lock(std.sys.IoError)
+    Inspect(std.sys.IoError)
+    RotatedRepeatedly
+}
+
+priv fn open_append_fd(
+    path: str,
+    os_path: std.path.OsPath,
+    missing_parent: MissingParent,
+) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(os_path, .Append, OWNER_ONLY_FILE_MODE)?)
+    } catch {
+        error => .Err(error)
+    }
+    match move first {
+        .Ok(fd) => fd
+        .Err(error) => {
+            if missing_parent is .Fail || !(error.kind is .NotFound) {
+                fail error
+            }
+            let parent = parent_dir_or_dot(path)
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.open_mode_os(os_path, .Append, OWNER_ONLY_FILE_MODE)?
+        }
+    }
+}
+
+/// Opens `path` for append (creating it as `0600` without truncating), acquires an exclusive
+/// `flock` on the file itself (never the shared parent directory, avoiding deadlock with
+/// `ConfigLock`), and re-verifies the open descriptor's `FileId` against `path` so a concurrent
+/// rotation while waiting is retried on the new live inode.
+priv fn open_locked_append(
+    path: str,
+    missing_parent: MissingParent,
+) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { LockedAppendError } {
+    let os_path = std.path.OsPath.from_str(path)
+    for _ in 0..LOCKED_APPEND_ATTEMPTS {
+        let fd = try {
+            open_append_fd(path, os_path, missing_parent)?
+        } catch {
+            error => fail .Open(error)
+        }
+        let lock_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.lock(fd, .Exclusive)?
+            .None
+        } catch {
+            error => .Some(error)
+        }
+        if lock_err is .Some(error) {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Lock(error)
+        }
+        let fd_meta = match try std.sys.Fs.stat_fd(fd) {
+            .Ok(meta) => meta
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail .Inspect(error)
+            }
+        }
+        match try stat_follow(path) {
+            .Ok(path_meta) => {
+                if same_file_id(fd_meta, path_meta) {
+                    return (move fd, fd_meta)
+                }
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(error) if error.kind is .NotFound => {
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail .Inspect(error)
+            }
+        }
+    }
+    fail .RotatedRepeatedly
+}

@@ -1,0 +1,797 @@
+/// Guarding bound and floating windows omitted by Accessibility while still listed by WindowServer.
+namespace spaceman.runtime
+
+/// One prompt retry while AX and the window server settle, without raising the steady-state
+/// observation rate for a minimized or unresponsive app (milliseconds).
+priv const OMISSION_CLOSE_RECHECK_MS: u64 = 75
+/// How long an app's one tile, ordered out while another surface of its native tab group is listed
+/// at the tile's corner, waits for that tab before an empty AXWindows list may confirm a close:
+/// AppKit can order the outgoing tab out before the incoming one is on screen (#707, milliseconds).
+priv const OMISSION_TAB_SWITCH_SETTLE_MS: u64 = 300
+
+@derive(Copy, Eq, Show)
+priv enum OmissionProbe {
+    First
+    RetryAt { at: std.time.Instant }
+    Done
+}
+
+@derive(Copy, Eq, Show)
+priv struct Omission {
+    priv since: std.time.Instant
+    priv probe: OmissionProbe
+    /// An omitted float a Space slide left on a desktop that isn't shown (#768).
+    priv off_desktop: bool
+}
+
+priv fn omission_new(since: std.time.Instant) -> Omission {
+    Omission { since, probe: .First, off_desktop: false }
+}
+
+priv fn omission_is_off_desktop(omission: Omission) -> bool {
+    omission.off_desktop
+}
+
+priv fn omission_is_settling(omission: Omission, now: std.time.Instant) -> bool {
+    spaceman.duration_lt(
+        spaceman.elapsed_since(omission.since, now),
+        spaceman.duration_from_secs(OMISSION_SETTLE_SECS),
+    )
+}
+
+/// Next prompt recheck while an omitted window is still settling, bounded by the end of
+/// `OMISSION_SETTLE_SECS` so reflow happens as soon as macOS drops a closing window from the
+/// window server instead of waiting for the 1s fallback refresh.
+priv fn omission_next_recheck(omission: Omission, now: std.time.Instant) -> std.time.Instant {
+    spaceman.instant_min(
+        spaceman.instant_add(now, spaceman.duration_from_ms(OMISSION_CLOSE_RECHECK_MS)),
+        spaceman.instant_add(omission.since, spaceman.duration_from_secs(OMISSION_SETTLE_SECS)),
+    )
+}
+
+/// Lazily populates `onscreen` via `Backend.onscreen_window_frames()` and returns whether
+/// `window_id` is listed on screen, or `.None` when the window-server read failed.
+priv fn omission_cached_onscreen_contains(
+    mut onscreen: CachedServerFrames,
+    window_id: u32,
+) -> Option<bool> needs { Backend } {
+    if onscreen.frames.is_none() {
+        onscreen.frames = .Some(Backend.onscreen_window_frames())
+    }
+    match onscreen.frames {
+        .Some(.Some(frames)) => .Some(frames.contains(window_id))
+        _ => .None
+    }
+}
+
+priv fn Omission.awaits_incoming_tab(omission: Omission, now: std.time.Instant) -> bool {
+    spaceman.duration_lt(
+        spaceman.elapsed_since(omission.since, now),
+        spaceman.duration_from_ms(OMISSION_TAB_SWITCH_SETTLE_MS),
+    )
+}
+
+priv fn Omission.next_tab_recheck(omission: Omission, now: std.time.Instant) -> std.time.Instant {
+    spaceman.instant_min(
+        spaceman.instant_add(now, spaceman.duration_from_ms(OMISSION_CLOSE_RECHECK_MS)),
+        spaceman.instant_add(
+            omission.since,
+            spaceman.duration_from_ms(OMISSION_TAB_SWITCH_SETTLE_MS),
+        ),
+    )
+}
+
+priv fn Omission.should_probe(mut omission: Omission, now: std.time.Instant) -> bool {
+    match omission.probe {
+        .First => {
+            let at = spaceman.instant_add(now, spaceman.duration_from_ms(OMISSION_CLOSE_RECHECK_MS))
+            omission.probe = .RetryAt { at }
+            true
+        }
+        .RetryAt { at } if spaceman.instant_ge(now, at) => {
+            omission.probe = .Done
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether the window server lists another window of `window`'s app, held by no workspace and not
+/// parked, at the omitted tile's top-left corner: the other surface of its native tab group.
+/// AppKit keeps a group's tabs as separate windows at the group's origin, and a tab not shown
+/// since a resize can still have its old size. An older window the app keeps ordered out at that
+/// same corner also counts; it only delays that close by `OMISSION_TAB_SWITCH_SETTLE_MS`.
+priv fn Omission.has_sibling_tab_surface(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) -> bool needs { Backend } {
+    let .Some(frame) = server_frames.get_cloned(window.window_id) else {
+        return false
+    }
+    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let nearby: Vec<u32> = []
+    for (id, other) in server_frames.entries_cloned() {
+        if id != window.window_id && other.position_approximately_equals(frame, tolerance) {
+            nearby.push(id)
+        }
+    }
+    if nearby.is_empty() {
+        return false
+    }
+    let missing = std.BTreeSet.new<u32>()
+    for id in nearby {
+        if !window_owners.contains(id) {
+            let _ = missing.insert(id)
+        }
+    }
+    if !missing.is_empty() {
+        if Backend.window_owners(missing) is .Some(lookup) {
+            for id in missing.to_vec_cloned() {
+                if !lookup.unresolved.contains(id) {
+                    window_owners.insert(id, lookup.owners.get_cloned(id))
+                }
+            }
+        }
+    }
+    for window_id in nearby {
+        if window_owners.get_cloned(window_id) is .Some(.Some(app)) {
+            if app != window.app {
+                continue
+            }
+            let sibling = spaceman.PhysicalWindowId.new(app, window_id)
+            if runtime.workspaces.workspace_of_any(sibling).is_none()
+                && !park_table_contains(runtime.parked, sibling)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `window`, the one tile of its app on `workspace` missing from a snapshot that still
+/// lists the app, and ordered out, waits briefly for the next tab of its native tab group:
+/// mid-switch, Accessibility can list neither tab while the window server already shows the
+/// incoming one (#719), or focus can pass through the app's other tab group first (#749), and the
+/// tile would otherwise retire before that tab takes it.
+priv fn ordered_out_tab_awaits_successor(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    now: std.time.Instant,
+    mut close_recheck: Option<std.time.Instant>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) -> bool needs { Backend } {
+    if !server_frames.contains(window.window_id)
+        || park_table_contains(runtime.parked, window)
+        || space_slide_just_settled(mut runtime)
+    {
+        return false
+    }
+    if runtime.workspaces.workspace_of(window) != .Some(workspace) {
+        return false
+    }
+    let expired = match runtime.omitted_windows.get_cloned(window) {
+        .Some(omission) => !omission.awaits_incoming_tab(now)
+        .None => false
+    }
+    if expired
+        || Backend.confirms_set_aside(window)
+        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+    {
+        return false
+    }
+    let omission = match runtime.omitted_windows.get_cloned(window) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log(
+                "observation omitted $window: ordered out beside another tab of its group; keeping its slot",
+            )
+            let created = omission_new(now)
+            runtime.omitted_windows.insert(window, created)
+            created
+        }
+    }
+    let deadline = omission.next_tab_recheck(now)
+    close_recheck = spaceman.instant_optional_min(close_recheck, .Some(deadline))
+    true
+}
+
+priv fn Omission.ordered_out_window_is_settling(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    sibling_visible_without_drag: bool,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    now: std.time.Instant,
+    mut close_recheck: Option<std.time.Instant>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) -> bool needs { Backend } {
+    // A synthesized empty app snapshot retires every slot for that app on this workspace. Limit
+    // early confirmation to one bound tile, and leave native tab replacement to its settling
+    // policy.
+    let owned_count: u64 = 0
+    let first_bound: Option<spaceman.PhysicalWindowId> = .None
+    for slot in runtime.workspaces.engine(workspace).slots() {
+        if slot.belongs_to(window.app) {
+            if owned_count == 0 {
+                first_bound = slot.bound_window()
+            }
+            owned_count += 1
+            if owned_count > 1 {
+                break
+            }
+        }
+    }
+    let non_ghostty = match runtime_bundle_id(runtime, window.app) {
+        .Some(bundle) => bundle != "com.mitchellh.ghostty"
+        .None => false
+    }
+    let probe = sibling_visible_without_drag
+        && !park_table_contains(runtime.parked, window)
+        && owned_count == 1
+        && first_bound == .Some(window)
+        && non_ghostty
+    let omission = match runtime.omitted_windows.get_cloned(window) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log(
+                "observation omitted $window: window server lists it off screen; releasing its slot unless it returns",
+            )
+            let created = omission_new(now)
+            runtime.omitted_windows.insert(window, created)
+            created
+        }
+    }
+    if !omission_is_settling(omission, now) {
+        return false
+    }
+    // Cmd+H or Cmd+M is not a flaky snapshot; reflow now instead of after the settle.
+    if !park_table_contains(runtime.parked, window) && Backend.confirms_set_aside(window) {
+        note_set_aside_app(mut runtime, window.app)
+        let _ = runtime.released_set_aside_tiles.insert(window)
+        return false
+    }
+    // Between an AppKit tab leaving the screen and the next arriving, the app has no window on
+    // screen and can report an empty AXWindows list, which would confirm a close and give the
+    // incoming tab a new tile (#707).
+    let awaiting_tab = probe && omission.awaits_incoming_tab(now)
+    let tab_deadline = omission.next_tab_recheck(now)
+    if awaiting_tab
+        && Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+    {
+        close_recheck = spaceman.instant_optional_min(close_recheck, .Some(tab_deadline))
+        return true
+    }
+    let .Some(current) = runtime.omitted_windows.get_cloned(window) else {
+        return true
+    }
+    if probe && current.should_probe(now) {
+        runtime.omitted_windows.insert(window, current)
+        if Backend.confirms_no_windows(window.app) {
+            return false
+        }
+    }
+    if probe && current.probe is .RetryAt { at } {
+        close_recheck = spaceman.instant_optional_min(close_recheck, .Some(at))
+    }
+    true
+}
+
+/// An owned float that a Complete Accessibility snapshot omitted while the window server still
+/// shows it on screen keeps its workspace until the omission outlasts `OMISSION_SETTLE_SECS`, like
+/// a bound tile does (#179), and schedules a prompt recheck so a closing float retires once its
+/// animation leaves the screen instead of waiting for an unrelated event. A failed window-server
+/// read proves nothing closed, so it keeps the float too. `onscreen` caches the window-server read
+/// for the rest of the cycle.
+priv fn omitted_float_is_settling(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    mut onscreen: CachedServerFrames,
+    mut close_recheck: Option<std.time.Instant>,
+) -> bool needs { Backend } {
+    let .Some(on_screen) = omission_cached_onscreen_contains(mut onscreen, window.window_id) else {
+        return true
+    }
+    if !on_screen {
+        return false
+    }
+    let now = Backend.now()
+    let omission = match runtime.omitted_windows.get_cloned(window) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log(
+                "observation omitted floating $window: window server shows it on screen; keeping its workspace",
+            )
+            let created = omission_new(now)
+            runtime.omitted_windows.insert(window, created)
+            created
+        }
+    }
+    if !omission_is_settling(omission, now) {
+        return false
+    }
+    let deadline = omission_next_recheck(omission, now)
+    close_recheck = spaceman.instant_optional_min(close_recheck, .Some(deadline))
+    true
+}
+
+/// An owned float (or shown Scratchpad window) omitted from its app's Complete snapshot and
+/// ordered out while another surface of its native tab group sits at its corner waits briefly
+/// (`OMISSION_TAB_SWITCH_SETTLE_MS`) for the incoming tab to enter `AXWindows` (#765).
+priv fn omitted_float_awaits_incoming_tab(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut close_recheck: Option<std.time.Instant>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) -> bool needs { Backend } {
+    if !server_frames.contains(window.window_id)
+        || (park_table_contains(runtime.parked, window)
+            && park_table_summon_destination(runtime.parked, window).is_none())
+        || space_slide_just_settled(mut runtime)
+    {
+        return false
+    }
+    let now = Backend.now()
+    let expired = match runtime.omitted_windows.get_cloned(window) {
+        .Some(omission) => !omission.awaits_incoming_tab(now)
+        .None => false
+    }
+    if expired
+        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+    {
+        return false
+    }
+    let omission = match runtime.omitted_windows.get_cloned(window) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log(
+                "observation omitted floating $window: ordered out beside another tab of its group; keeping its float",
+            )
+            let created = omission_new(now)
+            runtime.omitted_windows.insert(window, created)
+            created
+        }
+    }
+    let deadline = omission.next_tab_recheck(now)
+    close_recheck = spaceman.instant_optional_min(close_recheck, .Some(deadline))
+    true
+}
+
+/// An owned float a Complete snapshot omits because a macOS Space slide left it on a desktop that
+/// isn't shown: the window server still lists it, off screen, and the slide settled moments ago.
+/// Its app is observed only because it has another window on the shown desktop (#768). The float
+/// keeps its workspace until it is observed again or the window server drops it (a real close); a
+/// float ordered out with no slide just settled is not kept. Known gap: a float closed within
+/// `SLIDE_ARRIVAL_WINDOW` (2 s) of a slide by an app that orders closed windows out instead of
+/// destroying them is kept too, until the window server drops it.
+priv fn omitted_float_is_on_another_desktop(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut onscreen: CachedServerFrames,
+) -> bool needs { Backend } {
+    if !server_frames.contains(window.window_id) {
+        return false
+    }
+    let .Some(on_screen) = omission_cached_onscreen_contains(mut onscreen, window.window_id) else {
+        return false
+    }
+    if on_screen {
+        // Back on screen: an omission from here on is a fresh one with its own settle (#179), not
+        // the one the slide began.
+        if runtime.omitted_windows.get_cloned(window) is .Some(omission) {
+            if omission.off_desktop {
+                let _ = runtime.omitted_windows.remove(window)
+            }
+        }
+        return false
+    }
+    if runtime.omitted_windows.get_cloned(window) is .Some(omission) {
+        if omission.off_desktop {
+            return true
+        }
+    }
+    if !space_slide_just_settled(mut runtime) {
+        return false
+    }
+    Backend.log(
+        "observation omitted floating $window: off screen after a Space slide; keeping its float on the desktop it left",
+    )
+    let now = Backend.now()
+    let omission = match runtime.omitted_windows.get_cloned(window) {
+        .Some(existing) => existing
+        .None => omission_new(now)
+    }
+    omission.off_desktop = true
+    runtime.omitted_windows.insert(window, omission)
+    true
+}
+
+/// A bound window the window server still shows on screen, but which the app's Accessibility
+/// snapshot omitted (including a visible window left with its center off-display after a display
+/// disconnect or shrink), has not gone anywhere: the snapshot is incomplete for that app.
+/// Downgrade the app to `Unavailable` so reconciliation keeps its slots instead of retiring one
+/// and re-adopting the window as new a cycle later. The omission is believed once it outlasts
+/// `OMISSION_SETTLE_SECS`.
+priv fn guard_omitted_windows(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    mut observation: spaceman.NativeObservation,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut close_recheck: Option<std.time.Instant>,
+) needs { Backend } {
+    let window_owners = std.BTreeMap.new<u32, Option<spaceman.AppInstanceId>>()
+    guard_omitted_windows_with_cache(
+        mut runtime,
+        workspace,
+        mut observation,
+        server_frames,
+        onscreen_frames,
+        mut close_recheck,
+        mut window_owners,
+    )
+}
+
+priv fn guard_omitted_windows_with_cache(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    mut observation: spaceman.NativeObservation,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut close_recheck: Option<std.time.Instant>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) needs { Backend } {
+    if observation.mouse_down {
+        return
+    }
+    let bound = runtime.workspaces.engine(workspace).bound_windows()
+    if bound.is_empty() && runtime.omitted_windows.is_empty() {
+        return
+    }
+    let observed = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for app_observation in observation.applications {
+        if app_observation is .Complete { windows, .. } {
+            for window in windows {
+                let _ = observed.insert(window.id)
+            }
+        }
+    }
+    for window in runtime.omitted_windows.keys_cloned() {
+        let keep = if park_table_contains(runtime.parked, window)
+            && !park_table_is_restoring(runtime.parked, window)
+        {
+            false
+        } else {
+            match runtime.workspaces.workspace_of(window) {
+                .Some(owner) => owner != workspace || !observed.contains(window)
+                // An omitted float's settle is tracked by affinity freezing.
+                .None => runtime.workspaces.floating_workspace_of(window).is_some()
+            }
+        }
+        if !keep {
+            let _ = runtime.omitted_windows.remove(window)
+        }
+    }
+    let now = Backend.now()
+    let .Some(onscreen) = onscreen_frames else {
+        // A failed window-server read proves nothing closed: fail open and protect omitted bound
+        // tiles still listed by the window server, bounded by `OMISSION_SETTLE_SECS` so a
+        // permanently failing snapshot does not loop every 75 ms forever.
+        let drained = std.mem.take(mut observation.applications)
+        let updated = std.Vec.with_capacity<spaceman.AppObservation>(drained.len())
+        for app_observation in move drained {
+            match move app_observation {
+                .Complete { app, focused, windows } => {
+                    let settling: u64 = 0
+                    for window in bound {
+                        if window.app != app.id || observed.contains(window) {
+                            continue
+                        }
+                        let listed = match server_frames {
+                            .Some(frames) => frames.contains(window.window_id)
+                            .None => true
+                        }
+                        if !listed {
+                            continue
+                        }
+                        let omission = match runtime.omitted_windows.get_cloned(window) {
+                            .Some(existing) => existing
+                            .None => {
+                                let created = omission_new(now)
+                                runtime.omitted_windows.insert(window, created)
+                                created
+                            }
+                        }
+                        if omission_is_settling(omission, now) {
+                            let deadline = omission_next_recheck(omission, now)
+                            close_recheck =
+                                spaceman.instant_optional_min(close_recheck, .Some(deadline))
+                            settling += 1
+                        }
+                    }
+                    if settling > 0 {
+                        updated.push(.Unavailable {
+                            app: app.id
+                            error: "on-screen window snapshot unavailable while $settling bound window(s) omitted"
+                        })
+                    } else {
+                        updated.push(.Complete {
+                            app: move app
+                            focused
+                            windows: move windows
+                        })
+                    }
+                }
+                other => updated.push(move other)
+            }
+        }
+        observation.applications = move updated
+        return
+    }
+    let drained = std.mem.take(mut observation.applications)
+    let updated = std.Vec.with_capacity<spaceman.AppObservation>(drained.len())
+    for app_observation in move drained {
+        match move app_observation {
+            .Complete { app, focused, windows } => {
+                // The app's focused window is a new one in the snapshot: reconciliation can already
+                // tell whether it replaces a tile, so it needs no hold.
+                let focus_on_new = match focused {
+                    .Some(focused_id) => {
+                        !bound.contains(focused_id)
+                            && (windows.any { window => window.id == focused_id })
+                    }
+                    .None => false
+                }
+                // Only one of the app's tiles may be missing: a native tab switch replaces one
+                // window. Its app may hold other tiles here, such as a second tab group (#749).
+                let missing_count: u64 = 0
+                let lone_missing: Option<spaceman.PhysicalWindowId> = .None
+                for window in bound {
+                    if window.app == app.id && !observed.contains(window) {
+                        if missing_count == 0 {
+                            lone_missing = .Some(window)
+                        } else {
+                            lone_missing = .None
+                        }
+                        missing_count += 1
+                        if missing_count > 1 {
+                            break
+                        }
+                    }
+                }
+                let awaiting_tab = if !focus_on_new {
+                    match server_frames {
+                        .Some(server) => match lone_missing {
+                            .Some(missing_window) => {
+                                !onscreen.contains(missing_window.window_id)
+                                    && ordered_out_tab_awaits_successor(
+                                        mut runtime,
+                                        workspace,
+                                        missing_window,
+                                        server,
+                                        now,
+                                        mut close_recheck,
+                                        mut window_owners,
+                                    )
+                            }
+                            .None => false
+                        }
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                if awaiting_tab {
+                    updated.push(.Unavailable {
+                        app: app.id
+                        error: "native tab switch settling"
+                    })
+                    continue
+                }
+                let settled_on_screen: Vec<spaceman.PhysicalWindowId> = []
+                let settling: u64 = 0
+                for window in bound {
+                    if window.app != app.id
+                        || observed.contains(window)
+                        || !onscreen.contains(window.window_id)
+                    {
+                        continue
+                    }
+                    let omission = match runtime.omitted_windows.get_cloned(window) {
+                        .Some(existing) => existing
+                        .None => {
+                            Backend.log(
+                                "observation omitted $window: window server shows it on screen; keeping its slot",
+                            )
+                            let created = omission_new(now)
+                            runtime.omitted_windows.insert(window, created)
+                            created
+                        }
+                    }
+                    if omission_is_settling(omission, now) {
+                        let deadline = omission_next_recheck(omission, now)
+                        close_recheck =
+                            spaceman.instant_optional_min(close_recheck, .Some(deadline))
+                        settling += 1
+                    } else {
+                        settled_on_screen.push(window)
+                    }
+                }
+                if settling == 0 {
+                    for window in settled_on_screen {
+                        note_settled_omission(
+                            mut runtime,
+                            window,
+                            SettledOmissionFlags { manual_float: false, pinned: false },
+                        )
+                    }
+                    updated.push(.Complete {
+                        app: move app
+                        focused
+                        windows: move windows
+                    })
+                } else {
+                    updated.push(.Unavailable {
+                        app: app.id
+                        error: "accessibility snapshot omitted $settling on-screen bound window(s)"
+                    })
+                }
+            }
+            other => updated.push(move other)
+        }
+    }
+    observation.applications = move updated
+}
+
+/// Apps the snapshot omitted entirely keep their slots while the window server still lists one of
+/// their bound windows. The window server also lists windows that are ordered out (a closed window
+/// its app keeps alive, a minimized window), and keeping those slots leaves an empty tile. So while
+/// another window of this workspace, or one it is about to adopt, is observed on screen, meaning
+/// the display is not showing another Space, an ordered-out window keeps its app's slots only until
+/// the omission outlasts `OMISSION_SETTLE_SECS`. A fresh empty AXWindows list can confirm a
+/// last-window close earlier. Unresolved replacement candidates keep the plain window-server rule.
+///
+/// Right after a macOS Space slide, though, an ordered-out window is on the desktop the slide left.
+/// When the snapshot is clean and windows of this display arrived on screen with the slide, keeping
+/// its slot would tile both desktops' windows together, each at half width, until the omission
+/// settled (#431); it is released at once instead.
+priv fn apps_with_window_server_evidence(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    observation: spaceman.NativeObservation,
+    observed: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut close_recheck: Option<std.time.Instant>,
+    mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
+) -> std.BTreeSet<spaceman.AppInstanceId> needs { Backend } {
+    let apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let .Some(server) = server_frames else {
+        return apps
+    }
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app in observation.applications {
+        let _ = present.insert(app.app_id())
+    }
+    let observed_keys = observed.keys_cloned()
+    let left_by_slide = match onscreen_frames {
+        .Some(onscreen) => {
+            let all_complete = observation.applications.all { app => app is .Complete }
+            let any_on_screen = observed_keys.any { window => onscreen.contains(window.window_id) }
+            all_complete
+                && any_on_screen
+                && (space_slide_just_settled(mut runtime)
+                    || has_active_space_return(runtime, workspace, .None))
+        }
+        .None => false
+    }
+    // A window this cycle is about to adopt counts too: after a desktop swipe the arriving
+    // desktop's window is often not a tile yet, and keeping the outgoing desktop's slot would tile
+    // the two together until the next cycle (#431).
+    let observed_tiles: Vec<spaceman.PhysicalWindowId> = []
+    for window in observed_keys {
+        let belongs_here = match runtime.workspaces.workspace_of(window) {
+            .Some(owner) => owner == workspace
+            .None => true
+        }
+        if belongs_here {
+            observed_tiles.push(window)
+        }
+    }
+    let has_observed_tiles = !observed_tiles.is_empty()
+    // The newer CG snapshot must still show a sibling. A Space switch between the AX and CG reads
+    // can order out the entire workspace.
+    let sibling_on_screen = if has_observed_tiles {
+        match onscreen_frames {
+            .Some(frames) => observed_tiles.any { tile => frames.contains(tile.window_id) }
+            .None => false
+        }
+    } else {
+        false
+    }
+    let windows: Vec<(spaceman.PhysicalWindowId, bool)> = []
+    for slot in runtime.workspaces.engine(workspace).slots() {
+        match slot.binding {
+            .Bound(window) => {
+                if !present.contains(window.app) && server.contains(window.window_id) {
+                    windows.push((window, true))
+                }
+            }
+            .Unresolved { previous, candidates, .. } => {
+                if !present.contains(previous.app) && server.contains(previous.window_id) {
+                    windows.push((previous, true))
+                }
+                for candidate in candidates {
+                    if !present.contains(candidate.app) && server.contains(candidate.window_id) {
+                        windows.push((candidate, false))
+                    }
+                }
+            }
+        }
+    }
+    let now = Backend.now()
+    for (window, settles) in windows {
+        let window_on_screen: Option<bool> = match onscreen_frames {
+            .Some(onscreen) => .Some(onscreen.contains(window.window_id))
+            .None => .None
+        }
+        if settles
+            && !park_table_contains(runtime.parked, window)
+            && left_by_slide
+            && window_on_screen == .Some(false)
+        {
+            Backend.log("space slide: releasing $window, left on the desktop the slide left")
+            let _ = runtime.omitted_windows.remove(window)
+            continue
+        }
+        let settle_on_screen: Option<bool> = if settles && has_observed_tiles {
+            window_on_screen
+        } else {
+            .None
+        }
+        let .Some(is_on_screen) = settle_on_screen else {
+            // Cmd+M or Cmd+H sets a window aside even when nothing else on the display is observed,
+            // as when it was the workspace's only window; keeping its slot would bring it back on
+            // the next switch to this workspace (#496).
+            if settles
+                && !park_table_contains(runtime.parked, window)
+                && Backend.confirms_set_aside(window)
+            {
+                note_set_aside_app(mut runtime, window.app)
+                let _ = runtime.released_set_aside_tiles.insert(window)
+                Backend.log("observation omitted $window: minimized or hidden; releasing its slot")
+                let _ = runtime.omitted_windows.remove(window)
+                continue
+            }
+            // Off-screen time spent on another Space must not count toward the settle once the
+            // display shows this workspace.
+            let _ = runtime.omitted_windows.remove(window)
+            let _ = apps.insert(window.app)
+            continue
+        }
+        if is_on_screen {
+            let _ = runtime.omitted_windows.remove(window)
+            let _ = apps.insert(window.app)
+            continue
+        }
+        if Omission.ordered_out_window_is_settling(
+            mut runtime,
+            workspace,
+            window,
+            sibling_on_screen && !observation.mouse_down,
+            server,
+            now,
+            mut close_recheck,
+            mut window_owners,
+        ) {
+            let _ = apps.insert(window.app)
+        }
+    }
+    apps
+}

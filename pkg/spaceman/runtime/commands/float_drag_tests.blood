@@ -1,0 +1,2811 @@
+/// Ported frozen-oracle float, utility-float, gesture, move-handoff, drag-path, drag-row, and
+/// cross-display drag tests from `src/app/tests/float.rs` (19), `gestures.rs` (8),
+/// `move_handoff.rs` (8), `float_regressions.rs` (4 of 18), `utility_floats.rs` (5 of 20),
+/// `drag_path.rs` (3 of 18), `drag_rows.rs` (3 of 13), `cross_display_drag.rs` (2 of 10), and all
+/// 6 assigned `reported/` files (11).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct FloatDragSuite {
+}
+
+@derive(Copy, Eq)
+priv enum FloatDragSuite.RuleTiming {
+    FromLaunch
+    Late
+}
+
+@derive(Copy, Eq)
+priv enum FloatDragSuite.PressTiming {
+    BeforeToggle
+    AfterToggle
+}
+
+priv const FLOAT_DRAG_STICKIES: str = "com.apple.Stickies"
+priv const FLOAT_DRAG_SAFARI: str = "com.apple.Safari"
+priv const FLOAT_DRAG_ROUTE_RULE: str = "[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\n"
+priv const FLOAT_DRAG_TITLE_FLOAT_RULE: str = "[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Primary'\naction = 'float'\n"
+
+priv fn FloatDragSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn FloatDragSuite.focused_window() -> Option<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.focused }
+}
+
+priv fn FloatDragSuite.frontmost_app() -> Option<spaceman.AppInstanceId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.frontmost }
+}
+
+priv fn FloatDragSuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn FloatDragSuite.switch(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)
+}
+
+priv fn FloatDragSuite.switch_ok(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    FloatDragSuite.require_ok(FloatDragSuite.switch(mut runtime, workspace, move outputs))
+}
+
+priv fn FloatDragSuite.drop_ok(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+    phase: GesturePhase,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    FloatDragSuite.require_ok(try drop_window_tracked(
+        mut runtime,
+        window,
+        point,
+        .None,
+        .None,
+        phase,
+        move outputs,
+    ))
+}
+
+priv fn FloatDragSuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => FloatDragSuite.require_ok(move result)
+        _ => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn FloatDragSuite.act(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    FloatDragSuite.require_ok(test_run_action(mut runtime, move action, test_outputs()))
+}
+
+priv fn FloatDragSuite.applied_to(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Apply { window, .. } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn FloatDragSuite.focused_calls(calls: [BackendCall]) -> Vec<spaceman.PhysicalWindowId> {
+    let result: Vec<spaceman.PhysicalWindowId> = []
+    for call in calls {
+        if call is .Focus { window } {
+            result.push(window)
+        }
+    }
+    result
+}
+
+priv fn FloatDragSuite.touched_focus_or_raise(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Focus { window } | .Raise { window } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn FloatDragSuite.last_positioned_to(
+    expected: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    let found: Option<spaceman.Rect> = .None
+    for call in calls {
+        if call is .SetPosition { window, target } && window == expected {
+            found = .Some(target)
+        }
+    }
+    match found {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+    }
+}
+
+priv fn FloatDragSuite.two_tiled_windows() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frontmost(.Some(w10.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        w10,
+        [(w10, test_frame(50)), (w20, test_frame(500))],
+    )))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+priv fn FloatDragSuite.one_tiled_window(
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tiled = test_window(10)
+    Backend.TestControl.set_frame(tiled, test_frame(50))
+    Backend.TestControl.set_focused(.Some(tiled))
+    Backend.TestControl.set_frontmost(.Some(tiled.app))
+    Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(50))))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+    let _ = test_cycle_ok(mut runtime, outputs.clone())
+    assert test_frame_of(tiled) == outputs.main().frame
+    runtime
+}
+
+priv fn FloatDragSuite.debug_parked_frame(
+    debug: DebugSnapshot,
+    floating: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> {
+    for entry in debug.floating {
+        if entry.window == floating {
+            return entry.parked_original_frame
+        }
+    }
+    assert false
+    .None
+}
+
+priv fn FloatDragSuite.tile_and_focused_dialog() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tile = test_window(10)
+    let dialog = test_window(20)
+    let obs = spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: dialog.app
+                    bundle_id: "com.example.Test"
+                }
+                focused: .Some(dialog)
+                windows: [
+                    test_observed(tile, test_frame(50)),
+                    spaceman.ObservedWindow {
+                        id: dialog
+                        frame: test_frame(500)
+                        resizable: false
+                        title: .None
+                        document: .None
+                    },
+                ]
+            },
+        ]
+    }
+    Backend.TestControl.set_frame(tile, test_frame(50))
+    Backend.TestControl.set_frame(dialog, test_frame(500))
+    Backend.TestControl.set_focused(.Some(dialog))
+    Backend.TestControl.set_frontmost(.Some(dialog.app))
+    Backend.TestControl.set_observation(.Some(move obs))
+    let runtime = test_runtime()
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(tile) == .Some(spaceman.WorkspaceId.one())
+    assert runtime.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
+    runtime
+}
+
+priv fn FloatDragSuite.float_focused_beside_visible_workspace() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let main = test_window(10)
+    let tile = test_window(20)
+    let floating = test_window(30)
+    let one = spaceman.WorkspaceId.one()
+    let six = spaceman.WorkspaceId.six()
+    Backend.TestControl.set_focused(.Some(main))
+    Backend.TestControl.set_frame(main, test_frame(50))
+    Backend.TestControl.set_frame(tile, test_frame(1050))
+    Backend.TestControl.set_frame(floating, test_frame(1100))
+    let runtime = test_runtime()
+    test_bind(mut runtime, one, main)
+    test_bind(mut runtime, six, tile)
+    runtime.workspaces.own_floating(floating, six)
+
+    let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+    let _ = FloatDragSuite.switch_ok(mut runtime, six, test_outputs())
+    assert FloatDragSuite.focused_window() == .Some(tile)
+    runtime.workspaces.remember_focus(six, tile)
+    assert runtime.workspaces.preferred_focus(six) == .Some(tile)
+    assert runtime.workspaces.preferred_float_focus(six) == .None
+    Backend.TestControl.set_focused(.Some(floating))
+    (move runtime, main, floating)
+}
+
+priv fn FloatDragSuite.assert_both_workspaces_stayed(runtime: WorkspaceRuntime) {
+    assert runtime.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.six())
+    assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+}
+
+priv fn FloatDragSuite.app_window(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), id)
+}
+
+priv fn FloatDragSuite.observe_distinct_apps(
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (win, rect) in windows {
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: win.app
+                bundle_id: "com.example.App${win.app.pid}"
+            }
+            focused: .Some(win)
+            windows: [test_observed(win, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn FloatDragSuite.seed_two_windows_titled_notes(
+    focused_id: u32,
+) needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let focused = test_window(focused_id)
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: focused.app
+                    bundle_id: "com.example.Test"
+                }
+                focused: .Some(focused)
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: w10
+                        frame: test_frame(50)
+                        resizable: true
+                        title: .Some("Notes")
+                        document: .None
+                    },
+                    test_observed(w20, test_frame(500)),
+                ]
+            },
+        ]
+    }))
+}
+
+priv fn FloatDragSuite.notes_float_rule() -> spaceman.config.Config {
+    test_parse_config("version = 1\n[[rules]]\ntitle = 'Notes'\naction = 'float'")
+}
+
+priv fn FloatDragSuite.restart_keeping_backend(
+    runtime: WorkspaceRuntime,
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime {
+    let state = runtime.workspaces.state()
+    let parked = park_table_recovery_frames(runtime.parked)
+    WorkspaceRuntime.new(.Both, move parked, move config, .Some(move state))
+}
+
+priv fn FloatDragSuite.sticky(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app_launch(5, 5), id)
+}
+
+priv fn FloatDragSuite.note_rect(x: i32) -> spaceman.Rect {
+    test_rect(x, 100, 220, 180)
+}
+
+priv fn FloatDragSuite.seed_stickies(
+    notes: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    for (win, rect) in notes {
+        Backend.TestControl.set_frame(win, rect)
+    }
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        FLOAT_DRAG_STICKIES,
+        notes[0].0,
+        notes,
+    )))
+}
+
+priv fn FloatDragSuite.drag_path_displays() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main"
+            name: "main"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "left"
+            frame: test_rect(-1440, -583, 1440, 2530)
+            is_main: false
+        },
+    ])
+}
+
+priv fn FloatDragSuite.drag_path_stacked() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(50))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, w10)
+    test_bind(mut runtime, one, w20)
+    let moved = runtime.workspaces.with_engine(one) { engine =>
+        engine.move_window_relative(w20, w10, .Down)
+    }
+    assert moved
+    let _ = layout_workspace(mut runtime, one, FloatDragSuite.drag_path_displays().main().frame)
+    runtime
+}
+
+priv fn FloatDragSuite.drag_path_send(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    let displays = FloatDragSuite.drag_path_displays()
+    for point in previews {
+        let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(test_window(id), point)
+            phase: .Preview
+            outputs: displays.clone()
+        })
+    }
+    let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+        gesture: FinalGesture.drop(test_window(id), end)
+        phase: .Commit
+        outputs: move displays
+    })
+}
+
+priv fn FloatDragSuite.layout_on(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Vec<(u32, spaceman.Rect)> {
+    let settings = layout_settings(runtime, outputs.main().frame)
+    let placements = runtime.workspaces.engine(spaceman.WorkspaceId.one()).placements(settings)
+    let result: Vec<(u32, spaceman.Rect)> = []
+    for placement in placements {
+        match placement.window {
+            .Some(win) => result.push((win.window_id, placement.frame))
+            .None => assert false
+        }
+    }
+    result
+}
+
+priv fn FloatDragSuite.drag_rows_displays() -> DisplayOutputs {
+    FloatDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main"
+                name: "main"
+                frame: test_rect(0, 25, 1440, 2535)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "above"
+                name: "above"
+                frame: test_rect(-560, -1440, 2560, 1440)
+                is_main: false
+            },
+        ],
+        [
+            test_rect(0, 0, 1440, 2560),
+            test_rect(-560, -1440, 2560, 1440),
+        ],
+    )
+}
+
+priv fn FloatDragSuite.drag_rows_columns() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(50))
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, w10)
+    test_bind(mut runtime, one, w20)
+    let moved = runtime.workspaces.with_engine(one) { engine =>
+        engine.move_window_relative(w20, w10, .Right)
+    }
+    assert moved
+    let _ = layout_workspace(mut runtime, one, FloatDragSuite.drag_rows_displays().main().frame)
+    runtime
+}
+
+priv fn FloatDragSuite.drag_rows_send(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32),
+) needs { Backend } {
+    let outputs = FloatDragSuite.drag_rows_displays()
+    let bounds = PointerBounds.point(start)
+    for point in previews {
+        bounds.extend(point)
+        let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+            gesture: .Drop {
+                window: test_window(id)
+                point
+                bounds: .Some(bounds)
+                pressed_at: .None
+            }
+            phase: .Preview
+            outputs: outputs.clone()
+        })
+    }
+    bounds.extend(end)
+    let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+        gesture: .Drop {
+            window: test_window(id)
+            point: end
+            bounds: .Some(bounds)
+            pressed_at: .None
+        }
+        phase: .Commit
+        outputs: move outputs
+    })
+}
+
+priv fn FloatDragSuite.two_desk_outputs() -> DisplayOutputs {
+    FloatDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main-id"
+                name: "main-id"
+                frame: test_rect(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "secondary-id"
+                frame: test_rect(2560, 30, 2560, 1410)
+                is_main: false
+            },
+        ],
+        [
+            test_rect(0, 0, 2560, 1440),
+            test_rect(2560, 0, 2560, 1440),
+        ],
+    )
+}
+
+priv fn FloatDragSuite.setup_desk_runtime(
+    config_toml: str,
+    windows: [(u32, spaceman.WorkspaceId, spaceman.Rect)],
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let focused = test_window(windows[0].0)
+    for (id, _, rect) in windows {
+        Backend.TestControl.set_frame(test_window(id), rect)
+    }
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    let runtime = test_runtime_with_config(test_parse_config(config_toml))
+    for (id, workspace, _) in windows {
+        test_bind(mut runtime, workspace, test_window(id))
+    }
+    for resolved in visible_workspaces(runtime, outputs) {
+        let _ = layout_workspace(mut runtime, resolved.workspace, resolved.output)
+    }
+    runtime
+}
+
+priv fn FloatDragSuite.send_drop(
+    mut runtime: WorkspaceRuntime,
+    id: u32,
+    point: (i32, i32),
+    bounds: Option<PointerBounds>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    FloatDragSuite.run_command(mut runtime, .Gesture {
+        gesture: .Drop {
+            window: test_window(id)
+            point
+            bounds
+            pressed_at: .None
+        }
+        phase
+        outputs: outputs.clone()
+    })
+}
+
+priv fn FloatDragSuite.trio_outputs() -> DisplayOutputs {
+    FloatDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "center"
+                name: "center"
+                frame: test_rect(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "left"
+                name: "left"
+                frame: test_rect(-1440, -583, 1440, 2530)
+                is_main: false
+            },
+            DisplayOutput {
+                id: "right"
+                name: "right"
+                frame: test_rect(2560, -539, 1440, 2530)
+                is_main: false
+            },
+        ],
+        [
+            test_rect(0, 0, 2560, 1440),
+            test_rect(-1440, -613, 1440, 2560),
+            test_rect(2560, -569, 1440, 2560),
+        ],
+    )
+}
+
+priv fn FloatDragSuite.staggered_outputs() -> DisplayOutputs {
+    FloatDragSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "left-id"
+                name: "Left"
+                frame: test_rect(-1440, -583, 1440, 2530)
+                is_main: false
+            },
+            DisplayOutput {
+                id: "right-id"
+                name: "Right"
+                frame: test_rect(2560, -539, 1440, 2530)
+                is_main: false
+            },
+        ],
+        [
+            test_rect(0, 0, 2560, 1440),
+            test_rect(-1440, -613, 1440, 2560),
+            test_rect(2560, -569, 1440, 2560),
+        ],
+    )
+}
+
+priv fn FloatDragSuite.second_window_after_manual_float(
+    config_source: str,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let first = test_window(10)
+    let second = test_window(11)
+    let six = spaceman.WorkspaceId.six()
+    Backend.TestControl.set_frame(first, test_frame(50))
+    Backend.TestControl.set_focused(.Some(first))
+    Backend.TestControl.set_observation(.Some(test_observation(first, test_frame(50))))
+    let runtime = test_runtime_with_config(test_parse_config(config_source))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(first) == .Some(six)
+
+    forget_window(mut runtime, six, first)
+    runtime.workspaces.float(first, six, .Manual)
+    let floated = test_frame_of(first)
+    Backend.TestControl.set_frame(second, test_frame(100))
+    Backend.TestControl.set_focused(.Some(second))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        second,
+        [(first, floated), (second, test_frame(100))],
+    )))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+
+    assert runtime.workspaces.floating_workspace_of(first) == .Some(six)
+    runtime.workspaces.workspace_of(second)
+}
+
+priv fn FloatDragSuite.titled_observation(
+    focused: spaceman.PhysicalWindowId,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect, str)],
+) -> spaceman.NativeObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (win, rect, title) in windows {
+        observed.push(spaceman.ObservedWindow {
+            id: win
+            frame: rect
+            resizable: true
+            title: .Some(title.clone())
+            document: .None
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: focused.app
+                    bundle_id: "com.example.Test"
+                }
+                focused: .Some(focused)
+                windows: move observed
+            },
+        ]
+    }
+}
+
+priv fn FloatDragSuite.second_window_after_rule_float(
+    timing: FloatDragSuite.RuleTiming,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let first = test_window(10)
+    let second = test_window(11)
+    let initial = match timing {
+        .Late => "version = 1\n${FLOAT_DRAG_ROUTE_RULE}"
+        .FromLaunch => "version = 1\n${FLOAT_DRAG_TITLE_FLOAT_RULE}${FLOAT_DRAG_ROUTE_RULE}"
+    }
+    Backend.TestControl.set_frame(first, test_frame(50))
+    Backend.TestControl.set_focused(.Some(first))
+    Backend.TestControl.set_observation(.Some(FloatDragSuite.titled_observation(
+        first,
+        [(first, test_frame(50), "Primary")],
+    )))
+    let runtime = test_runtime_with_config(test_parse_config(initial))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    if timing == .Late {
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.six())
+        let routed = test_frame_of(first)
+        Backend.TestControl.set_observation(.Some(FloatDragSuite.titled_observation(
+            first,
+            [(first, routed, "Primary")],
+        )))
+        runtime.replace_config(test_parse_config(
+            "version = 1\n${FLOAT_DRAG_TITLE_FLOAT_RULE}${FLOAT_DRAG_ROUTE_RULE}",
+        ))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+    }
+    assert runtime.workspaces.floating_workspace_of(first).is_some()
+
+    let floated = test_frame_of(first)
+    Backend.TestControl.set_frame(second, test_frame(100))
+    Backend.TestControl.set_focused(.Some(second))
+    Backend.TestControl.set_observation(.Some(FloatDragSuite.titled_observation(
+        second,
+        [(first, floated, "Primary"), (second, test_frame(100), "Secondary")],
+    )))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    runtime.workspaces.workspace_of(second)
+}
+
+priv fn FloatDragSuite.open_routed_float(
+    rect: spaceman.Rect,
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let created = test_window(10)
+    let obs = spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: created.app
+                    bundle_id: "com.example.Test"
+                }
+                focused: .Some(created)
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: created
+                        frame: rect
+                        resizable: false
+                        title: .None
+                        document: .None
+                    },
+                ]
+            },
+        ]
+    }
+    Backend.TestControl.set_frame(created, rect)
+    Backend.TestControl.set_observation(.Some(move obs))
+    let config = test_parse_config(
+        "version = 1\n[[workspaces]]\nworkspace = 5\nmonitor = 'left-id'\n[[workspaces]]\nworkspace = 6\nmonitor = 'left-id'\n[[workspaces]]\nworkspace = 8\nmonitor = 'right-id'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6",
+    )
+    let runtime = test_runtime_with_config(move config)
+    let _ = test_cycle_ok(mut runtime, FloatDragSuite.staggered_outputs())
+    (move runtime, created)
+}
+
+priv fn FloatDragSuite.early_toggle_drag(
+    timing: FloatDragSuite.PressTiming,
+) -> (spaceman.WorkspaceId, Vec<spaceman.Rect>, Vec<spaceman.Rect>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let main = spaceman.WorkspaceId.one()
+    let right = test_ws(9)
+    let a1 = test_window(10)
+    let a2 = test_window(11)
+    let c1 = test_window(90)
+    let tiles: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a1, test_rect(0, 30, 1280, 1410)),
+        (a2, test_rect(1280, 30, 1280, 1410)),
+        (c1, test_rect(2560, -539, 1440, 2530)),
+    ]
+    for (win, rect) in tiles {
+        Backend.TestControl.set_frame(win, rect)
+    }
+    Backend.TestControl.set_focused(.Some(a1))
+    Backend.TestControl.set_frontmost(.Some(a1.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        a1,
+        tiles.view_of(),
+    )))
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, main, a1)
+    test_bind(mut runtime, main, a2)
+    test_bind(mut runtime, right, c1)
+    let trio = FloatDragSuite.trio_outputs()
+    assert FloatDragSuite.run_command(mut runtime, .Action {
+        action: .Retile
+        outputs: trio.clone()
+    }).failed == 0
+    let split: Vec<spaceman.Rect> = [
+        test_frame_of(a1),
+        test_frame_of(a2),
+        test_frame_of(c1),
+    ]
+    assert FloatDragSuite.run_command(mut runtime, .Action {
+        action: .ToggleFullscreenLayout
+        outputs: trio.clone()
+    }).failed == 0
+    assert runtime.workspaces.deck(main).is_monocle()
+    let start = test_frame_of(a1)
+
+    let from: (i32, i32) = (1280, 43)
+    let tracker = gesture_tracker_default()
+    if timing == .BeforeToggle {
+        gesture_tracker_begin_pressed(mut tracker, [(a1, start)], .Some(from), .Some(Backend.now()))
+        Backend.TestControl.set_mouse_down(.On)
+        Backend.TestControl.advance_ms(50)
+    }
+    assert FloatDragSuite.run_command(mut runtime, .Action {
+        action: .ToggleFullscreenLayout
+        outputs: trio.clone()
+    }).failed == 0
+    assert !runtime.workspaces.deck(main).is_monocle()
+    Backend.TestControl.advance_ms(10)
+    if timing == .AfterToggle {
+        gesture_tracker_begin_pressed(mut tracker, [(a1, start)], .Some(from), .Some(Backend.now()))
+        Backend.TestControl.set_mouse_down(.On)
+        Backend.TestControl.advance_ms(50)
+    }
+
+    let drag_steps: Vec<(i32, i32)> = [(2100, 410), (2920, 460)]
+    for to in drag_steps {
+        let moved = test_rect(
+            start.x + to.0 - from.0,
+            start.y + to.1 - from.1,
+            start.width,
+            start.height,
+        )
+        Backend.TestControl.set_frame(a1, moved)
+        Backend.TestControl.set_pointer(.Some(to))
+        if gesture_tracker_preview(mut tracker, { _ => .Some(moved) }, .Some(to)) is .Some(preview) {
+            assert FloatDragSuite.run_command(mut runtime, .Gesture {
+                gesture: preview
+                phase: .Preview
+                outputs: trio.clone()
+            }).failed == 0
+        }
+    }
+    let end: (i32, i32) = (2920, 460)
+    let end_frame = test_rect(
+        start.x + end.0 - from.0,
+        start.y + end.1 - from.1,
+        start.width,
+        start.height,
+    )
+    Backend.TestControl.set_mouse_down(.Off)
+    let .Some(release) = gesture_tracker_finish(mut tracker, { _ => .Some(end_frame) }, .Some(end)) else {
+        assert false
+        return (main, move split, [])
+    }
+    assert FloatDragSuite.run_command(mut runtime, .Gesture {
+        gesture: release
+        phase: .Commit
+        outputs: trio.clone()
+    }).failed == 0
+    for _ in 0..3 {
+        assert FloatDragSuite.run_command(mut runtime, .Action {
+            action: .Retile
+            outputs: trio.clone()
+        }).failed == 0
+    }
+    let after: Vec<spaceman.Rect> = [
+        test_frame_of(a1),
+        test_frame_of(a2),
+        test_frame_of(c1),
+    ]
+    let owner = match runtime.workspaces.workspace_of(a1) {
+        .Some(workspace) => workspace
+        .None => {
+            assert false
+            main
+        }
+    }
+    (owner, move split, move after)
+}
+
+priv fn FloatDragSuite.setup_fullscreen_frame_move(
+    layout: str,
+    tiles: [(u32, spaceman.WorkspaceId, spaceman.Rect)],
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let moved = test_window(10)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for (id, _, rect) in tiles {
+        let win = test_window(id)
+        Backend.TestControl.set_frame(win, rect)
+        windows.push((win, rect))
+    }
+    Backend.TestControl.set_focused(.Some(moved))
+    Backend.TestControl.set_frontmost(.Some(moved.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        moved,
+        windows.view_of(),
+    )))
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = 'display'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n",
+    )
+    let runtime = test_runtime_with_config(move config)
+    for (id, workspace, _) in tiles {
+        test_bind(mut runtime, workspace, test_window(id))
+    }
+    runtime
+}
+
+priv fn FloatDragSuite.drag_window_ten(
+    mut runtime: WorkspaceRuntime,
+    from: (i32, i32),
+    to: (i32, i32),
+) needs { Backend, Backend.TestControl } {
+    let moved = test_window(10)
+    let start = test_frame_of(moved)
+    let final_frame = test_rect(
+        start.x + to.0 - from.0,
+        start.y + to.1 - from.1,
+        start.width,
+        start.height,
+    )
+    let tracker = gesture_tracker_default()
+    gesture_tracker_begin_at(mut tracker, [(moved, start)], .Some(from))
+    Backend.TestControl.set_frame(moved, final_frame)
+    Backend.TestControl.set_pointer(.Some(to))
+    let .Some(final_gesture) = gesture_tracker_finish(
+        mut tracker,
+        { _ => .Some(final_frame) },
+        .Some(to),
+    ) else {
+        assert false
+        return
+    }
+    assert FloatDragSuite.run_command(mut runtime, .Gesture {
+        gesture: final_gesture
+        phase: .Commit
+        outputs: FloatDragSuite.trio_outputs()
+    }).failed == 0
+}
+
+priv fn FloatDragSuite.seed_switch_gesture_runtime(
+    left: spaceman.Rect,
+    right: spaceman.Rect,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let w40 = test_window(40)
+    Backend.TestControl.set_frame(w10, left)
+    Backend.TestControl.set_frame(w20, right)
+    Backend.TestControl.set_frame(w30, test_rect(999, left.y, left.width, left.height))
+    Backend.TestControl.set_frame(w40, test_rect(999, right.y, right.width, right.height))
+    Backend.TestControl.set_focused(.Some(w20))
+    let runtime = test_runtime_with_parked([(w30, left), (w40, right)])
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+    test_bind(mut runtime, spaceman.WorkspaceId.two(), w30)
+    test_bind(mut runtime, spaceman.WorkspaceId.two(), w40)
+    runtime
+}
+
+priv fn FloatDragSuite.workspace_widths(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect,
+) -> Vec<i32> {
+    let placements = runtime.workspaces.engine(workspace).placements(
+        spaceman.Settings.for_output(output),
+    )
+    let widths: Vec<i32> = []
+    for placement in placements {
+        widths.push(placement.frame.width)
+    }
+    widths
+}
+
+// ---------------------------------------------------------------------------
+// float.rs (19 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: toggling a tiled window floats it and retiles the rest" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let original = test_frame_of(floated)
+
+        let status = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        assert status.failed == 0
+        assert runtime.workspaces.workspace_of(floated) == .None
+        assert runtime.workspaces.floating_workspace_of(floated) == .Some(one)
+        assert runtime.workspaces.is_manual_float(floated)
+        assert runtime.workspaces.engine(one).bound_windows() == [test_window(20)]
+        let main = test_outputs().main().frame
+        assert test_frame_of(test_window(20)) == main
+        let lifted = spaceman.Rect.centered_float(main, original)
+        assert test_frame_of(floated) == lifted
+        assert lifted != original
+        let calls = Backend.TestControl.recorded_calls()
+        assert calls.contains(.SetPosition { window: floated, target: lifted })
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "float_drag: a first float lifts a full screen tile to a centered card" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.one_tiled_window(test_outputs())
+        let tiled = test_window(10)
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        let card = test_rect(140, 88, 720, 624)
+        assert test_frame_of(tiled) == card
+        assert FloatDragSuite.last_positioned_to(tiled) == card
+        assert runtime.workspaces.floating_workspace_of(tiled) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "float_drag: a first float keeps a narrow tiles width and centers it" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let narrow = test_window(10)
+        Backend.TestControl.set_frame(narrow, test_rect(0, 0, 300, 800))
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        assert test_frame_of(narrow) == test_rect(350, 88, 300, 624)
+    }
+}
+
+test "float_drag: floating again restores the frame it last floated at" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        let moved = test_rect(600, 500, 340, 280)
+        Backend.TestControl.set_frame(floated, moved)
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert runtime.workspaces.workspace_of(floated) == .Some(one)
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert runtime.workspaces.floating_workspace_of(floated) == .Some(one)
+        assert test_frame_of(floated) == moved
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        let small = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 600, 500)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(1000, 0, 1000, 800)
+                is_main: false
+            },
+        ])
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, move small))
+        assert test_frame_of(floated) == test_rect(260, 220, 340, 280)
+    }
+}
+
+test "float_drag: an ultrawide first float stays within the card cap" {
+    provide { Backend.Memory } {
+        let wide = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 5120, 1440)
+                is_main: true
+            },
+        ])
+        let runtime = FloatDragSuite.one_tiled_window(wide)
+        let tiled = test_window(10)
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, move wide))
+
+        assert test_frame_of(tiled) == test_rect(1920, 290, 1280, 860)
+    }
+}
+
+test "float_drag: closing a float forgets its remembered frame" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert runtime.float_frames.contains(floated)
+
+        Backend.TestControl.remove_frame(floated)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            test_window(20),
+            [(test_window(20), test_frame(500))],
+        )))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 5))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.floating_workspace_of(floated) == .None
+        assert !runtime.float_frames.contains(floated)
+    }
+}
+
+test "float_drag: a floating window survives later cycles without being retiled" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        let original = test_frame_of(floated)
+        let _ = Backend.TestControl.take_calls()
+
+        for _ in 0..4 {
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.workspace_of(floated) == .None
+            assert runtime.workspaces.floating_workspace_of(floated) == .Some(one)
+        }
+
+        let calls = Backend.TestControl.recorded_calls()
+        assert !FloatDragSuite.applied_to(calls.view_of(), floated)
+        assert test_frame_of(floated) == original
+        assert test_frame_of(test_window(20)) == test_outputs().main().frame
+    }
+}
+
+test "float_drag: pause reports debug without the restored floats recovery frame" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        let _ = FloatDragSuite.switch_ok(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        let parked = runtime_debug_state(mut runtime, test_outputs())
+        assert FloatDragSuite.debug_parked_frame(parked, floated).is_some()
+
+        let restored = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+        assert restored == .Some(.Restored { failed: 0 })
+        let .Some(.Debug { snapshot: .Some(debug) }) = runtime.execute(.Debug { outputs: .None }) else {
+            assert false
+            return
+        }
+
+        assert park_table_is_empty(runtime.parked)
+        assert FloatDragSuite.debug_parked_frame(debug, floated).is_none()
+    }
+}
+
+test "float_drag: a floating window parks and restores with its workspace" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let floated = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        let original = test_frame_of(floated)
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+
+        assert park_table_contains(runtime.parked, floated)
+        assert !test_outputs().main().frame.contains_center(test_frame_of(floated))
+        assert runtime.workspaces.floating_workspace_of(floated) == .Some(one)
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+
+        assert !park_table_contains(runtime.parked, floated)
+        assert test_frame_of(floated) == original
+        assert runtime.workspaces.workspace_of(floated) == .None
+        assert runtime.workspaces.floating_workspace_of(floated) == .Some(one)
+    }
+}
+
+test "float_drag: toggling a floating window tiles it again" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.two_tiled_windows()
+        let tiled = test_window(10)
+        let other = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = FloatDragSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        assert runtime.workspaces.workspace_of(tiled) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(tiled) == .None
+        assert !runtime.workspaces.is_manual_float(tiled)
+
+        let bound = runtime.workspaces.engine(one).bound_windows()
+        assert bound.len() == 2
+        assert bound.contains(tiled)
+        assert bound.contains(other)
+
+        let first = test_frame_of(tiled)
+        let second = test_frame_of(other)
+        let main = test_outputs().main().frame
+        let side_by_side = first.height == main.height
+            && second.height == main.height
+            && first.width + second.width == main.width
+        let stacked = first.width == main.width
+            && second.width == main.width
+            && first.height + second.height == main.height
+        assert side_by_side || stacked
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tiled) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(tiled) == .None
+    }
+}
+
+test "float_drag: a float rule window stays floating and says so" {
+    provide { Backend.Memory } {
+        let floating = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(floating, normal)
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frontmost(.Some(floating.app))
+        Backend.TestControl.set_observation(.Some(test_observation(floating, normal)))
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+
+        let .Err(error) = (try toggle_float(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("rule")
+        assert runtime.workspaces.workspace_of(floating) == .None
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(floating)
+    }
+}
+
+test "float_drag: an unmanaged focused window is rejected clearly" {
+    provide { Backend.Memory } {
+        let managed = test_window(10)
+        let unknown = test_window(99)
+        Backend.TestControl.set_frame(managed, test_frame(50))
+        Backend.TestControl.set_focused(.Some(unknown))
+        Backend.TestControl.set_frontmost(.Some(unknown.app))
+        Backend.TestControl.set_observation(.Some(test_observation(managed, test_frame(50))))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), managed)
+
+        let .Err(error) = (try toggle_float(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.to_str() == "Focused window is not managed by Spaceman"
+    }
+}
+
+test "float_drag: workspace layout commands accept a focused floating window" {
+    provide { Backend.Memory } {
+        let dialog = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let runtime = FloatDragSuite.tile_and_focused_dialog()
+        let dialog_frame = test_frame_of(dialog)
+
+        let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.preferred_focus(one) != .Some(dialog)
+        assert test_frame_of(dialog) == dialog_frame
+
+        let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        assert !runtime.workspaces.deck(one).is_monocle()
+
+        let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+        let axis = runtime.workspaces.engine(one).root_axis()
+        let _ = FloatDragSuite.require_ok(try toggle_layout(mut runtime, test_outputs()))
+        assert !runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.engine(one).root_axis() != axis
+        assert test_frame_of(dialog) == dialog_frame
+    }
+}
+
+test "float_drag: leaving with a float focused refocuses it and keeps the remembered tile" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let remembered = test_window(20)
+        let floating = test_window(30)
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(remembered, test_frame(500))
+        Backend.TestControl.set_frame(floating, test_frame(100))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, remembered)
+        runtime.workspaces.own_floating(floating, one)
+        runtime.workspaces.remember_focus(one, remembered)
+
+        Backend.TestControl.set_focused(.Some(floating))
+        let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
+        assert runtime.workspaces.preferred_focus(one) == .Some(remembered)
+        assert runtime.workspaces.preferred_float_focus(one) == .Some(floating)
+
+        Backend.TestControl.set_focused(.None)
+        let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(floating)
+
+        Backend.TestControl.set_focused(.Some(floating))
+        let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
+        runtime.workspaces.forget_floating(floating)
+        Backend.TestControl.set_focused(.None)
+        let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(remembered)
+    }
+}
+
+test "float_drag: floats only workspace refocuses the float that had focus before leaving" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(300))
+        let runtime = test_runtime()
+        runtime.workspaces.own_floating(first, one)
+        runtime.workspaces.own_floating(second, one)
+
+        Backend.TestControl.set_focused(.Some(second))
+        let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
+        Backend.TestControl.set_focused(.None)
+        let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(second)
+    }
+}
+
+test "float_drag: visible back and forth returns to the float it left" {
+    provide { Backend.Memory } {
+        let (runtime, main, floating) = FloatDragSuite.float_focused_beside_visible_workspace()
+
+        let _ = FloatDragSuite.require_ok(try workspace_back_and_forth(mut runtime, test_outputs()))
+        assert FloatDragSuite.focused_window() == .Some(main)
+        let _ = FloatDragSuite.require_ok(try workspace_back_and_forth(mut runtime, test_outputs()))
+        assert FloatDragSuite.focused_window() == .Some(floating)
+        FloatDragSuite.assert_both_workspaces_stayed(runtime)
+    }
+}
+
+test "float_drag: visible workspace shortcuts return to the float they left" {
+    provide { Backend.Memory } {
+        let (runtime, main, floating) = FloatDragSuite.float_focused_beside_visible_workspace()
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(main)
+        let _ = FloatDragSuite.switch_ok(mut runtime, spaceman.WorkspaceId.six(), test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(floating)
+        FloatDragSuite.assert_both_workspaces_stayed(runtime)
+    }
+}
+
+test "float_drag: directional focus then back and forth returns to the float it left" {
+    provide { Backend.Memory } {
+        let (runtime, main, floating) = FloatDragSuite.float_focused_beside_visible_workspace()
+
+        let _ = FloatDragSuite.require_ok(try focus_relative(mut runtime, .Left, test_outputs()))
+        assert FloatDragSuite.focused_window() == .Some(main)
+        let _ = FloatDragSuite.require_ok(try workspace_back_and_forth(mut runtime, test_outputs()))
+        assert FloatDragSuite.focused_window() == .Some(floating)
+        FloatDragSuite.assert_both_workspaces_stayed(runtime)
+    }
+}
+
+test "float_drag: visible workspace shortcut skips a minimized remembered float" {
+    provide { Backend.Memory } {
+        let (runtime, main, floating) = FloatDragSuite.float_focused_beside_visible_workspace()
+        let six = spaceman.WorkspaceId.six()
+        let .Some(tile) = runtime.workspaces.preferred_focus(six) else {
+            assert false
+            return
+        }
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(main)
+        assert runtime.workspaces.preferred_float_focus(six) == .Some(floating)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(floating)
+            let _ = s.ordered_out.insert(floating.window_id)
+        }
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, six, test_outputs())
+        assert FloatDragSuite.focused_window() == .Some(tile)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !FloatDragSuite.touched_focus_or_raise(calls.view_of(), floating)
+        FloatDragSuite.assert_both_workspaces_stayed(runtime)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gestures.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: mouse deferred layout does not roll back a switch" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        let incoming = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(outgoing, test_frame(50)))
+            s.managed_outcome = .Some(.Deferred)
+            s.frames.insert(outgoing, test_frame(50))
+            s.frames.insert(incoming, test_frame(60))
+        }
+        let runtime = test_runtime()
+        let target = test_ws(2)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        test_bind(mut runtime, target, incoming)
+
+        let result = FloatDragSuite.switch(mut runtime, target, test_outputs())
+
+        assert result is .Ok(_)
+        assert park_table_contains(runtime.parked, outgoing)
+    }
+}
+
+test "float_drag: dragging to a tile edge previews a nested insertion" {
+    provide { Backend.Memory } {
+        let moving = test_window(10)
+        let target = test_window(20)
+        let third = test_window(30)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_focused(.Some(moving))
+        Backend.TestControl.set_frame(moving, test_frame(50))
+        Backend.TestControl.set_frame(target, test_frame(400))
+        Backend.TestControl.set_frame(third, test_frame(750))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, moving)
+        test_bind(mut runtime, one, target)
+        test_bind(mut runtime, one, third)
+
+        let before = runtime.workspaces.engine(one).layout().to_owned()
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, moving, (500, 10), .Preview, test_outputs())
+
+        assert runtime.workspaces.engine(one).layout() == before
+        assert test_frame_of(target) == test_rect(0, 400, 500, 400)
+        assert test_frame_of(third) == test_rect(500, 0, 500, 800)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !FloatDragSuite.applied_to(calls.view_of(), moving)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, moving, (500, 10), .Commit, test_outputs())
+
+        let placements = runtime.workspaces.engine(one).placements(
+            spaceman.Settings.for_output(test_outputs().main().frame),
+        )
+        assert placements[0].frame == test_rect(0, 0, 500, 400)
+        assert placements[1].frame == test_rect(0, 400, 500, 400)
+        assert placements[2].frame == test_rect(500, 0, 500, 800)
+    }
+}
+
+test "float_drag: dragging a tiled window over its sibling live previews the swap" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, first, (750, 400), .Preview, test_outputs())
+
+        assert runtime.workspaces.engine(one).bound_windows() == [first, second]
+        let calls = Backend.TestControl.recorded_calls()
+        assert calls.contains(.Apply { window: second, target: test_rect(0, 0, 500, 800) })
+        assert !FloatDragSuite.applied_to(calls.view_of(), first)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, first, (750, 400), .Commit, test_outputs())
+        assert runtime.workspaces.engine(one).bound_windows() == [second, first]
+    }
+}
+
+test "float_drag: dropping a tiled window on another display moves it" {
+    provide { Backend.Memory } {
+        let moving = test_window(10)
+        let target = test_window(20)
+        Backend.TestControl.set_focused(.Some(moving))
+        Backend.TestControl.set_frame(moving, test_frame(50))
+        Backend.TestControl.set_frame(target, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moving)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), target)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, moving, (1500, 400), .Commit, test_outputs())
+
+        assert runtime.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "float_drag: releasing resize or drop after workspace switch keeps outgoing workspace parked" {
+    provide { Backend.Memory } {
+        let main_only = test_single_output()
+        let main_frame = main_only.main().frame
+        let left = test_rect(0, 0, 500, 800)
+        let right = test_rect(500, 0, 500, 800)
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+
+        // 1. Resize released after switching away leaves outgoing workspace parked and intact.
+        let runtime = FloatDragSuite.seed_switch_gesture_runtime(left, right)
+        let queue = input_queue_default()
+        let tracker = gesture_tracker_default()
+        gesture_tracker_begin(mut tracker, [(w20, right)])
+        Backend.TestControl.set_mouse_down(.On)
+        Backend.TestControl.set_frame(w20, test_rect(550, 0, 450, 800))
+        assert input_queue_push(
+            mut queue,
+            .Action { action: .SwitchWorkspace { workspace: two } },
+        ) is .Ok(_)
+        fake_update_state { mut s => s.managed_outcome = .Some(.Deferred) }
+        let .Some(.Action { action: switch_action }) = input_queue_pop(mut queue) else {
+            assert false
+            return
+        }
+        let status = FloatDragSuite.run_command(mut runtime, .Action {
+            action: move switch_action
+            outputs: main_only.clone()
+        })
+        fake_update_state { mut s => s.managed_outcome = .None }
+        assert status.active == [two]
+
+        let .Some(parked_left) = Backend.window_server_frame(w10) else {
+            assert false
+            return
+        }
+        let .Some(parked_right) = Backend.window_server_frame(w20) else {
+            assert false
+            return
+        }
+        let .Some(saved_before) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let .Some(release) = gesture_tracker_finish(
+            mut tracker,
+            { _ => .Some(parked_right) },
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert release == .Resize { window: w20, frame: parked_right }
+        let _ = Backend.TestControl.take_calls()
+        let release_status = FloatDragSuite.run_command(mut runtime, .Gesture {
+            gesture: release
+            phase: .Commit
+            outputs: main_only.clone()
+        })
+        assert release_status.active == [two]
+        let resize_calls = Backend.TestControl.take_calls()
+        assert !FloatDragSuite.applied_to(resize_calls.view_of(), w10)
+        assert !FloatDragSuite.applied_to(resize_calls.view_of(), w20)
+        assert Backend.window_server_frame(w10) == .Some(parked_left)
+        assert Backend.window_server_frame(w20) == .Some(parked_right)
+        assert park_table_contains(runtime.parked, w10)
+        assert park_table_contains(runtime.parked, w20)
+        assert Backend.TestControl.persisted_parked().contains(w10)
+        assert Backend.TestControl.persisted_parked().contains(w20)
+        assert FloatDragSuite.workspace_widths(runtime, one, main_frame) == [500, 500]
+        assert Backend.TestControl.persisted_workspace_state() == .Some(move saved_before)
+
+        // 2. Drop released after switching away is also ignored.
+        let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(w20, (250, 400))
+            phase: .Commit
+            outputs: main_only.clone()
+        })
+        let drop_calls = Backend.TestControl.take_calls()
+        assert !FloatDragSuite.applied_to(drop_calls.view_of(), w10)
+        assert !FloatDragSuite.applied_to(drop_calls.view_of(), w20)
+        assert runtime.workspaces.workspace_of(w20) == .Some(one)
+        assert park_table_contains(runtime.parked, w10)
+        assert park_table_contains(runtime.parked, w20)
+
+        // 3. Control: resizing on the visible workspace still updates the split normally.
+        let control = FloatDragSuite.seed_switch_gesture_runtime(left, right)
+        let resized = test_rect(550, 0, 450, 800)
+        let _ = FloatDragSuite.run_command(mut control, .Gesture {
+            gesture: .Resize { window: w20, frame: resized }
+            phase: .Commit
+            outputs: move main_only
+        })
+        assert FloatDragSuite.workspace_widths(control, one, main_frame) == [550, 450]
+    }
+}
+
+test "float_drag: releasing a previewed swap keeps a layout toggle made while held" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_mouse_down(.On)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, first, (750, 400), .Preview, test_outputs())
+        let _ = FloatDragSuite.require_ok(try toggle_layout(mut runtime, test_outputs()))
+        assert runtime.workspaces.engine(one).root_axis() == .Vertical
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let _ = FloatDragSuite.drop_ok(mut runtime, first, (750, 400), .Commit, test_outputs())
+        assert runtime.workspaces.engine(one).root_axis() == .Vertical
+        let bound = runtime.workspaces.engine(one).bound_windows()
+        assert bound.len() == 2 && bound.contains(first) && bound.contains(second)
+        assert runtime.gesture.is_none()
+    }
+}
+
+test "float_drag: a held cross display drop follows a destination switch" {
+    provide { Backend.Memory } {
+        let dragged = test_window(10)
+        let sibling = test_window(11)
+        let shown = test_window(20)
+        let six = spaceman.WorkspaceId.six()
+        let seven = test_ws(7)
+        Backend.TestControl.set_focused(.Some(dragged))
+        Backend.TestControl.set_frame(dragged, test_frame(50))
+        Backend.TestControl.set_frame(sibling, test_frame(500))
+        Backend.TestControl.set_frame(shown, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), dragged)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), sibling)
+        test_bind(mut runtime, six, shown)
+        let point: (i32, i32) = (1500, 400)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, dragged, point, .Preview, test_outputs())
+        let _ = FloatDragSuite.switch_ok(mut runtime, seven, test_outputs())
+        assert is_workspace_visible(runtime, seven, test_outputs())
+        assert !is_workspace_visible(runtime, six, test_outputs())
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, dragged, point, .Commit, test_outputs())
+
+        assert runtime.workspaces.workspace_of(dragged) == .Some(seven)
+        assert !park_table_contains(runtime.parked, dragged)
+    }
+}
+
+test "float_drag: a held cross display drop stays under the pointer when its workspace moves" {
+    provide { Backend.Memory } {
+        let dragged = test_window(10)
+        let sibling = test_window(11)
+        let shown = test_window(20)
+        let six = spaceman.WorkspaceId.six()
+        Backend.TestControl.set_focused(.Some(dragged))
+        Backend.TestControl.set_frame(dragged, test_frame(50))
+        Backend.TestControl.set_frame(sibling, test_frame(500))
+        Backend.TestControl.set_frame(shown, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), dragged)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), sibling)
+        test_bind(mut runtime, six, shown)
+        let point: (i32, i32) = (1500, 400)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, dragged, point, .Preview, test_three_outputs())
+        let _ = FloatDragSuite.switch_ok(mut runtime, six, test_three_outputs())
+        Backend.TestControl.set_focused(.Some(shown))
+        let _ = FloatDragSuite.require_ok(
+            try move_workspace_to_display(mut runtime, .Next, test_three_outputs()),
+        )
+        let now_under = shown_at(runtime, point, test_three_outputs())
+        assert is_workspace_visible(runtime, six, test_three_outputs())
+        assert now_under.is_some() && now_under != .Some(six)
+
+        let _ = FloatDragSuite.drop_ok(mut runtime, dragged, point, .Commit, test_three_outputs())
+
+        assert runtime.workspaces.workspace_of(dragged) == now_under
+        assert runtime.workspaces.workspace_of(shown) == .Some(six)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// move_handoff.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: move focused to hidden workspace hands focus to a remaining tile" {
+    provide { Backend.Memory } {
+        let first = FloatDragSuite.app_window(1, 10)
+        let second = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frontmost(.Some(second.app))
+        Backend.TestControl.set_frame(first, test_frame(0))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        Backend.TestControl.set_observation(.Some(FloatDragSuite.observe_distinct_apps([
+            (first, test_frame(0)),
+            (second, test_frame(500)),
+        ])))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = FloatDragSuite.require_ok(try move_focused(mut runtime, two, test_outputs()))
+
+        assert park_table_contains(runtime.parked, second)
+        assert runtime.workspaces.workspace_of(second) == .Some(two)
+        assert FloatDragSuite.focused_window() == .Some(first)
+        assert FloatDragSuite.frontmost_app() == .Some(first.app)
+        assert Backend.TestControl.recorded_calls().contains(.Focus { window: first })
+        let in_flight_target: Option<spaceman.PhysicalWindowId> =
+            match focus_tracker_in_flight(runtime.focus, Backend.now()) {
+                .Some(pending) => .Some(pending.target)
+                .None => .None
+            }
+        assert in_flight_target == .Some(first)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(second)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert focus_tracker_guarded_window(runtime.focus) == .None
+    }
+}
+
+test "float_drag: move focused to hidden workspace hands focus to remaining float when no tiles left" {
+    provide { Backend.Memory } {
+        let tile = FloatDragSuite.app_window(1, 10)
+        let floating = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_focused(.Some(tile))
+        Backend.TestControl.set_frontmost(.Some(tile.app))
+        Backend.TestControl.set_frame(tile, test_frame(0))
+        Backend.TestControl.set_frame(floating, test_frame(200))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.own_floating(floating, one)
+
+        let _ = FloatDragSuite.require_ok(
+            try move_focused(mut runtime, spaceman.WorkspaceId.two(), test_outputs()),
+        )
+
+        assert FloatDragSuite.focused_window() == .Some(floating)
+        assert Backend.TestControl.recorded_calls().contains(.Focus { window: floating })
+    }
+}
+
+test "float_drag: move focused to hidden workspace skips a minimized remaining float" {
+    provide { Backend.Memory } {
+        let tile = FloatDragSuite.app_window(1, 10)
+        let floating = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        fake_update_state { mut s =>
+            s.focused = .Some(tile)
+            s.frontmost = .Some(tile.app)
+            s.frames.insert(tile, test_frame(0))
+            s.frames.insert(floating, test_frame(200))
+            let _ = s.set_aside.insert(floating)
+            let _ = s.ordered_out.insert(floating.window_id)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.own_floating(floating, one)
+
+        let _ = FloatDragSuite.require_ok(
+            try move_focused(mut runtime, spaceman.WorkspaceId.two(), test_outputs()),
+        )
+
+        assert park_table_contains(runtime.parked, tile)
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(one)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !FloatDragSuite.touched_focus_or_raise(calls.view_of(), floating)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(tile)
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+    }
+}
+
+test "float_drag: move focused to hidden workspace prefers a shown tile over a minimized float" {
+    provide { Backend.Memory } {
+        let first = FloatDragSuite.app_window(1, 10)
+        let second = FloatDragSuite.app_window(2, 20)
+        let floating = FloatDragSuite.app_window(3, 30)
+        let one = spaceman.WorkspaceId.one()
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            s.frontmost = .Some(second.app)
+            s.frames.insert(first, test_frame(0))
+            s.frames.insert(second, test_frame(500))
+            s.frames.insert(floating, test_frame(200))
+            let _ = s.set_aside.insert(floating)
+            let _ = s.ordered_out.insert(floating.window_id)
+        }
+        let runtime = test_runtime()
+        runtime.workspaces.own_floating(floating, one)
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        runtime.workspaces.remember_focus(one, floating)
+        assert runtime.workspaces.preferred_float_focus(one) == .Some(floating)
+
+        let _ = FloatDragSuite.require_ok(
+            try move_focused(mut runtime, spaceman.WorkspaceId.two(), test_outputs()),
+        )
+
+        assert FloatDragSuite.focused_window() == .Some(first)
+        assert !Backend.TestControl.recorded_calls().contains(.Focus { window: floating })
+    }
+}
+
+test "float_drag: move focused follow skips source handoff and focuses moved window on target" {
+    provide { Backend.Memory } {
+        let first = FloatDragSuite.app_window(1, 10)
+        let second = FloatDragSuite.app_window(2, 20)
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frontmost(.Some(second.app))
+        Backend.TestControl.set_frame(first, test_frame(0))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+
+        let _ = FloatDragSuite.require_ok(try move_focused_follow(mut runtime, two, test_outputs()))
+
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert FloatDragSuite.focused_window() == .Some(second)
+        let calls = Backend.TestControl.recorded_calls()
+        assert FloatDragSuite.focused_calls(calls.view_of()) == [second]
+    }
+}
+
+test "float_drag: move app to hidden workspace hands focus to remaining window after moving all" {
+    provide { Backend.Memory } {
+        let app_a1 = FloatDragSuite.app_window(1, 10)
+        let app_a2 = FloatDragSuite.app_window(1, 11)
+        let app_b = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_focused(.Some(app_a1))
+        Backend.TestControl.set_frontmost(.Some(app_a1.app))
+        Backend.TestControl.set_frame(app_a1, test_frame(0))
+        Backend.TestControl.set_frame(app_a2, test_frame(300))
+        Backend.TestControl.set_frame(app_b, test_frame(600))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, app_a1)
+        test_bind(mut runtime, one, app_a2)
+        test_bind(mut runtime, one, app_b)
+        runtime.memory.bundles.insert(app_a1.app, "com.example.A")
+        runtime.memory.bundles.insert(app_b.app, "com.example.B")
+
+        let _ = FloatDragSuite.require_ok(
+            try move_app(mut runtime, "com.example.A", two, test_outputs()),
+        )
+
+        assert runtime.workspaces.workspace_of(app_a1) == .Some(two)
+        assert runtime.workspaces.workspace_of(app_a2) == .Some(two)
+        assert FloatDragSuite.focused_window() == .Some(app_b)
+        let calls = Backend.TestControl.recorded_calls()
+        assert FloatDragSuite.focused_calls(calls.view_of()) == [app_b]
+    }
+}
+
+test "float_drag: move app hands focus away from a parked window when a later window refuses" {
+    provide { Backend.Memory } {
+        let app_a1 = FloatDragSuite.app_window(1, 10)
+        let app_a2 = FloatDragSuite.app_window(1, 11)
+        let app_b = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        fake_update_state { mut s =>
+            s.focused = .Some(app_a1)
+            s.frontmost = .Some(app_a1.app)
+            s.frames.insert(app_a1, test_frame(0))
+            s.frames.insert(app_a2, test_frame(300))
+            s.frames.insert(app_b, test_frame(600))
+            let _ = s.refuses_parking.insert(app_a2)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, app_a1)
+        test_bind(mut runtime, one, app_a2)
+        test_bind(mut runtime, one, app_b)
+        runtime.memory.bundles.insert(app_a1.app, "com.example.A")
+        runtime.memory.bundles.insert(app_b.app, "com.example.B")
+
+        let .Err(error) = (try move_app(mut runtime, "com.example.A", two, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.to_str() == "Window could not be parked in the target workspace"
+        assert park_table_contains(runtime.parked, app_a1)
+        assert runtime.workspaces.workspace_of(app_a1) == .Some(two)
+        assert runtime.workspaces.workspace_of(app_a2) == .Some(one)
+        let focused = FloatDragSuite.focused_window()
+        assert focused != .Some(app_a1)
+        assert focused == .Some(app_a2) || focused == .Some(app_b)
+    }
+}
+
+test "float_drag: move focused in fullscreen layout updates remembered focus to remaining tile" {
+    provide { Backend.Memory } {
+        let first = FloatDragSuite.app_window(1, 10)
+        let second = FloatDragSuite.app_window(2, 20)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frontmost(.Some(second.app))
+        Backend.TestControl.set_frame(first, test_frame(0))
+        Backend.TestControl.set_frame(second, test_frame(0))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        runtime.workspaces.set_deck(one, .Monocle)
+        runtime.workspaces.remember_focus(one, second)
+
+        let _ = FloatDragSuite.require_ok(
+            try move_focused(mut runtime, spaceman.WorkspaceId.two(), test_outputs()),
+        )
+
+        assert FloatDragSuite.focused_window() == .Some(first)
+        assert runtime.workspaces.preferred_focus(one) == .Some(first)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// float_regressions.rs (4 of 18 key tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: removing a float rule tiles its window after a restart" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        FloatDragSuite.seed_two_windows_titled_notes(20)
+        let runtime = test_runtime_with_config(FloatDragSuite.notes_float_rule())
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(one)
+
+        let restarted = FloatDragSuite.restart_keeping_backend(
+            runtime,
+            FloatDragSuite.notes_float_rule(),
+        )
+        let _ = FloatDragSuite.act(mut restarted, .Retile)
+        assert restarted.workspaces.floating_workspace_of(w10) == .Some(one)
+
+        restarted.replace_config(spaceman.config.Config.default())
+        let _ = FloatDragSuite.act(mut restarted, .Retile)
+        assert restarted.workspaces.floating_workspace_of(w10) == .None
+        assert restarted.workspaces.engine(one).bound_windows() == [w20, w10]
+    }
+}
+
+test "float_drag: a manual float keeps floating after a restart" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        FloatDragSuite.seed_two_windows_titled_notes(10)
+        let runtime = test_runtime()
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        let _ = FloatDragSuite.act(mut runtime, .ToggleFloat)
+
+        let restarted = FloatDragSuite.restart_keeping_backend(
+            runtime,
+            spaceman.config.Config.default(),
+        )
+        let _ = FloatDragSuite.act(mut restarted, .Retile)
+        assert restarted.workspaces.floating_workspace_of(w10) == .Some(one)
+        assert restarted.workspaces.engine(one).bound_windows() == [w20]
+    }
+}
+
+test "float_drag: a temporary float rule keeps a manual float" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        FloatDragSuite.seed_two_windows_titled_notes(10)
+        let runtime = test_runtime()
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        let _ = FloatDragSuite.act(mut runtime, .ToggleFloat)
+
+        runtime.replace_config(FloatDragSuite.notes_float_rule())
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        runtime.replace_config(spaceman.config.Config.default())
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(one)
+        assert runtime.workspaces.engine(one).bound_windows() == [w20]
+
+        let _ = FloatDragSuite.act(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.floating_workspace_of(w10) == .None
+    }
+}
+
+test "float_drag: a float omitted from one snapshot keeps its workspace" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        Backend.TestControl.set_frame(w10, test_frame(50))
+        Backend.TestControl.set_frame(w20, test_frame(500))
+        Backend.TestControl.set_focused(.Some(w10))
+        Backend.TestControl.set_frontmost(.Some(w10.app))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w10,
+            [(w10, test_frame(50)), (w20, test_frame(500))],
+        )))
+        let runtime = test_runtime()
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        Backend.TestControl.set_focused(.Some(w20))
+        let _ = FloatDragSuite.act(mut runtime, .ToggleFloat)
+        Backend.TestControl.set_focused(.Some(w10))
+
+        let original = test_frame_of(w20)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w10,
+            [(w10, test_frame(50))],
+        )))
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+        assert test_frame_of(w20) == original
+
+        let _ = FloatDragSuite.act(mut runtime, .SwitchWorkspace {
+            workspace: spaceman.WorkspaceId.two()
+        })
+        assert park_table_contains(runtime.parked, w20)
+        assert !test_outputs().main().frame.contains_center(test_frame_of(w20))
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w20,
+            [(w10, test_frame(50)), (w20, test_frame(500))],
+        )))
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// utility_floats.rs (5 of 20 key tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: stickies float at their own size and live on their own workspaces" {
+    provide { Backend.Memory } {
+        let first = FloatDragSuite.sticky(1)
+        let second = FloatDragSuite.sticky(2)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        FloatDragSuite.seed_stickies([(first, FloatDragSuite.note_rect(600))])
+        let runtime = test_runtime()
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert runtime.workspaces.floating_workspace_of(first) == .Some(one)
+        assert test_frame_of(first) == FloatDragSuite.note_rect(600)
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
+        assert park_table_contains(runtime.parked, first)
+
+        Backend.TestControl.set_frame(second, FloatDragSuite.note_rect(300))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            FLOAT_DRAG_STICKIES,
+            first,
+            [(first, FloatDragSuite.note_rect(600)), (second, FloatDragSuite.note_rect(300))],
+        )))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(second) == .Some(two)
+        assert test_frame_of(second) == FloatDragSuite.note_rect(300)
+        assert runtime.workspaces.floating_workspace_of(first) == .Some(one)
+        assert park_table_contains(runtime.parked, first)
+
+        let _ = FloatDragSuite.switch_ok(mut runtime, one, test_outputs())
+        assert !park_table_contains(runtime.parked, first)
+        assert test_frame_of(first) == FloatDragSuite.note_rect(600)
+        assert park_table_contains(runtime.parked, second)
+    }
+}
+
+test "float_drag: a tile rule overrides the built in stickies default" {
+    provide { Backend.Memory } {
+        let win = FloatDragSuite.sticky(1)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '${FLOAT_DRAG_STICKIES}'\naction = 'tile'",
+        )
+        FloatDragSuite.seed_stickies([(win, FloatDragSuite.note_rect(600))])
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(win) == .None
+        assert test_frame_of(win) == test_outputs().main().frame
+    }
+}
+
+test "float_drag: title contains routes matching windows without persisting titles" {
+    provide { Backend.Memory } {
+        let work = test_window(10)
+        let personal = test_window(11)
+        let work_title = "WORK \u{2014} Pull Request #42"
+        let personal_title = "Weekend plans"
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '${FLOAT_DRAG_SAFARI}'\ntitle_contains = 'work'\naction = 'route'\nworkspace = 2",
+        )
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: work.app
+                        bundle_id: FLOAT_DRAG_SAFARI.clone()
+                    }
+                    focused: .Some(work)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: work
+                            frame: test_frame(50)
+                            resizable: true
+                            title: .Some(work_title.clone())
+                            document: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: personal
+                            frame: test_frame(500)
+                            resizable: true
+                            title: .Some(personal_title.clone())
+                            document: .None
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(work, test_frame(50))
+        Backend.TestControl.set_frame(personal, test_frame(500))
+        Backend.TestControl.set_observation(.Some(move obs))
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(work) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(personal) == .Some(spaceman.WorkspaceId.one())
+        let persisted = match Backend.TestControl.persisted_workspace_state() {
+            .Some(state) => state.to_json_str()
+            .None => ""
+        }
+        assert !std.text.contains(spaceman.lowercased_unicode(persisted), "work \u{2014}")
+        assert !std.text.contains(persisted, "Weekend")
+        Backend.TestControl.assert_no_leaked_secret(work_title)
+        Backend.TestControl.assert_no_leaked_secret(personal_title)
+    }
+}
+
+test "float_drag: a pinned float stays visible across switches and never pulls focus" {
+    provide { Backend.Memory } {
+        let win = FloatDragSuite.sticky(1)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '${FLOAT_DRAG_STICKIES}'\naction = 'pin'",
+        )
+        FloatDragSuite.seed_stickies([(win, FloatDragSuite.note_rect(600))])
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.is_pinned(win)
+
+        for workspace in [spaceman.WorkspaceId.two(), test_ws(3)] {
+            let _ = FloatDragSuite.switch_ok(mut runtime, workspace, test_outputs())
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert !park_table_contains(runtime.parked, win)
+            assert test_frame_of(win) == FloatDragSuite.note_rect(600)
+            let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+            assert !parked_writes.contains(win)
+        }
+
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frontmost(.Some(win.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(test_ws(3))
+
+        assert runtime.restore_all() == 0
+        assert park_table_is_empty(runtime.parked)
+        assert test_frame_of(win) == FloatDragSuite.note_rect(600)
+    }
+}
+
+test "float_drag: ctl pin floats and pins the focused window then unpins where it is seen" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_frame(editor, test_frame(50))
+        Backend.TestControl.set_focused(.Some(editor))
+        Backend.TestControl.set_observation(.Some(test_observation(editor, test_frame(50))))
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(editor) == .Some(one)
+
+        let _ = FloatDragSuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+        assert runtime.workspaces.workspace_of(editor) == .None
+        assert runtime.workspaces.is_pinned_by_hand(editor)
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        assert (try saved.validate()) is .Ok(_)
+        assert saved != spaceman.WorkspaceState.default()
+
+        Backend.TestControl.set_focused(.None)
+        let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
+        assert !park_table_contains(runtime.parked, editor)
+
+        Backend.TestControl.set_focused(.Some(editor))
+        let _ = FloatDragSuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+        assert !runtime.workspaces.is_pinned(editor)
+        assert runtime.workspaces.floating_workspace_of(editor) == .Some(two)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !park_table_contains(runtime.parked, editor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// drag_path.rs (3 of 18 key tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: drop on left edge after a preview over the middle" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.drag_path_stacked()
+        FloatDragSuite.drag_path_send(mut runtime, 20, [(1280, 380)], (100, 380))
+        assert FloatDragSuite.layout_on(runtime, FloatDragSuite.drag_path_displays()) == [
+            (20u32, test_rect(0, 30, 1280, 1410)),
+            (10u32, test_rect(1280, 30, 1280, 1410)),
+        ]
+    }
+}
+
+test "float_drag: dense drag through the middle to the left edge" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.drag_path_stacked()
+        let path: Vec<(i32, i32)> = []
+        let step: i32 = 0
+        while step < 18 {
+            path.push((1280, 735 - step * 20))
+            step = step + 1
+        }
+        step = 0
+        while step < 30 {
+            path.push((1280 - step * 40, 380))
+            step = step + 1
+        }
+        FloatDragSuite.drag_path_send(mut runtime, 20, path.view_of(), (100, 380))
+        assert FloatDragSuite.layout_on(runtime, FloatDragSuite.drag_path_displays()) == [
+            (20u32, test_rect(0, 30, 1280, 1410)),
+            (10u32, test_rect(1280, 30, 1280, 1410)),
+        ]
+    }
+}
+
+test "float_drag: drop on right edge after a preview over the middle" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.drag_path_stacked()
+        FloatDragSuite.drag_path_send(mut runtime, 20, [(1280, 380)], (2460, 380))
+        assert FloatDragSuite.layout_on(runtime, FloatDragSuite.drag_path_displays()) == [
+            (10u32, test_rect(0, 30, 1280, 1410)),
+            (20u32, test_rect(1280, 30, 1280, 1410)),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// drag_rows.rs (3 of 13 key tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: rows need a portrait display" {
+    let landscape = test_rect(0, 25, 2560, 1415)
+    assert display_row_bands(landscape, landscape, test_rect(0, 0, 2560, 1440)).is_none()
+    let square = test_rect(0, 0, 1000, 1000)
+    assert display_row_bands(square, square, square).is_none()
+}
+
+test "float_drag: a nudge that never leaves the top band changes nothing" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.drag_rows_columns()
+        FloatDragSuite.drag_rows_send(mut runtime, 10, (360, 35), [(380, 40)], (400, 45))
+        assert FloatDragSuite.layout_on(runtime, FloatDragSuite.drag_rows_displays()) == [
+            (10u32, test_rect(0, 25, 720, 2535)),
+            (20u32, test_rect(720, 25, 720, 2535)),
+        ]
+    }
+}
+
+test "float_drag: the side band wins in a corner" {
+    provide { Backend.Memory } {
+        let runtime = FloatDragSuite.drag_rows_columns()
+        FloatDragSuite.drag_rows_send(mut runtime, 20, (1080, 1200), [], (10, 30))
+        assert FloatDragSuite.layout_on(runtime, FloatDragSuite.drag_rows_displays()) == [
+            (20u32, test_rect(0, 25, 720, 2535)),
+            (10u32, test_rect(720, 25, 720, 2535)),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cross_display_drag.rs (2 of 10 key tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: dragging from fullscreen layout onto another display previews and moves" {
+    provide { Backend.Memory } {
+        let outputs = FloatDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let w61 = test_window(61)
+
+        let runtime = FloatDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [(60u32, six, sec_full), (61u32, six, sec_full), (10u32, one, main_full)],
+            outputs,
+        )
+        runtime.workspaces.set_deck(six, .Monocle)
+        runtime.workspaces.remember_focus(six, w60)
+        let _ = layout_workspace(mut runtime, six, sec_full)
+        Backend.TestControl.set_mouse_down(.On)
+
+        // 1. Initial preview on Display 2 stays ignored in Fullscreen Layout.
+        let s1 = FloatDragSuite.send_drop(mut runtime, 60, (3200, 100), .None, .Preview, outputs)
+        assert s1.drag_outline == .None
+        assert test_frame_of(w10) == main_full
+
+        // 2. Crossing onto Display 1 over window 10's center slides it left and emits outline.
+        let s2 = FloatDragSuite.send_drop(mut runtime, 60, (1280, 735), .None, .Preview, outputs)
+        assert test_frame_of(w10) == test_rect(0, 30, 1280, 1410)
+        assert test_frame_of(w61) == sec_full
+        assert s2.drag_outline == .Some(UiDragOutline {
+            display_id: "main-id"
+            screen: test_rect(0, 0, 2560, 1440)
+            frame: test_rect(1280, 30, 1280, 1410)
+        })
+
+        // 3. Returning to Display 2 restores Display 1 and clears the outline; release restores 60.
+        Backend.TestControl.set_frame(w60, test_rect(2565, 35, 2560, 1410))
+        let s3 = FloatDragSuite.send_drop(mut runtime, 60, (3200, 200), .None, .Preview, outputs)
+        assert s3.drag_outline == .None
+        assert test_frame_of(w10) == main_full
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let s4 = FloatDragSuite.send_drop(mut runtime, 60, (3200, 200), .None, .Commit, outputs)
+        assert s4.drag_outline == .None
+        assert runtime.workspaces.workspace_of(w60) == .Some(six)
+        assert test_frame_of(w60) == sec_full
+        assert runtime.workspaces.deck(six).is_monocle()
+
+        // 4. Dragging 60 across to Display 1's left quarter and releasing moves it there.
+        Backend.TestControl.set_mouse_down(.On)
+        let s5 = FloatDragSuite.send_drop(mut runtime, 60, (300, 735), .None, .Preview, outputs)
+        assert test_frame_of(w10) == test_rect(1280, 30, 1280, 1410)
+        let outline_frame: Option<spaceman.Rect> = match s5.drag_outline {
+            .Some(outline) => .Some(outline.frame)
+            .None => .None
+        }
+        assert outline_frame == .Some(test_rect(0, 30, 1280, 1410))
+        Backend.TestControl.set_mouse_down(.Off)
+        let s6 = FloatDragSuite.send_drop(mut runtime, 60, (300, 735), .None, .Commit, outputs)
+        assert s6.drag_outline == .None
+        assert runtime.workspaces.workspace_of(w60) == .Some(one)
+        assert test_frame_of(w60) == test_rect(0, 30, 1280, 1410)
+        assert test_frame_of(w10) == test_rect(1280, 30, 1280, 1410)
+        assert runtime.workspaces.deck(six).is_monocle()
+
+        // 5. Dragging the last window 61 out of Workspace 6 exits Monocle on now-empty Workspace 6.
+        let _ = FloatDragSuite.send_drop(mut runtime, 61, (2200, 735), .None, .Commit, outputs)
+        assert runtime.workspaces.workspace_of(w61) == .Some(one)
+        assert !runtime.workspaces.deck(six).is_monocle()
+    }
+}
+
+test "float_drag: exiting fullscreen mid drag after cross display preview restores both displays" {
+    provide { Backend.Memory } {
+        let outputs = FloatDragSuite.two_desk_outputs()
+        let main_full = test_rect(0, 30, 2560, 1410)
+        let sec_full = test_rect(2560, 30, 2560, 1410)
+        let one = test_ws(1)
+        let six = test_ws(6)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let w61 = test_window(61)
+
+        let runtime = FloatDragSuite.setup_desk_runtime(
+            "version = 1\n[settings]\nlayout = 'columns'\n",
+            [(60u32, six, sec_full), (61u32, six, sec_full), (10u32, one, main_full)],
+            outputs,
+        )
+        runtime.workspaces.set_deck(six, .Monocle)
+        runtime.workspaces.remember_focus(six, w60)
+        let _ = layout_workspace(mut runtime, six, sec_full)
+
+        Backend.TestControl.set_mouse_down(.On)
+        let _ = FloatDragSuite.send_drop(mut runtime, 60, (1280, 735), .None, .Preview, outputs)
+        assert test_frame_of(w10) == test_rect(0, 30, 1280, 1410)
+
+        let _ = runtime.execute(.Action {
+            action: .ToggleFullscreenLayout
+            outputs: outputs.clone()
+        })
+        assert !runtime.workspaces.deck(six).is_monocle()
+
+        Backend.TestControl.set_mouse_down(.Off)
+        let status = FloatDragSuite.send_drop(mut runtime, 60, (1280, 735), .None, .Commit, outputs)
+        assert status.drag_outline == .None
+        assert runtime.workspaces.workspace_of(w60) == .Some(six)
+        assert test_frame_of(w10) == main_full
+        assert test_frame_of(w60) == test_rect(2560, 30, 1280, 1410)
+        assert test_frame_of(w61) == test_rect(3840, 30, 1280, 1410)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/route_after_manual_float.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: a second window stays put after the routed first window floats by hand" {
+    provide { Backend.Memory } {
+        let config = "version = 1\n${FLOAT_DRAG_ROUTE_RULE}"
+        assert FloatDragSuite.second_window_after_manual_float(config)
+            == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "float_drag: a route all rule still routes the second window after the first floats" {
+    provide { Backend.Memory } {
+        let config = "version = 1\n${FLOAT_DRAG_ROUTE_RULE}windows = 'all'\n"
+        assert FloatDragSuite.second_window_after_manual_float(config)
+            == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/route_after_rule_float.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: a second window stays put after a late rule floats the routed first window" {
+    provide { Backend.Memory } {
+        assert FloatDragSuite.second_window_after_rule_float(.Late)
+            == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "float_drag: a first window that floats from launch leaves the route to the second" {
+    provide { Backend.Memory } {
+        assert FloatDragSuite.second_window_after_rule_float(.FromLaunch)
+            == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/route_float_gap.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: a routed float centered between displays stays unmanaged" {
+    provide { Backend.Memory } {
+        let rect = test_rect(2350, -490, 360, 300)
+        let screens = FloatDragSuite.staggered_outputs().screens()
+        assert !(screens.any { screen => screen.contains_center(rect) })
+
+        let (runtime, created) = FloatDragSuite.open_routed_float(rect)
+
+        assert runtime.workspaces.floating_workspace_of(created) == .None
+        assert runtime.workspaces.workspace_of_any(created) == .None
+        assert !park_table_contains(runtime.parked, created)
+        assert test_frame_of(created) == rect
+    }
+}
+
+test "float_drag: a routed float centered on a display still parks for its workspace" {
+    provide { Backend.Memory } {
+        let (runtime, created) = FloatDragSuite.open_routed_float(test_rect(2420, -490, 360, 300))
+
+        assert runtime.workspaces.floating_workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+        assert park_table_contains(runtime.parked, created)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/fullscreen_early_toggle_drag.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: early fullscreen exit mid drag restores the split" {
+    provide { Backend.Memory } {
+        let (workspace, split, after) = FloatDragSuite.early_toggle_drag(.BeforeToggle)
+        assert workspace == spaceman.WorkspaceId.one()
+        assert after == split
+    }
+}
+
+test "float_drag: drag pressed after leaving fullscreen still moves across displays" {
+    provide { Backend.Memory } {
+        let (workspace, _, _) = FloatDragSuite.early_toggle_drag(.AfterToggle)
+        assert workspace == test_ws(9)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/fullscreen_near_return_drag.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "float_drag: fullscreen near return drag restores the exact cap" {
+    provide { Backend.Memory } {
+        let trio = FloatDragSuite.trio_outputs()
+        let workspace = test_ws(8)
+        let a = test_window(10)
+        let b = test_window(20)
+        let config_source = "version = 1\n[settings]\nsingle_window_max_width = 1100\nsingle_window_max_height = 1700\n[[workspaces]]\nworkspace = 8\nmonitor = 'right'\n"
+        for held in [2i32, 9i32] {
+            Backend.TestControl.reset_state()
+            fake_update_state { mut s =>
+                s.honors_tolerance = true
+                s.frames.insert(a, test_rect(2600, -400, 900, 900))
+                s.frames.insert(b, test_rect(2700, -300, 900, 900))
+                s.focused = .Some(a)
+                s.frontmost = .Some(a.app)
+                s.observation = .Some(test_observation_for_windows(
+                    "com.example.Test",
+                    a,
+                    [
+                        (a, test_rect(2600, -400, 900, 900)),
+                        (b, test_rect(2700, -300, 900, 900)),
+                    ],
+                ))
+            }
+            let runtime = test_runtime_with_config(test_parse_config(config_source))
+            test_bind(mut runtime, workspace, a)
+            test_bind(mut runtime, workspace, b)
+            assert FloatDragSuite.run_command(mut runtime, .Action {
+                action: .Retile
+                outputs: trio.clone()
+            }).failed == 0
+            assert FloatDragSuite.run_command(mut runtime, .Action {
+                action: .ToggleFullscreenLayout
+                outputs: trio.clone()
+            }).failed == 0
+            assert runtime.workspaces.deck(workspace).is_monocle()
+            let start = test_frame_of(a)
+
+            let from = (start.x + 530, start.y + 13)
+            let tracker = gesture_tracker_default()
+            gesture_tracker_begin_at(mut tracker, [(a, start)], .Some(from))
+            let far = test_rect(start.x + 100, start.y + 76, start.width, start.height)
+            Backend.TestControl.set_frame(a, far)
+            let .Some(preview) = gesture_tracker_preview(
+                mut tracker,
+                { _ => .Some(far) },
+                .Some((from.0 + 100, from.1 + 76)),
+            ) else {
+                assert false
+                return
+            }
+            assert FloatDragSuite.run_command(mut runtime, .Gesture {
+                gesture: preview
+                phase: .Preview
+                outputs: trio.clone()
+            }).failed == 0
+
+            let held_frame = test_rect(start.x + held, start.y + held, start.width, start.height)
+            let to = (from.0 + held, from.1 + held)
+            Backend.TestControl.set_frame(a, held_frame)
+            let .Some(release) = gesture_tracker_finish(
+                mut tracker,
+                { _ => .Some(held_frame) },
+                .Some(to),
+            ) else {
+                assert false
+                return
+            }
+            assert FloatDragSuite.run_command(mut runtime, .Gesture {
+                gesture: release
+                phase: .Commit
+                outputs: trio.clone()
+            }).failed == 0
+            for _ in 0..3 {
+                assert FloatDragSuite.run_command(mut runtime, .Action {
+                    action: .Retile
+                    outputs: trio.clone()
+                }).failed == 0
+            }
+            assert runtime.workspaces.deck(workspace).is_monocle()
+            assert start == test_rect(2730, -124, 1100, 1700)
+            assert test_frame_of(a) == start
+            assert test_frame_of(b) == start
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/fullscreen_frame_move.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "float_drag: fullscreen tile cross drop" {
+    provide { Backend.Memory } {
+        let main = spaceman.WorkspaceId.one()
+        let right = test_ws(9)
+        let trio = FloatDragSuite.trio_outputs()
+        let w10 = test_window(10)
+
+        for fullscreen in [false, true] {
+            let runtime = FloatDragSuite.setup_fullscreen_frame_move(
+                "columns",
+                [
+                    (10u32, main, test_rect(0, 30, 2560, 1410)),
+                    (90u32, right, test_rect(2560, -539, 1440, 2530)),
+                ],
+            )
+            assert FloatDragSuite.run_command(mut runtime, .Action {
+                action: .Retile
+                outputs: trio.clone()
+            }).failed == 0
+            if fullscreen {
+                assert FloatDragSuite.run_command(mut runtime, .Action {
+                    action: .ToggleFullscreenLayout
+                    outputs: trio.clone()
+                }).failed == 0
+                assert runtime.workspaces.deck(main).is_monocle()
+            }
+            FloatDragSuite.drag_window_ten(mut runtime, (1700, 42), (3200, 42))
+            for _ in 0..3 {
+                assert FloatDragSuite.run_command(mut runtime, .Action {
+                    action: .Retile
+                    outputs: trio.clone()
+                }).failed == 0
+            }
+            assert runtime.workspaces.workspace_of(w10) == .Some(right)
+            let frame = test_frame_of(w10)
+            assert trio.displays()[2].frame.contains_center(frame)
+        }
+
+        // Releasing with the pointer still on the Fullscreen display restores the tile back onto main.
+        let runtime = FloatDragSuite.setup_fullscreen_frame_move(
+            "columns",
+            [
+                (10u32, main, test_rect(0, 30, 2560, 1410)),
+                (90u32, right, test_rect(2560, -539, 1440, 2530)),
+            ],
+        )
+        assert FloatDragSuite.run_command(mut runtime, .Action {
+            action: .Retile
+            outputs: trio.clone()
+        }).failed == 0
+        assert FloatDragSuite.run_command(mut runtime, .Action {
+            action: .ToggleFullscreenLayout
+            outputs: trio.clone()
+        }).failed == 0
+        let start = test_frame_of(w10)
+        FloatDragSuite.drag_window_ten(mut runtime, (200, 42), (2300, 42))
+        for _ in 0..3 {
+            assert FloatDragSuite.run_command(mut runtime, .Action {
+                action: .Retile
+                outputs: trio.clone()
+            }).failed == 0
+        }
+        assert runtime.workspaces.workspace_of(w10) == .Some(main)
+        assert test_frame_of(w10) == start
+    }
+}
+
+test "float_drag: external move is not an apply bounce" {
+    provide { Backend.Memory } {
+        let main = spaceman.WorkspaceId.one()
+        let right = test_ws(9)
+        let trio = FloatDragSuite.trio_outputs()
+        let found: Vec<bool> = []
+        for recent_write in [false, true] {
+            let moved = test_window(10)
+            let start = test_rect(0, 30, 2560, 1410)
+            let end = test_rect(1500, 30, 2560, 1410)
+            let initial = if recent_write { test_rect(100, 100, 900, 700) } else { start }
+            let runtime = FloatDragSuite.setup_fullscreen_frame_move(
+                "columns",
+                [
+                    (10u32, main, initial),
+                    (90u32, right, test_rect(2560, -539, 1440, 2530)),
+                ],
+            )
+            assert FloatDragSuite.run_command(mut runtime, .Action {
+                action: .Retile
+                outputs: trio.clone()
+            }).failed == 0
+            assert test_frame_of(moved) == start
+            assert runtime.frame_state[main.index()].applied.contains(moved) == recent_write
+            Backend.TestControl.set_frame(moved, end)
+            assert trio.displays()[2].frame.contains_center(end)
+            for _ in 0..4 {
+                assert FloatDragSuite.run_command(mut runtime, .Action {
+                    action: .Retile
+                    outputs: trio.clone()
+                }).failed == 0
+            }
+            let frame = test_frame_of(moved)
+            assert runtime.workspaces.workspace_of(moved) == .Some(main)
+            found.push(frame == start)
+        }
+        assert found == [true, true]
+    }
+}
+
+test "float_drag: preview drag and resize of non-tile windows skip cycle_workspace snapshot" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let unmanaged = test_window(99)
+        FloatDragSuite.seed_two_windows_titled_notes(10)
+        let runtime = test_runtime()
+        let _ = FloatDragSuite.act(mut runtime, .Retile)
+        let _ = FloatDragSuite.act(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(spaceman.WorkspaceId.one())
+
+        let before = fake_inspect_state { s => s.snapshot_count }
+        for target in [w10, unmanaged] {
+            let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+                gesture: FinalGesture.drop(target, (300, 300))
+                phase: .Preview
+                outputs: test_outputs()
+            })
+            let _ = FloatDragSuite.run_command(mut runtime, .Gesture {
+                gesture: .Resize { window: target, frame: test_rect(50, 50, 400, 400) }
+                phase: .Preview
+                outputs: test_outputs()
+            })
+        }
+        assert (fake_inspect_state { s => s.snapshot_count }) == before
+    }
+}
+
+test "float_drag: dropping a float onto an unmanaged display returns None instead of failing" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let w10 = test_window(10)
+        let outputs = test_outputs()
+        Backend.TestControl.set_frame(w10, test_rect(100, 100, 300, 300))
+        Backend.TestControl.set_focused(.Some(w10))
+        Backend.TestControl.set_frontmost(.Some(w10.app))
+        let runtime = WorkspaceRuntime.new(
+            .Main,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .None,
+        )
+        test_bind(mut runtime, one, w10)
+        assert (try toggle_float_window(mut runtime, w10, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(one)
+
+        // Move the float's center onto the unmanaged secondary display (1000..2000).
+        Backend.TestControl.set_server_frame(w10, test_rect(1200, 100, 300, 300))
+        let dropped = try drop_floating_window(mut runtime, w10, outputs)
+        assert dropped is .Ok(.None)
+        assert runtime.workspaces.floating_workspace_of(w10) == .Some(one)
+    }
+}

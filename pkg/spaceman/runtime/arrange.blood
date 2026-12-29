@@ -1,0 +1,365 @@
+/// The setup tour's arrangement on the worker: the title-free inventory its plan is made from, the
+/// one-shot move of the open windows onto their workspaces, and its undo.
+///
+/// An arrangement is not a rule. Windows no workspace owns yet are routed once, through the same
+/// path a `route` rule takes, as the next cycle adopts them; windows already owned move as a hand
+/// move does. Nothing here is written to `config.toml`.
+namespace spaceman.runtime
+
+@derive(Eq, Show)
+priv struct ArrangeState {
+    /// Where the arrangement sends windows no workspace owns yet, until the cycle that adopts them
+    /// has run.
+    priv targets: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.WorkspaceId>
+    /// Windows no workspace owns yet that the arrangement floats by hand once adopted.
+    priv floats: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Each window's frame before the last arrangement, for Undo.
+    priv undo: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    /// How many windows couldn't be resized back on the last Undo (`.Some` only when > 0).
+    priv undo_kept: Option<u64>
+}
+
+priv fn arrange_state_default() -> ArrangeState {
+    ArrangeState {
+        targets: std.BTreeMap.new()
+        floats: std.BTreeSet.new()
+        undo: std.BTreeMap.new()
+        undo_kept: .None
+    }
+}
+
+/// Concise notice when Undo restored parked windows but some windows kept their tiled size.
+pub fn undo_partial_restore_message(kept: u64) -> Option<str> {
+    match kept {
+        0 => .None
+        1 => .Some("1 window kept its tiled size")
+        count => .Some("$count windows kept their tiled size")
+    }
+}
+
+priv fn ArrangeState.is_arrangeable(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    runtime.workspaces.is_enabled(workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+}
+
+priv fn ArrangeState.lane_for(
+    runtime: WorkspaceRuntime,
+    display: DisplayOutput,
+    outputs: DisplayOutputs,
+) -> spaceman.OnboardingPlan.Lane {
+    let workspaces: Vec<spaceman.WorkspaceId> = []
+    for workspace in runtime.config.ordered_workspaces() {
+        if workspace.number().is_some()
+            && ArrangeState.is_arrangeable(runtime, workspace)
+            && outputs.resolve(runtime.workspaces.assignment(workspace)).id == display.id
+        {
+            workspaces.push(workspace)
+        }
+    }
+    spaceman.OnboardingPlan.Lane {
+        width: display.frame.width
+        workspaces: move workspaces
+    }
+}
+
+/// The workspace an arrangement under way gives `window`.
+priv fn arranged_target(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.WorkspaceId> {
+    match runtime.arranging.targets.get_cloned(window) {
+        .Some(target) if ArrangeState.is_arrangeable(runtime, target) => .Some(target)
+        _ => .None
+    }
+}
+
+/// Whether an arrangement under way floats `window` (owned by no workspace yet) by hand.
+priv fn arranged_float(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    runtime.arranging.floats.contains(window)
+}
+
+/// The open windows by app, with each display's width and numbered workspaces. Only bundle IDs,
+/// sizes and resizability leave here; an unreadable desktop is an empty inventory.
+priv fn build_inventory(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> spaceman.OnboardingPlan.Inventory needs { Backend } {
+    let main_display = outputs.main().to_owned()
+    let main = ArrangeState.lane_for(runtime, main_display, outputs)
+    let secondary: Option<spaceman.OnboardingPlan.Lane> = match outputs.secondary() {
+        .Some(display) => {
+            let lane = ArrangeState.lane_for(runtime, display.to_owned(), outputs)
+            if lane.workspaces.is_empty() {
+                .None
+            } else {
+                .Some(move lane)
+            }
+        }
+        .None => .None
+    }
+    let observation = match try Backend.snapshot(0, outputs) {
+        .Ok(observed) => move observed
+        .Err(error) => {
+            Backend.log("setup inventory unavailable: ${error.to_str()}")
+            return spaceman.OnboardingPlan.Inventory {
+                apps: []
+                main: move main
+                secondary: move secondary
+            }
+        }
+    }
+    let observed: std.BTreeSet<spaceman.PhysicalWindowId> = std.BTreeSet.new()
+    let filtered_apps: Vec<spaceman.AppObservation> = []
+    let cycle = observation.cycle
+    let mouse_down = observation.mouse_down
+    for application in move observation.applications {
+        match move application {
+            .Complete { app, focused, windows } => {
+                let kept: Vec<spaceman.ObservedWindow> = []
+                for window in move windows {
+                    if !runtime.config.patch(app.bundle_id, window).is_ignored() {
+                        let _ = observed.insert(window.id)
+                        kept.push(move window)
+                    }
+                }
+                filtered_apps.push(.Complete { app: move app, focused, windows: move kept })
+            }
+            other => filtered_apps.push(move other)
+        }
+    }
+    let filtered = spaceman.NativeObservation {
+        cycle
+        mouse_down
+        applications: move filtered_apps
+    }
+    let inventory = spaceman.OnboardingPlan.Inventory.from_observation(
+        filtered,
+        move main,
+        move secondary,
+    )
+    // Windows parked on hidden workspaces are open too.
+    let parked: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for (window, frame) in park_table_entries(runtime.parked) {
+        if !observed.contains(window) {
+            parked.push((window, frame))
+        }
+    }
+    parked.sort_by_key { entry => entry.0 }
+    for (window, frame) in parked {
+        let resizable = runtime.workspaces.workspace_of(window).is_some()
+            || runtime.workspaces.is_manual_float(window)
+        if runtime_bundle_id(runtime, window.app) is .Some(bundle_id) {
+            inventory.record_window(
+                bundle_id,
+                spaceman.OnboardingPlan.Window {
+                    resizable
+                    width: frame.width
+                    height: frame.height
+                },
+            )
+        }
+    }
+    inventory
+}
+
+/// Moves the open windows onto the workspaces `arrangement` gives their apps. Each app's resizable
+/// windows take its slots in window order; windows past the last slot follow it.
+priv fn arrange_windows(
+    mut runtime: WorkspaceRuntime,
+    arrangement: spaceman.OnboardingPlan.Arrangement,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let observation = match try Backend.snapshot(0, outputs) {
+        .Ok(observed) => move observed
+        .Err(error) => fail .Message("Observation error: ${error.to_str()}")
+    }
+    runtime.arranging = arrange_state_default()
+    let visible = visible_workspaces(runtime, outputs)
+    let taken: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let moves: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    let floats: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    for application in move observation.applications {
+        let .Complete { app, windows, .. } = move application else {
+            continue
+        }
+        let kept: Vec<spaceman.ObservedWindow> = []
+        for window in move windows {
+            if !runtime.config.patch(app.bundle_id, window).is_ignored() {
+                kept.push(move window)
+            }
+        }
+        kept.sort_by_key { window => window.id }
+        for window in kept {
+            runtime.arranging.undo.insert(window.id, window.frame)
+        }
+        let .Some(app_index) = (arrangement.apps.find_index { candidate =>
+            candidate.bundle_id == app.bundle_id
+        }) else {
+            continue
+        }
+        let slots = arrangement.apps[app_index].slots.clone()
+        if slots.is_empty() {
+            continue
+        }
+        let arranged_bundle = arrangement.apps[app_index].bundle_id.clone()
+        let last_slot = slots.len() - 1
+        for window in kept {
+            if !window.resizable {
+                continue
+            }
+            let index = taken.get_cloned(arranged_bundle).unwrap_or(0)
+            let slot_index = if index < last_slot { index } else { last_slot }
+            let slot = slots[slot_index]
+            taken.insert(arranged_bundle.clone(), index + 1)
+            match slot {
+                .Tile { workspace: target } => {
+                    if !ArrangeState.is_arrangeable(runtime, target) {
+                        continue
+                    }
+                    let is_scratchpad =
+                        runtime.workspaces.residency(window.id) is .Some(.Scratchpad)
+                    let on_managed_display = visible.any { resolved =>
+                        runtime.scope.manages_selector(resolved.selector)
+                            && resolved.screen.contains_center(window.frame)
+                    }
+                    if runtime.config.float_new_windows()
+                        && on_managed_display
+                        && runtime.workspaces.workspace_of(window.id).is_none()
+                        && !is_scratchpad
+                        && !runtime.config.patch(app.bundle_id, window).floats()
+                    {
+                        runtime.workspaces.forget_floating(window.id)
+                        runtime.arranging.targets.insert(window.id, target)
+                    } else {
+                        match runtime.workspaces.workspace_of_any(window.id) {
+                            .Some(owner) => {
+                                if owner != target {
+                                    moves.push((window.id, target))
+                                }
+                            }
+                            .None => runtime.arranging.targets.insert(window.id, target)
+                        }
+                    }
+                }
+                .Float => match runtime.workspaces.workspace_of(window.id) {
+                    .Some(owner) => floats.push((window.id, owner))
+                    .None => {
+                        let _ = runtime.arranging.floats.insert(window.id)
+                    }
+                }
+            }
+        }
+    }
+    Backend.log("arrange: ${runtime.arranging.targets.len()} window(s) routed, ${moves.len()} moved, ${floats.len()} floated")
+    for (window, owner) in floats {
+        let canvas = layout_settings(runtime, output_for(runtime.workspaces, owner, outputs)).canvas()
+        forget_window_on(mut runtime, owner, window, canvas)
+        runtime.workspaces.float(window, owner, .Manual)
+    }
+    let failed: u64 = 0
+    for (window, target) in moves {
+        match try move_window_without_hand_note(mut runtime, window, target, outputs.clone()) {
+            .Ok(moved_status) => {
+                failed += moved_status.failed
+            }
+            .Err(error) => {
+                Backend.log("arrange: a window stayed where it was: ${error.to_str()}")
+                failed += 1
+            }
+        }
+    }
+    let cycled = try cycle_workspace(mut runtime, outputs.clone())
+    runtime.arranging.targets.clear()
+    runtime.arranging.floats.clear()
+    let status = match move cycled {
+        .Ok(cycle_status) => move cycle_status
+        .Err(error) => fail move error
+    }
+    // A window routed to a workspace on screen joins its tiles now, not a cycle later.
+    for resolved in visible_workspaces(runtime, outputs) {
+        if runtime.scope.manages_selector(resolved.selector) {
+            failed += layout_workspace(mut runtime, resolved.workspace, resolved.output).failed
+        }
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    status.failed += failed
+    status
+}
+
+/// Puts every window the last arrangement saw back at the frame it had, owned by no workspace,
+/// after restoring everything parked: the desktop as it was before Arrange.
+priv fn undo_window_arrangement(
+    mut runtime: WorkspaceRuntime,
+    outputs: Option<view DisplayOutputs>,
+) -> WorkerResult needs { Backend } {
+    abandon_gesture(mut runtime, outputs)
+    if outputs is .Some(known) {
+        let known_outputs = known.to_owned()
+        runtime_note_outputs(mut runtime, known_outputs)
+    }
+    let previous = std.mem.replace(mut runtime.arranging, arrange_state_default())
+    let windows = previous.undo.entries_cloned()
+    // A parked window comes back straight to where it was, not to its tile.
+    for (window, original) in windows {
+        if park_table_contains(runtime.parked, window) {
+            let _ = record_recovery(mut runtime, window, original)
+        }
+    }
+    let requested = park_table_len(runtime.parked)
+    cancel_scratchpad_summons(mut runtime)
+    departed_spaces_clear(mut runtime.space_transition.departed_layouts)
+    let failed = restore_all_parked(mut runtime)
+    clear_restored_scratchpad(mut runtime)
+    runtime_journal_restore(mut runtime, "undo arrangement", requested, failed)
+    let output = match outputs {
+        .Some(known) => known.union()
+        .None => spaceman.Rect {}
+    }
+    let placements: Vec<spaceman.Placement> = []
+    let index: u64 = 0
+    for (window, original) in windows {
+        if !park_table_contains(runtime.parked, window) {
+            placements.push(spaceman.Placement {
+                slot: spaceman.SlotId.new(index)
+                window: .Some(window)
+                frame: original
+            })
+            index += 1
+        }
+    }
+    let results = Backend.apply_managed(
+        placements.view_of(),
+        spaceman.Settings.for_output(output),
+        runtime.cancel_policy,
+    )
+    let kept: u64 = 0
+    for result in results {
+        if !(result.outcome is .Applied || result.outcome is .Gone) {
+            kept += 1
+        }
+    }
+    if kept > 0 {
+        Backend.log("undo arrangement: $kept window(s) kept their tiled size")
+        runtime.arranging.undo_kept = .Some(kept)
+    }
+    for (window, _) in windows {
+        if !park_table_contains(runtime.parked, window)
+            && runtime.workspaces.workspace_of_any(window) is .Some(owner)
+        {
+            forget_window(mut runtime, owner, window)
+        }
+    }
+    flush_workspace_state(mut runtime)
+    runtime_restored(failed)
+}
+
+/// Takes the count of windows whose original size Undo couldn't restore, once.
+priv fn runtime_take_undo_kept(mut runtime: WorkspaceRuntime) -> Option<u64> {
+    runtime.arranging.undo_kept.take()
+}

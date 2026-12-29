@@ -1,0 +1,2481 @@
+/// Ported frozen-oracle layout, dwindle, minimum-size, spacing, arrangement, and stacked-resize
+/// tests from `src/app/tests/dwindle.rs` (12), `layout.rs` (14), `minimums.rs` (11), `spacing.rs`
+/// (6), `arrange.rs` (7), `stacked_resize.rs` (6 of 12), and
+/// `reported/dwindle_split_after_focus.rs` (1).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct LayoutSuite {
+}
+
+@derive(Copy, Eq)
+priv enum LayoutSuite.ResizeMode {
+    Skip
+    Grow
+}
+
+@derive(Copy, Eq)
+priv enum LayoutSuite.SwapInput {
+    Keyboard
+    Pointer
+}
+
+priv struct LayoutSuite.OpenApp {
+    priv bundle_id: str
+    priv pid: i32
+    priv windows: Vec<(u32, spaceman.Rect)>
+}
+
+priv const LAYOUT_SUITE_CHROME: str = "com.google.Chrome"
+priv const LAYOUT_SUITE_TERMINAL: str = "com.apple.Terminal"
+priv const LAYOUT_SUITE_STICKIES: str = "com.apple.Stickies"
+priv const LAYOUT_SUITE_SECRET_TITLE: str = "Quarterly numbers, do not share"
+
+priv fn LayoutSuite.columns_config() -> spaceman.config.Config {
+    test_parse_config("version = 1\n[settings]\nlayout = \"columns\"\n")
+}
+
+priv fn LayoutSuite.spaced_config() -> spaceman.config.Config {
+    test_parse_config(
+        "version = 1\n[settings]\nsingle_window_max_width = 640\n[settings.gaps]\ninner = 10\nleft = 20\ntop = 30\n",
+    )
+}
+
+priv fn LayoutSuite.config_with_inner_gap(inner: i32) -> spaceman.config.Config {
+    test_parse_config("version = 1\n[settings.gaps]\ninner = $inner\n")
+}
+
+priv fn LayoutSuite.landscape_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: test_rect(0, 0, 1280, 800)
+            is_main: true
+        },
+    ])
+}
+
+priv fn LayoutSuite.portrait_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "portrait-id"
+            name: "Portrait"
+            frame: test_rect(0, 0, 1080, 1920)
+            is_main: true
+        },
+    ])
+}
+
+priv fn LayoutSuite.focused_window() -> Option<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.focused }
+}
+
+priv fn LayoutSuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn LayoutSuite.run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    LayoutSuite.require_ok(test_run_action(mut runtime, move action, move outputs))
+}
+
+priv fn LayoutSuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> CycleStatus needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, .. }) => LayoutSuite.require_ok(move result)
+        _ => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn LayoutSuite.retile(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let status = LayoutSuite.run_action(mut runtime, .Retile, test_outputs())
+    assert status.failed == 0
+}
+
+priv fn LayoutSuite.open_dwindle_windows(
+    outputs: DisplayOutputs,
+    ids: [u32],
+    move config: spaceman.config.Config,
+) -> (WorkspaceRuntime, Vec<spaceman.PhysicalWindowId>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let windows: Vec<spaceman.PhysicalWindowId> = []
+    for id in ids {
+        windows.push(test_window(id))
+    }
+    Backend.TestControl.set_focused(.Some(windows[0]))
+    let runtime = test_runtime_with_config(move config)
+    let active: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let index: i32 = 0
+    for win in windows {
+        let initial = test_frame(50 + index * 50)
+        Backend.TestControl.set_frame(win, initial)
+        active.push((win, initial))
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            win,
+            active.view_of(),
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        index = index + 1
+    }
+    (move runtime, move windows)
+}
+
+priv fn LayoutSuite.restart_runtime(
+    runtime: WorkspaceRuntime,
+    focused: spaceman.PhysicalWindowId,
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    let json = runtime.workspaces.state().to_json_str()
+    let restored_state = match (try spaceman.WorkspaceState.from_json_str(json)) {
+        .Ok(state) => state
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceState.default()
+        }
+    }
+    let frames = fake_inspect_state { s => s.frames.clone() }
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.frames = frames.clone()
+        s.focused = .Some(focused)
+    }
+    WorkspaceRuntime.new(.Both, std.BTreeMap.new(), move config, .Some(move restored_state))
+}
+
+priv fn LayoutSuite.strip_substring(text: str, needle: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let remaining = text.clone()
+    while true {
+        let split: std.Result<std.text.Pair, std.NotFound> = try {
+            .Ok(std.text.split_once(remaining, needle)?)
+        } catch {
+            missing => .Err(missing)
+        }
+        match move split {
+            .Ok(pair) => {
+                let std.text.Pair { before, after } = move pair
+                out.push(before)
+                remaining = move after
+            }
+            .Err(_) => {
+                out.push(remaining)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn LayoutSuite.tiled_with_minimums(
+    windows: [(spaceman.PhysicalWindowId, i32)],
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        for (win, minimum) in windows {
+            s.frames.insert(win, test_frame(0))
+            if minimum > 0 {
+                s.minimum_widths.insert(win, minimum)
+            }
+        }
+    }
+    let runtime = test_runtime()
+    for (win, _) in windows {
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+    }
+    runtime
+}
+
+priv fn LayoutSuite.tile_frames(runtime: WorkspaceRuntime) -> Vec<spaceman.Rect> {
+    let settings = spaceman.Settings.for_output(test_outputs().main().frame)
+    let placements = runtime.workspaces.engine(spaceman.WorkspaceId.one()).placements(settings)
+    let frames: Vec<spaceman.Rect> = []
+    for placement in placements {
+        frames.push(placement.frame)
+    }
+    frames
+}
+
+priv fn LayoutSuite.tile_widths(runtime: WorkspaceRuntime) -> Vec<i32> {
+    let widths: Vec<i32> = []
+    for rect in LayoutSuite.tile_frames(runtime) {
+        widths.push(rect.width)
+    }
+    widths
+}
+
+priv fn LayoutSuite.observe_at_origin(
+    windows: [spaceman.PhysicalWindowId],
+) -> spaceman.NativeObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for win in windows {
+        observed.push(test_observed(win, test_frame(0)))
+    }
+    spaceman.NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: windows[0].app
+                    bundle_id: "com.example.Test"
+                }
+                focused: .Some(windows[0])
+                windows: move observed
+            },
+        ]
+    }
+}
+
+priv fn LayoutSuite.app_window(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), id)
+}
+
+priv fn LayoutSuite.seed_desktop(
+    apps: [LayoutSuite.OpenApp],
+) needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let applications: Vec<spaceman.AppObservation> = []
+    for entry in apps {
+        let observed: Vec<spaceman.ObservedWindow> = []
+        for (id, rect) in entry.windows {
+            let win = LayoutSuite.app_window(entry.pid, id)
+            Backend.TestControl.set_frame(win, rect)
+            observed.push(spaceman.ObservedWindow {
+                id: win
+                frame: rect
+                resizable: true
+                title: .Some(LAYOUT_SUITE_SECRET_TITLE.clone())
+                document: .None
+            })
+        }
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: test_app(entry.pid)
+                bundle_id: entry.bundle_id.clone()
+            }
+            focused: .None
+            windows: move observed
+        })
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }))
+}
+
+priv fn LayoutSuite.arranged_tiles(
+    bundle_id: str,
+    workspaces: [spaceman.WorkspaceId],
+) -> spaceman.OnboardingPlan.ArrangedApp {
+    let slots: Vec<spaceman.OnboardingPlan.ArrangedSlot> = []
+    for workspace in workspaces {
+        slots.push(.Tile { workspace })
+    }
+    spaceman.OnboardingPlan.ArrangedApp {
+        bundle_id: bundle_id.clone()
+        slots: move slots
+    }
+}
+
+priv fn LayoutSuite.seed_first_run() -> spaceman.OnboardingPlan.Arrangement needs { Backend.TestControl } {
+    let apps: Vec<LayoutSuite.OpenApp> = [
+        LayoutSuite.OpenApp {
+            bundle_id: LAYOUT_SUITE_CHROME.clone()
+            pid: 10
+            windows: [
+                (1u32, test_frame(40)),
+                (2u32, test_frame(80)),
+                (3u32, test_frame(120)),
+                (4u32, test_frame(160)),
+            ]
+        },
+        LayoutSuite.OpenApp {
+            bundle_id: LAYOUT_SUITE_TERMINAL.clone()
+            pid: 11
+            windows: [(5u32, test_frame(200))]
+        },
+        LayoutSuite.OpenApp {
+            bundle_id: LAYOUT_SUITE_STICKIES.clone()
+            pid: 12
+            windows: [(6u32, test_rect(600, 400, 200, 180))]
+        },
+    ]
+    LayoutSuite.seed_desktop(apps.view_of())
+    let one = spaceman.WorkspaceId.one()
+    let two = spaceman.WorkspaceId.two()
+    spaceman.OnboardingPlan.Arrangement {
+        apps: [
+            LayoutSuite.arranged_tiles(LAYOUT_SUITE_CHROME, [one, one, two, two]),
+            LayoutSuite.arranged_tiles(LAYOUT_SUITE_TERMINAL, [two]),
+            spaceman.OnboardingPlan.ArrangedApp {
+                bundle_id: LAYOUT_SUITE_STICKIES.clone()
+                slots: [.Float]
+            },
+        ]
+    }
+}
+
+priv fn LayoutSuite.has_apply_for(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Apply { window, .. } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn LayoutSuite.stacked_pair() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let a = test_window(10)
+    let b = test_window(11)
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.focused = .Some(a)
+        s.frames.insert(a, test_frame(0))
+        s.frames.insert(b, test_frame(0))
+        s.minimum_widths.insert(a, 600)
+        s.minimum_widths.insert(b, 600)
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    let main = test_outputs().main().frame
+    let _ = layout_workspace(mut runtime, one, main)
+    let _ = layout_workspace(mut runtime, one, main)
+    (move runtime, a, b)
+}
+
+priv fn LayoutSuite.side_by_side_when_wider(
+    mode: LayoutSuite.ResizeMode,
+) -> bool needs { Backend, Backend.TestControl } {
+    let (runtime, a, b) = LayoutSuite.stacked_pair()
+    assert test_frame_of(a).x == test_frame_of(b).x
+    let before = runtime.workspaces.state()
+    if mode == .Grow {
+        let stacked_a = test_frame_of(a)
+        let stacked_b = test_frame_of(b)
+        let _ = LayoutSuite.require_ok(try resize_focused(mut runtime, .Grow, test_outputs()))
+        assert runtime.workspaces.state() == before
+        assert test_frame_of(a) != stacked_a || test_frame_of(b) != stacked_b
+    }
+    let main = test_outputs().main().frame
+    let wide = test_rect(main.x, main.y, 1400, main.height)
+    let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), wide)
+    test_frame_of(a).x != test_frame_of(b).x
+}
+
+priv fn LayoutSuite.swap_retains_requested_row(
+    input: LayoutSuite.SwapInput,
+) needs { Backend, Backend.TestControl } {
+    let (runtime, a, b) = LayoutSuite.stacked_pair()
+    let one = spaceman.WorkspaceId.one()
+    let command: WorkerCommand = match input {
+        .Pointer => {
+            let target = test_frame_of(b)
+            .Gesture {
+                gesture: FinalGesture.drop(
+                    a,
+                    (target.x + target.width / 2, target.y + target.height / 2),
+                )
+                phase: .Commit
+                outputs: test_outputs()
+            }
+        }
+        .Keyboard => .Action {
+            action: .Reorder { direction: .Down }
+            outputs: test_outputs()
+        }
+    }
+    let status = LayoutSuite.run_command(mut runtime, move command)
+    assert status.failed == 0
+    assert runtime.workspaces.engine(one).bound_windows() == [b, a]
+    assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+
+    let main = test_outputs().main().frame
+    let wide = test_rect(main.x, main.y, 1400, main.height)
+    let _ = layout_workspace(mut runtime, one, wide)
+    assert test_frame_of(b).x == 0
+    assert test_frame_of(a).x > test_frame_of(b).x
+
+    let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+        assert false
+        return
+    }
+    let frames = fake_inspect_state { s => s.frames.clone() }
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.frames = frames.clone()
+        s.focused = .Some(a)
+    }
+    let restored = WorkspaceRuntime.new(
+        .Both,
+        std.BTreeMap.new(),
+        spaceman.config.Config.default(),
+        .Some(move saved),
+    )
+    let _ = layout_workspace(mut restored, one, wide)
+    assert test_frame_of(b).x == 0
+    assert test_frame_of(a).x > test_frame_of(b).x
+}
+
+priv fn LayoutSuite.three_with_minimums(
+    min_a: i32,
+    min_b: i32,
+    min_c: i32,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let a = test_window(10)
+    let b = test_window(20)
+    let c = test_window(30)
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.focused = .Some(a)
+        s.frames.insert(a, test_frame(0))
+        s.frames.insert(b, test_frame(0))
+        s.frames.insert(c, test_frame(0))
+        s.minimum_widths.insert(a, min_a)
+        s.minimum_widths.insert(b, min_b)
+        s.minimum_widths.insert(c, min_c)
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    test_bind(mut runtime, one, c)
+    let main = test_outputs().main().frame
+    let _ = layout_workspace(mut runtime, one, main)
+    let _ = layout_workspace(mut runtime, one, main)
+    fake_update_state { mut s => s.workspace_state = .None }
+    (move runtime, a, b, c)
+}
+
+priv fn LayoutSuite.b_beside_a_over_c(
+    a: spaceman.PhysicalWindowId,
+    b: spaceman.PhysicalWindowId,
+    c: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let fa = test_frame_of(a)
+    let fb = test_frame_of(b)
+    let fc = test_frame_of(c)
+    fb == test_rect(0, 0, 700, 800) && fa.x == 700 && fc.x == 700 && fa.y < fc.y
+}
+
+priv fn LayoutSuite.reported_trio_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "center"
+            name: "center"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "left"
+            name: "left"
+            frame: test_rect(-1440, -583, 1440, 2530)
+            is_main: false
+        },
+        DisplayOutput {
+            id: "right"
+            name: "right"
+            frame: test_rect(2560, -539, 1440, 2530)
+            is_main: false
+        },
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// dwindle.rs (12 tests)
+// ---------------------------------------------------------------------------
+
+test "layout: dwindle default tiles one to four windows on landscape and re-expands on close" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let w3 = test_window(12)
+        let w4 = test_window(13)
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w1,
+            [(w1, test_frame(50))],
+        )))
+        let runtime = test_runtime()
+        let outputs = LayoutSuite.landscape_outputs()
+
+        // 1 window -> 100%.
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 1280, 800)
+
+        // 2 windows -> 50% | 50%.
+        Backend.TestControl.set_frame(w2, test_frame(100))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w2,
+            [(w1, test_frame(50)), (w2, test_frame(100))],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w2) == test_rect(640, 0, 640, 800)
+
+        // 3 windows -> [ w1 | (w2 / w3) ].
+        Backend.TestControl.set_frame(w3, test_frame(150))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w3,
+            [(w1, test_frame(50)), (w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w2) == test_rect(640, 0, 640, 400)
+        assert test_frame_of(w3) == test_rect(640, 400, 640, 400)
+
+        // 4 windows -> [ w1 | (w2 / (w3 | w4)) ].
+        Backend.TestControl.set_frame(w4, test_frame(200))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w4,
+            [
+                (w1, test_frame(50)),
+                (w2, test_frame(100)),
+                (w3, test_frame(150)),
+                (w4, test_frame(200)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w2) == test_rect(640, 0, 640, 400)
+        assert test_frame_of(w3) == test_rect(640, 400, 320, 400)
+        assert test_frame_of(w4) == test_rect(960, 400, 320, 400)
+
+        // Close w4 -> w3 re-expands to the full bottom-right cell.
+        Backend.TestControl.remove_frame(w4)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w3,
+            [(w1, test_frame(50)), (w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w3) == test_rect(640, 400, 640, 400)
+
+        // Close w1 -> surviving auto-chosen (w2 / w3) re-orients to two columns (w2 | w3) (#342).
+        Backend.TestControl.remove_frame(w1)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w2,
+            [(w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(w2) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w3) == test_rect(640, 0, 640, 800)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).root_axis() == .Horizontal
+    }
+}
+
+test "layout: dwindle portrait display splits vertically first" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let w3 = test_window(12)
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        Backend.TestControl.set_frame(w2, test_frame(100))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w2,
+            [(w1, test_frame(50)), (w2, test_frame(100))],
+        )))
+        let runtime = test_runtime()
+        let outputs = LayoutSuite.portrait_outputs()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(w2) == test_rect(0, 960, 1080, 960)
+
+        Backend.TestControl.set_frame(w3, test_frame(150))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w3,
+            [(w1, test_frame(50)), (w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(w1) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(w2) == test_rect(0, 960, 540, 960)
+        assert test_frame_of(w3) == test_rect(540, 960, 540, 960)
+    }
+}
+
+test "layout: live config reload switches between dwindle and columns" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let w3 = test_window(12)
+        let w4 = test_window(13)
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        Backend.TestControl.set_frame(w2, test_frame(100))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w2,
+            [(w1, test_frame(50)), (w2, test_frame(100))],
+        )))
+        let runtime = test_runtime()
+        let outputs = LayoutSuite.landscape_outputs()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w2) == test_rect(640, 0, 640, 800)
+
+        runtime.replace_config(LayoutSuite.columns_config())
+        Backend.TestControl.set_frame(w3, test_frame(150))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w3,
+            [(w1, test_frame(50)), (w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let f1 = test_frame_of(w1)
+        let f2 = test_frame_of(w2)
+        let f3 = test_frame_of(w3)
+        assert f1.height == 800
+        assert f2.height == 800
+        assert f3.height == 800
+        assert f1.width + f2.width + f3.width == 1280
+
+        runtime.replace_config(spaceman.config.Config.default())
+        Backend.TestControl.set_frame(w4, test_frame(200))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w4,
+            [
+                (w1, test_frame(50)),
+                (w2, test_frame(100)),
+                (w3, test_frame(150)),
+                (w4, test_frame(200)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(w3).height == 400
+        assert test_frame_of(w4).height == 400
+        assert test_frame_of(w4).y == 400
+    }
+}
+
+test "layout: moving windows to another workspace follows dwindle layout" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let w3 = test_window(12)
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        Backend.TestControl.set_frame(w2, test_frame(100))
+        Backend.TestControl.set_frame(w3, test_frame(150))
+        let runtime = test_runtime()
+        let outputs = LayoutSuite.landscape_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+
+        runtime.workspaces.with_engine(two) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), w1))
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(2), w2))
+        }
+        runtime.workspaces.with_engine(one) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(3), w3))
+        }
+
+        let _ = LayoutSuite.require_ok(try move_window(mut runtime, w3, two, outputs.clone()))
+        let placements = runtime.workspaces.engine(two).placements(
+            spaceman.Settings.for_output(outputs.main().frame),
+        )
+        assert placements.len() == 3
+        assert placements[0].frame == test_rect(0, 0, 640, 800)
+        assert placements[1].frame == test_rect(640, 0, 640, 400)
+        assert placements[2].frame == test_rect(640, 400, 640, 400)
+    }
+}
+
+test "layout: dwindle supports axis toggle and fullscreen layout" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let w3 = test_window(12)
+        Backend.TestControl.set_focused(.Some(w2))
+        Backend.TestControl.set_frame(w1, test_frame(50))
+        Backend.TestControl.set_frame(w2, test_frame(100))
+        Backend.TestControl.set_frame(w3, test_frame(150))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w2,
+            [(w1, test_frame(50)), (w2, test_frame(100)), (w3, test_frame(150))],
+        )))
+        let runtime = test_runtime()
+        let outputs = LayoutSuite.landscape_outputs()
+        let one = spaceman.WorkspaceId.one()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(w1) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(w2) == test_rect(640, 0, 640, 400)
+        assert test_frame_of(w3) == test_rect(640, 400, 640, 400)
+
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, outputs.clone()))
+        assert runtime.workspaces.engine(one).root_axis() == .Vertical
+        assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
+        assert runtime.workspaces.deck(one).is_monocle()
+        assert test_frame_of(w2) == test_rect(0, 0, 1280, 800)
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, move outputs))
+        assert !runtime.workspaces.deck(one).is_monocle()
+        assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
+    }
+}
+
+test "layout: dwindle landscape closing first of four windows matches fresh three" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let (runtime, ws) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32, 13u32],
+            spaceman.config.Config.default(),
+        )
+        assert test_frame_of(ws[0]) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(ws[1]) == test_rect(640, 0, 640, 400)
+        assert test_frame_of(ws[2]) == test_rect(640, 400, 320, 400)
+        assert test_frame_of(ws[3]) == test_rect(960, 400, 320, 400)
+
+        Backend.TestControl.remove_frame(ws[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws[1],
+            [
+                (ws[1], test_frame_of(ws[1])),
+                (ws[2], test_frame_of(ws[2])),
+                (ws[3], test_frame_of(ws[3])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(ws[1]) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(ws[2]) == test_rect(640, 0, 640, 400)
+        assert test_frame_of(ws[3]) == test_rect(640, 400, 640, 400)
+    }
+}
+
+test "layout: dwindle portrait closing first of three and four windows reorients" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.portrait_outputs()
+        let (runtime, ws) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        assert test_frame_of(ws[0]) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(ws[1]) == test_rect(0, 960, 540, 960)
+        assert test_frame_of(ws[2]) == test_rect(540, 960, 540, 960)
+
+        Backend.TestControl.remove_frame(ws[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws[1],
+            [
+                (ws[1], test_frame_of(ws[1])),
+                (ws[2], test_frame_of(ws[2])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(ws[1]) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(ws[2]) == test_rect(0, 960, 1080, 960)
+
+        let (runtime_four, ws_four) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [20u32, 21u32, 22u32, 23u32],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.remove_frame(ws_four[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws_four[1],
+            [
+                (ws_four[1], test_frame_of(ws_four[1])),
+                (ws_four[2], test_frame_of(ws_four[2])),
+                (ws_four[3], test_frame_of(ws_four[3])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime_four, move outputs)
+        assert test_frame_of(ws_four[1]) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(ws_four[2]) == test_rect(0, 960, 540, 960)
+        assert test_frame_of(ws_four[3]) == test_rect(540, 960, 540, 960)
+    }
+}
+
+test "layout: dwindle reorients on move to workspace or display and on float" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let (rt1, ws1) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        let _ = LayoutSuite.require_ok(
+            try move_window(mut rt1, ws1[0], spaceman.WorkspaceId.two(), outputs.clone()),
+        )
+        assert test_frame_of(ws1[1]) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(ws1[2]) == test_rect(640, 0, 640, 800)
+
+        let dual = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1280, 800)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "side-id"
+                name: "Side"
+                frame: test_rect(1280, 0, 1080, 1920)
+                is_main: false
+            },
+        ])
+        let (rt2, ws2) = LayoutSuite.open_dwindle_windows(
+            dual,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        let _ = LayoutSuite.require_ok(
+            try move_window(mut rt2, ws2[0], spaceman.WorkspaceId.six(), move dual),
+        )
+        assert test_frame_of(ws2[1]) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(ws2[2]) == test_rect(640, 0, 640, 800)
+
+        let (rt3, ws3) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.set_focused(.Some(ws3[0]))
+        let _ = LayoutSuite.require_ok(try toggle_float(mut rt3, move outputs))
+        assert test_frame_of(ws3[1]) == test_rect(0, 0, 640, 800)
+        assert test_frame_of(ws3[2]) == test_rect(640, 0, 640, 800)
+
+        let portrait = LayoutSuite.portrait_outputs()
+        let (rt4, ws4) = LayoutSuite.open_dwindle_windows(
+            portrait,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.set_focused(.Some(ws4[0]))
+        let _ = LayoutSuite.require_ok(try toggle_float(mut rt4, move portrait))
+        assert test_frame_of(ws4[1]) == test_rect(0, 0, 1080, 960)
+        assert test_frame_of(ws4[2]) == test_rect(0, 960, 1080, 960)
+    }
+}
+
+test "layout: dwindle preserves manual option-slash drop and move splits across close and restart" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let w3 = test_window(12)
+
+        // 1. Option+/ flips 1 | 2 -> 1 / 2 (manual); opening and closing 3 across restart keeps 1 / 2.
+        let (rt1, ws1) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.set_focused(.Some(ws1[0]))
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut rt1, outputs.clone()))
+        assert test_frame_of(ws1[0]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws1[1]) == test_rect(0, 400, 1280, 400)
+
+        Backend.TestControl.set_frame(w3, test_frame(200))
+        Backend.TestControl.set_focused(.Some(ws1[1]))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws1[1],
+            [
+                (ws1[0], test_frame_of(ws1[0])),
+                (ws1[1], test_frame_of(ws1[1])),
+                (w3, test_frame(200)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt1, outputs.clone())
+
+        let rt1_restored = LayoutSuite.restart_runtime(
+            rt1,
+            ws1[0],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.remove_frame(w3)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws1[0],
+            [
+                (ws1[0], test_frame_of(ws1[0])),
+                (ws1[1], test_frame_of(ws1[1])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt1_restored, outputs.clone())
+        assert test_frame_of(ws1[0]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws1[1]) == test_rect(0, 400, 1280, 400)
+
+        // 2. Drag-drop places w3 below w2 inside 1 | (2 / 3); after restart, closing w1 keeps 2 / 3.
+        let (rt2, ws2) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        let _ = LayoutSuite.require_ok(try drop_window_tracked(
+            mut rt2,
+            ws2[2],
+            (960, 380),
+            .None,
+            .None,
+            .Commit,
+            outputs.clone(),
+        ))
+        let rt2_restored = LayoutSuite.restart_runtime(
+            rt2,
+            ws2[1],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.remove_frame(ws2[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws2[1],
+            [
+                (ws2[1], test_frame_of(ws2[1])),
+                (ws2[2], test_frame_of(ws2[2])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt2_restored, outputs.clone())
+        assert test_frame_of(ws2[1]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws2[2]) == test_rect(0, 400, 1280, 400)
+
+        // 3. Perpendicular reorder creates a manual vertical split (2 / 1) preserved across restart.
+        let (rt3, ws3) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.set_focused(.Some(ws3[0]))
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut rt3, .Down, outputs.clone()))
+        assert test_frame_of(ws3[1]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws3[0]) == test_rect(0, 400, 1280, 400)
+        let rt3_restored = LayoutSuite.restart_runtime(
+            rt3,
+            ws3[0],
+            spaceman.config.Config.default(),
+        )
+        Backend.TestControl.set_frame(w3, test_frame(200))
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws3[0],
+            [
+                (ws3[0], test_frame_of(ws3[0])),
+                (ws3[1], test_frame_of(ws3[1])),
+                (w3, test_frame(200)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt3_restored, outputs.clone())
+        Backend.TestControl.remove_frame(w3)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws3[0],
+            [
+                (ws3[0], test_frame_of(ws3[0])),
+                (ws3[1], test_frame_of(ws3[1])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt3_restored, move outputs)
+        assert test_frame_of(ws3[1]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws3[0]) == test_rect(0, 400, 1280, 400)
+    }
+}
+
+test "layout: dwindle reorient keeps order weights and untouched sibling splits" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let (rt1, ws1) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        let settings = layout_settings(rt1, outputs.main().frame)
+        let resized = rt1.workspaces.with_engine(one) { engine =>
+            engine.resize_window(ws1[1], test_rect(640, 0, 640, 600), settings, std.BTreeMap.new())
+        }
+        assert resized
+
+        Backend.TestControl.remove_frame(ws1[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws1[1],
+            [
+                (ws1[1], test_frame_of(ws1[1])),
+                (ws1[2], test_frame_of(ws1[2])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt1, outputs.clone())
+        assert test_frame_of(ws1[1]) == test_rect(0, 0, 960, 800)
+        assert test_frame_of(ws1[2]) == test_rect(960, 0, 320, 800)
+
+        // Untouched branch stays vertical when only the right sibling branch grows.
+        let (rt2, ws2) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32],
+            spaceman.config.Config.default(),
+        )
+        let w12 = test_window(12)
+        let w13 = test_window(13)
+        Backend.TestControl.set_frame(w12, test_frame(200))
+        Backend.TestControl.set_focused(.Some(ws2[0]))
+        rt2.workspaces.with_engine(one) { engine =>
+            engine.remember_insertion_focus(ws2[0])
+        }
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws2[0],
+            [
+                (ws2[0], test_frame_of(ws2[0])),
+                (ws2[1], test_frame_of(ws2[1])),
+                (w12, test_frame(200)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt2, outputs.clone())
+
+        Backend.TestControl.set_frame(w13, test_frame(250))
+        Backend.TestControl.set_focused(.Some(ws2[1]))
+        rt2.workspaces.with_engine(one) { engine =>
+            engine.remember_insertion_focus(ws2[1])
+        }
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws2[1],
+            [
+                (ws2[0], test_frame_of(ws2[0])),
+                (ws2[1], test_frame_of(ws2[1])),
+                (w12, test_frame_of(w12)),
+                (w13, test_frame(250)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt2, move outputs)
+
+        let ultrawide = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 2400, 800)
+                is_main: true
+            },
+        ])
+        Backend.TestControl.remove_frame(w13)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws2[1],
+            [
+                (ws2[0], test_frame_of(ws2[0])),
+                (ws2[1], test_frame_of(ws2[1])),
+                (w12, test_frame_of(w12)),
+            ],
+        )))
+        let _ = test_cycle_ok(mut rt2, move ultrawide)
+        assert test_frame_of(ws2[0]) == test_rect(0, 0, 1200, 400)
+        assert test_frame_of(w12) == test_rect(0, 400, 1200, 400)
+        assert test_frame_of(ws2[1]) == test_rect(1200, 0, 1200, 800)
+    }
+}
+
+test "layout: legacy saved layout without split origin loads and keeps direction" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let (runtime, ws) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        let json = runtime.workspaces.state().to_json_str()
+        assert std.text.contains(json, "\"auto_axis\":true")
+        let stripped = LayoutSuite.strip_substring(json, ",\"auto_axis\":true")
+        stripped = LayoutSuite.strip_substring(stripped, ",\"auto_axis\":false")
+        assert !std.text.contains(stripped, "auto_axis")
+
+        let legacy_state = match (try spaceman.WorkspaceState.from_json_str(stripped)) {
+            .Ok(state) => state
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert (try legacy_state.validate()) is .Ok(_)
+
+        let frames = fake_inspect_state { s => s.frames.clone() }
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.frames = frames.clone()
+            s.focused = .Some(ws[1])
+        }
+        let restored = WorkspaceRuntime.new(
+            .Both,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .Some(move legacy_state),
+        )
+        Backend.TestControl.remove_frame(ws[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws[1],
+            [
+                (ws[1], test_frame_of(ws[1])),
+                (ws[2], test_frame_of(ws[2])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut restored, move outputs)
+        assert test_frame_of(ws[1]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws[2]) == test_rect(0, 400, 1280, 400)
+    }
+}
+
+test "layout: columns mode does not reorient splits on close" {
+    provide { Backend.Memory } {
+        let outputs = LayoutSuite.landscape_outputs()
+        let (runtime, ws) = LayoutSuite.open_dwindle_windows(
+            outputs,
+            [10u32, 11u32, 12u32],
+            spaceman.config.Config.default(),
+        )
+        runtime.replace_config(LayoutSuite.columns_config())
+        Backend.TestControl.remove_frame(ws[0])
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            ws[1],
+            [
+                (ws[1], test_frame_of(ws[1])),
+                (ws[2], test_frame_of(ws[2])),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outputs)
+        assert test_frame_of(ws[1]) == test_rect(0, 0, 1280, 400)
+        assert test_frame_of(ws[2]) == test_rect(0, 400, 1280, 400)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// layout.rs (14 tests)
+// ---------------------------------------------------------------------------
+
+test "layout: focus navigation follows linear tile order" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+
+        let _ = LayoutSuite.require_ok(try focus_relative(mut runtime, .Left, test_outputs()))
+        assert LayoutSuite.focused_window() == .Some(first)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !calls.is_empty()
+        assert calls[calls.len() - 1] == .Focus { window: first }
+
+        let _ = LayoutSuite.require_ok(try focus_relative(mut runtime, .Right, test_outputs()))
+        assert LayoutSuite.focused_window() == .Some(second)
+    }
+}
+
+test "layout: workspace focus cycle wraps through tile order in every layout" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let third = test_window(30)
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        Backend.TestControl.set_frame(third, test_frame(750))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        test_bind(mut runtime, one, third)
+        let outputs = test_outputs()
+
+        let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, outputs.clone()))
+        assert LayoutSuite.focused_window() == .Some(third)
+        assert runtime.workspaces.preferred_focus(one) == .None
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
+        let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, outputs.clone()))
+        assert LayoutSuite.focused_window() == .Some(first)
+        let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, move outputs))
+        assert LayoutSuite.focused_window() == .Some(second)
+    }
+}
+
+test "layout: layout toggle exits fullscreen and applies the next split axis" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+        let outputs = test_outputs()
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, move outputs))
+
+        assert !runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.engine(one).root_axis() == .Vertical
+        assert test_frame_of(first).height == 400
+        assert test_frame_of(second).y == 400
+    }
+}
+
+test "layout: focus navigation crosses to the adjacent display" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let secondary = test_window(20)
+        Backend.TestControl.set_focused(.Some(main))
+        Backend.TestControl.set_frame(main, test_frame(50))
+        Backend.TestControl.set_frame(secondary, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), secondary)
+
+        let _ = LayoutSuite.require_ok(try focus_relative(mut runtime, .Right, test_outputs()))
+        assert LayoutSuite.focused_window() == .Some(secondary)
+
+        Backend.TestControl.set_focused(.Some(main))
+        let _ = LayoutSuite.require_ok(try focus_relative(mut runtime, .Up, test_outputs()))
+        assert LayoutSuite.focused_window() == .Some(main)
+    }
+}
+
+test "layout: layout toggle repartitions and persists the focused workspace" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, test_outputs()))
+
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Vertical
+        assert test_frame_of(first).height == 400
+        assert test_frame_of(second).y == 400
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: resizing a tile previews its sibling and saves weights on release" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = LayoutSuite.require_ok(try resize_window(
+            mut runtime,
+            first,
+            test_rect(0, 0, 600, 800),
+            .Preview,
+            test_outputs(),
+        ))
+
+        let preview_slots = runtime.workspaces.engine(one).slots()
+        assert runtime.workspaces.engine(one).layout().weight(preview_slots[0].id) == .Some(1u32)
+        assert runtime.workspaces.engine(one).layout().weight(preview_slots[1].id) == .Some(1u32)
+        assert test_frame_of(second).x == 600
+        assert test_frame_of(first) == test_frame(50)
+        assert Backend.TestControl.persisted_workspace_state().is_none()
+
+        let _ = LayoutSuite.require_ok(try resize_window(
+            mut runtime,
+            first,
+            test_rect(0, 0, 600, 800),
+            .Commit,
+            test_outputs(),
+        ))
+
+        let commit_slots = runtime.workspaces.engine(one).slots()
+        assert runtime.workspaces.engine(one).layout().weight(commit_slots[0].id) == .Some(600u32)
+        assert runtime.workspaces.engine(one).layout().weight(commit_slots[1].id) == .Some(400u32)
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: keyboard resize applies and persists the focused layout" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+
+        let _ = LayoutSuite.require_ok(try resize_focused(mut runtime, .Grow, test_outputs()))
+
+        assert test_frame_of(first).width == 550
+        assert test_frame_of(second).x == 550
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: balance applies and persists the focused parent split" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        let _ = LayoutSuite.require_ok(try resize_focused(mut runtime, .Grow, test_outputs()))
+        fake_update_state { mut s => s.workspace_state = .None }
+
+        let _ = LayoutSuite.require_ok(try balance_focused(mut runtime, test_outputs()))
+
+        assert test_frame_of(first).width == 500
+        assert test_frame_of(second).x == 500
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: resize to applies and persists the focused window width" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(second))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+
+        let _ = LayoutSuite.require_ok(
+            try resize_focused_to(mut runtime, .Horizontal, 700, test_outputs()),
+        )
+
+        assert test_frame_of(second).width == 700
+        assert test_frame_of(second).x == 300
+        assert test_frame_of(first).width == 300
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+
+        // The lone-axis case is a no-op.
+        fake_update_state { mut s => s.workspace_state = .None }
+        let _ = LayoutSuite.require_ok(
+            try resize_focused_to(mut runtime, .Vertical, 300, test_outputs()),
+        )
+        assert test_frame_of(second).width == 700
+        assert Backend.TestControl.persisted_workspace_state().is_none()
+    }
+}
+
+test "layout: resize to requires leaving fullscreen layout" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
+
+        let .Err(error) = (try resize_focused_to(mut runtime, .Horizontal, 600, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("Exit Fullscreen Layout")
+    }
+}
+
+test "layout: reorder moves to the adjacent display at a tile boundary" {
+    provide { Backend.Memory } {
+        let moving = test_window(10)
+        let secondary = test_window(20)
+        Backend.TestControl.set_focused(.Some(moving))
+        Backend.TestControl.set_frame(moving, test_frame(50))
+        Backend.TestControl.set_frame(secondary, test_frame(1050))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moving)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), secondary)
+
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut runtime, .Right, test_outputs()))
+
+        assert runtime.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.six())
+        assert LayoutSuite.focused_window() == .Some(moving)
+    }
+}
+
+test "layout: perpendicular reorder reorients a two window workspace before crossing displays" {
+    provide { Backend.Memory } {
+        let top = test_window(10)
+        let bottom = test_window(20)
+        let other_display = test_window(30)
+        Backend.TestControl.set_focused(.Some(bottom))
+        Backend.TestControl.set_frame(top, test_frame(50))
+        Backend.TestControl.set_frame(bottom, test_frame(500))
+        Backend.TestControl.set_frame(other_display, test_frame(1050))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, top)
+        test_bind(mut runtime, one, bottom)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), other_display)
+        runtime.workspaces.with_engine(one) { engine => engine.toggle_axis() }
+
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut runtime, .Right, test_outputs()))
+
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+        assert runtime.workspaces.workspace_of(bottom) == .Some(one)
+        assert runtime.workspaces.engine(one).bound_windows() == [top, bottom]
+    }
+}
+
+test "layout: perpendicular reorder creates a mixed split for three windows" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let moving = test_window(20)
+        let third = test_window(30)
+        Backend.TestControl.set_focused(.Some(moving))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(moving, test_frame(400))
+        Backend.TestControl.set_frame(third, test_frame(750))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, moving)
+        test_bind(mut runtime, one, third)
+
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut runtime, .Up, test_outputs()))
+
+        let placements = runtime.workspaces.engine(one).placements(
+            spaceman.Settings.for_output(test_outputs().main().frame),
+        )
+        assert placements[0].window == .Some(moving)
+        assert placements[0].frame == test_rect(0, 0, 1000, 400)
+        assert placements[1].frame == test_rect(0, 400, 500, 400)
+        assert placements[2].frame == test_rect(500, 400, 500, 400)
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: reorder moves to an empty workspace on the adjacent display" {
+    provide { Backend.Memory } {
+        let moving = test_window(10)
+        Backend.TestControl.set_focused(.Some(moving))
+        Backend.TestControl.set_frame(moving, test_frame(50))
+        let runtime = test_runtime()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moving)
+        assert runtime.workspaces.windows(six).is_empty()
+
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut runtime, .Right, test_outputs()))
+
+        assert runtime.workspaces.workspace_of(moving) == .Some(six)
+        assert is_workspace_visible(runtime, six, test_outputs())
+        assert LayoutSuite.focused_window() == .Some(moving)
+
+        // Nothing lies further right: the key does nothing.
+        let _ = LayoutSuite.require_ok(try reorder_focused(mut runtime, .Right, test_outputs()))
+        assert runtime.workspaces.workspace_of(moving) == .Some(six)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// minimums.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+test "layout: a window that refuses its tile width gets a wider tile from its neighbor" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let middle = test_window(11)
+        let right = test_window(12)
+        let runtime = LayoutSuite.tiled_with_minimums([(left, 0), (middle, 400), (right, 0)])
+        let output = test_outputs().main().frame
+        let one = spaceman.WorkspaceId.one()
+
+        let _ = layout_workspace(mut runtime, one, output)
+
+        let frames = LayoutSuite.tile_frames(runtime)
+        assert frames[1].width == 400
+        assert frames[0].width >= 299 && frames[0].width <= 301
+        assert frames[1].x == frames[0].x + frames[0].width
+        assert frames[2].x == frames[1].x + frames[1].width
+        assert frames[2].x + frames[2].width == output.width
+        assert test_frame_of(middle) == frames[1]
+        assert !runtime.frame_state[one.index()].constrained.contains(middle)
+    }
+}
+
+test "layout: an observation cycle fits a minimum width in the same pass" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                left,
+                [(left, test_frame(0)), (right, test_frame(500))],
+            ))
+            s.frames.insert(left, test_frame(0))
+            s.frames.insert(right, test_frame(500))
+            s.minimum_widths.insert(left, 640)
+        }
+        let runtime = test_runtime()
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        let frames = LayoutSuite.tile_frames(runtime)
+        assert frames[0].width == 640
+        assert test_frame_of(right) == frames[1]
+        assert frames[1].x == 640
+    }
+}
+
+test "layout: the last tile grows toward its leading neighbor" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        let runtime = LayoutSuite.tiled_with_minimums([(left, 0), (right, 700)])
+        let output = test_outputs().main().frame
+
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), output)
+
+        let frames = LayoutSuite.tile_frames(runtime)
+        assert frames[0].width == 300
+        assert frames[1].x == 300
+        assert frames[1].width == 700
+        assert test_frame_of(right) == frames[1]
+    }
+}
+
+test "layout: wide neighbors stack temporarily then return to the requested row" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        let runtime = LayoutSuite.tiled_with_minimums([(left, 600), (right, 600)])
+        let output = test_outputs().main().frame
+        let one = spaceman.WorkspaceId.one()
+        let before = runtime.workspaces.state()
+
+        let _ = layout_workspace(mut runtime, one, output)
+        let _ = layout_workspace(mut runtime, one, output)
+
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.width, b.width, b.y) == (output.width, output.width, a.y + a.height)
+        assert runtime.workspaces.state() == before
+
+        let larger = test_rect(output.x, output.y, 1400, output.height)
+        let _ = layout_workspace(mut runtime, one, larger)
+        assert test_frame_of(left).width == 700
+        assert test_frame_of(right).x == larger.x + 700
+    }
+}
+
+test "layout: several minimums are fitted together from the tiles with room to spare" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        let third = test_window(12)
+        let runtime = LayoutSuite.tiled_with_minimums([(first, 450), (second, 400), (third, 0)])
+        let one = spaceman.WorkspaceId.one()
+
+        let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+
+        assert LayoutSuite.tile_widths(runtime) == [450, 400, 150]
+        assert runtime.frame_state[one.index()].constrained.is_empty()
+    }
+}
+
+test "layout: a sibling minimum revealed by refitting is fitted too" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        let third = test_window(12)
+        let runtime = LayoutSuite.tiled_with_minimums([(first, 500), (second, 400), (third, 0)])
+        let one = spaceman.WorkspaceId.one()
+        let main = test_outputs().main().frame
+        let settings = spaceman.Settings.for_output(main)
+        let frames = LayoutSuite.tile_frames(runtime)
+        runtime.workspaces.with_engine(one) { engine =>
+            let _ = engine.resize_window(
+                first,
+                test_rect(frames[0].x, frames[0].y, 350, frames[0].height),
+                settings,
+                std.BTreeMap.new(),
+            )
+            let _ = engine.resize_window(
+                second,
+                test_rect(350, frames[1].y, 450, frames[1].height),
+                settings,
+                std.BTreeMap.new(),
+            )
+        }
+        assert LayoutSuite.tile_widths(runtime) == [350, 450, 200]
+
+        let _ = layout_workspace(mut runtime, one, main)
+
+        assert LayoutSuite.tile_widths(runtime) == [500, 412, 88]
+        assert runtime.frame_state[one.index()].constrained.is_empty()
+    }
+}
+
+test "layout: a minimum clamped to the display is capped to the layout canvas" {
+    provide { Backend.Memory } {
+        let lone = test_window(10)
+        fake_update_state { mut s =>
+            s.frames.insert(lone, test_frame(0))
+            s.minimum_widths.insert(lone, 1000)
+        }
+        let config = test_parse_config(
+            "version = 1\n[settings.gaps]\ninner = 10\nouter = 20\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, lone)
+
+        let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+
+        assert runtime.minimum_sizes.get_cloned(lone) == .Some((960, 0))
+    }
+}
+
+test "layout: a display change forgets learned minimums" {
+    provide { Backend.Memory } {
+        let lone = test_window(10)
+        let runtime = LayoutSuite.tiled_with_minimums([(lone, 0)])
+        runtime.minimum_sizes.insert(lone, (900, 700))
+
+        runtime.note_outputs(test_outputs())
+        assert runtime.minimum_sizes.get_cloned(lone) == .Some((900, 700))
+
+        runtime.note_outputs(test_three_outputs())
+        assert runtime.minimum_sizes.is_empty()
+    }
+}
+
+test "layout: fullscreen layout ignores minimum widths" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        let runtime = LayoutSuite.tiled_with_minimums([(left, 0), (right, 600)])
+        let one = spaceman.WorkspaceId.one()
+        runtime.workspaces.set_deck(one, .Monocle)
+        let before = LayoutSuite.tile_frames(runtime)
+
+        let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+
+        assert LayoutSuite.tile_frames(runtime) == before
+    }
+}
+
+test "layout: three chat windows fit the laptop without changing the saved split" {
+    provide { Backend.Memory } {
+        let w0 = test_window(10)
+        let w1 = test_window(11)
+        let w2 = test_window(12)
+        let runtime = LayoutSuite.tiled_with_minimums([(w0, 660), (w1, 300), (w2, 800)])
+        let output = test_rect(0, 32, 1728, 1085)
+        let before = runtime.workspaces.state()
+
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), output)
+
+        let a = test_frame_of(w0)
+        let b = test_frame_of(w1)
+        let c = test_frame_of(w2)
+        assert (a.x, a.y, a.height) == (0, 32, 1085)
+        assert (b.x, c.x) == (a.width, a.width)
+        assert (b.y + b.height, c.y + c.height) == (c.y, 1117)
+        assert (b.x + b.width, c.x + c.width) == (1728, 1728)
+        assert a.width >= 660 && b.width >= 300 && c.width >= 800
+        assert before == runtime.workspaces.state()
+    }
+}
+
+test "layout: full width minimum with inner gap caps at usable width" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let output = test_rect(0, 30, 1440, 870)
+        fake_update_state { mut s =>
+            s.frames.insert(win, output)
+            s.minimum_widths.insert(win, 1500)
+        }
+        let config = test_parse_config("version = 1\n[settings.gaps]\ninner = 12\n")
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, win)
+
+        let _ = layout_workspace(mut runtime, one, output)
+        let usable = layout_settings(runtime, output).usable()
+        let capped = match runtime.minimum_sizes.get_cloned(win) {
+            .Some((min_width, min_height)) => min_width <= usable.width && min_height <= usable.height
+            .None => true
+        }
+        assert capped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spacing.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "layout: layout applies gaps padding and the single window width" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        Backend.TestControl.set_frame(left, test_frame(0))
+        Backend.TestControl.set_frame(right, test_frame(0))
+        let runtime = test_runtime_with_config(LayoutSuite.spaced_config())
+        let output = test_outputs().main().frame
+        let one = spaceman.WorkspaceId.one()
+
+        test_bind(mut runtime, one, left)
+        let _ = layout_workspace(mut runtime, one, output)
+        let lone = test_frame_of(left)
+        assert lone == test_rect(20 + (980 - 640) / 2, 30, 640, 770)
+
+        test_bind(mut runtime, one, right)
+        let _ = layout_workspace(mut runtime, one, output)
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.x, a.y, a.height) == (20, 30, 770)
+        assert b.x - (a.x + a.width) == 10
+        assert b.x + b.width == 1000
+        assert std.i32.abs(a.width - b.width) <= 1
+
+        runtime.workspaces.set_deck(one, .Monocle)
+        let _ = layout_workspace(mut runtime, one, output)
+        assert test_frame_of(left) == lone
+        assert test_frame_of(right) == lone
+    }
+}
+
+test "layout: layout pads the edges outer covers and skips the one set to zero" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        Backend.TestControl.set_frame(left, test_frame(0))
+        Backend.TestControl.set_frame(right, test_frame(0))
+        let config = test_parse_config(
+            "version = 1\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+        let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.x, a.y, a.width, a.height) == (8, 0, 489, 792)
+        assert (b.x, b.y, b.width, b.height) == (503, 0, 489, 792)
+    }
+}
+
+test "layout: a config without spacing tiles edge to edge" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        Backend.TestControl.set_frame(left, test_frame(0))
+        Backend.TestControl.set_frame(right, test_frame(0))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+        let _ = layout_workspace(mut runtime, one, test_outputs().main().frame)
+
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+    }
+}
+
+test "layout: small inner gap change from zero to four separates adjacent tiles" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.observation = .Some(LayoutSuite.observe_at_origin([left, right]))
+            s.frames.insert(left, test_frame(0))
+            s.frames.insert(right, test_frame(100))
+        }
+        let runtime = test_runtime()
+
+        LayoutSuite.retile(mut runtime)
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+        assert b.x - (a.x + a.width) == 0
+
+        runtime.replace_config(LayoutSuite.config_with_inner_gap(4))
+        LayoutSuite.retile(mut runtime)
+        a = test_frame_of(left)
+        b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 498, 502, 498)
+        assert b.x - (a.x + a.width) == 4
+
+        runtime.replace_config(LayoutSuite.config_with_inner_gap(6))
+        LayoutSuite.retile(mut runtime)
+        a = test_frame_of(left)
+        b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 497, 503, 497)
+        assert b.x - (a.x + a.width) == 6
+
+        runtime.replace_config(LayoutSuite.config_with_inner_gap(0))
+        LayoutSuite.retile(mut runtime)
+        a = test_frame_of(left)
+        b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+        assert b.x - (a.x + a.width) == 0
+
+        for inner in [1i32, 2i32, 3i32, 4i32] {
+            runtime.replace_config(LayoutSuite.config_with_inner_gap(0))
+            LayoutSuite.retile(mut runtime)
+            runtime.replace_config(LayoutSuite.config_with_inner_gap(inner))
+            LayoutSuite.retile(mut runtime)
+            a = test_frame_of(left)
+            b = test_frame_of(right)
+            assert b.x - (a.x + a.width) == inner
+        }
+    }
+}
+
+test "layout: startup with small inner gap separates already touching windows" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(11)
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.observation = .Some(LayoutSuite.observe_at_origin([left, right]))
+            s.frames.insert(left, test_rect(0, 0, 500, 800))
+            s.frames.insert(right, test_rect(500, 0, 500, 800))
+        }
+        let runtime = test_runtime_with_config(LayoutSuite.config_with_inner_gap(4))
+        runtime.workspaces.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), left))
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(2), right))
+        }
+
+        LayoutSuite.retile(mut runtime)
+        let a = test_frame_of(left)
+        let b = test_frame_of(right)
+        assert (a.x, a.width, b.x, b.width) == (0, 498, 502, 498)
+        assert b.x - (a.x + a.width) == 4
+    }
+}
+
+test "layout: layout toggles during a held drag keep a small gap change owed" {
+    provide { Backend.Memory } {
+        for toggles in [0u64, 2u64] {
+            Backend.TestControl.reset_state()
+            let left = test_window(10)
+            let right = test_window(11)
+            fake_update_state { mut s =>
+                s.honors_tolerance = true
+                s.observation = .Some(LayoutSuite.observe_at_origin([left, right]))
+                s.focused = .Some(left)
+                s.frames.insert(left, test_frame(0))
+                s.frames.insert(right, test_frame(100))
+            }
+            let runtime = test_runtime()
+            LayoutSuite.retile(mut runtime)
+            let a = test_frame_of(left)
+            let b = test_frame_of(right)
+            assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+
+            fake_update_state { mut s =>
+                s.mouse_down = true
+                s.managed_outcome = .Some(.Deferred)
+            }
+            runtime.replace_config(LayoutSuite.config_with_inner_gap(2))
+            for _ in 0u64..toggles {
+                let result = test_run_action(mut runtime, .ToggleLayout, test_outputs())
+                assert result is .Ok(_)
+            }
+            assert test_frame_of(left) == a
+
+            fake_update_state { mut s =>
+                s.mouse_down = false
+                s.managed_outcome = .None
+            }
+            LayoutSuite.retile(mut runtime)
+            let after_a = test_frame_of(left)
+            let after_b = test_frame_of(right)
+            assert (after_a.x, after_a.width, after_b.x, after_b.width) == (0, 499, 501, 499)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// arrange.rs (7 tests)
+// ---------------------------------------------------------------------------
+
+test "layout: an arrangement spreads open windows over workspaces without cramming one" {
+    provide { Backend.Memory } {
+        let arrangement = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+
+        let status = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+        assert status.failed == 0
+
+        for id in [1u32, 2u32] {
+            assert runtime.workspaces.workspace_of(LayoutSuite.app_window(10, id)) == .Some(one)
+        }
+        let calls = Backend.TestControl.recorded_calls()
+        for win in [
+            LayoutSuite.app_window(10, 3),
+            LayoutSuite.app_window(10, 4),
+            LayoutSuite.app_window(11, 5),
+        ] {
+            assert runtime.workspaces.workspace_of(win) == .Some(two)
+            assert park_table_contains(runtime.parked, win)
+            assert !LayoutSuite.has_apply_for(calls.view_of(), win)
+        }
+
+        let left = test_frame_of(LayoutSuite.app_window(10, 1))
+        let right = test_frame_of(LayoutSuite.app_window(10, 2))
+        assert left.width + right.width == 1000
+        assert (left.height, right.height) == (800, 800)
+
+        let note = LayoutSuite.app_window(12, 6)
+        assert runtime.workspaces.workspace_of(note) == .None
+        assert runtime.workspaces.floating_workspace_of(note) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(note)
+        assert test_frame_of(note).width == 200
+
+        assert arranged_target(runtime, LayoutSuite.app_window(10, 3)) == .None
+    }
+}
+
+test "layout: undoing an arrangement puts every window back and forgets it" {
+    provide { Backend.Memory } {
+        let arrangement = LayoutSuite.seed_first_run()
+        let originals = fake_inspect_state { s => s.frames.clone() }
+        let runtime = test_runtime()
+        let _ = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+        assert (fake_inspect_state { s => s.frames.clone() }) != originals
+
+        let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
+        assert result == .Some(.Restored { failed: 0 })
+
+        assert (fake_inspect_state { s => s.frames.clone() }) == originals
+        assert park_table_is_empty(runtime.parked)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        for (win, _) in runtime.workspaces.floating_entries() {
+            assert !runtime.workspaces.is_manual_float(win)
+        }
+        for win in originals.keys_cloned() {
+            assert runtime.workspaces.workspace_of_any(win) == .None
+        }
+        for workspace in [spaceman.WorkspaceId.one(), spaceman.WorkspaceId.two()] {
+            assert runtime.workspaces.windows(workspace).is_empty()
+        }
+        assert runtime.take_undo_kept() == .None
+
+        let again = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
+        assert again == .Some(.Restored { failed: 0 })
+        assert (fake_inspect_state { s => s.frames.clone() }) == originals
+        assert runtime.take_undo_kept() == .None
+    }
+}
+
+test "layout: undo arrangement reports windows that kept their tiled size" {
+    provide { Backend.Memory } {
+        let arrangement = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+        let _ = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+
+        fake_update_state { mut s => s.managed_outcome = .Some(.Constrained) }
+        let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
+        assert result == .Some(.Restored { failed: 0 })
+
+        let .Some(kept) = runtime.take_undo_kept() else {
+            assert false
+            return
+        }
+        assert kept > 0
+        assert runtime.take_undo_kept() == .None
+        assert undo_partial_restore_message(0) == .None
+        assert undo_partial_restore_message(1) == .Some("1 window kept its tiled size")
+        assert undo_partial_restore_message(3) == .Some("3 windows kept their tiled size")
+    }
+}
+
+test "layout: arranging again moves windows a workspace already owns" {
+    provide { Backend.Memory } {
+        let _ = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let terminal = LayoutSuite.app_window(11, 5)
+        let note = LayoutSuite.app_window(12, 6)
+        assert runtime.workspaces.workspace_of(terminal) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(note) == .Some(one)
+
+        let arrangement = spaceman.OnboardingPlan.Arrangement {
+            apps: [
+                LayoutSuite.arranged_tiles(LAYOUT_SUITE_TERMINAL, [three]),
+                spaceman.OnboardingPlan.ArrangedApp {
+                    bundle_id: LAYOUT_SUITE_STICKIES.clone()
+                    slots: [.Float]
+                },
+            ]
+        }
+        let _ = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+
+        assert runtime.workspaces.workspace_of(terminal) == .Some(three)
+        assert park_table_contains(runtime.parked, terminal)
+        assert runtime.workspaces.floating_workspace_of(note) == .Some(one)
+        assert runtime.workspaces.workspace_of(LayoutSuite.app_window(10, 1)) == .Some(one)
+    }
+}
+
+test "layout: an arrangement leaves ignored windows and unmanaged workspaces alone" {
+    provide { Backend.Memory } {
+        let _ = LayoutSuite.seed_first_run()
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '${LAYOUT_SUITE_TERMINAL}'\naction = 'ignore'",
+        )
+        let runtime = WorkspaceRuntime.new(.Main, std.BTreeMap.new(), move config, .None)
+        let arrangement = spaceman.OnboardingPlan.Arrangement {
+            apps: [
+                LayoutSuite.arranged_tiles(LAYOUT_SUITE_CHROME, [spaceman.WorkspaceId.six()]),
+                LayoutSuite.arranged_tiles(LAYOUT_SUITE_TERMINAL, [spaceman.WorkspaceId.two()]),
+            ]
+        }
+        let _ = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+
+        assert runtime.workspaces.workspace_of(LayoutSuite.app_window(10, 1))
+            == .Some(spaceman.WorkspaceId.one())
+        let terminal = LayoutSuite.app_window(11, 5)
+        assert runtime.workspaces.workspace_of_any(terminal) == .None
+        assert test_frame_of(terminal) == test_frame(200)
+    }
+}
+
+test "layout: the setup inventory carries no titles and counts parked windows" {
+    provide { Backend.Memory } {
+        let arrangement = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+
+        let fresh = build_inventory(mut runtime, test_outputs())
+        let summary: Vec<(str, u64)> = []
+        for app in fresh.apps {
+            summary.push((app.bundle_id.clone(), app.windows.len()))
+        }
+        assert summary == [
+            (LAYOUT_SUITE_CHROME.clone(), 4u64),
+            (LAYOUT_SUITE_TERMINAL.clone(), 1u64),
+            (LAYOUT_SUITE_STICKIES.clone(), 1u64),
+        ]
+        assert fresh.main.width == 1000
+        assert fresh.main.workspaces == [
+            test_ws(1),
+            test_ws(2),
+            test_ws(3),
+            test_ws(4),
+            test_ws(5),
+        ]
+        let secondary_len: Option<u64> = match fresh.secondary {
+            .Some(lane) => .Some(lane.workspaces.len())
+            .None => .None
+        }
+        assert secondary_len == .Some(5u64)
+        let rendered = "$fresh"
+        assert !std.text.contains(rendered, LAYOUT_SUITE_SECRET_TITLE)
+        assert !std.text.contains(rendered, "title")
+
+        let _ = LayoutSuite.require_ok(
+            try arrange_windows(mut runtime, arrangement, test_outputs()),
+        )
+        let tiling = build_inventory(mut runtime, test_outputs())
+        let chrome_count: u64 = 0
+        let terminal_count: u64 = 0
+        let stickies_count: u64 = 0
+        for app in tiling.apps {
+            if app.bundle_id == LAYOUT_SUITE_CHROME { chrome_count = app.windows.len() }
+            if app.bundle_id == LAYOUT_SUITE_TERMINAL { terminal_count = app.windows.len() }
+            if app.bundle_id == LAYOUT_SUITE_STICKIES { stickies_count = app.windows.len() }
+        }
+        assert (chrome_count, terminal_count, stickies_count) == (4u64, 1u64, 1u64)
+
+        Backend.TestControl.set_observation(.None)
+        let unreadable = build_inventory(mut runtime, test_outputs())
+        assert unreadable.apps.is_empty()
+        assert unreadable.main.workspaces.len() == 5
+    }
+}
+
+test "layout: toggle float on spacemans own window does nothing" {
+    provide { Backend.Memory } {
+        let own = LayoutSuite.app_window(Backend.process_id().to_i32(), 1)
+        Backend.TestControl.set_focused(.Some(own))
+        Backend.TestControl.set_frontmost(.Some(own.app))
+        Backend.TestControl.set_frame(own, test_frame(50))
+        let runtime = test_runtime()
+
+        let status = LayoutSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert status.failed == 0
+        assert runtime.workspaces.workspace_of_any(own) == .None
+        assert (fake_inspect_state { s => s.snapshot_count }) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stacked_resize.rs (6 of 12 key tests)
+// ---------------------------------------------------------------------------
+
+test "layout: resizing a temporary stack keeps the requested row" {
+    provide { Backend.Memory } {
+        assert LayoutSuite.side_by_side_when_wider(.Grow)
+    }
+}
+
+test "layout: control the row returns without a resize" {
+    provide { Backend.Memory } {
+        assert LayoutSuite.side_by_side_when_wider(.Skip)
+    }
+}
+
+test "layout: keyboard swap of temporarily stacked tiles keeps requested row" {
+    provide { Backend.Memory } {
+        LayoutSuite.swap_retains_requested_row(.Keyboard)
+    }
+}
+
+test "layout: pointer swap of temporarily stacked tiles keeps requested row" {
+    provide { Backend.Memory } {
+        LayoutSuite.swap_retains_requested_row(.Pointer)
+    }
+}
+
+test "layout: drag nest into a temporary stack keeps the requested layout" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = LayoutSuite.three_with_minimums(400, 250, 450)
+        let one = spaceman.WorkspaceId.one()
+        let target = test_frame_of(c)
+        assert test_frame_of(b).x == target.x
+        let point = (target.x + target.width / 2, target.y + 10)
+
+        let preview = LayoutSuite.run_command(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(a, point)
+            phase: .Preview
+            outputs: test_outputs()
+        })
+        assert preview.failed == 0
+        assert Backend.TestControl.persisted_workspace_state().is_none()
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+
+        let commit = LayoutSuite.run_command(mut runtime, .Gesture {
+            gesture: FinalGesture.drop(a, point)
+            phase: .Commit
+            outputs: test_outputs()
+        })
+        assert commit.failed == 0
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+        for slot in runtime.workspaces.engine(one).slots() {
+            assert runtime.workspaces.engine(one).layout().weight(slot.id) == .Some(1u32)
+        }
+
+        let wide = test_rect(0, 0, 1400, 800)
+        let _ = layout_workspace(mut runtime, one, wide)
+        assert LayoutSuite.b_beside_a_over_c(a, b, c)
+
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        let frames = fake_inspect_state { s => s.frames.clone() }
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.frames = frames.clone()
+            s.focused = .Some(a)
+        }
+        let restored = WorkspaceRuntime.new(
+            .Both,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .Some(move saved),
+        )
+        let _ = layout_workspace(mut restored, one, wide)
+        assert LayoutSuite.b_beside_a_over_c(a, b, c)
+    }
+}
+
+test "layout: outward move from temporarily stacked pair crosses displays" {
+    provide { Backend.Memory } {
+        let main = test_outputs().main().frame
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let modes: Vec<spaceman.LayoutMode> = [.Columns, .Dwindle]
+        let cases: Vec<(spaceman.Direction, i32, u64)> = [(.Left, -1000, 0u64), (.Right, 1000, 1u64)]
+        for mode in modes {
+            for (direction, display_x, focus_index) in cases {
+                let displays = test_outputs_from([
+                    DisplayOutput {
+                        id: "main-id"
+                        name: "Main"
+                        frame: main
+                        is_main: true
+                    },
+                    DisplayOutput {
+                        id: "secondary-id"
+                        name: "Secondary"
+                        frame: test_rect(display_x, 0, 1000, 800)
+                        is_main: false
+                    },
+                ])
+                for occupied in [false, true] {
+                    Backend.TestControl.reset_state()
+                    let pair = [test_window(10), test_window(11)]
+                    let focused = pair[focus_index]
+                    let remaining = pair[1u64 - focus_index]
+                    fake_update_state { mut s =>
+                        s.focused = .Some(focused)
+                        s.frames.insert(pair[0], test_frame(0))
+                        s.frames.insert(pair[1], test_frame(0))
+                        s.minimum_widths.insert(pair[0], 600)
+                        s.minimum_widths.insert(pair[1], 600)
+                        if occupied {
+                            s.frames.insert(test_window(20), test_frame(display_x + 50))
+                        }
+                    }
+                    let config = match mode {
+                        .Dwindle => spaceman.config.Config.default()
+                        .Columns => LayoutSuite.columns_config()
+                    }
+                    let runtime = test_runtime_with_config(move config)
+                    runtime.workspaces.with_engine(one) { engine =>
+                        engine.insert_slot_with(
+                            spaceman.Slot.bound(spaceman.SlotId.new(10), pair[0]),
+                            mode,
+                            main,
+                            .None,
+                        )
+                        engine.insert_slot_with(
+                            spaceman.Slot.bound(spaceman.SlotId.new(11), pair[1]),
+                            mode,
+                            main,
+                            .Some(spaceman.SlotId.new(10)),
+                        )
+                    }
+                    if occupied {
+                        test_bind(mut runtime, six, test_window(20))
+                        let _ = layout_workspace(mut runtime, six, displays.displays()[1].frame)
+                    }
+                    let _ = layout_workspace(mut runtime, one, main)
+                    let _ = layout_workspace(mut runtime, one, main)
+                    assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+                    assert test_frame_of(pair[0]).x == test_frame_of(pair[1]).x
+                    assert test_frame_of(pair[0]).y < test_frame_of(pair[1]).y
+
+                    let status = LayoutSuite.run_action(
+                        mut runtime,
+                        .Reorder { direction },
+                        displays.clone(),
+                    )
+                    assert status.failed == 0
+                    assert runtime.workspaces.workspace_of(focused) == .Some(six)
+                    assert LayoutSuite.focused_window() == .Some(focused)
+                    assert runtime.workspaces.workspace_of(remaining) == .Some(one)
+                    assert test_frame_of(remaining) == main
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/dwindle_split_after_focus.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "layout: dwindle splits the tile focused by the last explicit command" {
+    provide { Backend.Memory } {
+        let displays = LayoutSuite.reported_trio_outputs()
+        let config_source = "version = 1\n[settings]\nlayout = 'dwindle'\n[settings.gaps]\ninner = 0\n[[workspaces]]\nworkspace = 6\nmonitor = 'left'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n"
+        for cycle_after_focus in [true, false] {
+            Backend.TestControl.reset_state()
+            let w1 = test_window(1)
+            let w2 = test_window(2)
+            let w3 = test_window(3)
+            let initial = test_rect(100, 130, 800, 400)
+            fake_update_state { mut s =>
+                s.frames.insert(w1, initial)
+                s.frames.insert(w2, initial)
+                s.focused = .Some(w1)
+                s.observation = .Some(test_observation_for_windows(
+                    "com.example.Test",
+                    w1,
+                    [(w1, initial), (w2, initial)],
+                ))
+            }
+            let runtime = test_runtime_with_config(test_parse_config(config_source))
+            assert LayoutSuite.run_action(mut runtime, .Retile, displays.clone()).failed == 0
+            assert runtime.workspaces.workspace_of(w1) == .Some(test_ws(1))
+            assert runtime.workspaces.workspace_of(w2) == .Some(test_ws(1))
+
+            Backend.TestControl.set_focused(.Some(w2))
+            assert LayoutSuite.run_action(mut runtime, .Retile, displays.clone()).failed == 0
+            assert LayoutSuite.run_action(
+                mut runtime,
+                .Focus { direction: .Left },
+                displays.clone(),
+            ).failed == 0
+            assert LayoutSuite.focused_window() == .Some(w1)
+            if cycle_after_focus {
+                assert LayoutSuite.run_action(mut runtime, .Retile, displays.clone()).failed == 0
+            }
+
+            let before = test_frame_of(w1)
+            Backend.TestControl.open_window(w3, before)
+            Backend.TestControl.set_focused(.Some(w3))
+            fake_update_state { mut s =>
+                let taken = s.observation.take()
+                match move taken {
+                    .Some(obs) => {
+                        let spaceman.NativeObservation { cycle, mouse_down, applications } = move obs
+                        let updated: Vec<spaceman.AppObservation> = []
+                        let first = true
+                        for app_obs in move applications {
+                            if first {
+                                first = false
+                                match move app_obs {
+                                    .Complete { app, windows, .. } => {
+                                        updated.push(.Complete {
+                                            app: move app
+                                            focused: .Some(w3)
+                                            windows: move windows
+                                        })
+                                    }
+                                    other => updated.push(move other)
+                                }
+                            } else {
+                                updated.push(move app_obs)
+                            }
+                        }
+                        s.observation = .Some(spaceman.NativeObservation {
+                            cycle
+                            mouse_down
+                            applications: move updated
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            assert LayoutSuite.run_action(mut runtime, .Retile, displays.clone()).failed == 0
+            let inserted = test_frame_of(w3)
+            assert inserted.x == before.x
+        }
+    }
+}
+
+test "layout: focused pinned float commands act on the display showing the pin" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let six = spaceman.WorkspaceId.six()
+        let main_tile = test_window_for(test_app(1), 1)
+        let sec_tile = test_window_for(test_app(2), 2)
+        let pin = test_window_for(test_app(3), 3)
+        let on_secondary = test_rect(1100, 100, 300, 200)
+        let on_main = test_rect(100, 100, 300, 200)
+        fake_update_state { mut s =>
+            s.frames.insert(main_tile, test_rect(20, 20, 400, 400))
+            s.frames.insert(sec_tile, test_rect(1020, 20, 400, 400))
+            s.frames.insert(pin, on_secondary)
+            s.focused = .Some(pin)
+            s.frontmost = .Some(pin.app)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, main_tile)
+        test_bind(mut runtime, six, sec_tile)
+        runtime.workspaces.own_floating(pin, one)
+        assert runtime.workspaces.pin(pin)
+
+        let one_axis = runtime.workspaces.engine(one).root_axis()
+        let six_axis = runtime.workspaces.engine(six).root_axis()
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, outputs.clone()))
+        assert runtime.workspaces.engine(six).root_axis() != six_axis
+        assert runtime.workspaces.engine(one).root_axis() == one_axis
+
+        let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
+        assert runtime.workspaces.deck(six).is_monocle()
+        assert !runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.preferred_focus(six) != .Some(pin)
+
+        let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, outputs.clone()))
+        assert LayoutSuite.focused_window() == .Some(sec_tile)
+
+        // Move pin back to Main and hide its home (ws1 -> ws2): toggle_layout acts on ws2.
+        Backend.TestControl.set_frame(pin, on_main)
+        let _ = LayoutSuite.require_ok(try switch_with(mut runtime, two, outputs.clone(), .KeepFocus, .Direct))
+        Backend.TestControl.set_focused(.Some(pin))
+        Backend.TestControl.set_frontmost(.Some(pin.app))
+        focus_tracker_end_request(mut runtime.focus)
+        let two_axis = runtime.workspaces.engine(two).root_axis()
+        let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, outputs))
+        assert runtime.workspaces.engine(two).root_axis() != two_axis
+        assert runtime.workspaces.engine(one).root_axis() == one_axis
+    }
+}

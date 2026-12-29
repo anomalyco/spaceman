@@ -1,0 +1,440 @@
+/// Linux-runnable pure tests for SMW1 codecs, `@repr(C)` ABI sizes/alignments, `Error` mapping,
+/// `SpaceTimes`, `StatusItem`, and non-Darwin `Host.Live` / `Platform.Live` `.Unsupported` guards.
+namespace spaceman.macos
+
+priv fn wire_test_with_nul(prefix: str, suffix: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(prefix)
+    raw.push_byte(0u8)
+    raw.push_str(suffix)
+    raw.to_str() ?? ""
+}
+
+test "abi @repr(C) struct sizes and alignments match spaceman_mac.h" {
+    assert std.mem.size_of<SmRect>() == 16 && std.mem.align_of<SmRect>() == 4
+    assert std.mem.size_of<SmPoint>() == 8 && std.mem.align_of<SmPoint>() == 4
+    assert std.mem.size_of<SmAppId>() == 16 && std.mem.align_of<SmAppId>() == 8
+    assert std.mem.size_of<SmWindowId>() == 16 && std.mem.align_of<SmWindowId>() == 8
+    assert std.mem.size_of<SmPlacement>() == 48 && std.mem.align_of<SmPlacement>() == 8
+    assert std.mem.size_of<SmApplyResult>() == 56 && std.mem.align_of<SmApplyResult>() == 8
+    assert std.mem.size_of<SmApplyOptions>() == 56 && std.mem.align_of<SmApplyOptions>() == 8
+    assert std.mem.size_of<SmHotkeySpec>() == 12 && std.mem.align_of<SmHotkeySpec>() == 4
+    assert std.mem.size_of<SmTopology>() == 8 && std.mem.align_of<SmTopology>() == 4
+    assert std.mem.size_of<SmRecentInput>() == 32 && std.mem.align_of<SmRecentInput>() == 8
+    assert std.mem.size_of<SmSpaceTimes>() == 40 && std.mem.align_of<SmSpaceTimes>() == 8
+    assert std.mem.size_of<SmSwipeConfig>() == 8 && std.mem.align_of<SmSwipeConfig>() == 1
+    assert std.mem.size_of<SmDragOutline>() == 40 && std.mem.align_of<SmDragOutline>() == 4
+    assert std.mem.size_of<SmPollHeader>() == 16 && std.mem.align_of<SmPollHeader>() == 8
+}
+
+test "error_kind_from_status maps every SM_ERR_* code" {
+    assert error_kind_from_status(SM_ERR_UNSUPPORTED) == .Unsupported
+    assert error_kind_from_status(SM_ERR_PERMISSION) == .PermissionRequired
+    assert error_kind_from_status(SM_ERR_INVALID) == .Invalid
+    assert error_kind_from_status(SM_ERR_NOT_FOUND) == .NotFound
+    assert error_kind_from_status(SM_ERR_CANCELLED) == .Cancelled
+    assert error_kind_from_status(SM_ERR_UNAVAILABLE) == .Unavailable
+    assert error_kind_from_status(SM_ERR_GONE) == .Gone
+    assert error_kind_from_status(SM_ERR_MAIN_THREAD) == .MainThread
+    assert error_kind_from_status(SM_ERR_FAILED) == .Failed
+    assert error_kind_from_status(SM_ERR_BUFFER_TOO_SMALL) == .Failed
+    assert error_kind_from_status(-99i32) == .Failed
+}
+
+test "workspace id round-trips all 106 slots losslessly on SMW1" {
+    for ws in spaceman.WorkspaceId.all_slots() {
+        let raw = ws.unique_key()
+        assert raw >= 1u8 && raw <= 106u8
+        let decoded = try wire_decode_workspace(raw)
+        assert decoded == .Ok(ws)
+    }
+    assert (try wire_decode_workspace(0u8)) is .Err(_)
+    assert (try wire_decode_workspace(107u8)) is .Err(_)
+    assert (try wire_decode_workspace(255u8)) is .Err(_)
+}
+
+test "wire_wipe_slice zeroes every byte without unsafe" {
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(16u64, 0xABu8)
+        assert buf[0] == 0xABu8
+        wire_wipe_slice(mut buf)
+        for i in 0..16 {
+            assert buf[i] == 0u8
+        }
+    }
+}
+
+test "SMW1 displays round-trip preserves UUIDs and full bounds" {
+    let raw = wire_begin(SM_WIRE_DISPLAYS, 128)
+    wire_write_u32(mut raw, 2u32)
+    // Main display
+    wire_write_u32(mut raw, 1u32)
+    wire_write_u8(mut raw, 1u8)
+    wire_write_u8(mut raw, 0u8)
+    wire_write_u16(mut raw, 0u16)
+    wire_write_rect(mut raw, spaceman.Rect.new(0, 25, 2560, 1415))
+    wire_write_rect(mut raw, spaceman.Rect.new(0, 0, 2560, 1440))
+    wire_write_str(mut raw, "UUID-MAIN-0001")
+    wire_write_str(mut raw, "Studio Display")
+    // Secondary display with negative x
+    wire_write_u32(mut raw, 2u32)
+    wire_write_u8(mut raw, 0u8)
+    wire_write_u8(mut raw, 1u8)
+    wire_write_u16(mut raw, 0u16)
+    wire_write_rect(mut raw, spaceman.Rect.new(-1440, 25, 1440, 875))
+    wire_write_rect(mut raw, spaceman.Rect.new(-1440, 0, 1440, 900))
+    wire_write_str(mut raw, "UUID-SIDE-0002")
+    wire_write_str(mut raw, "Built-in Retina")
+
+    let .Ok(outputs) = try observe_decode_displays(raw) else {
+        assert false
+        return
+    }
+    assert outputs.displays().len() == 2
+    assert outputs.main().id == "UUID-MAIN-0001"
+    assert outputs.main().frame == spaceman.Rect.new(0, 25, 2560, 1415)
+    let screens = outputs.screens()
+    assert screens.len() == 2
+    assert screens[0] == spaceman.Rect.new(0, 0, 2560, 1440)
+    assert screens[1] == spaceman.Rect.new(-1440, 0, 1440, 900)
+
+    // Truncation and trailing byte are rejected.
+    assert (try observe_decode_displays(raw[0..raw.len() - 1])) is .Err(_)
+    raw.push(0u8)
+    assert (try observe_decode_displays(raw)) is .Err(_)
+}
+
+test "SMW1 observation decodes Complete/Unavailable/Terminated and embedded NULs" {
+    let app1 = spaceman.AppInstanceId.new(42, 1_700_000_000u64)
+    let win1 = spaceman.PhysicalWindowId.new(app1, 101u32)
+    let app2 = spaceman.AppInstanceId.new(43, 1_700_000_001u64)
+    let app3 = spaceman.AppInstanceId.new(44, 1_700_000_002u64)
+    let nul_title = wire_test_with_nul("alpha", "beta")
+
+    let raw = wire_begin(SM_WIRE_OBSERVATION, 256)
+    wire_write_u64(mut raw, 7u64)
+    wire_write_u8(mut raw, 1u8)
+    wire_write_u32(mut raw, 3u32)
+    // Complete
+    wire_write_u8(mut raw, SM_APP_OBS_COMPLETE)
+    wire_write_app_id(mut raw, app1)
+    wire_write_str(mut raw, "com.example.editor")
+    wire_write_u8(mut raw, 1u8)
+    wire_write_window_id(mut raw, win1)
+    wire_write_u32(mut raw, 1u32)
+    wire_write_window_id(mut raw, win1)
+    wire_write_rect(mut raw, spaceman.Rect.new(10, 20, 800, 600))
+    wire_write_u8(mut raw, 1u8)
+    wire_write_optional_str(mut raw, .Some(nul_title.clone()))
+    wire_write_optional_str(mut raw, .None)
+    // Unavailable
+    wire_write_u8(mut raw, SM_APP_OBS_UNAVAILABLE)
+    wire_write_app_id(mut raw, app2)
+    wire_write_str(mut raw, "AXCannotComplete")
+    // Terminated
+    wire_write_u8(mut raw, SM_APP_OBS_TERMINATED)
+    wire_write_app_id(mut raw, app3)
+
+    let .Ok(obs) = try observe_decode_observation(raw) else {
+        assert false
+        return
+    }
+    assert obs.cycle == 7u64
+    assert obs.mouse_down
+    assert obs.applications.len() == 3
+    match obs.applications[0] {
+        .Complete { app, focused, windows } => {
+            assert app.id == app1
+            assert app.bundle_id == "com.example.editor"
+            assert focused == .Some(win1)
+            assert windows.len() == 1
+            assert windows[0].resizable
+            assert windows[0].title == .Some(nul_title)
+            assert windows[0].document is .None
+        }
+        _ => assert false
+    }
+    assert obs.applications[1] is .Unavailable
+    assert obs.applications[2] is .Terminated
+}
+
+test "SMW1 window rule probe uses resolved flag and rejects bad UTF-8" {
+    let raw = wire_begin(SM_WIRE_WINDOW_RULE_PROBE, 64)
+    wire_write_str(mut raw, "com.example.app")
+    wire_write_u8(mut raw, 1u8)
+    wire_write_optional_str(mut raw, .Some("Sample"))
+    let .Ok(probe) = try observe_decode_window_rule_probe(raw) else {
+        assert false
+        return
+    }
+    assert probe.bundle_id == "com.example.app"
+    assert probe.resolved
+    assert probe.title == .Some("Sample")
+
+    let bad = wire_begin(SM_WIRE_WINDOW_RULE_PROBE, 32)
+    wire_write_u32(mut bad, 1u32)
+    wire_write_u8(mut bad, 0xFFu8)
+    wire_write_u8(mut bad, 0u8)
+    wire_write_u8(mut bad, 0u8)
+    assert (try observe_decode_window_rule_probe(bad)) is .Err(_)
+}
+
+test "SMW1 frames, modals, windows_at_point, owners, and secure_input decode" {
+    let app = spaceman.AppInstanceId.new(9, 500u64)
+    let win = spaceman.PhysicalWindowId.new(app, 77u32)
+    let rect = spaceman.Rect.new(-50, 100, 400, 300)
+
+    let frames_raw = wire_begin(SM_WIRE_WINDOW_FRAMES, 64)
+    wire_write_u32(mut frames_raw, 1u32)
+    wire_write_u32(mut frames_raw, 77u32)
+    wire_write_i32(mut frames_raw, 0i32)
+    wire_write_rect(mut frames_raw, rect)
+    let .Ok(frames) = try observe_decode_window_frames(frames_raw) else {
+        assert false
+        return
+    }
+    assert frames.get_cloned(77u32) == .Some(rect)
+
+    let modal_raw = wire_begin(SM_WIRE_MODAL_CANDIDATES, 64)
+    wire_write_u32(mut modal_raw, 1u32)
+    wire_write_window_id(mut modal_raw, win)
+    wire_write_rect(mut modal_raw, rect)
+    wire_write_i64(mut modal_raw, 8i64)
+    let .Ok(modals) = try observe_decode_modal_candidates(modal_raw) else {
+        assert false
+        return
+    }
+    assert modals.len() == 1
+    assert modals[0].window == win && modals[0].layer == 8i64
+
+    let at_raw = wire_begin(SM_WIRE_WINDOWS_AT_POINT, 64)
+    wire_write_u32(mut at_raw, 1u32)
+    wire_write_window_id(mut at_raw, win)
+    wire_write_rect(mut at_raw, rect)
+    let .Ok(hits) = try observe_decode_windows_at_point(at_raw) else {
+        assert false
+        return
+    }
+    assert hits.len() == 1 && hits[0].0 == win && hits[0].1 == rect
+
+    let owners_raw = wire_begin(SM_WIRE_WINDOW_OWNERS, 64)
+    wire_write_u32(mut owners_raw, 1u32)
+    wire_write_u32(mut owners_raw, 77u32)
+    wire_write_app_id(mut owners_raw, app)
+    wire_write_u32(mut owners_raw, 0u32)
+    let .Ok(owners) = try observe_decode_window_owners(owners_raw) else {
+        assert false
+        return
+    }
+    assert owners.owners.get_cloned(77u32) == .Some(app)
+    assert owners.unresolved.is_empty()
+
+    let owners_unresolved_raw = wire_begin(SM_WIRE_WINDOW_OWNERS, 64)
+    wire_write_u32(mut owners_unresolved_raw, 1u32)
+    wire_write_u32(mut owners_unresolved_raw, 77u32)
+    wire_write_app_id(mut owners_unresolved_raw, app)
+    wire_write_u32(mut owners_unresolved_raw, 2u32)
+    wire_write_u32(mut owners_unresolved_raw, 88u32)
+    wire_write_u32(mut owners_unresolved_raw, 99u32)
+    let .Ok(owners_unresolved) = try observe_decode_window_owners(owners_unresolved_raw) else {
+        assert false
+        return
+    }
+    assert owners_unresolved.owners.get_cloned(77u32) == .Some(app)
+    assert owners_unresolved.unresolved.len() == 2
+    assert owners_unresolved.unresolved.contains(88u32)
+    assert owners_unresolved.unresolved.contains(99u32)
+    assert (try observe_decode_window_owners(
+        owners_unresolved_raw[0..owners_unresolved_raw.len() - 1],
+    )) is .Err(_)
+    assert (try observe_decode_window_owners(
+        owners_raw[0..owners_raw.len() - 4],
+    )) is .Err(_)
+
+    let sec_raw = wire_begin(SM_WIRE_SECURE_INPUT, 64)
+    wire_write_u8(mut sec_raw, 1u8)
+    wire_write_u8(mut sec_raw, 1u8)
+    wire_write_i32(mut sec_raw, 314i32)
+    wire_write_optional_str(mut sec_raw, .Some("1Password"))
+    let .Ok(sec) = try observe_decode_secure_input(sec_raw) else {
+        assert false
+        return
+    }
+    assert sec.enabled
+    assert sec.holder == .Some(spaceman.SecureInputHolder { pid: 314, name: .Some("1Password") })
+}
+
+test "SMW1 keyboard layout decodes fingerprint and full tables and rejects surrogates" {
+    let fp_raw = wire_begin(SM_WIRE_KEYBOARD_LAYOUT, 128)
+    wire_write_str(mut fp_raw, "com.apple.keylayout.US")
+    wire_write_str(mut fp_raw, "com.apple.keylayout.US")
+    wire_write_str(mut fp_raw, "com.apple.keylayout.US")
+    wire_write_u64(mut fp_raw, 11u64)
+    wire_write_u64(mut fp_raw, 22u64)
+    wire_write_u8(mut fp_raw, 1u8)
+    let .Ok(fp) = try observe_decode_layout_fingerprint(fp_raw) else {
+        assert false
+        return
+    }
+    assert fp.primary_layout_hash == 11u64
+    assert (try observe_decode_keyboard_layout(fp_raw)) is .Err(_)
+
+    let full = wire_begin(SM_WIRE_KEYBOARD_LAYOUT, 128)
+    wire_write_str(mut full, "sel")
+    wire_write_str(mut full, "lay")
+    wire_write_str(mut full, "asc")
+    wire_write_u64(mut full, 1u64)
+    wire_write_u64(mut full, 2u64)
+    wire_write_u8(mut full, 0u8)
+    // primary: 1 entry ('a' = 97 at key_code 0)
+    wire_write_u16(mut full, 1u16)
+    wire_write_u16(mut full, 0u16)
+    wire_write_u8(mut full, 0u8)
+    wire_write_u32(mut full, 97u32)
+    // option: 0, ascii: 0
+    wire_write_u16(mut full, 0u16)
+    wire_write_u16(mut full, 0u16)
+    let .Ok(layout) = try observe_decode_keyboard_layout(full) else {
+        assert false
+        return
+    }
+    match layout.base_character(0u32) {
+        .Some(ch) => assert std.text.from_scalar(ch) == "a"
+        .None => assert false
+    }
+
+    // Surrogate scalar 0xD800 rejected.
+    let bad = wire_begin(SM_WIRE_KEYBOARD_LAYOUT, 128)
+    wire_write_str(mut bad, "s")
+    wire_write_str(mut bad, "l")
+    wire_write_str(mut bad, "a")
+    wire_write_u64(mut bad, 1u64)
+    wire_write_u64(mut bad, 2u64)
+    wire_write_u8(mut bad, 0u8)
+    wire_write_u16(mut bad, 1u16)
+    wire_write_u16(mut bad, 0u16)
+    wire_write_u8(mut bad, 0u8)
+    wire_write_u32(mut bad, 0xD800u32)
+    wire_write_u16(mut bad, 0u16)
+    wire_write_u16(mut bad, 0u16)
+    assert (try observe_decode_keyboard_layout(bad)) is .Err(_)
+}
+
+test "present encoders emit valid SMW1 headers and StatusItem key equivalents" {
+    let snap = StatusItem.Snapshot.default()
+    snap.set_automatic(.On)
+    snap.set_layouts([
+        spaceman.runtime.WorkspaceLayout {
+            workspace: "1"
+            mode: .Fullscreen
+            portrait: false
+            display: .Some("Main")
+        },
+    ])
+    let encoded = present_encode_status_item(snap)
+    let c = wire_cursor_new()
+    assert (try wire_read_header(encoded, mut c, SM_WIRE_STATUS_ITEM)) is .Ok(())
+
+    let ws10 = spaceman.WorkspaceId.from_index(9)
+    let ws_a = spaceman.WorkspaceId.from_index(10)
+    assert StatusItem.key_equivalent(ws10) == "0"
+    assert StatusItem.row_key_equivalent(ws10, .Unbound) == ""
+    assert StatusItem.row_key_equivalent(ws_a, .Unbound) == "a"
+    assert StatusItem.MenuAction.to_actions(.CheckForUpdates).len() == 2
+
+    let hud_bytes = present_encode_hud(.Toast {
+        config: Hud.Config {}
+        shown: true
+        toast: spaceman.runtime.UiHudEvent.Toast.paused("Paused")
+    })
+    let hc = wire_cursor_new()
+    assert (try wire_read_header(hud_bytes, mut hc, SM_WIRE_HUD_COMMAND)) is .Ok(())
+
+    let ov_bytes = present_encode_window_overlay(.Hide, .Reduced)
+    let oc = wire_cursor_new()
+    assert (try wire_read_header(ov_bytes, mut oc, SM_WIRE_WINDOW_OVERLAY)) is .Ok(())
+}
+
+test "SpaceTimes.to_instant and host_fallback_app_name" {
+    let times = SpaceTimes {
+        now_ns: 5_000_000_000u64
+        changed_ns: 4_500_000_000u64
+        gesture_ns: 0u64
+        mission_control_ns: 6_000_000_000u64
+        unhidden_ns: 1u64
+    }
+    assert times.gesture_at() is .None
+    assert times.changed_at() == .Some(std.time.Instant { ns: 4_500_000_000u64 })
+    assert times.mission_control_at() == .Some(std.time.Instant { ns: 6_000_000_000u64 })
+    assert times.unhidden_at() == .Some(std.time.Instant { ns: 1u64 })
+
+    assert host_fallback_app_name("com.mitchellh.ghostty") == "Ghostty"
+    assert host_fallback_app_name("") == ""
+    assert host_fallback_app_name("com.example.") == ""
+    assert host_fallback_app_name("safari") == "Safari"
+    assert host_fallback_app_name("com.example.élan") == "Élan"
+    assert host_fallback_app_name("com.example.ßeta") == "SSeta"
+}
+
+test "non-Darwin Host.Live and Platform.Live link cleanly and return Unsupported" {
+    if std.os.target() is .MacOs {
+        return
+    }
+    provide { MainNative, WorkerNative, Host.Live, Platform.Live } {
+        match try Host.app_init() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(()) => assert false
+        }
+        match try Host.outputs() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(_) => assert false
+        }
+        match try Host.bundle_path() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(_) => assert false
+        }
+        match try Host.bundle_info_string("CFBundleShortVersionString") {
+            .Ok(value) => assert value.is_none()
+            .Err(_) => assert false
+        }
+        assert !Host.path_writable("/tmp")
+        assert Host.os_version() == OsVersion { major: 0, minor: 0, patch: 0 }
+        match try Platform.secure_input() {
+            .Err(err) => assert err.kind == .Unsupported
+            .Ok(_) => assert false
+        }
+        assert !Host.swipe_monitor_healthy()
+        assert !Platform.accessibility_trusted()
+        assert Platform.permission_list_name() == PERMISSION_LIST_LEGACY
+        assert Platform.windows_at_point((0, 0)).is_empty()
+    }
+}
+
+test "StatusItem row key equivalents gate numbers on section binding and keep named" {
+    let one = spaceman.WorkspaceId.one()
+    assert StatusItem.key_equivalent(one) == "1"
+
+    let .Ok(ten) = (try spaceman.WorkspaceId.new(10)) else {
+        assert false
+        return
+    }
+    let .Some(sec_one) = spaceman.WorkspaceId.for_pool(1, 1) else {
+        assert false
+        return
+    }
+    let .Ok(named) = (try spaceman.WorkspaceId.named('D')) else {
+        assert false
+        return
+    }
+
+    assert StatusItem.key_equivalent(named) == "d"
+
+    assert StatusItem.row_key_equivalent(one, .Bound) == "1"
+    assert StatusItem.row_key_equivalent(ten, .Bound) == "0"
+    assert StatusItem.row_key_equivalent(sec_one, .Bound) == "1"
+    assert StatusItem.row_key_equivalent(named, .Bound) == "d"
+
+    assert StatusItem.row_key_equivalent(one, .Unbound) == ""
+    assert StatusItem.row_key_equivalent(sec_one, .Unbound) == ""
+    assert StatusItem.row_key_equivalent(named, .Unbound) == "d"
+}

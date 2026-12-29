@@ -1,0 +1,351 @@
+/// Asynchronous OS and UI events drained from the native C event ring (`spaceman_mac_poll_events`),
+/// plus the sticky atomic bitmask that is never dropped on ring overflow.
+namespace spaceman.macos
+
+/// Sticky signals swapped to zero on each `Host.poll_events` call.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StickyFlags {
+    pub terminate: bool = false
+    pub signal_quit: bool = false
+    pub ax_dirty: bool = false
+    pub ax_window_created: bool = false
+    pub ax_title_changed: bool = false
+    pub frontmost_changed: bool = false
+    pub active_space_changed: bool = false
+    pub displays_changed: bool = false
+    pub swipe_tap_disabled: bool = false
+    pub session_locked: bool = false
+}
+
+pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
+    StickyFlags {
+        terminate: (bits & SM_STICKY_TERMINATE) != 0
+        signal_quit: (bits & SM_STICKY_SIGNAL_QUIT) != 0
+        ax_dirty: (bits & SM_STICKY_AX_DIRTY) != 0
+        ax_window_created: (bits & SM_STICKY_AX_WINDOW_CREATED) != 0
+        ax_title_changed: (bits & SM_STICKY_AX_TITLE_CHANGED) != 0
+        frontmost_changed: (bits & SM_STICKY_FRONTMOST_CHANGED) != 0
+        active_space_changed: (bits & SM_STICKY_ACTIVE_SPACE_CHANGED) != 0
+        displays_changed: (bits & SM_STICKY_DISPLAYS_CHANGED) != 0
+        swipe_tap_disabled: (bits & SM_STICKY_SWIPE_TAP_DISABLED) != 0
+        session_locked: (bits & SM_STICKY_SESSION_LOCKED) != 0
+    }
+}
+
+pub fn StickyFlags.is_empty(flags: StickyFlags) -> bool {
+    !flags.terminate
+        && !flags.signal_quit
+        && !flags.ax_dirty
+        && !flags.ax_window_created
+        && !flags.ax_title_changed
+        && !flags.frontmost_changed
+        && !flags.active_space_changed
+        && !flags.displays_changed
+        && !flags.swipe_tap_disabled
+        && !flags.session_locked
+}
+
+/// One normalized trackpad contact inside a `TouchSample`.
+@derive(Copy, Show)
+pub struct TouchContact {
+    pub x: f64
+    pub y: f64
+    pub id_hash: u64
+}
+
+/// One gesture or pointer-button sample delivered by the listen-only swipe tap (`mac/swipes.m`).
+pub struct TouchSample {
+    pub at_sec: f64
+    pub pointer: (i32, i32)
+    pub button_down: bool
+    pub natural_scroll: bool
+    pub pointer_pressed: bool
+    pub pointer_released: bool
+    pub tap_reset: bool = false
+    pub report: spaceman.TouchReport
+}
+
+/// One user interaction emitted by a native Workspace HUD panel (`mac/hud.m`).
+@derive(Eq, Show)
+pub enum HudEvent {
+    HoverCapsule { slot: u8, hovered: bool }
+    SwitchWorkspace { slot: u8, workspace: spaceman.WorkspaceId }
+    SecondaryClick {
+        slot: u8
+        workspace: spaceman.WorkspaceId
+        x: f32
+        y: f32
+        bundle_id: str
+    }
+    MenuClosed { slot: u8 }
+    MenuPick {
+        slot: u8
+        workspace: spaceman.WorkspaceId
+        action: Hud.MenuAction
+        bundle_id: str
+    }
+    Drawn { slot: u8 }
+    DisplayDisconnected { slot: u8 }
+}
+
+/// One framed event drained from the native event ring.
+pub enum HostEvent {
+    Hotkey { id: u32 }
+    Key { event: spaceman.KeyEvent }
+    Touch { sample: TouchSample }
+    StatusAction { action: StatusItem.MenuAction }
+    OpenUrl { url: str }
+    Hud { event: HudEvent }
+    OverlayAction { command: spaceman.WindowOverlayCommand }
+    SettingsAction { action: SettingsWindow.Action }
+}
+
+/// Result of one `Host.poll_events` call.
+pub struct EventBatch {
+    pub sticky: StickyFlags
+    pub dropped: u32
+    pub malformed: u32 = 0
+    pub events: Vec<HostEvent>
+}
+
+pub fn EventBatch.empty() -> EventBatch {
+    EventBatch { sticky: StickyFlags {}, dropped: 0, malformed: 0, events: [] }
+}
+
+/// Decodes a sequence of framed records `{ u16 kind, u16 flags, u32 len, u8 payload[len] }`.
+///
+/// Infallible so already-cleared `sticky_bits`, `dropped`, and valid sibling records are never
+/// lost when a single record fails to decode or a trailing frame is truncated.
+priv fn events_decode_batch(
+    sticky_bits: u32,
+    dropped: u32,
+    data: [u8],
+) -> EventBatch {
+    let at: u64 = 0u64
+    let malformed: u32 = 0u32
+    let events = Vec.new<HostEvent>()
+    while at < data.len() {
+        if data.len() - at < 8u64 {
+            malformed = std.u32.saturating_add(malformed, 1u32)
+            break
+        }
+        let kind = std.bytes.load_u16_le(data, at)
+        let len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+        let start = at + 8u64
+        if len > data.len() - start {
+            malformed = std.u32.saturating_add(malformed, 1u32)
+            break
+        }
+        let end = start + len
+        at = end
+        match try events_decode_record(kind, data[start..end]) {
+            .Ok(record) => events.push(move record)
+            .Err(_) => {
+                malformed = std.u32.saturating_add(malformed, 1u32)
+            }
+        }
+    }
+    EventBatch {
+        sticky: StickyFlags.from_bits(sticky_bits)
+        dropped
+        malformed
+        events
+    }
+}
+
+priv fn events_decode_record(kind: u16, payload: [u8]) -> HostEvent fails { Error } {
+    let cursor = wire_cursor_new()
+    if kind == SM_EVENT_HOTKEY {
+        let id = wire_read_u32(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        .Hotkey(id)
+    } else if kind == SM_EVENT_KEY {
+        let sub = wire_read_u8(payload, mut cursor)?
+        let key_code = wire_read_u32(payload, mut cursor)?
+        let modifiers = wire_read_u32(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        let event: spaceman.KeyEvent = if sub == SM_KEY_SUB_OPTION_CHORD {
+            .OptionChord { key_code, modifiers }
+        } else if sub == SM_KEY_SUB_OPTION_DOWN {
+            .OptionDown { modifiers }
+        } else if sub == SM_KEY_SUB_COMMAND_UP {
+            .CommandUp
+        } else if sub == SM_KEY_SUB_TAP_DISABLED_TIMEOUT {
+            .TapDisabled { reason: .Timeout }
+        } else if sub == SM_KEY_SUB_TAP_DISABLED_USER {
+            .TapDisabled { reason: .UserInput }
+        } else {
+            fail Error.wire("unknown key event sub-kind $sub")
+        }
+        .Key(event)
+    } else if kind == SM_EVENT_TOUCH_REPORT {
+        let sample = events_decode_touch(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        .Touch(move sample)
+    } else if kind == SM_EVENT_STATUS_ACTION {
+        let cmd = wire_read_u8(payload, mut cursor)?
+        let ws_raw = wire_read_u8(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        let action = events_decode_status_action(cmd, ws_raw)?
+        .StatusAction(action)
+    } else if kind == SM_EVENT_OPEN_URL {
+        let url = wire_read_str(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        .OpenUrl(url)
+    } else if kind == SM_EVENT_HUD {
+        let event = events_decode_hud(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        .Hud(move event)
+    } else if kind == SM_EVENT_OVERLAY_ACTION {
+        let cmd = wire_read_u8(payload, mut cursor)?
+        let window = wire_read_window_id(payload, mut cursor)?
+        let arg = wire_read_u8(payload, mut cursor)?
+        wire_expect_end(payload, cursor)?
+        let command = events_decode_overlay_action(cmd, window, arg)?
+        .OverlayAction(command)
+    } else if kind == SM_EVENT_SETTINGS_ACTION {
+        let action = settings_decode_action(payload)?
+        .SettingsAction(move action)
+    } else {
+        fail Error.wire("unknown event ring record kind $kind")
+    }
+}
+
+priv fn events_decode_touch(
+    payload: [u8],
+    mut cursor: WireCursor,
+) -> TouchSample fails { Error } {
+    let at_sec = wire_read_f64(payload, mut cursor)?
+    let ptr_x = wire_read_i32(payload, mut cursor)?
+    let ptr_y = wire_read_i32(payload, mut cursor)?
+    let flags = wire_read_u8(payload, mut cursor)?
+    let began = wire_read_u8(payload, mut cursor)?.to_u64()
+    let count = wire_read_u8(payload, mut cursor)?.to_u64()
+    if count > spaceman.MAX_TOUCH_CONTACTS {
+        fail Error.wire("touch report contact count $count exceeds limit")
+    }
+    let has_ids = (flags & SM_TOUCH_FLAG_HAS_IDS) != 0
+    let positions = Vec.with_capacity<(f64, f64)>(count)
+    let identities = Vec.with_capacity<u64>(if has_ids { count } else { 0 })
+    for _ in 0..count {
+        let x = wire_read_f64(payload, mut cursor)?
+        let y = wire_read_f64(payload, mut cursor)?
+        let id_hash = wire_read_u64(payload, mut cursor)?
+        positions.push((x, y))
+        if has_ids {
+            identities.push(id_hash)
+        }
+    }
+    let lift: spaceman.TouchLift = if (flags & SM_TOUCH_FLAG_LIFTED) != 0 {
+        .Lifted
+    } else {
+        .None
+    }
+    let report = spaceman.TouchReport.new(positions, began, lift, identities)
+    TouchSample {
+        at_sec
+        pointer: (ptr_x, ptr_y)
+        button_down: (flags & SM_TOUCH_FLAG_BUTTON_DOWN) != 0
+        natural_scroll: (flags & SM_TOUCH_FLAG_NATURAL_SCROLL) != 0
+        pointer_pressed: (flags & SM_TOUCH_FLAG_POINTER_PRESSED) != 0
+        pointer_released: (flags & SM_TOUCH_FLAG_POINTER_RELEASED) != 0
+        tap_reset: (flags & SM_TOUCH_FLAG_TAP_RESET) != 0
+        report
+    }
+}
+
+priv fn events_decode_status_action(
+    cmd: u8,
+    ws_raw: u8,
+) -> StatusItem.MenuAction fails { Error } {
+    if cmd == SM_STATUS_CMD_TOGGLE_AUTO {
+        .ToggleAutomatic
+    } else if cmd == SM_STATUS_CMD_TOGGLE_HUD {
+        .ToggleHud
+    } else if cmd == SM_STATUS_CMD_TOGGLE_LOGIN {
+        .ToggleLaunchAtLogin
+    } else if cmd == SM_STATUS_CMD_OPEN_SETTINGS {
+        .OpenSettings
+    } else if cmd == SM_STATUS_CMD_OPEN_SHORTCUTS {
+        .OpenShortcuts
+    } else if cmd == SM_STATUS_CMD_OPEN_SETUP {
+        .OpenSetup
+    } else if cmd == SM_STATUS_CMD_CHECK_UPDATES {
+        .CheckForUpdates
+    } else if cmd == SM_STATUS_CMD_INSTALL_UPDATE {
+        .InstallUpdate
+    } else if cmd == SM_STATUS_CMD_QUIT {
+        .Quit
+    } else if cmd == SM_STATUS_CMD_SWITCH_WORKSPACE {
+        .SwitchWorkspace(wire_decode_workspace(ws_raw)?)
+    } else {
+        fail Error.wire("unknown status-item command $cmd")
+    }
+}
+
+priv fn events_decode_hud(payload: [u8], mut cursor: WireCursor) -> HudEvent fails { Error } {
+    let sub = wire_read_u8(payload, mut cursor)?
+    let slot = wire_read_u8(payload, mut cursor)?
+    let ws_raw = wire_read_u8(payload, mut cursor)?
+    let val = wire_read_u8(payload, mut cursor)?
+    let x = wire_read_f32(payload, mut cursor)?
+    let y = wire_read_f32(payload, mut cursor)?
+    let bundle = wire_read_optional_str(payload, mut cursor)?
+    if sub == SM_HUD_EV_HOVER_CAPSULE {
+        .HoverCapsule { slot, hovered: val != 0 }
+    } else if sub == SM_HUD_EV_SWITCH_WORKSPACE {
+        .SwitchWorkspace { slot, workspace: wire_decode_workspace(ws_raw)? }
+    } else if sub == SM_HUD_EV_SECONDARY_CLICK {
+        let .Some(bundle_id) = bundle else {
+            fail Error.wire("HUD secondary click missing bundle_id")
+        }
+        .SecondaryClick {
+            slot
+            workspace: wire_decode_workspace(ws_raw)?
+            x
+            y
+            bundle_id
+        }
+    } else if sub == SM_HUD_EV_MENU_CLOSED {
+        .MenuClosed { slot }
+    } else if sub == SM_HUD_EV_MENU_PICK {
+        let .Some(bundle_id) = bundle else {
+            fail Error.wire("HUD menu pick missing bundle_id")
+        }
+        let .Some(action) = Hud.MenuAction.from_raw(val) else {
+            fail Error.wire("unknown HUD menu pick id $val")
+        }
+        .MenuPick {
+            slot
+            workspace: wire_decode_workspace(ws_raw)?
+            action
+            bundle_id
+        }
+    } else if sub == SM_HUD_EV_DRAWN {
+        .Drawn { slot }
+    } else if sub == SM_HUD_EV_DISPLAY_DISCONNECTED {
+        .DisplayDisconnected { slot }
+    } else {
+        fail Error.wire("unknown HUD event sub-kind $sub")
+    }
+}
+
+priv fn events_decode_overlay_action(
+    cmd: u8,
+    window: spaceman.PhysicalWindowId,
+    arg: u8,
+) -> spaceman.WindowOverlayCommand fails { Error } {
+    if cmd == SM_OVERLAY_CMD_MOVE_TO {
+        .MoveTo { window, workspace: wire_decode_workspace(arg)? }
+    } else if cmd == SM_OVERLAY_CMD_TOGGLE_FLOAT {
+        .ToggleFloat { window }
+    } else if cmd == SM_OVERLAY_CMD_TOGGLE_PIN {
+        .TogglePin { window }
+    } else if cmd == SM_OVERLAY_CMD_TOGGLE_FULLSCREEN {
+        .ToggleFullscreen { window }
+    } else if cmd == SM_OVERLAY_CMD_SWAP {
+        .Swap { window, direction: wire_decode_direction(arg)? }
+    } else {
+        fail Error.wire("unknown window-overlay command $cmd")
+    }
+}

@@ -1,0 +1,108 @@
+namespace spaceman
+
+test "trimmed_unicode_end strips only trailing unicode whitespace" {
+    assert trimmed_unicode_end("  hello \t\n\u{00A0}\u{2003}") == "  hello"
+    assert trimmed_unicode_end("\u{3000} \n") == ""
+    assert trimmed_unicode_end("plain") == "plain"
+    assert trimmed_unicode_end("") == ""
+}
+
+test "split_unicode_whitespace splits on unicode whitespace runs" {
+    let parts = split_unicode_whitespace(" \u{00A0}alpha\t\u{2003}beta\n\rgamma  ")
+    assert parts.len() == 3
+    assert parts[0] == "alpha"
+    assert parts[1] == "beta"
+    assert parts[2] == "gamma"
+    assert split_unicode_whitespace(" \u{3000}\t").is_empty()
+}
+
+test "uppercased_unicode expands special casing scalars" {
+    assert uppercased_unicode("abc") == "ABC"
+    assert uppercased_unicode("ß") == "SS"
+    assert uppercased_unicode("straße") == "STRASSE"
+    assert uppercased_unicode("\u{1E9E}") == "\u{1E9E}"
+    assert uppercased_unicode("ﬁﬂﬃ") == "FIFLFFI"
+    assert uppercased_unicode("\u{0587}") == "\u{0535}\u{0552}"
+    assert uppercased_unicode("\u{01F0}") == "J\u{030C}"
+    assert uppercased_unicode("\u{1F80}") == "\u{1F08}\u{0399}"
+    assert uppercased_unicode("\u{1FB3}") == "\u{0391}\u{0399}"
+    assert uppercased_unicode("é") == "É"
+}
+
+test "format_debug_char matches rust char debug escaping" {
+    assert format_debug_char('h') == "'h'"
+    assert format_debug_char(' ') == "' '"
+    assert format_debug_char('\'') == "'\\''"
+    assert format_debug_char('\\') == "'\\\\'"
+    assert format_debug_char('\t') == "'\\t'"
+    assert format_debug_char('\n') == "'\\n'"
+    assert format_debug_char('\r') == "'\\r'"
+    assert format_debug_char(0) == "'\\0'"
+    assert format_debug_char(0x1B) == "'\\u{1b}'"
+    assert format_debug_char(0x7F) == "'\\u{7f}'"
+    assert format_debug_char(0x00A0) == "'\\u{a0}'"
+    assert format_debug_char(0x0301) == "'\\u{301}'"
+    assert format_debug_char(0x200B) == "'\\u{200b}'"
+    assert format_debug_char(0xFEFF) == "'\\u{feff}'"
+    assert format_debug_char(0x00DF) == "'ß'"
+}
+
+test "format_debug_str matches rust str debug escaping" {
+    assert format_debug_str("") == "\"\""
+    assert format_debug_str("diagonal") == "\"diagonal\""
+    assert format_debug_str("x\"y") == "\"x\\\"y\""
+    assert format_debug_str("it's") == "\"it's\""
+    assert format_debug_str("a\\b\t\r\n") == "\"a\\\\b\\t\\r\\n\""
+    let with_nul = "a"
+    std.text.push_scalar(mut with_nul, 0)
+    with_nul.push("b")
+    assert format_debug_str(with_nul) == "\"a\\0b\""
+    assert format_debug_str("\u{001B}\u{007F}\u{0085}\u{00A0}ß")
+        == "\"\\u{1b}\\u{7f}\\u{85}\\u{a0}ß\""
+}
+
+test "lowercased_unicode applies full unicode case_ignorable and cased for final sigma" {
+    assert lowercased_unicode("ΑΣ\u{3099}Α") == "ασ\u{3099}α"
+    assert lowercased_unicode("ΑΣ\u{3099}") == "ας\u{3099}"
+    assert lowercased_unicode("Α\u{3099}Σ") == "α\u{3099}ς"
+    assert lowercased_unicode("ΑΣ.Α") == "ασ.α"
+    assert lowercased_unicode("ΑΣ:Α") == "ασ:α"
+    assert lowercased_unicode("ΑΣ\u{0591}Α") == "ασ\u{0591}α"
+    assert lowercased_unicode("ßΣ") == "ßς"
+    assert lowercased_unicode("ΑΣß") == "ασß"
+    assert lowercased_unicode("ªΣ") == "ªς"
+    assert lowercased_unicode("Σ") == "σ"
+    assert lowercased_unicode("1Σ") == "1σ"
+    assert lowercased_unicode("ΑΣ Α") == "ας α"
+}
+
+test "parse_rust_u64 matches rust syntax and overflow bounds" {
+    assert parse_rust_u64("0") == .Some(0u64)
+    assert parse_rust_u64("+0") == .Some(0u64)
+    assert parse_rust_u64("+42") == .Some(42u64)
+    assert parse_rust_u64("18446744073709551615") == .Some(std.u64.MAX)
+    assert parse_rust_u64("18446744073709551616") == .None
+    assert parse_rust_u64("") == .None
+    assert parse_rust_u64("+") == .None
+    assert parse_rust_u64("-1") == .None
+    assert parse_rust_u64(" 1") == .None
+    assert parse_rust_u64("1 ") == .None
+    assert parse_rust_u64("1_000") == .None
+    assert parse_rust_u64("++1") == .None
+}
+
+test "parse_rust_i64 matches rust syntax including i64 min" {
+    assert parse_rust_i64("0") == .Some(0i64)
+    assert parse_rust_i64("-0") == .Some(0i64)
+    assert parse_rust_i64("+42") == .Some(42i64)
+    assert parse_rust_i64("-42") == .Some(-42i64)
+    assert parse_rust_i64("9223372036854775807") == .Some(std.i64.MAX)
+    assert parse_rust_i64("9223372036854775808") == .None
+    assert parse_rust_i64("-9223372036854775808") == .Some(std.i64.MIN)
+    assert parse_rust_i64("-9223372036854775809") == .None
+    assert parse_rust_i64("") == .None
+    assert parse_rust_i64("+") == .None
+    assert parse_rust_i64("-") == .None
+    assert parse_rust_i64(" -1") == .None
+    assert parse_rust_i64("1_0") == .None
+}

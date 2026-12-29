@@ -1,0 +1,1985 @@
+/// Window-memory recall, recording, and placement-correction tracking.
+///
+/// Privacy invariant: `CachedWindowIdentity`, `Recall`, `MemoryState`, and
+/// `MemoryObservedPlacement` intentionally omit `@derive(Show)` and JSON codecs so titles and
+/// `AXDocument` values never leave memory.
+namespace spaceman.runtime
+
+/// How long a newly launched application's windows may claim its remembered placements. Windows
+/// it opens later are adopted normally.
+priv const RECALL_WINDOW_SECS: u64 = 60
+/// How soon after an application quits a new instance of it counts as a relaunch (an update or
+/// restart) that returns to its remembered placements.
+priv const RELAUNCH_WINDOW_SECS: u64 = 30
+/// Tolerance (ms) for a relaunched process whose `launched_at` slightly precedes the cycle that
+/// noticed the previous instance exiting (overlapping restart or clock rounding).
+priv const RELAUNCH_LAUNCH_SKEW_MS: u64 = 5_000
+/// Maximum lag (ms) back to the prior departure sweep credited when a delayed cycle notices an exit
+/// across a locked session (`note_departure` is also called from `float_liveness.blood` outside the
+/// regular sweep).
+priv const RELAUNCH_SWEEP_LAG_MAX_MS: u64 = 60_000
+/// Maximum remembered departures retained across a long locked session.
+priv const MAX_DEPARTED_APPS: u64 = 256
+/// How long a changed arrangement must hold before it replaces an application's memory. Quitting
+/// closes windows one by one before the process exits; those intermediate states must not
+/// overwrite the memory.
+priv const MEMORY_SETTLE_SECS: u64 = 10
+/// Delay before retrying a transient `.None` from `Backend.app_bundle_id`.
+priv const BUNDLE_PROBE_RETRY_SECS: u64 = 5
+/// Maximum `Backend.app_bundle_id` attempts for one live instance returning `.None`.
+priv const BUNDLE_PROBE_MAX_ATTEMPTS: u8 = 3
+
+/// The placement fields a recalled window needs once it has claimed an entry.
+@derive(Eq, Show)
+priv struct RecalledPlacement {
+    priv workspace: spaceman.WorkspaceId
+    priv frame: spaceman.Rect
+    priv floating: bool
+    /// Canonical first-window `route` target reserved by this claim while it stays eligible and
+    /// holds the app's route (tiled or recalled manual float).
+    priv reserved_route: Option<spaceman.WorkspaceId>
+    priv tile: Option<spaceman.RememberedTile>
+}
+
+@derive(Copy, Eq)
+priv enum MemoryRefreshState {
+    NotNeeded
+    Refreshed
+    Failed
+}
+
+@derive(Copy, Eq)
+priv enum ResolvedMemoryFrame {
+    Frame { rect: spaceman.Rect, moved: bool }
+    Absent
+    Unavailable
+}
+
+@derive(Copy, Eq)
+priv enum CachedIdentityOrigin {
+    Observed
+    ProbedTitle
+}
+
+/// Last observed local `AXDocument` and title for a live window, retained while the window is
+/// parked off-screen so inactive workspaces keep their identity.
+@derive(Eq)
+priv struct CachedWindowIdentity {
+    priv document: Option<str>
+    /// The full observed title: title rules match all of it, so it is bounded to
+    /// `MEMORY_MAX_TITLE_LEN` only when it is written to window memory (#650).
+    priv title: Option<str>
+    priv origin: CachedIdentityOrigin
+}
+
+/// One relaunched application instance claiming its remembered placements.
+@derive(Eq)
+priv struct Recall {
+    priv bundle_id: str
+    priv opened: std.time.Instant
+    /// Remembered placements not yet claimed by a window.
+    priv remaining: Vec<spaceman.RememberedWindow>
+    priv claimed: std.BTreeMap<spaceman.PhysicalWindowId, RecalledPlacement>
+}
+
+/// Where and why Spaceman put a window it just saw, kept for `spaceman.correction_window()` so a
+/// hand move can be recognized as a correction.
+@derive(Copy, Eq, Show)
+priv struct RecordedPlacement {
+    priv source: spaceman.PlacementSource
+    priv workspace: spaceman.WorkspaceId
+    priv at: std.time.Instant
+}
+
+/// Whether a recorded departure occurred across a locked screen or sleeping displays.
+@derive(Copy, Eq, Show)
+priv enum DepartureLockState {
+    Unlocked
+    Locked
+    UnlockedAt { at: std.time.Instant }
+}
+
+/// When an instance of a bundle last quit, in both monotonic and Unix-millisecond clocks so a
+/// relaunch while locked can be distinguished from a later cold launch once unlocked.
+@derive(Copy, Eq, Show)
+priv struct DepartedApp {
+    priv at: std.time.Instant
+    priv earliest_unix_ms: u64
+    priv unix_ms: u64
+    priv lock_state: DepartureLockState
+}
+
+priv fn DepartedApp.window_start(entry: DepartedApp) -> Option<std.time.Instant> {
+    match entry.lock_state {
+        .Unlocked => .Some(entry.at)
+        .UnlockedAt { at } => .Some(at)
+        .Locked => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BundleSeedScope {
+    AnyValid
+    RememberedOnly
+}
+
+@derive(Copy, Eq)
+priv enum BundleProbeState {
+    Done
+    RememberedOnlySkipped
+    RetryAfter { at: std.time.Instant, attempts: u8 }
+}
+
+@derive(Copy, Eq)
+priv enum CycleApplyState {
+    Unchanged
+    Applied
+}
+
+priv struct MemoryState {
+    priv memory: spaceman.WindowMemory
+    priv recalls: std.BTreeMap<spaceman.AppInstanceId, Recall>
+    priv pending: std.BTreeMap<str, (Vec<spaceman.RememberedWindow>, std.time.Instant)>
+    /// Every observed instance's bundle. An instance without an open recall may have its
+    /// ownership recorded.
+    priv bundles: std.BTreeMap<spaceman.AppInstanceId, str>
+    /// Probe state per live instance for `Backend.app_bundle_id`, bounding transient `.None` retries
+    /// while letting `.RememberedOnly` skips be re-queried under `.AnyValid`.
+    priv bundle_probed: std.BTreeMap<spaceman.AppInstanceId, BundleProbeState>
+    /// Instances whose `bundles` entry was seeded via `Backend.app_bundle_id` and has not yet been
+    /// observed with a managed window in a `Complete` snapshot; held in `record_window_memory` only
+    /// while saved memory carries a title or document so those identities are not overwritten with
+    /// `.None`.
+    priv seeded_bundles: std.BTreeSet<spaceman.AppInstanceId>
+    /// When window memory was restored for this agent run. Placement recall applies only during
+    /// the startup window after Spaceman launches.
+    priv started_at: Option<std.time.Instant>
+    /// True when the startup recall window began (or remained open with no bundles seen) while the
+    /// screen was locked or displays were asleep; restarts on the first unlocked snapshot that is
+    /// not entirely `Unavailable`.
+    priv startup_deferred_by_lock: bool
+    /// Start of the active locked/asleep span, cleared on the first unlocked snapshot that is not
+    /// entirely `Unavailable` after shifting open recall and startup timers forward.
+    priv lock_started_at: Option<std.time.Instant>
+    /// Bundles already seen in this session; mid-session launches open on the active workspace
+    /// instead of recalling historical placements.
+    priv seen_bundles: std.BTreeSet<str>
+    /// When an instance of each bundle last quit. A new instance within `RELAUNCH_WINDOW_SECS` is
+    /// a relaunch and recalls the placements.
+    priv departed: std.BTreeMap<str, DepartedApp>
+    /// Unix-millisecond timestamp of the most recent completed `note_absent_departures` sweep.
+    priv last_departure_sweep_unix_ms: u64
+    /// Instances already considered for a recall, on their first observation with windows.
+    priv considered: std.BTreeSet<spaceman.AppInstanceId>
+    /// Recent placements of newly seen windows.
+    priv placements: std.BTreeMap<spaceman.PhysicalWindowId, RecordedPlacement>
+    /// Last observed local `AXDocument` and title for managed windows.
+    priv identities: std.BTreeMap<spaceman.PhysicalWindowId, CachedWindowIdentity>
+}
+
+/// Temporary per-window snapshot collected while recording window memory.
+priv struct MemoryObservedPlacement {
+    priv window_id: u32
+    priv workspace: spaceman.WorkspaceId
+    priv frame: spaceman.Rect
+    priv floating: bool
+    priv tile: Option<spaceman.RememberedTile>
+    priv document: Option<str>
+    priv title: Option<str>
+    priv identity_observed: bool
+    priv moved_this_cycle: bool
+}
+
+@derive(Copy, Eq)
+priv enum MemoryBundleSighting {
+    FirstSeen
+    SeenBefore
+}
+
+@derive(Copy, Eq)
+priv enum MemoryWindowKind {
+    Tiled
+    Floating
+}
+
+@derive(Copy, Eq)
+priv enum MemoryIdentityMode {
+    Omit
+    Keep
+}
+
+priv fn memory_state_default() -> MemoryState {
+    MemoryState {
+        memory: spaceman.WindowMemory.default()
+        recalls: std.BTreeMap.new()
+        pending: std.BTreeMap.new()
+        bundles: std.BTreeMap.new()
+        bundle_probed: std.BTreeMap.new()
+        seeded_bundles: std.BTreeSet.new()
+        started_at: .None
+        startup_deferred_by_lock: false
+        lock_started_at: .None
+        seen_bundles: std.BTreeSet.new()
+        departed: std.BTreeMap.new()
+        last_departure_sweep_unix_ms: 0
+        considered: std.BTreeSet.new()
+        placements: std.BTreeMap.new()
+        identities: std.BTreeMap.new()
+    }
+}
+
+priv fn memory_state_restored(
+    move memory: spaceman.WindowMemory,
+    started_at: std.time.Instant,
+) -> MemoryState {
+    let state = memory_state_default()
+    state.memory = move memory
+    state.started_at = .Some(started_at)
+    state
+}
+
+/// The last title observed for `window`, kept while it is parked.
+priv fn memory_last_title(
+    state: MemoryState,
+    window: spaceman.PhysicalWindowId,
+) -> Option<view str> from { state } {
+    match state.identities.get_view(window) {
+        .Some(identity) => match identity.title {
+            .Some(title) => .Some(title)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Record the title read for `window` from its running app when no observation in this run has
+/// listed it; a later observation replaces it.
+priv fn memory_note_probed_title(
+    mut state: MemoryState,
+    window: spaceman.PhysicalWindowId,
+    move title: Option<str>,
+) {
+    if state.identities.contains(window) {
+        return
+    }
+    let kept = MemoryState.non_blank_title(move title)
+    state.identities.insert(
+        window,
+        CachedWindowIdentity {
+            document: .None
+            title: move kept
+            origin: .ProbedTitle
+        },
+    )
+}
+
+priv fn memory_recalled(
+    state: MemoryState,
+    window: spaceman.PhysicalWindowId,
+) -> Option<view RecalledPlacement> from { state } {
+    match state.recalls.get_view(window.app) {
+        .Some(recall) => recall.claimed.get_view(window)
+        .None => .None
+    }
+}
+
+/// Whether `rules`/`patch` block an unowned window from adopting an arranged or recalled manual
+/// float (shared by recall assignment and affinity classification).
+priv fn recall_float_blocked(
+    config: spaceman.config.Config,
+    rules: spaceman.DispositionPatch,
+    patch: spaceman.DispositionPatch,
+) -> bool {
+    if config.float_new_windows() {
+        patch.floats()
+    } else {
+        rules.floats()
+    }
+}
+
+/// Whether an open recall claim for `app` (other than `excluding`), including an outstanding claim
+/// from an earlier cycle whose window is temporarily omitted, reserves the first-window route to
+/// `target`.
+priv fn memory_reserves_route(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    excluding: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    let .Some(recall) = runtime.memory.recalls.get_view(app) else {
+        return false
+    }
+    MemoryState.recall_reserves_route(runtime, recall, excluding, target)
+}
+
+/// Rehomes open recall claims targeting `source` onto `target`, clamping claimed frames onto
+/// `main_output` when provided.
+priv fn memory_rehome_workspace(
+    mut state: MemoryState,
+    source: spaceman.WorkspaceId,
+    target: spaceman.WorkspaceId,
+    main_output: Option<spaceman.Rect>,
+) {
+    let empty: Vec<spaceman.Rect> = []
+    for app in state.recalls.keys_cloned() {
+        let .Some(recall) = state.recalls.remove(app) else {
+            continue
+        }
+        for window in recall.claimed.keys_cloned() {
+            let .Some(placement) = recall.claimed.remove(window) else {
+                continue
+            }
+            if placement.workspace == source {
+                placement.workspace = target
+                if main_output is .Some(main_frame) {
+                    placement.frame = spaceman.Rect.onto_displays(
+                        placement.frame,
+                        empty.view_of(),
+                        main_frame,
+                    )
+                }
+            }
+            recall.claimed.insert(window, move placement)
+        }
+        state.recalls.insert(app, move recall)
+    }
+}
+
+/// Seeds `runtime.memory.bundles` and empty restored `known_apps` placeholders via
+/// `Backend.app_bundle_id` for apps whose bundle ID is not yet known because Accessibility was
+/// unavailable (locked screen, hidden, off-Space, or `APIDisabled`).
+///
+/// Known, parked, and owned apps accept any non-empty, non-`"unknown"` bundle ID. Non-owned
+/// `Unavailable` apps are recorded only when `runtime.memory.memory` already remembers their bundle
+/// ID so a double-restart while locked still records the intermediate departure without polluting
+/// `bundles` with unrelated processes.
+priv fn seed_missing_app_bundles(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let tracked = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for known in runtime.known_apps {
+        for app in known.keys_cloned() {
+            let _ = tracked.insert(app)
+        }
+    }
+    for window in park_table_keys(runtime.parked) {
+        let _ = tracked.insert(window.app)
+    }
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for app in runtime.workspaces.app_instances(workspace) {
+            let _ = tracked.insert(app)
+        }
+    }
+    for (window, _) in runtime.workspaces.floating_entries() {
+        let _ = tracked.insert(window.app)
+    }
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let complete_with_bundle = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let unavailable = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for application in observation.applications {
+        let _ = present.insert(application.app_id())
+        match application {
+            .Complete { app, .. } => {
+                if !app.bundle_id.is_empty() {
+                    let _ = complete_with_bundle.insert(app.id)
+                }
+            }
+            .Unavailable { app, .. } => {
+                if !tracked.contains(app) {
+                    let _ = unavailable.insert(app)
+                }
+            }
+            .Terminated => {}
+        }
+    }
+    for app in runtime.memory.bundle_probed.keys_cloned() {
+        if !tracked.contains(app) && !present.contains(app) && !Backend.is_process_running(app) {
+            let _ = runtime.memory.bundle_probed.remove(app)
+        }
+    }
+    for app in tracked.to_vec_cloned() {
+        if !complete_with_bundle.contains(app) {
+            MemoryState.probe_app_bundle(mut runtime, app, .AnyValid)
+        }
+    }
+    for app in unavailable.to_vec_cloned() {
+        MemoryState.probe_app_bundle(mut runtime, app, .RememberedOnly)
+    }
+}
+
+/// Retention horizon while locked for not-yet-promoted departures so an earlier queued
+/// `NoteSessionLocked` edge arriving behind an in-flight worker cycle can still promote a departure
+/// that was live when the session locked. Genuinely stale candidates are pruned on unlock (or once
+/// past this bound, in addition to `MAX_DEPARTED_APPS`).
+priv fn MemoryState.locked_departure_retain_window() -> std.time.Duration {
+    spaceman.duration_from_ms(RELAUNCH_WINDOW_SECS * 1_000 + RELAUNCH_SWEEP_LAG_MAX_MS)
+}
+
+priv fn DepartedApp.matches_locked_launch(
+    entry: DepartedApp,
+    launched_at: u64,
+    now: std.time.Instant,
+    relaunch_window: std.time.Duration,
+) -> bool {
+    if launched_at > 0 && entry.unix_ms > 0 {
+        let earliest_ok = std.u64.saturating_add(
+            launched_at,
+            RELAUNCH_LAUNCH_SKEW_MS,
+        ) >= entry.earliest_unix_ms
+        let latest_ok = launched_at <= std.u64.saturating_add(
+            entry.unix_ms,
+            RELAUNCH_WINDOW_SECS * 1_000,
+        )
+        earliest_ok && latest_ok
+    } else {
+        spaceman.duration_lt(spaceman.elapsed_since(entry.at, now), relaunch_window)
+    }
+}
+
+/// Records that the session entered a locked or display-asleep span at `at`, keeping the earliest
+/// start instant when already locked, deferring an unseen open startup recall window, and pausing
+/// still-live departure timers without touching Accessibility or disk.
+priv fn memory_note_session_locked(mut runtime: WorkspaceRuntime, at: std.time.Instant) {
+    let earliest = spaceman.instant_optional_min(runtime.memory.lock_started_at, .Some(at))
+    runtime.memory.lock_started_at = earliest
+    let .Some(locked_at) = earliest else {
+        return
+    }
+    if !runtime.memory.startup_deferred_by_lock
+        && runtime.memory.seen_bundles.is_empty()
+        && runtime.memory.started_at is .Some(started)
+        && spaceman.duration_lt(
+            spaceman.elapsed_since(started, locked_at),
+            spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+        )
+    {
+        runtime.memory.startup_deferred_by_lock = true
+    }
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    let retain_window = MemoryState.locked_departure_retain_window()
+    for bundle_id in runtime.memory.departed.keys_cloned() {
+        let .Some(entry) = runtime.memory.departed.get_cloned(bundle_id) else {
+            continue
+        }
+        if DepartedApp.window_start(entry) is .Some(start) {
+            let age = spaceman.elapsed_since(start, locked_at)
+            if spaceman.duration_lt(age, relaunch_window) {
+                let updated = entry
+                updated.lock_state = .Locked
+                runtime.memory.departed.insert(bundle_id.clone(), updated)
+            } else if spaceman.duration_ge(age, retain_window) {
+                let _ = runtime.memory.departed.remove(bundle_id)
+            }
+        }
+    }
+}
+
+/// Defers the startup recall window and pauses live departure timers across a locked screen or
+/// sleeping displays, resuming only once unlocked and observing a snapshot that is not entirely
+/// `Unavailable` (avoiding a split-second unlock race with a stale locked snapshot).
+priv fn memory_sync_session_lock(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let now = Backend.now()
+    if MemoryState.session_locked() {
+        memory_note_session_locked(mut runtime, now)
+        return
+    }
+    let observation_all_unavailable = !observation.applications.is_empty()
+        && observation.applications.all { application => application is .Unavailable }
+    if observation_all_unavailable {
+        return
+    }
+    let lock_started = runtime.memory.lock_started_at
+    runtime.memory.lock_started_at = .None
+    if runtime.memory.startup_deferred_by_lock {
+        runtime.memory.startup_deferred_by_lock = false
+        runtime.memory.started_at = .Some(now)
+    } else if lock_started is .Some(locked_at)
+        && runtime.memory.started_at is .Some(started)
+        && spaceman.duration_lt(
+            spaceman.elapsed_since(started, locked_at),
+            spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+        )
+    {
+        runtime.memory.started_at = .Some(MemoryState.shift_past_lock(started, locked_at, now))
+    }
+    if lock_started is .Some(locked_at) {
+        for app in runtime.memory.recalls.keys_cloned() {
+            if runtime.memory.recalls.remove(app) is .Some(recall) {
+                recall.opened = MemoryState.shift_past_lock(recall.opened, locked_at, now)
+                runtime.memory.recalls.insert(app, move recall)
+            }
+        }
+    }
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    for bundle_id in runtime.memory.departed.keys_cloned() {
+        let .Some(entry) = runtime.memory.departed.get_cloned(bundle_id) else {
+            continue
+        }
+        if entry.lock_state is .Locked {
+            let updated = entry
+            updated.lock_state = .UnlockedAt { at: now }
+            runtime.memory.departed.insert(bundle_id.clone(), updated)
+        } else if DepartedApp.window_start(entry) is .Some(start)
+            && spaceman.duration_ge(spaceman.elapsed_since(start, now), relaunch_window)
+        {
+            let _ = runtime.memory.departed.remove(bundle_id)
+        }
+    }
+}
+
+/// Close recalls whose window lapsed, whose placements are all claimed and joined, or whose
+/// process exited. A claimed window no workspace holds yet (its first park failed) keeps the
+/// recall open so a later cycle sends it to the placement it claimed instead of the workspace on
+/// screen (#689).
+priv fn close_recalls(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let now = Backend.now()
+    let pause_expiry = MemoryState.session_locked() || runtime.memory.lock_started_at.is_some()
+    let recall_window = spaceman.duration_from_secs(RECALL_WINDOW_SECS)
+    let apps = runtime.memory.recalls.keys_cloned()
+    let closed: Vec<Recall> = []
+    for app in apps {
+        let done_locally = match runtime.memory.recalls.get_view(app) {
+            .Some(recall) => {
+                let expired = !pause_expiry && spaceman.duration_ge(
+                    spaceman.elapsed_since(recall.opened, now),
+                    recall_window,
+                )
+                let all_joined = if recall.remaining.is_empty() {
+                    let claimed_windows = recall.claimed.keys_cloned()
+                    claimed_windows.all { window =>
+                        runtime.workspaces.workspace_of_any(window).is_some()
+                    }
+                } else {
+                    false
+                }
+                expired || all_joined
+            }
+            .None => continue
+        }
+        if done_locally || !Backend.is_process_running(app) {
+            if runtime.memory.recalls.remove(app) is .Some(recall)
+                && !recall.remaining.is_empty()
+            {
+                closed.push(move recall)
+            }
+        }
+    }
+    for recall in move closed {
+        let unclaimed = recall.remaining.len()
+        Backend.log(
+            "recall closed: ${recall.bundle_id} left $unclaimed remembered placement(s) unclaimed",
+        )
+        journal_event(
+            mut runtime,
+            .RecallExpired {
+                bundle_id: move recall.bundle_id
+                unclaimed
+            },
+        )
+    }
+}
+
+/// Decide whether an observed application instance is a relaunch that may recall remembered
+/// placements, and assign them to its unowned windows.
+priv fn prepare_recall(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) needs { Backend } {
+    MemoryState.record_app_bundle(mut runtime, app.id, app.bundle_id)
+    let managed_count: u64 = 0
+    for window in windows {
+        if MemoryState.on_managed_display(runtime, window.frame, visible)
+            && !runtime.config.patch(app.bundle_id, window).is_ignored()
+        {
+            managed_count += 1
+        }
+    }
+    if managed_count == 0 {
+        return
+    }
+    let _ = runtime.memory.seeded_bundles.remove(app.id)
+    if pending_launch_workspace(runtime, app.bundle_id).is_some() {
+        return
+    }
+    if runtime.memory.considered.insert(app.id) {
+        let first_seen = runtime.memory.seen_bundles.insert(app.bundle_id.clone())
+        let sighting: MemoryBundleSighting = if first_seen { .FirstSeen } else { .SeenBefore }
+        MemoryState.open_recall(mut runtime, app, sighting, managed_count)
+    }
+    let .Some(recall) = runtime.memory.recalls.remove(app.id) else {
+        return
+    }
+    let app_has_window = runtime.workspaces.app_owns_windows(app.id) || !recall.claimed.is_empty()
+    let app_has_tiled = runtime.workspaces.app_holds_route(app.id)
+    let required_workspace = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.WorkspaceId>()
+    let candidate_homes = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.WorkspaceId>()
+    let first_tiled_route: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = .None
+    let fixed_size_floats = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let floating_candidates = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let promoted_auto_floats = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let manual_float_eligible = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let candidates: Vec<spaceman.WindowCandidate<spaceman.PhysicalWindowId>> = []
+    for window in windows {
+        if recall.claimed.contains(window.id)
+            || !runtime.workspaces.replacement_workspaces(window.id).is_empty()
+        {
+            continue
+        }
+        let promotable_auto_float = if runtime.workspaces.workspace_of_any(window.id).is_some() {
+            let is_auto = match runtime.workspaces.residency(window.id) {
+                .Some(.Floating { cause: .Automatic, .. }) =>
+                    !runtime.workspaces.is_former_tile(window.id)
+                _ => false
+            }
+            if !is_auto {
+                continue
+            }
+            true
+        } else {
+            false
+        }
+        if !MemoryState.on_managed_display(runtime, window.frame, visible) {
+            continue
+        }
+        let rules = runtime.config.patch(app.bundle_id, window)
+        let traits = spaceman.DispositionPatch.from_traits(spaceman.WindowTraits {
+            resizable: window.resizable
+            tiled: false
+        })
+        let patch = rules.over(traits)
+        if patch.is_ignored() {
+            continue
+        }
+        if promotable_auto_float {
+            if patch.floats() {
+                continue
+            }
+            let _ = promoted_auto_floats.insert(window.id)
+        }
+        let fixed_size_float = !rules.floats() && patch.floats()
+        if fixed_size_float {
+            let _ = fixed_size_floats.insert(window.id)
+        }
+        let can_manual_float = rules.management.is_none()
+            && !recall_float_blocked(runtime.config, rules, patch)
+        if can_manual_float {
+            let _ = manual_float_eligible.insert(window.id)
+        }
+        let floats = patch.floats()
+        if floats {
+            let _ = floating_candidates.insert(window.id)
+        }
+        let routes_all = runtime.config.routes_every_window(app.bundle_id, window)
+        if (!floats || can_manual_float) && patch.home is .Some(home) {
+            candidate_homes.insert(window.id, home.canonical())
+        }
+        if patch.home is .Some(target) {
+            let canonical_target = target.canonical()
+            if routes_all || (floats && !app_has_window) {
+                required_workspace.insert(window.id, canonical_target)
+            } else if !floats
+                && !app_has_tiled
+                && !MemoryState.recall_reserves_route(runtime, recall, window.id, canonical_target)
+            {
+                first_tiled_route = .Some((window.id, canonical_target))
+            }
+        }
+        app_has_window = true
+        if !floats {
+            app_has_tiled = true
+        }
+        candidates.push(spaceman.WindowCandidate {
+            id: window.id
+            frame: window.frame
+            document: window.document.clone()
+            title: window.title.clone()
+        })
+    }
+    if candidates.is_empty() {
+        runtime.memory.recalls.insert(app.id, move recall)
+        return
+    }
+    // Resolve each remaining placement's target pool once so `assign_with` does not clone
+    // `DisplayOutputs` for every candidate-placement pair under `per_display_workspaces`.
+    let eligible_targets: Vec<(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)> = []
+    for entry in recall.remaining {
+        let target = MemoryState.recall_workspace(runtime, entry.workspace, entry.frame)
+        if memory_can_recall_to(runtime, target) {
+            eligible_targets.push((entry.workspace, entry.frame, target))
+        }
+    }
+    let unpinned_assignments: Option<Vec<(spaceman.PhysicalWindowId, u64)>> = .None
+    if first_tiled_route is .Some((first_id, target)) {
+        let matching_count: u64 = 0
+        for candidate in candidates {
+            if candidate_homes.get_cloned(candidate.id) == .Some(target) {
+                matching_count += 1
+            }
+        }
+        let has_eligible_target = eligible_targets.any { item => item.0.canonical() == target }
+        if matching_count >= 2 && has_eligible_target {
+            let unpinned = MemoryState.assign_recall(
+                recall.remaining.view_of(),
+                candidates.view_of(),
+                fixed_size_floats,
+                promoted_auto_floats,
+                eligible_targets.view_of(),
+                required_workspace,
+            )
+            let satisfied = unpinned.any { pair =>
+                let win = pair.0
+                let idx = pair.1
+                let holds = if recall.remaining[idx].floating {
+                    manual_float_eligible.contains(win)
+                } else {
+                    !floating_candidates.contains(win)
+                }
+                candidate_homes.get_cloned(win) == .Some(target)
+                    && recall.remaining[idx].workspace.canonical() == target
+                    && holds
+            }
+            if satisfied {
+                unpinned_assignments = .Some(move unpinned)
+            } else {
+                required_workspace.insert(first_id, target)
+            }
+        } else {
+            required_workspace.insert(first_id, target)
+        }
+    }
+    let assignments = match move unpinned_assignments {
+        .Some(kept) => kept
+        .None => MemoryState.assign_recall(
+            recall.remaining.view_of(),
+            candidates.view_of(),
+            fixed_size_floats,
+            promoted_auto_floats,
+            eligible_targets.view_of(),
+            required_workspace,
+        )
+    }
+    let claimed_windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let claimed_indices: Vec<u64> = []
+    let events: Vec<spaceman.JournalEvent> = []
+    for (window, index) in assignments {
+        let entry_workspace = recall.remaining[index].workspace
+        let entry_frame = recall.remaining[index].frame
+        let entry_floating = recall.remaining[index].floating
+        let entry_tile = recall.remaining[index].tile.clone()
+        let workspace = entry_workspace
+        for item in eligible_targets {
+            if item.0 == entry_workspace && item.1 == entry_frame {
+                workspace = item.2
+                break
+            }
+        }
+        let holds_route = if entry_floating {
+            manual_float_eligible.contains(window)
+        } else {
+            !floating_candidates.contains(window)
+        }
+        let reserved_route: Option<spaceman.WorkspaceId> = if holds_route {
+            match candidate_homes.get_cloned(window) {
+                .Some(home) if workspace.canonical() == home => .Some(home)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let placement = RecalledPlacement {
+            workspace
+            frame: entry_frame
+            floating: entry_floating
+            reserved_route
+            tile: move entry_tile
+        }
+        let suffix = if placement.floating { " (floating)" } else { "" }
+        Backend.log(
+            "recall: $window (${recall.bundle_id}) -> workspace ${placement.workspace.to_str()}$suffix",
+        )
+        events.push(.Recall {
+            bundle_id: recall.bundle_id.clone()
+            window: window.window_id
+            workspace: placement.workspace
+            floating: placement.floating
+        })
+        let _ = claimed_windows.insert(window)
+        recall.claimed.insert(window, move placement)
+        claimed_indices.push(index)
+    }
+    // Each window routed by a rule to a different workspace than memory held displaces one
+    // remembered placement, so the rule override does not leave the recall open to expire as an
+    // anomaly. A fixed-size splash never displaces a tiled placement.
+    for candidate in candidates {
+        if claimed_windows.contains(candidate.id) {
+            continue
+        }
+        let .Some(routed) = required_workspace.get_cloned(candidate.id) else {
+            continue
+        }
+        let is_fixed_splash = fixed_size_floats.contains(candidate.id)
+        for idx in 0..recall.remaining.len() {
+            if !claimed_indices.contains(idx)
+                && recall.remaining[idx].workspace != routed
+                && (!is_fixed_splash || recall.remaining[idx].floating)
+            {
+                claimed_indices.push(idx)
+                break
+            }
+        }
+    }
+    claimed_indices.sort_unstable()
+    let cursor = claimed_indices.len()
+    while cursor > 0 {
+        cursor -= 1
+        let _ = recall.remaining.try_remove(claimed_indices[cursor])
+    }
+    runtime.memory.recalls.insert(app.id, move recall)
+    for event in move events {
+        journal_event(mut runtime, move event)
+    }
+}
+
+/// Record that an instance quit, so a new instance of its bundle soon after is treated as a
+/// relaunch.
+priv fn note_departure(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) needs { Backend } {
+    let _ = runtime.memory.considered.remove(app)
+    let _ = runtime.memory.bundle_probed.remove(app)
+    let _ = runtime.memory.seeded_bundles.remove(app)
+    if runtime.memory.bundles.remove(app) is .Some(bundle_id)
+        && MemoryState.is_rememberable_bundle_id(bundle_id)
+    {
+        let lock_state: DepartureLockState =
+            if MemoryState.session_locked() || runtime.memory.lock_started_at.is_some() {
+                .Locked
+            } else {
+                .Unlocked
+            }
+        let now_unix = Backend.unix_millis()
+        let last = runtime.memory.last_departure_sweep_unix_ms
+        let floor = std.u64.saturating_sub(now_unix, RELAUNCH_SWEEP_LAG_MAX_MS)
+        let earliest_unix_ms = if last > 0 && last <= now_unix {
+            if last < floor { floor } else { last }
+        } else {
+            now_unix
+        }
+        let entry = DepartedApp {
+            at: Backend.now()
+            earliest_unix_ms
+            unix_ms: now_unix
+            lock_state
+        }
+        runtime.memory.departed.insert(move bundle_id, entry)
+        MemoryState.evict_oldest_departed(mut runtime.memory.departed)
+    }
+}
+
+/// The native snapshot never reports a quit app; it simply stops listing it. Note the departure
+/// of every known instance that is absent and no longer running, whichever workspace its windows
+/// were on.
+priv fn note_absent_departures(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for application in observation.applications {
+        let _ = present.insert(application.app_id())
+    }
+    let known = runtime.memory.bundles.keys_cloned()
+    for app in known {
+        if !present.contains(app) && !Backend.is_process_running(app) {
+            // A failed incarnation lookup is not proof of exit while the window server still lists
+            // one of the app's windows (#735).
+            let owned = runtime_owned_windows(runtime, app)
+            if float_liveness_server_lists_any(owned.view_of()) {
+                continue
+            }
+            note_departure(mut runtime, app)
+        }
+    }
+    runtime.memory.last_departure_sweep_unix_ms = Backend.unix_millis()
+}
+
+/// Every window currently bound to a slot, floating, or parked for `app`.
+priv fn runtime_owned_windows(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) -> Vec<spaceman.PhysicalWindowId> {
+    let windows: Vec<spaceman.PhysicalWindowId> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for slot in runtime.workspaces.engine(workspace).slots() {
+            if slot.belongs_to(app) {
+                windows.push(slot.identity_window())
+            }
+        }
+    }
+    for (window, _) in runtime.workspaces.floating_entries() {
+        if window.app == app {
+            windows.push(window)
+        }
+    }
+    for window in park_table_keys(runtime.parked) {
+        if window.app == app && !windows.contains(window) {
+            windows.push(window)
+        }
+    }
+    windows
+}
+
+/// Remember why a newly seen window landed on `workspace`.
+priv fn note_placement(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.PlacementSource,
+    workspace: spaceman.WorkspaceId,
+) needs { Backend } {
+    let now = Backend.now()
+    let limit = spaceman.correction_window()
+    let tracked = runtime.memory.placements.keys_cloned()
+    for key in tracked {
+        let keep = match runtime.memory.placements.get_cloned(key) {
+            .Some(placement) => spaceman.duration_lt(
+                spaceman.elapsed_since(placement.at, now),
+                limit,
+            )
+            .None => false
+        }
+        if !keep {
+            let _ = runtime.memory.placements.remove(key)
+        }
+    }
+    runtime.memory.placements.insert(
+        window,
+        RecordedPlacement { source, workspace, at: now },
+    )
+}
+
+/// The user moved `window` from `from` to `to` by hand. Soon after Spaceman placed it there, that
+/// placement was wrong: journal it, and when the window had opened on the active workspace, make
+/// its app return to its remembered placements from now on.
+priv fn note_hand_move(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.WorkspaceId,
+    to: spaceman.WorkspaceId,
+) needs { Backend } {
+    let .Some(placement) = runtime.memory.placements.remove(window) else {
+        return
+    }
+    let elapsed = spaceman.elapsed_since(placement.at, Backend.now())
+    if spaceman.duration_ge(elapsed, spaceman.correction_window()) || placement.workspace != from {
+        return
+    }
+    let bundle_id = runtime_bundle_id(runtime, window.app).unwrap_or("")
+    let after_ms = spaceman.duration_to_ms(elapsed)
+    Backend.log(
+        "wrong placement: $window ($bundle_id, ${placement.source}) moved by hand ${from.to_str()} -> ${to.to_str()} after ${after_ms}ms",
+    )
+    journal_event(
+        mut runtime,
+        .WrongPlacement {
+            bundle_id: bundle_id.clone()
+            window: window.window_id
+            source: placement.source
+            placed: from
+            moved_to: to
+            after_ms
+        },
+    )
+    if placement.source == .Active
+        && MemoryState.is_rememberable_bundle_id(bundle_id)
+        && runtime.memory.memory.mark_returning(bundle_id)
+    {
+        Backend.log("$bundle_id now returns to its remembered workspace on every launch")
+        match try Backend.persist_window_memory(runtime.memory.memory) {
+            .Ok(()) => {}
+            .Err(error) => Backend.log("failed to persist window memory: ${error.to_str()}")
+        }
+    }
+}
+
+/// Fold settled ownership back into the memory once it has held for `MEMORY_SETTLE_SECS`, then
+/// persist any change.
+priv fn record_window_memory(
+    mut runtime: WorkspaceRuntime,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
+    apply_state: CycleApplyState,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    // While locked or asleep, observations are `Unavailable` and carry no titles or documents;
+    // skip recording so seeded multi-window apps cannot overwrite saved identities before unlock.
+    if MemoryState.session_locked() || runtime.memory.lock_started_at.is_some() {
+        return
+    }
+    let .Some(initial_frames) = server_snapshot else {
+        return
+    }
+    if initial_frames.is_empty() && !observation.applications.is_empty() {
+        return
+    }
+    let (refreshed, refresh_state): (
+        Option<std.BTreeMap<u32, spaceman.Rect>>,
+        MemoryRefreshState,
+    ) = if apply_state is .Applied {
+        match Backend.window_server_frames() {
+            .Some(fresh) => {
+                if fresh.is_empty() && !observation.applications.is_empty() {
+                    (.None, .Failed)
+                } else {
+                    (.Some(move fresh), .Refreshed)
+                }
+            }
+            .None => (.None, .Failed)
+        }
+    } else {
+        (.None, .NotNeeded)
+    }
+    for application in observation.applications {
+        let .Complete { windows, .. } = application else {
+            continue
+        }
+        for window in windows {
+            let document: Option<str> = match window.document {
+                .Some(raw) => spaceman.normalize_document(raw)
+                .None => .None
+            }
+            let title = MemoryState.non_blank_title(window.title.clone())
+            runtime.memory.identities.insert(
+                window.id,
+                CachedWindowIdentity {
+                    document: move document
+                    title: move title
+                    origin: .Observed
+                },
+            )
+        }
+    }
+    let recalling = std.BTreeSet.new<str>()
+    runtime.memory.recalls.for_each { _, recall =>
+        let _ = recalling.insert(recall.bundle_id.clone())
+    }
+    // Hold recording for bundles with an owned instance whose bundle ID was only seeded via
+    // `Backend.app_bundle_id` when saved memory carries a title or document to protect, until it
+    // yields a `Complete` snapshot with a managed window.
+    for app in runtime.memory.seeded_bundles.to_vec_cloned() {
+        if runtime.workspaces.app_owns_windows(app)
+            && runtime.memory.bundles.get_cloned(app) is .Some(bundle_id)
+            && MemoryState.has_saved_identity(runtime.memory.memory, bundle_id)
+        {
+            let _ = recalling.insert(move bundle_id)
+        }
+    }
+    // Hold recording while an app still has a live window released as set-aside (minimized/hidden)
+    // or in native fullscreen, so its absence does not shrink saved memory or drop identities.
+    for window in runtime.released_set_aside_tiles.to_vec_cloned() {
+        if runtime.workspaces.residency(window).is_none()
+            && MemoryState.active_server_contains(initial_frames, refreshed, window.window_id)
+            && runtime.memory.bundles.get_cloned(window.app) is .Some(bundle_id)
+            && runtime.memory.memory.get(bundle_id).is_some()
+        {
+            let _ = recalling.insert(move bundle_id)
+        }
+    }
+    for window in runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.keys_cloned() {
+        if runtime.workspaces.workspace_of_any(window).is_none()
+            && MemoryState.active_server_contains(initial_frames, refreshed, window.window_id)
+            && runtime.memory.bundles.get_cloned(window.app) is .Some(bundle_id)
+            && runtime.memory.memory.get(bundle_id).is_some()
+        {
+            let _ = recalling.insert(move bundle_id)
+        }
+    }
+    let live_windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for parked_window in park_table_keys(runtime.parked) {
+        let _ = live_windows.insert(parked_window)
+    }
+    let tile_placements = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.RememberedTile>()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        let engine = runtime.workspaces.engine(workspace)
+        let slots = engine.slots()
+        if slots.len() < 2 {
+            continue
+        }
+        let slot_bundles = std.BTreeMap.new<spaceman.SlotId, str>()
+        for slot in slots {
+            if runtime_bundle_id(runtime, slot.identity_window().app) is .Some(bundle)
+                && MemoryState.is_rememberable_bundle_id(bundle)
+            {
+                slot_bundles.insert(slot.id, move bundle)
+            }
+        }
+        for slot in slots {
+            let .Some(window) = slot.bound_window() else {
+                continue
+            }
+            if engine.layout().remember_tile(slot.id, slot_bundles) is .Some(tile) {
+                tile_placements.insert(window, move tile)
+            }
+        }
+    }
+    let current = std.BTreeMap.new<str, Vec<MemoryObservedPlacement>>()
+    let unavailable_bundles = std.BTreeSet.new<str>()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.engine(workspace).bound_windows() {
+            let resolved_frame = MemoryState.resolve_window_frame(
+                runtime,
+                initial_frames,
+                refreshed,
+                refresh_state,
+                onscreen_snapshot,
+                parked_before,
+                window,
+            )
+            MemoryState.collect_observed_window(
+                mut current,
+                mut unavailable_bundles,
+                mut live_windows,
+                mut tile_placements,
+                runtime,
+                resolved_frame,
+                recalling,
+                window,
+                workspace,
+                .Tiled,
+            )
+        }
+    }
+    for (window, workspace) in runtime.workspaces.floating_entries() {
+        let resolved_frame = MemoryState.resolve_window_frame(
+            runtime,
+            initial_frames,
+            refreshed,
+            refresh_state,
+            onscreen_snapshot,
+            parked_before,
+            window,
+        )
+        MemoryState.collect_observed_window(
+            mut current,
+            mut unavailable_bundles,
+            mut live_windows,
+            mut tile_placements,
+            runtime,
+            resolved_frame,
+            recalling,
+            window,
+            workspace,
+            .Floating,
+        )
+    }
+    // Drop any bundle with a missing post-apply refresh or missing post-restore frame so neither
+    // a stale frame nor a shrunk sibling subset is staged or committed; settled memory stays intact.
+    for bundle_id in unavailable_bundles.to_vec_cloned() {
+        let _ = current.remove(bundle_id)
+    }
+    let identity_keys = runtime.memory.identities.keys_cloned()
+    for window in identity_keys {
+        if !live_windows.contains(window) {
+            let _ = runtime.memory.identities.remove(window)
+        }
+    }
+    let now = Backend.now()
+    let pending_keys = runtime.memory.pending.keys_cloned()
+    for bundle_id in pending_keys {
+        if !current.contains(bundle_id) {
+            let _ = runtime.memory.pending.remove(bundle_id)
+        }
+    }
+    let settle = spaceman.duration_from_secs(MEMORY_SETTLE_SECS)
+    let recorded: Vec<(str, u64)> = []
+    while current.pop_first() is .Some((bundle_id, entries)) {
+        let entries = move entries
+        entries.sort_by_key { entry => entry.window_id }
+        entries.truncate(spaceman.MEMORY_MAX_WINDOWS_PER_APP)
+        let any_moved = entries.any { entry => entry.moved_this_cycle }
+        let keep_identity = entries.len() > 1
+        let identity_mode: MemoryIdentityMode = if keep_identity { .Keep } else { .Omit }
+        if keep_identity && runtime.memory.memory.get(bundle_id) is .Some(remembered) {
+            MemoryState.carry_unobserved_identities(mut entries, remembered)
+        }
+        // Fast path: skip building owned remembered windows when settled memory already matches
+        // every placement and identity.
+        let already_saved = match runtime.memory.memory.get(bundle_id) {
+            .Some(remembered) => MemoryState.matches_saved(
+                remembered,
+                entries.view_of(),
+                identity_mode,
+            )
+            .None => false
+        }
+        if already_saved {
+            let _ = runtime.memory.pending.remove(bundle_id)
+            continue
+        }
+        let windows: Vec<spaceman.RememberedWindow> = []
+        for entry in move entries {
+            let document: Option<str> = if keep_identity { move entry.document } else { .None }
+            let title: Option<str> = if keep_identity { move entry.title } else { .None }
+            windows.push(spaceman.RememberedWindow {
+                workspace: entry.workspace
+                frame: entry.frame
+                floating: entry.floating
+                tile: move entry.tile
+                document: move document
+                title: move title
+            })
+        }
+        match runtime.memory.pending.remove(bundle_id) {
+            // Order-insensitive: a newer native tab taking an older window's slot reorders the
+            // creation-ordered list without moving anything, and must not restart the settle
+            // timer.
+            .Some((pending_windows, since)) => {
+                if !any_moved
+                    && MemoryState.same_placement_set(pending_windows.view_of(), windows.view_of())
+                {
+                    if spaceman.duration_ge(spaceman.elapsed_since(since, now), settle) {
+                        let count = windows.len()
+                        if runtime.memory.memory.record(
+                            bundle_id,
+                            move windows,
+                            Backend.unix_millis() / 1_000,
+                        ) {
+                            recorded.push((move bundle_id, count))
+                        }
+                    } else {
+                        runtime.memory.pending.insert(move bundle_id, (move windows, since))
+                    }
+                } else {
+                    runtime.memory.pending.insert(move bundle_id, (move windows, now))
+                }
+            }
+            .None => {
+                runtime.memory.pending.insert(move bundle_id, (move windows, now))
+            }
+        }
+    }
+    MemoryState.persist_recorded(mut runtime, move recorded)
+}
+
+/// Commits pending window-memory entries that have already held for `MEMORY_SETTLE_SECS` when the
+/// worker stops, leaving newer entries uncommitted.
+priv fn flush_settled_window_memory(mut runtime: WorkspaceRuntime) needs { Backend } {
+    if runtime.memory.pending.is_empty() {
+        return
+    }
+    let cutoff = match runtime.memory.lock_started_at {
+        .Some(locked_at) => locked_at
+        .None => {
+            if MemoryState.session_locked() {
+                return
+            }
+            Backend.now()
+        }
+    }
+    let settle = spaceman.duration_from_secs(MEMORY_SETTLE_SECS)
+    let recorded: Vec<(str, u64)> = []
+    for bundle_id in runtime.memory.pending.keys_cloned() {
+        let .Some((windows, since)) = runtime.memory.pending.remove(bundle_id) else {
+            continue
+        }
+        if spaceman.duration_ge(spaceman.elapsed_since(since, cutoff), settle) {
+            let count = windows.len()
+            if runtime.memory.memory.record(
+                bundle_id,
+                move windows,
+                Backend.unix_millis() / 1_000,
+            ) {
+                recorded.push((bundle_id.clone(), count))
+            }
+        } else {
+            runtime.memory.pending.insert(bundle_id.clone(), (move windows, since))
+        }
+    }
+    MemoryState.persist_recorded(mut runtime, move recorded)
+}
+
+priv fn MemoryState.persist_recorded(
+    mut runtime: WorkspaceRuntime,
+    move recorded: Vec<(str, u64)>,
+) needs { Backend } {
+    if recorded.is_empty() {
+        return
+    }
+    for (bundle_id, windows) in move recorded {
+        journal_event(mut runtime, .Remembered { bundle_id: move bundle_id, windows })
+    }
+    // Advisory state: a failed write is not retried until the memory changes again, since
+    // retrying every cycle would only repeat the failure.
+    match try Backend.persist_window_memory(runtime.memory.memory) {
+        .Ok(()) => {}
+        .Err(error) => Backend.log("failed to persist window memory: ${error.to_str()}")
+    }
+}
+
+priv fn MemoryState.active_server_contains(
+    initial_frames: std.BTreeMap<u32, spaceman.Rect>,
+    refreshed: Option<std.BTreeMap<u32, spaceman.Rect>>,
+    window_id: u32,
+) -> bool {
+    match refreshed {
+        .Some(fresh) => fresh.contains(window_id)
+        .None => initial_frames.contains(window_id)
+    }
+}
+
+priv fn MemoryState.resolve_window_frame(
+    runtime: WorkspaceRuntime,
+    initial_frames: std.BTreeMap<u32, spaceman.Rect>,
+    refreshed: Option<std.BTreeMap<u32, spaceman.Rect>>,
+    refresh_state: MemoryRefreshState,
+    onscreen_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
+    window: spaceman.PhysicalWindowId,
+) -> ResolvedMemoryFrame {
+    if park_table_get(runtime.parked, window) is .Some(frame) {
+        return .Frame { rect: frame, moved: false }
+    }
+    if refresh_state is .Failed {
+        return .Unavailable
+    }
+    if refreshed is .Some(fresh) {
+        let .Some(frame) = fresh.get_cloned(window.window_id) else {
+            return .Absent
+        }
+        let moved = !parked_before.contains(window)
+            && initial_frames.get_cloned(window.window_id) != .Some(frame)
+        return .Frame { rect: frame, moved }
+    }
+    if parked_before.contains(window) {
+        if onscreen_snapshot is .Some(onscreen) {
+            if onscreen.get_cloned(window.window_id) is .Some(frame) {
+                return .Frame { rect: frame, moved: false }
+            }
+        }
+        // Restored this cycle, so `initial_frames` still holds its off-screen parking frame.
+        return .Unavailable
+    }
+    match initial_frames.get_cloned(window.window_id) {
+        .Some(frame) => .Frame { rect: frame, moved: false }
+        .None => .Absent
+    }
+}
+
+priv fn MemoryState.collect_observed_window(
+    mut current: std.BTreeMap<str, Vec<MemoryObservedPlacement>>,
+    mut unavailable_bundles: std.BTreeSet<str>,
+    mut live_windows: std.BTreeSet<spaceman.PhysicalWindowId>,
+    mut tile_placements: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.RememberedTile>,
+    runtime: WorkspaceRuntime,
+    resolved_frame: ResolvedMemoryFrame,
+    recalling: std.BTreeSet<str>,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    kind: MemoryWindowKind,
+) {
+    let _ = live_windows.insert(window)
+    let .Some(bundle_id) = runtime.memory.bundles.get_cloned(window.app) else {
+        return
+    }
+    if !MemoryState.is_rememberable_bundle_id(bundle_id) || recalling.contains(bundle_id) {
+        return
+    }
+    let (frame, moved_this_cycle) = match resolved_frame {
+        .Frame { rect, moved } => (rect, moved)
+        .Absent => return
+        .Unavailable => {
+            let _ = unavailable_bundles.insert(move bundle_id)
+            return
+        }
+    }
+    let floating = kind == .Floating
+    let tile: Option<spaceman.RememberedTile> = if floating {
+        .None
+    } else {
+        tile_placements.remove(window)
+    }
+    let (document, title, identity_observed): (Option<str>, Option<str>, bool) =
+        match runtime.memory.identities.get_view(window) {
+            .Some(entry) => {
+                let normalized_title: Option<str> = match entry.title {
+                    .Some(raw) => spaceman.normalize_title(raw)
+                    .None => .None
+                }
+                (entry.document.clone(), move normalized_title, entry.origin == .Observed)
+            }
+            .None => (.None, .None, false)
+        }
+    let list: Vec<MemoryObservedPlacement> = match current.remove(bundle_id) {
+        .Some(existing) => move existing
+        .None => []
+    }
+    list.push(MemoryObservedPlacement {
+        window_id: window.window_id
+        workspace: workspace.canonical()
+        frame
+        floating
+        tile: move tile
+        document: move document
+        title: move title
+        identity_observed
+        moved_this_cycle
+    })
+    current.insert(move bundle_id, move list)
+}
+
+/// Preserves saved `document`/`title` for multi-window entries that have never been observed in a
+/// `Complete` snapshot during this agent run (for example, windows still parked off-screen after a
+/// `--keep-parked` restart) when an unused saved placement matches `(workspace, frame, floating)`.
+priv fn MemoryState.carry_unobserved_identities(
+    mut entries: Vec<MemoryObservedPlacement>,
+    remembered: spaceman.RememberedApp,
+) {
+    if (entries.all { entry => entry.identity_observed }) {
+        return
+    }
+    let used = std.Vec.filled(remembered.windows.len(), false)
+    for entry in entries {
+        if !entry.identity_observed {
+            continue
+        }
+        for i in 0..remembered.windows.len() {
+            if !used[i]
+                && remembered.windows[i].matches_borrowed(
+                    entry.workspace,
+                    entry.frame,
+                    entry.floating,
+                    entry.tile,
+                    entry.document,
+                    entry.title,
+                )
+            {
+                used[i] = true
+                break
+            }
+        }
+    }
+    let matched = std.Vec.filled(entries.len(), false)
+    // Pass 1 pairs probed-title entries with their exact saved title so same-frame parked windows
+    // do not swap documents.
+    for ei in 0..entries.len() {
+        if entries[ei].identity_observed {
+            continue
+        }
+        let .Some(probed_title) = spaceman.normalized_exact_title(entries[ei].title) else {
+            continue
+        }
+        for i in 0..remembered.windows.len() {
+            let saved = remembered.windows[i]
+            if !used[i]
+                && saved.workspace == entries[ei].workspace
+                && saved.frame == entries[ei].frame
+                && saved.floating == entries[ei].floating
+                && spaceman.normalized_exact_title(saved.title) is .Some(saved_title)
+                && saved_title == probed_title
+            {
+                used[i] = true
+                matched[ei] = true
+                if entries[ei].document.is_none() {
+                    entries[ei].document = saved.document.clone()
+                }
+                break
+            }
+        }
+    }
+    for ei in 0..entries.len() {
+        if entries[ei].identity_observed || matched[ei] {
+            continue
+        }
+        for i in 0..remembered.windows.len() {
+            let saved = remembered.windows[i]
+            if !used[i]
+                && saved.workspace == entries[ei].workspace
+                && saved.frame == entries[ei].frame
+                && saved.floating == entries[ei].floating
+                && (saved.document.is_some() || saved.title.is_some())
+            {
+                used[i] = true
+                matched[ei] = true
+                if entries[ei].document.is_none() {
+                    entries[ei].document = saved.document.clone()
+                }
+                if entries[ei].title.is_none() {
+                    entries[ei].title = saved.title.clone()
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn MemoryState.matches_saved(
+    remembered: spaceman.RememberedApp,
+    entries: [MemoryObservedPlacement],
+    identity_mode: MemoryIdentityMode,
+) -> bool {
+    if remembered.windows.len() != entries.len() {
+        return false
+    }
+    let keep_identity = identity_mode == .Keep
+    for i in 0..entries.len() {
+        let saved = remembered.windows[i]
+        let entry = entries[i]
+        let matched = if keep_identity {
+            saved.matches_borrowed(
+                entry.workspace,
+                entry.frame,
+                entry.floating,
+                entry.tile,
+                entry.document,
+                entry.title,
+            )
+        } else {
+            saved.matches_borrowed(
+                entry.workspace,
+                entry.frame,
+                entry.floating,
+                entry.tile,
+                .None,
+                .None,
+            )
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn MemoryState.recall_reserves_route(
+    runtime: WorkspaceRuntime,
+    recall: Recall,
+    excluding: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    let canonical_target = target.canonical()
+    let found = false
+    recall.claimed.for_each { window, claimed =>
+        if window != excluding
+            && claimed.reserved_route == .Some(canonical_target)
+            && claimed.workspace.canonical() == canonical_target
+            && memory_can_recall_to(runtime, claimed.workspace)
+        {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn MemoryState.has_saved_identity(
+    memory: spaceman.WindowMemory,
+    bundle_id: str,
+) -> bool {
+    match memory.get(bundle_id) {
+        .Some(saved) => saved.windows.any { window =>
+            window.title.is_some() || window.document.is_some()
+        }
+        .None => false
+    }
+}
+
+priv fn MemoryState.on_managed_display(
+    runtime: WorkspaceRuntime,
+    frame: spaceman.Rect,
+    visible: [ResolvedWorkspace],
+) -> bool {
+    visible.any { resolved =>
+        runtime.scope.manages_selector(resolved.selector)
+            && resolved.screen.contains_center(frame)
+    }
+}
+
+priv fn MemoryState.assign_recall(
+    remaining: [spaceman.RememberedWindow],
+    candidates: [spaceman.WindowCandidate<spaceman.PhysicalWindowId>],
+    fixed_size_floats: std.BTreeSet<spaceman.PhysicalWindowId>,
+    promoted_auto_floats: std.BTreeSet<spaceman.PhysicalWindowId>,
+    eligible_targets: [(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)],
+    required_workspace: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.WorkspaceId>,
+) -> Vec<(spaceman.PhysicalWindowId, u64)> {
+    spaceman.WindowMemory.assign_with(
+        remaining,
+        candidates,
+    ) { candidate, entry =>
+        (!fixed_size_floats.contains(candidate.id) || entry.floating)
+            && (!promoted_auto_floats.contains(candidate.id) || !entry.floating)
+            && (eligible_targets.any { item =>
+                item.0 == entry.workspace && item.1 == entry.frame
+            })
+            && match required_workspace.get_cloned(candidate.id) {
+                .Some(target) => entry.workspace.canonical() == target.canonical()
+                .None => true
+            }
+    }
+}
+
+/// Whether a new instance replaces one of its bundle: another instance quit within
+/// `RELAUNCH_WINDOW_SECS`, or still owns windows (a relaunch that starts the new process before
+/// quitting the old one).
+priv fn MemoryState.relaunched(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+) -> bool needs { Backend } {
+    let now = Backend.now()
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    let prune_window = if MemoryState.session_locked() || runtime.memory.lock_started_at.is_some() {
+        MemoryState.locked_departure_retain_window()
+    } else {
+        relaunch_window
+    }
+    let departed_keys = runtime.memory.departed.keys_cloned()
+    for bundle_id in departed_keys {
+        let keep = match runtime.memory.departed.get_cloned(bundle_id) {
+            .Some(entry) => match DepartedApp.window_start(entry) {
+                .Some(start) => spaceman.duration_lt(
+                    spaceman.elapsed_since(start, now),
+                    prune_window,
+                )
+                .None => true
+            }
+            .None => false
+        }
+        if !keep {
+            let _ = runtime.memory.departed.remove(bundle_id)
+        }
+    }
+    if runtime.workspaces.app_owns_windows(app.id) {
+        return false
+    }
+    if runtime.memory.departed.get_cloned(app.bundle_id) is .Some(entry) {
+        let matched = match entry.lock_state {
+            .Unlocked => spaceman.duration_lt(spaceman.elapsed_since(entry.at, now), relaunch_window)
+            .Locked => DepartedApp.matches_locked_launch(entry, app.id.launched_at, now, relaunch_window)
+            .UnlockedAt { at } =>
+                spaceman.duration_lt(spaceman.elapsed_since(at, now), relaunch_window)
+                    && DepartedApp.matches_locked_launch(entry, app.id.launched_at, now, relaunch_window)
+        }
+        if matched {
+            return true
+        }
+    }
+    let sibling_owns = false
+    runtime.memory.bundles.for_each { other, bundle_id =>
+        if other != app.id
+            && bundle_id == app.bundle_id
+            && runtime.workspaces.app_owns_windows(other)
+        {
+            sibling_owns = true
+        }
+    }
+    sibling_owns
+}
+
+/// Open a recall for an instance that owns no windows yet and whose bundle has remembered
+/// placements it may claim: one seen for the first time during startup, a relaunch, any new
+/// instance of a returning app, or one restoring a multi-workspace arrangement however long it
+/// was closed.
+priv fn MemoryState.open_recall(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    sighting: MemoryBundleSighting,
+    presented: u64,
+) needs { Backend } {
+    if !MemoryState.is_rememberable_bundle_id(app.bundle_id) {
+        return
+    }
+    let now = Backend.now()
+    let startup = sighting == .FirstSeen
+        && (runtime.memory.startup_deferred_by_lock
+            || match runtime.memory.started_at {
+                .Some(started) => {
+                    let reference = runtime.memory.lock_started_at ?? now
+                    spaceman.duration_lt(
+                        spaceman.elapsed_since(started, reference),
+                        spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+                    )
+                }
+                .None => false
+            })
+    let returning = runtime.memory.memory.returns(app.bundle_id)
+    let restoring = MemoryState.restores_arrangement(runtime, app.bundle_id, presented)
+    let eligible = startup || returning || restoring || MemoryState.relaunched(mut runtime, app)
+    if !eligible || pending_launch_workspace(runtime, app.bundle_id).is_some() {
+        return
+    }
+    if runtime.workspaces.app_owns_windows(app.id) {
+        return
+    }
+    let _ = runtime.memory.departed.remove(app.bundle_id)
+    let remembered: Vec<spaceman.RememberedWindow> = []
+    if runtime.memory.memory.get(app.bundle_id) is .Some(saved) {
+        for placement in saved.windows {
+            let target = MemoryState.recall_workspace(runtime, placement.workspace, placement.frame)
+            if memory_can_recall_to(runtime, target) {
+                remembered.push(placement.clone())
+            }
+        }
+    }
+    if remembered.is_empty() {
+        return
+    }
+    Backend.log(
+        "recall: ${app.bundle_id} launched as ${app.id}; ${remembered.len()} remembered placement(s) available",
+    )
+    runtime.memory.recalls.insert(
+        app.id,
+        Recall {
+            bundle_id: app.bundle_id.clone()
+            opened: now
+            remaining: move remembered
+            claimed: std.BTreeMap.new()
+        },
+    )
+}
+
+/// Whether a new instance presenting `presented` windows at once is macOS restoring a
+/// multi-workspace arrangement: it opened two or more windows together and its memory spans two or
+/// more workspaces. A cold launch opens one window, which stays on the active workspace.
+priv fn MemoryState.restores_arrangement(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+    presented: u64,
+) -> bool {
+    if presented < 2 {
+        return false
+    }
+    let .Some(remembered) = runtime.memory.memory.get(bundle_id) else {
+        return false
+    }
+    if remembered.windows.len() < 2 {
+        return false
+    }
+    let first: Option<spaceman.WorkspaceId> = .None
+    for placement in remembered.windows {
+        let target = MemoryState.recall_workspace(runtime, placement.workspace, placement.frame)
+        if !memory_can_recall_to(runtime, target) {
+            continue
+        }
+        match first {
+            .Some(seen) => {
+                if target != seen {
+                    return true
+                }
+            }
+            .None => {
+                first = .Some(target)
+            }
+        }
+    }
+    false
+}
+
+priv fn MemoryState.recall_workspace(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    frame: spaceman.Rect,
+) -> spaceman.WorkspaceId {
+    let pool_mode: spaceman.WorkspacePoolMode = if runtime.config.per_display_workspaces() {
+        .PerDisplay
+    } else {
+        .Shared
+    }
+    workspace_for_known_frame(
+        pool_mode,
+        runtime.workspaces,
+        display_watch_known_outputs(runtime.displays),
+        workspace,
+        frame,
+    )
+}
+
+priv fn memory_can_recall_to(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    runtime.workspaces.is_enabled(workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+}
+
+/// Whether two placement lists hold the same placements in any order.
+priv fn MemoryState.same_placement_set(
+    left: [spaceman.RememberedWindow],
+    right: [spaceman.RememberedWindow],
+) -> bool {
+    if spaceman.same_placement_list(left, right) {
+        return true
+    }
+    if left.len() != right.len() {
+        return false
+    }
+    let used = std.Vec.filled(right.len(), false)
+    for placement in left {
+        for i in 0..right.len() {
+            if !used[i] && placement.same_placement(right[i]) {
+                used[i] = true
+                break
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Keeps the full observed title unchanged when it contains at least one non-whitespace scalar.
+priv fn MemoryState.non_blank_title(move title: Option<str>) -> Option<str> {
+    match move title {
+        .Some(text) => if spaceman.trimmed_unicode(text).is_empty() {
+            .None
+        } else {
+            .Some(move text)
+        }
+        .None => .None
+    }
+}
+
+priv fn MemoryState.session_locked() -> bool needs { Backend } {
+    Backend.screen_locked() || Backend.displays_asleep()
+}
+
+priv fn MemoryState.shift_past_lock(
+    opened: std.time.Instant,
+    locked_at: std.time.Instant,
+    now: std.time.Instant,
+) -> std.time.Instant {
+    let pause_from = if spaceman.instant_lt(locked_at, opened) { opened } else { locked_at }
+    spaceman.instant_add(opened, spaceman.elapsed_since(pause_from, now))
+}
+
+priv fn MemoryState.has_bundle(state: MemoryState, app: spaceman.AppInstanceId) -> bool {
+    match state.bundles.get_view(app) {
+        .Some(existing) => !existing.is_empty()
+        .None => false
+    }
+}
+
+/// Records `bundle_id` for `app` and backfills any empty `known_apps` placeholder left by
+/// workspace-state restoration.
+priv fn MemoryState.record_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+) {
+    runtime.memory.bundles.insert(app, bundle_id.clone())
+    if !bundle_id.is_empty() {
+        for known in mut runtime.known_apps {
+            let needs_backfill = match known.get_view(app) {
+                .Some(existing) => existing.is_empty()
+                .None => false
+            }
+            if needs_backfill {
+                known.insert(app, bundle_id.clone())
+            }
+        }
+    }
+}
+
+/// Seeds `bundle_id` for an app discovered by a side probe (rather than a `Complete` observation),
+/// backfilling empty `known_apps` placeholders and holding window-memory recording when saved
+/// memory carries a title or document until the app yields a `Complete` snapshot with a managed
+/// window.
+priv fn memory_seed_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+) {
+    if bundle_id.is_empty()
+        || bundle_id == "unknown"
+        || MemoryState.has_bundle(runtime.memory, app)
+    {
+        return
+    }
+    MemoryState.record_app_bundle(mut runtime, app, bundle_id)
+    let _ = runtime.memory.seeded_bundles.insert(app)
+}
+
+priv fn MemoryState.probe_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    scope: BundleSeedScope,
+) needs { Backend } {
+    if MemoryState.has_bundle(runtime.memory, app) {
+        return
+    }
+    let now = Backend.now()
+    let attempts: u8 = match runtime.memory.bundle_probed.get_cloned(app) {
+        .Some(.Done) => return
+        .Some(.RememberedOnlySkipped) => {
+            if scope == .RememberedOnly {
+                return
+            }
+            0
+        }
+        .Some(.RetryAfter { at, attempts }) => {
+            if spaceman.instant_lt(now, at) {
+                return
+            }
+            attempts
+        }
+        .None => 0
+    }
+    let .Some(bundle_id) = Backend.app_bundle_id(app) else {
+        let next = attempts + 1
+        let state: BundleProbeState = if next < BUNDLE_PROBE_MAX_ATTEMPTS {
+            .RetryAfter {
+                at: spaceman.instant_add(now, spaceman.duration_from_secs(BUNDLE_PROBE_RETRY_SECS))
+                attempts: next
+            }
+        } else {
+            .Done
+        }
+        runtime.memory.bundle_probed.insert(app, state)
+        return
+    }
+    if scope == .RememberedOnly && runtime.memory.memory.get(bundle_id).is_none() {
+        runtime.memory.bundle_probed.insert(app, .RememberedOnlySkipped)
+        return
+    }
+    runtime.memory.bundle_probed.insert(app, .Done)
+    memory_seed_app_bundle(mut runtime, app, bundle_id)
+}
+
+priv fn MemoryState.evict_oldest_departed(
+    mut departed: std.BTreeMap<str, DepartedApp>,
+) {
+    while departed.len() > MAX_DEPARTED_APPS {
+        let oldest_key: Option<str> = .None
+        let oldest_at: Option<std.time.Instant> = .None
+        for bundle_id in departed.keys_cloned() {
+            let .Some(entry) = departed.get_cloned(bundle_id) else {
+                continue
+            }
+            let replace = match oldest_at {
+                .Some(current) => spaceman.instant_lt(entry.at, current)
+                .None => true
+            }
+            if replace {
+                oldest_key = .Some(bundle_id.clone())
+                oldest_at = .Some(entry.at)
+            }
+        }
+        let .Some(oldest_bundle) = move oldest_key else {
+            break
+        }
+        let _ = departed.remove(oldest_bundle)
+    }
+}
+
+/// Bare executables without a macOS bundle identifier all observe as `"unknown"`. Pooling them
+/// under one placement-memory key would make unrelated programs recall each other's workspaces as
+/// relaunches.
+priv fn MemoryState.is_rememberable_bundle_id(bundle_id: str) -> bool {
+    !bundle_id.is_empty()
+        && bundle_id.len() <= spaceman.MEMORY_MAX_BUNDLE_ID_LEN
+        && bundle_id != "unknown"
+}

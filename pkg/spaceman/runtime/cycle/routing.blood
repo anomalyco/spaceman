@@ -1,0 +1,240 @@
+/// Routing before reconciliation: a newly seen window bound for another workspace (a `route` rule,
+/// the setup tour's arrangement, a detached tab, a remembered placement on a hidden workspace, the
+/// hidden workspace a window left for native fullscreen) joins that workspace directly, before any
+/// display's reconciliation runs. It is never inserted into the workspace on screen and then
+/// pulled back out, so a park that fails leaves it unowned (and routed again next cycle) instead
+/// of tiled on the wrong workspace.
+///
+/// Floats bound for another workspace move onto that workspace's display here too: on screen now
+/// when it shows, or parked with a recovery frame on its display when it is hidden.
+namespace spaceman.runtime
+
+priv fn route_before_reconcile(
+    mut runtime: WorkspaceRuntime,
+    mut policy: FrozenAffinityPolicy,
+    observation: spaceman.NativeObservation,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+    mut failed: u64,
+) needs { Backend } {
+    let frames = spaceman.observed_frames(observation)
+    let routes: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId, FrozenWindowAffinity)> = []
+    // `BTreeMap.for_each` visits keys in ascending `PhysicalWindowId` order.
+    policy.windows.for_each { window, affinity =>
+        match affinity {
+            .ExplicitRoute(target) | .DetachedTab(target) => {
+                routes.push((window, target, affinity))
+            }
+            // A recall to a workspace on screen is reconciled there directly.
+            .Inferred(target) if !policy.visible_workspaces.contains(target) => {
+                routes.push((window, target, affinity))
+            }
+            _ => {}
+        }
+    }
+    for (window, target, affinity) in routes {
+        // Routed from the managed display it opened on, like any adoption: its menu bar and Dock
+        // strips included, though outside the tiling area (#394, #498).
+        let .Some(frame) = frames.get_cloned(window) else {
+            continue
+        }
+        let source_workspace = target
+        let source_output = frame
+        for resolved in visible {
+            if runtime.scope.manages_selector(resolved.selector)
+                && resolved.screen.contains_center(frame)
+            {
+                source_workspace = resolved.workspace
+                source_output = resolved.output
+                break
+            }
+        } else {
+            continue
+        }
+        if source_workspace == target || runtime.workspaces.workspace_of(window).is_some() {
+            continue
+        }
+        let target_output = output_for(runtime.workspaces, target, outputs)
+        if !policy.visible_workspaces.contains(target) {
+            let outcome =
+                park_window_across(mut runtime, window, source_output, target_output, outputs)
+            if outcome != .Applied {
+                if outcome != .Gone {
+                    Backend.log("route $window -> workspace $target: park failed; retrying")
+                    failed = failed + 1
+                }
+                // Unowned until a later cycle routes it again.
+                policy.windows.insert(window, .Ignored)
+                continue
+            }
+        }
+        let anchor = insertion_anchor(runtime, target)
+        let canvas = layout_settings(runtime, target_output).canvas()
+        let mode = runtime.config.layout()
+        let recalled = recalled_tile(runtime, window, target)
+        match move recalled {
+            .Some(tile) => {
+                let slot_bundles = std.BTreeMap.new<spaceman.SlotId, str>()
+                for slot in runtime.workspaces.engine(target).slots() {
+                    match runtime_bundle_id(runtime, slot.identity_window().app) {
+                        .Some(bundle) => slot_bundles.insert(slot.id, move bundle)
+                        .None => {}
+                    }
+                }
+                runtime.workspaces.adopt_recalled_tile(
+                    window,
+                    target,
+                    mode,
+                    canvas,
+                    anchor,
+                    .Some(move tile),
+                    slot_bundles,
+                )
+            }
+            .None => {
+                runtime.workspaces.adopt_tile(window, target, mode, canvas, anchor)
+            }
+        }
+        Backend.log("route $window -> workspace $target ($affinity)")
+        match affinity {
+            .ExplicitRoute(_) => note_placement(mut runtime, window, .Rule, target)
+            .Inferred(_) => note_placement(mut runtime, window, .Recall, target)
+            _ => {}
+        }
+        if policy.visible_workspaces.contains(target)
+            && runtime.workspaces.deck(target).is_monocle()
+        {
+            policy.fullscreen_hud = .Some(target)
+        }
+        clear_fullscreen_restore_if_inactive(mut runtime, target)
+        policy.windows.insert(window, .Owned { workspace: target })
+    }
+    let float_homes = std.mem.replace(mut policy.float_homes, [])
+    for home in float_homes {
+        if !routing_place_float_home(mut runtime, home, policy.visible_workspaces, outputs) {
+            failed = failed + 1
+            if home.rollback_on_fail
+                && !policy.visible_workspaces.contains(home.workspace)
+                && !park_table_contains(runtime.parked, home.window)
+            {
+                // A float whose park to a hidden workspace failed is unowned again, so a later
+                // cycle parks it (keeping any remembered frame, #689) instead of stranding it
+                // visible on the wrong display with hidden-workspace residency.
+                let kind = if home.remembered.is_some() { "recall" } else { "route" }
+                let home_window = home.window
+                let home_workspace = home.workspace
+                Backend.log(
+                    "$kind float $home_window -> workspace $home_workspace: park failed; retrying",
+                )
+                runtime.workspaces.forget_floating(home.window)
+                policy.windows.insert(home.window, .Ignored)
+            }
+        }
+    }
+    let candidates = std.mem.replace(mut policy.launch_candidates, [])
+    let remaining: Vec<(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    for candidate in move candidates {
+        let (bundle_id, claimant, target) = move candidate
+        if runtime.workspaces.workspace_of_any(claimant) == .Some(target) {
+            let canvas =
+                layout_settings(runtime, output_for(runtime.workspaces, target, outputs)).canvas()
+            let _ = claim_and_sync_ghost_stage(mut runtime, target, canvas)
+            satisfy_pending_launch(mut runtime, bundle_id)
+        } else {
+            remaining.push((move bundle_id, claimant, target))
+        }
+    }
+    policy.launch_candidates = move remaining
+}
+
+/// Where a window routed to `workspace` joins its tiles: the tile a window opened there would
+/// split. In dwindle, the workspace's focused tile (a click on a shown workspace included, #603),
+/// else the one remembered from its last visit; in columns, that tile's split, else the root
+/// (#494).
+priv fn insertion_anchor(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> Option<spaceman.SlotId> {
+    let engine = runtime.workspaces.engine(workspace)
+    match runtime.config.layout() {
+        .Dwindle => match engine.insertion_focus() {
+            .Some(slot) => .Some(slot)
+            .None => match runtime.workspaces.preferred_focus(workspace) {
+                .Some(window) => engine.slot_for_window(window)
+                .None => .None
+            }
+        }
+        .Columns => engine.insertion_focus()
+    }
+}
+
+/// Brings a float its observation sent to another workspace onto that workspace's display: to its
+/// remembered frame (clamped onto that display, size included) or the same place on that display
+/// when the workspace shows, else parked with that as its recovery frame (#415, #416, #560, #785,
+/// #825).
+priv fn routing_place_float_home(
+    mut runtime: WorkspaceRuntime,
+    home: FloatHome,
+    visible: std.BTreeSet<spaceman.WorkspaceId>,
+    outputs: DisplayOutputs,
+) -> bool needs { Backend } {
+    let displays = outputs.frames()
+    let .Some(from) = display_for_frame(home.observed, displays.view_of()) else {
+        return true
+    }
+    let to = output_for(runtime.workspaces, home.workspace, outputs)
+    let remembered: Option<spaceman.Rect> = match home.remembered {
+        .Some(frame) => {
+            let target_displays: Vec<spaceman.Rect> = [to]
+            let placed = if frame.shows_on(target_displays.view_of()) {
+                frame
+            } else {
+                match display_for_frame(frame, displays.view_of()) {
+                    .Some(saved_from) => translate_frame_to_output(frame, saved_from, to)
+                    .None => frame
+                }
+            }
+            if home.resizable {
+                .Some(placed.clamped_to(to))
+            } else {
+                let sized = spaceman.Rect {
+                    width: home.observed.width
+                    height: home.observed.height
+                    ..placed
+                }
+                let empty_displays: Vec<spaceman.Rect> = []
+                .Some(sized.onto_displays(empty_displays.view_of(), to))
+            }
+        }
+        .None => .None
+    }
+    if !visible.contains(home.workspace) {
+        let outcome = match remembered {
+            .Some(frame) => park_window_at(mut runtime, home.window, from, frame, outputs)
+            .None => park_window_across(mut runtime, home.window, from, to, outputs)
+        }
+        return outcome is .Applied | .Gone
+    }
+    let home_window = home.window
+    match remembered {
+        .Some(frame) if home.resizable => {
+            runtime.float_frames.insert(home.window, frame)
+            if frame.approximately_equals(home.observed, 1) {
+                return true
+            }
+            let outcome = Backend.set_float_frame(home.window, frame)
+            Backend.log("float home: $home_window to $frame ($outcome)")
+            outcome is .Applied | .Gone
+        }
+        .Some(frame) => {
+            if frame.position_approximately_equals(home.observed, 1) {
+                return true
+            }
+            let outcome = Backend.set_position(home.window, frame)
+            Backend.log("float home: $home_window to $frame ($outcome)")
+            outcome is .Applied | .Gone
+        }
+        .None if from == to => true
+        .None => carry_floating_window(mut runtime, home.window, from, to)
+    }
+}

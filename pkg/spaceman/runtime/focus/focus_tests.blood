@@ -1,0 +1,3697 @@
+/// Ported oracle tests for focus tracking, mouse-follows-focus, `focus recent`,
+/// recency-based directional navigation, empty-monitor focus, empty-workspace choice,
+/// and `[labs]` focus cues.
+///
+/// Oracle sources (commit 611e2519): focus.rs, focus_recent.rs, recent_focus.rs,
+/// empty_monitor_focus.rs, empty_workspace_choice.rs, focus_cues.rs.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct FocusSuite {
+}
+
+priv const FOCUS_SUITE_BUNDLE: str = "com.example.Test"
+
+priv fn FocusSuite.mouse_follows_focus_config(mode: str) -> spaceman.config.Config {
+    test_parse_config("version = 1\n[settings]\nmouse_follows_focus = \"$mode\"\n")
+}
+
+priv fn FocusSuite.outputs_with_bounds(
+    move displays: Vec<DisplayOutput>,
+    move bounds: Vec<spaceman.Rect>,
+) -> DisplayOutputs {
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn FocusSuite.pointer() -> Option<(i32, i32)> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.pointer }
+}
+
+priv fn FocusSuite.must_frame(
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    match Backend.TestControl.frame_of(window) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            spaceman.Rect {}
+        }
+    }
+}
+
+priv fn FocusSuite.focus_calls() -> Vec<u32> needs { Backend.TestControl } {
+    let out: Vec<u32> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            out.push(window.window_id)
+        }
+    }
+    out
+}
+
+priv fn FocusSuite.last_focus_call() -> Option<u32> needs { Backend.TestControl } {
+    let calls = FocusSuite.focus_calls()
+    if calls.is_empty() {
+        .None
+    } else {
+        .Some(calls[calls.len() - 1])
+    }
+}
+
+priv fn FocusSuite.warp_calls() -> Vec<(i32, i32)> needs { Backend.TestControl } {
+    let out: Vec<(i32, i32)> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .WarpPointer { point } {
+            out.push(point)
+        }
+    }
+    out
+}
+
+priv fn FocusSuite.mru_history(runtime: WorkspaceRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for entry in runtime.focus.mru.entries() {
+        out.push(entry.window.window_id)
+    }
+    out
+}
+
+priv fn FocusSuite.act_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    let result = test_run_action(mut runtime, move action, move outputs)
+    assert result is .Ok(_)
+}
+
+priv fn FocusSuite.execute_cues(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> UiFocusCues needs { Backend } {
+    match runtime.execute(.Action { action: move action, outputs: move outputs }) {
+        .Some(.Status { focus_cues, .. }) => move focus_cues
+        _ => {
+            assert false
+            UiFocusCues.default()
+        }
+    }
+}
+
+priv fn FocusSuite.focus_dir(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.Direction,
+    move outputs: DisplayOutputs,
+) needs { Backend } {
+    let result = try focus_relative(mut runtime, direction, move outputs)
+    assert result is .Ok(_)
+}
+
+priv fn FocusSuite.three_columns() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let first = test_window(10)
+    let second = test_window(20)
+    let third = test_window(30)
+    Backend.TestControl.set_focused(.Some(first))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), third)
+    (move runtime, first, second, third)
+}
+
+priv fn FocusSuite.switch_to_second_workspace(
+    focus_outcome: spaceman.ToggleState,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let shown = test_window(10)
+    let incoming = test_window(20)
+    let succeeds = focus_outcome is .On
+    fake_update_state { mut s =>
+        s.focused = .Some(shown)
+        s.focus_succeeds = succeeds
+        s.frames.insert(shown, test_frame(50))
+        s.frames.insert(incoming, test_frame(500))
+    }
+    let runtime = test_runtime()
+    let target = test_ws(2)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), shown)
+    test_bind(mut runtime, target, incoming)
+    let _ = runtime.focus.fullscreen_restore.insert(target)
+
+    let switched = try switch_with(mut runtime, target, test_outputs(), .KeepFocus, .Direct)
+    assert switched is .Ok(_)
+    assert FocusSuite.focus_calls() == [20u32]
+    move runtime
+}
+
+priv fn FocusSuite.seed_recent_backend() needs { Backend.TestControl } {
+    let editor = test_window(10)
+    let terminal = test_window(20)
+    let browser = test_window(30)
+    let f10 = test_frame(50)
+    let f20 = test_frame(300)
+    let f30 = test_frame(550)
+    fake_update_state { mut s =>
+        s.frames.insert(editor, f10)
+        s.frames.insert(terminal, f20)
+        s.frames.insert(browser, f30)
+        s.focused = .Some(editor)
+        s.frontmost = .Some(editor.app)
+        s.observation = .Some(test_observation_for_windows(
+            FOCUS_SUITE_BUNDLE,
+            editor,
+            [(editor, f10), (terminal, f20), (browser, f30)],
+        ))
+    }
+}
+
+priv fn FocusSuite.seed_recent_workspace(mut runtime: WorkspaceRuntime) {
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, test_window(10))
+    test_bind(mut runtime, one, test_window(30))
+    runtime.workspaces.own_floating(test_window(20), one)
+}
+
+priv fn FocusSuite.recent_workspace() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    FocusSuite.seed_recent_backend()
+    let runtime = test_runtime()
+    FocusSuite.seed_recent_workspace(mut runtime)
+    (move runtime, test_window(10), test_window(20), test_window(30))
+}
+
+priv fn FocusSuite.click(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.set_focused(.Some(target))
+    Backend.TestControl.set_frontmost(.Some(target.app))
+    FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+}
+
+priv fn FocusSuite.toggle_recent(mut runtime: WorkspaceRuntime) needs { Backend } {
+    FocusSuite.act_ok(mut runtime, .FocusRecent, test_outputs())
+}
+
+priv fn FocusSuite.tile_frame(
+    tiles: [spaceman.NavigationTile],
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect {
+    for tile in tiles {
+        if tile.window == window {
+            return tile.frame
+        }
+    }
+    assert false
+    spaceman.Rect {}
+}
+
+/// `1 | (2 / 3)` on the main display, tile 2 focused.
+priv fn FocusSuite.stacked_pair() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let first = test_window(10)
+    let second = test_window(20)
+    let third = test_window(30)
+    Backend.TestControl.set_focused(.Some(second))
+    let config = test_parse_config("version = 1\n[settings]\nlayout = \"columns\"\n")
+    let runtime = test_runtime_with_config(move config)
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, first)
+    test_bind(mut runtime, one, second)
+    test_bind(mut runtime, one, third)
+    let moved = runtime.workspaces.with_engine(one) { engine =>
+        engine.move_window_relative(third, second, .Down)
+    }
+    assert moved
+    let tiles = navigation_tiles(runtime, test_outputs())
+    let f1 = FocusSuite.tile_frame(tiles.view_of(), first)
+    let f2 = FocusSuite.tile_frame(tiles.view_of(), second)
+    let f3 = FocusSuite.tile_frame(tiles.view_of(), third)
+    assert f1.x + f1.width <= f2.x
+    assert f2.x == f3.x
+    assert f2.y + f2.height <= f3.y
+    (move runtime, first, second, third)
+}
+
+priv fn FocusSuite.debug_target(
+    mut runtime: WorkspaceRuntime,
+    direction: spaceman.Direction,
+) -> Option<spaceman.PhysicalWindowId> needs { Backend, Backend.TestControl } {
+    let reported = test_focused()
+    let origin = effective_focus(runtime, reported)
+    focus_target(mut runtime, origin, direction, test_outputs())
+}
+
+priv fn FocusSuite.settle_on_third(
+    mut runtime: WorkspaceRuntime,
+    third: spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    FocusSuite.focus_dir(mut runtime, .Down, test_outputs())
+    assert test_focused() == .Some(third)
+    Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+}
+
+priv fn FocusSuite.chosen_empty_with(
+    move choose: spaceman.WorkerAction,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let focused = test_window(10)
+    let other = test_window(11)
+    let secondary = test_window(60)
+    fake_update_state { mut s =>
+        s.focused = .Some(focused)
+        s.frontmost = .Some(focused.app)
+        s.frames.insert(focused, test_frame(50))
+        s.frames.insert(other, test_frame(500))
+        s.frames.insert(secondary, test_frame(1050))
+    }
+    let runtime = test_runtime()
+    test_bind(mut runtime, test_ws(1), focused)
+    test_bind(mut runtime, test_ws(1), other)
+    test_bind(mut runtime, test_ws(6), secondary)
+    let _ = runtime.workspaces.switch(test_ws(6))
+    let _ = runtime.workspaces.switch(test_ws(1))
+    FocusSuite.act_ok(mut runtime, move choose, test_outputs())
+    assert focus_tracker_history(runtime.focus).current == .Some(test_ws(7))
+    assert test_focused() == .Some(focused)
+    move runtime
+}
+
+priv fn FocusSuite.first_moved_workspace(
+    mut runtime: WorkspaceRuntime,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    FocusSuite.act_ok(
+        mut runtime,
+        .MoveWorkspaceToDisplay { target: .Next },
+        test_outputs(),
+    )
+    let persisted = Backend.TestControl.persisted_workspace_monitors()
+    if persisted.is_empty() {
+        .None
+    } else {
+        .Some(persisted[0].0)
+    }
+}
+
+priv fn FocusSuite.cues_two_outputs() -> DisplayOutputs {
+    FocusSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "sec-id"
+                name: "Secondary"
+                frame: test_rect(2560, 30, 2560, 1410)
+                is_main: false
+            },
+        ],
+        [test_rect(0, 0, 2560, 1440), test_rect(2560, 0, 2560, 1440)],
+    )
+}
+
+priv fn FocusSuite.cues_single_output() -> DisplayOutputs {
+    FocusSuite.outputs_with_bounds(
+        [
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 30, 2560, 1410)
+                is_main: true
+            },
+        ],
+        [test_rect(0, 0, 2560, 1440)],
+    )
+}
+
+priv fn FocusSuite.run_strip_switch(
+    displays: DisplayOutputs,
+    visible: spaceman.Rect,
+    mode: str,
+    pointer: (i32, i32),
+    mouse_down: spaceman.ToggleState,
+) -> (Vec<(i32, i32)>, Option<(i32, i32)>) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outgoing = test_window(10)
+    let incoming = test_window(20)
+    let held = mouse_down is .On
+    fake_update_state { mut s =>
+        s.focused = .Some(outgoing)
+        s.pointer = .Some(pointer)
+        s.mouse_down = held
+        s.frames.insert(outgoing, visible)
+        s.frames.insert(incoming, visible)
+    }
+    let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config(mode))
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+    test_bind(mut runtime, spaceman.WorkspaceId.two(), incoming)
+    FocusSuite.act_ok(
+        mut runtime,
+        .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        displays.clone(),
+    )
+    assert test_focused() == .Some(incoming)
+    (FocusSuite.warp_calls(), FocusSuite.pointer())
+}
+
+priv fn FocusSuite.swipe_visible(
+    point: (i32, i32),
+    height: i32,
+) -> Vec<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let displays = test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: test_rect(0, 25, 1000, height)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "secondary-id"
+            name: "Secondary"
+            frame: test_rect(1000, 25, 1000, height)
+            is_main: false
+        },
+    ])
+    let runtime = test_runtime()
+    for (id, workspace, x) in [(10u32, 1u8, 50i32), (11u32, 2u8, 450i32), (12u32, 6u8, 1050i32), (13u32, 7u8, 1450i32)] {
+        let win = test_window(id)
+        Backend.TestControl.set_frame(win, test_rect(x, 50, 400, 300))
+        test_bind(mut runtime, test_ws(workspace), win)
+    }
+    let tracker = spaceman.Swipe.Tracker.default()
+    assert tracker.frame(0.0, [(0.6, 0.5), (0.6, 0.5), (0.6, 0.5)]) == .None
+    let .Some((swipe, fingers)) = tracker.frame(0.1, [(0.3, 0.5), (0.3, 0.5), (0.3, 0.5)]) else {
+        assert false
+        return []
+    }
+    let .Ok(status) = test_run_action(
+        mut runtime,
+        .Swipe { swipe, fingers, point },
+        displays.clone(),
+    ) else {
+        assert false
+        return []
+    }
+    assert status.failed == 0
+    let out: Vec<spaceman.WorkspaceId> = []
+    for entry in visible_workspaces(runtime, displays) {
+        out.push(entry.workspace)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// focus.rs (22 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: quick presses step on while accessibility still reports the old window" {
+    provide { Backend.Memory } {
+        let (runtime, first, second, _) = FocusSuite.three_columns()
+        let single = test_single_output()
+
+        FocusSuite.focus_dir(mut runtime, .Right, single.clone())
+        Backend.TestControl.set_focused(.Some(first))
+        FocusSuite.focus_dir(mut runtime, .Right, single.clone())
+        assert FocusSuite.focus_calls() == [20u32, 30u32]
+
+        Backend.TestControl.set_focused(.Some(second))
+        FocusSuite.focus_dir(mut runtime, .Right, single.clone())
+        assert FocusSuite.focus_calls() == [20u32, 30u32]
+        FocusSuite.focus_dir(mut runtime, .Left, single)
+        assert FocusSuite.focus_calls() == [20u32, 30u32, 20u32]
+    }
+}
+
+test "focus: a settled or different focus report wins over the pending target" {
+    provide { Backend.Memory } {
+        let (runtime, first, _, third) = FocusSuite.three_columns()
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert FocusSuite.focus_calls() == [20u32, 20u32]
+
+        Backend.TestControl.set_focused(.Some(third))
+        FocusSuite.focus_dir(mut runtime, .Left, test_outputs())
+        assert FocusSuite.focus_calls() == [20u32, 20u32, 20u32]
+    }
+}
+
+test "focus: directional keys rescue focus from a floating window" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(20)
+        let dialog = test_window(99)
+        Backend.TestControl.set_focused(.Some(dialog))
+        Backend.TestControl.set_frame(dialog, test_rect(600, 200, 300, 200))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+        runtime.workspaces.own_floating(dialog, one)
+
+        FocusSuite.focus_dir(mut runtime, .Left, test_outputs())
+        assert test_focused() == .Some(left)
+    }
+}
+
+test "focus: directional keys focus a tile when no window has focus" {
+    provide { Backend.Memory } {
+        let (runtime, first, _, _) = FocusSuite.three_columns()
+        Backend.TestControl.set_focused(.None)
+
+        FocusSuite.focus_dir(mut runtime, .Down, test_outputs())
+        assert test_focused() == .Some(first)
+    }
+}
+
+test "focus: reordering still requires a tiled window" {
+    provide { Backend.Memory } {
+        let (runtime, _, _, _) = FocusSuite.three_columns()
+        Backend.TestControl.set_focused(.Some(test_window(99)))
+
+        let result = try reorder_focused(mut runtime, .Left, test_outputs())
+        assert result is .Err(_)
+    }
+}
+
+test "focus: a workspace switch that cannot focus keeps the focus restore pending" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.switch_to_second_workspace(.Off)
+        assert focus_tracker_restores_fullscreen(runtime.focus, test_ws(2))
+    }
+}
+
+test "focus: a workspace switch that focuses settles the focus restore" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.switch_to_second_workspace(.On)
+        assert runtime.focus.fullscreen_restore.is_empty()
+    }
+}
+
+test "focus: following focus to a hidden workspace keeps the window that took it" {
+    provide { Backend.Memory } {
+        for (fullscreen, floating) in [(false, false), (true, false), (false, true)] {
+            Backend.TestControl.reset_state()
+            let current = test_window(10)
+            let remembered = test_window_for(test_app(2), 20)
+            let notified = test_window_for(test_app(3), 30)
+            let target = test_ws(2)
+            fake_update_state { mut s =>
+                s.focused = .Some(notified)
+                s.frontmost = .Some(notified.app)
+                s.frames.insert(current, test_frame(50))
+                s.frames.insert(remembered, test_main_parked_frame(test_frame(50)))
+                s.frames.insert(notified, test_main_parked_frame(test_frame(500)))
+            }
+            let runtime = test_runtime_with_parked([
+                (remembered, test_frame(50)),
+                (notified, test_frame(500)),
+            ])
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), current)
+            test_bind(mut runtime, target, remembered)
+            if floating {
+                runtime.workspaces.own_floating(notified, target)
+            } else {
+                test_bind(mut runtime, target, notified)
+            }
+            let deck: spaceman.DeckMode = if fullscreen { .Monocle } else { .Split }
+            runtime.workspaces.set_deck(target, deck)
+            runtime.workspaces.remember_focus(target, remembered)
+
+            let .Ok(status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+                assert false
+                return
+            }
+            assert status.active == [target, spaceman.WorkspaceId.six()]
+            assert test_focused() == .Some(notified)
+            assert !FocusSuite.focus_calls().contains(remembered.window_id)
+        }
+    }
+}
+
+test "focus: selecting a desktop item does not follow a parked finder window" {
+    provide { Backend.Memory } {
+        for on_desktop in [true, false] {
+            Backend.TestControl.reset_state()
+            let current = test_window(10)
+            let finder = test_window_for(test_app(3), 30)
+            let target = test_ws(2)
+            fake_update_state { mut s =>
+                s.focused = .None
+                s.frontmost = .Some(finder.app)
+                s.focus_on_desktop = on_desktop
+                s.observation = .Some(test_observation(current, test_frame(50)))
+                s.frames.insert(current, test_frame(50))
+                s.frames.insert(finder, test_main_parked_frame(test_frame(500)))
+            }
+            let runtime = test_runtime_with_parked([(finder, test_frame(500))])
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), current)
+            test_bind(mut runtime, target, finder)
+
+            let result = try cycle_workspace(mut runtime, test_outputs())
+            assert result is .Ok(_)
+
+            let expected = if on_desktop { spaceman.WorkspaceId.one() } else { target }
+            assert runtime.workspaces.active_for(.Main) == .Some(expected)
+            if on_desktop {
+                assert park_table_contains(runtime.parked, finder)
+            }
+        }
+    }
+}
+
+test "focus: a follow cancelled by the activation it answers follows on the next cycle" {
+    provide { Backend.Memory } {
+        let current = test_window(10)
+        let notified = test_window_for(test_app(3), 30)
+        let target = test_ws(2)
+        fake_update_state { mut s =>
+            s.focused = .Some(notified)
+            s.frontmost = .Some(notified.app)
+            s.cancel_on_position = true
+            s.frames.insert(current, test_frame(50))
+            s.frames.insert(notified, test_main_parked_frame(test_frame(500)))
+        }
+        let runtime = test_runtime_with_parked([(notified, test_frame(500))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), current)
+        test_bind(mut runtime, target, notified)
+
+        let first = try cycle_workspace(mut runtime, test_outputs())
+        assert first == .Err(.Cancelled)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_get(runtime.parked, notified) == .Some(test_frame(500))
+        assert focus_tracker_guarded_window(runtime.focus) == .None
+
+        Backend.TestControl.set_cancelled_flag(.Off)
+        let .Ok(status) = (try cycle_workspace(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert status.active == [target, spaceman.WorkspaceId.six()]
+        assert test_focused() == .Some(notified)
+    }
+}
+
+test "focus: a follow that fails while an activation cancels stays suppressed" {
+    provide { Backend.Memory } {
+        let current = test_window(10)
+        let notified = test_window_for(test_app(3), 30)
+        let target = test_ws(2)
+        fake_update_state { mut s =>
+            s.focused = .Some(notified)
+            s.frontmost = .Some(notified.app)
+            s.cancel_on_position = true
+            s.position_outcome = .Some(.Unavailable)
+            s.frames.insert(current, test_frame(50))
+            s.frames.insert(notified, test_main_parked_frame(test_frame(500)))
+        }
+        let runtime = test_runtime_with_parked([(notified, test_frame(500))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), current)
+        test_bind(mut runtime, target, notified)
+
+        let .Err(error) = (try cycle_workspace(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert !error.is_cancelled()
+        assert Backend.is_cancelled()
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(notified)
+    }
+}
+
+test "focus: mouse follows focus off never warps" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.pointer = .Some((100, 100))
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(sec_win, test_frame(1050))
+        }
+        let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("off"))
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, main_win)
+        test_bind(mut runtime, six, sec_win)
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert (try switch_with(mut runtime, six, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert (try switch_with(mut runtime, one, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert (try workspace_back_and_forth(mut runtime, test_outputs())) is .Ok(_)
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        assert (try move_focused(mut runtime, one, test_outputs())) is .Ok(_)
+
+        assert FocusSuite.warp_calls().is_empty()
+        assert FocusSuite.pointer() == .Some((100, 100))
+    }
+}
+
+test "focus: mouse follows focus display warps across displays and skips same display" {
+    provide { Backend.Memory } {
+        let main_left = test_window(10)
+        let main_right = test_window(11)
+        let sec_left = test_window(20)
+        let sec_right = test_window(21)
+        Backend.TestControl.set_focused(.Some(main_left))
+        Backend.TestControl.set_pointer(.Some((100, 100)))
+        let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("display"))
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        test_bind(mut runtime, one, main_left)
+        test_bind(mut runtime, one, main_right)
+        test_bind(mut runtime, six, sec_left)
+        test_bind(mut runtime, six, sec_right)
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert test_focused() == .Some(main_right)
+        assert FocusSuite.warp_calls().is_empty()
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert test_focused() == .Some(sec_left)
+        assert FocusSuite.warp_calls() == [(1250, 400)]
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert test_focused() == .Some(sec_right)
+        assert FocusSuite.warp_calls() == [(1250, 400)]
+
+        record_focused_workspace(mut runtime, six)
+        FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: one }, test_outputs())
+        assert FocusSuite.warp_calls() == [(1250, 400), (750, 400)]
+
+        FocusSuite.act_ok(mut runtime, .WorkspaceBackAndForth, test_outputs())
+        assert FocusSuite.warp_calls() == [(1250, 400), (750, 400), (1750, 400)]
+    }
+}
+
+test "focus: mouse follows focus display centers on empty workspace" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        Backend.TestControl.set_focused(.Some(main_win))
+        Backend.TestControl.set_pointer(.Some((100, 100)))
+        let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("display"))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main_win)
+
+        assert (try switch_with(mut runtime, spaceman.WorkspaceId.six(), test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(1500, 400)]
+
+        assert (try switch_with(mut runtime, test_ws(7), test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(1500, 400)]
+    }
+}
+
+test "focus: mouse follows focus display warps on move workspace and move focused" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.pointer = .Some((100, 100))
+            s.frames.insert(main_win, test_frame(50))
+        }
+        let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("display"))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main_win)
+
+        assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(1500, 400)]
+
+        assert (try move_focused(mut runtime, spaceman.WorkspaceId.two(), test_outputs())) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(1500, 400), (500, 400)]
+
+        assert (try move_focused(mut runtime, test_ws(7), test_outputs())) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(1500, 400), (500, 400)]
+    }
+}
+
+test "focus: mouse follows focus window warps within display and skips when already inside" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(20)
+        Backend.TestControl.set_focused(.Some(left))
+        Backend.TestControl.set_pointer(.Some((100, 100)))
+        let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("window"))
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert FocusSuite.warp_calls() == [(750, 400)]
+
+        assert (try cycle_focus(mut runtime, test_outputs())) is .Ok(_)
+        assert FocusSuite.warp_calls() == [(750, 400), (250, 400)]
+
+        Backend.TestControl.set_pointer(.Some((600, 300)))
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert FocusSuite.warp_calls() == [(750, 400), (250, 400)]
+    }
+}
+
+test "focus: mouse follows focus never warps on passive cycle focus follow or mouse down" {
+    provide { Backend.Memory } {
+        let current = test_window(10)
+        let hidden_win = test_window_for(test_app(2), 20)
+        let target = test_ws(7)
+        fake_update_state { mut s =>
+            s.focused = .Some(hidden_win)
+            s.frontmost = .Some(hidden_win.app)
+            s.pointer = .Some((100, 100))
+            s.frames.insert(current, test_frame(50))
+            s.frames.insert(hidden_win, test_main_parked_frame(test_frame(1100)))
+        }
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(hidden_win, test_frame(1100))
+        Backend.TestControl.seed_parked(parked.clone())
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            FocusSuite.mouse_follows_focus_config("window"),
+            .None,
+        )
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), current)
+        test_bind(mut runtime, target, hidden_win)
+
+        assert (try cycle_workspace(mut runtime, test_outputs())) is .Ok(_)
+        assert FocusSuite.warp_calls().is_empty()
+
+        let other_hidden = test_window_for(test_app(3), 30)
+        Backend.TestControl.set_frame(other_hidden, test_main_parked_frame(test_frame(1200)))
+        Backend.TestControl.seed_parked_entry(other_hidden, test_frame(1200))
+        let _ = park_table_insert(mut runtime.parked, other_hidden, test_frame(1200), .None)
+        test_bind(mut runtime, test_ws(8), other_hidden)
+        Backend.TestControl.set_focused(.Some(other_hidden))
+        Backend.TestControl.set_frontmost(.Some(other_hidden.app))
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+        assert FocusSuite.warp_calls().is_empty()
+
+        Backend.TestControl.set_mouse_down(.On)
+        FocusSuite.act_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.one() },
+            test_outputs(),
+        )
+        assert FocusSuite.warp_calls().is_empty()
+    }
+}
+
+test "focus: reselecting the active split workspace keeps the focused tile" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(500))
+        }
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        assert (try switch_with(mut runtime, two, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert (try switch_with(mut runtime, one, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert runtime.workspaces.preferred_focus(one) == .Some(first)
+        Backend.TestControl.set_focused(.Some(second))
+
+        assert (try switch_with(mut runtime, one, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert test_focused() == .Some(second)
+
+        assert (try switch_with(mut runtime, two, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        Backend.TestControl.set_focused(.None)
+        runtime.workspaces.remember_focus(one, first)
+        assert (try switch_with(mut runtime, one, test_outputs(), .KeepFocus, .Direct)) is .Ok(_)
+        assert test_focused() == .Some(first)
+    }
+}
+
+test "focus: pointer workspace selection preserves pointer while keyboard switch warps" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_six = test_window(20)
+        let sec_seven = test_window(21)
+        let seven = test_ws(7)
+
+        for mode in ["display", "window"] {
+            Backend.TestControl.reset_state()
+            fake_update_state { mut s =>
+                s.focused = .Some(main_win)
+                s.pointer = .Some((200, 12))
+                s.frames.insert(main_win, test_frame(50))
+                s.frames.insert(sec_six, test_frame(1050))
+                s.frames.insert(sec_seven, test_main_parked_frame(test_frame(1050)))
+            }
+            let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+            parked.insert(sec_seven, test_frame(1050))
+            Backend.TestControl.seed_parked(parked.clone())
+            let runtime = WorkspaceRuntime.new(
+                .Both,
+                move parked,
+                FocusSuite.mouse_follows_focus_config(mode),
+                .None,
+            )
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), main_win)
+            test_bind(mut runtime, spaceman.WorkspaceId.six(), sec_six)
+            test_bind(mut runtime, seven, sec_seven)
+
+            FocusSuite.act_ok(mut runtime, .SelectWorkspace { workspace: seven }, test_outputs())
+            assert test_focused() == .Some(sec_seven)
+            assert FocusSuite.warp_calls().is_empty()
+            assert FocusSuite.pointer() == .Some((200, 12))
+
+            FocusSuite.act_ok(mut runtime, .SelectWorkspace { workspace: seven }, test_outputs())
+            assert FocusSuite.warp_calls().is_empty()
+            assert FocusSuite.pointer() == .Some((200, 12))
+
+            FocusSuite.act_ok(
+                mut runtime,
+                .SwitchWorkspace { workspace: spaceman.WorkspaceId.six() },
+                test_outputs(),
+            )
+            assert test_focused() == .Some(sec_six)
+            assert FocusSuite.warp_calls() == [(1500, 400)]
+        }
+    }
+}
+
+test "focus: mouse follows focus display preserves pointer in menu bar and dock strips" {
+    provide { Backend.Memory } {
+        let visible = test_rect(0, 25, 1000, 750)
+        let displays = test_outputs_from([
+            DisplayOutput { id: "main", name: "Main", frame: visible, is_main: true },
+            DisplayOutput {
+                id: "second"
+                name: "Second"
+                frame: test_rect(1000, 25, 1000, 750)
+                is_main: false
+            },
+        ])
+
+        let (w1, p1) = FocusSuite.run_strip_switch(displays, visible, "display", (500, 300), .Off)
+        assert w1.is_empty() && p1 == .Some((500, 300))
+        let (w2, p2) = FocusSuite.run_strip_switch(displays, visible, "display", (500, 10), .Off)
+        assert w2.is_empty() && p2 == .Some((500, 10))
+        let (w3, p3) = FocusSuite.run_strip_switch(displays, visible, "display", (500, 790), .Off)
+        assert w3.is_empty() && p3 == .Some((500, 790))
+
+        let (w4, p4) = FocusSuite.run_strip_switch(displays, visible, "display", (1500, 300), .Off)
+        assert w4 == [(500, 400)] && p4 == .Some((500, 400))
+        let (w5, p5) = FocusSuite.run_strip_switch(displays, visible, "display", (1500, 10), .Off)
+        assert w5 == [(500, 400)] && p5 == .Some((500, 400))
+
+        let (w6, p6) = FocusSuite.run_strip_switch(displays, visible, "window", (500, 10), .Off)
+        assert w6 == [(500, 400)] && p6 == .Some((500, 400))
+
+        let (w7, p7) = FocusSuite.run_strip_switch(displays, visible, "display", (1500, 300), .On)
+        assert w7.is_empty() && p7 == .Some((1500, 300))
+    }
+}
+
+test "focus: swipe in secondary menu bar or dock targets secondary display" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let six = spaceman.WorkspaceId.six()
+        let seven = test_ws(7)
+        assert FocusSuite.swipe_visible((1500, 400), 775) == [one, seven]
+        assert FocusSuite.swipe_visible((1500, 10), 775) == [one, seven]
+        assert FocusSuite.swipe_visible((1500, 790), 750) == [one, seven]
+        assert FocusSuite.swipe_visible((500, 10), 775) == [two, six]
+    }
+}
+
+test "focus: focus next and prev follow pointer onto floating windows" {
+    provide { Backend.Memory } {
+        for backward in [false, true] {
+            Backend.TestControl.reset_state()
+            let w10 = test_window(10)
+            let w20 = test_window(20)
+            let w30 = test_window(30)
+            let f10 = test_frame(50)
+            let f20 = test_frame(500)
+            let f30 = test_frame(700)
+            fake_update_state { mut s =>
+                s.frames.insert(w10, f10)
+                s.frames.insert(w20, f20)
+                s.frames.insert(w30, f30)
+                s.focused = .Some(w30)
+                s.frontmost = .Some(w30.app)
+                s.pointer = .Some((100, 100))
+                s.observation = .Some(test_observation_for_windows(
+                    FOCUS_SUITE_BUNDLE,
+                    w30,
+                    [(w10, f10), (w20, f20), (w30, f30)],
+                ))
+            }
+            let runtime = test_runtime_with_config(FocusSuite.mouse_follows_focus_config("window"))
+            FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+            FocusSuite.act_ok(mut runtime, .ToggleFloat, test_outputs())
+            let _ = Backend.TestControl.take_calls()
+            Backend.TestControl.set_focused(.Some(if backward { w10 } else { w20 }))
+
+            let target = FocusSuite.must_frame(w30)
+            let expected = (target.x + target.width / 2, target.y + target.height / 2)
+            let action: spaceman.WorkerAction = if backward {
+                .CycleFocusPrevious
+            } else {
+                .CycleFocus
+            }
+            FocusSuite.act_ok(mut runtime, move action, test_outputs())
+            assert test_focused() == .Some(w30)
+            assert FocusSuite.warp_calls() == [expected]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// focus_recent.rs (15 of 15 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: recent toggling returns to the editor then back to the terminal" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, _) = FocusSuite.recent_workspace()
+        FocusSuite.click(mut runtime, editor)
+        FocusSuite.click(mut runtime, terminal)
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(terminal)
+    }
+}
+
+test "focus: recent two windows of the same app toggle between each other" {
+    provide { Backend.Memory } {
+        let (runtime, editor, _, browser) = FocusSuite.recent_workspace()
+        assert editor.app == browser.app
+        FocusSuite.click(mut runtime, editor)
+        FocusSuite.click(mut runtime, browser)
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(browser)
+    }
+}
+
+test "focus: recent clicking a third window makes the terminal the previous one" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, browser) = FocusSuite.recent_workspace()
+        FocusSuite.click(mut runtime, editor)
+        FocusSuite.click(mut runtime, terminal)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(terminal)
+
+        FocusSuite.click(mut runtime, browser)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(terminal)
+    }
+}
+
+test "focus: recent closed previous window falls back to the next live one" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, browser) = FocusSuite.recent_workspace()
+        FocusSuite.click(mut runtime, browser)
+        FocusSuite.click(mut runtime, editor)
+        FocusSuite.click(mut runtime, terminal)
+        assert FocusSuite.mru_history(runtime) == [20u32, 10u32, 30u32]
+
+        forget_window(mut runtime, spaceman.WorkspaceId.one(), editor)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(browser)
+    }
+}
+
+test "focus: recent single window workspace is a clean no-op" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        let f10 = test_frame(50)
+        fake_update_state { mut s =>
+            s.frames.insert(editor, f10)
+            s.focused = .Some(editor)
+            s.frontmost = .Some(editor.app)
+            s.observation = .Some(test_observation_for_windows(
+                FOCUS_SUITE_BUNDLE,
+                editor,
+                [(editor, f10)],
+            ))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), editor)
+        let _ = Backend.TestControl.take_calls()
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        assert FocusSuite.focus_calls().is_empty()
+    }
+}
+
+test "focus: recent empty workspace is a clean no-op" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        FocusSuite.toggle_recent(mut runtime)
+        assert FocusSuite.focus_calls().is_empty()
+    }
+}
+
+test "focus: recent never jumps to windows of other workspaces" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        let terminal = test_window(20)
+        let hidden = test_window(40)
+        let parked = test_main_parked_frame(test_frame(100))
+        FocusSuite.seed_recent_backend()
+        Backend.TestControl.set_frame(hidden, parked)
+        let runtime = test_runtime_with_parked([(hidden, parked)])
+        FocusSuite.seed_recent_workspace(mut runtime)
+        test_bind(mut runtime, test_ws(2), hidden)
+        FocusSuite.click(mut runtime, editor)
+        FocusSuite.click(mut runtime, terminal)
+        note_mru_focus(mut runtime, hidden)
+        assert FocusSuite.mru_history(runtime) == [40u32, 20u32, 10u32]
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        assert !FocusSuite.focus_calls().contains(40u32)
+    }
+}
+
+test "focus: recent toggling right after an unobserved click still bounces back" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, browser) = FocusSuite.recent_workspace()
+        FocusSuite.click(mut runtime, browser)
+        FocusSuite.click(mut runtime, editor)
+        Backend.TestControl.set_focused(.Some(terminal))
+        Backend.TestControl.set_frontmost(.Some(terminal.app))
+        assert FocusSuite.mru_history(runtime) == [10u32, 30u32]
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(editor)
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(terminal)
+    }
+}
+
+test "focus: recent skips a more recent window on another visible display" {
+    provide { Backend.Memory } {
+        let other = test_window(40)
+        FocusSuite.seed_recent_backend()
+        Backend.TestControl.set_frame(other, test_frame(1100))
+        let runtime = test_runtime()
+        FocusSuite.seed_recent_workspace(mut runtime)
+        test_bind(mut runtime, test_ws(6), other)
+        FocusSuite.click(mut runtime, test_window(10))
+        note_mru_focus(mut runtime, other)
+        FocusSuite.click(mut runtime, test_window(20))
+        assert FocusSuite.mru_history(runtime) == [20u32, 40u32, 10u32]
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(test_window(10))
+        assert !FocusSuite.focus_calls().contains(40u32)
+    }
+}
+
+test "focus: recent pinned window with hidden home toggles without recording hidden home" {
+    provide { Backend.Memory } {
+        let pin = test_window(40)
+        let one = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        FocusSuite.seed_recent_backend()
+        Backend.TestControl.set_frame(pin, test_frame(400))
+        let runtime = test_runtime()
+        FocusSuite.seed_recent_workspace(mut runtime)
+        runtime.workspaces.own_floating(pin, ws2)
+        assert runtime.workspaces.pin(pin)
+        record_focused_workspace(mut runtime, ws3)
+        record_focused_workspace(mut runtime, one)
+        FocusSuite.click(mut runtime, test_window(10))
+        note_mru_focus(mut runtime, pin)
+        note_mru_focus(mut runtime, test_window(10))
+        assert FocusSuite.mru_history(runtime) == [10u32, 40u32]
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(pin)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, one))
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(test_window(10))
+
+        FocusSuite.act_ok(mut runtime, .WorkspaceBackAndForth, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+    }
+}
+
+test "focus: recent skips home pin dragged to another display and set-aside foreign pin" {
+    provide { Backend.Memory } {
+        let dragged_pin = test_window(40)
+        let hidden_pin = test_window(50)
+        FocusSuite.seed_recent_backend()
+        fake_update_state { mut s =>
+            s.frames.insert(dragged_pin, test_frame(1100))
+            s.frames.insert(hidden_pin, test_frame(450))
+            let _ = s.set_aside.insert(hidden_pin)
+            let _ = s.ordered_out.insert(hidden_pin.window_id)
+        }
+        let runtime = test_runtime()
+        FocusSuite.seed_recent_workspace(mut runtime)
+        runtime.workspaces.own_floating(dragged_pin, spaceman.WorkspaceId.one())
+        assert runtime.workspaces.pin(dragged_pin)
+        runtime.workspaces.own_floating(hidden_pin, test_ws(2))
+        assert runtime.workspaces.pin(hidden_pin)
+        FocusSuite.click(mut runtime, test_window(10))
+        note_mru_focus(mut runtime, dragged_pin)
+        note_mru_focus(mut runtime, hidden_pin)
+        FocusSuite.click(mut runtime, test_window(20))
+
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "focus: recent cancelled propagates cancellation" {
+    provide { Backend.Memory } {
+        let win = test_window(99)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frontmost(.Some(win.app))
+        Backend.TestControl.set_cancelled_flag(.On)
+        let runtime = test_runtime()
+
+        let result = try focus_recent(mut runtime, test_outputs())
+        assert result == .Err(.Cancelled)
+    }
+}
+
+test "focus: recent unfocusable top candidate falls through to next mru window" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, browser) = FocusSuite.recent_workspace()
+        fake_update_state { mut s =>
+            let _ = s.reject_focus.insert(editor)
+        }
+        note_mru_focus(mut runtime, browser)
+        note_mru_focus(mut runtime, editor)
+        Backend.TestControl.set_focused(.Some(terminal))
+        Backend.TestControl.set_frontmost(.Some(terminal.app))
+
+        assert (try focus_recent(mut runtime, test_outputs())) is .Ok(_)
+        assert test_focused() == .Some(browser)
+        assert FocusSuite.mru_history(runtime) == [30u32, 20u32, 10u32]
+    }
+}
+
+test "focus: recent all unfocusable candidates roll back mru" {
+    provide { Backend.Memory } {
+        let (runtime, editor, terminal, browser) = FocusSuite.recent_workspace()
+        FocusSuite.click(mut runtime, browser)
+        FocusSuite.click(mut runtime, editor)
+        fake_update_state { mut s =>
+            s.focused = .Some(terminal)
+            s.frontmost = .Some(terminal.app)
+            s.focus_succeeds = false
+        }
+        assert FocusSuite.mru_history(runtime) == [10u32, 30u32]
+
+        let result = test_run_action(mut runtime, .FocusRecent, test_outputs())
+        assert result is .Err(_)
+        assert FocusSuite.mru_history(runtime) == [10u32, 30u32]
+    }
+}
+
+test "focus: recent home pin with unreadable frame is skipped and onscreen is fetched once" {
+    provide { Backend.Memory } {
+        let unreadable_pin = test_window(40)
+        let foreign_pin = test_window(50)
+        FocusSuite.seed_recent_backend()
+        Backend.TestControl.set_frame(foreign_pin, test_frame(450))
+        let runtime = test_runtime()
+        FocusSuite.seed_recent_workspace(mut runtime)
+        runtime.workspaces.own_floating(unreadable_pin, spaceman.WorkspaceId.one())
+        assert runtime.workspaces.pin(unreadable_pin)
+        runtime.workspaces.own_floating(foreign_pin, test_ws(2))
+        assert runtime.workspaces.pin(foreign_pin)
+        FocusSuite.click(mut runtime, test_window(10))
+        note_mru_focus(mut runtime, foreign_pin)
+        note_mru_focus(mut runtime, unreadable_pin)
+        FocusSuite.click(mut runtime, test_window(20))
+
+        fake_update_state { mut s =>
+            s.server_frames_calls = 0
+        }
+        FocusSuite.toggle_recent(mut runtime)
+        assert test_focused() == .Some(foreign_pin)
+        assert (fake_inspect_state { s => s.server_frames_calls }) == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// recent_focus.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: left and back returns to the lower tile" {
+    provide { Backend.Memory } {
+        let (runtime, first, _, third) = FocusSuite.stacked_pair()
+        FocusSuite.settle_on_third(mut runtime, third)
+
+        FocusSuite.focus_dir(mut runtime, .Left, test_outputs())
+        assert test_focused() == .Some(first)
+        Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+
+        assert FocusSuite.debug_target(mut runtime, .Right) == .Some(third)
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert test_focused() == .Some(third)
+    }
+}
+
+test "focus: quick presses return before the new focus is reported" {
+    provide { Backend.Memory } {
+        let (runtime, first, _, third) = FocusSuite.stacked_pair()
+        FocusSuite.settle_on_third(mut runtime, third)
+
+        FocusSuite.focus_dir(mut runtime, .Left, test_outputs())
+        Backend.TestControl.set_focused(.Some(third))
+        assert FocusSuite.debug_target(mut runtime, .Left) == .None
+        assert FocusSuite.debug_target(mut runtime, .Right) == .Some(third)
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+
+        assert FocusSuite.focus_calls() == [third.window_id, first.window_id, third.window_id]
+    }
+}
+
+test "focus: a window capped short of its tile borders only what it reaches" {
+    provide { Backend.Memory } {
+        let (runtime, first, second, third) = FocusSuite.stacked_pair()
+        FocusSuite.settle_on_third(mut runtime, third)
+
+        FocusSuite.focus_dir(mut runtime, .Left, test_outputs())
+        assert test_focused() == .Some(first)
+        Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+
+        let tiles = navigation_tiles(runtime, test_outputs())
+        let first_frame = FocusSuite.tile_frame(tiles.view_of(), first)
+        let second_frame = FocusSuite.tile_frame(tiles.view_of(), second)
+        let capped = spaceman.Rect {
+            x: first_frame.x
+            y: first_frame.y
+            width: first_frame.width
+            height: second_frame.height
+        }
+        Backend.TestControl.set_server_frame(first, capped)
+
+        assert FocusSuite.debug_target(mut runtime, .Right) == .Some(second)
+        FocusSuite.focus_dir(mut runtime, .Right, test_outputs())
+        assert test_focused() == .Some(second)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// empty_monitor_focus.rs (key subset: 4 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: directional focus crosses onto empty monitor shows hud and switches it" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.pointer = .Some((200, 200))
+            s.frames.insert(main_win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        assert focus_target(mut runtime, .Some(main_win), .Right, test_outputs()) == .None
+
+        let .Ok(status) = test_run_action(mut runtime, .Focus { direction: .Right }, test_outputs()) else {
+            assert false
+            return
+        }
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+        assert focus_tracker_history(runtime.focus).previous == .Some(test_ws(1))
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.workspace == test_ws(6)
+        assert hud.kind == .Workspace
+        assert FocusSuite.warp_calls().is_empty()
+
+        let .Ok(switched) = test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(7) },
+            test_outputs(),
+        ) else {
+            assert false
+            return
+        }
+        assert runtime.workspaces.active_for(.Secondary) == .Some(test_ws(7))
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(7))
+        let .Some(switched_hud) = switched.hud else {
+            assert false
+            return
+        }
+        assert switched_hud.workspace == test_ws(7)
+
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Left }, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+        assert FocusSuite.focus_calls() == [10u32]
+    }
+}
+
+test "focus: new window opened after focusing empty monitor tiles there without mouse warp" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let new_win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                main_win,
+                [(main_win, test_frame(50))],
+            ))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), main_win)
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Right }, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+
+        let initial_main_frame = test_frame(120)
+        let main_now = FocusSuite.must_frame(main_win)
+        fake_update_state { mut s =>
+            s.frames.insert(new_win, initial_main_frame)
+            s.focused = .Some(new_win)
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                new_win,
+                [(main_win, main_now), (new_win, initial_main_frame)],
+            ))
+        }
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+
+        assert runtime.workspaces.workspace_of(main_win) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(new_win) == .Some(test_ws(6))
+        assert FocusSuite.must_frame(new_win).x >= 1000
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+    }
+}
+
+test "focus: pressing focus outward again on outer empty monitor does not ping pong back" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Right }, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+        assert FocusSuite.focus_calls().is_empty()
+
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Right }, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert FocusSuite.focus_calls().is_empty()
+    }
+}
+
+test "focus: clicking back on already focused window clears empty monitor choice" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let new_win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.pointer = .Some((200, 200))
+            s.frames.insert(main_win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Right }, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+
+        Backend.TestControl.advance_ms(500)
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 0.1
+                mouse_down: 5.0
+                modifiers_changed: 0.1
+                command_held: false
+            })
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                main_win,
+                [(main_win, test_frame(50))],
+            ))
+        }
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 1.0
+                mouse_down: 0.1
+                modifiers_changed: 1.0
+                command_held: false
+            })
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                main_win,
+                [(main_win, test_frame(50))],
+            ))
+        }
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+
+        let main_now = FocusSuite.must_frame(main_win)
+        fake_update_state { mut s =>
+            s.frames.insert(new_win, test_frame(120))
+            s.focused = .Some(new_win)
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                new_win,
+                [(main_win, main_now), (new_win, test_frame(120))],
+            ))
+        }
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+        assert runtime.workspaces.workspace_of(new_win) == .Some(test_ws(1))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// empty_workspace_choice.rs (key subset: 4 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: empty workspace choice moves chosen workspace and ends on other focus" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.chosen_empty_with(.SwitchWorkspace { workspace: test_ws(7) })
+        assert FocusSuite.first_moved_workspace(mut runtime) == .Some(test_ws(7))
+
+        Backend.TestControl.reset_state()
+        let runtime2 = FocusSuite.chosen_empty_with(.SelectWorkspace { workspace: test_ws(7) })
+        assert focus_tracker_empty_choice(runtime2.focus).is_some()
+        Backend.TestControl.set_focused(.Some(test_window(11)))
+        assert FocusSuite.first_moved_workspace(mut runtime2) == .Some(test_ws(1))
+        assert focus_tracker_empty_choice(runtime2.focus).is_none()
+    }
+}
+
+test "focus: empty workspace choice rejects window commands and survives retile" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.chosen_empty_with(.SwitchWorkspace { workspace: test_ws(7) })
+        assert test_run_action(mut runtime, .ToggleFullscreenLayout, test_outputs()) is .Err(_)
+        assert !runtime.workspaces.deck(test_ws(1)).is_monocle()
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+
+        let w10 = test_window(10)
+        let w11 = test_window(11)
+        let w60 = test_window(60)
+        let obs = test_observation_for_windows(
+            FOCUS_SUITE_BUNDLE,
+            w10,
+            [
+                (w10, FocusSuite.must_frame(w10)),
+                (w11, FocusSuite.must_frame(w11)),
+                (w60, FocusSuite.must_frame(w60)),
+            ],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        FocusSuite.act_ok(mut runtime, .Retile, test_outputs())
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert FocusSuite.first_moved_workspace(mut runtime) == .Some(test_ws(7))
+    }
+}
+
+test "focus: empty workspace choice lagging report stands for the new target" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.chosen_empty_with(.SwitchWorkspace { workspace: test_ws(7) })
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Left }, test_outputs())
+        assert FocusSuite.last_focus_call() == .Some(11u32)
+
+        Backend.TestControl.set_focused(.Some(test_window(10)))
+        Backend.TestControl.set_frontmost(.Some(test_window(10).app))
+        FocusSuite.act_ok(mut runtime, .Focus { direction: .Left }, test_outputs())
+        assert FocusSuite.last_focus_call() == .Some(10u32)
+    }
+}
+
+test "focus: unplugging the chosen empty workspace display ends the choice" {
+    provide { Backend.Memory } {
+        let runtime = FocusSuite.chosen_empty_with(.SwitchWorkspace { workspace: test_ws(7) })
+        runtime.workspaces.show_on("main-id", test_ws(1))
+        FocusSuite.act_ok(mut runtime, .ToggleFullscreenLayout, test_single_output())
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+        assert runtime.workspaces.deck(test_ws(1)).is_monocle()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// focus_cues.rs (key subset: 4 tests)
+// ---------------------------------------------------------------------------
+
+test "focus: cues border and dim inactive displays track focused window across monitors" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(20)
+        let left = test_rect(0, 30, 1280, 1410)
+        let right = test_rect(2560, 30, 2560, 1410)
+        Backend.TestControl.set_frame(w1, left)
+        Backend.TestControl.set_frame(w2, right)
+        let outs = FocusSuite.cues_two_outputs()
+
+        let disabled = test_runtime_with_config(test_parse_config("version = 1\n"))
+        assert focus_cues_with(mut disabled, outs, .Some(w1), .Some(w1), .None) == UiFocusCues.default()
+
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+        let cues1 = focus_cues_with(mut runtime, outs, .Some(w1), .Some(w1), .None)
+        assert cues1.border == .Some(UiFocusBorder {
+            display_id: "main-id"
+            screen: test_rect(0, 0, 2560, 1440)
+            frame: left
+        })
+        assert cues1.dimmed_displays == ["sec-id"]
+
+        let cues2 = focus_cues_with(mut runtime, outs, .Some(w2), .Some(w2), .None)
+        assert cues2.border == .Some(UiFocusBorder {
+            display_id: "sec-id"
+            screen: test_rect(2560, 0, 2560, 1440)
+            frame: right
+        })
+        assert cues2.dimmed_displays == ["main-id"]
+    }
+}
+
+test "focus: cues single display never dims and native fullscreen skips border with notch" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let outs = FocusSuite.cues_single_output()
+        let screen = outs.screens()[0]
+        let notched = test_rect(0, 38, 2560, 1402)
+        fake_update_state { mut s =>
+            s.frames.insert(win, notched)
+            let _ = s.native_fullscreen.insert(win)
+        }
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+        let cues = focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None)
+        assert cues.border == .None
+        assert cues.dimmed_displays.is_empty()
+
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(win)
+            s.frames.insert(win, screen)
+        }
+        let cues_normal = focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None)
+        let .Some(border) = cues_normal.border else {
+            assert false
+            return
+        }
+        assert border.frame == screen
+        assert cues_normal.dimmed_displays.is_empty()
+    }
+}
+
+test "focus: cues mission control and offscreen focus clear border" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let left = test_rect(0, 30, 1280, 1410)
+        fake_update_state { mut s =>
+            s.frames.insert(win, left)
+            s.mission_control_active = true
+        }
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+        let outs = FocusSuite.cues_two_outputs()
+        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues.default()
+
+        fake_update_state { mut s =>
+            s.mission_control_active = false
+            let _ = s.ordered_out.insert(win.window_id)
+        }
+        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues.default()
+    }
+}
+
+test "focus: cues choosing empty workspace keeps other display dimmed" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let left = test_rect(0, 30, 1280, 1410)
+        let outs = FocusSuite.cues_two_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.frontmost = .Some(w1.app)
+            s.frames.insert(w1, left)
+        }
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), w1)
+
+        let cues1 = FocusSuite.execute_cues(
+            mut runtime,
+            .SelectWorkspace { workspace: spaceman.WorkspaceId.two() },
+            outs.clone(),
+        )
+        assert cues1.border == .None
+        assert cues1.dimmed_displays == ["sec-id"]
+
+        let cues2 = FocusSuite.execute_cues(
+            mut runtime,
+            .SelectWorkspace { workspace: spaceman.WorkspaceId.six() },
+            outs,
+        )
+        assert cues2.border == .None
+        assert cues2.dimmed_displays == ["main-id"]
+    }
+}
+
+priv fn FocusSuite.resumed_empty_workspace_for(third_app: i32) -> (
+    spaceman.WorkspaceState,
+    std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    DisplayOutputs,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let outputs = test_single_output()
+    let w1 = test_window_for(test_app(1), 10)
+    let w3 = test_window_for(test_app(third_app), 30)
+    fake_update_state { mut s =>
+        s.focused = .Some(w1)
+        s.frontmost = .Some(w1.app)
+        s.pointer = .Some((100, 100))
+        // Last HID event was a click so settle_empty_desktop_click runs whenever focused is None.
+        s.recent_input = .Some(RecentInput {
+            key_down: 10.0
+            mouse_down: 2.0
+            modifiers_changed: 10.0
+            command_held: false
+        })
+        s.observation = .Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: []
+        })
+        s.frames.insert(w1, test_frame(50))
+        s.frames.insert(w3, test_frame(100))
+    }
+    let first = test_runtime()
+    test_bind(mut first, spaceman.WorkspaceId.one(), w1)
+    test_bind(mut first, test_ws(3), w3)
+    assert park_window(mut first, w3, outputs.main().frame, outputs) == .Applied
+    assert (try switch_workspace(mut first, spaceman.WorkspaceId.two(), outputs.clone(), .Direct)) is .Ok(_)
+    (first.workspaces.state(), park_table_recovery_frames(first.parked), w1, w3, move outputs)
+}
+
+test "focus: resuming on an empty workspace holds a still-focused parked window" {
+    provide { Backend.Memory } {
+        let two = spaceman.WorkspaceId.two()
+        let three = test_ws(3)
+
+        // Direct report: w1 stays parked on ws 1 across cycles; focusing w3 later follows to ws 3.
+        let (state, parked, w1, w3, outputs) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.Some(w1))
+        Backend.TestControl.set_frontmost(.Some(w1.app))
+        let restarted = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(move state),
+        )
+        assert (try cycle_workspace(mut restarted, outputs.clone())) is .Ok(_)
+        assert restarted.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(restarted.parked, w1)
+        assert (try cycle_workspace(mut restarted, outputs.clone())) is .Ok(_)
+        assert restarted.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(restarted.parked, w1)
+
+        Backend.TestControl.set_focused(.Some(w3))
+        Backend.TestControl.set_frontmost(.Some(w3.app))
+        assert (try cycle_workspace(mut restarted, outputs)) is .Ok(_)
+        assert restarted.workspaces.active_for(.Main) == .Some(three)
+        assert !park_table_contains(restarted.parked, w3)
+
+        // Lagging Accessibility: app-only report upgrades to the same app's parked window.
+        let (state2, parked2, lag_w1, lag_w3, outputs2) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(lag_w1.app))
+        let lagging = WorkspaceRuntime.new(
+            .Both,
+            move parked2,
+            spaceman.config.Config.default(),
+            .Some(move state2),
+        )
+        assert (try cycle_workspace(mut lagging, outputs2.clone())) is .Ok(_)
+        assert lagging.workspaces.active_for(.Main) == .Some(two)
+        Backend.TestControl.set_focused(.Some(lag_w1))
+        assert (try cycle_workspace(mut lagging, outputs2.clone())) is .Ok(_)
+        assert lagging.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(lagging.parked, lag_w1)
+        Backend.TestControl.set_focused(.Some(lag_w3))
+        Backend.TestControl.set_frontmost(.Some(lag_w3.app))
+        assert (try cycle_workspace(mut lagging, outputs2)) is .Ok(_)
+        assert lagging.workspaces.active_for(.Main) == .Some(three)
+
+        // Switching to a different app while awaiting the lagging window ID still follows.
+        let (state3, parked3, sw_w1, sw_w3, outputs3) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(sw_w1.app))
+        let switched = WorkspaceRuntime.new(
+            .Both,
+            move parked3,
+            spaceman.config.Config.default(),
+            .Some(move state3),
+        )
+        assert (try cycle_workspace(mut switched, outputs3.clone())) is .Ok(_)
+        assert switched.workspaces.active_for(.Main) == .Some(two)
+        Backend.TestControl.set_focused(.Some(sw_w3))
+        Backend.TestControl.set_frontmost(.Some(sw_w3.app))
+        assert (try cycle_workspace(mut switched, outputs3)) is .Ok(_)
+        assert switched.workspaces.active_for(.Main) == .Some(three)
+
+        // Lock screen (.None, .None) with a prior click preserves the pending guard until unlock,
+        // and a transient frontmost=.None match still guards window.app on a later app-only report.
+        let (state4, parked4, lock_w1, _, outputs4) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.None)
+        let locked = WorkspaceRuntime.new(
+            .Both,
+            move parked4,
+            spaceman.config.Config.default(),
+            .Some(move state4),
+        )
+        assert (try cycle_workspace(mut locked, outputs4.clone())) is .Ok(_)
+        assert locked.workspaces.active_for(.Main) == .Some(two)
+        assert locked.focus.resumed_guard == .Pending
+        Backend.TestControl.set_focused(.Some(lock_w1))
+        Backend.TestControl.set_frontmost(.None)
+        assert (try cycle_workspace(mut locked, outputs4.clone())) is .Ok(_)
+        assert locked.workspaces.active_for(.Main) == .Some(two)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(lock_w1.app))
+        assert (try cycle_workspace(mut locked, outputs4)) is .Ok(_)
+        assert locked.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(locked.parked, lock_w1)
+
+        // Lagging Accessibility for one app spanning ws 1 and ws 3 (workspace_for_live_app = None).
+        let (state5, parked5, same_w1, same_w3, outputs5) =
+            FocusSuite.resumed_empty_workspace_for(1)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(same_w1.app))
+        let multi = WorkspaceRuntime.new(
+            .Both,
+            move parked5,
+            spaceman.config.Config.default(),
+            .Some(move state5),
+        )
+        assert (try cycle_workspace(mut multi, outputs5.clone())) is .Ok(_)
+        assert multi.workspaces.active_for(.Main) == .Some(two)
+        Backend.TestControl.set_focused(.Some(same_w1))
+        assert (try cycle_workspace(mut multi, outputs5.clone())) is .Ok(_)
+        assert multi.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(multi.parked, same_w1)
+        // Focusing the sibling parked window after the guard settles still follows.
+        Backend.TestControl.set_focused(.Some(same_w3))
+        assert (try cycle_workspace(mut multi, outputs5)) is .Ok(_)
+        assert multi.workspaces.active_for(.Main) == .Some(three)
+    }
+}
+
+test "focus: resumed guard clears on visible focus and never blocks unparked windows" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let outputs = test_single_output()
+        let w1 = test_window_for(test_app(1), 10)
+        let w2 = test_window_for(test_app(2), 20)
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.frontmost = .Some(w1.app)
+            s.observation = .Some(test_observation(w2, test_frame(100)))
+            s.frames.insert(w1, test_frame(50))
+            s.frames.insert(w2, test_frame(100))
+        }
+        let first = test_runtime()
+        test_bind(mut first, one, w1)
+        test_bind(mut first, two, w2)
+        assert (try switch_workspace(mut first, two, outputs.clone(), .Direct)) is .Ok(_)
+        Backend.TestControl.set_focused(.Some(w2))
+        Backend.TestControl.set_frontmost(.Some(w2.app))
+        let restarted = WorkspaceRuntime.new(
+            .Both,
+            park_table_recovery_frames(first.parked),
+            spaceman.config.Config.default(),
+            .Some(first.workspaces.state()),
+        )
+        assert (try cycle_workspace(mut restarted, outputs.clone())) is .Ok(_)
+        assert restarted.workspaces.active_for(.Main) == .Some(two)
+        assert restarted.focus.resumed_guard == .Done
+
+        Backend.TestControl.set_focused(.Some(w1))
+        Backend.TestControl.set_frontmost(.Some(w1.app))
+        assert (try cycle_workspace(mut restarted, outputs)) is .Ok(_)
+        assert restarted.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(restarted.parked, w1)
+
+        // Unparked window on hidden ws 1 (while ws 3 holds a parked window) is still followed.
+        let (state, parked, unparked_w1, _, outputs2) = FocusSuite.resumed_empty_workspace_for(3)
+        let _ = parked.remove(unparked_w1)
+        Backend.TestControl.seed_parked(parked.clone())
+        Backend.TestControl.set_frame(unparked_w1, test_frame(50))
+        Backend.TestControl.set_focused(.Some(unparked_w1))
+        Backend.TestControl.set_frontmost(.Some(unparked_w1.app))
+        let unparked_rt = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(move state),
+        )
+        assert (try cycle_workspace(mut unparked_rt, outputs2)) is .Ok(_)
+        assert unparked_rt.workspaces.active_for(.Main) == .Some(one)
+    }
+}
+
+test "focus: resumed guard treats own process as neutral and expires PendingWindow" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let own_app = test_app(999)
+
+        // Own process while .Pending keeps the guard armed without calling guard_departure.
+        let (state, parked, w1, _, outputs) = FocusSuite.resumed_empty_workspace_for(3)
+        fake_update_state { mut s => s.pid = 999 }
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(move state),
+        )
+        let visible = visible_workspaces(runtime, outputs)
+        assert runtime.focus.resumed_guard == .Pending
+        assert guard_resumed_parked_focus(
+            mut runtime,
+            .None,
+            .Some(own_app),
+            .Mismatch,
+            .None,
+            visible.view_of(),
+        )
+        assert runtime.focus.resumed_guard == .Pending
+        assert runtime.focus.phase is .Synced
+
+        // Arm PendingWindow for w1's app; own process stays neutral while waiting.
+        assert guard_resumed_parked_focus(
+            mut runtime,
+            .None,
+            .Some(w1.app),
+            .Mismatch,
+            .Some(one),
+            visible.view_of(),
+        )
+        let armed = runtime.focus.resumed_guard
+        assert armed is .PendingWindow
+        assert guard_resumed_parked_focus(
+            mut runtime,
+            .None,
+            .Some(own_app),
+            .Mismatch,
+            .None,
+            visible.view_of(),
+        )
+        assert runtime.focus.resumed_guard == armed
+
+        // Advancing past RESUMED_GUARD_PENDING_MS disarms PendingWindow instead of swallowing a
+        // later activation of w1.
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 60.0
+                mouse_down: 60.0
+                modifiers_changed: 60.0
+                command_held: false
+            })
+        }
+        Backend.TestControl.advance_ms(RESUMED_GUARD_PENDING_MS)
+        assert !guard_resumed_parked_focus(
+            mut runtime,
+            .Some(w1),
+            .Some(w1.app),
+            .Match,
+            .Some(one),
+            visible.view_of(),
+        )
+        assert runtime.focus.resumed_guard == .Done
+
+        // Fresh user input before the deadline also disarms PendingWindow.
+        let (state2, parked2, w1_b, _, outputs2) = FocusSuite.resumed_empty_workspace_for(3)
+        let runtime2 = WorkspaceRuntime.new(
+            .Both,
+            move parked2,
+            spaceman.config.Config.default(),
+            .Some(move state2),
+        )
+        let visible2 = visible_workspaces(runtime2, outputs2)
+        assert guard_resumed_parked_focus(
+            mut runtime2,
+            .None,
+            .Some(w1_b.app),
+            .Mismatch,
+            .Some(one),
+            visible2.view_of(),
+        )
+        Backend.TestControl.advance_ms(500)
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 10.0
+                mouse_down: 0.1
+                modifiers_changed: 10.0
+                command_held: false
+            })
+        }
+        assert !guard_resumed_parked_focus(
+            mut runtime2,
+            .Some(w1_b),
+            .Some(w1_b.app),
+            .Match,
+            .Some(one),
+            visible2.view_of(),
+        )
+        assert runtime2.focus.resumed_guard == .Done
+    }
+}
+
+test "focus: settle_empty_desktop_click ignores clicks when own process is frontmost" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let six = test_ws(6)
+        let runtime = test_runtime()
+        record_focused_workspace(mut runtime, one)
+        let visible = visible_workspaces(runtime, outputs)
+
+        fake_update_state { mut s =>
+            s.pid = 999
+            s.frontmost = .Some(test_app(999))
+            s.focused = .None
+            s.mouse_down = true
+            s.pointer = .Some((1500, 400))
+        }
+        settle_empty_desktop_click(mut runtime, visible.view_of(), outputs)
+        assert runtime.focus.history.current == .Some(one)
+
+        Backend.TestControl.set_frontmost(.Some(test_app(2)))
+        settle_empty_desktop_click(mut runtime, visible.view_of(), outputs)
+        assert runtime.focus.history.current == .Some(six)
+    }
+}
+
+test "focus: mark_modal_rescue_pending keeps live InFlight request without departure" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = test_window(10)
+        let w2 = test_window(20)
+        let tracker = focus_tracker_with_fullscreen_restore(std.BTreeSet.new(), .Done)
+        focus_tracker_request(mut tracker, now, w2, [.Some(w1)])
+        focus_tracker_mark_modal_rescue_pending(mut tracker)
+        match tracker.phase {
+            .InFlight { request, departure: .Some(guard) } => {
+                assert request.target == w2
+                assert guard.modal_rescue_pending
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "focus: cycle_workspace expires resumed PendingWindow without snapping back while idle" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+
+        let (state, parked, w1, _, outputs) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(w1.app))
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 60.0
+                mouse_down: 60.0
+                modifiers_changed: 60.0
+                command_held: false
+            })
+        }
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(move state),
+        )
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert runtime.focus.resumed_guard is .PendingWindow
+
+        // Repeated app-only report past the deadline disarms PendingWindow while keeping the
+        // app-only departure guard so an idle empty workspace does not snap back to ws 1.
+        Backend.TestControl.advance_ms(RESUMED_GUARD_PENDING_MS)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.focus.resumed_guard == .Done
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(runtime.parked, w1)
+
+        // A later window-level report for w1 is now followed instead of swallowed.
+        Backend.TestControl.set_focused(.Some(w1))
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, w1)
+
+        // Fresh user input before the deadline also disarms PendingWindow through cycle_workspace.
+        let (state2, parked2, w1_b, _, outputs2) = FocusSuite.resumed_empty_workspace_for(3)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(w1_b.app))
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 60.0
+                mouse_down: 60.0
+                modifiers_changed: 60.0
+                command_held: false
+            })
+        }
+        let runtime2 = WorkspaceRuntime.new(
+            .Both,
+            move parked2,
+            spaceman.config.Config.default(),
+            .Some(move state2),
+        )
+        assert (try cycle_workspace(mut runtime2, outputs2.clone())) is .Ok(_)
+        assert runtime2.focus.resumed_guard is .PendingWindow
+        Backend.TestControl.advance_ms(500)
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 10.0
+                mouse_down: 0.1
+                modifiers_changed: 10.0
+                command_held: false
+            })
+        }
+        // Keep focused absent for one cycle to exercise pre-suppression expiry on fresh input.
+        assert (try cycle_workspace(mut runtime2, outputs2.clone())) is .Ok(_)
+        assert runtime2.focus.resumed_guard == .Done
+        assert runtime2.workspaces.active_for(.Main) == .Some(two)
+        Backend.TestControl.set_focused(.Some(w1_b))
+        assert (try cycle_workspace(mut runtime2, outputs2)) is .Ok(_)
+        assert runtime2.focus.resumed_guard == .Done
+        assert runtime2.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime2.parked, w1_b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-app quit focus handoff guard
+// ---------------------------------------------------------------------------
+
+priv fn FocusSuite.complete_app(
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.AppObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move observed
+    }
+}
+
+priv fn FocusSuite.observation(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn FocusSuite.running_set(
+    apps: [spaceman.AppInstanceId],
+) -> std.BTreeSet<spaceman.AppInstanceId> {
+    let set = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app in apps {
+        let _ = set.insert(app)
+    }
+    set
+}
+
+priv fn FocusSuite.assert_clean_log_containing(needle: str) needs { Backend.TestControl } {
+    let (saw_match, saw_forbidden) = fake_inspect_state { s =>
+        let matched = false
+        let forbidden = false
+        for line in s.logs {
+            if std.text.contains(line, needle) {
+                matched = true
+            }
+            let lower = std.text.ascii_lower_str(line)
+            if std.text.contains(lower, "panic")
+                || std.text.contains(lower, "error")
+                || std.text.contains(lower, "fatal")
+            {
+                forbidden = true
+            }
+        }
+        (matched, forbidden)
+    }
+    assert saw_match
+    assert !saw_forbidden
+}
+
+priv fn FocusSuite.assert_clean_exit_log() needs { Backend.TestControl } {
+    FocusSuite.assert_clean_log_containing("exited on workspace")
+}
+
+priv fn FocusSuite.setup_two_app_handoff(
+    a1: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    parked_b: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+    fake_update_state { mut s =>
+        s.frames.insert(a1, test_frame(50))
+        s.frames.insert(b1, parked_b)
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.running_apps = .Some(FocusSuite.running_set([a1.app, b1.app]))
+        s.observation = .Some(FocusSuite.observation([
+            FocusSuite.complete_app(a1.app, "com.example.A", .Some(a1), [(a1, test_frame(50))]),
+            FocusSuite.complete_app(b1.app, "com.example.B", .None, [(b1, parked_b)]),
+        ]))
+    }
+    let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+    test_bind(mut runtime, ws1, a1)
+    test_bind(mut runtime, ws2, b1)
+    assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+    runtime
+}
+
+priv fn FocusSuite.setup_secondary_handoff(
+    a1: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+    c1: spaceman.PhysicalWindowId,
+    parked_b: spaceman.Rect,
+    parked_c: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let ws2 = test_ws(2)
+    let ws3 = test_ws(3)
+    let ws5 = test_ws(5)
+    let ws7 = test_ws(7)
+    fake_update_state { mut s =>
+        s.frames.insert(a1, test_frame(1050))
+        s.frames.insert(b1, parked_b)
+        s.frames.insert(c1, parked_c)
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.running_apps = .Some(FocusSuite.running_set([a1.app, b1.app, c1.app]))
+        s.observation = .Some(FocusSuite.observation([
+            FocusSuite.complete_app(a1.app, "com.example.A", .Some(a1), [(a1, test_frame(1050))]),
+            FocusSuite.complete_app(b1.app, "com.example.B", .None, [(b1, parked_b)]),
+            FocusSuite.complete_app(c1.app, "com.example.C", .None, [(c1, parked_c)]),
+        ]))
+    }
+    let runtime = test_runtime_with_parked([(b1, test_frame(50)), (c1, test_frame(80))])
+    test_bind(mut runtime, ws7, a1)
+    test_bind(mut runtime, ws5, b1)
+    test_bind(mut runtime, ws2, c1)
+    FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws3 }, outputs.clone())
+    FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws7 }, outputs.clone())
+    assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+    runtime
+}
+
+priv fn FocusSuite.setup_guarded_move_handoff(
+    a1: spaceman.PhysicalWindowId,
+    c1: spaceman.PhysicalWindowId,
+    d1: spaceman.PhysicalWindowId,
+    parked_d: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+    let ws3 = test_ws(3)
+    let ws4 = test_ws(4)
+    fake_update_state { mut s =>
+        s.frames.insert(c1, test_frame(50))
+        s.frames.insert(a1, test_frame(50))
+        s.frames.insert(d1, parked_d)
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.running_apps = .Some(FocusSuite.running_set([a1.app, c1.app, d1.app]))
+        s.observation = .Some(FocusSuite.observation([
+            FocusSuite.complete_app(a1.app, "com.example.A", .Some(a1), [(a1, test_frame(50))]),
+            FocusSuite.complete_app(c1.app, "com.example.C", .None, [(c1, test_frame(50))]),
+            FocusSuite.complete_app(d1.app, "com.example.D", .None, [(d1, parked_d)]),
+        ]))
+    }
+    let runtime = test_runtime_with_parked([(d1, test_frame(80))])
+    test_bind(mut runtime, ws1, c1)
+    test_bind(mut runtime, ws2, a1)
+    test_bind(mut runtime, ws4, d1)
+    FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, outputs.clone())
+    let parked_c = FocusSuite.must_frame(c1)
+    let a1_frame = FocusSuite.must_frame(a1)
+    fake_update_state { mut s =>
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.observation = .Some(FocusSuite.observation([
+            FocusSuite.complete_app(a1.app, "com.example.A", .Some(a1), [(a1, a1_frame)]),
+            FocusSuite.complete_app(c1.app, "com.example.C", .None, [(c1, parked_c)]),
+            FocusSuite.complete_app(d1.app, "com.example.D", .None, [(d1, parked_d)]),
+        ]))
+    }
+    assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+    FocusSuite.act_ok(
+        mut runtime,
+        .MoveApp { bundle_id: "com.example.A", workspace: ws3 },
+        outputs.clone(),
+    )
+    assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    assert park_table_contains(runtime.parked, a1)
+    assert park_table_contains(runtime.parked, c1)
+    assert focus_tracker_guarded_window(runtime.focus) == .Some(a1)
+    runtime
+}
+
+test "focus: cross-app quit with visible sibling stays on workspace and focuses sibling" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let c1 = test_window_for(app_c, 30)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(c1, test_frame(500))
+            s.frames.insert(b1, parked_b)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_b, app_c]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, test_frame(50))]),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, test_frame(500))]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws1, c1)
+        test_bind(mut runtime, ws2, b1)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((a1, ws1))
+        assert focus_tracker_was_listed(runtime.focus, a1)
+
+        // App A quits; macOS hands frontmost activation to parked App B on ws 2.
+        let c1_frame = FocusSuite.must_frame(c1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_c]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.calls.clear()
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, c1_frame)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert park_table_contains(runtime.parked, b1)
+        assert FocusSuite.last_focus_call() == .Some(c1.window_id)
+        assert test_focused() == .Some(c1)
+        FocusSuite.assert_clean_exit_log()
+
+        // Settling on App C clears the guard, so a later explicit activation of App B follows.
+        let c1_after = FocusSuite.must_frame(c1)
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, c1_after)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, c1_after)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert !park_table_contains(runtime.parked, b1)
+    }
+}
+
+test "focus: cross-app quit on secondary display holds empty main across delayed and immediate handoff" {
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let ws7 = test_ws(7)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let c1 = test_window_for(app_c, 30)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let parked_c = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_secondary_handoff(a1, b1, c1, parked_b, parked_c, outputs)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws7)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((a1, ws7))
+        assert focus_tracker_was_listed(runtime.focus, a1)
+
+        // App A quits with focused = .None while macOS activates App B (parked on ws 5).
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_c]))
+            s.focused = .None
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws7)
+        assert park_table_contains(runtime.parked, b1)
+
+        // Delayed focused = .Some(b1) from the same handed-off App B is also held back.
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws7)
+        assert park_table_contains(runtime.parked, b1)
+
+        // Explicit activation of App C on ws 2 follows immediately.
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert !park_table_contains(runtime.parked, c1)
+    }
+
+    // Immediate focused = .Some(b1) is held, and App A' relaunching on ws 7 clears the guard.
+    provide { Backend.Memory } {
+        let ws3 = test_ws(3)
+        let ws5 = test_ws(5)
+        let ws7 = test_ws(7)
+        let app_a = test_app_launch(1, 1)
+        let app_a_new = test_app_launch(11, 2)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let a1_new = test_window_for(app_a_new, 11)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(1050))
+            s.frames.insert(b1, parked_b)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_b]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, test_frame(1050))]),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+        test_bind(mut runtime, ws7, a1)
+        test_bind(mut runtime, ws5, b1)
+        FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws3 }, outputs.clone())
+        FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws7 }, outputs.clone())
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws7)
+        assert park_table_contains(runtime.parked, b1)
+
+        // App A' relaunches on ws 7 and takes focus, clearing the guard.
+        fake_update_state { mut s =>
+            s.frames.insert(a1_new, test_frame(1050))
+            s.running_apps = .Some(FocusSuite.running_set([app_a_new, app_b]))
+            s.focused = .Some(a1_new)
+            s.frontmost = .Some(app_a_new)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_a_new,
+                    "com.example.A",
+                    .Some(a1_new),
+                    [(a1_new, test_frame(1050))],
+                ),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws7)
+        assert focus_tracker_guard(runtime.focus).is_none()
+
+        // Now clicking App B follows to ws 5.
+        let a1_new_frame = FocusSuite.must_frame(a1_new)
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_a_new,
+                    "com.example.A",
+                    .None,
+                    [(a1_new, a1_new_frame)],
+                ),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws5)
+    }
+
+    // While focused is still .None after App A quits into App B, activating App C follows right away.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let c1 = test_window_for(app_c, 30)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let parked_c = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_secondary_handoff(a1, b1, c1, parked_b, parked_c, outputs)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_c]))
+            s.focused = .None
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: cross-app activation still follows while previous app is running" {
+    // Normal Dock click of App B while App A stays open.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked_b, outputs)
+
+        let a1_frame = FocusSuite.must_frame(a1)
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, [(a1, a1_frame)]),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+
+    // Closing the only window of a still-running App A still follows App B.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked_b, outputs)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, []),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: unlisted transient window quitting still follows target app" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_b = test_app(2)
+        let app_popup = test_app(4)
+        let b1 = test_window_for(app_b, 20)
+        let popup = test_window_for(app_popup, 99)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(b1, parked_b)
+            s.server_frames.insert(popup, test_frame(60))
+            s.focused = .Some(popup)
+            s.frontmost = .Some(app_popup)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_popup]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_popup, "com.example.Launcher", .None, []),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+        test_bind(mut runtime, ws2, b1)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((popup, ws1))
+        assert !focus_tracker_was_listed(runtime.focus, popup)
+
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(popup)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: cross-app quit does not suppress on missing/empty snapshot or remaining owned window" {
+    // Missing (.None) and empty (.Some({})) window-server snapshots prove nothing closed.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked_b, outputs)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+        }
+        let visible = visible_workspaces(runtime, outputs)
+        let empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        let empty_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(empty)
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(b1),
+            .Some(app_b),
+            ws2,
+            visible.view_of(),
+            outputs,
+            empty_view,
+        )
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(b1),
+            .Some(app_b),
+            ws2,
+            visible.view_of(),
+            outputs,
+            .None,
+        )
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+
+    // #735: another owned window of App A still listed by WindowServer keeps it treated as alive.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let a2 = test_window_for(app_a, 11)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(a2, test_frame(500))
+            s.frames.insert(b1, parked_b)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_b]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_a,
+                    "com.example.A",
+                    .Some(a1),
+                    [(a1, test_frame(50)), (a2, test_frame(500))],
+                ),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws1, a2)
+        test_bind(mut runtime, ws2, b1)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+
+        let a2_frame = FocusSuite.must_frame(a2)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, [(a2, a2_frame)]),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: cross-app quit holding b1 still follows later focus on b2" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let b2 = test_window_for(app_b, 21)
+        let parked_b1 = test_main_parked_frame(test_frame(50))
+        let parked_b2 = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(b1, parked_b1)
+            s.frames.insert(b2, parked_b2)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_b]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, test_frame(50))]),
+                FocusSuite.complete_app(
+                    app_b,
+                    "com.example.B",
+                    .None,
+                    [(b1, parked_b1), (b2, parked_b2)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50)), (b2, test_frame(80))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws2, b1)
+        test_bind(mut runtime, ws2, b2)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_b,
+                    "com.example.B",
+                    .Some(b1),
+                    [(b1, parked_b1), (b2, parked_b2)],
+                ),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert park_table_contains(runtime.parked, b1)
+
+        // Focusing a different window b2 of App B is followed.
+        fake_update_state { mut s =>
+            s.focused = .Some(b2)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_b,
+                    "com.example.B",
+                    .Some(b2),
+                    [(b1, parked_b1), (b2, parked_b2)],
+                ),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: guarded moved-away app quitting holds empty workspace and follows third app" {
+    // Scenario A (immediate): move-app A 3 leaves ws 2 empty with A guarded; A quits into parked C.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws4 = test_ws(4)
+        let app_a = test_app(1)
+        let app_c = test_app(3)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a, 10)
+        let c1 = test_window_for(app_c, 30)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, c1, d1, parked_d, outputs)
+        let parked_c = FocusSuite.must_frame(c1)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_c, app_d]))
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, c1)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(c1)
+        FocusSuite.assert_clean_log_containing("exited; holding")
+
+        // Activating a third app D after holding C follows immediately.
+        fake_update_state { mut s =>
+            s.focused = .Some(d1)
+            s.frontmost = .Some(app_d)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .Some(d1), [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws4)
+        assert !park_table_contains(runtime.parked, d1)
+    }
+
+    // Scenario A (delayed): focused = .None then delayed .Some(c1) stays held; D still follows.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws4 = test_ws(4)
+        let app_a = test_app(1)
+        let app_c = test_app(3)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a, 10)
+        let c1 = test_window_for(app_c, 30)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, c1, d1, parked_d, outputs)
+        let parked_c = FocusSuite.must_frame(c1)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_c, app_d]))
+            s.focused = .None
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, c1)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, c1)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(d1)
+            s.frontmost = .Some(app_d)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .Some(d1), [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws4)
+    }
+}
+
+test "focus: chained cross-app quit holds second guarded exit and follows third app" {
+    // Scenario B: B quits on ws 2 -> holds parked A on ws 3; A quits -> holds parked C on ws 1.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let ws4 = test_ws(4)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let c1 = test_window_for(app_c, 30)
+        let d1 = test_window_for(app_d, 40)
+        let parked_a = test_main_parked_frame(test_frame(60))
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(c1, test_frame(50))
+            s.frames.insert(b1, test_frame(50))
+            s.frames.insert(a1, parked_a)
+            s.frames.insert(d1, parked_d)
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_b, app_c, app_d]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, [(a1, parked_a)]),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, test_frame(50))]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, test_frame(50))]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(a1, test_frame(60)), (d1, test_frame(80))])
+        test_bind(mut runtime, ws1, c1)
+        test_bind(mut runtime, ws2, b1)
+        test_bind(mut runtime, ws3, a1)
+        test_bind(mut runtime, ws4, d1)
+        FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, outputs.clone())
+        let parked_c = FocusSuite.must_frame(c1)
+        let b1_frame = FocusSuite.must_frame(b1)
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, [(a1, parked_a)]),
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, b1_frame)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((b1, ws2))
+        assert focus_tracker_was_listed(runtime.focus, b1)
+
+        // B quits; macOS activates parked A on ws 3.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(b1)
+            let _ = s.server_frames.remove(b1)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_c, app_d]))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, parked_a)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, a1)
+        assert focus_tracker_shown_focus(runtime.focus).is_none()
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(a1)
+
+        // A quits while guarded on ws 3; macOS activates parked C on ws 1.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_c, app_d]))
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, c1)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(c1)
+        FocusSuite.assert_clean_log_containing("exited; holding")
+
+        // Activating D on ws 4 follows immediately.
+        fake_update_state { mut s =>
+            s.focused = .Some(d1)
+            s.frontmost = .Some(app_d)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .Some(d1), [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws4)
+        assert !park_table_contains(runtime.parked, d1)
+    }
+}
+
+test "focus: guarded app still running follows activation immediately" {
+    // Scenario C: A is guarded on ws 3 and still alive; activating C on ws 1 follows at once.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let app_a = test_app(1)
+        let app_c = test_app(3)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a, 10)
+        let c1 = test_window_for(app_c, 30)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, c1, d1, parked_d, outputs)
+        let parked_a = FocusSuite.must_frame(a1)
+        let parked_c = FocusSuite.must_frame(c1)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .None, [(a1, parked_a)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert !park_table_contains(runtime.parked, c1)
+    }
+}
+
+test "focus: guarded app exiting focuses remaining live window on visible workspace" {
+    // Scenario D: A is moved from ws 2 to ws 3 while E remains on ws 2; A quits before E settles.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let app_a = test_app(1)
+        let app_c = test_app(3)
+        let app_e = test_app(5)
+        let a1 = test_window_for(app_a, 10)
+        let c1 = test_window_for(app_c, 30)
+        let e1 = test_window_for(app_e, 50)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(c1, test_frame(50))
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(e1, test_frame(500))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.running_apps = .Some(FocusSuite.running_set([app_a, app_c, app_e]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, test_frame(50))]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, test_frame(50))]),
+                FocusSuite.complete_app(app_e, "com.example.E", .None, [(e1, test_frame(500))]),
+            ]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, c1)
+        test_bind(mut runtime, ws2, a1)
+        test_bind(mut runtime, ws2, e1)
+        FocusSuite.act_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, outputs.clone())
+        let parked_c = FocusSuite.must_frame(c1)
+        let a1_frame = FocusSuite.must_frame(a1)
+        let e1_frame = FocusSuite.must_frame(e1)
+        fake_update_state { mut s =>
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a, "com.example.A", .Some(a1), [(a1, a1_frame)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_e, "com.example.E", .None, [(e1, e1_frame)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        FocusSuite.act_ok(
+            mut runtime,
+            .MoveApp { bundle_id: "com.example.A", workspace: ws3 },
+            outputs.clone(),
+        )
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, a1)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(a1)
+
+        let e1_after = FocusSuite.must_frame(e1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_c, app_e]))
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.calls.clear()
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_e, "com.example.E", .None, [(e1, e1_after)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, c1)
+        assert FocusSuite.last_focus_call() == .Some(e1.window_id)
+        assert test_focused() == .Some(e1)
+        FocusSuite.assert_clean_log_containing("exited; holding")
+    }
+}
+
+test "focus: guarded app exiting drops stale unlisted shown_focus of another exited app" {
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws4 = test_ws(4)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let c1 = test_window_for(app_c, 30)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, c1, d1, parked_d, outputs)
+        let parked_c = FocusSuite.must_frame(c1)
+
+        // Simulate a second, not-yet-listed shown_focus window whose app also exited before this
+        // cycle (for example an in-flight fallback or secondary-display window).
+        focus_tracker_note_shown_focus(mut runtime.focus, b1, ws2)
+        assert !focus_tracker_was_listed(runtime.focus, b1)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_c, app_d]))
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert focus_tracker_shown_focus(runtime.focus) is .None
+        assert !focus_tracker_was_listed(runtime.focus, b1)
+
+        // Activating a distinct live app on hidden workspace 4 must now follow immediately instead
+        // of being held a second time by the already-exited b1.
+        fake_update_state { mut s =>
+            s.focused = .Some(d1)
+            s.frontmost = .Some(app_d)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked_c)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .Some(d1), [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws4)
+    }
+}
+
+test "focus: guarded app relaunch onto hidden workspace follows after handoff or holds same cycle" {
+    // (a) Guarded A1 exits; cycle 1 holds handoff to parked B (replacing the guard with B);
+    // cycle 2 sees relaunched A2 (new PID, same bundle) on hidden ws 3 and follows immediately.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let app_a1 = test_app(1)
+        let app_a2 = test_app(11)
+        let app_b = test_app(2)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a1, 10)
+        let a2 = test_window_for(app_a2, 110)
+        let b1 = test_window_for(app_b, 20)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let parked_a2 = test_main_parked_frame(test_frame(60))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, b1, d1, parked_d, outputs)
+        let parked_b = FocusSuite.must_frame(b1)
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_d]))
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.C", .Some(b1), [(b1, parked_b)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(b1)
+
+        test_bind(mut runtime, ws3, a2)
+        Backend.TestControl.seed_parked_entry(a2, test_frame(60))
+        let _ = park_table_insert(mut runtime.parked, a2, test_frame(60), .None)
+        fake_update_state { mut s =>
+            s.frames.insert(a2, parked_a2)
+            s.running_apps = .Some(FocusSuite.running_set([app_a2, app_b, app_d]))
+            s.focused = .Some(a2)
+            s.frontmost = .Some(app_a2)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a2, "com.example.A", .Some(a2), [(a2, parked_a2)]),
+                FocusSuite.complete_app(app_b, "com.example.C", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert !park_table_contains(runtime.parked, a2)
+    }
+
+    // (b) Guarded A1 exits and A2 (new PID, same bundle) is already frontmost on hidden ws 3 in
+    // the very same cycle -> held (A1's exit has not yet been consumed); activating a third app
+    // D on hidden ws 4 then follows immediately.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let ws4 = test_ws(4)
+        let app_a1 = test_app(1)
+        let app_a2 = test_app(11)
+        let app_b = test_app(2)
+        let app_d = test_app(4)
+        let a1 = test_window_for(app_a1, 10)
+        let a2 = test_window_for(app_a2, 110)
+        let b1 = test_window_for(app_b, 20)
+        let d1 = test_window_for(app_d, 40)
+        let parked_d = test_main_parked_frame(test_frame(80))
+        let parked_a2 = test_main_parked_frame(test_frame(60))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_guarded_move_handoff(a1, b1, d1, parked_d, outputs)
+        let parked_b = FocusSuite.must_frame(b1)
+
+        test_bind(mut runtime, ws3, a2)
+        Backend.TestControl.seed_parked_entry(a2, test_frame(60))
+        let _ = park_table_insert(mut runtime.parked, a2, test_frame(60), .None)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.frames.insert(a2, parked_a2)
+            s.running_apps = .Some(FocusSuite.running_set([app_a2, app_b, app_d]))
+            s.focused = .Some(a2)
+            s.frontmost = .Some(app_a2)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a2, "com.example.A", .Some(a2), [(a2, parked_a2)]),
+                FocusSuite.complete_app(app_b, "com.example.C", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .None, [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert park_table_contains(runtime.parked, a2)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(a2)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(d1)
+            s.frontmost = .Some(app_d)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_a2, "com.example.A", .None, [(a2, parked_a2)]),
+                FocusSuite.complete_app(app_b, "com.example.C", .None, [(b1, parked_b)]),
+                FocusSuite.complete_app(app_d, "com.example.D", .Some(d1), [(d1, parked_d)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws4)
+        assert !park_table_contains(runtime.parked, d1)
+    }
+}
+
+priv fn FocusSuite.setup_ambiguous_handoff(
+    third: Option<(spaceman.WorkspaceId, spaceman.PhysicalWindowId, spaceman.Rect)>,
+    outputs: DisplayOutputs,
+) -> (WorkspaceRuntime, u64) needs { Backend, Backend.TestControl } {
+    let a1 = test_window_for(test_app(1), 10)
+    let app_b = test_app(2)
+    let b1 = test_window_for(app_b, 20)
+    let b2 = test_window_for(app_b, 21)
+    let parked_b1 = test_main_parked_frame(test_frame(50))
+    let b2_frame = test_frame(1050)
+    let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked_b1, outputs)
+    test_bind(mut runtime, spaceman.WorkspaceId.six(), b2)
+    let running: Vec<spaceman.AppInstanceId> = [app_b]
+    let apps: Vec<spaceman.AppObservation> = [
+        FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b1), (b2, b2_frame)]),
+    ]
+    if third is .Some((ws, c1, original)) {
+        test_bind(mut runtime, ws, c1)
+        Backend.TestControl.seed_parked_entry(c1, original)
+        let _ = park_table_insert(mut runtime.parked, c1, original, .None)
+        running.push(c1.app)
+        apps.push(FocusSuite.complete_app(
+            c1.app,
+            "com.example.C",
+            .None,
+            [(c1, test_main_parked_frame(original))],
+        ))
+    }
+    let obs = FocusSuite.observation(move apps)
+    let running_set = FocusSuite.running_set(running.view_of())
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(a1)
+        let _ = s.server_frames.remove(a1)
+        s.frames.insert(b2, b2_frame)
+        if third is .Some((_, c1, original)) {
+            s.frames.insert(c1, test_main_parked_frame(original))
+        }
+        s.running_apps = .Some(running_set.clone())
+        s.focused = .None
+        s.frontmost = .Some(app_b)
+        s.observation = .Some(obs.clone())
+    }
+    let calls_before = FocusSuite.focus_calls().len()
+    assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+    (move runtime, calls_before)
+}
+
+test "focus: cross-app quit holds ambiguous multi-workspace app and lagging focused window" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let app_b = test_app(2)
+    let b1 = test_window_for(app_b, 20)
+    let b2 = test_window_for(app_b, 21)
+    let parked_b1 = test_main_parked_frame(test_frame(50))
+    let b2_frame = test_frame(1050)
+
+    // (i)-(ii) Delayed B1 (hidden ws2) stays held; delayed B2 (visible ws6) clears without stealing focus.
+    for (delayed, expect_held) in [(b1, true), (b2, false)] {
+        provide { Backend.Memory } {
+            let outputs = test_outputs()
+            let (runtime, calls_before) = FocusSuite.setup_ambiguous_handoff(.None, outputs)
+            assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+            assert FocusSuite.focus_calls().len() == calls_before
+            FocusSuite.assert_clean_log_containing("holding ambiguous")
+            fake_update_state { mut s =>
+                s.focused = .Some(delayed)
+                s.observation = .Some(FocusSuite.observation([
+                    FocusSuite.complete_app(app_b, "com.example.B", .Some(delayed), [(b1, parked_b1), (b2, b2_frame)]),
+                ]))
+            }
+            assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+            assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+            if expect_held {
+                assert runtime.workspaces.workspace_of(b1) == .Some(test_ws(2))
+                assert park_table_contains(runtime.parked, b1)
+                assert focus_tracker_guarded_window(runtime.focus) == .Some(b1)
+            } else {
+                assert focus_tracker_guard(runtime.focus) is .None
+                assert FocusSuite.focus_calls().len() == calls_before
+            }
+        }
+    }
+
+    // (iii) Activating a third app C on hidden ws3 is followed immediately.
+    provide { Backend.Memory } {
+        let ws3 = test_ws(3)
+        let app_c = test_app(3)
+        let c1 = test_window_for(app_c, 30)
+        let parked_c1 = test_main_parked_frame(test_frame(70))
+        let outputs = test_outputs()
+        let (runtime, _) = FocusSuite.setup_ambiguous_handoff(.Some((ws3, c1, test_frame(70))), outputs)
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b1), (b2, b2_frame)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked_c1)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+    }
+
+    // (iv) Single-workspace B with lagging focused = .Some(a1) still guards without recording a1.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let parked_b1 = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked_b1, outputs)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b1)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert focus_tracker_guarded_window(runtime.focus) is .None
+
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b1)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(b1)
+    }
+}
+
+test "focus: chained ambiguous DepartureGuard exit keeps delayed hidden window guarded" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws3 = test_ws(3)
+        let ws4 = test_ws(4)
+        let ws5 = test_ws(5)
+        let app_a = test_app(1)
+        let app_b = test_app(2)
+        let app_c = test_app(3)
+        let a1 = test_window_for(app_a, 10)
+        let b1 = test_window_for(app_b, 20)
+        let b2 = test_window_for(app_b, 21)
+        let c1 = test_window_for(app_c, 30)
+        let c2 = test_window_for(app_c, 31)
+        let parked = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        let runtime = FocusSuite.setup_two_app_handoff(a1, b1, parked, outputs)
+        for (ws, win) in [(ws3, b2), (ws4, c1), (ws5, c2)] {
+            test_bind(mut runtime, ws, win)
+            Backend.TestControl.seed_parked_entry(win, test_frame(50))
+            let _ = park_table_insert(mut runtime.parked, win, test_frame(50), .None)
+        }
+        // A exits -> B (spanning ws2, ws3) frontmost with focused = .None.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.frames.insert(b2, parked)
+            s.frames.insert(c1, parked)
+            s.frames.insert(c2, parked)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_c]))
+            s.focused = .None
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked), (b2, parked)]),
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked), (c2, parked)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+
+        // B exits while guarded with window = .None -> C (spanning ws4, ws5) frontmost, focused = .None.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(b1)
+            let _ = s.frames.remove(b2)
+            let _ = s.server_frames.remove(b1)
+            let _ = s.server_frames.remove(b2)
+            s.running_apps = .Some(FocusSuite.running_set([app_c]))
+            s.focused = .None
+            s.frontmost = .Some(app_c)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .None, [(c1, parked), (c2, parked)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+
+        // Delayed report of C1 on hidden ws4 stays held.
+        fake_update_state { mut s =>
+            s.focused = .Some(c1)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_c, "com.example.C", .Some(c1), [(c1, parked), (c2, parked)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(c1)
+    }
+}
+
+test "focus: guard_reported_focus stays neutral when own process is frontmost" {
+    provide { Backend.Memory } {
+        let own_app = test_app(999)
+        let own_win = test_window_for(own_app, 999)
+        let (state, parked, w1, _, _) = FocusSuite.resumed_empty_workspace_for(3)
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(move state),
+        )
+        fake_update_state { mut s =>
+            s.pid = 999
+            s.focused = .Some(own_win)
+            s.frontmost = .Some(own_app)
+        }
+        assert runtime.focus.resumed_guard == .Pending
+        guard_reported_focus(mut runtime)
+        assert runtime.focus.resumed_guard == .Pending
+        assert runtime.focus.phase is .Synced
+
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .None
+        }
+        guard_reported_focus(mut runtime)
+        assert runtime.focus.resumed_guard == .Pending
+        assert runtime.focus.phase is .Synced
+
+        let departed = (test_window_for(test_app(7), 70), spaceman.WorkspaceId.one())
+        guard_departure(mut runtime, .Some(w1), .Some(w1.app))
+        focus_tracker_set_guard_departed(mut runtime.focus, departed)
+        focus_tracker_mark_modal_rescue_pending(mut runtime.focus)
+        let before = focus_tracker_guard(runtime.focus)
+        fake_update_state { mut s =>
+            s.focused = .Some(own_win)
+            s.frontmost = .Some(own_app)
+        }
+        guard_reported_focus(mut runtime)
+        assert focus_tracker_guard(runtime.focus) == before
+
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.frontmost = .None
+        }
+        guard_reported_focus(mut runtime)
+        assert focus_tracker_guard(runtime.focus) == before
+    }
+}
+
+test "focus: note_listed_focus ignores exited app unlisted popup across suppressed cycle" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_b = test_app(2)
+        let app_popup = test_app(4)
+        let own_app = test_app(999)
+        let b1 = test_window_for(app_b, 20)
+        let popup = test_window_for(app_popup, 99)
+        let own_win = test_window_for(own_app, 999)
+        let parked_b = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.pid = 999
+            s.frames.insert(b1, parked_b)
+            s.server_frames.insert(popup, test_frame(60))
+            s.focused = .Some(popup)
+            s.frontmost = .Some(app_popup)
+            s.running_apps = .Some(FocusSuite.running_set([app_b, app_popup]))
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_popup, "com.example.Launcher", .None, []),
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(b1, test_frame(50))])
+        test_bind(mut runtime, ws2, b1)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((popup, ws1))
+        assert !focus_tracker_was_listed(runtime.focus, popup)
+
+        // Popup app exits while own process suppresses the cycle; popup must stay unlisted.
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(popup)
+            s.running_apps = .Some(FocusSuite.running_set([app_b]))
+            s.focused = .Some(own_win)
+            s.frontmost = .Some(own_app)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .None, [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert !focus_tracker_was_listed(runtime.focus, popup)
+
+        // Activating parked B is followed, not held.
+        fake_update_state { mut s =>
+            s.focused = .Some(b1)
+            s.frontmost = .Some(app_b)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(app_b, "com.example.B", .Some(b1), [(b1, parked_b)]),
+            ]))
+        }
+        assert (try cycle_workspace(mut runtime, outputs)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+    }
+}
+
+test "focus: same-app sibling guard treats empty window-server snapshot as inconclusive" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_a = test_app(1)
+        let a1 = test_window_for(app_a, 10)
+        let a2 = test_window_for(app_a, 11)
+        let parked_a2 = test_main_parked_frame(test_frame(50))
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.frames.insert(a1, test_frame(50))
+            s.frames.insert(a2, parked_a2)
+            s.focused = .Some(a1)
+            s.frontmost = .Some(app_a)
+            s.observation = .Some(FocusSuite.observation([
+                FocusSuite.complete_app(
+                    app_a,
+                    "com.example.A",
+                    .Some(a1),
+                    [(a1, test_frame(50)), (a2, parked_a2)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(a2, test_frame(50))])
+        test_bind(mut runtime, ws1, a1)
+        test_bind(mut runtime, ws2, a2)
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+
+        let visible = visible_workspaces(runtime, outputs)
+        let empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        let empty_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(empty)
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(a2),
+            .Some(app_a),
+            ws2,
+            visible.view_of(),
+            outputs,
+            empty_view,
+        )
+    }
+}

@@ -1,0 +1,534 @@
+/// Hidden `--internal-update-{check,stage}` subprocess entry points and `Process.SameGroup`.
+/// Runs without calling `Host.app_init()` and without touching `control.lock` or `agent.log`.
+namespace spaceman_agent
+
+/// Wraps `std.sys.SystemProcess` and clears `timeout_ns` on `run_status` so child tools
+/// (`curl`, `ditto`, `codesign`, `plutil`) stay in the helper's process group and terminate
+/// together when the parent calls `IoChild.abort()`.
+pub layer Process.SameGroup: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let adjusted = std.sys.Command {
+            program: cmd.program.clone()
+            args: cmd.args.clone()
+            cwd: cmd.cwd.clone()
+            env: cmd.env.clone()
+            stdout: cmd.stdout.clone()
+            stderr: cmd.stderr.clone()
+            timeout_ns: 0u64
+            raw_win_args: cmd.raw_win_args.clone()
+        }
+        std.sys.Process.run_status(adjusted)?
+    }
+    ..
+}
+
+priv fn emit_updater_event(event: Updater.Event) -> bool needs { std.sys.Stdio } {
+    let line = "${event.encode()}\n"
+    match try std.sys.Stdio.write_out_or_broken_pipe(line) {
+        .Ok(written) => written
+        .Err(error) => {
+            std.sys.Stdio.eprintln(
+                "updater stdout write failed: ${spaceman.store.format_os_error(error)}",
+            )
+            false
+        }
+    }
+}
+
+
+priv fn discard_staged_bundle(
+    move stage: release.StagedBundle,
+) -> Option<str> needs { std.sys.Fs } {
+    match try release.discard(move stage) {
+        .Ok(()) => .None
+        .Err(fault) => .Some(fault.message())
+    }
+}
+
+priv fn discard_staged_logged(
+    move stage: release.StagedBundle,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if discard_staged_bundle(move stage) is .Some(discard_msg) {
+        std.sys.Stdio.eprintln("updater discard failed: $discard_msg")
+    }
+}
+
+priv fn finish_stage_cleanup(
+    move stage: release.StagedBundle,
+    updates_dir: str,
+    stage_dir: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if discard_staged_bundle(move stage) is .Some(discard_msg) {
+        std.sys.Stdio.eprintln("updater discard failed (retaining recovery marker): $discard_msg")
+        return
+    }
+    if remove_retained_recovery(updates_dir, stage_dir) is .Err(remove_msg) {
+        std.sys.Stdio.eprintln("updater retained-recovery cleanup failed: $remove_msg")
+    }
+}
+
+priv fn validate_common_update_paths(
+    bundle_path: str,
+    exe_path: str,
+    updates_dir: str,
+) -> std.Result<(), str> {
+    if !is_safe_abs_path(bundle_path)
+        || !is_safe_abs_path(exe_path)
+        || !is_safe_abs_path(updates_dir)
+    {
+        return .Err("updater paths must be absolute and NUL-free")
+    }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+priv enum PlistRead {
+    Value { text: str }
+    MissingOrWrongType
+    Transient { message: str }
+}
+
+priv enum PlistCheck {
+    Ok
+    Rejected { message: str }
+    Transient { message: str }
+}
+
+/// Reads one string key from `plist_path` via `/usr/bin/plutil`, distinguishing a confirmed
+/// missing or non-string key from transient spawn, timeout, signal, or I/O failures.
+priv fn read_plist_string(plist_path: str, key: str) -> PlistRead needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/plutil")
+    command.args = [
+        "-extract",
+        key.clone(),
+        "raw",
+        "-expect",
+        "string",
+        "-n",
+        "-o",
+        "-",
+        "--",
+        plist_path.clone(),
+    ]
+    command.env = .Some(updater_stripped_env())
+    command.timeout_ns = 0u64
+    let output = match try std.sys.Process.run_status(command) {
+        .Ok(done) => done
+        .Err(error) => return .Transient {
+            message: "could not run plutil for $key: ${spaceman.store.format_os_error(error)}"
+        }
+    }
+    if output.timed_out {
+        return .Transient { message: "plutil timed out reading $key" }
+    }
+    match output.status {
+        .Code { code: 0 } => .Value { text: output.stdout }
+        .Code { code: 1 } => {
+            if output.stderr.contains("No value at that key path")
+                || output.stderr.contains("expected to be string")
+            {
+                .MissingOrWrongType
+            } else {
+                .Transient { message: "plutil failed reading $key" }
+            }
+        }
+        _ => .Transient { message: "plutil failed reading $key" }
+    }
+}
+
+/// Checks `LSMinimumSystemVersion` in the already-`codesign`-verified staged `Info.plist`.
+priv fn verify_minimum_os_version(
+    plist_path: str,
+    host: spaceman.macos.OsVersion,
+) -> PlistCheck needs { std.sys.Process } {
+    let raw = match read_plist_string(plist_path, "LSMinimumSystemVersion") {
+        .Value { text } => text
+        .MissingOrWrongType => return .Rejected { message: "Invalid LSMinimumSystemVersion in update" }
+        .Transient { message } => return .Transient { message }
+    }
+    let .Some(minimum) = parse_os_version(raw) else {
+        return .Rejected { message: "Invalid LSMinimumSystemVersion in update" }
+    }
+    if minimum > host {
+        return .Rejected { message: "Requires macOS $raw or later" }
+    }
+    .Ok
+}
+
+/// Checks `SpacemanReleaseChannel` in the already-`codesign`-verified staged `Info.plist`.
+priv fn verify_release_channel(
+    plist_path: str,
+    expected: str,
+) -> PlistCheck needs { std.sys.Process } {
+    let raw = match read_plist_string(plist_path, UPDATER_RELEASE_CHANNEL_KEY) {
+        .Value { text } => text
+        .MissingOrWrongType => return .Rejected {
+            message: "staged update is missing SpacemanReleaseChannel"
+        }
+        .Transient { message } => return .Transient { message }
+    }
+    if raw.is_empty() {
+        return .Rejected { message: "staged update is missing SpacemanReleaseChannel" }
+    }
+    if raw != expected {
+        return .Rejected { message: "staged update channel does not match $expected" }
+    }
+    .Ok
+}
+
+priv fn read_stage_command() -> str needs { std.sys.Stdio } {
+    let buffer = std.bytes.Bytes.with_capacity(UPDATER_MAX_COMMAND_BYTES)
+    while buffer.len() < UPDATER_MAX_COMMAND_BYTES {
+        let remaining = UPDATER_MAX_COMMAND_BYTES - buffer.len()
+        let before = buffer.len()
+        match try std.sys.Stdio.read_in_max(mut buffer, remaining) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                let saw_newline = for i in before..buffer.len() {
+                    if buffer.byte(i) == '\n' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if saw_newline {
+                    break
+                }
+            }
+            .Err(_) => return ""
+        }
+    }
+    let text = match try buffer.to_str() {
+        .Ok(decoded) => decoded
+        .Err(_) => return ""
+    }
+    let end = text.find("\n") ?? text.len()
+    let first_line = text[0u64..end].clone()
+    std.text.trim(first_line)
+}
+
+priv fn build_release_install(
+    config: release.Config,
+    updates_dir: str,
+    exe_path: str,
+) -> std.Result<release.Install, str> needs { std.sys.Fs, std.sys.Random } {
+    let bucket = match load_or_create_bucket(updates_dir) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let receipt_sha = read_running_receipt_sha(updates_dir, exe_path)
+    .Ok(release.Install {
+        version: config.version.clone()
+        target: config.target.clone()
+        distribution: UPDATER_DISTRIBUTION
+        rollout_bucket: bucket
+        sha256: receipt_sha
+        channel: .Some(config.channel.clone())
+    })
+}
+
+/// Independently resolves the running binary's own paths and updater eligibility (read-only).
+priv fn resolve_internal_updater_init() -> std.Result<Updater.Init, str> needs {
+    spaceman.macos.Host,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let bundle_id = match try spaceman.macos.Host.bundle_id() {
+        .Ok(id) => id
+        .Err(_) => ""
+    }
+    let paths = match try AgentPaths.resolve(bundle_id) {
+        .Ok(resolved) => resolved
+        .Err(error) => return .Err(error.to_str())
+    }
+    .Ok(probe_updater(paths, monotonic_now()))
+}
+
+/// Production entry point for `--internal-update-check`, bound to the running binary's own probe.
+priv fn run_internal_update_check(
+    options: Updater.CheckOptions,
+) -> u8 needs {
+    spaceman.macos.Host,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let init = match resolve_internal_updater_init() {
+        .Ok(probed) => probed
+        .Err(message) => {
+            let _ = emit_updater_event(.Error { message })
+            return 1u8
+        }
+    }
+    let .Enabled { method, channel } = init.eligibility else {
+        let _ = emit_updater_event(.Error { message: "updates are disabled for this build" })
+        return 1u8
+    }
+    let config = updater_config(channel, init.version)
+    let args = Updater.CheckArgs {
+        method
+        bundle_path: init.bundle_path
+        exe_path: init.exe_path
+        updates_dir: init.updates_dir
+        cleanup: options.cleanup
+        keep_name: options.keep_name.clone()
+    }
+    run_internal_update_check_with(args, config)
+}
+
+/// Internal check implementation parameterized by `release.Config` for `updater_tests.blood`.
+priv fn run_internal_update_check_with(
+    args: Updater.CheckArgs,
+    config: release.Config,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    if validate_common_update_paths(args.bundle_path, args.exe_path, args.updates_dir) is .Err(msg) {
+        let _ = emit_updater_event(.Error { message: msg })
+        return 0u8
+    }
+    if ensure_updates_dir(args.updates_dir) is .Err(msg) {
+        let _ = emit_updater_event(.Error { message: msg })
+        return 0u8
+    }
+    if args.cleanup is .Run {
+        if args.method is .Direct {
+            cleanup_stale_staging(args.bundle_path, args.updates_dir, args.keep_name)
+        }
+        cleanup_stale_fetches(args.updates_dir)
+    }
+    let install = match build_release_install(config, args.updates_dir, args.exe_path) {
+        .Ok(built) => built
+        .Err(msg) => {
+            let _ = emit_updater_event(.Error { message: msg })
+            return 0u8
+        }
+    }
+    let decision = match try release.fetch_decision(config, install, args.updates_dir) {
+        .Ok(found) => found
+        .Err(fault) => {
+            let _ = emit_updater_event(.Error { message: fault.message() })
+            return 0u8
+        }
+    }
+    let event: Updater.Event = match move decision {
+        .None | .Notify => .UpToDate
+        .Reject { reason } => .Error {
+            message: "the update manifest was rejected: $reason"
+        }
+        .Install { reason, download } => {
+            if reason is .Switch {
+                .Error { message: "unexpected channel switch for pinned release channel" }
+            } else {
+                let version = download.version()
+                let sha256 = download.target().sha256
+                match try download.url(config) {
+                    .Ok(url) => .Available { version, sha256, url }
+                    .Err(fault) => .Error { message: fault.message() }
+                }
+            }
+        }
+    }
+    let _ = emit_updater_event(event)
+    0u8
+}
+
+/// Production entry point for `--internal-update-stage`, bound to the running binary's own probe.
+priv fn run_internal_update_stage() -> u8 needs {
+    spaceman.macos.Host,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Stdio,
+    release.Darwin,
+} {
+    let init = match resolve_internal_updater_init() {
+        .Ok(probed) => probed
+        .Err(message) => {
+            let _ = emit_updater_event(.Error { message })
+            return 1u8
+        }
+    }
+    let .Enabled { method: .Direct, channel } = init.eligibility else {
+        let _ = emit_updater_event(.Error {
+            message: "in-place updates are disabled for this build"
+        })
+        return 1u8
+    }
+    let config = updater_config(channel, init.version)
+    let args = Updater.StageArgs {
+        bundle_path: init.bundle_path
+        exe_path: init.exe_path
+        updates_dir: init.updates_dir
+        host_os_version: format_os_version(init.host_os)
+    }
+    run_internal_update_stage_with(args, config)
+}
+
+/// Internal stage-and-apply implementation parameterized by `release.Config` for
+/// `updater_tests.blood`.
+priv fn run_internal_update_stage_with(
+    args: Updater.StageArgs,
+    config: release.Config,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, release.Darwin } {
+    if validate_common_update_paths(args.bundle_path, args.exe_path, args.updates_dir) is .Err(msg) {
+        let _ = emit_updater_event(.Error { message: msg })
+        return 1u8
+    }
+    let .Some(host_os) = parse_os_version(args.host_os_version) else {
+        let _ = emit_updater_event(.Error { message: "invalid host macOS version" })
+        return 1u8
+    }
+    if ensure_updates_dir(args.updates_dir) is .Err(msg) {
+        let _ = emit_updater_event(.Error { message: msg })
+        return 1u8
+    }
+    let install = match build_release_install(config, args.updates_dir, args.exe_path) {
+        .Ok(built) => built
+        .Err(msg) => {
+            let _ = emit_updater_event(.Error { message: msg })
+            return 1u8
+        }
+    }
+    let decision = match try release.fetch_decision(config, install, args.updates_dir) {
+        .Ok(found) => found
+        .Err(fault) => {
+            let _ = emit_updater_event(.Error { message: fault.message() })
+            return 1u8
+        }
+    }
+    let download = match move decision {
+        .None | .Notify => {
+            let _ = emit_updater_event(.UpToDate)
+            return 0u8
+        }
+        .Reject { reason } => {
+            let _ = emit_updater_event(.Error {
+                message: "the update manifest was rejected: $reason"
+            })
+            return 1u8
+        }
+        .Install { reason, download } => {
+            if reason is .Switch {
+                let _ = emit_updater_event(.Error {
+                    message: "unexpected channel switch for pinned release channel"
+                })
+                return 1u8
+            }
+            download
+        }
+    }
+    if read_retained_recovery(args.updates_dir) is .Err(msg) {
+        let _ = emit_updater_event(.Error {
+            message: "could not read recovery marker before download: $msg"
+        })
+        return 1u8
+    }
+    let staged_result = try release.download_and_stage(
+        config,
+        download,
+        args.bundle_path,
+        args.updates_dir,
+    )
+    let stage = match move staged_result {
+        .Ok(ready) => ready
+        .Err(fault) => {
+            // `vendor/release` maps `ditto`/`plutil`/`codesign` spawn or exit failures onto
+            // caller faults (e.g. `.Archive` on a full disk), so keep them retryable via `.Error`.
+            let _ = emit_updater_event(.Error { message: fault.message() })
+            return 1u8
+        }
+    }
+    let stage_dir = stage.stage_dir()
+    let version = stage.version()
+    let sha256 = stage.sha256()
+    let plist_path = "$stage_dir/$UPDATER_BUNDLE_NAME/Contents/Info.plist"
+    let plist_check: PlistCheck = match verify_minimum_os_version(plist_path, host_os) {
+        .Ok => verify_release_channel(plist_path, config.channel)
+        .Rejected { message } => .Rejected { message }
+        .Transient { message } => .Transient { message }
+    }
+    match move plist_check {
+        .Ok => {}
+        .Rejected { message } => {
+            discard_staged_logged(move stage)
+            let _ = emit_updater_event(.Rejected { sha256, message })
+            return 1u8
+        }
+        .Transient { message } => {
+            discard_staged_logged(move stage)
+            let _ = emit_updater_event(.Error { message })
+            return 1u8
+        }
+    }
+    let staged_exe = "$stage_dir/$UPDATER_BUNDLE_NAME/Contents/MacOS/spaceman-agent"
+    let exe_sha256 = match sha256_file_bounded(staged_exe, UPDATER_MAX_EXE_BYTES) {
+        .Ok(digest) => digest
+        .Err(msg) => {
+            discard_staged_logged(move stage)
+            let _ = emit_updater_event(.Error {
+                message: "could not hash staged executable: $msg"
+            })
+            return 1u8
+        }
+    }
+    let announced = emit_updater_event(.Staged {
+        version: version.clone()
+        sha256
+        exe_sha256
+        stage_dir: stage_dir.clone()
+    })
+    if !announced {
+        let _ = discard_staged_bundle(move stage)
+        return 1u8
+    }
+    let command = read_stage_command()
+    if command != "APPLY" {
+        discard_staged_logged(move stage)
+        return 0u8
+    }
+    if record_retained_recovery(args.updates_dir, stage_dir) is .Err(msg) {
+        discard_staged_logged(move stage)
+        let _ = emit_updater_event(.Error {
+            message: "could not record recovery marker before swap: $msg"
+        })
+        return 1u8
+    }
+    match try release.apply(mut stage) {
+        .Ok(.Applied) => {
+            finish_stage_cleanup(move stage, args.updates_dir, stage_dir)
+            let _ = emit_updater_event(.Applied { version })
+            0u8
+        }
+        .Ok(.RolledBack { cause }) => {
+            finish_stage_cleanup(move stage, args.updates_dir, stage_dir)
+            let _ = emit_updater_event(.Error { message: cause.message() })
+            1u8
+        }
+        .Ok(.Deferred) => {
+            finish_stage_cleanup(move stage, args.updates_dir, stage_dir)
+            let _ = emit_updater_event(.Error { message: "update was deferred" })
+            1u8
+        }
+        .Err(fault) => {
+            if fault is .Rollback {
+                // `stage_dir` is already durably recorded; `release.discard` refuses to delete a
+                // `.Recovery` stage and consumes the linear handle.
+                let _ = discard_staged_bundle(move stage)
+                let _ = emit_updater_event(.Rollback { stage_dir })
+                1u8
+            } else {
+                finish_stage_cleanup(move stage, args.updates_dir, stage_dir)
+                let _ = emit_updater_event(.Error { message: fault.message() })
+                1u8
+            }
+        }
+    }
+}

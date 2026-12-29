@@ -1,0 +1,195 @@
+/// Shared tile-recall records and bounds used by both `WindowMemory` and `LayoutTree`.
+namespace spaceman
+
+/// Applications remembered at once; the least recently changed is evicted.
+pub const MEMORY_MAX_APPS: u64 = 128
+/// Windows remembered per application.
+pub const MEMORY_MAX_WINDOWS_PER_APP: u64 = 32
+/// Maximum UTF-8 byte length stored for an application bundle identifier.
+pub const MEMORY_MAX_BUNDLE_ID_LEN: u64 = 255
+/// Maximum length (in Unicode scalar values) stored for a window's `AXDocument`.
+pub const MEMORY_MAX_DOCUMENT_LEN: u64 = 1024
+/// Maximum length (in Unicode scalar values) stored for a window's title.
+pub const MEMORY_MAX_TITLE_LEN: u64 = 512
+/// Tolerance in points when matching a window's restored frame to a remembered frame.
+pub const MEMORY_FRAME_MATCH_TOLERANCE: i32 = 8
+/// Maximum nested split depth stored in a `RememberedTile`.
+pub const MEMORY_MAX_SPLIT_DEPTH: u64 = 16
+/// Maximum sibling branches stored on one side of a `RememberedSplit`.
+pub const MEMORY_MAX_SPLIT_SIBLINGS: u64 = 32
+/// Maximum bundle identifiers stored in one `RememberedBranch`.
+pub const MEMORY_MAX_BRANCH_BUNDLES: u64 = 32
+/// Full split scale in basis points (`10_000` = 100.00%).
+pub const SHARE_BPS_TOTAL: u16 = 10_000
+
+/// Validation failure for `WindowMemory` or a `RememberedTile`.
+@derive(Eq)
+pub struct WindowMemory.Error {
+    pub message: str
+}
+
+pub fn WindowMemory.Error.to_str(error: WindowMemory.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for WindowMemory.Error {
+    fn show(error: WindowMemory.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// One sibling child branch in a `RememberedSplit`.
+@derive(Eq, Show)
+pub struct RememberedBranch {
+    pub share_bps: u16
+    pub bundles: Vec<str>
+}
+
+/// One ancestor split along the root-to-leaf path of a `RememberedTile`.
+@derive(Eq, Show)
+pub struct RememberedSplit {
+    pub axis: Axis
+    pub share_bps: u16
+    pub before: Vec<RememberedBranch> = []
+    pub after: Vec<RememberedBranch> = []
+    /// True when Dwindle chose the split axis automatically.
+    pub auto_axis: bool = false
+}
+
+/// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
+@derive(Eq, Show)
+pub struct RememberedTile {
+    pub splits: Vec<RememberedSplit>
+}
+
+priv fn validate_remembered_branch(branch: RememberedBranch, bundle_id: str) fails { WindowMemory.Error } {
+    if branch.share_bps < 1 || branch.share_bps >= SHARE_BPS_TOTAL {
+        fail WindowMemory.Error { message: "window memory for $bundle_id has an out-of-range sibling share" }
+    }
+    if branch.bundles.is_empty() || branch.bundles.len() > MEMORY_MAX_BRANCH_BUNDLES {
+        fail WindowMemory.Error { message: "window memory for $bundle_id has invalid sibling bundles" }
+    }
+    for item in branch.bundles {
+        if item.is_empty() || item.len() > MEMORY_MAX_BUNDLE_ID_LEN || item == "unknown" {
+            fail WindowMemory.Error { message: "window memory for $bundle_id has an invalid sibling bundle identifier" }
+        }
+    }
+}
+
+pub fn RememberedTile.validate(tile: RememberedTile, bundle_id: str) fails { WindowMemory.Error } {
+    if tile.splits.is_empty() || tile.splits.len() > MEMORY_MAX_SPLIT_DEPTH {
+        fail WindowMemory.Error { message: "window memory for $bundle_id has an invalid tile split depth" }
+    }
+    for split in tile.splits {
+        if split.share_bps < 1 || split.share_bps >= SHARE_BPS_TOTAL {
+            fail WindowMemory.Error { message: "window memory for $bundle_id has an out-of-range tile share" }
+        }
+        if (split.before.is_empty() && split.after.is_empty())
+            || split.before.len() > MEMORY_MAX_SPLIT_SIBLINGS
+            || split.after.len() > MEMORY_MAX_SPLIT_SIBLINGS
+        {
+            fail WindowMemory.Error { message: "window memory for $bundle_id has invalid tile siblings" }
+        }
+        for branch in split.before {
+            validate_remembered_branch(branch, bundle_id)?
+        }
+        for branch in split.after {
+            validate_remembered_branch(branch, bundle_id)?
+        }
+    }
+}
+
+pub fn RememberedBranch.write_json(branch: RememberedBranch, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("share_bps", branch.share_bps.to_u64())
+        w.field_array("bundles") { w =>
+            for bundle in branch.bundles {
+                w.str(bundle)
+            }
+        }
+    }
+}
+
+pub fn RememberedBranch.from_json_cursor(cursor: std.json.Cursor) -> RememberedBranch fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let share_bps = read_u16(read_field(cursor, "share_bps")?)?
+    let list = read_field(cursor, "bundles")?
+    expect_array(list)?
+    let iter = list
+    let bundles: Vec<str> = []
+    while step_elem(mut iter)? is .Some(item) {
+        bundles.push(read_str(item)?)
+    }
+    RememberedBranch { share_bps, bundles: move bundles }
+}
+
+priv fn decode_remembered_branches(cursor: std.json.Cursor, key: str) -> Vec<RememberedBranch> fails { JsonError } {
+    let .Some(list) = find_field(cursor, key)? else { return [] }
+    expect_array(list)?
+    let iter = list
+    let out: Vec<RememberedBranch> = []
+    while step_elem(mut iter)? is .Some(item) {
+        out.push(RememberedBranch.from_json_cursor(item)?)
+    }
+    out
+}
+
+pub fn RememberedSplit.write_json(split: RememberedSplit, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("axis")
+        split.axis.write_json(mut w)
+        w.field_u64("share_bps", split.share_bps.to_u64())
+        if !split.before.is_empty() {
+            w.field_array("before") { w =>
+                for branch in split.before {
+                    branch.write_json(mut w)
+                }
+            }
+        }
+        if !split.after.is_empty() {
+            w.field_array("after") { w =>
+                for branch in split.after {
+                    branch.write_json(mut w)
+                }
+            }
+        }
+        if split.auto_axis {
+            w.field_bool("auto_axis", true)
+        }
+    }
+}
+
+pub fn RememberedSplit.from_json_cursor(cursor: std.json.Cursor) -> RememberedSplit fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let axis = Axis.from_json_cursor(read_field(cursor, "axis")?)?
+    let share_bps = read_u16(read_field(cursor, "share_bps")?)?
+    let before = decode_remembered_branches(cursor, "before")?
+    let after = decode_remembered_branches(cursor, "after")?
+    let auto_axis = match find_field(cursor, "auto_axis")? {
+        .Some(field) => read_bool(field)?
+        .None => false
+    }
+    RememberedSplit { axis, share_bps, before: move before, after: move after, auto_axis }
+}
+
+pub fn RememberedTile.write_json(tile: RememberedTile, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_array("splits") { w =>
+            for split in tile.splits {
+                split.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn RememberedTile.from_json_cursor(cursor: std.json.Cursor) -> RememberedTile fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let list = read_field(cursor, "splits")?
+    expect_array(list)?
+    let iter = list
+    let splits: Vec<RememberedSplit> = []
+    while step_elem(mut iter)? is .Some(item) {
+        splits.push(RememberedSplit.from_json_cursor(item)?)
+    }
+    RememberedTile { splits: move splits }
+}

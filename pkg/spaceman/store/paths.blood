@@ -1,0 +1,616 @@
+/// Shared store error type, Application Support paths, wall-clock adapter, and first-run markers.
+namespace spaceman.store
+
+/// Category of a persistence error surfaced by `spaceman.store` operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    HomeUnavailable,
+    Invalid,
+    Read,
+    Write,
+    Lock,
+    Quarantine,
+}
+
+/// Persistence error surfaced by `spaceman.store` operations.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+pub fn Error.to_str(error: Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Formats `error` like Rust's `std::io::Error` `Display` without `error.path` (for example
+/// `"No such file or directory (os error 2)"`), so callers adding `"failed to read $path: ..."`
+/// never double the path.
+///
+/// `std.sys.IoError` in Blood `v0.0.26` omits the raw `errno` on named `IoKind` variants (while
+/// distinguishing `EACCES` as `.Denied` and `EPERM` as `.NotPermitted`), so named variants map back
+/// to their canonical target-specific `std.os.E*` code; `.Other { code }` preserves the exact code.
+pub fn format_os_error(error: std.sys.IoError) -> str {
+    let code: i32 = match error.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .NotEmpty => std.os.ENOTEMPTY
+        .Invalid => std.os.EINVAL
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return "unexpected end of file"
+    }
+    let message = (std.os.Errno { code }).message()
+    "$message (os error $code)"
+}
+
+/// Shipped bundle identifier allowed to use the live Application Support directory.
+pub const RELEASE_BUNDLE_ID: str = "anomaly.spaceman"
+
+/// Isolated bundle identifier used by local development builds.
+pub const DEV_BUNDLE_ID: str = "anomaly.spaceman.blood-dev"
+
+/// Live Application Support suffix relative to `HOME`.
+pub const LIVE_SUPPORT_SUFFIX: str = "Library/Application Support/Spaceman"
+
+/// Isolated Application Support suffix used by dev and unbundled builds.
+pub const DEV_SUPPORT_SUFFIX: str = "Library/Application Support/Spaceman-blood-dev"
+
+/// Marker file recording that the user skipped the first-run setup tour before arranging.
+pub const PAUSED_AFTER_SKIP_FILE: str = "paused-after-skip"
+
+/// Marker file recording that Spaceman turned native Command-Tab off and which watchdog guards it.
+pub const COMMAND_TAB_MARKER_FILE: str = "command-tab.json"
+
+/// State files whose presence marks an existing Spaceman install so first-run seeding stays quiet.
+pub const FIRST_RUN_MARKERS: [str; 8] = [
+    "onboarding-complete"
+    "onboarding-step"
+    "paused-after-skip"
+    "workspace-state.json"
+    "parked-windows.json"
+    "window-memory.json"
+    "journal.jsonl"
+    "journal.jsonl.1"
+]
+
+/// Default `config.toml` seeded on a brand-new install whose layout uses Option for punctuation.
+pub const FIRST_RUN_CTRL_ALT_CONFIG: str =
+    "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"
+
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+
+/// Returns `path`'s parent directory, or `"."` when `path` has no directory component.
+priv fn parent_dir_or_dot(path: str) -> str {
+    match try std.path.parent(path) {
+        .Ok(parent) if !parent.is_empty() => parent
+        .Ok(_) | .Err(_) => "."
+    }
+}
+
+/// Follows symbolic links when inspecting metadata (matching Rust's `std::fs::metadata`).
+priv fn stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Returns `true` only when `lstat` reports `NotFound` (dangling symlinks count as present).
+priv fn path_is_missing(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(error) => error.kind is .NotFound
+        .Ok(_) => false
+    }
+}
+
+/// Reads `path` as raw bytes, returning `.None` when the file does not exist.
+priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        error => {
+            if error.kind is .NotFound {
+                .None
+            } else {
+                fail error
+            }
+        }
+    }
+}
+
+/// Returns `true` when both `Stat` records expose a `FileId` and they match.
+priv fn same_file_id(left: std.sys.Stat, right: std.sys.Stat) -> bool {
+    left.file_id().is_some() && left.file_id() == right.file_id()
+}
+
+/// Returns `true` when `path` currently resolves to the same `FileId` as `expected`.
+priv fn path_matches_stat(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    match try stat_follow(path) {
+        .Ok(path_meta) => same_file_id(expected, path_meta)
+        .Err(_) => false
+    }
+}
+
+/// Sets POSIX permission bits on the file or directory at `path`.
+///
+/// `std.sys.Fs` in Blood `v0.0.26` exposes `fchmod` (`std.sys.set_file_mode`) without a path-based
+/// `chmod(2)` (tracked in `docs/blood-gaps.md`). When `.Read` fails with `.Denied` (for example an
+/// owner-write-only `0222` file), this falls back to `.WriteOnly` (never creating or truncating);
+/// files lacking both owner read and write bits (such as `0066`) and owner-unreadable directories
+/// still fail with `.Denied`.
+priv fn set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        error => .Err(error)
+    }
+    let fd = match move opened {
+        .Ok(fd) => fd
+        .Err(read_error) => {
+            if !(read_error.kind is .Denied) {
+                fail read_error
+            }
+            try {
+                std.sys.Fs.open(path, .WriteOnly)?
+            } catch {
+                _ => fail read_error
+            }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Best-effort permission update that ignores failures (for example on virtual filesystems).
+priv fn set_path_mode_quiet(path: str, mode: u32) needs { std.sys.Fs } {
+    if (try set_path_mode(path, mode)).is_err() {
+        return
+    }
+}
+
+/// Wall-clock milliseconds since the Unix epoch, clamping pre-epoch timestamps to `0`.
+pub fn unix_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        0u64
+    } else {
+        ns.to_u64() / NANOS_PER_MILLI
+    }
+}
+
+/// Reads an environment variable strictly as UTF-8, failing with `Error.Kind.Invalid` on malformed
+/// bytes so callers never silently fall back to `HOME` or shipped Application Support.
+priv fn read_env_strict(name: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    try {
+        std.sys.Env.var_strict(name)?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Invalid
+            message: "$name must be valid UTF-8"
+        }
+    }
+}
+
+/// Optional `SPACEMAN_MANAGED_DISPLAY` override read at startup, rejecting non-UTF-8 values.
+pub fn managed_display_env() -> Option<str> needs { std.sys.Env } fails { Error } {
+    read_env_strict("SPACEMAN_MANAGED_DISPLAY")?
+}
+
+/// Path to `config.toml`: `SPACEMAN_CONFIG` when set (including `""`), else Application Support.
+/// Fails with `Error.Kind.Invalid` if a consulted environment variable is not valid UTF-8.
+pub fn config_path() -> Option<str> needs { std.sys.Env } fails { Error } {
+    match read_env_strict("SPACEMAN_CONFIG")? {
+        .Some(path) => .Some(path)
+        .None => application_support_path("config.toml")?
+    }
+}
+
+/// Path to `file` inside `SPACEMAN_APPLICATION_SUPPORT` (including `""`) or
+/// `$HOME/Library/Application Support/Spaceman`. Fails with `Error.Kind.Invalid` if a consulted
+/// environment variable is not valid UTF-8, never falling back to `HOME`.
+pub fn application_support_path(file: str) -> Option<str> needs { std.sys.Env } fails { Error } {
+    let directory = match read_env_strict("SPACEMAN_APPLICATION_SUPPORT")? {
+        .Some(dir) => dir
+        .None => {
+            let .Some(home) = read_env_strict("HOME")? else { return .None }
+            std.path.join(home, LIVE_SUPPORT_SUFFIX)
+        }
+    }
+    .Some(std.path.join(directory, file))
+}
+
+/// Normalizes a path for directory-containment comparisons, stripping redundant separators,
+/// `.` / `..` segments, and trailing slashes (preserving `"/"`).
+priv fn normalize_guard_path(path: str) -> str {
+    let normalized = std.path.normalize(path)
+    let bytes = std.bytes.of_str(normalized)
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' {
+        end = end - 1
+    }
+    if end == bytes.len() {
+        return normalized
+    }
+    let trimmed = bytes.view_of()[0..end]
+    std.text.from_utf8_lossy(trimmed)
+}
+
+/// Resolves `path` against the working directory and expands symlinks (including dangling final
+/// links and the nearest existing ancestor when trailing components or `..` bases are missing).
+priv fn resolve_guard_path(path: str) -> str needs { std.sys.Fs } {
+    let raw = if path.is_empty() { "." } else { path.clone() }
+    let followed = match try resolve_write_target(raw) {
+        .Ok(target) => target
+        .Err(_) => raw
+    }
+    if (try std.sys.Fs.resolve(followed)) is .Ok(resolved) {
+        return normalize_guard_path(resolved)
+    }
+    let absolute = if std.path.is_abs(followed) {
+        followed
+    } else {
+        match try std.sys.Fs.resolve(".") {
+            .Ok(cwd) => std.path.join(cwd, followed)
+            .Err(_) => followed
+        }
+    }
+    let lexical = normalize_guard_path(absolute)
+    if (try std.sys.Fs.resolve(lexical)) is .Ok(resolved) {
+        return normalize_guard_path(resolved)
+    }
+    let tail: Vec<str> = []
+    let cursor = lexical.clone()
+    loop {
+        let .Ok(name) = try std.path.file_name(cursor) else {
+            break
+        }
+        let .Ok(parent) = try std.path.parent(cursor) else {
+            break
+        }
+        if parent == cursor || name.is_empty() {
+            break
+        }
+        tail.push(move name)
+        if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_parent) {
+            let rebuilt = resolved_parent
+            let idx = tail.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                rebuilt = std.path.join(rebuilt, tail[idx])
+            }
+            return normalize_guard_path(rebuilt)
+        }
+        cursor = parent
+    }
+    lexical
+}
+
+priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match try stat_follow(path) {
+        .Ok(meta) => meta.file_id()
+        .Err(_) => .None
+    }
+}
+
+/// Returns `true` when `candidate` resolves to `directory` or a path inside `directory`, comparing
+/// lowercased normalized paths (for case-insensitive APFS) and existing `FileId` ancestors (for
+/// symlinks, firmlinks, and filesystem-level folding).
+priv fn is_same_or_inside_dir(candidate: str, directory: str) -> bool needs { std.sys.Fs } {
+    let candidate_resolved = resolve_guard_path(candidate)
+    let directory_resolved = resolve_guard_path(directory)
+    let candidate_folded = std.text.lower(candidate_resolved)
+    let directory_folded = std.text.lower(directory_resolved)
+    if candidate_folded == directory_folded {
+        return true
+    }
+    let prefix = if directory_folded == "/" { "/" } else { "$directory_folded/" }
+    if std.text.starts_with(candidate_folded, prefix) {
+        return true
+    }
+    let directory_id = guard_file_id(directory_resolved)
+    if directory_id.is_none() {
+        return false
+    }
+    let cursor = candidate_resolved
+    loop {
+        if guard_file_id(cursor) == directory_id {
+            return true
+        }
+        let .Ok(parent) = try std.path.parent(cursor) else {
+            break
+        }
+        if parent == cursor || parent.is_empty() {
+            break
+        }
+        cursor = parent
+    }
+    false
+}
+
+/// Resolved, isolation-checked Application Support and `config.toml` paths for a non-release build.
+@derive(Eq, Show)
+pub struct DevPaths {
+    pub support_dir: str
+    pub support_overridden: bool
+    pub config: str
+    pub config_overridden: bool
+    pub home_dir: str
+}
+
+/// Reason `resolve_dev_paths` refused a non-release invocation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DevPaths.Error.Kind {
+    HomeUnavailable
+    IsolationRefused
+}
+
+/// Failure returned by `resolve_dev_paths`.
+@derive(Eq, Show)
+pub struct DevPaths.Error {
+    pub kind: DevPaths.Error.Kind
+    pub message: str
+}
+
+/// Resolves effective Application Support and `config.toml` paths for a non-release (dev or
+/// unbundled) caller. Fails closed when `HOME` is missing or empty (so the live Application
+/// Support directory cannot be verified) or when either effective destination, including defaults
+/// and symlinked default directories or files, resolves to or inside
+/// `$HOME/Library/Application Support/Spaceman`.
+pub fn resolve_dev_paths(
+    caller_label: str,
+    home: Option<str>,
+    support_override: Option<str>,
+    config_override: Option<str>,
+) -> DevPaths needs { std.sys.Fs } fails { DevPaths.Error } {
+    let support_overridden = support_override.is_some()
+    let config_overridden = config_override.is_some()
+    let home_dir = match home {
+        .Some(dir) if !dir.is_empty() => dir.clone()
+        _ => {
+            if support_overridden || config_overridden {
+                fail DevPaths.Error {
+                    kind: .IsolationRefused
+                    message: "refusing to run $caller_label without HOME because live Application Support cannot be verified"
+                }
+            }
+            fail DevPaths.Error {
+                kind: .HomeUnavailable
+                message: "HOME is unavailable"
+            }
+        }
+    }
+    let live = std.path.join(home_dir, LIVE_SUPPORT_SUFFIX)
+    let support_dir = match support_override {
+        .Some(override_dir) => override_dir.clone()
+        .None => std.path.join(home_dir, DEV_SUPPORT_SUFFIX)
+    }
+    if is_same_or_inside_dir(support_dir, live) {
+        fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label against live Application Support ($live)"
+        }
+    }
+    let config = match config_override {
+        .Some(path) => path.clone()
+        .None => std.path.join(support_dir, "config.toml")
+    }
+    if is_same_or_inside_dir(config, live) {
+        let what = if config_overridden { "SPACEMAN_CONFIG" } else { "config.toml" }
+        fail DevPaths.Error {
+            kind: .IsolationRefused
+            message: "refusing to run $caller_label with $what inside live Application Support ($live)"
+        }
+    }
+    DevPaths {
+        support_dir: move support_dir
+        support_overridden
+        config: move config
+        config_overridden
+        home_dir: move home_dir
+    }
+}
+
+/// When the config file last changed, or `.None` while it does not exist or cannot be resolved.
+pub fn config_modified() -> Option<std.time.Timestamp> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try config_path() else { return .None }
+    match try stat_follow(path) {
+        .Ok(meta) => .Some(meta.modified)
+        .Err(_) => .None
+    }
+}
+
+/// Whether the user skipped or dismissed the first-run setup tour before arranging.
+pub fn is_paused_after_skip() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try application_support_path(PAUSED_AFTER_SKIP_FILE) else {
+        return false
+    }
+    let .Ok(directory) = try std.path.parent(path) else { return false }
+    is_paused_after_skip_at(directory)
+}
+
+/// Whether `directory` contains the `paused-after-skip` marker as a regular file.
+pub fn is_paused_after_skip_at(directory: str) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    match try stat_follow(marker) {
+        .Ok(meta) => meta.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Records the `paused-after-skip` marker in Application Support, logging a warning on failure.
+pub fn record_paused_after_skip() needs { std.sys.Env, std.sys.Fs, std.Log } {
+    let path = match try application_support_path(PAUSED_AFTER_SKIP_FILE) {
+        .Ok(.Some(resolved)) => resolved
+        .Ok(.None) => return
+        .Err(error) => {
+            std.Log.warn("could not record $PAUSED_AFTER_SKIP_FILE: $error")
+            return
+        }
+    }
+    let .Ok(directory) = try std.path.parent(path) else { return }
+    if (try record_paused_after_skip_at(directory)) is .Err(error) {
+        std.Log.warn("could not record $PAUSED_AFTER_SKIP_FILE: $error")
+    }
+}
+
+/// Atomically writes the owner-only (`0600`) `paused-after-skip` marker inside `directory`.
+pub fn record_paused_after_skip_at(directory: str) needs { std.sys.Fs } fails { Error } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    try {
+        write_atomic_owner_only(marker, b"1\n")?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Removes the `paused-after-skip` marker from Application Support if present.
+pub fn clear_paused_after_skip() needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try application_support_path(PAUSED_AFTER_SKIP_FILE) else { return }
+    let .Ok(directory) = try std.path.parent(path) else { return }
+    clear_paused_after_skip_at(directory)
+}
+
+/// Idempotently removes the `paused-after-skip` marker inside `directory`.
+pub fn clear_paused_after_skip_at(directory: str) needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
+    if (try std.sys.Fs.remove(marker)).is_err() {
+        return
+    }
+}
+
+/// Path to `command-tab.json` inside Application Support. Fails with `Error.Kind.Invalid` if a
+/// consulted environment variable is not valid UTF-8.
+pub fn command_tab_marker_path() -> Option<str> needs { std.sys.Env } fails { Error } {
+    application_support_path(COMMAND_TAB_MARKER_FILE)?
+}
+
+priv fn decode_command_tab_pid(cursor: std.json.Cursor, key: str) -> Option<u32> {
+    let .Ok(field) = try cursor.field(key) else { return .None }
+    let .Ok(value) = try field.as_u64() else { return .None }
+    if value > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+priv fn has_unique_object_keys(cursor: std.json.Cursor) -> bool {
+    let seen = std.BTreeSet.new<str>()
+    let iter = cursor
+    loop {
+        let .Ok(next) = try iter.next_field() else { return false }
+        let .Some(field) = next else { return true }
+        let .Ok(name) = try field.key_str() else { return false }
+        if !seen.insert(move name) {
+            return false
+        }
+    }
+}
+
+/// Reads and parses a `command-tab.json` marker at `path`, returning `.None` when the file is
+/// missing, unreadable, malformed, has duplicate keys, or has missing, negative, or overflowing
+/// PID fields.
+pub fn read_command_tab_marker_at(
+    path: str,
+) -> Option<spaceman.CommandTabMarker> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let raw = bytes.view_of()
+    let scan = std.json.Cursor.new(raw)
+    let .Ok(.Some(_)) = try scan.next_doc() else { return .None }
+    let .Ok(.None) = try scan.next_doc() else { return .None }
+    let root = std.json.Cursor.new(raw)
+    let .Ok(kind) = try root.kind() else { return .None }
+    if !(kind is .Object) || !has_unique_object_keys(root) {
+        return .None
+    }
+    let .Some(agent_pid) = decode_command_tab_pid(root, "agent_pid") else { return .None }
+    let .Some(watchdog_pid) = decode_command_tab_pid(root, "watchdog_pid") else { return .None }
+    .Some(spaceman.CommandTabMarker { agent_pid, watchdog_pid })
+}
+
+/// Reads and parses `command-tab.json` from Application Support, returning `.None` when unavailable
+/// or malformed.
+pub fn read_command_tab_marker(
+) -> Option<spaceman.CommandTabMarker> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try command_tab_marker_path() else { return .None }
+    read_command_tab_marker_at(path)
+}
+
+/// Idempotently removes the `command-tab.json` marker at `path`.
+pub fn remove_command_tab_marker_at(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+/// Removes the `command-tab.json` marker from Application Support if present.
+pub fn remove_command_tab_marker() needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(.Some(path)) = try command_tab_marker_path() else { return }
+    remove_command_tab_marker_at(path)
+}
+
+priv fn is_brand_new_install(support_dir: str, config_file: str) -> bool needs { std.sys.Fs } {
+    if !path_is_missing(config_file) {
+        return false
+    }
+    for marker in FIRST_RUN_MARKERS {
+        if !path_is_missing(std.path.join(support_dir, marker)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_first_run_config(config_file: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(FIRST_RUN_CTRL_ALT_CONFIG)
+    try {
+        write_atomic_owner_only(config_file, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Seeds `config_file` with `modifier = "ctrl+alt"` (mode `0600`) when neither `config_file`
+/// (including dangling symlinks) nor any `FIRST_RUN_MARKERS` entry exists in `support_dir`, and
+/// `option_types_punctuation` returns `true`.
+pub fn seed_first_run_config_at(
+    support_dir: str,
+    config_file: str,
+    option_types_punctuation: () -> bool,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !is_brand_new_install(support_dir, config_file) || !option_types_punctuation() {
+        return false
+    }
+    write_first_run_config(config_file)?
+    true
+}
+
+/// Seeds the default Application Support `config.toml` on a brand-new install when the active
+/// keyboard layout uses Option for ASCII punctuation. Returns `false` if `SPACEMAN_CONFIG` is set.
+pub fn seed_first_run_config(
+    option_types_punctuation: () -> bool,
+) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var_bytes("SPACEMAN_CONFIG").is_some() {
+        return false
+    }
+    let .Some(config_file) = application_support_path("config.toml")? else {
+        return false
+    }
+    let .Ok(support_dir) = try std.path.parent(config_file) else {
+        return false
+    }
+    if !is_brand_new_install(support_dir, config_file) || !option_types_punctuation() {
+        return false
+    }
+    write_first_run_config(config_file)?
+    true
+}

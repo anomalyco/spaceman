@@ -1,0 +1,617 @@
+/// Native Settings window controller facade for `spaceman-agent`.
+///
+/// Zero startup cost: `journal.jsonl` is never read, `SettingsWindow.Snapshot` is never built, and
+/// `Host.apply_settings` is never called until `open_settings`, `open_target`, or `open_arrange`
+/// runs. While open, `Update` pushes are deduplicated against `last_sent` unless `.Force` is
+/// requested (for example after a refused or no-op edit so native optimistic controls snap back).
+///
+/// Privacy invariant: never reads `window-memory.json` and never places observed window titles or
+/// `AXDocument` values in Settings snapshots or `agent.log`. Only user-authored `config.toml`
+/// `[[rules]]` matchers are forwarded.
+namespace spaceman_agent
+
+priv const SETTINGS_DISPLAYS_REFRESH_MS: u64 = 1_000
+priv const SETTINGS_ACTIVITY_REFRESH_MS: u64 = 2_000
+priv const SETTINGS_ACTIVITY_WINDOW_MS: u64 = 86_400_000
+priv const SETTINGS_ACTIVITY_MAX_ROWS: u64 = 16
+priv const SETTINGS_SEGMENT_NAME_MAX: u64 = 16
+priv const SETTINGS_SELECTOR_MAIN: str = "main"
+priv const SETTINGS_SELECTOR_SECONDARY: str = "secondary"
+
+/// Whether `refresh_settings_activity` must reload both journal files even if stamps match.
+@derive(Copy, Eq, Show)
+priv enum ActivityReload {
+    IfChanged
+    Force
+}
+
+/// Whether `push_settings_update` bypasses `last_sent` deduplication.
+@derive(Copy, Eq, Show)
+priv enum SettingsPushMode {
+    IfChanged
+    Force
+}
+
+/// Stat-derived identity and freshness stamp for `config.toml` and journal files (48 bytes).
+@derive(Copy, Eq)
+priv struct SettingsFileStamp {
+    priv file_id: Option<std.sys.FileId>
+    priv modified: std.time.Timestamp
+    priv size: u64
+}
+
+priv fn settings_file_stamp(path: str) -> Option<SettingsFileStamp> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(meta) => .Some(SettingsFileStamp {
+            file_id: meta.file_id()
+            modified: meta.modified
+            size: meta.len
+        })
+        .Err(_) => .None
+    }
+}
+
+/// Parsed `config.toml` snapshot and rule inspection, cached per file stamp so unchanged ticks
+/// avoid re-parsing.
+priv struct SettingsConfigRead {
+    priv config: spaceman.config.Config
+    priv rules: Vec<spaceman.config.RuleEntry>
+    priv has_custom_shortcuts: bool
+    priv revision: u64
+    priv parse_error: Option<str>
+}
+
+/// Stamp-keyed cache entry for `config.toml` (`.None` stamp represents a missing file).
+priv struct SettingsConfigCache {
+    priv stamp: Option<SettingsFileStamp>
+    priv data: SettingsConfigRead
+}
+
+/// Hotkey-hold state pulled from `MainHostState` on each iteration of `pump_main_loop`.
+@derive(Copy, Eq)
+priv struct SettingsInputSync {
+    priv recording_active: bool
+    priv recording_dirty: bool
+}
+
+/// Discardable Settings controller state stored inside `MainHostState`.
+priv struct SettingsHostState {
+    priv open: bool
+    priv pane: spaceman.DeepLink.Pane
+    priv last_snapshot: Option<spaceman.runtime.UiAgentSnapshot>
+    priv ui_error: Option<str>
+    priv recorder_state: spaceman.macos.SettingsWindow.RecorderState
+    priv recorder_seq: u32
+    priv recorder_command: Option<str>
+    priv recorder_message: Option<str>
+    priv recording_active: bool
+    priv recording_dirty: bool
+    priv force_next_update: bool
+    priv config_cache: Option<SettingsConfigCache>
+    priv cached_outputs: Option<spaceman.runtime.DisplayOutputs>
+    priv displays_dirty: bool
+    priv last_displays_refresh: std.time.Instant
+    priv last_activity_refresh: std.time.Instant
+    priv activity_dirty: bool
+    priv activity_cache: SettingsActivityCache
+    priv last_sent: Option<spaceman.macos.SettingsWindow.Snapshot>
+    priv failure_logged: bool
+    priv build_version: str
+    priv update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel> = .None
+    priv update_rejection: Option<str> = .None
+}
+
+priv fn settings_host_state_new(
+    build_version: str,
+    now: std.time.Instant,
+) -> SettingsHostState {
+    SettingsHostState {
+        open: false
+        pane: .General
+        last_snapshot: .None
+        ui_error: .None
+        recorder_state: .Idle
+        recorder_seq: 0u32
+        recorder_command: .None
+        recorder_message: .None
+        recording_active: false
+        recording_dirty: false
+        force_next_update: false
+        config_cache: .None
+        cached_outputs: .None
+        displays_dirty: true
+        last_displays_refresh: now
+        last_activity_refresh: now
+        activity_dirty: true
+        activity_cache: settings_activity_cache_new()
+        last_sent: .None
+        failure_logged: false
+        build_version: build_version.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure state transitions (shared with actions.blood and settings_tests.blood)
+// ---------------------------------------------------------------------------
+
+priv fn settings_state_close(mut settings: SettingsHostState) {
+    settings.open = false
+    settings.last_sent = .None
+    settings.force_next_update = false
+    settings.activity_cache = settings_activity_cache_new()
+    settings.activity_dirty = true
+    settings.recorder_state = .Idle
+    settings.recorder_command = .None
+    settings.recorder_message = .None
+    if settings.recording_active {
+        settings.recording_active = false
+        settings.recording_dirty = true
+    }
+}
+
+priv fn settings_state_select_pane(
+    mut settings: SettingsHostState,
+    pane: spaceman.DeepLink.Pane,
+) {
+    settings.pane = pane
+    if !(pane is .Shortcuts) && settings.recording_active {
+        settings.recording_active = false
+        settings.recording_dirty = true
+    }
+    if pane is .Workspaces {
+        settings.displays_dirty = true
+    }
+    if pane is .Activity {
+        settings.activity_dirty = true
+    }
+}
+
+priv fn settings_state_set_recording(
+    mut settings: SettingsHostState,
+    state: spaceman.ToggleState,
+    command: str,
+) {
+    let active = state.is_on()
+    settings.recording_active = active
+    settings.recording_dirty = true
+    if active {
+        settings.recorder_state = .Idle
+        settings.recorder_command = .Some(command.clone())
+        settings.recorder_message = .None
+    }
+}
+
+priv fn settings_state_cancel_recording(mut settings: SettingsHostState) {
+    settings.recording_active = false
+    settings.recording_dirty = true
+    settings.recorder_state = .Idle
+    settings.recorder_seq = std.u32.wrapping_add(settings.recorder_seq, 1u32)
+    settings.recorder_message = .None
+}
+
+// ---------------------------------------------------------------------------
+// Pure projection helpers (shared with preview.blood and settings_tests.blood)
+// ---------------------------------------------------------------------------
+
+/// Replaces a leading `home_dir` prefix with `~` for display in Settings.
+priv fn shorten_display_path(path: str, home_dir: Option<str>) -> str {
+    let .Some(raw_home) = home_dir else {
+        return path.clone()
+    }
+    let home_len = raw_home.len()
+    while home_len > 1u64 && raw_home.byte(home_len - 1u64) == '/' {
+        home_len = home_len - 1u64
+    }
+    if home_len == 0u64 {
+        return path.clone()
+    }
+    let home = raw_home[0u64..home_len]
+    if path == home {
+        return "~"
+    }
+    if home == "/" {
+        return path.clone()
+    }
+    let prefix = "$home/"
+    if (try std.text.strip_prefix(path, prefix)) is .Ok(rest) {
+        "~/$rest"
+    } else {
+        path.clone()
+    }
+}
+
+/// Resolves the highest-priority diagnostic banner for Settings:
+/// 1) `ui_error` (dismissible), 2) `config_error`, 3) `agent_error` (excluding routine
+/// `N window operation(s) failed` messages).
+priv fn settings_banner(
+    ui_error: Option<str>,
+    config_error: Option<str>,
+    agent_error: Option<str>,
+) -> Option<spaceman.macos.SettingsWindow.Banner> {
+    if ui_error is .Some(message) {
+        return .Some(spaceman.macos.SettingsWindow.Banner {
+            kind: .Ui
+            message: message.clone()
+        })
+    }
+    if config_error is .Some(message) {
+        return .Some(spaceman.macos.SettingsWindow.Banner {
+            kind: .Config
+            message: message.clone()
+        })
+    }
+    if agent_error is .Some(message) {
+        if !spaceman.runtime.is_window_operations_failed_error(message) {
+            return .Some(spaceman.macos.SettingsWindow.Banner {
+                kind: .Agent
+                message: message.clone()
+            })
+        }
+    }
+    .None
+}
+
+priv fn settings_secure_input_label(
+    secure_input: Option<spaceman.UiSecureInput>,
+) -> Option<str> {
+    match secure_input {
+        .Some(.App { name }) => .Some(name.clone())
+        .Some(.Reported { name }) => .Some(name.clone())
+        .Some(.Unknown) => .Some("Another app")
+        .None => .None
+    }
+}
+
+/// Whether Secure Input pauses any configured or default shortcut (matches oracle
+/// `agent/src/panes/shortcuts.rs`).
+priv fn settings_secure_input_pauses(shortcuts: spaceman.Shortcuts) -> bool {
+    shortcuts.bindings_paused_by_secure_input() > 0u64
+        || (shortcuts.defaults && !shortcuts.modifier.works_during_secure_input())
+}
+
+/// Single source of truth for which `LabFeature` switches are wired in this build.
+priv fn settings_lab_is_supported(feature: spaceman.LabFeature) -> bool {
+    match feature {
+        .WindowOverlay | .Scratchpad | .FocusFollowsMouse | .Activity => true
+        .FocusBorder | .DimInactiveDisplays | .CommandTab | .SwipeScrub => false
+    }
+}
+
+/// Maps a `SetLab` key to a supported `LabFeature`, refusing the 4 deferred labs.
+priv fn settings_supported_lab(key: str) -> Option<spaceman.LabFeature> {
+    let .Some(feature) = spaceman.LabFeature.parse(key) else {
+        return .None
+    }
+    if settings_lab_is_supported(feature) {
+        .Some(feature)
+    } else {
+        .None
+    }
+}
+
+priv struct SettingsLabSpec {
+    priv feature: spaceman.LabFeature
+    priv slug: str
+    priv group: str
+    priv title: str
+    priv subtitle: str
+}
+
+priv fn settings_lab_row(
+    labs: spaceman.LabsConfig,
+    move spec: SettingsLabSpec,
+) -> spaceman.macos.SettingsWindow.Lab {
+    let SettingsLabSpec { feature, slug, group, title, subtitle } = move spec
+    spaceman.macos.SettingsWindow.Lab {
+        key: feature.key()
+        slug
+        group
+        title
+        subtitle
+        enabled: labs.is_enabled(feature)
+        supported: settings_lab_is_supported(feature)
+    }
+}
+
+/// Builds the 7 rows of Settings > Labs (Activity is always in the sidebar so it has no row here).
+priv fn settings_build_labs(
+    labs: spaceman.LabsConfig,
+    modifier: spaceman.Modifiers,
+) -> Vec<spaceman.macos.SettingsWindow.Lab> {
+    let hold_caps = std.text.join(modifier.with_shift().keycaps(), "")
+    [
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .WindowOverlay
+            slug: "window-overlay"
+            group: "Window tools"
+            title: "Window overlay"
+            subtitle: "Hold $hold_caps over a window to move, float, pin, or swap it"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .Scratchpad
+            slug: "scratchpad"
+            group: "Window tools"
+            title: "Scratchpad"
+            subtitle: "Stash a window with ⌥⇧\\ and toggle it with ⌥\\"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .FocusFollowsMouse
+            slug: "focus-follows-mouse"
+            group: "Focus"
+            title: "Focus follows mouse"
+            subtitle: "Focuses the tile under the pointer without clicking"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .FocusBorder
+            slug: "focus-border"
+            group: "Not in this build"
+            title: "Focus border"
+            subtitle: "Highlights the focused window with a subtle ring"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .DimInactiveDisplays
+            slug: "dim-inactive-displays"
+            group: "Not in this build"
+            title: "Dim inactive displays"
+            subtitle: "Dims displays you are not typing on"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .CommandTab
+            slug: "command-tab"
+            group: "Not in this build"
+            title: "Command-Tab switcher"
+            subtitle: "Cycles windows across every workspace, most recent first"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .SwipeScrub
+            slug: "swipe-scrub"
+            group: "Not in this build"
+            title: "Interactive swipe picker"
+            subtitle: "Glides across workspaces in the HUD while swiping"
+        }),
+    ]
+}
+
+priv fn settings_build_default_floats(
+    rules: [spaceman.config.RuleEntry],
+) -> Vec<spaceman.macos.SettingsWindow.DefaultFloat> {
+    let out = Vec.with_capacity<spaceman.macos.SettingsWindow.DefaultFloat>(
+        spaceman.FLOATING_BUNDLES.len(),
+    )
+    for bundle_id in spaceman.FLOATING_BUNDLES {
+        let state: spaceman.macos.SettingsWindow.DefaultFloatState =
+            match spaceman.config.app_wide_rule(rules, bundle_id) {
+                .None => .Float
+                .Some(.Tile) => .Tile
+                .Some(.Float) | .Some(.Pin) | .Some(.Route) | .Some(.Ignore) => .Other
+            }
+        out.push(spaceman.macos.SettingsWindow.DefaultFloat {
+            bundle_id: bundle_id.clone()
+            state
+        })
+    }
+    out
+}
+
+priv fn settings_build_shortcut_rows(
+    shortcuts: spaceman.Shortcuts,
+    running: Option<spaceman.Shortcuts>,
+    named_workspaces: [spaceman.WorkspaceId],
+) -> Vec<spaceman.macos.SettingsWindow.ShortcutRow> {
+    let catalog = match running {
+        .Some(live) => spaceman.ShortcutCatalog.rows_with_running(shortcuts, live, named_workspaces)
+        .None => spaceman.ShortcutCatalog.rows(shortcuts, named_workspaces)
+    }
+    let out = Vec.with_capacity<spaceman.macos.SettingsWindow.ShortcutRow>(catalog.len())
+    for row in move catalog {
+        out.push(spaceman.macos.SettingsWindow.ShortcutRow {
+            section: row.section
+            recordable: row.recordable
+            is_custom: row.is_custom
+            is_paused_secure: row.is_paused_secure
+            command: move row.command
+            title: move row.title
+            subtitle: move row.subtitle
+            keycaps: move row.keycaps
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Window lifecycle and host wiring
+// ---------------------------------------------------------------------------
+
+priv fn open_settings_window(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    pane: Option<spaceman.DeepLink.Pane>,
+    highlight: Option<str>,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let target_pane = state.with_mutex { mut s =>
+        s.settings.open = true
+        s.settings.displays_dirty = true
+        if pane is .Some(next) {
+            settings_state_select_pane(mut s.settings, next)
+        } else if s.settings.pane is .Activity {
+            s.settings.activity_dirty = true
+        }
+        s.settings.pane
+    }
+    let snapshot = build_live_settings_snapshot(state, paths, .IfChanged)
+    let command = spaceman.macos.SettingsWindow.Command.Open {
+        pane: .Some(target_pane)
+        highlight: highlight.clone()
+        snapshot: snapshot.clone()
+    }
+    match try spaceman.macos.Host.apply_settings(command) {
+        .Ok(()) => {
+            let saved: Option<spaceman.macos.SettingsWindow.Snapshot> = .Some(move snapshot)
+            state.with_mutex { mut s =>
+                s.settings.last_sent = saved.take()
+                s.settings.force_next_update = false
+                s.settings.failure_logged = false
+            }
+        }
+        .Err(failure) => {
+            state.with_mutex { mut s =>
+                s.settings.open = false
+                s.settings.last_sent = .None
+            }
+            fail failure.to_loop_host_error(.Ui)
+        }
+    }
+}
+
+priv fn push_settings_update(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    activity_mode: ActivityReload,
+    push_mode: SettingsPushMode,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let is_open = state.with_mutex { s => s.settings.open }
+    if !is_open {
+        return
+    }
+    let snapshot = build_live_settings_snapshot(state, paths, activity_mode)
+    let should_send = push_mode is .Force || (state.with_mutex { s =>
+        match s.settings.last_sent {
+            .Some(previous) => previous != snapshot
+            .None => true
+        }
+    })
+    if !should_send {
+        return
+    }
+    match try spaceman.macos.Host.apply_settings(.Update { snapshot: snapshot.clone() }) {
+        .Ok(()) => {
+            let saved: Option<spaceman.macos.SettingsWindow.Snapshot> = .Some(move snapshot)
+            state.with_mutex { mut s =>
+                s.settings.last_sent = saved.take()
+                s.settings.failure_logged = false
+            }
+        }
+        .Err(failure) => {
+            let should_log = state.with_mutex { mut s =>
+                if s.settings.failure_logged {
+                    false
+                } else {
+                    s.settings.failure_logged = true
+                    true
+                }
+            }
+            if should_log {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "settings window unavailable: ${failure.to_str()}",
+                )
+            }
+        }
+    }
+}
+
+priv fn tick_settings_if_open(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    now: std.time.Instant,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let (due, force) = state.with_mutex { mut s =>
+        if !s.settings.open {
+            (false, false)
+        } else if s.settings.force_next_update
+            && s.in_flight_login_requests == 0u64
+            && s.probes.is_empty()
+        {
+            s.settings.force_next_update = false
+            (true, true)
+        } else if s.settings.displays_dirty {
+            (true, false)
+        } else if s.settings.pane is .Workspaces {
+            let ready = spaceman.duration_ge(
+                spaceman.elapsed_since(s.settings.last_displays_refresh, now),
+                spaceman.duration_from_ms(SETTINGS_DISPLAYS_REFRESH_MS),
+            )
+            (ready, false)
+        } else if s.settings.pane is .Activity {
+            let ready = s.settings.activity_dirty
+                || spaceman.duration_ge(
+                    spaceman.elapsed_since(s.settings.last_activity_refresh, now),
+                    spaceman.duration_from_ms(SETTINGS_ACTIVITY_REFRESH_MS),
+                )
+            (ready, false)
+        } else {
+            (false, false)
+        }
+    }
+    if due {
+        let mode: SettingsPushMode = if force { .Force } else { .IfChanged }
+        push_settings_update(state, paths, .IfChanged, mode)
+    }
+}
+
+priv fn note_settings_displays_changed(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) {
+    state.with_mutex { mut s =>
+        if s.settings.open {
+            s.settings.displays_dirty = true
+        }
+    }
+}
+
+priv fn note_settings_agent_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move snapshot: spaceman.runtime.UiAgentSnapshot,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let slot: Option<spaceman.runtime.UiAgentSnapshot> = .Some(move snapshot)
+    let (is_open, force) = state.with_mutex { mut s =>
+        s.settings.last_snapshot = slot.take()
+        let flush_force = s.settings.open
+            && s.settings.force_next_update
+            && s.in_flight_login_requests == 0u64
+            && s.probes.is_empty()
+        if flush_force {
+            s.settings.force_next_update = false
+        }
+        (s.settings.open, flush_force)
+    }
+    if is_open {
+        let mode: SettingsPushMode = if force { .Force } else { .IfChanged }
+        push_settings_update(state, paths, .IfChanged, mode)
+    }
+}
+
+priv fn take_settings_input_sync(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) -> SettingsInputSync {
+    state.with_mutex { mut s =>
+        let active = s.settings.recording_active
+        let dirty = s.settings.recording_dirty
+        s.settings.recording_dirty = false
+        SettingsInputSync {
+            recording_active: active
+            recording_dirty: dirty
+        }
+    }
+}

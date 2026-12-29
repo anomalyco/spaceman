@@ -1,0 +1,707 @@
+/// Unit tests for `ShortcutCatalog` and `ShortcutRecorder`.
+namespace spaceman
+
+@derive(Copy)
+priv struct ShortcutCatalogSuite {
+}
+
+priv fn ShortcutCatalogSuite.parse_shortcuts(
+    entries: [(str, str)],
+) -> Shortcuts fails { Shortcuts.Error } {
+    let raw = Shortcuts.Raw.default()
+    for (chord, command) in entries {
+        raw.bindings.insert(chord.clone(), command.clone())
+    }
+    raw.parse()?
+}
+
+priv fn ShortcutCatalogSuite.find_row(
+    rows: [ShortcutCatalog.Row],
+    command: str,
+) -> Option<ShortcutCatalog.Row> {
+    for row in rows {
+        if row.command == command {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn ShortcutCatalogSuite.find_title(
+    rows: [ShortcutCatalog.Row],
+    title: str,
+) -> Option<ShortcutCatalog.Row> {
+    for row in rows {
+        if row.title == title {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn ShortcutCatalogSuite.layout(
+    primary: [KeyboardLayout.KeyOutput],
+) -> KeyboardLayout {
+    KeyboardLayout.new(
+        KeyboardLayout.Fingerprint {
+            selected_source: "test"
+            layout_source: "test-layout"
+            ascii_source: "test-ascii"
+            primary_layout_hash: 11
+            ascii_layout_hash: 12
+        },
+        std.slice.to_vec(primary),
+        [],
+        [],
+    )
+}
+
+test "shortcut catalog builds default workspace summaries and 24 recordable rows" {
+    let shortcuts = Shortcuts.default()
+    let rows = ShortcutCatalog.rows(shortcuts, [])
+    // 2 numbered summary rows + 2 named summary rows + 6 Switch & move + 18 Tiling & windows.
+    assert rows.len() == 28
+
+    let switch_row = rows[0].clone()
+    assert switch_row.section == .SwitchAndMove
+    assert !switch_row.recordable
+    assert !switch_row.is_custom
+    assert switch_row.is_paused_secure
+    assert switch_row.command == ""
+    assert switch_row.title == "Switch to workspace 1\u{2013}10"
+    assert switch_row.keycaps == ["⌥", "1…9, 0"]
+
+    let move_row = rows[1].clone()
+    assert move_row.title == "Move window to workspace 1\u{2013}10"
+    assert move_row.keycaps == ["⌥", "⇧", "1…9, 0"]
+
+    let named_switch_row = rows[2].clone()
+    assert !named_switch_row.recordable
+    assert !named_switch_row.is_custom
+    assert named_switch_row.title == "Switch to a named workspace"
+    assert named_switch_row.keycaps == ["⌥", "A…Z"]
+
+    let named_move_row = rows[3].clone()
+    assert !named_move_row.recordable
+    assert !named_move_row.is_custom
+    assert named_move_row.title == "Move window to a named workspace"
+    assert named_move_row.keycaps == ["⌥", "⇧", "A…Z"]
+
+    let expected_steps: [(str, str); 4] = [
+        ("switch next", "Step to next workspace on display"),
+        ("switch prev", "Step to previous workspace on display"),
+        ("move next", "Move window to next workspace on display"),
+        ("move prev", "Move window to previous workspace on display"),
+    ]
+    for (command, expected_title) in expected_steps {
+        let .Some(step_row) = ShortcutCatalogSuite.find_row(rows.view_of(), command) else {
+            assert false
+            return
+        }
+        assert step_row.title == expected_title
+    }
+    let titles = std.BTreeSet.new<str>()
+    for row in rows {
+        assert titles.insert(row.title.clone())
+    }
+
+    let switch_recordable: u64 = 0
+    let tiling_recordable: u64 = 0
+    for row in rows {
+        if row.recordable {
+            match row.section {
+                .SwitchAndMove => switch_recordable += 1
+                .TilingAndWindows => tiling_recordable += 1
+            }
+        }
+    }
+    assert switch_recordable == 6
+    assert tiling_recordable == 18
+
+    let .Some(focus_left) = ShortcutCatalogSuite.find_row(rows.view_of(), "focus left") else {
+        assert false
+        return
+    }
+    assert focus_left.title == "Focus left"
+    assert focus_left.keycaps == ["⌥", "H"]
+    assert !focus_left.is_custom
+    assert focus_left.is_paused_secure
+
+    let .Some(balance) = ShortcutCatalogSuite.find_row(rows.view_of(), "balance") else {
+        assert false
+        return
+    }
+    assert balance.keycaps.is_empty()
+    assert !balance.is_custom
+    assert !balance.is_paused_secure
+}
+
+test "shortcut catalog splits rebound and unbound numbered workspaces and shows named rows" {
+    let shortcuts = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt+3", "none"),
+        ("ctrl+alt+1", "switch 1"),
+        ("alt+1", "none"),
+    ])?
+    let ws_m = WorkspaceId.named('M')?
+    let ws_d = WorkspaceId.named('D')?
+    let rows = ShortcutCatalog.rows(shortcuts, [ws_m, ws_d, ws_m])
+
+    let .Some(ws1) = ShortcutCatalogSuite.find_title(rows.view_of(), "Switch to workspace 1") else {
+        assert false
+        return
+    }
+    assert ws1.is_custom
+    assert !ws1.is_paused_secure
+    assert ws1.keycaps == ["⌃", "⌥", "1"]
+
+    let .Some(ws3) = ShortcutCatalogSuite.find_title(rows.view_of(), "Switch to workspace 3") else {
+        assert false
+        return
+    }
+    assert ws3.is_custom
+    assert ws3.keycaps.is_empty()
+    assert !ws3.is_paused_secure
+
+    let .Some(rest) = ShortcutCatalogSuite.find_title(rows.view_of(), "Switch to workspace 2, 4\u{2013}10") else {
+        assert false
+        return
+    }
+    assert !rest.is_custom
+    assert rest.keycaps == ["⌥", "2, 4…9, 0"]
+
+    let .Some(named_switch) = ShortcutCatalogSuite.find_title(rows.view_of(), "Switch to a named workspace") else {
+        assert false
+        return
+    }
+    assert named_switch.keycaps == ["⌥", "A…Z"]
+    assert !named_switch.is_custom
+
+    let .Some(named_move) = ShortcutCatalogSuite.find_title(rows.view_of(), "Move window to a named workspace") else {
+        assert false
+        return
+    }
+    assert named_move.keycaps == ["⌥", "⇧", "A…Z"]
+    assert !named_move.is_custom
+
+    let rebound_named = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt+d", "none"),
+        ("ctrl+alt+d", "switch D"),
+    ])?
+    let rebound_rows = ShortcutCatalog.rows(rebound_named, [ws_m, ws_d])
+    let .Some(ws_d_row) = ShortcutCatalogSuite.find_title(rebound_rows.view_of(), "Switch to workspace D") else {
+        assert false
+        return
+    }
+    assert ws_d_row.keycaps == ["⌃", "⌥", "D"]
+    let .Some(ws_m_row) = ShortcutCatalogSuite.find_title(rebound_rows.view_of(), "Switch to workspace M") else {
+        assert false
+        return
+    }
+    assert ws_m_row.keycaps == ["⌥", "M"]
+    assert ShortcutCatalogSuite.find_title(rebound_rows.view_of(), "Move window to a named workspace").is_some()
+}
+
+test "shortcut catalog gives named workspace letters precedence over built-in actions" {
+    let shortcuts = Shortcuts.default()
+    let ws_h = WorkspaceId.named('H')?
+    assert Shortcuts.action_default_chord(shortcuts, [ws_h], "focus left") == .None
+    assert Shortcuts.action_default_chord(shortcuts, [ws_h], "move-direction left") == .None
+    assert Shortcuts.action_default_chord(shortcuts, [ws_h], "focus right") == .Some(Chord.parse("alt+l")?)
+
+    let rows = ShortcutCatalog.rows(shortcuts, [ws_h])
+    let .Some(focus_left) = ShortcutCatalogSuite.find_row(rows.view_of(), "focus left") else {
+        assert false
+        return
+    }
+    assert focus_left.keycaps.is_empty()
+    assert focus_left.subtitle == .Some("Claimed by workspace H")
+    assert !focus_left.is_custom
+
+    let rebound = ShortcutCatalogSuite.parse_shortcuts([("ctrl+alt+left", "focus left")])?
+    let rebound_rows = ShortcutCatalog.rows(rebound, [ws_h])
+    let .Some(rebound_left) = ShortcutCatalogSuite.find_row(rebound_rows.view_of(), "focus left") else {
+        assert false
+        return
+    }
+    assert rebound_left.keycaps == ["⌃", "⌥", "←"]
+    assert rebound_left.subtitle == .None
+    assert rebound_left.is_custom
+    assert !rebound_left.is_paused_secure
+}
+
+test "shortcut catalog workspace_switch_hint and defaults-off behavior" {
+    let shortcuts = ShortcutCatalogSuite.parse_shortcuts([("alt+2", "none")])?
+    assert ShortcutCatalog.workspace_switch_hint(shortcuts, WorkspaceId.new(10)?) == .Some("⌥0")
+    assert ShortcutCatalog.workspace_switch_hint(shortcuts, WorkspaceId.named('M')?) == .Some("⌥M")
+    assert ShortcutCatalog.workspace_switch_hint(shortcuts, WorkspaceId.two()) == .None
+
+    let raw = Shortcuts.Raw.default()
+    raw.defaults = false
+    raw.bindings.insert("ctrl+alt+5", "switch 5")
+    let custom_only = raw.parse()?
+    assert Shortcuts.action_default_chord(custom_only, [], "focus left") == .None
+    assert ShortcutCatalog.workspace_switch_hint(custom_only, WorkspaceId.one()) == .None
+    assert ShortcutCatalog.workspace_switch_hint(custom_only, WorkspaceId.new(5)?) == .Some("⌃⌥5")
+}
+
+test "shortcut recorder resolves modifiers, cancel, unbind, keypad, number row, and layout keys" {
+    let none = Modifiers.default()
+    let shift_only = Modifiers { shift: true }
+    let alt = Modifiers.OPTION
+    let ctrl_alt = Modifiers { control: true, option: true }
+
+    // Modifier-only key codes are ignored.
+    assert ShortcutRecorder.resolve_press(0x37, none, "", .None) == .Ignore
+    assert ShortcutRecorder.resolve_press(0x38, shift_only, "", .None) == .Ignore
+    assert ShortcutRecorder.resolve_press(0x3f, none, "", .None) == .Ignore
+
+    // Bare Escape cancels; bare Backspace and ForwardDelete unbind.
+    assert ShortcutRecorder.resolve_press(0x35, none, "", .None) == .Cancel
+    assert ShortcutRecorder.resolve_press(0x33, none, "", .None) == .Unbind
+    assert ShortcutRecorder.resolve_press(0x75, shift_only, "", .None) == .Unbind
+
+    // Keypad keys are refused even with modifiers.
+    assert ShortcutRecorder.resolve_press(0x53, alt, "1", .None)
+        == .Refused { message: "That key can't be a shortcut" }
+
+    // Missing bindable modifier messages.
+    assert ShortcutRecorder.resolve_press(0x04, none, "h", .None)
+        == .Refused { message: "Add ⌥, ⌃ or ⌘" }
+    assert ShortcutRecorder.resolve_press(0x04, shift_only, "H", .None)
+        == .Refused { message: "⇧ alone isn't enough: add ⌥, ⌃ or ⌘" }
+
+    // Physical number row (including 0x1d -> 0) and named/F-keys.
+    assert ShortcutRecorder.resolve_press(0x12, alt, "1", .None)
+        == .Chord { chord: Chord.parse("alt+1")? }
+    assert ShortcutRecorder.resolve_press(0x1d, ctrl_alt, "0", .None)
+        == .Chord { chord: Chord.parse("ctrl+alt+0")? }
+    assert ShortcutRecorder.resolve_press(0x7b, ctrl_alt, "", .None)
+        == .Chord { chord: Chord.parse("ctrl+alt+left")? }
+    assert ShortcutRecorder.resolve_press(0x7a, alt, "", .None)
+        == .Chord { chord: Chord.parse("alt+f1")? }
+
+    // Layout base_character overrides US ANSI position (e.g. QWERTZ Y on 0x06).
+    let qwertz = ShortcutCatalogSuite.layout([
+        KeyboardLayout.KeyOutput { key_code: 0x06, character: std.text.Char('y') },
+    ])
+    assert ShortcutRecorder.resolve_press(0x06, alt, "y", .Some(qwertz))
+        == .Chord { chord: Chord.parse("alt+y")? }
+    // Without layout, falls back to US ANSI (0x06 -> z), and ISO section (0x0a) uses characters.
+    assert ShortcutRecorder.resolve_press(0x06, alt, "z", .None)
+        == .Chord { chord: Chord.parse("alt+z")? }
+    assert ShortcutRecorder.resolve_press(0x0a, alt, "§", .None)
+        == .Chord { chord: Chord.parse("alt+§")? }
+    // AppKit PUA function-key scalar (F13) is refused.
+    assert ShortcutRecorder.resolve_press(0x69, alt, "\u{f710}", .None)
+        == .Refused { message: "That key can't be a shortcut" }
+}
+
+test "shortcut recorder checks conflicts across defaults, named, scratchpad, and shifted twins" {
+    let shortcuts = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt++", "balance"),
+        ("alt+j", "none"),
+    ])?
+    let ws_h = WorkspaceId.named('H')?
+
+    // Own chord is allowed; another action's default is refused.
+    assert ShortcutRecorder.conflict(shortcuts, [], "focus left", Chord.parse("alt+h")?, .None) == .None
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+h")?, .None)
+        == .Some("Used by Focus left")
+    // Explicitly unbound built-in chord is free.
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+j")?, .None) == .None
+    // Numbered and named workspaces.
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+2")?, .None)
+        == .Some("Used by Switch to workspace 2")
+    assert ShortcutRecorder.conflict(shortcuts, [ws_h], "focus left", Chord.parse("alt+h")?, .None)
+        == .Some("Used by Switch to workspace H")
+
+    // Fixed Scratchpad chords only conflict when the Scratchpad lab is enabled.
+    let scratch_toggle = Chord.parse("alt+\\")?
+    let scratch_mark = Chord.parse("alt+shift+\\")?
+    assert ShortcutRecorder.conflict(shortcuts, [], "retile", scratch_toggle, .None) == .None
+    let with_scratch = shortcuts.clone()
+    with_scratch.scratchpad = true
+    assert ShortcutRecorder.conflict(with_scratch, [], "retile", scratch_toggle, .None)
+        == .Some("Used by Show or hide the scratchpad")
+    assert ShortcutRecorder.conflict(with_scratch, [], "retile", scratch_mark, .None)
+        == .Some("Used by Move window to or from the scratchpad")
+
+    // Alternate Shift spelling twin: on US layout alt+shift+= collides with alt++.
+    let us_equal = ShortcutCatalogSuite.layout([
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('=') },
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('+'), shift: true },
+    ])
+    assert ShortcutRecorder.conflict(shortcuts, [], "retile", Chord.parse("alt+shift+=")?, .Some(us_equal))
+        == .Some("Used by Balance layout")
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+shift+=")?, .Some(us_equal))
+        == .None
+}
+
+test "shortcut_catalog: every action command parses and commands are unique" {
+    let rows = ShortcutCatalog.rows(Shortcuts.default(), [])
+    let commands = std.BTreeSet.new<str>()
+    let count: u64 = 0
+    for row in rows {
+        if row.recordable {
+            let parsed = Shortcuts.Command.parse(row.command)?
+            assert parsed is .Some(_)
+            assert commands.insert(row.command.clone())
+            count += 1
+        }
+    }
+    assert count == 24
+}
+
+test "shortcut_catalog: chords follow bindings and the base modifier" {
+    let moved = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt+h", "none"),
+        ("ctrl+alt+h", "focus left"),
+    ])?
+    let moved_rows = ShortcutCatalog.rows(moved, [])
+    let .Some(moved_left) = ShortcutCatalogSuite.find_row(moved_rows.view_of(), "focus left") else {
+        assert false
+        return
+    }
+    assert moved_left.keycaps == ["⌃", "⌥", "H"]
+    assert moved_left.is_custom
+
+    let taken = ShortcutCatalogSuite.parse_shortcuts([("alt+h", "layout")])?
+    let taken_rows = ShortcutCatalog.rows(taken, [])
+    let .Some(taken_left) = ShortcutCatalogSuite.find_row(taken_rows.view_of(), "focus left") else {
+        assert false
+        return
+    }
+    assert taken_left.keycaps.is_empty()
+    assert taken_left.is_custom
+
+    let hyper = Shortcuts.default()
+    hyper.modifier = Modifiers { control: true, option: true, command: true }
+    let hyper_rows = ShortcutCatalog.rows(hyper, [])
+    let .Some(move_left) = ShortcutCatalogSuite.find_row(hyper_rows.view_of(), "move-direction left") else {
+        assert false
+        return
+    }
+    assert move_left.keycaps == ["⌃", "⌥", "⇧", "⌘", "H"]
+    assert !move_left.is_paused_secure
+    let .Some(balance) = ShortcutCatalogSuite.find_row(hyper_rows.view_of(), "balance") else {
+        assert false
+        return
+    }
+    assert balance.keycaps.is_empty()
+}
+
+test "shortcut_catalog: occupant names built-ins bindings and workspace chords" {
+    let defaults = Shortcuts.default()
+    assert ShortcutRecorder.conflict(defaults, [], "balance", Chord.parse("alt+l")?, .None)
+        == .Some("Used by Focus right")
+    assert ShortcutRecorder.conflict(defaults, [], "balance", Chord.parse("alt+shift+3")?, .None)
+        == .Some("Used by Move window to workspace 3")
+    assert ShortcutRecorder.conflict(defaults, [], "balance", Chord.parse("ctrl+alt+l")?, .None)
+        == .None
+
+    let bound = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt+l", "none"),
+        ("ctrl+alt+v", "switch 4"),
+    ])?
+    assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("alt+l")?, .None) == .None
+    assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("ctrl+alt+v")?, .None)
+        == .Some("Used by Switch workspace 4")
+}
+
+test "shortcut_catalog: workspace steps have no built-in chord and name their bindings" {
+    let defaults = Shortcuts.default()
+    let step_commands: [str; 4] = ["switch next", "switch prev", "move next", "move prev"]
+    let default_rows = ShortcutCatalog.rows(defaults, [])
+    let .Some(back_row) = ShortcutCatalogSuite.find_row(default_rows.view_of(), "back-and-forth") else {
+        assert false
+        return
+    }
+    for command in step_commands {
+        assert Shortcuts.action_default_chord(defaults, [], command) == .None
+        let .Some(row) = ShortcutCatalogSuite.find_row(default_rows.view_of(), command) else {
+            assert false
+            return
+        }
+        assert row.keycaps.is_empty()
+        assert std.text.ends_with(row.title, " on display")
+        assert !std.text.starts_with(row.title, back_row.title)
+    }
+
+    let bound = ShortcutCatalogSuite.parse_shortcuts([("ctrl+alt+n", "switch next")])?
+    let bound_rows = ShortcutCatalog.rows(bound, [])
+    let .Some(next_row) = ShortcutCatalogSuite.find_row(bound_rows.view_of(), "switch next") else {
+        assert false
+        return
+    }
+    assert next_row.keycaps == ["⌃", "⌥", "N"]
+    assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("ctrl+alt+n")?, .None)
+        == .Some("Used by Step to next workspace on display")
+}
+
+test "shortcut_catalog: the last used window action starts unbound" {
+    let defaults = Shortcuts.default()
+    assert Shortcuts.action_default_chord(defaults, [], "focus recent") == .None
+    let rows = ShortcutCatalog.rows(defaults, [])
+    let .Some(recent) = ShortcutCatalogSuite.find_row(rows.view_of(), "focus recent") else {
+        assert false
+        return
+    }
+    assert recent.title == "Last used window"
+    assert recent.keycaps.is_empty()
+    assert !recent.is_custom
+
+    let bound = ShortcutCatalogSuite.parse_shortcuts([("ctrl+alt+r", "focus recent")])?
+    let bound_rows = ShortcutCatalog.rows(bound, [])
+    let .Some(bound_recent) = ShortcutCatalogSuite.find_row(bound_rows.view_of(), "focus recent") else {
+        assert false
+        return
+    }
+    assert bound_recent.keycaps == ["⌃", "⌥", "R"]
+    assert bound_recent.is_custom
+    assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("ctrl+alt+r")?, .None)
+        == .Some("Used by Last used window")
+}
+
+test "shortcut_catalog: occupant names enabled named workspaces and respects unbind and defaults off" {
+    let defaults = Shortcuts.default()
+    let ws_a = WorkspaceId.named('A')?
+    let ws_h = WorkspaceId.named('H')?
+    let named: [WorkspaceId; 2] = [ws_a, ws_h]
+
+    assert ShortcutRecorder.conflict(defaults, named, "balance", Chord.parse("alt+a")?, .None)
+        == .Some("Used by Switch to workspace A")
+    assert ShortcutRecorder.conflict(defaults, named, "balance", Chord.parse("alt+shift+a")?, .None)
+        == .Some("Used by Move window to workspace A")
+    assert ShortcutRecorder.conflict(defaults, [], "balance", Chord.parse("alt+a")?, .None) == .None
+    assert ShortcutRecorder.conflict(defaults, named, "balance", Chord.parse("alt+h")?, .None)
+        == .Some("Used by Switch to workspace H")
+
+    let unbound = ShortcutCatalogSuite.parse_shortcuts([("alt+a", "none")])?
+    assert ShortcutRecorder.conflict(unbound, named, "balance", Chord.parse("alt+a")?, .None) == .None
+
+    let no_defaults = Shortcuts.default()
+    no_defaults.defaults = false
+    assert ShortcutRecorder.conflict(no_defaults, named, "balance", Chord.parse("alt+a")?, .None) == .None
+}
+
+test "shortcut_catalog: rebinding workspace 1 shows replacement and omits unbound option 1" {
+    let rebound = ShortcutCatalogSuite.parse_shortcuts([
+        ("alt+1", "none"),
+        ("ctrl+alt+1", "switch 1"),
+    ])?
+    assert ShortcutCatalog.workspace_switch_hint(rebound, WorkspaceId.one()) == .Some("⌃⌥1")
+    assert ShortcutCatalog.workspace_switch_hint(rebound, WorkspaceId.two()) == .Some("⌥2")
+
+    let rows = ShortcutCatalog.rows(rebound, [])
+    assert rows[0].title == "Switch to workspace 1"
+    assert rows[0].keycaps == ["⌃", "⌥", "1"]
+    assert rows[1].title == "Switch to workspace 2\u{2013}10"
+    assert rows[1].keycaps == ["⌥", "2…9, 0"]
+    assert rows[2].title == "Move window to workspace 1\u{2013}10"
+
+    let restored = ShortcutCatalog.rows(Shortcuts.default(), [])
+    assert restored[0].title == "Switch to workspace 1\u{2013}10"
+    assert restored[0].keycaps == ["⌥", "1…9, 0"]
+}
+
+test "shortcut_catalog: unbinding workspace 3 splits the range and formats two-digit run" {
+    let unbound = ShortcutCatalogSuite.parse_shortcuts([("alt+3", "none")])?
+    let rows = ShortcutCatalog.rows(unbound, [])
+    assert rows[0].title == "Switch to workspace 1\u{2013}2, 4\u{2013}10"
+    assert rows[0].keycaps == ["⌥", "1, 2, 4…9, 0"]
+    assert rows[1].title == "Switch to workspace 3"
+    assert rows[1].keycaps.is_empty()
+}
+
+test "shortcut_catalog: stealing workspace 10 chord omits 0 from the default range" {
+    let stolen = ShortcutCatalogSuite.parse_shortcuts([("alt+0", "float")])?
+    let rows = ShortcutCatalog.rows(stolen, [])
+    assert rows[0].title == "Switch to workspace 1\u{2013}9"
+    assert rows[0].keycaps == ["⌥", "1…9"]
+    assert rows[1].title == "Switch to workspace 10"
+    assert rows[1].keycaps.is_empty()
+}
+
+test "shortcut_catalog: defaults false still shows explicit workspace bindings" {
+    let raw = Shortcuts.Raw.default()
+    raw.defaults = false
+    raw.bindings.insert("ctrl+alt+1", "switch 1")
+    raw.bindings.insert("ctrl+alt+shift+1", "move 1")
+    let custom = raw.parse()?
+    let rows = ShortcutCatalog.rows(custom, [])
+    let workspace_rows: Vec<ShortcutCatalog.Row> = []
+    for row in rows {
+        if !row.recordable {
+            workspace_rows.push(row.clone())
+        }
+    }
+    assert workspace_rows.len() == 2
+    assert workspace_rows[0].title == "Switch to workspace 1"
+    assert workspace_rows[0].keycaps == ["⌃", "⌥", "1"]
+    assert workspace_rows[1].title == "Move window to workspace 1"
+    assert workspace_rows[1].keycaps == ["⌃", "⌥", "⇧", "1"]
+}
+
+test "shortcut_catalog: a rejected defaults-off table lists the workspace keys that still run" {
+    let saved_raw = Shortcuts.Raw.default()
+    saved_raw.defaults = false
+    saved_raw.bindings.insert("ctrl+alt+d", "switch next")
+    let saved = saved_raw.parse()?
+    // The saved table has no workspace rows, so the running family gets its own.
+    let saved_rows = ShortcutCatalog.rows(saved, [])
+    assert !(saved_rows.any { row => !row.recordable })
+
+    let running_raw = Shortcuts.Raw.default()
+    running_raw.modifier = .Some("ctrl+alt")
+    let running = running_raw.parse()?
+    let list: Vec<ShortcutCatalog.Row> = []
+    for row in ShortcutCatalog.rows_with_running(saved, running, []) {
+        if !row.recordable {
+            list.push(row.clone())
+        }
+    }
+    assert list.len() == 2
+    assert list[0].title == "Switch to workspace 1\u{2013}10"
+    assert list[0].subtitle == .Some("Still runs ⌃⌥1…9, 0")
+    assert list[0].keycaps.is_empty()
+    assert !list[0].is_custom
+    assert list[1].title == "Move window to workspace 1\u{2013}10"
+    assert list[1].subtitle == .Some("Still runs ⌃⌥⇧1…9, 0")
+    assert list[1].keycaps.is_empty()
+    assert !list[1].is_custom
+
+    // A rebound number shows its own chord; a disabled one runs nothing and gets no row.
+    let rebound_running = ShortcutCatalogSuite.parse_shortcuts([
+        ("ctrl+alt+y", "switch 2"),
+        ("alt+2", "none"),
+        ("alt+8", "none"),
+    ])?
+    let switch_rows: Vec<ShortcutCatalog.Row> = []
+    for row in ShortcutCatalog.rows_with_running(saved, rebound_running, []) {
+        if !row.recordable && row.title.starts_with("Switch to workspace") {
+            switch_rows.push(row.clone())
+        }
+    }
+    let y_caps = std.text.join(Chord.parse("ctrl+alt+y")?.keycaps(), "")
+    assert switch_rows.len() == 2
+    assert switch_rows[0].title == "Switch to workspace 1, 3\u{2013}7, 9\u{2013}10"
+    assert switch_rows[0].subtitle == .Some("Still runs ⌥1, 3…7, 9, 0")
+    assert switch_rows[0].keycaps.is_empty()
+    assert switch_rows[1].title == "Switch to workspace 2"
+    assert switch_rows[1].subtitle == .Some("Still runs $y_caps")
+    assert switch_rows[1].keycaps.is_empty()
+
+    // A workspace the saved table still binds keeps its saved row and is not repeated.
+    let saved_one_raw = Shortcuts.Raw.default()
+    saved_one_raw.defaults = false
+    saved_one_raw.bindings.insert("ctrl+alt+1", "switch 1")
+    let saved_one = saved_one_raw.parse()?
+    let saved_one_ws: Vec<ShortcutCatalog.Row> = []
+    let remaining: Vec<ShortcutCatalog.Row> = []
+    for row in ShortcutCatalog.rows_with_running(saved_one, running, []) {
+        if !row.recordable {
+            if row.keycaps.is_empty() {
+                remaining.push(row.clone())
+            } else {
+                saved_one_ws.push(row.clone())
+            }
+        }
+    }
+    assert saved_one_ws.len() == 1
+    assert saved_one_ws[0].title == "Switch to workspace 1"
+    assert saved_one_ws[0].keycaps == ["⌃", "⌥", "1"]
+    assert remaining.len() == 2
+    assert remaining[0].title == "Switch to workspace 2\u{2013}10"
+    assert remaining[0].subtitle == .Some("Still runs ⌃⌥2…9, 0")
+    assert remaining[1].title == "Move window to workspace 1\u{2013}10"
+    assert remaining[1].subtitle == .Some("Still runs ⌃⌥⇧1…9, 0")
+
+    // With the built-ins on, every workspace already has a saved row.
+    let default_rows = ShortcutCatalog.rows_with_running(Shortcuts.default(), running, [])
+    assert !(default_rows.any { row =>
+        !row.recordable && row.keycaps.is_empty()
+    })
+}
+
+test "shortcut_recorder: records full modifier chords, escape, return, keypad refusal, and azerty case" {
+    let alt = Modifiers.OPTION
+    let ctrl = Modifiers { control: true }
+    let cmd = Modifiers { command: true }
+    let shift = Modifiers { shift: true }
+    let alt_shift = Modifiers { option: true, shift: true }
+    let ctrl_alt = Modifiers { control: true, option: true }
+    let all_mods = Modifiers { control: true, option: true, shift: true, command: true }
+
+    assert ShortcutRecorder.resolve_press(0x25, alt, "l", .None)
+        == .Chord { chord: Chord.parse("alt+l")? }
+    assert ShortcutRecorder.resolve_press(0x25, all_mods, "L", .None)
+        == .Chord { chord: Chord.parse("ctrl+alt+shift+cmd+l")? }
+    assert ShortcutRecorder.resolve_press(0x7b, ctrl, "", .None)
+        == .Chord { chord: Chord.parse("ctrl+left")? }
+    assert ShortcutRecorder.resolve_press(0x31, alt_shift, " ", .None)
+        == .Chord { chord: Chord.parse("alt+shift+space")? }
+    assert ShortcutRecorder.resolve_press(0x2c, alt, "/", .None)
+        == .Chord { chord: Chord.parse("alt+/")? }
+    assert ShortcutRecorder.resolve_press(0x60, cmd, "", .None)
+        == .Chord { chord: Chord.parse("cmd+f5")? }
+    assert ShortcutRecorder.resolve_press(0x33, alt, "", .None)
+        == .Chord { chord: Chord.parse("alt+backspace")? }
+    // Right Option alone is ignored.
+    assert ShortcutRecorder.resolve_press(0x3d, alt, "", .None) == .Ignore
+
+    // Shift+Escape cancels, while modified Escape binds as a shortcut.
+    assert ShortcutRecorder.resolve_press(0x35, shift, "", .None) == .Cancel
+    assert ShortcutRecorder.resolve_press(0x35, alt, "", .None)
+        == .Chord { chord: Chord.parse("alt+escape")? }
+    assert ShortcutRecorder.resolve_press(0x35, ctrl_alt, "", .None)
+        == .Chord { chord: Chord.parse("ctrl+alt+escape")? }
+
+    // Keypad Enter and keypad 1 (even when the active layout maps it to '1') are refused,
+    // main Return binds as return.
+    let keypad_layout = ShortcutCatalogSuite.layout([
+        KeyboardLayout.KeyOutput { key_code: 0x53, character: std.text.Char('1') },
+    ])
+    assert ShortcutRecorder.resolve_press(0x4c, ctrl_alt, "", .None)
+        == .Refused { message: "That key can't be a shortcut" }
+    assert ShortcutRecorder.resolve_press(0x53, ctrl_alt, "1", .Some(keypad_layout))
+        == .Refused { message: "That key can't be a shortcut" }
+    assert ShortcutRecorder.resolve_press(0x24, ctrl_alt, "", .None)
+        == .Chord { chord: Chord.parse("ctrl+alt+return")? }
+
+    // AZERTY layout outputting uppercase 'A' on US Q (0x0c) normalizes to lowercase 'a'.
+    let azerty = ShortcutCatalogSuite.layout([
+        KeyboardLayout.KeyOutput { key_code: 0x0c, character: std.text.Char('A') },
+    ])
+    assert ShortcutRecorder.resolve_press(0x0c, alt, "A", .Some(azerty))
+        == .Chord { chord: Chord.parse("alt+a")? }
+}
+
+test "shortcut_recorder: only a shifted symbol has a twin spelling" {
+    let raw = Shortcuts.Raw.default()
+    raw.defaults = false
+    raw.bindings.insert("alt++", "layout")
+    raw.bindings.insert("ctrl+alt+!", "balance")
+    raw.bindings.insert("alt+h", "focus left")
+    raw.bindings.insert("alt+left", "retile")
+    let shortcuts = raw.parse()?
+
+    let us = ShortcutCatalogSuite.layout([
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('=') },
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('+'), shift: true },
+        KeyboardLayout.KeyOutput { key_code: 0x12, character: std.text.Char('1') },
+        KeyboardLayout.KeyOutput { key_code: 0x12, character: std.text.Char('!'), shift: true },
+        KeyboardLayout.KeyOutput { key_code: 0x2c, character: std.text.Char('/') },
+        KeyboardLayout.KeyOutput { key_code: 0x2c, character: std.text.Char('?'), shift: true },
+        KeyboardLayout.KeyOutput { key_code: 0x04, character: std.text.Char('h') },
+        KeyboardLayout.KeyOutput { key_code: 0x04, character: std.text.Char('H'), shift: true },
+    ])
+
+    assert ShortcutRecorder.conflict(shortcuts, [], "focus left", Chord.parse("alt+shift+=")?, .Some(us))
+        == .Some("Used by Flip split")
+    assert ShortcutRecorder.conflict(shortcuts, [], "focus left", Chord.parse("ctrl+alt+shift+1")?, .Some(us))
+        == .Some("Used by Balance layout")
+    assert ShortcutRecorder.conflict(shortcuts, [], "focus left", Chord.parse("alt+=")?, .Some(us)) == .None
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+shift+h")?, .Some(us)) == .None
+    assert ShortcutRecorder.conflict(shortcuts, [], "balance", Chord.parse("alt+shift+left")?, .Some(us)) == .None
+    assert ShortcutRecorder.conflict(shortcuts, [], "focus left", Chord.parse("alt+shift+/")?, .Some(us)) == .None
+}

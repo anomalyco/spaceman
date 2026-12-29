@@ -1,0 +1,736 @@
+/// Display changes. Parked positions are chosen against the connected displays;
+/// when a display is added or removed they may land on screen, and recovery
+/// frames recorded on a removed display would restore off every screen.
+namespace spaceman.runtime
+
+/// The displays the runtime last saw. Which hidden windows still need a re-park
+/// since they changed is the park table's to say.
+@derive(Eq, Show)
+priv struct DisplayWatch {
+    priv known: Option<DisplayOutputs>
+    /// The displays before the last change, which pending windows were parked against.
+    priv previous: Option<DisplayOutputs>
+    /// The frames of the displays the last change took away. A window left off every
+    /// remaining display but still on one of these was stranded by the unplug, not
+    /// hidden there by its app, so it still needs a recovery frame and a park write
+    /// (#589).
+    priv lost: Vec<spaceman.Rect>
+}
+
+priv fn display_watch_default() -> DisplayWatch {
+    DisplayWatch { known: .None, previous: .None, lost: [] }
+}
+
+/// The displays the runtime last saw.
+priv fn display_watch_known_outputs(watch: DisplayWatch) -> Option<view DisplayOutputs> {
+    match watch.known {
+        .Some(outputs) => .Some(outputs)
+        .None => .None
+    }
+}
+
+/// The displays the last change took away. A window still on one of them, and on
+/// no remaining display, was stranded by that change.
+priv fn display_watch_lost_displays(watch: DisplayWatch) -> [spaceman.Rect] {
+    watch.lost.view_of()
+}
+
+/// How tiles fill `output`: its frame with the configured gaps, padding, width cap and layout.
+priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spaceman.Settings {
+    spaceman.Settings.for_output(output)
+        .with_spacing(runtime.config.spacing())
+        .with_layout(runtime.config.layout())
+}
+
+/// The last known display canvas for `workspace`, or an empty rect before
+/// any display outputs have been observed.
+priv fn known_workspace_canvas(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.Rect {
+    match runtime.displays.known {
+        .Some(outputs) => {
+            layout_settings(runtime, output_for(runtime.workspaces, workspace, outputs)).canvas()
+        }
+        .None => spaceman.Rect {}
+    }
+}
+
+/// Move a tiled window to `target` using the last known source canvas and `target_output`.
+priv fn move_tiled_to(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    target_output: spaceman.Rect,
+) -> Option<spaceman.WorkspaceId> {
+    let .Some(source) = runtime.workspaces.workspace_of(window) else {
+        return .None
+    }
+    let source_canvas = known_workspace_canvas(runtime, source)
+    let target_canvas = layout_settings(runtime, target_output).canvas()
+    runtime.workspaces.move_window_with(
+        window,
+        target,
+        runtime.config.layout(),
+        source_canvas,
+        target_canvas,
+    )
+}
+
+/// Record the current displays. When they differ from the last ones, every
+/// parked window is due a re-park against them.
+priv fn runtime_note_outputs(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let first_seen = runtime.displays.known.is_none()
+    let changed = match runtime.displays.known {
+        .Some(known) => {
+            let known_frames = known.frames()
+            let current_frames = outputs.frames()
+            !std.slice.eq(known_frames.view_of(), current_frames.view_of())
+        }
+        .None => false
+    }
+    if changed {
+        // Keep what went away: a window still sitting there, on no remaining
+        // display, was stranded by the change rather than hidden by its app.
+        let lost: Vec<spaceman.Rect> = []
+        let current_displays = outputs.displays()
+        if runtime.displays.known is .Some(known) {
+            for gone in known.displays() {
+                if !DisplayWatch.has_display_id(current_displays, gone.id) {
+                    lost.push(gone.frame)
+                }
+            }
+        }
+        runtime.displays.lost = move lost
+        Backend.log("displays changed: re-parking hidden windows")
+        // An empty workspace chosen on another display stood for focus on
+        // that arrangement only; after a display change the reported focus
+        // decides again.
+        focus_tracker_set_empty_choice(mut runtime.focus, .None)
+        // A window still due a re-park never reached its corner for the last
+        // displays, so they are no baseline: every window is written again.
+        let had_pending = park_table_displays_changed(mut runtime.parked)
+        runtime.displays.previous = if had_pending {
+            .None
+        } else {
+            runtime.displays.known.clone()
+        }
+        // macOS moves windows off a removed display, and Spaceman parks and
+        // restores them: a frame read back against a target applied before
+        // the change says nothing about what the app accepts, so it must
+        // not freeze the tile as refused.
+        for state in mut runtime.frame_state {
+            frame_state_clear_applied(mut state)
+        }
+        // A learned minimum was measured against the display that is gone.
+        // Its canvas may have been wider, so keeping the minimum could pin a
+        // window above every tile it can now have; the next layout learns the
+        // sizes the app refuses on the displays that remain.
+        runtime.minimum_sizes.clear()
+        departed_spaces_note_displays_changed(
+            mut runtime.space_transition.departed_layouts,
+            outputs,
+        )
+        let before = runtime.displays.known.clone()
+        if before is .Some(previous_outputs) {
+            DisplayWatch.carry_floats_with_workspaces(mut runtime, previous_outputs, outputs)
+        }
+    }
+    runtime.displays.known = .Some(outputs.clone())
+    if first_seen || changed || runtime.config.per_display_workspaces() {
+        sync_display_pools(mut runtime, outputs)
+    }
+}
+
+/// A display change can move a visible workspace to another display (its
+/// own display reconnected, or unplugged). Its tiles follow the layout;
+/// its floats still on the display it left go with it, keeping their size
+/// and place on the display, as when the workspace is moved by hand (#405).
+priv fn DisplayWatch.carry_floats_with_workspaces(
+    mut runtime: WorkspaceRuntime,
+    before: DisplayOutputs,
+    after: DisplayOutputs,
+) needs { Backend } {
+    let shown_before = visible_workspaces(runtime, before)
+    let old_frames = before.frames()
+    for resolved in visible_workspaces(runtime, after) {
+        let .Some(from) = DisplayWatch.previous_output_for(
+            shown_before.view_of(),
+            resolved.workspace,
+            resolved.output,
+        ) else {
+            continue
+        }
+        let floats: Vec<spaceman.PhysicalWindowId> = []
+        for (window, owner) in runtime.workspaces.floating_entries() {
+            if owner == resolved.workspace
+                && !runtime.workspaces.is_pinned(window)
+                && !park_table_contains(runtime.parked, window)
+            {
+                floats.push(window)
+            }
+        }
+        for window in floats {
+            let .Some(frame) = DisplayWatch.live_window_frame(window) else {
+                continue
+            }
+            if display_for_frame(frame, old_frames.view_of()) != .Some(from) {
+                continue
+            }
+            let target = translate_frame_to_output(frame, from, resolved.output)
+            let outcome = Backend.set_position(window, target)
+            Backend.log(
+                "displays changed: carry floating $window with workspace ${resolved.workspace} to $target ($outcome)",
+            )
+        }
+    }
+}
+
+/// A config reload can assign a workspace to another display. Tiles are
+/// laid out on the new display when it shows; its floats on the display it
+/// left move with it, same size and place on the display. A parked float
+/// restores to its recovery frame, so that frame moves (#543). A float
+/// still on screen, its workspace shown when the assignment changed, would
+/// otherwise be parked from where it stands and come back on the old
+/// display (#665): it parks now with a recovery frame on the new display,
+/// or moves there if the workspace shows there already.
+/// `homes_before` holds each workspace's display, in `WorkspaceId.all_slots`
+/// order, before the reload.
+priv fn carry_floats_to_new_homes(
+    mut runtime: WorkspaceRuntime,
+    homes_before: [spaceman.Rect],
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let displays = outputs.frames()
+    let visible = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for resolved in visible_workspaces(runtime, outputs) {
+        let _ = visible.insert(resolved.workspace)
+    }
+    let slots = spaceman.WorkspaceId.all_slots()
+    let count = std.num.min(slots.len(), homes_before.len())
+    for index in 0..count {
+        let workspace = slots[index]
+        let from = homes_before[index]
+        let to = output_for(runtime.workspaces, workspace, outputs)
+        if to == from {
+            continue
+        }
+        let floats: Vec<spaceman.PhysicalWindowId> = []
+        for (window, owner) in runtime.workspaces.floating_entries() {
+            if owner == workspace && !stays_on_screen(runtime, window) {
+                floats.push(window)
+            }
+        }
+        for window in floats {
+            if park_table_get(runtime.parked, window) is .Some(recovery) {
+                if display_for_frame(recovery, displays.view_of()) != .Some(from) {
+                    continue
+                }
+                let relocated = translate_frame_to_output(recovery, from, to)
+                let recorded = record_recovery(mut runtime, window, relocated)
+                Backend.log(
+                    "config reload: workspace $workspace moved displays; parked floating $window restores at $relocated (recorded $recorded)",
+                )
+                continue
+            }
+            let .Some(frame) = DisplayWatch.live_window_frame(window) else {
+                continue
+            }
+            if display_for_frame(frame, displays.view_of()) != .Some(from) {
+                continue
+            }
+            let outcome = if visible.contains(workspace) {
+                let target = translate_frame_to_output(frame, from, to)
+                Backend.set_position(window, target)
+            } else {
+                park_window_across(mut runtime, window, from, to, outputs)
+            }
+            Backend.log(
+                "config reload: workspace $workspace moved displays; carry floating $window ($outcome)",
+            )
+        }
+    }
+}
+
+/// Note the displays, then re-park each hidden window still due one. Runs
+/// before focus follow and heal, which would otherwise take a window the
+/// new display uncovered for one the user brought back. A write that fails
+/// (the app is briefly inaccessible) stays due and is retried next time.
+priv fn follow_displays(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    runtime_note_outputs(mut runtime, outputs)
+    if Backend.displays_asleep() || Backend.screen_locked() {
+        return
+    }
+    let due = park_table_awaiting_display(runtime.parked)
+    if due.is_empty() {
+        return
+    }
+    let visible = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for resolved in visible_workspaces(runtime, outputs) {
+        let _ = visible.insert(resolved.workspace)
+    }
+    let displays = outputs.frames()
+    let screens = outputs.screens()
+    let previous: Option<(Vec<spaceman.Rect>, Vec<spaceman.Rect>)> = match runtime.displays.previous {
+        .Some(prev) => .Some((prev.frames(), prev.screens()))
+        .None => .None
+    }
+    // One window-server snapshot serves every due parked window in this
+    // display change instead of copying the window list per window.
+    let server_frames = Backend.window_server_frames()
+    for window in due {
+        // Hidden scratchpad windows intentionally have no workspace owner, but still need to
+        // stay parked off-screen when a newly connected display covers their parking edge.
+        let output: Option<spaceman.Rect> = if stays_on_screen(runtime, window) {
+            .None
+        } else {
+            match runtime.workspaces.residency(window) {
+                .Some(.Scratchpad { shown_on: .None, .. }) => .Some(outputs.main().frame)
+                _ => match runtime.workspaces.workspace_of_any(window) {
+                    .Some(owner) if !visible.contains(owner) => {
+                        .Some(output_for(runtime.workspaces, owner, outputs))
+                    }
+                    _ => .None
+                }
+            }
+        }
+        // A write that fails stays due and is retried next time.
+        let settled = match output {
+            .None => true
+            .Some(target_output) => DisplayWatch.repark_for_displays(
+                mut runtime,
+                window,
+                target_output,
+                displays.view_of(),
+                screens.view_of(),
+                previous,
+                server_frames,
+            )
+        }
+        if settled {
+            park_table_display_settled(mut runtime.parked, window)
+        }
+    }
+}
+
+/// Whether `window` is parked for `displays` now.
+priv fn DisplayWatch.repark_for_displays(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    displays: [spaceman.Rect],
+    screens: [spaceman.Rect],
+    previous: Option<(Vec<spaceman.Rect>, Vec<spaceman.Rect>)>,
+    server_frames: Option<std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    let current = match server_frames {
+        .Some(frames) => frames.get_cloned(window.window_id)
+        .None => Backend.window_server_frame(window)
+    }
+    let .Some(current) = current else {
+        return false
+    }
+    let target = spaceman.Rect.parked_frame_clear_of(output, displays, screens, current)
+    // macOS may hold a parked window above its corner, so its position alone
+    // cannot tell whether the corner moved (a display that grew at the bottom
+    // would show more of it). Leave it only where the corner did not move.
+    let corner_unchanged = match previous {
+        .Some((previous_frames, previous_screens)) => {
+            previous_frames.contains(output)
+                && spaceman.Rect.parked_frame_clear_of(
+                    output,
+                    previous_frames.view_of(),
+                    previous_screens.view_of(),
+                    current,
+                ) == target
+        }
+        .None => false
+    }
+    if corner_unchanged
+        && spaceman.Rect.is_parked_at(current, target, 0)
+        && !spaceman.Rect.shows_on(current, screens)
+    {
+        return true
+    }
+    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
+        return false
+    }
+    let outcome = Backend.set_parked_position(move permit)
+    Backend.log("displays changed: re-park $window at $target ($outcome)")
+    if outcome != .Applied {
+        return false
+    }
+    park_table_park_applied(mut runtime.parked, window, Backend.now())
+    let _ = runtime.omitted_windows.remove(window)
+    true
+}
+
+/// Recover visible, non-parked owned windows whose on-screen window-server
+/// center sits outside every connected display (for example, macOS leaving
+/// a visible window with a bottom-right sliver after disconnecting a larger
+/// external display). Runs before `snapshot` so the window is observed back
+/// on its display instead of omitted and retired.
+priv fn recover_stranded_visible(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    visible: [ResolvedWorkspace],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut failed: u64,
+) needs { Backend } {
+    if runtime_is_cancelled(runtime) || Backend.mouse_down() {
+        return
+    }
+    // A window is stranded only off every physical display: one released
+    // over a Dock or menu-bar strip is still on its display (#393).
+    let displays = outputs.screens()
+    if !DisplayWatch.has_stranded_candidate(runtime, visible, displays.view_of(), server_frames) {
+        return
+    }
+    let .Some(onscreen_frames) = Backend.onscreen_window_frames() else {
+        return
+    }
+    let empty_displays: Vec<spaceman.Rect> = []
+    for resolved in visible {
+        if runtime_is_cancelled(runtime) {
+            return
+        }
+        if !runtime.scope.manages_selector(resolved.selector) {
+            continue
+        }
+        let workspace = resolved.workspace
+        let output = resolved.output
+        let settings = layout_settings(runtime, output)
+        let minimums = runtime.minimum_sizes.clone()
+        let placements = runtime.workspaces.with_engine(workspace) { engine =>
+            let _ = engine.fit_minimums(settings, minimums)
+            engine.placements(settings)
+        }
+        project_deck(mut runtime, workspace, mut placements, settings)
+        let recover_tiles: Vec<spaceman.Placement> = []
+        for placement in placements {
+            let .Some(window) = placement.window else {
+                continue
+            }
+            let .Some(frame) = DisplayWatch.stranded_visible_frame(
+                runtime,
+                window,
+                displays.view_of(),
+                onscreen_frames,
+                server_frames,
+            ) else {
+                continue
+            }
+            if DisplayWatch.window_frame_is_transient(window, frame, displays.view_of()) {
+                continue
+            }
+            Backend.log(
+                "recover stranded tiled $window on workspace $workspace from $frame to ${placement.frame}",
+            )
+            recover_tiles.push(placement)
+        }
+        if !recover_tiles.is_empty() {
+            let cancel = runtime.cancel_policy
+            let results = Backend.apply_managed(recover_tiles.view_of(), settings, cancel)
+            record_results(mut runtime, workspace, results.view_of())
+            let initially_failed = failed_results(results.view_of())
+            let delta = match refit_minimum_sizes(mut runtime, workspace, output, move results) {
+                .Some(status) => status.failed
+                .None => initially_failed
+            }
+            failed = failed + delta
+        }
+        let floating: Vec<spaceman.PhysicalWindowId> = []
+        for (window, owner) in runtime.workspaces.floating_entries() {
+            if owner == workspace {
+                floating.push(window)
+            }
+        }
+        for window in floating {
+            if runtime_is_cancelled(runtime) {
+                return
+            }
+            let .Some(frame) = DisplayWatch.stranded_visible_frame(
+                runtime,
+                window,
+                displays.view_of(),
+                onscreen_frames,
+                server_frames,
+            ) else {
+                continue
+            }
+            if DisplayWatch.window_frame_is_transient(window, frame, displays.view_of()) {
+                Backend.log(
+                    "keep floating $window on workspace $workspace: window-server frame $frame is transient",
+                )
+                continue
+            }
+            let target = spaceman.Rect.onto_displays(frame, empty_displays.view_of(), output)
+            let outcome = Backend.set_position(window, target)
+            Backend.log(
+                "recover stranded floating $window on workspace $workspace from $frame to $target ($outcome)",
+            )
+            match outcome {
+                .Applied | .Gone => {}
+                _ => {
+                    failed = failed + 1
+                }
+            }
+        }
+    }
+}
+
+/// The stranded off-display frame of `window`, if it is a live visible
+/// window whose center sits outside every connected display.
+///
+/// A window in `onscreen_frames` is already proven on screen (such as a
+/// bottom-right sliver). One omitted from `onscreen_frames` because 0 px
+/// overlap any connected display after an unplug is recovered only when
+/// `server_frames` places it off every display (`!shows_on`), Accessibility
+/// still reaches it, and it is neither minimized nor hidden, leaving
+/// ordered-out windows on other Spaces or minimized alone.
+priv fn DisplayWatch.stranded_visible_frame(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    displays: [spaceman.Rect],
+    onscreen_frames: std.BTreeMap<u32, spaceman.Rect>,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> Option<spaceman.Rect> needs { Backend } {
+    if park_table_contains(runtime.parked, window) {
+        return .None
+    }
+    if onscreen_frames.get_cloned(window.window_id) is .Some(frame) {
+        if DisplayWatch.any_contains_center(displays, frame) {
+            return .None
+        }
+        return .Some(frame)
+    }
+    let .Some(frame) = server_frames.get_cloned(window.window_id) else {
+        return .None
+    }
+    if DisplayWatch.any_contains_center(displays, frame)
+        || spaceman.Rect.shows_on(frame, displays)
+    {
+        return .None
+    }
+    if (try Backend.frame(window)) is .Ok(_) && !Backend.confirms_set_aside(window) {
+        .Some(frame)
+    } else {
+        .None
+    }
+}
+
+/// Whether an off-display window-server `frame` of a visible window is a
+/// passing animation rather than a stranded window: while macOS restores a
+/// minimized window or animates Show Desktop / Expose, WindowServer briefly
+/// reports a scaled or edge-pushed frame while Accessibility still reports
+/// the window's own frame. A window is stranded only when Accessibility
+/// agrees on its size and also places it off every display (#710).
+priv fn DisplayWatch.window_frame_is_transient(
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    displays: [spaceman.Rect],
+) -> bool needs { Backend } {
+    let .Ok(own) = (try Backend.frame(window)) else {
+        return false
+    }
+    !own.size_approximately_equals(frame, 2) || DisplayWatch.any_contains_center(displays, own)
+}
+
+/// Where a recovery frame is restored: itself while it shows on a connected
+/// display, otherwise moved onto the main display (its own is gone).
+priv fn restore_target(runtime: WorkspaceRuntime, frame: spaceman.Rect) -> spaceman.Rect {
+    match runtime.displays.known {
+        .Some(outputs) => {
+            let displays = outputs.frames()
+            spaceman.Rect.onto_displays(frame, displays.view_of(), outputs.main().frame)
+        }
+        .None => frame
+    }
+}
+
+/// Whether `record`'s recorded display is no longer connected. A record
+/// loaded from disk (`original_display == .None`, e.g. after an app or
+/// updater restart) counts as gone when no connected display contains its
+/// center.
+priv fn DisplayWatch.original_display_gone(
+    record: ParkRecord,
+    outputs: DisplayOutputs,
+) -> bool {
+    match record.original_display {
+        .Some(id) => !DisplayWatch.has_display_id(outputs.displays(), id)
+        .None => {
+            let frames = outputs.frames()
+            !DisplayWatch.any_contains_center(frames.view_of(), record.original)
+        }
+    }
+}
+
+priv fn DisplayWatch.recovery_target_for(
+    record: ParkRecord,
+    outputs: DisplayOutputs,
+    fallback: spaceman.Rect,
+) -> spaceman.Rect {
+    if DisplayWatch.original_display_gone(record, outputs) {
+        let empty: Vec<spaceman.Rect> = []
+        spaceman.Rect.onto_displays(record.original, empty.view_of(), fallback)
+    } else {
+        let displays = outputs.frames()
+        spaceman.Rect.onto_displays(record.original, displays.view_of(), fallback)
+    }
+}
+
+/// Where a parked window is restored. When the display its recovery frame
+/// was recorded on is unplugged it goes to the main display, even if
+/// another display now covers the old position (#406).
+priv fn recovery_target(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> {
+    let record: ParkRecord = match park_table_record(runtime.parked, window) {
+        .Some(found) => found.to_owned()
+        .None => return .None
+    }
+    match runtime.displays.known {
+        .Some(outputs) => {
+            .Some(DisplayWatch.recovery_target_for(record, outputs, outputs.main().frame))
+        }
+        .None => .Some(record.original)
+    }
+}
+
+/// Pure recovery target for a parked window entering a live workspace.
+///
+/// When a parked float's recorded display is unplugged (or absent after
+/// restart and off every connected display), or when an oversized float's
+/// center lies outside every connected display, clamps onto its owning
+/// workspace's current display (`output_for`) without mutating `runtime.parked`
+/// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and
+/// scratchpad recovery keep `recovery_target` (#406).
+priv fn incoming_recovery_target(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: DisplayOutputs,
+) -> Option<spaceman.Rect> {
+    let record: ParkRecord = match park_table_record(runtime.parked, window) {
+        .Some(found) => found.to_owned()
+        .None => return .None
+    }
+    let owner = runtime.workspaces.workspace_of_any(window)
+    let fallback = match owner {
+        .Some(workspace) => output_for(runtime.workspaces, workspace, outputs)
+        .None => outputs.main().frame
+    }
+    // Only tiled windows are relocated across still-connected displays: a
+    // floating window dragged onto another connected display keeps its actual
+    // display across switches until explicitly moved or that display unplugs.
+    if runtime.workspaces.workspace_of(window).is_some()
+        && !stays_on_screen(runtime, window)
+        && !DisplayWatch.original_display_gone(record, outputs)
+    {
+        let displays = outputs.frames()
+        if display_for_frame(record.original, displays.view_of()) is .Some(recorded_output)
+            && recorded_output != fallback
+        {
+            return .Some(translate_frame_to_output(record.original, recorded_output, fallback))
+        }
+    }
+    .Some(DisplayWatch.recovery_target_for(record, outputs, fallback))
+}
+
+/// The connected display a recovery frame is recorded on.
+priv fn recovery_display(
+    runtime: WorkspaceRuntime,
+    frame: spaceman.Rect,
+) -> Option<str> {
+    match runtime.displays.known {
+        .Some(outputs) => {
+            let displays = outputs.frames()
+            let .Some(display) = display_for_frame(frame, displays.view_of()) else {
+                return .None
+            }
+            for output in outputs.displays() {
+                if output.frame == display {
+                    return .Some(output.id.clone())
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn DisplayWatch.has_display_id(displays: [DisplayOutput], id: str) -> bool {
+    for display in displays {
+        if display.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn DisplayWatch.any_contains_center(
+    displays: [spaceman.Rect],
+    frame: spaceman.Rect,
+) -> bool {
+    for display in displays {
+        if display.contains_center(frame) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn DisplayWatch.previous_output_for(
+    shown_before: [ResolvedWorkspace],
+    workspace: spaceman.WorkspaceId,
+    current_output: spaceman.Rect,
+) -> Option<spaceman.Rect> {
+    for old in shown_before {
+        if old.workspace == workspace {
+            if old.output != current_output {
+                return .Some(old.output)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn DisplayWatch.has_stranded_candidate(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    displays: [spaceman.Rect],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> bool {
+    for resolved in visible {
+        if !runtime.scope.manages_selector(resolved.selector) {
+            continue
+        }
+        for window in runtime.workspaces.windows(resolved.workspace) {
+            if park_table_contains(runtime.parked, window) {
+                continue
+            }
+            if server_frames.get_cloned(window.window_id) is .Some(frame) {
+                if !DisplayWatch.any_contains_center(displays, frame) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn DisplayWatch.live_window_frame(
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> needs { Backend } {
+    if Backend.window_server_frame(window) is .Some(frame) {
+        return .Some(frame)
+    }
+    (try Backend.frame(window)).ok()
+}

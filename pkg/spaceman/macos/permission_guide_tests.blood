@@ -1,0 +1,57 @@
+/// Linux-runnable tests for `PermissionGuide` copy helpers and focus-bitmask decoding.
+namespace spaceman.macos
+
+test "PermissionGuide copy matches oracle across macOS 26, 27.0, and 27.3" {
+    assert PermissionGuide.required_error_for(PERMISSION_LIST_LEGACY)
+        == "Accessibility permission is required"
+    assert PermissionGuide.paused_status_for(PERMISSION_LIST_27_0)
+        == "Paused \u{00b7} Device Control and Data Access required"
+    assert PermissionGuide.instructions(PERMISSION_LIST_LEGACY, .Supported)
+        == "Drag Spaceman into the Accessibility list, or switch it on in System Settings."
+    assert PermissionGuide.instructions(PERMISSION_LIST_27_3, .Protected)
+        == "Click the Privacy & Security notification, or add Spaceman in System & App Protection Override."
+}
+
+test "PermissionGuide.decode_settings_focus reads bits 1 and 2" {
+    let none = PermissionGuide.decode_settings_focus(0i32)
+    assert !none.settings_frontmost && !none.spaceman_active
+
+    let settings = PermissionGuide.decode_settings_focus(2i32)
+    assert settings.settings_frontmost && !settings.spaceman_active
+
+    let spaceman_only = PermissionGuide.decode_settings_focus(4i32)
+    assert !spaceman_only.settings_frontmost && spaceman_only.spaceman_active
+
+    let both = PermissionGuide.decode_settings_focus(6i32)
+    assert both.settings_frontmost && both.spaceman_active
+}
+
+test "PermissionGuide instructions follow 27.0 and 27.3 tiers" {
+    let renamed = PermissionGuide.instructions(PERMISSION_LIST_27_0, .Supported)
+    assert std.text.contains(renamed, "Drag Spaceman into the Device Control and Data Access list")
+
+    let protected = PermissionGuide.instructions(PERMISSION_LIST_27_3, .Protected)
+    assert !std.text.contains(protected, "Drag")
+    assert std.text.contains(protected, "Privacy & Security notification")
+    assert std.text.contains(protected, PERMISSION_LIST_27_3)
+}
+
+test "PermissionGuide running system copy matches list name and drag support" {
+    provide { WorkerNative, Platform.Live } {
+        let name = Platform.permission_list_name()
+        let drag = Platform.permission_drag_support()
+        let copy = PermissionGuide.instructions(name, drag)
+        assert name == PERMISSION_LIST_LEGACY
+            || name == PERMISSION_LIST_27_0
+            || name == PERMISSION_LIST_27_3
+        assert (drag is .Supported) == (name != PERMISSION_LIST_27_3)
+        assert std.text.contains(copy, name)
+        assert std.text.contains(copy, "Drag") == (drag is .Supported)
+        assert PermissionGuide.required_error_for(name) == "$name permission is required"
+        assert PermissionGuide.paused_status_for(name) == "Paused \u{00b7} $name required"
+    }
+    assert PermissionGuide.required_error_for(PERMISSION_LIST_27_0)
+        == "Device Control and Data Access permission is required"
+    assert PermissionGuide.paused_status_for(PERMISSION_LIST_27_3)
+        == "Paused \u{00b7} System & App Protection Override required"
+}

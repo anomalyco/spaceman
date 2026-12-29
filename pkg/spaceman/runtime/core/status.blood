@@ -1,0 +1,167 @@
+/// `CycleStatus` assembly, workspace listing for the HUD and status menu, preview geometry, and
+/// `published_status` (focus-cue attachment without redundant Accessibility IPC).
+namespace spaceman.runtime
+
+priv fn runtime_status(
+    runtime: WorkspaceRuntime,
+    failed: u64,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    runtime_status_for_visible(runtime, failed, visible.view_of(), outputs)
+}
+
+priv fn preview_layout(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect,
+) -> Vec<spaceman.Rect> {
+    let layout = runtime.workspaces.engine(workspace).preview(output)
+    if runtime.workspaces.deck(workspace).is_monocle() {
+        return std.Vec.filled(layout.len(), output)
+    }
+    layout
+}
+
+priv fn runtime_status_for_visible(
+    runtime: WorkspaceRuntime,
+    failed: u64,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let active: Vec<spaceman.WorkspaceId> = []
+    for resolved in visible {
+        if runtime.scope.manages_selector(resolved.selector) {
+            active.push(resolved.workspace)
+        }
+    }
+    let drag_outline: Option<UiDragOutline> = match runtime.gesture {
+        .Some(gesture) => gesture_active_drag_outline(gesture, visible, runtime.workspaces)
+        .None => .None
+    }
+    CycleStatus {
+        missing_frontmost_window: .None
+        close_recheck: earliest_pending_launch_expiry(runtime)
+        space_hold_until: .None
+        active: move active
+        layouts: status_layouts(runtime, visible, outputs)
+        menu: workspace_menu(runtime, visible, outputs)
+        failed
+        hud: .None
+        window_overlay: .None
+        drag_outline
+        ghost_displays: ghost_displays(runtime, visible)
+    }
+}
+
+/// A display's managed, enabled workspaces in configured order.
+priv fn managed_workspaces_for_display(
+    runtime: WorkspaceRuntime,
+    display_id: str,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.WorkspaceId> {
+    let ordered = ordered_workspaces_for_display(runtime, display_id, outputs)
+    let out: Vec<spaceman.WorkspaceId> = []
+    for workspace in ordered {
+        let selector = runtime.workspaces.assignment(workspace)
+        if runtime.workspaces.is_enabled(workspace)
+            && runtime.scope.manages_selector(selector)
+            && outputs.resolve(selector).id == display_id
+        {
+            out.push(workspace)
+        }
+    }
+    out
+}
+
+/// A display's visible workspace and every other one holding windows, in order: the rows of the
+/// HUD and the stops of a swipe.
+priv fn listed_workspaces(
+    runtime: WorkspaceRuntime,
+    display_id: str,
+    current: Option<spaceman.WorkspaceId>,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.WorkspaceId> {
+    let eligible = managed_workspaces_for_display(runtime, display_id, outputs)
+    let out: Vec<spaceman.WorkspaceId> = []
+    for workspace in eligible {
+        if current == .Some(workspace) || !runtime.workspaces.windows(workspace).is_empty() {
+            out.push(workspace)
+        }
+    }
+    out
+}
+
+/// A display's status-menu rows: its visible and occupied workspaces, plus its first empty
+/// enabled workspace (in configured order) when the visible workspace already holds windows.
+priv fn menu_workspaces(
+    runtime: WorkspaceRuntime,
+    display_id: str,
+    current: Option<spaceman.WorkspaceId>,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.WorkspaceId> {
+    let eligible = managed_workspaces_for_display(runtime, display_id, outputs)
+    let next_empty: Option<spaceman.WorkspaceId> = match current {
+        .Some(workspace) if !eligible.contains(workspace)
+            || !runtime.workspaces.windows(workspace).is_empty() =>
+        {
+            match (eligible.find_index { candidate => runtime.workspaces.windows(candidate).is_empty() }) {
+                .Some(index) => .Some(eligible[index])
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    let out: Vec<spaceman.WorkspaceId> = []
+    for workspace in eligible {
+        if current == .Some(workspace)
+            || next_empty == .Some(workspace)
+            || !runtime.workspaces.windows(workspace).is_empty()
+        {
+            out.push(workspace)
+        }
+    }
+    out
+}
+
+/// `workspace`'s menu-bar glyph, its tiles in `preview` space.
+priv fn workspace_preview(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    preview: spaceman.Rect,
+) -> UiHudEvent.Layout {
+    if runtime.workspaces.deck(workspace).is_monocle() {
+        .Fullscreen
+    } else {
+        .Split(preview_layout(runtime, workspace, preview))
+    }
+}
+
+/// What a worker command publishes: its result plus live focus cues (only when a focus Lab is
+/// enabled, avoiding extra Accessibility IPC otherwise).
+priv fn published_status(
+    mut runtime: WorkspaceRuntime,
+    move result: std.Result<CycleStatus, Error>,
+    outputs: DisplayOutputs,
+) -> WorkerResult needs { Backend } {
+    let cues_cache = runtime.cycle_cues_cache.take()
+    let labs = runtime.config.labs()
+    let want_focus_cues = labs.focus_border || labs.dim_inactive_displays
+    let focus_cues = if want_focus_cues {
+        let reported = Backend.focused_window()
+        let effective = effective_focus(runtime, reported)
+        let focused: Option<spaceman.PhysicalWindowId> = if empty_choice_stands(runtime, reported) {
+            .None
+        } else {
+            effective
+        }
+        let cache_view: Option<view CycleCuesCache> = match cues_cache {
+            .Some(cache) => .Some(cache)
+            .None => .None
+        }
+        focus_cues_with(mut runtime, outputs, reported, focused, cache_view)
+    } else {
+        UiFocusCues.default()
+    }
+    .Status { result: move result, focus_cues: move focus_cues }
+}

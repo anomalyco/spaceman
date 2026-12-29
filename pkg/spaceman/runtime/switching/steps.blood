@@ -1,0 +1,51 @@
+/// Workspace steps: `switch next|prev` shows the next or previous workspace of the focused
+/// display, taking the same stops as a swipe; `move next|prev [--follow]` sends the focused window
+/// one step along every enabled workspace of its display. Both stop at the ends.
+namespace spaceman.runtime
+
+/// Shows the visible workspace's neighbor among the focused display's visible and occupied
+/// workspaces, in `settings.workspace_order`. Nothing happens past either end.
+priv fn step_workspace(
+    mut runtime: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let visible = visible_workspaces(runtime, outputs)
+    // The display the focused window (including a dragged pin) is seen on, or with no visible
+    // window focused, the workspace switched to last.
+    let (shown, _) = focused_visible_workspace(mut runtime, visible.view_of(), outputs)?
+    let listed = listed_workspaces(runtime, shown.display_id, .Some(shown.workspace), outputs)
+    match step.target(listed.view_of(), shown.workspace) {
+        .Some(target) => switch_with(mut runtime, target, move outputs, .KeepFocus, .Explicit)?
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}
+
+/// Moves the focused window to the next or previous enabled workspace of the display its workspace
+/// is on, empty ones included, as `move WORKSPACE [--follow]` would. Nothing moves past either
+/// end.
+priv fn move_focused_step(
+    mut runtime: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    follow: spaceman.FollowMode,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let visible = visible_workspaces(runtime, outputs)
+    let (focused, maybe_window) = focused_visible_workspace(mut runtime, visible.view_of(), outputs)?
+    let .Some(window) = maybe_window else {
+        fail .Message("Focused window is unavailable")
+    }
+    let current = match runtime.workspaces.workspace_of_any(window) {
+        .Some(workspace) => workspace
+        .None => focused.workspace
+    }
+    let display_id = outputs.resolve(runtime.workspaces.assignment(current)).id.clone()
+    let ordered = managed_workspaces_for_display(runtime, display_id, outputs)
+    let .Some(target) = step.target(ordered.view_of(), current) else {
+        return runtime_status(runtime, 0, outputs)
+    }
+    match follow {
+        .Follow => move_focused_follow(mut runtime, target, move outputs)?
+        .Stay => move_focused(mut runtime, target, move outputs)?
+    }
+}

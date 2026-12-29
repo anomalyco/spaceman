@@ -1,0 +1,1589 @@
+/// Ported frozen oracle tests for `[labs] window_overlay`, startup gating and refresh cadence,
+/// `[labs] scratchpad`, `move-tab`, and core runtime reliability.
+///
+/// Oracle sources (under `src/app/tests/`):
+/// - `window_overlay.rs` (16 tests)
+/// - `startup.rs` (11 of 13 tests; the 2 `spaceman.store` codec/recovery tests live in `store_tests.blood`)
+/// - `scratchpad.rs` (11 core tests)
+/// - `move_tab.rs` (12 core tests)
+/// - `reliability.rs` (4 core tests)
+namespace spaceman.runtime
+
+priv const WINDOW_OVERLAY_SUITE_BUNDLE: str = "com.example.Test"
+
+@derive(Copy)
+priv struct WindowOverlaySuite {
+}
+
+/// Two tiles on workspace 1, the left one (`test_window(10)`) focused.
+priv fn WindowOverlaySuite.two_tiles() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let left = test_window(10)
+    let right = test_window(20)
+    let windows = [(left, test_frame(50)), (right, test_frame(500))]
+    Backend.TestControl.set_frame(left, test_frame(50))
+    Backend.TestControl.set_frame(right, test_frame(500))
+    Backend.TestControl.set_focused(.Some(left))
+    Backend.TestControl.set_frontmost(.Some(left.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        WINDOW_OVERLAY_SUITE_BUNDLE,
+        left,
+        windows,
+    )))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), left)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), right)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+priv fn WindowOverlaySuite.run_overlay(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.WindowOverlayCommand,
+) -> UiWindowOverlay needs { Backend } {
+    let status = match (try window_overlay_command(mut runtime, command, test_outputs())) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return UiWindowOverlay {}
+        }
+    }
+    match move status.window_overlay {
+        .Some(overlay) => overlay
+        .None => {
+            assert false
+            UiWindowOverlay {}
+        }
+    }
+}
+
+priv fn WindowOverlaySuite.card(
+    overlay: UiWindowOverlay,
+    id: u32,
+) -> UiWindowOverlay.Window {
+    let target = test_window(id)
+    for display in overlay.displays {
+        for entry in display.windows {
+            if entry.window == target {
+                return entry.clone()
+            }
+        }
+    }
+    assert false
+    UiWindowOverlay.Window {
+        window: target
+        bundle_id: .None
+        frame: test_rect(0, 0, 0, 0)
+        workspace: spaceman.WorkspaceId.one()
+        floating: false
+        pinned: false
+        focused: false
+        swaps: []
+    }
+}
+
+/// The main display's cards, back to front, by window ID.
+priv fn WindowOverlaySuite.stacked(overlay: UiWindowOverlay) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for entry in overlay.displays[0].windows {
+        out.push(entry.window.window_id)
+    }
+    out
+}
+
+/// `test_window(10)` tiled across the main display, `test_window(20)` floating at `float_rect`.
+priv fn WindowOverlaySuite.tile_and_float(
+    float_rect: spaceman.Rect,
+    move stacking: Option<Vec<u32>>,
+) -> UiWindowOverlay needs { Backend, Backend.TestControl } {
+    let runtime = WindowOverlaySuite.two_tiles()
+    let _ = WindowOverlaySuite.run_overlay(mut runtime, .ToggleFloat { window: test_window(20) })
+    let screen = test_outputs().main().frame
+    Backend.TestControl.set_server_frame(test_window(10), screen)
+    Backend.TestControl.set_server_frame(test_window(20), float_rect)
+    fake_update_state { mut s =>
+        s.stacking = stacking.clone()
+    }
+    WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+}
+
+priv fn WindowOverlaySuite.scratchpad_lab() -> spaceman.config.Config {
+    test_parse_config("version = 1\n[labs]\nscratchpad = true\n")
+}
+
+/// Windows 10 and 20 tiled on workspace 1 and window 30 parked on workspace 2; window 10 focused.
+priv fn WindowOverlaySuite.scratchpad_runtime(
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let windows = [(w10, test_frame(50)), (w20, test_frame(500)), (w30, test_frame(200))]
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_frame(w30, test_frame(200))
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_frontmost(.Some(w10.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        WINDOW_OVERLAY_SUITE_BUNDLE,
+        w10,
+        windows,
+    )))
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w10)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), w20)
+    test_bind(mut runtime, spaceman.WorkspaceId.two(), w30)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert park_table_contains(runtime.parked, w30)
+    let _ = Backend.TestControl.take_calls()
+    runtime
+}
+
+priv fn WindowOverlaySuite.run_action_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, test_outputs()) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn WindowOverlaySuite.scratchpad(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.Scratchpad.Command,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    test_run_action(mut runtime, .Scratchpad { command }, test_outputs())
+}
+
+priv fn WindowOverlaySuite.scratchpad_ok(
+    mut runtime: WorkspaceRuntime,
+    command: spaceman.Scratchpad.Command,
+) -> CycleStatus needs { Backend } {
+    WindowOverlaySuite.run_action_ok(mut runtime, .Scratchpad { command })
+}
+
+priv fn WindowOverlaySuite.expect_error(move result: std.Result<CycleStatus, Error>) -> str {
+    match move result {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(error) => error.to_str()
+    }
+}
+
+priv fn WindowOverlaySuite.is_on_screen(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let rect = test_frame_of(window)
+    for display in test_outputs().frames() {
+        if display.contains_center(rect) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn WindowOverlaySuite.summoned() -> spaceman.Rect {
+    spaceman.Scratchpad.summon_frame(test_outputs().main().frame, .None)
+}
+
+priv fn WindowOverlaySuite.assert_hidden(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let pad = runtime.workspaces.scratchpad()
+    assert pad.contains(window)
+    let .Some(entry) = pad.entry(window) else {
+        assert false
+        return
+    }
+    assert entry.shown_on == .None
+    assert park_table_contains(runtime.parked, window)
+    assert Backend.TestControl.persisted_parked().contains(window)
+    assert runtime.workspaces.workspace_of_any(window) == .None
+    assert !WindowOverlaySuite.is_on_screen(window)
+}
+
+priv fn WindowOverlaySuite.offset_frame(x: i32, y: i32) -> spaceman.Rect {
+    test_rect(x, y, 400, 300)
+}
+
+/// One tiled window of `com.example.Test` on workspace 1, focused.
+priv fn WindowOverlaySuite.tabbed_runtime(
+    detach: Option<FakeTabDetach>,
+    move config: spaceman.config.Config,
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    let source = test_window(1)
+    fake_update_state { mut s =>
+        s.focused = .Some(source)
+        s.frontmost = .Some(source.app)
+        s.observation = .Some(test_observation_for(
+            WINDOW_OVERLAY_SUITE_BUNDLE,
+            source,
+            test_frame(0),
+        ))
+        s.tab_detach = detach
+        s.frames.insert(source, test_frame(0))
+    }
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), source)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let _ = Backend.TestControl.take_calls()
+    (move runtime, source)
+}
+
+priv fn WindowOverlaySuite.run_move_tab(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    follow: spaceman.FollowMode,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    test_run_action(mut runtime, .MoveTab { target, follow }, test_outputs())
+}
+
+priv fn WindowOverlaySuite.run_move_tab_ok(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    follow: spaceman.FollowMode,
+) -> CycleStatus needs { Backend } {
+    WindowOverlaySuite.run_action_ok(mut runtime, .MoveTab { target, follow })
+}
+
+priv fn WindowOverlaySuite.was_applied(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window: applied_window, .. } {
+            if applied_window == window {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn WindowOverlaySuite.has_any_apply() -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply {
+            return true
+        }
+    }
+    false
+}
+
+priv fn WindowOverlaySuite.has_detach_call(
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .DetachTab { window: detached } {
+            if detached == window {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn WindowOverlaySuite.focus_calls() -> Vec<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            out.push(window)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// window_overlay.rs (16 tests)
+// ---------------------------------------------------------------------------
+
+test "window_overlay: snapshot lists each visible window title-free with its swaps" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+
+        let main = overlay.displays[0].clone()
+        assert main.id == "main-id"
+        assert main.workspace == spaceman.WorkspaceId.one()
+        assert !main.fullscreen
+        assert main.screen == test_outputs().main().frame
+        let left = WindowOverlaySuite.card(overlay, 10)
+        let right = WindowOverlaySuite.card(overlay, 20)
+        assert left.bundle_id == .Some("com.example.Test")
+        assert !left.floating && !left.pinned
+        assert left.swaps == [.Right]
+        assert right.swaps == [.Left]
+
+        // Every numbered workspace can be sent to; the first five sit on this display.
+        let listed: Vec<spaceman.WorkspaceId> = []
+        for entry in main.workspaces {
+            listed.push(entry.workspace)
+        }
+        assert listed == spaceman.WorkspaceId.numbered()
+        let one = main.workspaces[0].clone()
+        assert one.is_occupied() && one.on_this_display
+        assert one.display == 1 && one.visible
+        assert !main.workspaces[1].visible
+        assert one.windows == 2
+        assert one.apps == ["com.example.Test"]
+        let six = main.workspaces[5].clone()
+        assert !six.is_occupied() && !six.on_this_display
+        assert six.display == 2 && six.visible
+        assert six.apps.is_empty()
+        assert left.focused && !right.focused
+        // Nothing a window shows but its app: Show carries no title field at all.
+        assert !std.text.contains("$overlay", "title")
+    }
+}
+
+test "window_overlay: floating an unfocused window floats that window not the focused one" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let overlay = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(20) },
+        )
+
+        assert runtime.workspaces.workspace_of(test_window(20)) == .None
+        assert runtime.workspaces.floating_workspace_of(test_window(20)) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.one())
+        assert WindowOverlaySuite.card(overlay, 20).floating
+        assert WindowOverlaySuite.card(overlay, 10).swaps.is_empty()
+
+        // And back: it tiles again.
+        let back = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(20) },
+        )
+        assert runtime.workspaces.workspace_of(test_window(20)) == .Some(spaceman.WorkspaceId.one())
+        assert !WindowOverlaySuite.card(back, 20).floating
+    }
+}
+
+test "window_overlay: pinning an unfocused window pins that window" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let overlay = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .TogglePin { window: test_window(20) },
+        )
+
+        assert runtime.workspaces.is_pinned(test_window(20))
+        assert !runtime.workspaces.is_pinned(test_window(10))
+        let pinned = WindowOverlaySuite.card(overlay, 20)
+        assert pinned.pinned && pinned.floating
+
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .TogglePin { window: test_window(20) },
+        )
+        assert !runtime.workspaces.is_pinned(test_window(20))
+    }
+}
+
+test "window_overlay: sending an unfocused window moves it without moving focus or pointer" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let overlay = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .MoveTo { window: test_window(20), workspace: spaceman.WorkspaceId.two() },
+        )
+
+        assert runtime.workspaces.workspace_of(test_window(20)) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(test_window(10)) == .Some(spaceman.WorkspaceId.one())
+        for entry in overlay.displays[0].windows {
+            assert entry.window != test_window(20)
+        }
+        assert overlay.displays[0].workspaces[0].windows == 1
+        assert overlay.displays[0].workspaces[1].windows == 1
+        assert overlay.displays[0].workspaces[1].apps == ["com.example.Test"]
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .WarpPointer | .Focus => assert false
+                _ => {}
+            }
+        }
+    }
+}
+
+test "window_overlay: swapping an unfocused tile swaps it with its neighbour" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let before = runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows()
+        assert before == [test_window(10), test_window(20)]
+
+        let overlay = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .Swap { window: test_window(20), direction: .Left },
+        )
+
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows()
+            == [test_window(20), test_window(10)]
+        assert WindowOverlaySuite.card(overlay, 20).swaps == [.Right]
+    }
+}
+
+test "window_overlay: fullscreen layout from a card puts that window in front and shows only it" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let overlay = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFullscreen { window: test_window(20) },
+        )
+
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert overlay.displays[0].fullscreen
+        let shown: Vec<spaceman.PhysicalWindowId> = []
+        for entry in overlay.displays[0].windows {
+            shown.push(entry.window)
+        }
+        assert shown == [test_window(20)]
+        assert overlay.displays[0].windows[0].swaps.is_empty()
+    }
+}
+
+test "window_overlay: hidden minimized and dismissed windows have no cards even with live ax frames" {
+    provide { Backend.Memory } {
+        for floating in [false, true] {
+            let runtime = WindowOverlaySuite.two_tiles()
+            if floating {
+                let _ = WindowOverlaySuite.run_overlay(
+                    mut runtime,
+                    .ToggleFloat { window: test_window(20) },
+                )
+            }
+            fake_update_state { mut s =>
+                let _ = s.ordered_out.insert(20u32)
+            }
+            assert Backend.window_server_frame(test_window(20)).is_some()
+            assert (try Backend.frame(test_window(20))) is .Ok(_)
+            let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+            assert overlay.displays[0].windows.len() == 1
+            assert overlay.displays[0].windows[0].window == test_window(10)
+        }
+    }
+}
+
+test "window_overlay: missing window server evidence never falls back to a layout frame" {
+    provide { Backend.Memory } {
+        for floating in [false, true] {
+            for unavailable in [false, true] {
+                let runtime = WindowOverlaySuite.two_tiles()
+                if floating {
+                    let _ = WindowOverlaySuite.run_overlay(
+                        mut runtime,
+                        .ToggleFloat { window: test_window(20) },
+                    )
+                }
+                fake_update_state { mut s =>
+                    let _ = s.frames.remove(test_window(20))
+                    let _ = s.server_frames.remove(test_window(20))
+                    s.server_snapshot_unavailable = unavailable
+                }
+                let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+                for display in overlay.displays {
+                    for entry in display.windows {
+                        assert entry.window != test_window(20) && !unavailable
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "window_overlay: off-display empty and parking-strip frames have no cards" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let screen = outputs.main().frame
+        let invalid = [
+            test_rect(-10000, 20, 400, 300),
+            test_rect(50, 20, 0, 300),
+            test_rect(50, 20, 400, 0),
+            test_rect(50, 20, -10, 300),
+            test_rect(screen.x + screen.width - 1, 20, 400, 300),
+            outputs.displays[1].frame,
+        ]
+        for floating in [false, true] {
+            for rect in invalid {
+                let runtime = WindowOverlaySuite.two_tiles()
+                if floating {
+                    let _ = WindowOverlaySuite.run_overlay(
+                        mut runtime,
+                        .ToggleFloat { window: test_window(20) },
+                    )
+                }
+                Backend.TestControl.set_server_frame(test_window(20), rect)
+                let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+                for entry in overlay.displays[0].windows {
+                    assert entry.window != test_window(20)
+                }
+            }
+        }
+    }
+}
+
+test "window_overlay: a visible float with its center off display still has a card" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(20) },
+        )
+        let rect = test_rect(-300, 100, 400, 300)
+        Backend.TestControl.set_server_frame(test_window(20), rect)
+        // AX observations may omit a window temporarily; fresh CG visibility is sufficient.
+        Backend.TestControl.set_observation(.None)
+        let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        assert WindowOverlaySuite.card(overlay, 20).frame == rect
+    }
+}
+
+test "window_overlay: fullscreen layout skips an ordered-out front tile for the visible one" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFullscreen { window: test_window(20) },
+        )
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(20u32)
+        }
+
+        let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        let shown: Vec<spaceman.PhysicalWindowId> = []
+        for entry in overlay.displays[0].windows {
+            shown.push(entry.window)
+        }
+        assert shown == [test_window(10)]
+    }
+}
+
+test "window_overlay: a pinned float straddling two displays gets one card where its center sits" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .TogglePin { window: test_window(20) },
+        )
+        // Center is at x=1050 (secondary: 1000..2000), while 150px overlaps main (0..1000).
+        let straddling = test_rect(850, 100, 400, 300)
+        Backend.TestControl.set_server_frame(test_window(20), straddling)
+
+        let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        let cards: Vec<str> = []
+        for display in overlay.displays {
+            let found = false
+            for entry in display.windows {
+                if entry.window == test_window(20) {
+                    found = true
+                }
+            }
+            if found {
+                cards.push(display.id.clone())
+            }
+        }
+        assert cards == ["secondary-id"]
+    }
+}
+
+test "window_overlay: a float wholly behind a tile has no card" {
+    provide { Backend.Memory } {
+        let behind = WindowOverlaySuite.tile_and_float(
+            test_rect(600, 100, 300, 300),
+            .Some([10u32, 20u32]),
+        )
+        assert WindowOverlaySuite.stacked(behind) == [10u32]
+        let in_front = WindowOverlaySuite.tile_and_float(
+            test_rect(600, 100, 300, 300),
+            .Some([20u32, 10u32]),
+        )
+        assert WindowOverlaySuite.stacked(in_front) == [10u32, 20u32]
+    }
+}
+
+test "window_overlay: a float peeking out from behind a tile is listed behind it" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(20) },
+        )
+        Backend.TestControl.set_server_frame(test_window(10), test_rect(0, 20, 700, 780))
+        Backend.TestControl.set_server_frame(test_window(20), test_rect(500, 100, 400, 300))
+        fake_update_state { mut s => s.stacking = .Some([10u32, 20u32]) }
+        let overlay = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        assert WindowOverlaySuite.stacked(overlay) == [20u32, 10u32]
+    }
+}
+
+test "window_overlay: overlapping floats follow window server stacking not their ids" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(10) },
+        )
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .ToggleFloat { window: test_window(20) },
+        )
+        Backend.TestControl.set_server_frame(test_window(10), test_rect(100, 100, 400, 300))
+        Backend.TestControl.set_server_frame(test_window(20), test_rect(300, 200, 400, 300))
+
+        fake_update_state { mut s => s.stacking = .Some([10u32, 20u32]) }
+        let first = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        assert WindowOverlaySuite.stacked(first) == [20u32, 10u32]
+
+        fake_update_state { mut s => s.stacking = .Some([20u32, 10u32]) }
+        let second = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        assert WindowOverlaySuite.stacked(second) == [10u32, 20u32]
+
+        // A float in front that hides the other whole leaves it no card.
+        Backend.TestControl.set_server_frame(test_window(20), test_rect(150, 150, 100, 100))
+        fake_update_state { mut s => s.stacking = .Some([10u32, 20u32]) }
+        let hidden = WindowOverlaySuite.run_overlay(mut runtime, .Snapshot)
+        assert WindowOverlaySuite.stacked(hidden) == [10u32]
+    }
+}
+
+test "window_overlay: without stacking evidence every window keeps its card tiles then floats" {
+    provide { Backend.Memory } {
+        let cases: Vec<Option<Vec<u32>>> = [.None, .Some([]), .Some([999u32])]
+        for stacking in cases {
+            for _ in 0..2 {
+                let overlay = WindowOverlaySuite.tile_and_float(
+                    test_rect(600, 100, 300, 300),
+                    stacking.clone(),
+                )
+                assert WindowOverlaySuite.stacked(overlay) == [10u32, 20u32]
+            }
+        }
+        // A window the order leaves out sits at the back but hides nothing; one it lists still
+        // hides what is behind it.
+        let only_float = WindowOverlaySuite.tile_and_float(
+            test_rect(600, 100, 300, 300),
+            .Some([20u32]),
+        )
+        assert WindowOverlaySuite.stacked(only_float) == [10u32, 20u32]
+        let only_tile = WindowOverlaySuite.tile_and_float(
+            test_rect(600, 100, 300, 300),
+            .Some([10u32]),
+        )
+        assert WindowOverlaySuite.stacked(only_tile) == [10u32]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// startup.rs (11 of 13 tests; 2 store tests live in pkg/spaceman/store/store_tests.blood)
+// ---------------------------------------------------------------------------
+
+test "window_overlay: startup first-run setup tour holds tiling until it finishes" {
+    let startup = tiling_startup_new(TilingStartup.Options {
+        setup_tour_open: true
+        paused_after_skip: false
+    })
+    assert tiling_startup_accessibility_granted(startup) == .AfterSetup
+    assert tiling_startup_accessibility_granted(startup) == .AfterSetup
+    assert tiling_startup_finished(mut startup) == .Now
+    assert tiling_startup_accessibility_granted(startup) == .Now
+}
+
+test "window_overlay: startup skip persists pause across launches until arrange or headless resume" {
+    let startup = tiling_startup_new(TilingStartup.Options {
+        setup_tour_open: true
+        paused_after_skip: false
+    })
+    tiling_startup_mark_skipped(mut startup)
+    assert !tiling_startup_is_held(startup)
+    assert tiling_startup_is_paused_after_skip(startup)
+    assert tiling_startup_prevents_startup(startup)
+    assert tiling_startup_accessibility_granted(startup) == .PausedAfterSkip
+
+    let relaunched = tiling_startup_new(TilingStartup.Options {
+        setup_tour_open: false
+        paused_after_skip: true
+    })
+    assert !tiling_startup_is_held(relaunched)
+    assert tiling_startup_is_paused_after_skip(relaunched)
+    assert tiling_startup_prevents_startup(relaunched)
+    assert tiling_startup_accessibility_granted(relaunched) == .PausedAfterSkip
+
+    tiling_startup_open_arrange_preview(mut relaunched)
+    assert tiling_startup_is_held(relaunched)
+    assert tiling_startup_is_paused_after_skip(relaunched)
+    assert tiling_startup_accessibility_granted(relaunched) == .AfterSetup
+
+    tiling_startup_mark_skipped(mut relaunched)
+    assert !tiling_startup_is_held(relaunched)
+    assert tiling_startup_is_paused_after_skip(relaunched)
+
+    assert tiling_startup_finished(mut relaunched) == .Now
+    assert !tiling_startup_is_held(relaunched)
+    assert !tiling_startup_is_paused_after_skip(relaunched)
+    assert !tiling_startup_prevents_startup(relaunched)
+    assert tiling_startup_accessibility_granted(relaunched) == .Now
+}
+
+test "window_overlay: startup manual tour reopen does not hold tiling" {
+    let startup = tiling_startup_new(TilingStartup.Options {
+        setup_tour_open: false
+        paused_after_skip: false
+    })
+    assert !tiling_startup_prevents_startup(startup)
+    assert tiling_startup_accessibility_granted(startup) == .Now
+    assert tiling_startup_finished(mut startup) == .Now
+}
+
+test "window_overlay: startup mouse gesture requires position change without resize" {
+    let start = test_rect(100, 100, 800, 600)
+    assert !is_window_drag(start, start)
+    assert is_window_drag(start, test_rect(120, 110, 800, 600))
+    assert !is_window_drag(start, test_rect(120, 100, 780, 600))
+    assert is_window_resize(start, test_rect(100, 100, 760, 600))
+}
+
+test "window_overlay: startup management scope rejects unknown values" {
+    assert (try ManagementScope.parse("secondary")) is .Ok(_)
+    assert (try ManagementScope.parse("typo")) is .Err(_)
+}
+
+test "window_overlay: startup activation settling defers refresh without an ax event" {
+    assert !refresh_due(RefreshGate {
+        window_created: false
+        event_dirty: false
+        fallback_due: true
+        activation_ready: false
+    })
+    assert refresh_due(RefreshGate {
+        window_created: false
+        event_dirty: false
+        fallback_due: true
+        activation_ready: true
+    })
+}
+
+test "window_overlay: startup fallback retile backs off once idle" {
+    let active = spaceman.duration_from_secs(FALLBACK_REFRESH_INTERVAL_SECS)
+    let idle = spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS)
+    let recent_ms = RECENT_ACTIVITY_SECS * 1_000
+    assert fallback_refresh_interval(spaceman.duration_from_ms(0)) == active
+    assert fallback_refresh_interval(spaceman.duration_from_ms(recent_ms - 1)) == active
+    assert fallback_refresh_interval(spaceman.duration_from_ms(recent_ms)) == idle
+}
+
+test "window_overlay: startup opening rechecks expire and ignore previous frontmost app" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let app = test_window(1).app
+        let other = test_app_launch(app.pid, app.launched_at + 1)
+        let settle = spaceman.duration_from_ms(WINDOW_OPENING_SETTLE_MS)
+        let until: Option<std.time.Instant> = .Some(spaceman.instant_add(now, settle))
+        assert opening_recheck(now, until, .Some(app), .Some(other)).is_none()
+        assert opening_recheck(now, .None, .Some(app), .Some(app)).is_none()
+        assert opening_recheck(
+            spaceman.instant_add(now, settle),
+            until,
+            .Some(app),
+            .Some(app),
+        ).is_none()
+    }
+}
+
+test "window_overlay: startup window creation bypasses activation settling" {
+    assert refresh_due(RefreshGate {
+        window_created: true
+        event_dirty: true
+        fallback_due: false
+        activation_ready: false
+    })
+    assert !refresh_due(RefreshGate {
+        window_created: false
+        event_dirty: true
+        fallback_due: false
+        activation_ready: false
+    })
+}
+
+test "window_overlay: startup cancelled cycle rechecks at opening cadence until window closes" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let retry = spaceman.duration_from_ms(CANCELLED_CYCLE_RETRY_MS)
+        let recheck = spaceman.duration_from_ms(WINDOW_OPENING_RECHECK_MS)
+        let until: Option<std.time.Instant> = .Some(spaceman.instant_add(now, retry))
+        assert cancelled_cycle_recheck(now, until) == .Some(spaceman.instant_add(now, recheck))
+        assert cancelled_cycle_recheck(now, .None).is_none()
+        assert cancelled_cycle_recheck(spaceman.instant_add(now, retry), until).is_none()
+        assert spaceman.duration_lt(
+            recheck,
+            spaceman.duration_from_secs(FALLBACK_REFRESH_INTERVAL_SECS),
+        )
+    }
+}
+
+test "window_overlay: startup setup requests keeps pending manual start until consumed" {
+    let request = setup_requests_default()
+    assert setup_requests_take_pending_start(mut request) == .Automatic
+    setup_requests_note_pending_start(mut request, .Automatic)
+    assert setup_requests_take_pending_start(mut request) == .Automatic
+    setup_requests_note_pending_start(mut request, .Manual)
+    // A subsequent automatic note does not clear an already-sticky manual resume intent.
+    setup_requests_note_pending_start(mut request, .Automatic)
+    assert setup_requests_consume_start(mut request, .Manual) == .Manual
+    // Must NOT short-circuit when origin is .Manual: sticky flag must now be cleared.
+    assert setup_requests_take_pending_start(mut request) == .Automatic
+    // Deferred arrange/FinishSetup passing .Automatic still consumes sticky intent.
+    setup_requests_note_pending_start(mut request, .Manual)
+    assert setup_requests_consume_start(mut request, .Automatic) == .Manual
+    assert setup_requests_take_pending_start(mut request) == .Automatic
+}
+
+// ---------------------------------------------------------------------------
+// scratchpad.rs (11 core tests)
+// ---------------------------------------------------------------------------
+
+test "window_overlay: scratchpad marking a tiled window parks it durably and reflows siblings" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let original = test_frame_of(marked)
+
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+
+        WindowOverlaySuite.assert_hidden(runtime, marked)
+        assert park_table_get(runtime.parked, marked) == .Some(original)
+        assert Backend.TestControl.persisted_parked().get_cloned(marked) == .Some(original)
+        let calls = Backend.TestControl.recorded_calls()
+        let .Some(persisted_at) = (calls.find_index { call => call == .Persist }) else {
+            assert false
+            return
+        }
+        let .Some(moved_at) = (calls.find_index { call =>
+            match call {
+                .SetPosition { window, .. } => window == marked
+                _ => false
+            }
+        }) else {
+            assert false
+            return
+        }
+        assert persisted_at < moved_at
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows()
+            == [test_window(20)]
+        assert test_frame_of(test_window(20)) == test_outputs().main().frame
+        assert test_focused() == .Some(test_window(20))
+
+        // Later cycles leave it hidden instead of recovering it as a stray window.
+        for _ in 0..3 {
+            let _ = WindowOverlaySuite.run_action_ok(mut runtime, .Retile)
+            WindowOverlaySuite.assert_hidden(runtime, marked)
+        }
+    }
+}
+
+test "window_overlay: scratchpad summoning on workspace two floats it centred without disturbing tiles" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        let _ = WindowOverlaySuite.run_action_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        let tile = test_frame_of(test_window(30))
+        assert tile == test_outputs().main().frame
+
+        let status = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+
+        assert status.hud.is_some()
+        assert test_frame_of(marked) == WindowOverlaySuite.summoned()
+        assert runtime.workspaces.floating_workspace_of(marked) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.is_manual_float(marked)
+        let .Some(entry) = runtime.workspaces.scratchpad().entry(marked) else {
+            assert false
+            return
+        }
+        assert entry.shown_on == .Some(spaceman.WorkspaceId.two())
+        assert !park_table_contains(runtime.parked, marked)
+        assert !Backend.TestControl.persisted_parked().contains(marked)
+        assert test_focused() == .Some(marked)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.two()).bound_windows()
+            == [test_window(30)]
+        assert test_frame_of(test_window(30)) == tile
+        for _ in 0..3 {
+            let _ = WindowOverlaySuite.run_action_ok(mut runtime, .Retile)
+            assert test_frame_of(marked) == WindowOverlaySuite.summoned()
+            assert runtime.workspaces.workspace_of(marked) == .None
+        }
+
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+
+        WindowOverlaySuite.assert_hidden(runtime, marked)
+        assert park_table_get(runtime.parked, marked) == .Some(WindowOverlaySuite.summoned())
+        assert test_focused() == .Some(test_window(30))
+        assert test_frame_of(test_window(30)) == tile
+    }
+}
+
+test "window_overlay: scratchpad marking a shown window tiles it on the current workspace" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        let _ = WindowOverlaySuite.run_action_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+
+        assert !runtime.workspaces.scratchpad().contains(marked)
+        assert !runtime.workspaces.is_manual_float(marked)
+        assert runtime.workspaces.workspace_of(marked) == .Some(spaceman.WorkspaceId.two())
+        let bound = runtime.workspaces.engine(spaceman.WorkspaceId.two()).bound_windows()
+        assert bound.len() == 2
+        assert (bound.find_index { win => win == test_window(30) }).is_some()
+        assert !park_table_contains(runtime.parked, marked)
+    }
+}
+
+test "window_overlay: scratchpad toggles cycle through several windows" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        Backend.TestControl.set_focused(.Some(test_window(20)))
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().is_empty()
+
+        for expected in [10u32, 20u32, 10u32] {
+            let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+            let shown = runtime.workspaces.scratchpad().shown_on(spaceman.WorkspaceId.one())
+            assert shown == [test_window(expected)]
+            assert WindowOverlaySuite.is_on_screen(test_window(expected))
+            let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+            WindowOverlaySuite.assert_hidden(runtime, test_window(expected))
+        }
+        WindowOverlaySuite.assert_hidden(runtime, test_window(20))
+    }
+}
+
+test "window_overlay: scratchpad closed window is pruned with its recovery frame" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let closed = test_window(10)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        Backend.TestControl.remove_frame(closed)
+
+        let _ = WindowOverlaySuite.run_action_ok(mut runtime, .Retile)
+
+        assert !runtime.workspaces.scratchpad().contains(closed)
+        assert !park_table_contains(runtime.parked, closed)
+        assert !Backend.TestControl.persisted_parked().contains(closed)
+        assert WindowOverlaySuite.expect_error(WindowOverlaySuite.scratchpad(mut runtime, .Toggle))
+            == "Scratchpad is empty"
+    }
+}
+
+test "window_overlay: scratchpad shown window hides when workspace switches away and stays hidden" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Toggle)
+        assert runtime.workspaces.floating_workspace_of(marked) == .Some(spaceman.WorkspaceId.one())
+
+        let _ = WindowOverlaySuite.run_action_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        WindowOverlaySuite.assert_hidden(runtime, marked)
+
+        let _ = WindowOverlaySuite.run_action_ok(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.one() },
+        )
+        let _ = WindowOverlaySuite.run_action_ok(mut runtime, .Retile)
+        WindowOverlaySuite.assert_hidden(runtime, marked)
+        assert WindowOverlaySuite.is_on_screen(test_window(20))
+    }
+}
+
+test "window_overlay: scratchpad pause restores hidden windows without leaks" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let original = test_frame_of(marked)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+
+        let result = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+
+        assert result == .Some(.Restored { failed: 0 })
+        assert runtime.parked_len() == 0
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert runtime.workspaces.scratchpad().is_empty()
+        assert test_frame_of(marked) == original
+    }
+}
+
+test "window_overlay: scratchpad crash while hidden restores window on next start" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let original = test_frame_of(marked)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+        let persisted = Backend.TestControl.persisted_parked()
+        let _ = Backend.TestControl.take_calls()
+
+        // A new agent starts from parked-windows.json alone: the scratchpad is not persisted.
+        let restarted = WorkspaceRuntime.new(
+            .Both,
+            move persisted,
+            WindowOverlaySuite.scratchpad_lab(),
+            .None,
+        )
+        let _ = test_cycle_ok(mut restarted, test_outputs())
+
+        assert !park_table_contains(restarted.parked, marked)
+        assert !Backend.TestControl.persisted_parked().contains(marked)
+        let after = test_frame_of(marked)
+        assert after.x == original.x && after.y == original.y
+    }
+}
+
+test "window_overlay: scratchpad turning the lab off brings hidden windows back" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+        let marked = test_window(10)
+        let _ = WindowOverlaySuite.scratchpad_ok(mut runtime, .Mark)
+
+        runtime.replace_config(spaceman.config.Config.default())
+        let _ = WindowOverlaySuite.run_action_ok(mut runtime, .Retile)
+
+        assert runtime.workspaces.scratchpad().is_empty()
+        assert !park_table_contains(runtime.parked, marked)
+        assert !Backend.TestControl.persisted_parked().contains(marked)
+        assert WindowOverlaySuite.is_on_screen(marked)
+    }
+}
+
+test "window_overlay: scratchpad does nothing while the lab is off" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(spaceman.config.Config.default())
+
+        for command in [spaceman.Scratchpad.Command.Mark, .Toggle] {
+            let message = WindowOverlaySuite.expect_error(
+                WindowOverlaySuite.scratchpad(mut runtime, command),
+            )
+            assert std.text.starts_with(message, "Scratchpad is off")
+        }
+
+        assert runtime.workspaces.scratchpad().is_empty()
+        assert !park_table_contains(runtime.parked, test_window(10))
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().len() == 2
+        for call in Backend.TestControl.recorded_calls() {
+            assert !(call is .SetPosition)
+        }
+    }
+}
+
+test "window_overlay: scratchpad empty toggle is a clean no-op" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.scratchpad_runtime(WindowOverlaySuite.scratchpad_lab())
+
+        assert WindowOverlaySuite.expect_error(WindowOverlaySuite.scratchpad(mut runtime, .Toggle))
+            == "Scratchpad is empty"
+        assert Backend.TestControl.recorded_calls().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// move_tab.rs (12 core tests)
+// ---------------------------------------------------------------------------
+
+test "window_overlay: move_tab detached tab goes straight to hidden workspace and focus stays on source" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.NewWindow { window: tab, frame: WindowOverlaySuite.offset_frame(100, 100) }),
+            spaceman.config.Config.default(),
+        )
+
+        let status = WindowOverlaySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.two(),
+            .Stay,
+        )
+
+        assert WindowOverlaySuite.has_detach_call(source)
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, tab)
+        assert !WindowOverlaySuite.was_applied(tab)
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.one()) == [source]
+        assert WindowOverlaySuite.focus_calls() == [source]
+        assert test_focused() == .Some(source)
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(tab)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.tab_detach.is_none()
+        assert status.hud.is_some()
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+    }
+}
+
+test "window_overlay: move_tab detached tab ignores the app route rule" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '$WINDOW_OVERLAY_SUITE_BUNDLE'\naction = 'route'\nworkspace = 3",
+        )
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.NewWindow { window: tab, frame: WindowOverlaySuite.offset_frame(100, 100) }),
+            move config,
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.windows(test_ws(3)).is_empty()
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "window_overlay: move_tab follow switches to target and focuses detached tab" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.NewWindow { window: tab, frame: WindowOverlaySuite.offset_frame(100, 100) }),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Follow)
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert !park_table_contains(runtime.parked, tab)
+        assert test_focused() == .Some(tab)
+        assert park_table_contains(runtime.parked, source)
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "window_overlay: move_tab detached tab tiles on a target visible on another display" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.NewWindow { window: tab, frame: WindowOverlaySuite.offset_frame(100, 100) }),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.six(), .Stay)
+
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.six())
+        assert !park_table_contains(runtime.parked, tab)
+        assert test_frame_of(tab).x >= 1000
+        assert WindowOverlaySuite.focus_calls() == [source]
+        assert focus_tracker_guarded_window(runtime.focus) == .None
+    }
+}
+
+test "window_overlay: move_tab appkit tab group keeps its slot for next tab and sends moved tab" {
+    provide { Backend.Memory } {
+        let next = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.TabGroup { next, moved_to: WindowOverlaySuite.offset_frame(300, 300) }),
+            spaceman.config.Config.default(),
+        )
+        let slot = runtime.workspaces.engine(spaceman.WorkspaceId.one()).slot_for_window(source)
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).slot_for_window(next) == slot
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.one()) == [next]
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, source)
+        assert WindowOverlaySuite.focus_calls() == [next]
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "window_overlay: move_tab appkit tab group sends moved tab when ignore rule matches next tab" {
+    provide { Backend.Memory } {
+        let source = test_window(1)
+        let next = test_window(2)
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: source.app
+                        bundle_id: WINDOW_OVERLAY_SUITE_BUNDLE
+                    }
+                    focused: .Some(source)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: source
+                            frame: test_frame(0)
+                            resizable: true
+                            title: .Some("Work Document")
+                            document: .None
+                        },
+                    ]
+                },
+            ]
+        }
+        fake_update_state { mut s =>
+            s.focused = .Some(source)
+            s.frontmost = .Some(source.app)
+            s.observation = .Some(obs.clone())
+            s.tab_detach = .Some(.TabGroup {
+                next
+                moved_to: WindowOverlaySuite.offset_frame(300, 300)
+            })
+            s.frames.insert(source, test_frame(0))
+        }
+        let config_source = "version = 1\n"
+        config_source.push("[[rules]]\nbundle_id = '$WINDOW_OVERLAY_SUITE_BUNDLE'\ntitle = 'Work Document'\naction = 'tile'\n")
+        config_source.push("[[rules]]\nbundle_id = '$WINDOW_OVERLAY_SUITE_BUNDLE'\naction = 'ignore'")
+        let config = test_parse_config(config_source)
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), source)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Follow)
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.one()).is_empty()
+        assert runtime.workspaces.workspace_of_any(next) == .None
+        assert !park_table_contains(runtime.parked, next)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.two())
+        assert test_focused() == .Some(source)
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "window_overlay: move_tab single-tab window moves whole like move" {
+    provide { Backend.Memory } {
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .None,
+            spaceman.config.Config.default(),
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+
+        assert WindowOverlaySuite.has_detach_call(source)
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, source)
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.one()).is_empty()
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "window_overlay: move_tab single-tab window with follow moves and switches" {
+    provide { Backend.Memory } {
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .None,
+            spaceman.config.Config.default(),
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Follow)
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.two())
+        assert !park_table_contains(runtime.parked, source)
+    }
+}
+
+test "window_overlay: move_tab late window is claimed by a prompt re-observation" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let status = WindowOverlaySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.two(),
+            .Stay,
+        )
+
+        assert runtime.tab_detach.is_some()
+        let .Some(recheck) = status.close_recheck else {
+            assert false
+            return
+        }
+        let deadline = spaceman.instant_add(
+            Backend.now(),
+            spaceman.duration_from_ms(TAB_DETACH_RECHECK_MS),
+        )
+        assert spaceman.instant_le(recheck, deadline)
+
+        Backend.TestControl.open_window(tab, WindowOverlaySuite.offset_frame(100, 100))
+        Backend.TestControl.set_focused(.Some(tab))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, tab)
+        assert test_focused() == .Some(source)
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "window_overlay: move_tab expired detach drops cleanly and later windows open normally" {
+    provide { Backend.Memory } {
+        let late = test_window(2)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+        let .Some(pending) = std.mem.replace(mut runtime.tab_detach, .None) else {
+            assert false
+            return
+        }
+        pending.expires_at = Backend.now()
+        runtime.tab_detach = .Some(move pending)
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.tab_detach.is_none()
+        assert status.close_recheck == .None
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+
+        Backend.TestControl.open_window(late, WindowOverlaySuite.offset_frame(100, 100))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(late) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.two()).is_empty()
+    }
+}
+
+test "window_overlay: move_tab failed press reports an error and arms nothing" {
+    provide { Backend.Memory } {
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.Failed),
+            spaceman.config.Config.default(),
+        )
+
+        let message = WindowOverlaySuite.expect_error(
+            WindowOverlaySuite.run_move_tab(mut runtime, spaceman.WorkspaceId.two(), .Stay),
+        )
+
+        assert std.text.contains(message, "Move Tab to New Window failed")
+        assert runtime.tab_detach.is_none()
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "window_overlay: move_tab other apps new windows are not claimed" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let other = test_window_for(test_app(9), 90)
+        let (runtime, source) = WindowOverlaySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+        let _ = WindowOverlaySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+        fake_update_state { mut s =>
+            if s.observation is .Some(obs) {
+                let next = obs.clone()
+                next.applications.push(.Complete {
+                    app: spaceman.ObservedApplication {
+                        id: other.app
+                        bundle_id: "com.example.Other"
+                    }
+                    focused: .None
+                    windows: []
+                })
+                s.observation = .Some(move next)
+            }
+        }
+        Backend.TestControl.open_window(other, WindowOverlaySuite.offset_frame(500, 100))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.tab_detach.is_some()
+
+        Backend.TestControl.open_window(tab, WindowOverlaySuite.offset_frame(100, 100))
+        Backend.TestControl.set_focused(.Some(tab))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reliability.rs (4 core tests)
+// ---------------------------------------------------------------------------
+
+test "window_overlay: reliability startup recovers parked window missing from valid workspace state" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let outputs = test_outputs()
+        let normal = test_frame(50)
+        let parked_rect = test_main_parked_frame(normal)
+        Backend.TestControl.set_frame(win, parked_rect)
+        Backend.TestControl.set_observation(.Some(test_observation(win, normal)))
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(win, normal)
+        Backend.TestControl.seed_parked(parked.clone())
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(spaceman.Workspaces.default().state()),
+        )
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert outputs.main().frame.contains_center(test_frame_of(win))
+        assert !park_table_contains(runtime.parked, win)
+        assert !Backend.TestControl.persisted_parked().contains(win)
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "window_overlay: reliability orphan recovery failure prevents adoption until durable confirmation" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, test_frame(-5000))
+        Backend.TestControl.set_observation(.Some(test_observation(win, normal)))
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(win, normal)
+        Backend.TestControl.seed_parked(parked.clone())
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            move parked,
+            spaceman.config.Config.default(),
+            .Some(spaceman.Workspaces.default().state()),
+        )
+
+        assert (try cycle_workspace(mut runtime, test_outputs())) is .Err(_)
+        assert park_table_get(runtime.parked, win) == .Some(normal)
+        assert runtime.workspaces.workspace_of(win) == .None
+
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !park_table_contains(runtime.parked, win)
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "window_overlay: reliability cycle cancelled while reading apps writes nothing" {
+    provide { Backend.Memory } {
+        let left = test_window(10)
+        let right = test_window(20)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                WINDOW_OVERLAY_SUITE_BUNDLE,
+                left,
+                [(left, test_frame(50)), (right, test_frame(60))],
+            ))
+            s.cancel_on_snapshot = true
+            s.frames.insert(left, test_frame(50))
+            s.frames.insert(right, test_frame(60))
+        }
+        let runtime = test_runtime()
+
+        let first = try cycle_workspace(mut runtime, test_outputs())
+        assert first == .Err(.Cancelled)
+        assert (fake_inspect_state { s => s.snapshot_count }) == 1
+        assert !WindowOverlaySuite.has_any_apply()
+        assert runtime.workspaces.workspace_of(left) == .None
+
+        // The next cycle, uncancelled, tiles both windows.
+        Backend.TestControl.set_cancelled_flag(.Off)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(right) == .Some(spaceman.WorkspaceId.one())
+        assert WindowOverlaySuite.has_any_apply()
+    }
+}
+
+test "window_overlay: reliability retire confirmed gone window keeps ownership when persist fails" {
+    provide { Backend.Memory } {
+        let gone = test_window(91)
+        let saved = test_frame(120)
+        let runtime = test_runtime_with_parked([(gone, saved)])
+        Backend.TestControl.set_persist_parked_fail(.On)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), gone)
+
+        assert !retire_confirmed_gone_window(mut runtime, spaceman.WorkspaceId.two(), gone)
+        assert park_table_get(runtime.parked, gone) == .Some(saved)
+        assert runtime.workspaces.workspace_of(gone) == .Some(spaceman.WorkspaceId.two())
+
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        assert retire_confirmed_gone_window(mut runtime, spaceman.WorkspaceId.two(), gone)
+        assert !park_table_contains(runtime.parked, gone)
+        assert runtime.workspaces.workspace_of(gone) == .None
+    }
+}
+
+test "window_overlay: straddling pinned float deduplicates by full screen bounds and managed scope" {
+    provide { Backend.Memory } {
+        let runtime = WindowOverlaySuite.two_tiles()
+        let _ = WindowOverlaySuite.run_overlay(
+            mut runtime,
+            .TogglePin { window: test_window(20) },
+        )
+        let .Ok(outputs) = (try DisplayOutputs.with_bounds(
+            [
+                DisplayOutput {
+                    id: "main-id"
+                    name: "Main"
+                    frame: test_rect(0, 0, 1000, 700)
+                    is_main: true
+                },
+                DisplayOutput {
+                    id: "secondary-id"
+                    name: "Secondary"
+                    frame: test_rect(1000, 0, 1000, 700)
+                    is_main: false
+                },
+            ],
+            [
+                test_rect(0, 0, 1000, 800),
+                test_rect(1000, 0, 1000, 800),
+            ],
+        )) else {
+            assert false
+            return
+        }
+        // Center is (1050, 740): inside secondary's full screen (0..800) Dock strip, outside its
+        // usable frame (0..700), while overlapping main (0..1000).
+        Backend.TestControl.set_server_frame(test_window(20), test_rect(850, 680, 400, 120))
+
+        let both_overlay = build_window_overlay(mut runtime, outputs)
+        let both_cards: Vec<str> = []
+        for display in both_overlay.displays {
+            if (display.windows.any { entry => entry.window == test_window(20) }) {
+                both_cards.push(display.id.clone())
+            }
+        }
+        assert both_cards == ["secondary-id"]
+
+        // When secondary is unmanaged, the managed main display keeps the card instead of dropping
+        // it to zero cards.
+        runtime.scope = .Main
+        let main_overlay = build_window_overlay(mut runtime, outputs)
+        let main_cards: Vec<str> = []
+        for display in main_overlay.displays {
+            if (display.windows.any { entry => entry.window == test_window(20) }) {
+                main_cards.push(display.id.clone())
+            }
+        }
+        assert main_cards == ["main-id"]
+    }
+}

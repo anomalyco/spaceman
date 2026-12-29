@@ -1,0 +1,72 @@
+/// Native macOS platform and AppKit FFI boundary for Spaceman (`namespace spaceman.macos`).
+///
+/// This is the sole package in the workspace allowed to declare `ffi:` or `extern service`.
+/// It uses zero `std.Unsafe`, zero `std.sys.*` capabilities, and zero C-to-Blood callbacks.
+/// On non-macOS targets, `ffi.macos` is not compiled, linked, or path-validated, and every
+/// `MainNative` / `WorkerNative` call site is guarded directly with `std.os.target() is .MacOs`.
+Package {
+    name: "spaceman.macos"
+    version: "0.3.11"
+    caps: []
+    deps: [
+        Dep { name: "spaceman" }
+        Dep { name: "spaceman.runtime" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["spaceman_mac_*"]
+        macos: Link {
+            include_dirs: ["mac", "mac/settings"]
+            c_sources: [
+                "mac/runtime.m",
+                "mac/displays.m",
+                "mac/ax.m",
+                "mac/observe.m",
+                "mac/apply.m",
+                "mac/focus.m",
+                "mac/tabs.m",
+                "mac/events.m",
+                "mac/input.m",
+                "mac/swipes.m",
+                "mac/login_item.m",
+                "mac/icons.m",
+                "mac/overlay_panel.m",
+                "mac/overlay_draw.m",
+                "mac/status_item.m",
+                "mac/hud.m",
+                "mac/window_overlay.m",
+                "mac/drag_overlay.m",
+                "mac/permission_guide.m",
+                "mac/settings/theme.m",
+                "mac/settings/controls.m",
+                "mac/settings/panes.m",
+                "mac/settings/rules.m",
+                "mac/settings.m",
+                "mac/preview.m",
+            ]
+            c_flags: [
+                "-std=gnu11",
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ]
+            frameworks: [
+                "AppKit",
+                "Foundation",
+                "CoreFoundation",
+                "CoreGraphics",
+                "ApplicationServices",
+                "Carbon",
+                "IOKit",
+                "QuartzCore",
+                "CoreImage",
+                "CoreText",
+                "ServiceManagement",
+            ]
+        }
+    }
+}

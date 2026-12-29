@@ -1,0 +1,729 @@
+/// Moving focused, explicit, app, and floating windows across workspaces.
+namespace spaceman.runtime
+
+@derive(Eq, Show)
+priv enum MoveWindowOutcome {
+    Moved { status: CycleStatus, source: spaceman.WorkspaceId }
+    Retired { status: CycleStatus }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MoveFocusHandoff {
+    Handoff
+    Keep
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandMoveRecord {
+    Record
+    Skip
+}
+
+priv fn move_focused(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // The window a focus command just targeted, though Accessibility may still report the one
+    // focus left (#397).
+    let .Some(window) = current_focus(mut runtime) else {
+        fail .Message("Focused window is unavailable")
+    }
+    MoveWindowOutcome.move_with_focus(
+        mut runtime,
+        window,
+        target,
+        .Handoff,
+        move outputs,
+        .Explicit,
+    )?
+}
+
+priv fn move_focused_follow(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // The window a focus command just targeted, though Accessibility may still report the one
+    // focus left (#397).
+    let .Some(window) = current_focus(mut runtime) else {
+        fail .Message("Focused window is unavailable")
+    }
+    let frontmost_before = Backend.frontmost_application()
+    let was_visible = is_workspace_visible(runtime, target, outputs)
+    let (moved, source) = match MoveWindowOutcome.run(
+        mut runtime,
+        window,
+        target,
+        .Keep,
+        .None,
+        outputs.clone(),
+        .Explicit,
+        .Record,
+    )? {
+        .Moved { status, source } => (status, source)
+        .Retired { status } => return status
+    }
+    if was_visible {
+        return moved
+    }
+    runtime.workspaces.remember_focus(target, window)
+    let switched = match try switch_with(mut runtime, target, outputs.clone(), .KeepFocus, .Explicit) {
+        .Ok(status) => status
+        .Err(error) => {
+            if source != target
+                && !stays_on_screen(runtime, window)
+                && is_workspace_visible(runtime, source, outputs)
+            {
+                MoveWindowOutcome.handoff_focus_after_park(
+                    mut runtime,
+                    source,
+                    window,
+                    frontmost_before,
+                    outputs,
+                    .Explicit,
+                )
+            }
+            if (try persist_workspace_state_if_changed(mut runtime)) is .Err(persist_failure) {
+                Backend.log("move-follow: could not persist workspace state: ${persist_failure.to_str()}")
+            }
+            fail move error
+        }
+    }
+    switched.failed = switched.failed + moved.failed
+    switched
+}
+
+priv fn move_app(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let windows = MoveWindowOutcome.windows_for_bundle(runtime, bundle_id)
+    if windows.is_empty() {
+        let _ = cycle_workspace(mut runtime, outputs.clone())?
+        windows = MoveWindowOutcome.windows_for_bundle(runtime, bundle_id)
+    }
+    let focused_before = Backend.focused_window()
+    let frontmost_before = Backend.frontmost_application()
+    let focused_is_child_dialog = match focused_before {
+        .Some(focused) => {
+            !windows.contains(focused)
+                && (windows.any { window => window.app == focused.app })
+                && runtime.workspaces.workspace_of_any(focused).is_none()
+                && !runtime.workspaces.scratchpad().contains(focused)
+                && !runtime.workspaces.is_pinned(focused)
+        }
+        .None => false
+    }
+    let dialog_display_before: Option<spaceman.Rect> = if focused_is_child_dialog {
+        match focused_before {
+            .Some(focused) => display_containing_modal(mut runtime, focused, outputs)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let focused_source: Option<spaceman.WorkspaceId> = match focused_before {
+        .Some(focused) => {
+            let candidate: Option<spaceman.WorkspaceId> = if windows.contains(focused) {
+                runtime.workspaces.workspace_of_any(focused)
+            } else if !focused_is_child_dialog {
+                .None
+            } else {
+                let visible_sources: Vec<spaceman.WorkspaceId> = []
+                for window in windows {
+                    if !stays_on_screen(runtime, window) {
+                        if runtime.workspaces.workspace_of_any(window) is .Some(workspace)
+                            && workspace != target
+                            && is_workspace_visible(runtime, workspace, outputs)
+                        {
+                            visible_sources.push(workspace)
+                        }
+                    }
+                }
+                let matched_display: Option<spaceman.WorkspaceId> = match dialog_display_before {
+                    .Some(display) => for workspace in visible_sources {
+                        if output_for(runtime.workspaces, workspace, outputs) == display {
+                            break .Some(workspace)
+                        }
+                    } else {
+                        .None
+                    }
+                    .None => .None
+                }
+                match matched_display {
+                    .Some(workspace) => .Some(workspace)
+                    .None => {
+                        if visible_sources.is_empty() {
+                            .None
+                        } else {
+                            .Some(visible_sources[0])
+                        }
+                    }
+                }
+            }
+            candidate.filter { source => source != target }
+        }
+        .None => .None
+    }
+    let status: Option<CycleStatus> = .None
+    let retired_failed: u64 = 0
+    let refused: Option<Error> = .None
+    for window in windows {
+        let outcome = match try MoveWindowOutcome.run(
+            mut runtime,
+            window,
+            target,
+            .Keep,
+            .None,
+            outputs.clone(),
+            .Passive,
+            .Record,
+        ) {
+            .Ok(value) => value
+            .Err(error) => {
+                // Windows already moved stay moved, so focus still has to leave the one parked off
+                // screen (#688).
+                refused = .Some(move error)
+                break
+            }
+        }
+        match move outcome {
+            .Moved { status: moved, .. } => {
+                let prior_failed = match status.take() {
+                    .Some(earlier) => earlier.failed
+                    .None => retired_failed
+                }
+                moved.failed = moved.failed + prior_failed
+                retired_failed = 0
+                status = .Some(move moved)
+            }
+            .Retired { status: retired } => {
+                match status.take() {
+                    .Some(earlier) => {
+                        retired.failed = retired.failed + earlier.failed
+                        retired.hud = move earlier.hud
+                        status = .Some(move retired)
+                    }
+                    .None => {
+                        retired_failed = retired_failed + retired.failed
+                    }
+                }
+            }
+        }
+    }
+    if status.is_some()
+        && !is_workspace_visible(runtime, target, outputs)
+        && focused_before is .Some(focused)
+        && focused_source is .Some(source)
+        && is_workspace_visible(runtime, source, outputs)
+    {
+        let should_handoff = if focused_is_child_dialog {
+            let server_frames = cached_server_frames_default()
+            let dialog_display_now = display_containing_modal(mut runtime, focused, outputs)
+            let moved_off_screen = dialog_display_before.is_some() && dialog_display_now.is_none()
+            let on_screen_sibling_display = match dialog_display_now {
+                .Some(display) => has_visible_unhidden_window_of_app_on_display_cached(
+                    mut runtime,
+                    focused.app,
+                    .None,
+                    display,
+                    mut server_frames,
+                    outputs,
+                )
+                .None => false
+            }
+            let source_output = output_for(runtime.workspaces, source, outputs)
+            let source_emptied_of_app = !has_visible_unhidden_window_of_app_on_display_cached(
+                mut runtime,
+                focused.app,
+                .None,
+                source_output,
+                mut server_frames,
+                outputs,
+            )
+            moved_off_screen || (source_emptied_of_app && !on_screen_sibling_display)
+        } else {
+            !stays_on_screen(runtime, focused)
+                && (refused.is_none()
+                    || runtime.workspaces.workspace_of_any(focused) == .Some(target))
+        }
+        if should_handoff {
+            MoveWindowOutcome.handoff_focus_after_park(
+                mut runtime,
+                source,
+                focused,
+                frontmost_before,
+                outputs,
+                .Passive,
+            )
+            persist_workspace_state_if_changed(mut runtime)?
+            match status.take() {
+                .Some(updated) => {
+                    let visible = visible_workspaces(runtime, outputs)
+                    updated.menu = workspace_menu(runtime, visible.view_of(), outputs)
+                    status = .Some(move updated)
+                }
+                .None => {}
+            }
+        }
+    }
+    match move refused {
+        .Some(error) => fail error
+        .None => {}
+    }
+    match move status {
+        .Some(done) => done
+        .None => fail .Message("No managed window found for $bundle_id")
+    }
+}
+
+/// Every window of the bundle Spaceman owns: its tiles, then its floats.
+priv fn MoveWindowOutcome.windows_for_bundle(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+) -> Vec<spaceman.PhysicalWindowId> {
+    let floating: Vec<spaceman.PhysicalWindowId> = []
+    for (window, _) in runtime.workspaces.floating_entries() {
+        floating.push(window)
+    }
+    floating.sort()
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.engine(workspace).bound_windows() {
+            if runtime_bundle_id(runtime, window.app) is .Some(known) && known == bundle_id {
+                out.push(window)
+            }
+        }
+    }
+    for window in floating {
+        if runtime_bundle_id(runtime, window.app) is .Some(known) && known == bundle_id {
+            out.push(window)
+        }
+    }
+    out
+}
+
+priv fn move_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    move_window_with_drop(mut runtime, window, target, .None, move outputs)?
+}
+
+/// Moves `window` without recording a `WrongPlacement` hand-move correction (used by `arrange`,
+/// whole-workspace per-display moves, and rollbacks).
+priv fn move_window_without_hand_note(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    match MoveWindowOutcome.run(
+        mut runtime,
+        window,
+        target,
+        .Handoff,
+        .None,
+        move outputs,
+        .Passive,
+        .Skip,
+    )? {
+        .Moved { status, .. } | .Retired { status } => status
+    }
+}
+
+priv fn move_window_with_drop(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    drop: Option<CrossDisplayDrop>,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    match MoveWindowOutcome.run(
+        mut runtime,
+        window,
+        target,
+        .Handoff,
+        drop,
+        move outputs,
+        .Passive,
+        .Record,
+    )? {
+        .Moved { status, .. } | .Retired { status } => status
+    }
+}
+
+/// A keyboard or `ctl` move of `window` (a directional move off the workspace edge): focus follows
+/// it onto a workspace on screen elsewhere and Mouse follows focus applies, unlike a drag or the
+/// setup tour (#517).
+priv fn move_window_explicit(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    MoveWindowOutcome.move_with_focus(
+        mut runtime,
+        window,
+        target,
+        .Handoff,
+        move outputs,
+        .Explicit,
+    )?
+}
+
+priv fn MoveWindowOutcome.move_with_focus(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    handoff: MoveFocusHandoff,
+    move outputs: DisplayOutputs,
+    origin: CommandOrigin,
+) -> CycleStatus needs { Backend } fails { Error } {
+    match MoveWindowOutcome.run(
+        mut runtime,
+        window,
+        target,
+        handoff,
+        .None,
+        move outputs,
+        origin,
+        .Record,
+    )? {
+        .Moved { status, .. } | .Retired { status } => status
+    }
+}
+
+priv fn MoveWindowOutcome.run(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    handoff: MoveFocusHandoff,
+    drop: Option<CrossDisplayDrop>,
+    move outputs: DisplayOutputs,
+    origin: CommandOrigin,
+    hand_move: HandMoveRecord,
+) -> MoveWindowOutcome needs { Backend } fails { Error } {
+    let _ = ensure_managed_workspace(runtime, target)?
+    let source = match runtime.workspaces.workspace_of_any(window) {
+        .Some(found) => found
+        .None => {
+            let _ = cycle_workspace(mut runtime, outputs.clone())?
+            match runtime.workspaces.workspace_of_any(window) {
+                .Some(found) => found
+                .None => fail .Message("Window is not managed by Spaceman")
+            }
+        }
+    }
+    if source == target {
+        return .Moved { status: runtime_status(runtime, 0, outputs), source }
+    }
+    let reported = Backend.focused_window()
+    let was_direct_focus = effective_focus(runtime, reported) == .Some(window)
+    let frontmost_before = Backend.frontmost_application()
+    let is_floating = runtime.workspaces.floating_workspace_of(window).is_some()
+    if is_floating {
+        settle_pending_summon_for_move(mut runtime, window)
+    }
+    let source_output = output_for(runtime.workspaces, source, outputs)
+    let target_output = output_for(runtime.workspaces, target, outputs)
+    let window_output = match window_display_output(mut runtime, window, outputs) {
+        .Some(found) => found
+        .None => source_output
+    }
+    let target_is_active = is_workspace_visible(runtime, target, outputs)
+    let was_parked_before = park_table_contains(runtime.parked, window)
+    let recovery_before = park_table_get(runtime.parked, window)
+    let frame_before: Option<spaceman.Rect> =
+        if !target_is_active && !was_parked_before && window_output != target_output {
+            match Backend.window_server_frame(window) {
+                .Some(frame) => .Some(frame)
+                .None => (try Backend.frame(window)).ok()
+            }
+        } else {
+            .None
+        }
+    if !target_is_active {
+        let parked = if window_output == target_output {
+            park_window(mut runtime, window, target_output, outputs)
+        } else {
+            park_window_across(mut runtime, window, window_output, target_output, outputs)
+        }
+        if parked == .Gone && retire_gone_window(mut runtime, source, window) {
+            let failed: u64 = 0
+            if !is_floating && is_workspace_visible(runtime, source, outputs) {
+                failed = failed + layout_workspace(mut runtime, source, source_output).failed
+            }
+            persist_workspace_state_if_changed(mut runtime)?
+            return .Retired { status: runtime_status(runtime, failed, outputs) }
+        }
+        if !(parked is .Applied) {
+            fail .Message("Window could not be parked in the target workspace")
+        }
+    }
+    if is_floating {
+        runtime.workspaces.own_floating(window, target)
+    } else {
+        // Its group may show another tab where it was before it gets there (#759).
+        note_departed_tile(mut runtime, window, source)
+        let source_canvas = layout_settings(runtime, source_output).canvas()
+        let target_canvas = layout_settings(runtime, target_output).canvas()
+        let moved_from = runtime.workspaces.move_window_with(
+            window,
+            target,
+            runtime.config.layout(),
+            source_canvas,
+            target_canvas,
+        )
+        if moved_from.is_none() {
+            let _ = runtime.departed_tiles.remove(window)
+            if !target_is_active {
+                let revert_to: Option<spaceman.Rect> = match recovery_before {
+                    .Some(original) => .Some(original)
+                    .None => frame_before
+                }
+                if (was_parked_before || park_table_contains(runtime.parked, window))
+                    && revert_to is .Some(original)
+                    && park_table_get(runtime.parked, window) != .Some(original)
+                {
+                    let _ = record_recovery(mut runtime, window, original)
+                }
+                if !was_parked_before && park_table_contains(runtime.parked, window) {
+                    let restore_to: Option<spaceman.Rect> = match revert_to {
+                        .Some(original) => .Some(restore_target(runtime, original))
+                        .None => incoming_recovery_target(runtime, window, outputs)
+                    }
+                    if restore_to is .Some(rect) {
+                        let _ = restore_window_to(mut runtime, window, rect)
+                    }
+                }
+            }
+            fail .Message("Window could not be moved")
+        }
+        if drop is .Some(drop_target) && !runtime.workspaces.deck(target).is_monocle() {
+            runtime.workspaces.with_engine(target) { engine =>
+                apply_cross_display_drop(mut engine, window, drop_target)
+            }
+        }
+        if drop.is_some() && target_is_active {
+            let _ = runtime.exact_spacing_workspaces.insert(target)
+        }
+        departed_spaces_forget_active_return(mut runtime.space_transition.departed_layouts, source)
+        departed_spaces_forget_active_return(mut runtime.space_transition.departed_layouts, target)
+    }
+    clear_fullscreen_restore_if_inactive(mut runtime, source)
+    clear_relocation_evidence(mut runtime, source, target, window)
+    if hand_move is .Record {
+        note_hand_move(mut runtime, window, source, target)
+    }
+    if !target_is_active {
+        clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+    }
+    let failed: u64 = 0
+    if !is_floating && is_workspace_visible(runtime, source, outputs) {
+        let layout = layout_workspace(mut runtime, source, source_output)
+        failed = failed + layout.failed
+    }
+    if !target_is_active && !stays_on_screen(runtime, window) {
+        let child_dialog_focused = if was_direct_focus {
+            false
+        } else {
+            match reported {
+                .Some(focused) => {
+                    if focused == window
+                        || focused.app != window.app
+                        || runtime.workspaces.workspace_of_any(focused).is_some()
+                        || runtime.workspaces.scratchpad().contains(focused)
+                        || runtime.workspaces.is_pinned(focused)
+                    {
+                        false
+                    } else {
+                        let belongs_to_visible_sibling_on_same_display =
+                            match display_containing_modal(mut runtime, focused, outputs) {
+                                .Some(display) => has_visible_unhidden_window_of_app_on_display(
+                                    mut runtime,
+                                    window.app,
+                                    .Some(window),
+                                    display,
+                                    outputs,
+                                )
+                                .None => false
+                            }
+                        !belongs_to_visible_sibling_on_same_display
+                    }
+                }
+                .None => false
+            }
+        }
+        let was_focused = was_direct_focus || child_dialog_focused
+        let departing = if child_dialog_focused {
+            match reported {
+                .Some(focused) => focused
+                .None => window
+            }
+        } else {
+            window
+        }
+        if handoff is .Handoff && was_focused && is_workspace_visible(runtime, source, outputs) {
+            MoveWindowOutcome.handoff_focus_after_park(
+                mut runtime,
+                source,
+                departing,
+                frontmost_before,
+                outputs,
+                origin,
+            )
+        } else {
+            guard_departure(mut runtime, .Some(departing), .Some(window.app))
+        }
+    }
+    if target_is_active {
+        let was_parked = park_table_contains(runtime.parked, window)
+        if was_parked {
+            if (is_floating || !stays_on_screen(runtime, window))
+                && park_table_get(runtime.parked, window) is .Some(recovery)
+            {
+                let displays = outputs.frames()
+                let recovery_output = match display_for_frame(recovery, displays.view_of()) {
+                    .Some(found) => found
+                    .None => source_output
+                }
+                if recovery_output != target_output {
+                    let relocated =
+                        translate_frame_to_output(recovery, recovery_output, target_output)
+                    let _ = record_recovery(mut runtime, window, relocated)
+                }
+            }
+            let outcome = restore_incoming_window(mut runtime, window, outputs)
+            if !Backend.confirms_set_aside(window)
+                && (outcome is .Applied
+                    || (outcome is .Unavailable && !runtime.inaccessible_since.contains(window)))
+            {
+                note_restored_app(mut runtime, window.app, target_output)
+                let rescue_apps = std.BTreeMap.new<spaceman.AppInstanceId, spaceman.Rect>()
+                rescue_apps.insert(window.app, target_output)
+                prune_parked_app_dialogs(mut runtime, .Some(outputs))
+                clear_departure_guard_for_returning_apps(mut runtime, rescue_apps)
+                let rescued = std.BTreeSet.new<u32>()
+                failed = failed
+                    + rescue_offscreen_app_windows(mut runtime, rescue_apps, outputs, mut rescued)
+            }
+            if !(outcome is .Applied | .Gone) {
+                failed = failed + 1
+            }
+        } else if source_output != target_output {
+            clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
+        }
+        if !is_floating {
+            let layout = layout_workspace(mut runtime, target, target_output)
+            failed = failed + layout.failed
+        } else if !was_parked
+            && window_output != target_output
+            && !carry_floating_window(mut runtime, window, window_output, target_output)
+        {
+            failed = failed + 1
+        }
+        if !Backend.confirms_set_aside(window) {
+            let left: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+            if request_focus(mut runtime, window, left.view_of()) {
+                if stays_on_screen(runtime, window) {
+                    let _ = note_requested_shown_focus(mut runtime, window, target, outputs)
+                }
+                if !is_floating && runtime.workspaces.deck(target).is_monocle() {
+                    runtime.workspaces.remember_focus(target, window)
+                }
+                // Focus followed the window to the workspace on screen elsewhere; Option+Tab goes
+                // back to where it came from.
+                record_focused_workspace(mut runtime, target)
+                let frame = focus_window_frame(mut runtime, window, target, target_output)
+                let target_display_id =
+                    outputs.resolve(runtime.workspaces.assignment(target)).id.clone()
+                follow_pointer_to(
+                    mut runtime,
+                    origin,
+                    target_display_id,
+                    target_output,
+                    frame,
+                    outputs,
+                )
+            } else {
+                Backend.log("move focus follow failed for $window")
+            }
+        }
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    let status = runtime_status(runtime, failed, outputs)
+    status.hud = .Some(hud_for(runtime, target, .Moved, .None, outputs))
+    .Moved { status: move status, source }
+}
+
+/// Hands keyboard focus to a remaining visible window on `source` after `moved` was parked on an
+/// inactive workspace, so focus never stays stranded on the off-screen window (#323). When
+/// `source` is now empty, focus stays suppressed on `moved` so focus-follow does not snap back. A
+/// window the user minimized or hid is not a remaining window: focusing it, as the remembered
+/// float, would bring it back (#743).
+priv fn MoveWindowOutcome.handoff_focus_after_park(
+    mut runtime: WorkspaceRuntime,
+    source: spaceman.WorkspaceId,
+    moved: spaceman.PhysicalWindowId,
+    frontmost_before: Option<spaceman.AppInstanceId>,
+    outputs: DisplayOutputs,
+    origin: CommandOrigin,
+) needs { Backend } {
+    let remaining = shown_focus_candidates(mut runtime, source)
+    if remaining.is_empty() {
+        guard_departure(mut runtime, .Some(moved), .Some(moved.app))
+        return
+    }
+    let frontmost: Option<spaceman.AppInstanceId> = match frontmost_before {
+        .Some(app) => .Some(app)
+        .None => .Some(moved.app)
+    }
+    let outcome = focus_workspace_entry(
+        mut runtime,
+        source,
+        remaining.view_of(),
+        .Some(moved),
+        frontmost,
+        .Replace,
+        outputs,
+    )
+    if outcome is .Focused { window: next } {
+        if runtime.workspaces.deck(source).is_monocle() {
+            runtime.workspaces.remember_focus(source, next)
+        }
+        let source_output = output_for(runtime.workspaces, source, outputs)
+        follow_pointer_for_workspace(mut runtime, origin, source, source_output, outcome, outputs)
+    }
+}
+
+/// A floating window has no tile to carry it, so moving it to a workspace on screen on another
+/// display moves it there directly, keeping its size and its place relative to the display. A
+/// window already there stays.
+priv fn carry_floating_window(
+    mut _runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.Rect,
+    to: spaceman.Rect,
+) -> bool needs { Backend } {
+    let frame = match try Backend.frame(window) {
+        .Ok(ax_frame) => match Backend.window_server_frame(window) {
+            .Some(server_frame) => server_frame
+            .None => ax_frame
+        }
+        .Err(.Gone) => return true
+        .Err(.Unavailable) => return false
+    }
+    if to.contains_center(frame) {
+        return true
+    }
+    let target = translate_frame_to_output(frame, from, to)
+    let outcome = Backend.set_position(window, target)
+    Backend.log("move floating: $window to $target ($outcome)")
+    outcome is .Applied | .Gone
+}

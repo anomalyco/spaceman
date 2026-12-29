@@ -1,0 +1,510 @@
+/// Pure, title-free UI data transfer types shared between the runtime, `AppLoop`, and native
+/// macOS UI surfaces (status item, HUD, window overlay, drag outline, ghost slots, focus cues,
+/// and Settings). Zero capabilities, zero FFI, zero unsafe.
+///
+/// Privacy invariant: no type in this file ever carries a window title or `AXDocument` value.
+namespace spaceman.runtime
+
+/// Normalized preview coordinate space for HUD and menu-bar split rectangles.
+pub const HUD_PREVIEW_RECT: spaceman.Rect = spaceman.Rect {
+    x: 0
+    y: 0
+    width: 1500
+    height: 1100
+}
+
+/// `HUD_PREVIEW_RECT` turned on its side, for a portrait display's previews.
+pub const HUD_PORTRAIT_PREVIEW_RECT: spaceman.Rect = spaceman.Rect {
+    x: 0
+    y: 0
+    width: 1100
+    height: 1500
+}
+
+/// The most displays one HUD event describes.
+pub const HUD_MAX_DISPLAYS: u64 = 8
+/// The most tiles one HUD workspace carries.
+pub const HUD_MAX_TILES: u64 = 16
+/// The most floating apps one HUD workspace carries.
+pub const HUD_MAX_FLOATING: u64 = 8
+
+/// The preview space for a display of the given orientation.
+pub fn hud_preview_rect(orientation: DisplayOrientation) -> spaceman.Rect {
+    match orientation {
+        .Landscape => HUD_PREVIEW_RECT
+        .Portrait => HUD_PORTRAIT_PREVIEW_RECT
+    }
+}
+
+/// Actions the Settings window, HUD, overlays, or shared menus can send to the agent loop.
+@derive(Eq, Show)
+pub enum UiAction {
+    ToggleAutomatic
+    /// The first-run setup tour finished: automatic tiling may start.
+    FinishSetup
+    /// The first-run setup tour ended without starting: windows stay where they are, paused.
+    SkipSetup
+    /// The setup tour asks which windows are open, to suggest an arrangement.
+    PlanSetup
+    /// Start tiling with the open windows arranged as the setup tour's plan says.
+    Arrange { arrangement: spaceman.OnboardingPlan.Arrangement }
+    /// Pause tiling and put every window back where it was before the arrangement.
+    UndoArrangement
+    /// Restore every window, then quit.
+    Quit
+    OpenSettings
+    OpenAccessibility
+    CheckForUpdates
+    /// Restore every window, then install the staged update and relaunch.
+    InstallUpdate
+    /// Switch to the update channel's release on offer.
+    ConfirmUpdateSwitch
+    /// Open the release's download, for a copy that cannot update itself.
+    DownloadUpdate
+    ToggleLaunchAtLogin
+    SetLaunchAtLogin { state: spaceman.ToggleState }
+    SetHud { state: spaceman.ToggleState }
+    SetSwipeMode { fingers: Option<spaceman.Fingers> }
+    SetSwipeThreshold { threshold: spaceman.Swipe.Threshold }
+    SetPauseOnBuiltinDisplay { state: spaceman.ToggleState }
+    SetFocusLab { feature: spaceman.LabFeature, state: spaceman.ToggleState }
+    SwitchWorkspace { workspace: spaceman.WorkspaceId }
+    Retile
+    MarkWrong
+    /// A Window overlay card's button.
+    WindowOverlay { command: spaceman.WindowOverlayCommand }
+}
+
+/// Converts a `UiAction` into the corresponding main-loop `Action`.
+pub fn UiAction.into_action(move action: UiAction) -> Action {
+    match move action {
+        .SwitchWorkspace(workspace) => .Worker(.SelectWorkspace(workspace))
+        .Retile => .Worker(.Retile)
+        .MarkWrong => .Worker(.MarkWrong(.None))
+        .WindowOverlay(command) => .Worker(.WindowOverlay(command))
+        other => .Ui(move other)
+    }
+}
+
+/// Why a `UiHudEvent` was emitted.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UiHudEvent.Kind {
+    Workspace
+    Moved
+    Layout { axis: spaceman.Axis }
+    Fullscreen { enabled: bool }
+}
+
+/// A workspace's preview geometry for the menu-bar glyph and HUD.
+@derive(Eq, Show)
+pub enum UiHudEvent.Layout {
+    Split { rects: Vec<spaceman.Rect> }
+    Fullscreen
+}
+
+/// One tile inside a `UiHudEvent.Workspace`.
+@derive(Eq, Show)
+pub struct UiHudEvent.Tile {
+    /// The tile's slot, stable while the window keeps its place.
+    pub key: u64
+    /// In `HUD_PREVIEW_RECT` space, or `HUD_PORTRAIT_PREVIEW_RECT` on a portrait row.
+    pub rect: spaceman.Rect
+    pub bundle: Option<str>
+}
+
+/// One workspace cell inside a `UiHudEvent.Display`.
+@derive(Eq, Show)
+pub struct UiHudEvent.Workspace {
+    pub workspace: spaceman.WorkspaceId
+    /// Fullscreen Layout: tiles are stacked instead of tiled side by side.
+    pub fullscreen: bool
+    /// In Fullscreen Layout, the slot key (`UiHudEvent.Tile.key`) of the window in front.
+    pub front_tile: Option<u64>
+    /// Tiles in stable layout order (never reordered for focus).
+    pub tiles: Vec<UiHudEvent.Tile>
+    /// Bundle IDs of the floating windows the workspace owns, once each.
+    pub floating: Vec<str>
+}
+
+/// The tile in front of a Fullscreen Layout stack, falling back to the first tile if `front_tile`
+/// is unset or absent.
+pub fn UiHudEvent.Workspace.front(entry: UiHudEvent.Workspace) -> Option<view UiHudEvent.Tile> {
+    if entry.front_tile is .Some(key) {
+        for i in 0..entry.tiles.len() {
+            if entry.tiles[i].key == key {
+                return .Some(entry.tiles[i])
+            }
+        }
+    }
+    if entry.tiles.is_empty() {
+        .None
+    } else {
+        .Some(entry.tiles[0])
+    }
+}
+
+/// One display's HUD row: its visible workspace and every other one holding windows, in order.
+@derive(Eq, Show)
+pub struct UiHudEvent.Display {
+    /// The display's ID, as `DisplayOutput.id` gives it.
+    pub id: str
+    pub visible: Option<spaceman.WorkspaceId>
+    /// The workspace a switch on this display just left, so the HUD can start from it.
+    pub from: Option<spaceman.WorkspaceId>
+    pub workspaces: Vec<UiHudEvent.Workspace>
+    /// Every workspace in listing order; empty means the default order (1-10, A-Z).
+    pub order: Vec<spaceman.WorkspaceId>
+    /// True when previews are in `HUD_PORTRAIT_PREVIEW_RECT` space.
+    pub portrait: bool
+}
+
+/// Transient, title-free status toast shown in the non-activating HUD overlay, even when the
+/// Workspace HUD is turned off.
+@derive(Eq, Show)
+pub struct UiHudEvent.Toast {
+    pub message: str
+    pub paused: bool
+}
+
+pub fn UiHudEvent.Toast.paused(message: str) -> UiHudEvent.Toast {
+    UiHudEvent.Toast { message: message.clone(), paused: true }
+}
+
+pub fn UiHudEvent.Toast.resumed(message: str) -> UiHudEvent.Toast {
+    UiHudEvent.Toast { message: message.clone(), paused: false }
+}
+
+/// Title-free Workspace HUD event emitted on explicit user actions and when a tiled window joins
+/// a visible Fullscreen Layout workspace.
+@derive(Eq, Show)
+pub struct UiHudEvent {
+    /// The workspace the action was on: switched to, moved to, or relaid.
+    pub workspace: spaceman.WorkspaceId
+    pub kind: UiHudEvent.Kind
+    pub displays: Vec<UiHudEvent.Display>
+}
+
+/// The display whose row holds `workspace`.
+pub fn UiHudEvent.display_of(
+    event: UiHudEvent,
+    workspace: spaceman.WorkspaceId,
+) -> Option<view UiHudEvent.Display> from { event } {
+    for i in 0..event.displays.len() {
+        for entry in event.displays[i].workspaces {
+            if entry.workspace == workspace {
+                return .Some(event.displays[i])
+            }
+        }
+    }
+    .None
+}
+
+/// One workspace chip inside a `UiWindowOverlay.Display`.
+@derive(Eq, Show)
+pub struct UiWindowOverlay.Workspace {
+    pub workspace: spaceman.WorkspaceId
+    /// How many windows it holds, tiles and floats.
+    pub windows: u64
+    /// Bundle IDs of apps on it, once each, tiles first, at most four. Never a title.
+    pub apps: Vec<str>
+    /// Whether it is assigned to this display.
+    pub on_this_display: bool
+    /// Its display's number, as Settings counts them (1 main, 2 secondary, then left to right).
+    pub display: u64
+    /// Whether its display shows it now.
+    pub visible: bool
+}
+
+pub fn UiWindowOverlay.Workspace.is_occupied(entry: UiWindowOverlay.Workspace) -> bool {
+    entry.windows > 0
+}
+
+/// One visible window card inside a `UiWindowOverlay.Display`.
+@derive(Eq, Show)
+pub struct UiWindowOverlay.Window {
+    pub window: spaceman.PhysicalWindowId
+    /// For the app's icon and name; never a title.
+    pub bundle_id: Option<str>
+    /// Where it is on screen, in global points.
+    pub frame: spaceman.Rect
+    /// The workspace that owns it (a pin's home).
+    pub workspace: spaceman.WorkspaceId
+    pub floating: bool
+    pub pinned: bool
+    /// Whether it has keyboard focus.
+    pub focused: bool
+    /// The sides with a neighbouring tile to swap with: left, up, down, right.
+    pub swaps: Vec<spaceman.Direction>
+}
+
+/// One display's visible windows and workspace chips for `[labs] window_overlay`.
+@derive(Eq, Show)
+pub struct UiWindowOverlay.Display {
+    pub id: str
+    /// Full bounds in global points (top-left origin), menu bar and Dock included.
+    pub screen: spaceman.Rect
+    pub workspace: spaceman.WorkspaceId
+    pub fullscreen: bool
+    pub workspaces: Vec<UiWindowOverlay.Workspace>
+    /// Visible windows, back to front as the window server stacks them.
+    pub windows: Vec<UiWindowOverlay.Window>
+}
+
+/// Every visible window, by display, for `[labs] window_overlay` cards.
+@derive(Eq, Show)
+pub struct UiWindowOverlay {
+    pub displays: Vec<UiWindowOverlay.Display> = []
+}
+
+impl std.Default for UiWindowOverlay {
+    fn default() -> UiWindowOverlay { UiWindowOverlay {} }
+}
+
+/// The Window overlay Lab's chord was held long enough (with what it shows), or let go.
+@derive(Eq, Show)
+pub enum UiWindowOverlay.News {
+    Show { overlay: UiWindowOverlay }
+    Hide
+}
+
+/// Title-free drop-slot outline shown while previewing a tile drag, in global screen coordinates.
+@derive(Eq, Show)
+pub struct UiDragOutline {
+    pub display_id: str
+    pub screen: spaceman.Rect
+    pub frame: spaceman.Rect
+}
+
+/// One title-free Ghost Slot reserved in a visible display's layout while an app launch is in flight.
+@derive(Eq, Show)
+pub struct UiGhostSlot {
+    pub key: u64
+    pub bundle_id: str
+    pub frame: spaceman.Rect
+    pub single: bool
+}
+
+/// Active title-free Ghost Slots on one visible display, paired with its global bounds.
+@derive(Eq, Show)
+pub struct UiGhostDisplay {
+    pub display_id: str = ""
+    pub screen: spaceman.Rect = spaceman.Rect {}
+    pub workspace: Option<spaceman.WorkspaceId> = .None
+    pub slots: Vec<UiGhostSlot> = []
+}
+
+impl std.Default for UiGhostDisplay {
+    fn default() -> UiGhostDisplay { UiGhostDisplay {} }
+}
+
+/// Active-window highlight ring geometry for `[labs] focus_border` (#886).
+@derive(Eq, Show)
+pub struct UiFocusBorder {
+    pub display_id: str
+    pub screen: spaceman.Rect
+    pub frame: spaceman.Rect
+}
+
+/// Live visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays` (#886).
+@derive(Eq, Show)
+pub struct UiFocusCues {
+    pub border: Option<UiFocusBorder> = .None
+    pub dimmed_displays: Vec<str> = []
+}
+
+pub fn UiFocusCues.default() -> UiFocusCues {
+    UiFocusCues {}
+}
+
+impl std.Default for UiFocusCues {
+    fn default() -> UiFocusCues { UiFocusCues {} }
+}
+
+/// Launch at Login status shown in Settings and `ctl settings`.
+@derive(Eq, Show)
+pub enum UiLaunchAtLogin {
+    Off
+    On
+    NeedsApproval
+    Failed { message: str }
+}
+
+pub fn UiLaunchAtLogin.default() -> UiLaunchAtLogin {
+    .Off
+}
+
+impl std.Default for UiLaunchAtLogin {
+    fn default() -> UiLaunchAtLogin { .Off }
+}
+
+pub fn UiLaunchAtLogin.from_result(result: std.Result<LoginItemStatus, str>) -> UiLaunchAtLogin {
+    match result {
+        .Ok(.Enabled) => .On
+        .Ok(.Disabled) => .Off
+        .Ok(.RequiresApproval) => .NeedsApproval
+        .Err(message) => .Failed(message.clone())
+    }
+}
+
+pub fn UiLaunchAtLogin.to_settings_value(status: UiLaunchAtLogin) -> str {
+    match status {
+        .On => "enabled"
+        .Off => "disabled"
+        .NeedsApproval => "requires-approval"
+        .Failed(message) => "error: $message"
+    }
+}
+
+/// What the in-app updater is doing.
+@derive(Eq, Show)
+pub enum UiUpdateStatus {
+    /// Updates are off for this copy: turned off, or not in a `Spaceman.app`.
+    Unavailable
+    /// A build from source, which its checkout updates.
+    SourceBuild
+    Idle
+    Checking
+    UpToDate
+    Downloading
+    /// A verified update waits for Install & restart.
+    Ready { version: str }
+    /// The update channel setting names another channel, whose release waits to be switched to.
+    Switch { channel: str, version: str }
+    /// A release this copy cannot install itself; the user downloads it.
+    Download { version: str }
+    /// Windows are restored and the update is swapped in; Spaceman relaunches.
+    Installing
+    /// The update is swapped in, but relaunching failed; the user must quit and reopen.
+    NeedsReopen { version: str }
+    Failed
+}
+
+pub fn UiUpdateStatus.default() -> UiUpdateStatus {
+    .Unavailable
+}
+
+impl std.Default for UiUpdateStatus {
+    fn default() -> UiUpdateStatus { .Unavailable }
+}
+
+pub fn UiUpdateStatus.to_str(status: UiUpdateStatus) -> str {
+    match status {
+        .Unavailable => "unavailable"
+        .SourceBuild => "source-build"
+        .Idle => "idle"
+        .Checking => "checking"
+        .UpToDate => "up-to-date"
+        .Downloading => "downloading"
+        .Ready => "ready"
+        .Switch => "switch-available"
+        .Download => "download-available"
+        .Installing => "installing"
+        .NeedsReopen => "needs-reopen"
+        .Failed => "failed"
+    }
+}
+
+/// The version a ready update installs.
+pub fn UiUpdateStatus.ready_version(status: UiUpdateStatus) -> Option<view str> {
+    match status {
+        .Ready { version } => .Some(version)
+        _ => .None
+    }
+}
+
+/// Whether a manual update check may start now.
+pub fn UiUpdateStatus.can_check(status: UiUpdateStatus) -> bool {
+    match status {
+        .Idle
+        | .UpToDate
+        | .Failed
+        | .Ready
+        | .Switch
+        | .Download => true
+        _ => false
+    }
+}
+
+/// Snapshot of main-thread agent state published to Settings and `ctl settings`.
+@derive(Eq, Show)
+pub struct UiAgentSnapshot {
+    pub accessibility: bool = false
+    pub automatic: bool = false
+    pub hud: bool = false
+    pub launch_at_login: UiLaunchAtLogin = .Off
+    pub update: UiUpdateStatus = .Unavailable
+    pub active_workspaces: Vec<spaceman.WorkspaceId> = []
+    pub last_error: Option<str> = .None
+    /// Live Secure Input hold while another process holds it; `.None` when off.
+    pub secure_input: Option<spaceman.UiSecureInput> = .None
+    /// The previous `[shortcuts]` table while still registered because the saved one was rejected.
+    pub running_shortcuts: Option<spaceman.Shortcuts> = .None
+    /// The named workspaces this session registers shortcuts for, fixed at startup.
+    pub shortcut_workspaces: Option<Vec<spaceman.WorkspaceId>> = .None
+    /// Monotonic count of `UiAction.UndoArrangement` actions processed by `AppLoop`.
+    pub undo_ack: u64 = 0
+}
+
+pub fn UiAgentSnapshot.default() -> UiAgentSnapshot {
+    UiAgentSnapshot {}
+}
+
+impl std.Default for UiAgentSnapshot {
+    fn default() -> UiAgentSnapshot { UiAgentSnapshot {} }
+}
+
+/// Encodes `snapshot` as the `spaceman ctl settings` JSON object in `serde_json::json!`
+/// (sorted-key) order.
+pub fn UiAgentSnapshot.to_settings_json(snapshot: UiAgentSnapshot, version: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_bool("accessibility", snapshot.accessibility)
+        w.field_array("active_workspaces") { w =>
+            for workspace in snapshot.active_workspaces {
+                workspace.write_json(mut w)
+            }
+        }
+        w.field_bool("automatic", snapshot.automatic)
+        w.field_bool("hud", snapshot.hud)
+        match snapshot.last_error {
+            .Some(error) => w.field_str("last_error", error)
+            .None => w.field_null("last_error")
+        }
+        w.field_str("launch_at_login", snapshot.launch_at_login.to_settings_value())
+        w.field_str("update", snapshot.update.to_str())
+        match snapshot.update.ready_version() {
+            .Some(ready) => w.field_str("update_version", ready)
+            .None => w.field_null("update_version")
+        }
+        w.field_str("version", version)
+    }
+    w.finish()
+}
+
+/// Batched UI updates drained by the host UI bridge.
+@derive(Eq, Show)
+pub struct UiNews {
+    pub snapshot: Option<UiAgentSnapshot> = .None
+    pub hud: Option<UiHudEvent> = .None
+    pub toast: Option<UiHudEvent.Toast> = .None
+    pub window_overlay: Option<UiWindowOverlay.News> = .None
+    /// `.Some(.Some(outline))` shows or moves it, `.Some(.None)` hides it, `.None` is unchanged.
+    pub drag_outline: Option<Option<UiDragOutline>> = .None
+    /// Ghost Slot launch reservations update; `.None` means unchanged since the last poll.
+    pub ghost_displays: Option<Vec<UiGhostDisplay>> = .None
+    /// Focus border / inactive-display dim update; `.None` means unchanged since the last poll.
+    pub focus_cues: Option<UiFocusCues> = .None
+    /// The open windows the setup tour asked for, title-free.
+    pub inventory: Option<spaceman.OnboardingPlan.Inventory> = .None
+    /// Windows whose original size Undo could not restore.
+    pub undo_kept: Option<u64> = .None
+    pub config_changed: bool = false
+}
+
+pub fn UiNews.default() -> UiNews {
+    UiNews {}
+}
+
+impl std.Default for UiNews {
+    fn default() -> UiNews { UiNews {} }
+}

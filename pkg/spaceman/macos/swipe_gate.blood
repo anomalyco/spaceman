@@ -1,0 +1,350 @@
+/// Pure trackpad swipe gate wrapping `spaceman.{TouchFilter, Swipe.Tracker, SpaceSlide,
+/// ScrollSuppressor}` plus pointer-button and natural-scroll latching.
+///
+/// Mirrors oracle `src/macos/swipes.rs` (`SwipeGate` + `pointer_held` + scroll-direction mapping).
+/// Interactive `swipe_scrub` (`ScrubTracker`) is intentionally deferred until `AppLoop` enables it.
+namespace spaceman.macos
+
+/// How often an active horizontal 3- or 4-finger slide refreshes the Space-gesture hold (seconds).
+pub const SPACE_GESTURE_REFRESH_SECONDS: f64 = 0.5
+
+/// Hint forwarded to `Host.swipes_note` to keep the synchronous C `ScrollSuppressor` mirror aligned.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwipeNote {
+    Hold
+    ScrubCommit
+    Reset
+}
+
+/// A recognized workspace swipe mapped for the user's scroll direction.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SwipeGate.Step {
+    pub swipe: spaceman.Swipe
+    pub fingers: spaceman.Fingers
+    pub point: (i32, i32)
+}
+
+/// Output produced by feeding one `TouchSample` into `SwipeGate.sample`.
+@derive(Copy, Eq, Show)
+pub struct SwipeGate.Outcome {
+    pub step: Option<SwipeGate.Step> = .None
+    pub note_space_gesture: bool = false
+    pub native_note: Option<SwipeNote> = .None
+}
+
+/// Gates `Swipe.Tracker` and `ScrollSuppressor` so pointer drags (including macOS Accessibility
+/// "Three Finger Drag") never trigger workspace swipes or scroll suppression.
+pub struct SwipeGate {
+    priv touches: spaceman.TouchFilter
+    priv tracker: spaceman.Swipe.Tracker
+    priv space_slide: spaceman.SpaceSlide
+    priv scroll: spaceman.ScrollSuppressor
+    priv touching: bool
+    priv suppressed: bool
+    priv sliding_spaces: bool
+    priv cached_pointer_down: bool
+    priv latched_direction: Option<spaceman.ScrollDirection>
+    priv last_frame: Option<f64>
+    priv last_space_note: Option<f64>
+    priv space_gesture_note_due: bool
+}
+
+pub fn SwipeGate.new(
+    fingers: spaceman.Fingers,
+    threshold: spaceman.Swipe.Threshold,
+) -> SwipeGate {
+    SwipeGate {
+        touches: spaceman.TouchFilter.new()
+        tracker: spaceman.Swipe.Tracker.new(threshold)
+        space_slide: spaceman.SpaceSlide.new()
+        scroll: spaceman.ScrollSuppressor.new(fingers)
+        touching: false
+        suppressed: false
+        sliding_spaces: false
+        cached_pointer_down: false
+        latched_direction: .None
+        last_frame: .None
+        last_space_note: .None
+        space_gesture_note_due: false
+    }
+}
+
+pub fn SwipeGate.default() -> SwipeGate {
+    SwipeGate.new(spaceman.Fingers.default(), spaceman.Swipe.Threshold.default())
+}
+
+impl std.Default for SwipeGate {
+    fn default() -> SwipeGate { SwipeGate.default() }
+}
+
+pub fn SwipeGate.set_threshold(mut gate: SwipeGate, threshold: spaceman.Swipe.Threshold) {
+    gate.tracker.set_threshold(threshold)
+}
+
+pub fn SwipeGate.set_fingers(mut gate: SwipeGate, fingers: spaceman.Fingers) {
+    gate.scroll.set_fingers(fingers)
+}
+
+pub fn SwipeGate.fingers(gate: SwipeGate) -> spaceman.Fingers {
+    gate.scroll.fingers()
+}
+
+pub fn SwipeGate.is_scroll_armed(gate: SwipeGate) -> bool {
+    gate.scroll.is_armed()
+}
+
+pub fn SwipeGate.may_slide_spaces(gate: SwipeGate) -> bool {
+    gate.sliding_spaces
+}
+
+pub fn SwipeGate.should_suppress_scroll(
+    mut gate: SwipeGate,
+    at: f64,
+    event: spaceman.ScrollEvent,
+) -> bool {
+    gate.scroll.should_suppress_scroll(at, event)
+}
+
+pub fn SwipeGate.reset(mut gate: SwipeGate) {
+    gate.touches.reset()
+    gate.tracker.reset()
+    gate.scroll.reset()
+    gate.touching = false
+    gate.suppressed = false
+    gate.sliding_spaces = false
+    gate.cached_pointer_down = false
+    gate.latched_direction = .None
+    gate.space_slide.reset()
+    gate.last_frame = .None
+    gate.last_space_note = .None
+    gate.space_gesture_note_due = false
+}
+
+priv fn SwipeGate.suppress_for_pointer_press(mut gate: SwipeGate) {
+    gate.scroll.pointer_pressed()
+    if gate.touching {
+        gate.suppressed = true
+        gate.sliding_spaces = false
+        gate.space_slide.reset()
+        gate.last_space_note = .None
+        gate.space_gesture_note_due = false
+        gate.tracker.reset()
+    }
+}
+
+pub fn SwipeGate.pointer_pressed(mut gate: SwipeGate) {
+    gate.cached_pointer_down = true
+    gate.suppress_for_pointer_press()
+}
+
+pub fn SwipeGate.pointer_released(mut gate: SwipeGate) {
+    gate.cached_pointer_down = false
+}
+
+/// Whether `report` starts a new touch sequence (idle, stale gap, or all-new contact identities).
+pub fn SwipeGate.starts_touch_sequence(
+    gate: SwipeGate,
+    at: f64,
+    report: spaceman.TouchReport,
+) -> bool {
+    if report.is_empty() {
+        return false
+    }
+    if !gate.touching {
+        return true
+    }
+    let stale = match gate.last_frame {
+        .Some(last) => !(at >= last && at - last <= spaceman.SWIPE_STALE_SECONDS)
+        .None => true
+    }
+    if stale {
+        return true
+    }
+    gate.touches.are_all_new(report.identities[0..report.identity_count])
+}
+
+/// Feeds one raw `TouchReport` and returns a recognized raw (pre-scroll-direction) swipe, if any.
+pub fn SwipeGate.report_event(
+    mut gate: SwipeGate,
+    at: f64,
+    report: spaceman.TouchReport,
+    pointer: spaceman.MouseButton,
+) -> Option<(spaceman.Swipe, spaceman.Fingers)> {
+    let freshness = gate.touches.freshness(report.identities[0..report.identity_count])
+    gate.scroll.note_raw_report(report, freshness)
+    let .Some(accepted) = gate.touches.report_with_stale(
+        at,
+        report,
+        spaceman.SWIPE_STALE_SECONDS,
+    ) else {
+        // Keep stale timers in step: a skipped partial report is not a gap (#781).
+        gate.last_frame = .Some(at)
+        gate.tracker.hold(at)
+        gate.scroll.hold(at)
+        if gate.sliding_spaces {
+            gate.space_gesture_note_due = true
+        }
+        return .None
+    }
+    if accepted.restart {
+        let empty: [(f64, f64); 0] = []
+        let _ = SwipeGate.frame_event(mut gate, at, empty, pointer)
+    }
+    SwipeGate.frame_event(mut gate, at, accepted.touches[0..accepted.count], pointer)
+}
+
+/// Feeds one already-filtered touch frame.
+pub fn SwipeGate.frame_event(
+    mut gate: SwipeGate,
+    at: f64,
+    touches: [(f64, f64)],
+    pointer: spaceman.MouseButton,
+) -> Option<(spaceman.Swipe, spaceman.Fingers)> {
+    let stale = match gate.last_frame {
+        .Some(last) => !(at >= last && at - last <= spaceman.SWIPE_STALE_SECONDS)
+        .None => false
+    }
+    if stale {
+        gate.suppressed = false
+        gate.touching = false
+        gate.sliding_spaces = false
+        gate.latched_direction = .None
+        gate.space_slide.reset()
+        gate.scroll.reset()
+        gate.last_space_note = .None
+        gate.space_gesture_note_due = false
+    }
+    gate.last_frame = .Some(at)
+    if touches.is_empty() {
+        let was_sliding = gate.sliding_spaces
+        gate.touching = false
+        gate.suppressed = false
+        gate.sliding_spaces = false
+        gate.latched_direction = .None
+        gate.space_slide.reset()
+        gate.last_space_note = .None
+        if was_sliding {
+            gate.space_gesture_note_due = true
+        }
+        let output = gate.tracker.frame(at, touches)
+        gate.scroll.on_frame(at, touches, .None)
+        gate.scroll.set_scrub_hold(.Disabled)
+        return output
+    }
+    gate.touching = true
+    if pointer is .Down {
+        gate.suppressed = true
+        gate.sliding_spaces = false
+        gate.space_slide.reset()
+        gate.scroll.pointer_pressed()
+        gate.last_space_note = .None
+        gate.space_gesture_note_due = false
+        gate.tracker.reset()
+        return .None
+    }
+    if gate.suppressed {
+        gate.scroll.pointer_pressed()
+        return .None
+    }
+    let output = gate.tracker.frame(at, touches)
+    let fired = match output {
+        .Some((_, count)) => count == gate.scroll.fingers()
+        .None => false
+    }
+    let fire: spaceman.SwipeFire = if fired { .Fired } else { .None }
+    let hold: spaceman.ScrubHold = if fired { .Enabled } else { .Disabled }
+    gate.scroll.on_frame(at, touches, fire)
+    gate.scroll.set_scrub_hold(hold)
+
+    // Tracked apart from the workspace swipe so macOS desktop slides stay covered (#677).
+    let slid = gate.space_slide.frame(touches)
+    if !gate.sliding_spaces && (output is .Some(_) || slid) {
+        gate.sliding_spaces = true
+        gate.last_space_note = .Some(at)
+        gate.space_gesture_note_due = true
+    } else if gate.sliding_spaces {
+        let due = match gate.last_space_note {
+            .Some(last) => at - last >= SPACE_GESTURE_REFRESH_SECONDS
+            .None => true
+        }
+        if due {
+            gate.last_space_note = .Some(at)
+            gate.space_gesture_note_due = true
+        }
+    }
+    output
+}
+
+/// Consumes whether the latest frame should publish a Space-gesture hold.
+pub fn SwipeGate.take_space_gesture_note(mut gate: SwipeGate) -> bool {
+    let due = gate.space_gesture_note_due
+    gate.space_gesture_note_due = false
+    due
+}
+
+/// Processes one `TouchSample` from `HostEvent.Touch`, applying the pointer-button latch and
+/// latching `natural_scroll` across each touch sequence.
+pub fn SwipeGate.sample(mut gate: SwipeGate, sample: TouchSample) -> SwipeGate.Outcome {
+    if sample.tap_reset {
+        gate.reset()
+        return SwipeGate.Outcome {}
+    }
+    if sample.pointer_pressed {
+        // Only left-button presses set `button_down`; right/other buttons have no matching release
+        // event in the swipe tap mask, so they suppress the active touch without latching.
+        if sample.button_down {
+            gate.cached_pointer_down = true
+        }
+        gate.suppress_for_pointer_press()
+        if sample.report.is_empty() && !(sample.report.lift() is .Lifted) {
+            return SwipeGate.Outcome {}
+        }
+    }
+    if sample.pointer_released {
+        gate.pointer_released()
+        if sample.report.is_empty() && !(sample.report.lift() is .Lifted) {
+            return SwipeGate.Outcome {}
+        }
+    }
+    let starts_sequence = gate.starts_touch_sequence(sample.at_sec, sample.report)
+    let boundary = sample.report.is_empty() || starts_sequence
+    if boundary && !sample.button_down {
+        gate.cached_pointer_down = false
+    }
+    let sample_dir: spaceman.ScrollDirection = if sample.natural_scroll {
+        .Natural
+    } else {
+        .Standard
+    }
+    if starts_sequence {
+        gate.latched_direction = .Some(sample_dir)
+    }
+    let direction = gate.latched_direction ?? sample_dir
+    let pointer: spaceman.MouseButton = if gate.cached_pointer_down || sample.button_down {
+        .Down
+    } else {
+        .Up
+    }
+    let raw = gate.report_event(sample.at_sec, sample.report, pointer)
+    // A stale-gap or replacement-frame reset inside `report_event` clears `latched_direction`;
+    // restore the new sequence's latched direction while contacts remain down.
+    if starts_sequence && gate.touching {
+        gate.latched_direction = .Some(sample_dir)
+    }
+    let note_space = gate.take_space_gesture_note()
+    // `mac/swipes.m` invokes `sm_suppress_hold` synchronously in the tap callback; emitting a
+    // delayed `.Hold` from the drained ring could reset a newer live `ScrollSuppressor` state.
+    let step: Option<SwipeGate.Step> = match raw {
+        .Some((swipe, fingers)) => .Some(SwipeGate.Step {
+            swipe: swipe.for_scroll_direction(direction)
+            fingers
+            point: sample.pointer
+        })
+        .None => .None
+    }
+    SwipeGate.Outcome {
+        step
+        note_space_gesture: note_space
+        native_note: .None
+    }
+}

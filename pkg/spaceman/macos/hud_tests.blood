@@ -1,0 +1,603 @@
+/// Linux-runnable tests for `Hud.Flow` timers/hover/scrub/`visited_empty` and `Hud.Menu` rules.
+namespace spaceman.macos
+
+priv fn hud_test_row(
+    visible: spaceman.WorkspaceId,
+    from: Option<spaceman.WorkspaceId>,
+    occupied: [spaceman.WorkspaceId],
+) -> spaceman.runtime.UiHudEvent.Display {
+    let workspaces = Vec.new<spaceman.runtime.UiHudEvent.Workspace>()
+    for ws in occupied {
+        workspaces.push(spaceman.runtime.UiHudEvent.Workspace {
+            workspace: ws
+            fullscreen: false
+            front_tile: .None
+            tiles: [
+                spaceman.runtime.UiHudEvent.Tile {
+                    key: 1u64
+                    rect: spaceman.runtime.HUD_PREVIEW_RECT
+                    bundle: .Some("com.example.app")
+                },
+            ]
+            floating: []
+        })
+    }
+    spaceman.runtime.UiHudEvent.Display {
+        id: "DISPLAY-1"
+        visible: .Some(visible)
+        from
+        workspaces
+        order: []
+        portrait: false
+    }
+}
+
+test "Hud.Flow fresh arrival, hold, leave, and gone lifecycle" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let flow = Hud.Flow.new(.On)
+
+    assert flow.trigger(hud_test_row(ws2, .Some(ws1), [ws1, ws2]), 100) == .Show
+    assert flow.is_up() && flow.is_fresh()
+    let .Some(snap0) = flow.workspace_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert snap0.focus == .Some(ws1)
+
+    // Waits for mark_drawn before arriving.
+    assert flow.tick(100 + HUD_FRESH_MS) == .Idle
+    flow.mark_drawn()
+    assert flow.tick(100 + HUD_FRESH_MS) == .Arrive
+    let .Some(snap1) = flow.workspace_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert snap1.focus == .Some(ws2)
+
+    assert flow.tick(100 + HUD_HOLD_MS - 1) == .Idle
+    assert flow.tick(100 + HUD_HOLD_MS) == .Leave
+    assert flow.is_up() && !flow.is_shown()
+    assert flow.tick(100 + HUD_HOLD_MS + HUD_LEAVE_MS) == .Gone
+    assert !flow.is_up()
+    assert flow.remaining_ms(5_000) is .None
+}
+
+test "Hud.Flow hover pauses dismiss and resurrects a leaving capsule" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let flow = Hud.Flow.new(.On)
+    assert flow.trigger(hud_test_row(ws1, .None, [ws1]), 0) == .Show
+    flow.mark_drawn()
+    assert flow.tick(HUD_FRESH_MS) == .Arrive
+    assert flow.tick(HUD_HOLD_MS) == .Leave
+
+    assert flow.set_hovered(.On, HUD_HOLD_MS + 50)
+    assert flow.is_shown() && flow.is_held()
+    assert flow.remaining_ms(HUD_HOLD_MS + 500) is .None
+    assert flow.tick(10_000) == .Idle
+
+    assert flow.set_hovered(.Off, 10_000)
+    assert flow.tick(10_000 + HUD_RESUME_HOLD_MS - 1) == .Idle
+    assert flow.tick(10_000 + HUD_RESUME_HOLD_MS) == .Leave
+}
+
+test "Hud.Flow keeps visited empty workspaces until hidden and shows toast when disabled" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let ws3 = spaceman.WorkspaceId.three()
+    let flow = Hud.Flow.new(.On)
+    assert flow.trigger(hud_test_row(ws2, .Some(ws1), [ws1]), 0) == .Show
+    flow.mark_drawn()
+    assert flow.trigger(hud_test_row(ws3, .Some(ws2), [ws1]), 20) == .Update
+    let .Some(snap) = flow.workspace_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert snap.entries.len() == 3
+    assert snap.entries[0].workspace == ws1
+    assert snap.entries[1].workspace == ws2
+    assert snap.entries[2].workspace == ws3
+
+    // Disabling starts leaving; toasts still show while disabled.
+    assert flow.set_enabled(.Off, 50)
+    assert flow.trigger(hud_test_row(ws1, .None, [ws1]), 60) == .Ignored
+    assert flow.trigger_toast(spaceman.runtime.UiHudEvent.Toast.paused("Paused"), 70) == .Update
+    assert flow.toast_snapshot(.Full) is .Some(_)
+    assert !flow.set_enabled(.Off, 80)
+    assert flow.tick(70 + HUD_TOAST_HOLD_MS) == .Leave
+}
+
+test "Hud.Flow scrub works while passive HUD is off and uses SCRUB_DISMISS_MS" {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let flow = Hud.Flow.new(.Off)
+    assert flow.scrub_update(hud_test_row(ws1, .None, [ws1, ws2]), 0.6f32, ws2, 100) == .Show
+    assert flow.is_scrubbing() && flow.is_held()
+    assert flow.scrub_commit(ws2, 200)
+    assert !flow.is_scrubbing()
+    assert flow.tick(200 + HUD_SCRUB_DISMISS_MS - 1) == .Idle
+    assert flow.tick(200 + HUD_SCRUB_DISMISS_MS) == .Leave
+}
+
+test "Hud.Menu build and resolve match oracle defaults and canonical workspaces" {
+    let ws2 = spaceman.WorkspaceId.two()
+    let ws3 = spaceman.WorkspaceId.three()
+    let .Some(ws2_pool1) = spaceman.WorkspaceId.for_pool(1, 2u8) else {
+        assert false
+        return
+    }
+
+    // Default-tiled app
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .None, .Tiled) == .Some(.Float)
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .Some(.Float), .Tiled) == .None
+    assert Hud.Menu.resolve(.TogglePin, ws2, .None, .Tiled) == .Some(.Pin)
+    assert Hud.Menu.resolve(.TogglePin, ws2, .Some(.Pin), .Tiled) == .Some(.Float)
+
+    // Default-floating app
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .None, .Floating) == .Some(.Tile)
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .Some(.Tile), .Floating) == .None
+    assert Hud.Menu.resolve(.TogglePin, ws2, .Some(.Pin), .Floating) == .None
+
+    // Route canonicalizes pool workspace and shows clear-route when routed elsewhere.
+    assert Hud.Menu.resolve(.ToggleRoute, ws2_pool1, .None, .Tiled) == .Some(.Workspace(ws2))
+    assert Hud.Menu.resolve(.ToggleRoute, ws2_pool1, .Some(.Workspace(ws2)), .Tiled) == .None
+    let menu = Hud.Menu.build("Ghostty", ws2_pool1, .Some(.Workspace(ws3)), .Tiled)
+    assert menu.items.len() == 5
+    assert menu.items[2] is .Separator
+    assert menu.items[4] is .Action { action: .ClearRoute, checked: true, .. }
+}
+
+@derive(Copy)
+priv struct HudParitySuite {}
+
+priv fn HudParitySuite.id(number: u8) -> spaceman.WorkspaceId {
+    match try spaceman.WorkspaceId.new(number) {
+        .Ok(ws) => ws
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn HudParitySuite.named(letter: u8) -> spaceman.WorkspaceId {
+    match try spaceman.WorkspaceId.named(letter) {
+        .Ok(ws) => ws
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn HudParitySuite.empty_workspace(
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.runtime.UiHudEvent.Workspace {
+    spaceman.runtime.UiHudEvent.Workspace {
+        workspace
+        fullscreen: false
+        front_tile: .None
+        tiles: []
+        floating: []
+    }
+}
+
+priv fn HudParitySuite.row(
+    visible: u8,
+    from: Option<u8>,
+) -> spaceman.runtime.UiHudEvent.Display {
+    let ws1 = HudParitySuite.id(1u8)
+    let ws2 = HudParitySuite.id(2u8)
+    let ws3 = HudParitySuite.id(3u8)
+    let from_ws: Option<spaceman.WorkspaceId> = match from {
+        .Some(n) => .Some(HudParitySuite.id(n))
+        .None => .None
+    }
+    let display = hud_test_row(HudParitySuite.id(visible), from_ws, [ws1, ws2, ws3])
+    if visible > 3u8 {
+        display.workspaces.push(HudParitySuite.empty_workspace(HudParitySuite.id(visible)))
+    }
+    display
+}
+
+priv fn HudParitySuite.empty_display(
+    display_id: str,
+    visible: u8,
+    from: Option<u8>,
+) -> spaceman.runtime.UiHudEvent.Display {
+    let vis = HudParitySuite.id(visible)
+    let from_ws: Option<spaceman.WorkspaceId> = match from {
+        .Some(n) => .Some(HudParitySuite.id(n))
+        .None => .None
+    }
+    spaceman.runtime.UiHudEvent.Display {
+        id: display_id.clone()
+        visible: .Some(vis)
+        from: from_ws
+        workspaces: [HudParitySuite.empty_workspace(vis)]
+        order: spaceman.WorkspaceId.all()
+        portrait: false
+    }
+}
+
+priv fn HudParitySuite.arrived(
+    mut flow: Hud.Flow,
+    move row: spaceman.runtime.UiHudEvent.Display,
+    now_ms: u64,
+) {
+    let _ = flow.trigger(move row, now_ms)
+    flow.mark_drawn()
+    assert flow.tick(now_ms + HUD_FRESH_MS) == .Arrive
+}
+
+priv fn HudParitySuite.focus(flow: Hud.Flow) -> (Option<spaceman.WorkspaceId>, bool) {
+    match flow.workspace_snapshot(.Full) {
+        .Some(snap) => (snap.focus, snap.fresh)
+        .None => {
+            assert false
+            (.None, false)
+        }
+    }
+}
+
+priv fn HudParitySuite.entries(flow: Hud.Flow) -> Vec<spaceman.WorkspaceId> {
+    let out: Vec<spaceman.WorkspaceId> = []
+    match flow.workspace_snapshot(.Full) {
+        .Some(snap) => {
+            for entry in snap.entries {
+                out.push(entry.workspace)
+            }
+        }
+        .None => {
+            assert false
+        }
+    }
+    out
+}
+
+priv fn HudParitySuite.find_item(menu: Hud.Menu, wanted: Hud.MenuAction) -> Option<(str, bool)> {
+    for item in menu.items {
+        if item is .Action { action, checked, title, .. } && action == wanted {
+            return .Some((title.clone(), checked))
+        }
+    }
+    .None
+}
+
+test "hud: shows on first trigger and updates in place while visible" {
+    let flow = Hud.Flow.new(.On)
+    assert flow.workspace_snapshot(.Full) is .None
+
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(1u8, .None), 1_000)
+    assert flow.is_shown()
+    assert flow.remaining_ms(1_400) == .Some(HUD_HOLD_MS - 400)
+
+    // A rapid second switch extends the hold without showing the panel again.
+    assert flow.trigger(HudParitySuite.row(2u8, .Some(1u8)), 1_500) == .Update
+    assert flow.tick(1_000 + HUD_HOLD_MS) == .Idle
+    assert flow.is_shown()
+
+    // The hold runs out: the capsule leaves, and the panel stays up until its exit has played.
+    let left = 1_500 + HUD_HOLD_MS
+    assert flow.tick(left) == .Leave
+    assert !flow.is_shown()
+    assert flow.remaining_ms(left) == .Some(HUD_LEAVE_MS)
+    assert flow.tick(left + HUD_LEAVE_MS - 1) == .Idle
+    // The last row stays through the exit so the capsule never blanks on its way out.
+    assert HudParitySuite.focus(flow).0 == .Some(HudParitySuite.id(2u8))
+    assert flow.tick(left + HUD_LEAVE_MS) == .Gone
+    assert flow.remaining_ms(left + HUD_LEAVE_MS) is .None
+    assert flow.tick(left + HUD_LEAVE_MS + 1) == .Idle
+}
+
+test "hud: a switch during the exit brings the same capsule back" {
+    let flow = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(1u8, .None), 0)
+    assert flow.tick(HUD_HOLD_MS) == .Leave
+
+    assert flow.trigger(HudParitySuite.row(2u8, .Some(1u8)), HUD_HOLD_MS + 60) == .Update
+    assert flow.is_shown()
+    assert HudParitySuite.focus(flow) == (.Some(HudParitySuite.id(2u8)), false)
+    assert flow.tick(HUD_HOLD_MS + HUD_LEAVE_MS) == .Idle
+    assert flow.tick(HUD_HOLD_MS + 60 + HUD_HOLD_MS) == .Leave
+}
+
+test "hud: a fresh show starts on the workspace the switch left" {
+    let flow = Hud.Flow.new(.On)
+    assert flow.trigger(HudParitySuite.row(3u8, .Some(1u8)), 0) == .Show
+    assert HudParitySuite.focus(flow) == (.Some(HudParitySuite.id(1u8)), true)
+    assert flow.tick(HUD_FRESH_MS) == .Idle
+    assert flow.remaining_ms(HUD_FRESH_MS) == .Some(16u64)
+
+    // Before the first frame drew, a second switch still starts from where the first left.
+    let _ = flow.trigger(HudParitySuite.row(2u8, .Some(3u8)), HUD_FRESH_MS + 5)
+    assert HudParitySuite.focus(flow) == (.Some(HudParitySuite.id(1u8)), true)
+    flow.mark_drawn()
+    assert flow.tick(HUD_FRESH_MS + 10) == .Arrive
+    assert HudParitySuite.focus(flow) == (.Some(HudParitySuite.id(2u8)), false)
+    assert flow.tick(HUD_FRESH_MS + 20) == .Idle
+
+    // Once the first frame has drawn, a rapid second switch leaves fresh immediately.
+    let rapid = Hud.Flow.new(.On)
+    let _ = rapid.trigger(HudParitySuite.row(2u8, .Some(1u8)), 0)
+    rapid.mark_drawn()
+    let _ = rapid.trigger(HudParitySuite.row(3u8, .Some(2u8)), 8)
+    assert HudParitySuite.focus(rapid) == (.Some(HudParitySuite.id(3u8)), false)
+
+    // With nowhere to come from, it lands at rest on the visible workspace.
+    let fresh_only = Hud.Flow.new(.On)
+    let _ = fresh_only.trigger(HudParitySuite.row(2u8, .None), 0)
+    assert HudParitySuite.focus(fresh_only) == (.Some(HudParitySuite.id(2u8)), true)
+}
+
+test "hud: a workspace the row no longer lists stays while the marker leaves it" {
+    let flow = Hud.Flow.new(.On)
+    let _ = flow.trigger(HudParitySuite.row(2u8, .Some(5u8)), 0)
+    assert HudParitySuite.entries(flow) == [
+        HudParitySuite.id(1u8),
+        HudParitySuite.id(2u8),
+        HudParitySuite.id(3u8),
+        HudParitySuite.id(5u8),
+    ]
+    flow.mark_drawn()
+    assert flow.tick(HUD_FRESH_MS) == .Arrive
+    assert HudParitySuite.entries(flow) == [
+        HudParitySuite.id(1u8),
+        HudParitySuite.id(2u8),
+        HudParitySuite.id(3u8),
+    ]
+}
+
+test "hud: disabling hud suppresses triggers and dismisses active pill" {
+    let flow = Hud.Flow.new(.On)
+    assert flow.trigger(HudParitySuite.row(3u8, .None), 500) == .Show
+    assert flow.set_enabled(.Off, 600)
+    assert !flow.is_shown()
+    assert flow.trigger(HudParitySuite.row(4u8, .Some(3u8)), 650) == .Ignored
+    assert flow.tick(600 + HUD_LEAVE_MS) == .Gone
+    assert !flow.set_enabled(.Off, 2_000)
+}
+
+test "hud: hovering and open context menu hold the hud open and resume dismiss on close" {
+    let flow = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(1u8, .None), 0)
+
+    assert flow.set_hovered(.On, 400)
+    assert flow.is_held()
+    assert flow.remaining_ms(400) is .None
+    assert flow.tick(HUD_HOLD_MS * 3) == .Idle
+    assert flow.is_shown()
+
+    let leave_hover = HUD_HOLD_MS * 3
+    assert flow.set_hovered(.Off, leave_hover)
+    assert !flow.is_held()
+    assert flow.remaining_ms(leave_hover) == .Some(HUD_RESUME_HOLD_MS)
+    assert flow.tick(leave_hover + HUD_RESUME_HOLD_MS - 1) == .Idle
+    assert flow.tick(leave_hover + HUD_RESUME_HOLD_MS) == .Leave
+
+    let caught = leave_hover + HUD_RESUME_HOLD_MS + 40
+    assert flow.set_hovered(.On, caught)
+    assert flow.is_shown()
+    assert flow.tick(caught + HUD_LEAVE_MS + 100) == .Idle
+
+    // An open context menu keeps the pill up even after the pointer leaves the capsule.
+    let _ = flow.set_menu_open(.On, caught + 200)
+    let _ = flow.set_hovered(.Off, caught + 250)
+    assert flow.is_held()
+    assert flow.tick(caught + HUD_HOLD_MS * 2) == .Idle
+    let closed = caught + HUD_HOLD_MS * 2
+    assert flow.set_menu_open(.Off, closed)
+    assert !flow.is_held()
+    assert flow.tick(closed + HUD_RESUME_HOLD_MS) == .Leave
+    assert flow.tick(closed + HUD_RESUME_HOLD_MS + HUD_LEAVE_MS) == .Gone
+}
+
+test "hud: visited empty workspaces stay in the row until hud hides" {
+    let ws1 = HudParitySuite.id(1u8)
+    let ws2 = HudParitySuite.id(2u8)
+    let ws3 = HudParitySuite.id(3u8)
+    let ws4 = HudParitySuite.id(4u8)
+    let ws5 = HudParitySuite.id(5u8)
+    let flow = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(1u8, .None), 0)
+    assert HudParitySuite.entries(flow) == [ws1, ws2, ws3]
+
+    let _ = flow.trigger(HudParitySuite.row(4u8, .Some(1u8)), 80)
+    assert HudParitySuite.entries(flow) == [ws1, ws2, ws3, ws4]
+    let _ = flow.trigger(HudParitySuite.row(5u8, .Some(4u8)), 160)
+    assert HudParitySuite.entries(flow) == [ws1, ws2, ws3, ws4, ws5]
+    let _ = flow.trigger(HudParitySuite.row(2u8, .Some(5u8)), 240)
+    assert HudParitySuite.entries(flow) == [ws1, ws2, ws3, ws4, ws5]
+
+    // Once the HUD hides and opens again, empty workspaces are cleared.
+    assert flow.tick(240 + HUD_HOLD_MS) == .Leave
+    assert flow.tick(240 + HUD_HOLD_MS + HUD_LEAVE_MS) == .Gone
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(2u8, .None), 240 + HUD_HOLD_MS + HUD_LEAVE_MS + 50)
+    assert HudParitySuite.entries(flow) == [ws1, ws2, ws3]
+}
+
+test "hud: visited empty workspaces keep the configured workspace order" {
+    let ws1 = HudParitySuite.id(1u8)
+    let ws_q = HudParitySuite.named('Q')
+    let ws_w = HudParitySuite.named('W')
+    let ws_e = HudParitySuite.named('E')
+    let order: Vec<spaceman.WorkspaceId> = [ws1, ws_q, ws_w, ws_e]
+    for ws in spaceman.WorkspaceId.all() {
+        if ws != ws1 && ws != ws_q && ws != ws_w && ws != ws_e {
+            order.push(ws)
+        }
+    }
+    let row_q = hud_test_row(ws_q, .None, [ws1])
+    row_q.workspaces.push(HudParitySuite.empty_workspace(ws_q))
+    row_q.order = order.clone()
+    let row_w = hud_test_row(ws_w, .Some(ws_q), [ws1])
+    row_w.workspaces.push(HudParitySuite.empty_workspace(ws_w))
+    row_w.order = order.clone()
+    let row_e = hud_test_row(ws_e, .Some(ws_w), [ws1])
+    row_e.workspaces.push(HudParitySuite.empty_workspace(ws_e))
+    row_e.order = order
+
+    let flow = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut flow, move row_q, 0)
+    let _ = flow.trigger(move row_w, 80)
+    let _ = flow.trigger(move row_e, 160)
+    assert HudParitySuite.entries(flow) == [ws1, ws_q, ws_w, ws_e]
+}
+
+test "hud: app context menu names route rules always open and keeps pin for the pin action" {
+    let ws2 = HudParitySuite.id(2u8)
+    let ws4 = HudParitySuite.id(4u8)
+
+    let default_menu = Hud.Menu.build("Safari", ws2, .None, .Tiled)
+    assert HudParitySuite.find_item(default_menu, .ToggleFloat) == .Some(("Float Safari", false))
+    assert HudParitySuite.find_item(default_menu, .TogglePin) == .Some(("Pin Safari on all workspaces", false))
+    assert HudParitySuite.find_item(default_menu, .ToggleRoute) == .Some(("Always open Safari on Workspace 2", false))
+    assert HudParitySuite.find_item(default_menu, .ClearRoute) is .None
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .None, .Tiled) == .Some(.Float)
+    assert Hud.Menu.resolve(.TogglePin, ws2, .None, .Tiled) == .Some(.Pin)
+    assert Hud.Menu.resolve(.ToggleRoute, ws2, .None, .Tiled) == .Some(.Workspace(ws2))
+    assert Hud.MenuAction.from_raw(255u8) is .None
+
+    let float_menu = Hud.Menu.build("Safari", ws2, .Some(.Float), .Tiled)
+    assert HudParitySuite.find_item(float_menu, .ToggleFloat) == .Some(("Tile Safari", false))
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .Some(.Float), .Tiled) is .None
+
+    let pinned_menu = Hud.Menu.build("Safari", ws2, .Some(.Pin), .Tiled)
+    assert HudParitySuite.find_item(pinned_menu, .TogglePin) == .Some(("Unpin Safari", false))
+    assert HudParitySuite.find_item(pinned_menu, .ToggleFloat) == .Some(("Tile Safari", false))
+    assert Hud.Menu.resolve(.TogglePin, ws2, .Some(.Pin), .Tiled) == .Some(.Float)
+    assert Hud.Menu.resolve(.ToggleFloat, ws2, .Some(.Pin), .Tiled) is .None
+
+    let here: Option<Hud.Place> = .Some(.Workspace(ws2))
+    let here_menu = Hud.Menu.build("Safari", ws2, here, .Tiled)
+    assert HudParitySuite.find_item(here_menu, .TogglePin) == .Some(("Pin Safari on all workspaces", false))
+    assert HudParitySuite.find_item(here_menu, .ToggleRoute) == .Some(("Always open Safari on Workspace 2", true))
+    assert HudParitySuite.find_item(here_menu, .ClearRoute) is .None
+    assert Hud.Menu.resolve(.ToggleRoute, ws2, here, .Tiled) is .None
+
+    let other: Option<Hud.Place> = .Some(.Workspace(ws4))
+    let other_menu = Hud.Menu.build("Safari", ws2, other, .Tiled)
+    assert HudParitySuite.find_item(other_menu, .TogglePin) == .Some(("Pin Safari on all workspaces", false))
+    assert HudParitySuite.find_item(other_menu, .ToggleRoute) == .Some(("Always open Safari on Workspace 2", false))
+    assert HudParitySuite.find_item(other_menu, .ClearRoute) == .Some(("Always open Safari on Workspace 4", true))
+    assert Hud.Menu.resolve(.ToggleRoute, ws2, other, .Tiled) == .Some(.Workspace(ws2))
+    assert Hud.Menu.resolve(.ClearRoute, ws2, other, .Tiled) is .None
+}
+
+// The trailing config-write round-trip (tile then pin without workspace) lives in
+// `pkg/spaceman/config/edit_parity_tests.blood` because `spaceman.macos` cannot depend on `spaceman.config`.
+test "hud: app context menu respects the built in float defaults" {
+    let ws1 = HudParitySuite.id(1u8)
+    let mode = Hud.DefaultPlacement.for_bundle("com.apple.Stickies")
+    assert mode == .Floating
+
+    let initial = Hud.Menu.build("Stickies", ws1, .None, mode)
+    assert HudParitySuite.find_item(initial, .ToggleFloat) == .Some(("Tile Stickies", false))
+    assert Hud.Menu.resolve(.ToggleFloat, ws1, .None, mode) == .Some(.Tile)
+
+    let tiled = Hud.Menu.build("Stickies", ws1, .Some(.Tile), mode)
+    assert HudParitySuite.find_item(tiled, .ToggleFloat) == .Some(("Float Stickies", false))
+    assert Hud.Menu.resolve(.ToggleFloat, ws1, .Some(.Tile), mode) is .None
+
+    assert Hud.Menu.resolve(.TogglePin, ws1, .None, mode) == .Some(.Pin)
+    assert Hud.Menu.resolve(.TogglePin, ws1, .Some(.Pin), mode) is .None
+    assert Hud.Menu.resolve(.ToggleFloat, ws1, .Some(.Pin), mode) == .Some(.Tile)
+}
+
+test "hud: moving an empty workspace away retires its slot on the old display" {
+    let ws1 = HudParitySuite.id(1u8)
+    let ws2 = HudParitySuite.id(2u8)
+    let ws6 = HudParitySuite.id(6u8)
+    let ws9 = HudParitySuite.id(9u8)
+
+    let control = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut control, HudParitySuite.empty_display("main-id", 2u8, .Some(1u8)), 0)
+    let _ = control.trigger(HudParitySuite.empty_display("main-id", 1u8, .Some(2u8)), 100)
+    assert HudParitySuite.entries(control) == [ws1, ws2]
+
+    let main_flow = Hud.Flow.new(.On)
+    let secondary_flow = Hud.Flow.new(.On)
+    let third_flow = Hud.Flow.new(.On)
+    HudParitySuite.arrived(mut main_flow, HudParitySuite.empty_display("main-id", 2u8, .Some(1u8)), 0)
+    HudParitySuite.arrived(mut secondary_flow, HudParitySuite.empty_display("secondary-id", 6u8, .None), 0)
+    HudParitySuite.arrived(mut third_flow, HudParitySuite.empty_display("third-id", 9u8, .None), 0)
+
+    assert main_flow.trigger(HudParitySuite.empty_display("main-id", 1u8, .None), 100) == .Update
+    assert secondary_flow.trigger(HudParitySuite.empty_display("secondary-id", 2u8, .Some(6u8)), 100) == .Update
+    assert third_flow.trigger(HudParitySuite.empty_display("third-id", 9u8, .None), 100) == .Update
+    assert HudParitySuite.entries(main_flow) == [ws1]
+    assert HudParitySuite.entries(secondary_flow) == [ws2, ws6]
+    assert HudParitySuite.entries(third_flow) == [ws9]
+}
+
+test "hud: transient status toast shows when hud is off holds for toast duration and replaces in place" {
+    let flow = Hud.Flow.new(.Off)
+    assert flow.trigger(HudParitySuite.row(1u8, .None), 1_000) == .Ignored
+    assert flow.workspace_snapshot(.Full) is .None
+    assert flow.toast_snapshot(.Full) is .None
+
+    let paused = spaceman.runtime.UiHudEvent.Toast.paused("Tiling paused \u{2014} built-in display")
+    assert flow.trigger_toast(paused.clone(), 1_000) == .Show
+    assert flow.workspace_snapshot(.Full) is .None
+    let .Some(snap) = flow.toast_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert snap.shown
+    assert snap.toast == paused
+    assert flow.remaining_ms(1_000) == .Some(HUD_TOAST_HOLD_MS)
+
+    assert !flow.set_enabled(.Off, 1_500)
+    assert flow.is_shown()
+
+    assert flow.tick(1_000 + HUD_TOAST_HOLD_MS - 1) == .Idle
+    assert flow.tick(1_000 + HUD_TOAST_HOLD_MS) == .Leave
+    let .Some(leaving) = flow.toast_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert !leaving.shown
+    assert flow.tick(1_000 + HUD_TOAST_HOLD_MS + HUD_LEAVE_MS) == .Gone
+    assert !flow.is_up()
+
+    let resumed = spaceman.runtime.UiHudEvent.Toast.resumed("Tiling resumed \u{2014} external display")
+    assert flow.trigger_toast(move paused, 5_000) == .Show
+    assert flow.trigger_toast(resumed.clone(), 5_200) == .Update
+    let .Some(replaced) = flow.toast_snapshot(.Full) else {
+        assert false
+        return
+    }
+    assert replaced.toast == resumed
+}
+
+test "hud: status toast clears stale holds and rejects context menu hold and dismiss resets flow" {
+    let flow = Hud.Flow.new(.On)
+    assert !flow.set_hovered(.On, 0)
+    assert !flow.set_menu_open(.On, 0)
+
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(1u8, .None), 1_000)
+    assert flow.set_hovered(.On, 1_050)
+    let _ = flow.set_menu_open(.On, 1_060)
+    assert flow.is_held()
+
+    let paused = spaceman.runtime.UiHudEvent.Toast.paused("Tiling paused \u{2014} built-in display")
+    assert flow.trigger_toast(move paused, 1_100) == .Update
+    assert !flow.is_held()
+    assert !flow.set_menu_open(.On, 1_150)
+    assert !flow.is_held()
+    assert flow.tick(1_100 + HUD_TOAST_HOLD_MS) == .Leave
+    assert flow.tick(1_100 + HUD_TOAST_HOLD_MS + HUD_LEAVE_MS) == .Gone
+
+    // Immediate dismiss clears visited_empty and holds so the next trigger is a fresh Show.
+    HudParitySuite.arrived(mut flow, HudParitySuite.row(4u8, .None), 5_000)
+    assert flow.set_hovered(.On, 5_050)
+    flow.dismiss()
+    assert !flow.is_up()
+    assert !flow.is_held()
+    assert flow.trigger(HudParitySuite.row(1u8, .None), 5_100) == .Show
+    assert HudParitySuite.entries(flow) == [
+        HudParitySuite.id(1u8),
+        HudParitySuite.id(2u8),
+        HudParitySuite.id(3u8),
+    ]
+}

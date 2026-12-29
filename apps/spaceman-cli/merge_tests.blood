@@ -1,0 +1,177 @@
+namespace spaceman_cli
+
+test "keeps_comments_and_order_around_a_removed_key" {
+    let source = "# Top.\nversion = 1\n\n[settings]\n# Columns.\nlayout = \"columns\"\nhud_position = \"top\"\n\n# Disabled:\n# [[rules]]\n"
+    let rendered = "version = 1\n\n[settings]\nlayout = \"columns\"\n"
+    let expected = "# Top.\nversion = 1\n\n[settings]\n# Columns.\nlayout = \"columns\"\n\n# Disabled:\n# [[rules]]\n"
+    let .Some(merged) = merge_into(source, rendered) else {
+        assert false
+        return
+    }
+    assert merged == expected
+}
+
+test "changes_a_value_in_place_and_leaves_an_unchanged_file_alone" {
+    let source = "version = 1\n[settings]\nlayout = 'dwindle' # mine\nhud = false\n"
+    let rendered = "version = 1\n\n[settings]\nhud = false\nlayout = \"columns\"\n"
+    let expected = "version = 1\n[settings]\nlayout = \"columns\" # mine\nhud = false\n"
+    let .Some(merged) = merge_into(source, rendered) else {
+        assert false
+        return
+    }
+    assert merged == expected
+
+    let same = "version = 1\n\n[settings]\nhud = false\nlayout = 'dwindle'\n"
+    let .Some(unchanged) = merge_into(source, same) else {
+        assert false
+        return
+    }
+    assert unchanged == source
+}
+
+test "removes_and_adds_array_entries_without_touching_the_others" {
+    let source = "version = 1\n\n# One.\n[[rules]]\nbundle_id = \"a\"\naction = \"float\"\n\n# Two.\n[[rules]]\nbundle_id = \"b\"\naction = \"float\"\n\n# Trailing note.\n"
+    let removed = "version = 1\n\n[[rules]]\nbundle_id = \"b\"\naction = \"float\"\n"
+    let expected_removed = "version = 1\n\n# Two.\n[[rules]]\nbundle_id = \"b\"\naction = \"float\"\n\n# Trailing note.\n"
+    let .Some(after_remove) = merge_into(source, removed) else {
+        assert false
+        return
+    }
+    assert after_remove == expected_removed
+
+    let added = "version = 1\n\n[[rules]]\nbundle_id = \"a\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"b\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"c\"\naction = \"float\"\n"
+    let .Some(merged) = merge_into(source, added) else {
+        assert false
+        return
+    }
+    assert merged.contains("# One.\n[[rules]]\nbundle_id = \"a\"")
+    assert merged.contains("# Two.\n[[rules]]\nbundle_id = \"b\"")
+    assert merged.contains("# Trailing note.")
+    let b_pos = std.text.find(merged, "bundle_id = \"b\"")?
+    let c_pos = std.text.find(merged, "bundle_id = \"c\"")?
+    assert b_pos < c_pos
+}
+
+test "merge_into_preserves_detached_comments_across_dotted_keys_and_eof_comments" {
+    let dotted = "version = 1\n\n[settings]\n\n# Gap notes\n\ngaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let rendered = "version = 1\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let .Some(merged_dotted) = merge_into(dotted, rendered) else {
+        assert false
+        return
+    }
+    let gap_pos = std.text.find(merged_dotted, "# Gap notes")?
+    let shortcuts_pos = std.text.find(merged_dotted, "[shortcuts]")?
+    assert gap_pos < shortcuts_pos
+
+    let root_dotted = "version = 1\n\n# Root gap note\n\nsettings.gaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let .Some(merged_root) = merge_into(root_dotted, rendered) else {
+        assert false
+        return
+    }
+    let root_gap_pos = std.text.find(merged_root, "# Root gap note")?
+    let root_shortcuts_pos = std.text.find(merged_root, "[shortcuts]")?
+    assert root_gap_pos < root_shortcuts_pos
+
+    let with_eof = "version = 1\n\n# Detached\n\n[labs]\nscratchpad = true\n# Footer\n"
+    let .Some(merged_eof) = merge_into(with_eof, "version = 1\n") else {
+        assert false
+        return
+    }
+    assert merged_eof.contains("# Detached\n\n# Footer\n")
+}
+
+test "help_lists_focus_recent_and_file_only_workspace_order" {
+    assert ctl_help("spaceman").contains("focus <left|down|up|right|next|prev|recent>")
+    assert config_help("spaceman").contains("settings.workspace_order")
+}
+test "merge_into_preserves_multiline_inline_array_comments_and_trailing_comma" {
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = [\n    # Section note.\n\n    # First.\n    \"com.example.One\",\n    # Second.\n    \"com.example.Two\",\n    # Third.\n    \"com.example.Three\",\n]\n"
+    let grown_rendered = "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Two\",\n    \"com.example.Three\",\n    \"com.example.Four\",\n]\n"
+    let .Some(grown) = merge_into(source, grown_rendered) else {
+        assert false
+        return
+    }
+    assert grown == "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = [\n    # Section note.\n\n    # First.\n    \"com.example.One\",\n    # Second.\n    \"com.example.Two\",\n    # Third.\n    \"com.example.Three\",\n    \"com.example.Four\",\n]\n"
+
+    let shrunk_rendered = "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = [\n    \"com.example.Two\",\n    \"com.example.Three\",\n]\n"
+    let .Some(shrunk) = merge_into(source, shrunk_rendered) else {
+        assert false
+        return
+    }
+    assert shrunk == "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = [\n    # Section note.\n\n    # Second.\n    \"com.example.Two\",\n    # Third.\n    \"com.example.Three\",\n]\n"
+}
+
+test "merge_into_preserves_inline_table_array_element_decor_and_normalizes_crlf" {
+    let inline_source = "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\" }, { workspace = \"D\", monitor = \"main\" }]\n"
+    let inline_rendered = "version = 1\n\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"main\"\n"
+    let .Some(inline_merged) = merge_into(inline_source, inline_rendered) else {
+        assert false
+        return
+    }
+    assert inline_merged == "version = 1\nworkspaces = [ { workspace = \"D\", monitor = \"main\" }]\n"
+
+    let crlf_source = "# Header.\r\nversion = 1\r\n\r\n[settings]\r\nlayout = \"dwindle\"\r\n"
+    let crlf_rendered = "version = 1\n\n[settings]\nhud = false\nlayout = \"dwindle\"\n"
+    let .Some(crlf_merged) = merge_into(crlf_source, crlf_rendered) else {
+        assert false
+        return
+    }
+    assert crlf_merged == "# Header.\nversion = 1\n\n[settings]\nlayout = \"dwindle\"\nhud = false\n"
+}
+
+test "format_toml_string_matches_toml_writer_default_order" {
+    assert format_toml_string("Studio Display") == "\"Studio Display\""
+    assert format_toml_string("Dell 27\" 4K") == "'Dell 27\" 4K'"
+    assert format_toml_string("C:\\Work\\Notes") == "'C:\\Work\\Notes'"
+    assert format_toml_string("Say \"hi\" to 'me'") == "\"\"\"Say \"hi\" to 'me'\"\"\""
+    assert format_toml_string("a\\b'c") == "'''a\\b'c'''"
+    assert format_toml_string("line1\nline2") == "\"\"\"\nline1\nline2\"\"\""
+    assert format_toml_string("a\tb") == "\"a\\tb\""
+}
+
+test "merge_into_preserves_rendered_multiline_arrays_for_new_and_replaced_values" {
+    let rendered = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Two\",\n]\n"
+
+    let scalar_source = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = \"com.example.One\" # keep\n"
+    let .Some(replaced) = merge_into(scalar_source, rendered) else {
+        assert false
+        return
+    }
+    assert replaced == "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Two\",\n] # keep\n"
+
+    let no_launch = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n"
+    let with_launch = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Two\",\n]\n"
+    let .Some(added_key) = merge_into(no_launch, with_launch) else {
+        assert false
+        return
+    }
+    assert added_key == with_launch
+
+    let .Some(first_entry) = merge_into("version = 1\n", rendered) else {
+        assert false
+        return
+    }
+    assert first_entry == rendered
+
+    let one_ws = "version = 1\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\n"
+    let two_ws = "version = 1\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Two\",\n]\n"
+    let .Some(appended_entry) = merge_into(one_ws, two_ws) else {
+        assert false
+        return
+    }
+    assert appended_entry == two_ws
+
+    let inline_source = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\"com.example.One\", \"com.example.Two\"]\n"
+    let .Some(unchanged_inline) = merge_into(inline_source, rendered) else {
+        assert false
+        return
+    }
+    assert unchanged_inline == inline_source
+
+    let changed_rendered = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\n    \"com.example.One\",\n    \"com.example.Three\",\n]\n"
+    let .Some(changed_inline) = merge_into(inline_source, changed_rendered) else {
+        assert false
+        return
+    }
+    assert changed_inline == "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = [\"com.example.One\", \"com.example.Three\"]\n"
+}

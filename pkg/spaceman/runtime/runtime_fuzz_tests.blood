@@ -1,0 +1,1685 @@
+/// Deterministic stateful `pkg/verify` property tests for `WorkspaceRuntime` over
+/// `Backend.Memory`: park-restore durability and crash recovery under faults, window-memory
+/// restart recall across display topology changes, and focus-guard liveness.
+namespace spaceman.runtime
+
+priv const RUNTIME_FUZZ_CANARY_TITLE: str = "CANARY_SECRET_TITLE_99"
+priv const RUNTIME_FUZZ_CANARY_DOCUMENT: str = "file:///CANARY_SECRET_DOC_99"
+
+priv const RUNTIME_FUZZ_BUNDLE_ALPHA: str = "com.example.alpha"
+priv const RUNTIME_FUZZ_BUNDLE_BETA: str = "com.example.beta"
+priv const RUNTIME_FUZZ_BUNDLE_GAMMA: str = "com.example.gamma"
+priv const RUNTIME_FUZZ_BUNDLE_RECALL: str = "com.example.recall"
+priv const RUNTIME_FUZZ_BUNDLE_PROBE: str = "com.example.probe"
+priv const RUNTIME_FUZZ_BUNDLE_ANCHOR: str = "com.example.anchor"
+
+priv const RUNTIME_FUZZ_MAX_WINDOWS: u64 = 6
+priv const RUNTIME_FUZZ_DISPLAY_WIDTH: i32 = 1920
+priv const RUNTIME_FUZZ_DISPLAY_HEIGHT: i32 = 1050
+priv const RUNTIME_FUZZ_DISPLAY_TOP: i32 = 30
+
+@derive(Copy)
+priv struct RuntimeFuzz {
+}
+
+@derive(Copy, Eq, Show)
+priv struct RuntimeFuzz.Window {
+    priv id: spaceman.PhysicalWindowId
+    priv app_slot: u64
+}
+
+priv struct RuntimeFuzz.App {
+    priv id: spaceman.AppInstanceId
+    priv bundle_id: str
+    priv running: bool
+    priv unavailable: bool
+}
+
+priv struct RuntimeFuzz.World {
+    priv apps: Vec<RuntimeFuzz.App>
+    priv windows: Vec<RuntimeFuzz.Window>
+    priv seen_fuzzed_windows: Vec<spaceman.PhysicalWindowId>
+    priv next_pid: i32
+    priv next_launch: u64
+    priv next_window_id: u32
+    priv checked_logs: u64
+    priv checked_journal_lines: u64
+    priv checked_journal_events: u64
+}
+
+@derive(Copy, Eq)
+priv enum RuntimeFuzz.OffscreenCheck {
+    Enforce
+    Skip
+}
+
+priv fn RuntimeFuzz.main_frame() -> spaceman.Rect {
+    spaceman.Rect.new(
+        0,
+        RUNTIME_FUZZ_DISPLAY_TOP,
+        RUNTIME_FUZZ_DISPLAY_WIDTH,
+        RUNTIME_FUZZ_DISPLAY_HEIGHT,
+    )
+}
+
+priv fn RuntimeFuzz.secondary_frame() -> spaceman.Rect {
+    spaceman.Rect.new(
+        RUNTIME_FUZZ_DISPLAY_WIDTH,
+        RUNTIME_FUZZ_DISPLAY_TOP,
+        RUNTIME_FUZZ_DISPLAY_WIDTH,
+        RUNTIME_FUZZ_DISPLAY_HEIGHT,
+    )
+}
+
+priv fn RuntimeFuzz.third_frame() -> spaceman.Rect {
+    spaceman.Rect.new(
+        RUNTIME_FUZZ_DISPLAY_WIDTH * 2,
+        RUNTIME_FUZZ_DISPLAY_TOP,
+        RUNTIME_FUZZ_DISPLAY_WIDTH,
+        RUNTIME_FUZZ_DISPLAY_HEIGHT,
+    )
+}
+
+priv fn RuntimeFuzz.outputs_for_count(count: u64) -> DisplayOutputs {
+    let displays: Vec<DisplayOutput> = [
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: RuntimeFuzz.main_frame()
+            is_main: true
+        },
+    ]
+    if count >= 2 {
+        displays.push(DisplayOutput {
+            id: "secondary-id"
+            name: "Secondary"
+            frame: RuntimeFuzz.secondary_frame()
+            is_main: false
+        })
+    }
+    if count >= 3 {
+        displays.push(DisplayOutput {
+            id: "third-id"
+            name: "Third"
+            frame: RuntimeFuzz.third_frame()
+            is_main: false
+        })
+    }
+    test_outputs_from(move displays)
+}
+
+priv fn RuntimeFuzz.world_new() -> RuntimeFuzz.World {
+    let apps: Vec<RuntimeFuzz.App> = [
+        RuntimeFuzz.App {
+            id: spaceman.AppInstanceId.new(101, 1)
+            bundle_id: RUNTIME_FUZZ_BUNDLE_ALPHA.clone()
+            running: true
+            unavailable: false
+        },
+        RuntimeFuzz.App {
+            id: spaceman.AppInstanceId.new(102, 2)
+            bundle_id: RUNTIME_FUZZ_BUNDLE_BETA.clone()
+            running: true
+            unavailable: false
+        },
+        RuntimeFuzz.App {
+            id: spaceman.AppInstanceId.new(103, 3)
+            bundle_id: RUNTIME_FUZZ_BUNDLE_GAMMA.clone()
+            running: true
+            unavailable: false
+        },
+    ]
+    RuntimeFuzz.World {
+        apps: move apps
+        windows: []
+        seen_fuzzed_windows: []
+        next_pid: 200
+        next_launch: 10
+        next_window_id: 1
+        checked_logs: 0
+        checked_journal_lines: 0
+        checked_journal_events: 0
+    }
+}
+
+priv fn RuntimeFuzz.register_app(mut world: RuntimeFuzz.World, bundle_id: str) -> u64 {
+    let slot = world.apps.len()
+    let pid = world.next_pid
+    let launch = world.next_launch
+    world.next_pid = pid + 1
+    world.next_launch = launch + 1
+    world.apps.push(RuntimeFuzz.App {
+        id: spaceman.AppInstanceId.new(pid, launch)
+        bundle_id: bundle_id.clone()
+        running: true
+        unavailable: false
+    })
+    slot
+}
+
+priv fn RuntimeFuzz.relaunch_app(
+    mut world: RuntimeFuzz.World,
+    app_slot: u64,
+) -> spaceman.AppInstanceId {
+    let pid = world.next_pid
+    let launch = world.next_launch
+    world.next_pid = pid + 1
+    world.next_launch = launch + 1
+    let instance = spaceman.AppInstanceId.new(pid, launch)
+    world.apps[app_slot].id = instance
+    world.apps[app_slot].running = true
+    world.apps[app_slot].unavailable = false
+    instance
+}
+
+priv fn RuntimeFuzz.spawn_frame(display: spaceman.Rect, window_id: u32) -> spaceman.Rect {
+    let offset = ((window_id % 7u32).to_i32()) * 60
+    spaceman.Rect.new(display.x + 120 + offset, display.y + 100 + offset / 2, 600, 400)
+}
+
+priv fn RuntimeFuzz.spawn_window(
+    mut world: RuntimeFuzz.World,
+    app_slot: u64,
+    display: spaceman.Rect,
+) -> spaceman.PhysicalWindowId needs { Backend.TestControl } {
+    if !world.apps[app_slot].running {
+        let _ = RuntimeFuzz.relaunch_app(mut world, app_slot)
+    }
+    let window_id = world.next_window_id
+    world.next_window_id = window_id + 1
+    let window = spaceman.PhysicalWindowId.new(world.apps[app_slot].id, window_id)
+    let rect = RuntimeFuzz.spawn_frame(display, window_id)
+    world.windows.push(RuntimeFuzz.Window { id: window, app_slot })
+    if app_slot < 3 {
+        world.seen_fuzzed_windows.push(window)
+    }
+    let state = Backend.TestControl.snapshot_state()
+    state.frames.insert(window, rect)
+    state.server_frames.insert(window, rect)
+    Backend.TestControl.replace_state(move state)
+    window
+}
+
+priv fn RuntimeFuzz.close_window(
+    mut world: RuntimeFuzz.World,
+    target: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    let remaining: Vec<RuntimeFuzz.Window> = []
+    for entry in world.windows {
+        if entry.id != target {
+            remaining.push(entry)
+        }
+    }
+    world.windows = move remaining
+    let state = Backend.TestControl.snapshot_state()
+    let _ = state.frames.remove(target)
+    let _ = state.server_frames.remove(target)
+    if state.focused == .Some(target) {
+        state.focused = .None
+    }
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn RuntimeFuzz.quit_app(
+    mut world: RuntimeFuzz.World,
+    app_slot: u64,
+) needs { Backend.TestControl } {
+    let app_id = world.apps[app_slot].id
+    world.apps[app_slot].running = false
+    world.apps[app_slot].unavailable = false
+    let remaining: Vec<RuntimeFuzz.Window> = []
+    let removed: Vec<spaceman.PhysicalWindowId> = []
+    for entry in world.windows {
+        if entry.id.app == app_id {
+            removed.push(entry.id)
+        } else {
+            remaining.push(entry)
+        }
+    }
+    world.windows = move remaining
+    let state = Backend.TestControl.snapshot_state()
+    for window in removed {
+        let _ = state.frames.remove(window)
+        let _ = state.server_frames.remove(window)
+        if state.focused == .Some(window) {
+            state.focused = .None
+        }
+    }
+    if state.frontmost == .Some(app_id) {
+        state.frontmost = .None
+    }
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn RuntimeFuzz.sync_backend(world: RuntimeFuzz.World) needs { Backend.TestControl } {
+    let state = Backend.TestControl.snapshot_state()
+    let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let bundle_ids = std.BTreeMap.new<spaceman.AppInstanceId, str>()
+    let applications: Vec<spaceman.AppObservation> = []
+    for app in world.apps {
+        if !app.running {
+            continue
+        }
+        let _ = running.insert(app.id)
+        bundle_ids.insert(app.id, app.bundle_id.clone())
+        if app.unavailable {
+            applications.push(.Unavailable {
+                app: app.id
+                error: "timed out"
+            })
+            continue
+        }
+        let observed: Vec<spaceman.ObservedWindow> = []
+        for entry in world.windows {
+            if entry.id.app == app.id {
+                if state.frames.get_cloned(entry.id) is .Some(frame) {
+                    observed.push(spaceman.ObservedWindow {
+                        id: entry.id
+                        frame
+                        resizable: true
+                        title: .Some(RUNTIME_FUZZ_CANARY_TITLE.clone())
+                        document: .Some(RUNTIME_FUZZ_CANARY_DOCUMENT.clone())
+                    })
+                }
+            }
+        }
+        let app_focused: Option<spaceman.PhysicalWindowId> = match state.focused {
+            .Some(focused_window) if focused_window.app == app.id => .Some(focused_window)
+            _ => .None
+        }
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: app.id
+                bundle_id: app.bundle_id.clone()
+            }
+            focused: app_focused
+            windows: move observed
+        })
+    }
+    state.running_apps = .Some(move running)
+    state.app_bundle_ids = move bundle_ids
+    state.observation = .Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    })
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn RuntimeFuzz.clear_faults(mut world: RuntimeFuzz.World) needs { Backend.TestControl } {
+    for i in 0..world.apps.len() {
+        world.apps[i].unavailable = false
+    }
+    let state = Backend.TestControl.snapshot_state()
+    state.fail_persist_parked = false
+    state.fail_persist_workspace_state = false
+    state.fail_persist_window_memory = false
+    state.fail_persist_workspace_monitor = false
+    state.frame_outcome = .None
+    state.managed_outcome = .None
+    state.position_outcome = .None
+    state.park_outcomes.clear()
+    state.restore_outcomes.clear()
+    state.position_outcomes.clear()
+    state.apply_outcomes.clear()
+    state.unanswering.clear()
+    state.cancelled = false
+    state.cancel_on_position = false
+    state.cancel_on_snapshot = false
+    state.cancel_after_positions = .None
+    state.cancel_after_applies = .None
+    state.cancel_after_snapshots = .None
+    state.screen_locked = false
+    state.displays_asleep = false
+    state.server_snapshot_unavailable = false
+    state.frozen_server_frames = false
+    state.focus_succeeds = true
+    state.focus_on_desktop = false
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn RuntimeFuzz.set_focus(
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+) needs { Backend.TestControl } {
+    let state = Backend.TestControl.snapshot_state()
+    state.focused = focused
+    state.frontmost = frontmost
+    Backend.TestControl.replace_state(move state)
+}
+
+priv fn RuntimeFuzz.pick_workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
+    let choice = tape.pick(5)
+    if choice == 0 {
+        test_ws(1)
+    } else if choice == 1 {
+        test_ws(2)
+    } else if choice == 2 {
+        test_ws(3)
+    } else if choice == 3 {
+        test_ws(6)
+    } else {
+        test_ws(7)
+    }
+}
+
+priv fn RuntimeFuzz.pick_display_frame(
+    mut tape: std.Tape,
+    outputs: DisplayOutputs,
+) -> spaceman.Rect {
+    let frames = outputs.frames()
+    frames[tape.pick(frames.len())]
+}
+
+priv fn RuntimeFuzz.is_on_any_display(frame: spaceman.Rect, outputs: DisplayOutputs) -> bool {
+    for display in outputs.frames() {
+        if display.contains_center(frame) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RuntimeFuzz.fuzzed_windows(world: RuntimeFuzz.World) -> Vec<RuntimeFuzz.Window> {
+    let out: Vec<RuntimeFuzz.Window> = []
+    for entry in world.windows {
+        if entry.app_slot < 3 {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+priv fn RuntimeFuzz.is_live_window(
+    world: RuntimeFuzz.World,
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for entry in world.windows {
+        if entry.id == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RuntimeFuzz.contains_canary(text: str) -> bool {
+    std.text.contains(text, RUNTIME_FUZZ_CANARY_TITLE)
+        || std.text.contains(text, RUNTIME_FUZZ_CANARY_DOCUMENT)
+}
+
+priv fn RuntimeFuzz.record_failure(
+    mut tape: std.Tape,
+    step: u64,
+    label: str,
+    detail: str,
+) -> bool {
+    tape.show("step", step)
+    tape.show("action", label)
+    tape.show("failure", detail)
+    false
+}
+
+priv fn RuntimeFuzz.restart_keep_parked(
+    outputs: DisplayOutputs,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let persisted_parked = Backend.TestControl.persisted_parked()
+    let persisted_state = Backend.TestControl.persisted_workspace_state()
+    let persisted_memory = Backend.TestControl.persisted_window_memory()
+    let restarted = WorkspaceRuntime.new(
+        .Both,
+        move persisted_parked,
+        spaceman.config.Config.default(),
+        move persisted_state,
+    )
+    match move persisted_memory {
+        .Some(memory) => restarted.restore_window_memory(move memory)
+        .None => {}
+    }
+    restarted.note_outputs(outputs)
+    restarted
+}
+
+priv fn RuntimeFuzz.check_result_privacy(
+    mut tape: std.Tape,
+    step: u64,
+    label: str,
+    result: std.Result<CycleStatus, Error>,
+) -> bool {
+    match result {
+        .Ok(status) => {
+            let rendered = "$status"
+            if RuntimeFuzz.contains_canary(rendered) {
+                return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in CycleStatus")
+            }
+        }
+        .Err(failure) => {
+            let rendered = failure.to_str()
+            if RuntimeFuzz.contains_canary(rendered) {
+                return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in Error")
+            }
+        }
+    }
+    true
+}
+
+priv fn RuntimeFuzz.check_backend_privacy(
+    mut tape: std.Tape,
+    mut world: RuntimeFuzz.World,
+    snapshot: FakeBackendState,
+    step: u64,
+    label: str,
+) -> bool {
+    for i in world.checked_logs..snapshot.logs.len() {
+        if RuntimeFuzz.contains_canary(snapshot.logs[i]) {
+            return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in log line")
+        }
+    }
+    world.checked_logs = snapshot.logs.len()
+    for i in world.checked_journal_lines..snapshot.journal_lines.len() {
+        let entry = snapshot.journal_lines[i]
+        if RuntimeFuzz.contains_canary(entry.to_json_str())
+            || RuntimeFuzz.contains_canary("$entry")
+        {
+            return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in journal line")
+        }
+    }
+    world.checked_journal_lines = snapshot.journal_lines.len()
+    for i in world.checked_journal_events..snapshot.journal.len() {
+        let event = snapshot.journal[i]
+        if RuntimeFuzz.contains_canary("$event") {
+            return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in journal event")
+        }
+    }
+    world.checked_journal_events = snapshot.journal.len()
+    true
+}
+
+priv fn RuntimeFuzz.check_invariants(
+    mut tape: std.Tape,
+    mut world: RuntimeFuzz.World,
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    offscreen: RuntimeFuzz.OffscreenCheck,
+    step: u64,
+    label: str,
+) -> bool needs { Backend.TestControl } {
+    let snapshot = Backend.TestControl.snapshot_state()
+
+    // 1. Durability: in-memory ParkTable always matches the persisted map, and under a fixed
+    // display topology every live window moved off-screen via set_parked_position stays persisted.
+    let in_memory = park_table_recovery_frames(runtime.parked)
+    if in_memory.entries_cloned() != snapshot.persisted.entries_cloned() {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            step,
+            label,
+            "runtime.parked diverges from persisted parked map",
+        )
+    }
+    if offscreen is .Enforce {
+        for entry in world.windows {
+            if snapshot.frames.get_cloned(entry.id) is .Some(frame) {
+                if !RuntimeFuzz.is_on_any_display(frame, outputs)
+                    && snapshot.parked_writes.contains(entry.id)
+                    && !snapshot.persisted.contains(entry.id)
+                {
+                    return RuntimeFuzz.record_failure(
+                        mut tape,
+                        step,
+                        label,
+                        "off-screen parked window ${entry.id} missing from persisted parked map",
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. Residency: no window is tiled in two workspaces, simultaneously tiled and floating,
+    // or pinned while tiled.
+    let tiled_owners = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.WorkspaceId>()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for slot in runtime.workspaces.engine(workspace).slots() {
+            let window = slot.identity_window()
+            if tiled_owners.get_cloned(window) is .Some(previous) {
+                return RuntimeFuzz.record_failure(
+                    mut tape,
+                    step,
+                    label,
+                    "window $window tiled in both $previous and $workspace",
+                )
+            }
+            tiled_owners.insert(window, workspace)
+            if runtime.workspaces.is_pinned(window) {
+                return RuntimeFuzz.record_failure(
+                    mut tape,
+                    step,
+                    label,
+                    "tiled window $window is pinned",
+                )
+            }
+        }
+    }
+    for (window, float_workspace) in runtime.workspaces.floating_entries() {
+        if tiled_owners.get_cloned(window) is .Some(tiled_workspace) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                step,
+                label,
+                "window $window is both tiled on $tiled_workspace and floating on $float_workspace",
+            )
+        }
+    }
+
+    // 3. Active and visible workspaces are enabled and within management scope.
+    for (_, workspace) in runtime.workspaces.active_lanes() {
+        if !runtime.workspaces.is_enabled(workspace) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                step,
+                label,
+                "active lane workspace $workspace is disabled",
+            )
+        }
+        let selector = runtime.workspaces.assignment(workspace)
+        if !runtime.scope.manages_selector(selector) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                step,
+                label,
+                "active lane workspace $workspace is outside scope",
+            )
+        }
+    }
+    for resolved in visible_workspaces(runtime, outputs) {
+        if !runtime.workspaces.is_enabled(resolved.workspace)
+            || !runtime.scope.manages_selector(resolved.selector)
+        {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                step,
+                label,
+                "visible workspace ${resolved.workspace} is invalid for scope",
+            )
+        }
+    }
+
+    // 4. WorkspaceState validates, contains no canary, and round-trips through JSON.
+    let state = runtime.workspaces.state()
+    if (try state.validate()).is_err() {
+        return RuntimeFuzz.record_failure(mut tape, step, label, "WorkspaceState failed validation")
+    }
+    let encoded = state.to_json_str()
+    if RuntimeFuzz.contains_canary(encoded) {
+        return RuntimeFuzz.record_failure(mut tape, step, label, "canary leaked in WorkspaceState JSON")
+    }
+    let .Ok(decoded) = (try spaceman.WorkspaceState.from_json_str(encoded)) else {
+        return RuntimeFuzz.record_failure(mut tape, step, label, "WorkspaceState JSON decode failed")
+    }
+    if decoded != state {
+        return RuntimeFuzz.record_failure(mut tape, step, label, "WorkspaceState JSON round-trip mismatch")
+    }
+
+    // 5. Privacy: no canary in newly recorded logs or journal entries.
+    RuntimeFuzz.check_backend_privacy(mut tape, mut world, snapshot, step, label)
+}
+
+priv fn RuntimeFuzz.run_park_restore(
+    mut tape: std.Tape,
+) -> bool needs { Backend, Backend.TestControl } {
+    let outputs = RuntimeFuzz.outputs_for_count(2)
+    let world = RuntimeFuzz.world_new()
+    let runtime = test_runtime()
+    runtime.note_outputs(outputs)
+
+    // Seed one window on each display so early switches immediately exercise parking.
+    let initial_main = RuntimeFuzz.spawn_window(mut world, 0, RuntimeFuzz.main_frame())
+    let _ = RuntimeFuzz.spawn_window(mut world, 1, RuntimeFuzz.secondary_frame())
+    RuntimeFuzz.set_focus(.Some(initial_main), .Some(initial_main.app))
+    RuntimeFuzz.sync_backend(world)
+    let initial_result = test_run_action(mut runtime, .Retile, outputs.clone())
+    if !RuntimeFuzz.check_result_privacy(mut tape, 0, "seed_retile", initial_result) {
+        return false
+    }
+    if !RuntimeFuzz.check_invariants(mut tape, mut world, runtime, outputs, .Enforce, 0, "seed_retile") {
+        return false
+    }
+
+    let steps = tape.uint_span(20, 30)
+    for step in 1..(steps + 1) {
+        let operation = tape.pick(11)
+        let label = "noop"
+        if operation == 0 {
+            if world.windows.len() < RUNTIME_FUZZ_MAX_WINDOWS {
+                let app_slot = tape.pick(3)
+                let display = RuntimeFuzz.pick_display_frame(mut tape, outputs)
+                let spawned = RuntimeFuzz.spawn_window(mut world, app_slot, display)
+                if tape.bool() {
+                    RuntimeFuzz.set_focus(.Some(spawned), .Some(spawned.app))
+                }
+                RuntimeFuzz.sync_backend(world)
+                label = "spawn"
+            }
+        } else if operation == 1 {
+            if !world.windows.is_empty() {
+                let victim = world.windows[tape.pick(world.windows.len())].id
+                RuntimeFuzz.close_window(mut world, victim)
+                RuntimeFuzz.sync_backend(world)
+                label = "close"
+            }
+        } else if operation == 2 {
+            let target = RuntimeFuzz.pick_workspace(mut tape)
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(
+                mut runtime,
+                .SwitchWorkspace { workspace: target },
+                outputs.clone(),
+            )
+            label = "switch"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 3 {
+            if !world.windows.is_empty() && tape.bool() {
+                let chosen = world.windows[tape.pick(world.windows.len())].id
+                RuntimeFuzz.set_focus(.Some(chosen), .Some(chosen.app))
+            }
+            let target = RuntimeFuzz.pick_workspace(mut tape)
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(
+                mut runtime,
+                .MoveFocused { workspace: target },
+                outputs.clone(),
+            )
+            label = "move_focused"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 4 {
+            if !world.windows.is_empty() && tape.bool() {
+                let chosen = world.windows[tape.pick(world.windows.len())].id
+                RuntimeFuzz.set_focus(.Some(chosen), .Some(chosen.app))
+            }
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .ToggleFloat, outputs.clone())
+            label = "toggle_float"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 5 {
+            if !world.windows.is_empty() && tape.bool() {
+                let chosen = world.windows[tape.pick(world.windows.len())].id
+                RuntimeFuzz.set_focus(.Some(chosen), .Some(chosen.app))
+            }
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .TogglePin, outputs.clone())
+            label = "toggle_pin"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 6 {
+            Backend.TestControl.advance_ms(1_100)
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .Retile, outputs.clone())
+            label = "retile"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 7 {
+            let enable = tape.pick(3) == 0
+            let state = Backend.TestControl.snapshot_state()
+            state.fail_persist_parked = enable
+            Backend.TestControl.replace_state(move state)
+            label = "toggle_persist_parked_fault"
+        } else if operation == 8 {
+            let mode = tape.pick(4)
+            let state = Backend.TestControl.snapshot_state()
+            if mode == 0 {
+                state.position_outcome = .Some(.Unavailable)
+                state.managed_outcome = .None
+            } else if mode == 1 {
+                state.position_outcome = .None
+                state.managed_outcome = .Some(.Unavailable)
+                state.park_outcomes.push(.Unavailable)
+                state.restore_outcomes.push(.Unavailable)
+            } else {
+                state.position_outcome = .None
+                state.managed_outcome = .None
+                state.park_outcomes.clear()
+                state.restore_outcomes.clear()
+            }
+            Backend.TestControl.replace_state(move state)
+            label = "toggle_apply_unavailable"
+        } else if operation == 9 {
+            let mode = tape.pick(4)
+            let state = Backend.TestControl.snapshot_state()
+            if mode == 0 {
+                state.cancelled = true
+            } else if mode == 1 {
+                state.cancelled = false
+                state.cancel_on_position = true
+            } else {
+                state.cancelled = false
+                state.cancel_on_position = false
+                state.cancel_on_snapshot = false
+            }
+            Backend.TestControl.replace_state(move state)
+            label = "toggle_cancelled"
+        } else {
+            runtime = RuntimeFuzz.restart_keep_parked(outputs)
+            label = "restart_keep_parked"
+        }
+
+        if !RuntimeFuzz.check_invariants(
+            mut tape,
+            mut world,
+            runtime,
+            outputs,
+            .Enforce,
+            step,
+            label,
+        ) {
+            return false
+        }
+    }
+
+    // End-of-trial drain: clear all injected faults and cancellation, restore everything, and
+    // verify every remaining live window is on a connected display with an empty parked table.
+    RuntimeFuzz.clear_faults(mut world)
+    RuntimeFuzz.sync_backend(world)
+    let drain_step = steps + 1
+    let restored = runtime.execute(.RestoreAll { outputs: .Some(outputs.clone()) })
+    if restored != .Some(.Restored { failed: 0 }) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            drain_step,
+            "restore_all",
+            "expected Restored { failed: 0 }, got $restored",
+        )
+    }
+    if runtime.parked_len() != 0 || !Backend.TestControl.persisted_parked().is_empty() {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            drain_step,
+            "restore_all",
+            "parked entries remained after restore_all",
+        )
+    }
+    for entry in world.windows {
+        let .Some(frame) = Backend.TestControl.frame_of(entry.id) else {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                drain_step,
+                "restore_all",
+                "live window ${entry.id} lost its frame",
+            )
+        }
+        if !RuntimeFuzz.is_on_any_display(frame, outputs) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                drain_step,
+                "restore_all",
+                "live window ${entry.id} remained off-screen at $frame",
+            )
+        }
+    }
+    RuntimeFuzz.check_invariants(
+        mut tape,
+        mut world,
+        runtime,
+        outputs,
+        .Enforce,
+        drain_step,
+        "restore_all",
+    )
+}
+
+priv fn RuntimeFuzz.protected_unavailable_windows(
+    world: RuntimeFuzz.World,
+    runtime: WorkspaceRuntime,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    let unavailable_apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app in world.apps {
+        if app.running && app.unavailable {
+            let _ = unavailable_apps.insert(app.id)
+        }
+    }
+    if unavailable_apps.is_empty() {
+        return []
+    }
+    let snapshot = Backend.TestControl.snapshot_state()
+    let protected: Vec<spaceman.PhysicalWindowId> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for slot in runtime.workspaces.engine(workspace).slots() {
+            if slot.bound_window() is .Some(window) {
+                if unavailable_apps.contains(window.app) && snapshot.server_frames.contains(window) {
+                    protected.push(window)
+                }
+            }
+        }
+    }
+    protected
+}
+
+priv fn RuntimeFuzz.is_window_bound(
+    runtime: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    let .Some(workspace) = runtime.workspaces.workspace_of(target) else {
+        return false
+    }
+    for slot in runtime.workspaces.engine(workspace).slots() {
+        if slot.bound_window() == .Some(target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RuntimeFuzz.run_recall_and_topology(
+    mut tape: std.Tape,
+) -> bool needs { Backend, Backend.TestControl } {
+    let display_count: u64 = 2
+    let outputs = RuntimeFuzz.outputs_for_count(display_count)
+    let world = RuntimeFuzz.world_new()
+    let runtime = test_runtime()
+    runtime.note_outputs(outputs)
+
+    let steps = tape.uint_span(18, 28)
+    for step in 1..(steps + 1) {
+        let operation = tape.pick(10)
+        let label = "noop"
+        if operation == 0 {
+            if world.windows.len() < RUNTIME_FUZZ_MAX_WINDOWS {
+                let app_slot = tape.pick(3)
+                let display = RuntimeFuzz.pick_display_frame(mut tape, outputs)
+                let spawned = RuntimeFuzz.spawn_window(mut world, app_slot, display)
+                RuntimeFuzz.set_focus(.Some(spawned), .Some(spawned.app))
+                RuntimeFuzz.sync_backend(world)
+                label = "spawn"
+            }
+        } else if operation == 1 {
+            let jump = tape.pick(3)
+            let millis: u64 = if jump == 0 {
+                1_000
+            } else if jump == 1 {
+                11_000
+            } else {
+                35_000
+            }
+            Backend.TestControl.advance_ms(millis)
+            label = "advance_clock"
+        } else if operation == 2 {
+            if !world.windows.is_empty() {
+                let chosen = world.windows[tape.pick(world.windows.len())].id
+                RuntimeFuzz.set_focus(.Some(chosen), .Some(chosen.app))
+                let target = RuntimeFuzz.pick_workspace(mut tape)
+                RuntimeFuzz.sync_backend(world)
+                let result = test_run_action(
+                    mut runtime,
+                    .MoveFocused { workspace: target },
+                    outputs.clone(),
+                )
+                label = "move_window"
+                if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                    return false
+                }
+            }
+        } else if operation == 3 {
+            let target = RuntimeFuzz.pick_workspace(mut tape)
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(
+                mut runtime,
+                .SwitchWorkspace { workspace: target },
+                outputs.clone(),
+            )
+            label = "switch"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        } else if operation == 4 {
+            let app_slot = tape.pick(3)
+            if world.apps[app_slot].running {
+                RuntimeFuzz.quit_app(mut world, app_slot)
+                RuntimeFuzz.sync_backend(world)
+                label = "quit_app"
+            }
+        } else if operation == 5 {
+            let app_slot = tape.pick(3)
+            if !world.apps[app_slot].running && world.windows.len() < RUNTIME_FUZZ_MAX_WINDOWS {
+                let _ = RuntimeFuzz.relaunch_app(mut world, app_slot)
+                // Always spawn on display 1, even when remembered on display 2.
+                let spawned = RuntimeFuzz.spawn_window(mut world, app_slot, RuntimeFuzz.main_frame())
+                RuntimeFuzz.set_focus(.Some(spawned), .Some(spawned.app))
+                RuntimeFuzz.sync_backend(world)
+                label = "relaunch_app"
+            }
+        } else if operation == 6 {
+            let app_slot = tape.pick(3)
+            if world.apps[app_slot].running {
+                let next_unavailable = !world.apps[app_slot].unavailable
+                world.apps[app_slot].unavailable = next_unavailable
+                RuntimeFuzz.sync_backend(world)
+                label = "toggle_unavailable"
+            }
+        } else if operation == 7 {
+            let mode = tape.pick(3)
+            let state = Backend.TestControl.snapshot_state()
+            if mode == 0 {
+                let next_locked = !state.screen_locked
+                state.screen_locked = next_locked
+            } else if mode == 1 {
+                let next_asleep = !state.displays_asleep
+                state.displays_asleep = next_asleep
+            } else {
+                state.screen_locked = false
+                state.displays_asleep = false
+            }
+            Backend.TestControl.replace_state(move state)
+            label = "toggle_session_state"
+        } else if operation == 8 {
+            display_count = 1 + tape.pick(3)
+            outputs = RuntimeFuzz.outputs_for_count(display_count)
+            label = "change_topology"
+        } else {
+            let protected = RuntimeFuzz.protected_unavailable_windows(world, runtime)
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .Retile, outputs.clone())
+            label = "retile"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+            for window in protected {
+                if !RuntimeFuzz.is_window_bound(runtime, window) {
+                    return RuntimeFuzz.record_failure(
+                        mut tape,
+                        step,
+                        label,
+                        "Unavailable observation retired bound slot for running window $window",
+                    )
+                }
+            }
+        }
+
+        if !RuntimeFuzz.check_invariants(
+            mut tape,
+            mut world,
+            runtime,
+            outputs,
+            .Skip,
+            step,
+            label,
+        ) {
+            return false
+        }
+    }
+
+    // Clean 11s-settled single-window recall check on ws 2 (hidden on main) or ws 6 (visible on
+    // secondary), relaunching within 5s while spawning on display 1.
+    let recall_step = steps + 1
+    RuntimeFuzz.clear_faults(mut world)
+    outputs = RuntimeFuzz.outputs_for_count(2)
+    RuntimeFuzz.set_focus(.None, .None)
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+    let _ = test_run_action(mut runtime, .SwitchWorkspace { workspace: test_ws(1) }, outputs.clone())
+    let _ = test_run_action(mut runtime, .SwitchWorkspace { workspace: test_ws(6) }, outputs.clone())
+
+    let target_is_secondary = tape.bool()
+    let target_workspace = if target_is_secondary { test_ws(6) } else { test_ws(2) }
+    let settle_display = if target_is_secondary {
+        RuntimeFuzz.secondary_frame()
+    } else {
+        RuntimeFuzz.main_frame()
+    }
+    if !target_is_secondary {
+        let switched = test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        )
+        if switched is .Err(_) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                recall_step,
+                "recall_setup",
+                "failed to switch to workspace 2 for recall setup",
+            )
+        }
+    }
+
+    let recall_slot = RuntimeFuzz.register_app(mut world, RUNTIME_FUZZ_BUNDLE_RECALL)
+    let first = RuntimeFuzz.spawn_window(mut world, recall_slot, settle_display)
+    RuntimeFuzz.set_focus(.Some(first), .Some(first.app))
+    RuntimeFuzz.sync_backend(world)
+    // Two cycles ensure the window is adopted, tiled, and recorded in pending memory with its
+    // post-layout window-server frame before the 11s settle timer starts.
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+    if runtime.workspaces.workspace_of(first) != .Some(target_workspace) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            recall_step,
+            "recall_setup",
+            "expected initial recall window on $target_workspace",
+        )
+    }
+    Backend.TestControl.advance_ms(11_000)
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+
+    if !target_is_secondary {
+        let _ = test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(1) },
+            outputs.clone(),
+        )
+    }
+    RuntimeFuzz.quit_app(mut world, recall_slot)
+    RuntimeFuzz.set_focus(.None, .None)
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+
+    let relaunch_delay_ms = tape.uint_span(1, 5) * 1_000
+    Backend.TestControl.advance_ms(relaunch_delay_ms)
+    let _ = RuntimeFuzz.relaunch_app(mut world, recall_slot)
+    let second = RuntimeFuzz.spawn_window(mut world, recall_slot, RuntimeFuzz.main_frame())
+    RuntimeFuzz.set_focus(.Some(second), .Some(second.app))
+    RuntimeFuzz.sync_backend(world)
+    let recall_result = test_run_action(mut runtime, .Retile, outputs.clone())
+    if !RuntimeFuzz.check_result_privacy(mut tape, recall_step, "recall_relaunch", recall_result) {
+        return false
+    }
+    if runtime.workspaces.workspace_of(second) != .Some(target_workspace) {
+        let actual = runtime.workspaces.workspace_of(second)
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            recall_step,
+            "recall_relaunch",
+            "relaunched window landed on $actual instead of $target_workspace",
+        )
+    }
+    if target_is_secondary {
+        let .Some(applied) = Backend.TestControl.frame_of(second) else {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                recall_step,
+                "recall_relaunch",
+                "relaunched window missing frame",
+            )
+        }
+        if !RuntimeFuzz.secondary_frame().contains_center(applied) {
+            return RuntimeFuzz.record_failure(
+                mut tape,
+                recall_step,
+                "recall_relaunch",
+                "relaunched ws 6 window stayed off secondary display at $applied",
+            )
+        }
+    }
+
+    // End-of-trial restore_all after optionally unplugging secondary display.
+    let drain_step = steps + 2
+    let final_count: u64 = if tape.bool() { 1 } else { 2 }
+    let final_outputs = RuntimeFuzz.outputs_for_count(final_count)
+    let was_parked = park_table_keys(runtime.parked)
+    RuntimeFuzz.clear_faults(mut world)
+    RuntimeFuzz.sync_backend(world)
+    let restored = runtime.execute(.RestoreAll { outputs: .Some(final_outputs.clone()) })
+    if restored != .Some(.Restored { failed: 0 }) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            drain_step,
+            "restore_all",
+            "expected Restored { failed: 0 }, got $restored",
+        )
+    }
+    if runtime.parked_len() != 0 || !Backend.TestControl.persisted_parked().is_empty() {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            drain_step,
+            "restore_all",
+            "parked entries remained after restore_all",
+        )
+    }
+    for window in was_parked {
+        if RuntimeFuzz.is_live_window(world, window) {
+            let .Some(frame) = Backend.TestControl.frame_of(window) else {
+                return RuntimeFuzz.record_failure(
+                    mut tape,
+                    drain_step,
+                    "restore_all",
+                    "live parked window $window lost its frame",
+                )
+            }
+            if !RuntimeFuzz.is_on_any_display(frame, final_outputs) {
+                return RuntimeFuzz.record_failure(
+                    mut tape,
+                    drain_step,
+                    "restore_all",
+                    "restored window $window landed off connected displays at $frame",
+                )
+            }
+        }
+    }
+    RuntimeFuzz.check_invariants(
+        mut tape,
+        mut world,
+        runtime,
+        final_outputs,
+        .Skip,
+        drain_step,
+        "restore_all",
+    )
+}
+
+priv fn RuntimeFuzz.find_hidden_fuzzed_window(
+    world: RuntimeFuzz.World,
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    exclude_window: spaceman.PhysicalWindowId,
+    required_app: Option<spaceman.AppInstanceId>,
+    excluded_app: Option<spaceman.AppInstanceId>,
+) -> Option<spaceman.PhysicalWindowId> {
+    for entry in world.windows {
+        if entry.app_slot >= 3 || entry.id == exclude_window {
+            continue
+        }
+        if required_app is .Some(app) && entry.id.app != app {
+            continue
+        }
+        if excluded_app is .Some(app) && entry.id.app == app {
+            continue
+        }
+        if runtime.workspaces.workspace_of_any(entry.id) is .Some(owner) {
+            if !is_workspace_visible(runtime, owner, outputs) {
+                return .Some(entry.id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn RuntimeFuzz.visible_on_same_display(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    target: spaceman.WorkspaceId,
+) -> Option<spaceman.WorkspaceId> {
+    let target_display = outputs.resolve(runtime.workspaces.assignment(target))
+    for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == target_display.id {
+            return .Some(resolved.workspace)
+        }
+    }
+    .None
+}
+
+priv fn RuntimeFuzz.run_focus_guards(
+    mut tape: std.Tape,
+) -> bool needs { Backend, Backend.TestControl } {
+    let outputs = RuntimeFuzz.outputs_for_count(2)
+    let world = RuntimeFuzz.world_new()
+    let runtime = test_runtime()
+    runtime.note_outputs(outputs)
+
+    // Reserve two untouched apps on hidden workspaces 4 and 5 (never targeted by random steps).
+    // `anchor` consumes at most one intentional one-shot guard (ResumedFocusGuard.Pending or an
+    // uncycled cross-app quit handoff) at the end of the trial; `probe` then proves a distinct
+    // live app activation on a hidden workspace is never permanently wedged.
+    let probe_slot = RuntimeFuzz.register_app(mut world, RUNTIME_FUZZ_BUNDLE_PROBE)
+    let anchor_slot = RuntimeFuzz.register_app(mut world, RUNTIME_FUZZ_BUNDLE_ANCHOR)
+    let probe_workspace = test_ws(4)
+    let anchor_workspace = test_ws(5)
+
+    let _ = test_run_action(
+        mut runtime,
+        .SwitchWorkspace { workspace: probe_workspace },
+        outputs.clone(),
+    )
+    let probe_window = RuntimeFuzz.spawn_window(mut world, probe_slot, RuntimeFuzz.main_frame())
+    RuntimeFuzz.set_focus(.Some(probe_window), .Some(probe_window.app))
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+
+    let _ = test_run_action(
+        mut runtime,
+        .SwitchWorkspace { workspace: anchor_workspace },
+        outputs.clone(),
+    )
+    let anchor_window = RuntimeFuzz.spawn_window(mut world, anchor_slot, RuntimeFuzz.main_frame())
+    RuntimeFuzz.set_focus(.Some(anchor_window), .Some(anchor_window.app))
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+
+    let _ = test_run_action(
+        mut runtime,
+        .SwitchWorkspace { workspace: test_ws(1) },
+        outputs.clone(),
+    )
+    let seed_window = RuntimeFuzz.spawn_window(mut world, 0, RuntimeFuzz.main_frame())
+    RuntimeFuzz.set_focus(.Some(seed_window), .Some(seed_window.app))
+    RuntimeFuzz.sync_backend(world)
+    let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+    flush_workspace_state(mut runtime)
+
+    let own_app = spaceman.AppInstanceId.new(FAKE_AGENT_PID.to_i32(), 1)
+    let own_window = spaceman.PhysicalWindowId.new(own_app, 90_001)
+
+    let steps = tape.uint_span(20, 30)
+    for step in 1..(steps + 1) {
+        let operation = tape.pick(10)
+        let label = "noop"
+        if operation == 0 {
+            let live_fuzzed = RuntimeFuzz.fuzzed_windows(world)
+            if live_fuzzed.len() < RUNTIME_FUZZ_MAX_WINDOWS {
+                let app_slot = tape.pick(3)
+                let display = RuntimeFuzz.pick_display_frame(mut tape, outputs)
+                let spawned = RuntimeFuzz.spawn_window(mut world, app_slot, display)
+                if tape.bool() {
+                    RuntimeFuzz.set_focus(.Some(spawned), .Some(spawned.app))
+                }
+                RuntimeFuzz.sync_backend(world)
+                label = "spawn"
+            }
+        } else if operation == 1 {
+            // Switch to a populated or empty workspace; when cleanly leaving a focused window for
+            // an empty workspace on the same display, verify stale focus reports never snap back.
+            let target = RuntimeFuzz.pick_workspace(mut tape)
+            let before = Backend.TestControl.snapshot_state()
+            let was_clean = !before.cancelled
+                && !before.cancel_on_position
+                && !before.cancel_on_snapshot
+            let target_empty = runtime.workspaces.windows(target).is_empty()
+            let departed_workspace = RuntimeFuzz.visible_on_same_display(runtime, outputs, target)
+            let departed_window: Option<spaceman.PhysicalWindowId> = match (
+                before.focused,
+                before.frontmost,
+                departed_workspace,
+            ) {
+                (.Some(focused), .Some(frontmost), .Some(departed))
+                    if focused.app == frontmost
+                        && departed != target
+                        && RuntimeFuzz.is_live_window(world, focused)
+                        && runtime.workspaces.workspace_of_any(focused) == .Some(departed) =>
+                {
+                    .Some(focused)
+                }
+                _ => .None
+            }
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(
+                mut runtime,
+                .SwitchWorkspace { workspace: target },
+                outputs.clone(),
+            )
+            label = "switch"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+            if was_clean
+                && target_empty
+                && result is .Ok(_)
+                && is_workspace_visible(runtime, target, outputs)
+                && runtime.workspaces.windows(target).is_empty()
+            {
+                if departed_window is .Some(departed) {
+                    if departed_workspace is .Some(from_workspace) {
+                        RuntimeFuzz.set_focus(.Some(departed), .Some(departed.app))
+                        RuntimeFuzz.sync_backend(world)
+                        let stale_window = test_run_action(mut runtime, .Retile, outputs.clone())
+                        if !RuntimeFuzz.check_result_privacy(
+                            mut tape,
+                            step,
+                            "empty_stale_window",
+                            stale_window,
+                        ) {
+                            return false
+                        }
+                        if is_workspace_visible(runtime, from_workspace, outputs)
+                            || !is_workspace_visible(runtime, target, outputs)
+                        {
+                            return RuntimeFuzz.record_failure(
+                                mut tape,
+                                step,
+                                "empty_stale_window",
+                                "stale focus $departed pulled back $from_workspace over empty $target",
+                            )
+                        }
+                        RuntimeFuzz.set_focus(.None, .Some(departed.app))
+                        RuntimeFuzz.sync_backend(world)
+                        let stale_app = test_run_action(mut runtime, .Retile, outputs.clone())
+                        if !RuntimeFuzz.check_result_privacy(
+                            mut tape,
+                            step,
+                            "empty_stale_app",
+                            stale_app,
+                        ) {
+                            return false
+                        }
+                        if is_workspace_visible(runtime, from_workspace, outputs)
+                            || !is_workspace_visible(runtime, target, outputs)
+                        {
+                            return RuntimeFuzz.record_failure(
+                                mut tape,
+                                step,
+                                "empty_stale_app",
+                                "stale frontmost ${departed.app} pulled back $from_workspace over empty $target",
+                            )
+                        }
+                    }
+                }
+            }
+        } else if operation == 2 {
+            // Close a fuzzed window and simulate macOS handing focus to a same-app hidden sibling.
+            let live_fuzzed = RuntimeFuzz.fuzzed_windows(world)
+            if !live_fuzzed.is_empty() {
+                let current_focus = Backend.TestControl.snapshot_state().focused
+                let victim: spaceman.PhysicalWindowId = match current_focus {
+                    .Some(focused) => {
+                        for entry in live_fuzzed {
+                            if entry.id == focused {
+                                break focused
+                            }
+                        } else {
+                            live_fuzzed[tape.pick(live_fuzzed.len())].id
+                        }
+                    }
+                    .None => live_fuzzed[tape.pick(live_fuzzed.len())].id
+                }
+                let sibling = RuntimeFuzz.find_hidden_fuzzed_window(
+                    world,
+                    runtime,
+                    outputs,
+                    victim,
+                    .Some(victim.app),
+                    .None,
+                )
+                RuntimeFuzz.close_window(mut world, victim)
+                match sibling {
+                    .Some(hidden) => RuntimeFuzz.set_focus(.Some(hidden), .Some(hidden.app))
+                    .None => RuntimeFuzz.set_focus(.None, .Some(victim.app))
+                }
+                RuntimeFuzz.sync_backend(world)
+                label = "close_focused"
+            }
+        } else if operation == 3 {
+            // Quit a fuzzed app and simulate macOS handing focus to a different app on a hidden ws.
+            let current_front = Backend.TestControl.snapshot_state().frontmost
+            let chosen_slot: u64 = match current_front {
+                .Some(front) => {
+                    for slot in 0u64..3u64 {
+                        if world.apps[slot].running && world.apps[slot].id == front {
+                            break slot
+                        }
+                    } else {
+                        tape.pick(3)
+                    }
+                }
+                .None => tape.pick(3)
+            }
+            if world.apps[chosen_slot].running {
+                let exiting = world.apps[chosen_slot].id
+                let sentinel = spaceman.PhysicalWindowId.new(exiting, 0)
+                let handoff = RuntimeFuzz.find_hidden_fuzzed_window(
+                    world,
+                    runtime,
+                    outputs,
+                    sentinel,
+                    .None,
+                    .Some(exiting),
+                )
+                RuntimeFuzz.quit_app(mut world, chosen_slot)
+                match handoff {
+                    .Some(hidden) => RuntimeFuzz.set_focus(.Some(hidden), .Some(hidden.app))
+                    .None => RuntimeFuzz.set_focus(.None, .None)
+                }
+                RuntimeFuzz.sync_backend(world)
+                label = "quit_focused_app"
+            }
+        } else if operation == 4 {
+            // Report own-PID frontmost (Settings open, optional close).
+            let before = Backend.TestControl.snapshot_state()
+            let saved_focused = before.focused
+            let saved_frontmost = before.frontmost
+            let reported_own: Option<spaceman.PhysicalWindowId> =
+                if tape.bool() { .Some(own_window) } else { .None }
+            RuntimeFuzz.set_focus(reported_own, .Some(own_app))
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .Retile, outputs.clone())
+            label = "own_pid_frontmost"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+            if tape.bool() {
+                RuntimeFuzz.set_focus(saved_focused, saved_frontmost)
+                RuntimeFuzz.sync_backend(world)
+            }
+        } else if operation == 5 {
+            // Report stale or lagging focus.
+            let mode = tape.pick(3)
+            if mode == 0 && !world.seen_fuzzed_windows.is_empty() {
+                let stale = world.seen_fuzzed_windows[tape.pick(world.seen_fuzzed_windows.len())]
+                RuntimeFuzz.set_focus(.Some(stale), .Some(stale.app))
+            } else if mode == 1 {
+                let app = world.apps[tape.pick(3)].id
+                RuntimeFuzz.set_focus(.None, .Some(app))
+            } else {
+                RuntimeFuzz.set_focus(.None, .None)
+            }
+            RuntimeFuzz.sync_backend(world)
+            label = "stale_focus"
+        } else if operation == 6 {
+            // Cancel mid-cycle and then clear cancellation so subsequent steps keep moving.
+            let mode = tape.pick(3)
+            let state = Backend.TestControl.snapshot_state()
+            if mode == 0 {
+                state.cancel_on_snapshot = true
+            } else if mode == 1 {
+                state.cancel_on_position = true
+            } else {
+                state.cancelled = true
+            }
+            Backend.TestControl.replace_state(move state)
+            RuntimeFuzz.sync_backend(world)
+            let result = if tape.bool() {
+                test_run_action(mut runtime, .Retile, outputs.clone())
+            } else {
+                let target = RuntimeFuzz.pick_workspace(mut tape)
+                test_run_action(
+                    mut runtime,
+                    .SwitchWorkspace { workspace: target },
+                    outputs.clone(),
+                )
+            }
+            label = "cancel_mid_cycle"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+            let after = Backend.TestControl.snapshot_state()
+            after.cancelled = false
+            after.cancel_on_snapshot = false
+            after.cancel_on_position = false
+            Backend.TestControl.replace_state(move after)
+        } else if operation == 7 {
+            runtime = RuntimeFuzz.restart_keep_parked(outputs)
+            label = "restart_keep_parked"
+        } else if operation == 8 {
+            let jump = tape.pick(3)
+            let millis: u64 = if jump == 0 {
+                100
+            } else if jump == 1 {
+                500
+            } else {
+                2_500
+            }
+            Backend.TestControl.advance_ms(millis)
+            label = "advance_clock"
+        } else {
+            RuntimeFuzz.sync_backend(world)
+            let result = test_run_action(mut runtime, .Retile, outputs.clone())
+            label = "retile"
+            if !RuntimeFuzz.check_result_privacy(mut tape, step, label, result) {
+                return false
+            }
+        }
+
+        if !RuntimeFuzz.check_invariants(
+            mut tape,
+            mut world,
+            runtime,
+            outputs,
+            .Enforce,
+            step,
+            label,
+        ) {
+            return false
+        }
+    }
+
+    // Final liveness check: clear faults, settle any intentional one-shot guard against `anchor`,
+    // then activate the distinct unguarded `probe` app on hidden workspace 4 and confirm display 1
+    // switches to workspace 4.
+    let final_step = steps + 1
+    RuntimeFuzz.clear_faults(mut world)
+    Backend.TestControl.advance_ms(3_000)
+    let pending_quit_handoff = match focus_tracker_shown_focus(runtime.focus) {
+        .Some((previous, _)) => !Backend.is_process_running(previous.app)
+        .None => false
+    }
+    let pending_guard_exit = match focus_tracker_guard(runtime.focus) {
+        .Some(guard) => match departure_guard_held_app(guard) {
+            .Some(app) => !Backend.is_process_running(app)
+            .None => false
+        }
+        .None => false
+    }
+    if runtime.focus.resumed_guard is .Pending || pending_quit_handoff || pending_guard_exit {
+        RuntimeFuzz.set_focus(.Some(anchor_window), .Some(anchor_window.app))
+        RuntimeFuzz.sync_backend(world)
+        let _ = test_run_action(mut runtime, .Retile, outputs.clone())
+    }
+    if runtime.workspaces.workspace_of(probe_window) != .Some(probe_workspace) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            final_step,
+            "activate_probe",
+            "probe window left workspace 4 before activation",
+        )
+    }
+    if is_workspace_visible(runtime, probe_workspace, outputs) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            final_step,
+            "activate_probe",
+            "probe workspace 4 was already visible before activation",
+        )
+    }
+    RuntimeFuzz.set_focus(.Some(probe_window), .Some(probe_window.app))
+    RuntimeFuzz.sync_backend(world)
+    let follow_result = test_run_action(mut runtime, .Retile, outputs.clone())
+    if !RuntimeFuzz.check_result_privacy(mut tape, final_step, "activate_probe", follow_result) {
+        return false
+    }
+    if follow_result is .Err(failure) {
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            final_step,
+            "activate_probe",
+            "clean probe activation cycle failed: ${failure.to_str()}",
+        )
+    }
+    if !is_workspace_visible(runtime, probe_workspace, outputs) {
+        let logs = Backend.TestControl.snapshot_state().logs
+        let last_log = if logs.is_empty() { "none" } else { logs[logs.len() - 1].clone() }
+        return RuntimeFuzz.record_failure(
+            mut tape,
+            final_step,
+            "activate_probe",
+            "focus guard wedged: activating probe on hidden workspace 4 did not switch (last_log=$last_log)",
+        )
+    }
+    RuntimeFuzz.check_invariants(
+        mut tape,
+        mut world,
+        runtime,
+        outputs,
+        .Enforce,
+        final_step,
+        "activate_probe",
+    )
+}
+
+priv fn RuntimeFuzz.park_restore_trial(mut tape: std.Tape) -> bool {
+    provide { Backend.Memory } {
+        RuntimeFuzz.run_park_restore(mut tape)
+    }
+}
+
+priv fn RuntimeFuzz.recall_and_topology_trial(mut tape: std.Tape) -> bool {
+    provide { Backend.Memory } {
+        RuntimeFuzz.run_recall_and_topology(mut tape)
+    }
+}
+
+priv fn RuntimeFuzz.focus_guards_trial(mut tape: std.Tape) -> bool {
+    provide { Backend.Memory } {
+        RuntimeFuzz.run_focus_guards(mut tape)
+    }
+}
+
+test "property: runtime park-restore durability, crash recovery, and privacy under faults" {
+    verify.property(verify.TrialOptions {
+        name: "WorkspaceRuntime.park_restore_durability_and_privacy"
+        seed: 0x50AC_F001u64
+        trials: 50u64
+        shrink_replays: 64u64
+    }) { tape => RuntimeFuzz.park_restore_trial(mut tape) }
+}
+
+test "property: runtime app restart recall and multi-display topology invariants" {
+    verify.property(verify.TrialOptions {
+        name: "WorkspaceRuntime.recall_and_topology"
+        seed: 0x50AC_F002u64
+        trials: 45u64
+        shrink_replays: 64u64
+    }) { tape => RuntimeFuzz.recall_and_topology_trial(mut tape) }
+}
+
+test "property: runtime focus guards, empty workspaces, and cancellation never wedge" {
+    verify.property(verify.TrialOptions {
+        name: "WorkspaceRuntime.focus_guards_never_wedge"
+        seed: 0x50AC_F003u64
+        trials: 55u64
+        shrink_replays: 64u64
+    }) { tape => RuntimeFuzz.focus_guards_trial(mut tape) }
+}
+
+test "property regression: deep-soak shrunk counterexamples stay clean" {
+    // 0x50AC_F901 trial 461: failed switch rollback must not restore a retired last_focused slot.
+    let park_draws: Vec<u64> = [0, 2, 1, 0, 0, 0, 0, 3, 0, 0, 1, 0, 8, 0, 2, 0]
+    let park_tape = std.Tape.replaying(park_draws)
+    assert RuntimeFuzz.park_restore_trial(mut park_tape)
+
+    // 0x50AC_F903 trial 595: focus-guard switch failure must not restore a retired last_focused slot.
+    let focus_draws: Vec<u64> = [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 6, 1, 0, 0]
+    let focus_tape = std.Tape.replaying(focus_draws)
+    assert RuntimeFuzz.focus_guards_trial(mut focus_tape)
+
+    // 0x50AC_F902 trial 1894: display reconnect restores freshly parked ws 6 tile immediately so
+    // a newly settled window's recall timer is not reset 1 s later.
+    let recall_draws: Vec<u64> = [
+        10, 2, 1, 0, 2, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 2, 1, 3,
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 3, 0, 0, 1, 0,
+    ]
+    let recall_tape = std.Tape.replaying(recall_draws)
+    assert RuntimeFuzz.recall_and_topology_trial(mut recall_tape)
+
+    // 0x50AC_FB02 trial 23962: stale pre-apply server frames must not reset or falsely commit
+    // pending window memory across apply and restore cycles.
+    let apply_recall_draws: Vec<u64> = [
+        0, 0, 0, 1, 2, 0, 3, 5, 0, 8, 2, 4, 1, 3, 2, 5, 0, 5, 2, 3, 4, 7,
+        0, 7, 2, 1, 0, 3, 3, 0, 0, 0, 5, 1, 0, 0, 2, 8, 1, 3, 3, 1, 0,
+    ]
+    let apply_recall_tape = std.Tape.replaying(apply_recall_draws)
+    assert RuntimeFuzz.recall_and_topology_trial(mut apply_recall_tape)
+}

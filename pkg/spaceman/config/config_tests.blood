@@ -1,0 +1,828 @@
+namespace spaceman.config
+
+priv fn sample_config_window(title: Option<str>) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }
+            window_id: 1
+        }
+        frame: spaceman.Rect {}
+        resizable: true
+        title: title.clone()
+        document: .None
+    }
+}
+
+priv fn sample_config_err(source: str) -> str {
+    match try Config.parse(source) {
+        .Ok(_) => ""
+        .Err(err) => err.message.clone()
+    }
+}
+
+priv fn sample_config_edges(gaps: str) -> [i32; 4] fails { Error } {
+    let source = "version = 1\n[settings.gaps]\n$gaps\n"
+    let spacing = Config.parse(source)?.spacing()
+    [
+        spaceman.Spacing.Key.Top.get(spacing),
+        spaceman.Spacing.Key.Bottom.get(spacing),
+        spaceman.Spacing.Key.Left.get(spacing),
+        spaceman.Spacing.Key.Right.get(spacing),
+    ]
+}
+
+// --- src/config/tests.rs (pure tests) ---
+
+test "ordered rules match all supplied fields" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle = \"Settings\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"route\"\nworkspace = 7\n"
+    let config = Config.parse(source)?
+    assert config.has_rules()
+    assert config.patch("com.example.App", sample_config_window(.Some("Settings")))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+    assert config.patch("com.example.app", sample_config_window(.Some("Settings")))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+    assert config.has_title_rules("com.example.app")
+    assert !config.has_title_rules("com.example.other")
+    assert config.patch("com.example.App", sample_config_window(.Some("Document")))
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.new(7)?))
+    assert config.bundle_patch("com.example.app")
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.new(7)?))
+}
+
+test "tile rule parses and rejects a workspace" {
+    let config = Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.apple.systempreferences'\naction = 'tile'",
+    )?
+    assert config.patch("com.apple.systempreferences", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Tiled)
+    assert config.patch("com.example.Other", sample_config_window(.None))
+        == spaceman.DispositionPatch.none()
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'tile'\nworkspace = 2",
+    )).err() == .Some(Error { kind: .Invalid, message: "tile rule cannot specify workspace" })
+}
+
+test "built-in float defaults apply only after user rules" {
+    let defaults = Config.parse("version = 1")?
+    assert !defaults.has_rules()
+    assert defaults.patch("com.apple.Stickies", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+    assert defaults.patch("com.apple.Safari", sample_config_window(.None))
+        == spaceman.DispositionPatch.none()
+    let tiled = Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'tile'",
+    )?
+    assert tiled.patch("com.apple.Stickies", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Tiled)
+    assert tiled.patch("com.apple.calculator", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+}
+
+test "pin rule parses and rejects a workspace" {
+    let config = Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'",
+    )?
+    assert config.patch("com.apple.Stickies", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Pinned)
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'pin'\nworkspace = 2",
+    )).err() == .Some(Error { kind: .Invalid, message: "pin rule cannot specify workspace" })
+}
+
+test "route windows key is route only and routes every window when all" {
+    let rule = "[[rules]]\nbundle_id = 'com.google.Chrome'\naction = 'route'\nworkspace = 4"
+    let tab = sample_config_window(.Some("tab"))
+    assert !Config.parse("version = 1\n$rule\n")?.routes_every_window("com.google.Chrome", tab)
+    assert !Config.parse("version = 1\n$rule\nwindows = 'first'\n")?
+        .routes_every_window("com.google.Chrome", tab)
+    let all_config = Config.parse("version = 1\n$rule\nwindows = 'all'\n")?
+    assert all_config.routes_every_window("com.google.Chrome", tab)
+    assert !all_config.matches_title_route("com.google.Chrome", tab)
+    let float_src =
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.a'\naction = 'float'\nwindows = 'all'"
+    assert (try Config.parse(float_src)).err()
+        == .Some(Error { kind: .Invalid, message: "float rule cannot specify windows" })
+    assert (try Config.parse("version = 1\n$rule\nwindows = 'some'\n")).is_err()
+}
+
+test "title_contains matches case-insensitively in memory" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"WORK \u{2014}\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\ntitle_contains = \"Review\"\naction = \"route\"\nworkspace = 3\n"
+    let config = Config.parse(source)?
+    let two = spaceman.WorkspaceId.two()
+    let three = spaceman.WorkspaceId.new(3)?
+    assert config.patch("com.apple.Safari", sample_config_window(.Some("Work \u{2014} Pull Request #42")))
+        == spaceman.DispositionPatch.from_disposition(.Route(two))
+    assert config.patch("com.apple.Safari", sample_config_window(.Some("Fix layout - review")))
+        == spaceman.DispositionPatch.from_disposition(.Route(three))
+    assert config.patch("com.apple.Safari", sample_config_window(.Some("Personal")))
+        == spaceman.DispositionPatch.none()
+    assert config.patch("com.apple.Safari", sample_config_window(.None))
+        == spaceman.DispositionPatch.none()
+    let work_notes = sample_config_window(.Some("work \u{2014} notes"))
+    assert config.routes_every_window("com.apple.Safari", work_notes)
+    assert config.matches_title_route("com.apple.Safari", work_notes)
+    assert (try Config.parse("version = 1\n[[rules]]\ntitle = ''\naction = 'float'")).err()
+        == .Some(Error { kind: .Invalid, message: "title cannot be empty" })
+    assert (try Config.parse("version = 1\n[[rules]]\ntitle_contains = ''\naction = 'float'")).err()
+        == .Some(Error { kind: .Invalid, message: "title_contains cannot be empty" })
+}
+
+test "rejects invalid rules and workspaces" {
+    assert (try Config.parse("version = 2")).err()
+        == .Some(Error { kind: .Invalid, message: "unsupported config version 2; expected 1" })
+    assert (try Config.parse("")).is_err()
+    assert (try Config.parse("version = -1")).is_err()
+    assert (try Config.parse("version = 1.0")).is_err()
+    assert (try Config.parse("version = 4294967296")).is_err()
+    assert (try Config.parse("version = 1\n[[rules]]\naction = 'float'")).err()
+        == .Some(Error { kind: .Invalid, message: "window rule must contain at least one matcher" })
+    assert (try Config.parse("version = 1\n[[rules]]\nbundle_id = 'Safari'\naction = 'float'")).is_err()
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 11",
+    )).is_err()
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 'AA'",
+    )).is_err()
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'",
+    )).err() == .Some(Error { kind: .Invalid, message: "route rule requires workspace" })
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'float'\nworkspace = 1",
+    )).err() == .Some(Error { kind: .Invalid, message: "float rule cannot specify workspace" })
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'ignore'\nworkspace = 1",
+    )).err() == .Some(Error { kind: .Invalid, message: "ignore rule cannot specify workspace" })
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'vanish'",
+    )).err() == .Some(Error { kind: .Invalid, message: "unknown window rule action \"vanish\"" })
+    assert (try Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'float'\nextra = 1",
+    )).is_err()
+    assert (try Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 2\nmonitor = 'main'\n[[workspaces]]\nworkspace = 2\nmonitor = 'secondary'",
+    )).err() == .Some(Error { kind: .Invalid, message: "workspace 2 is configured more than once" })
+    assert (try Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 2\nmonitor = '   '",
+    )).err() == .Some(Error { kind: .Invalid, message: "workspace 2 monitor cannot be empty" })
+    assert (try Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 2\nmonitor = 'main'\nextra = true",
+    )).is_err()
+}
+
+test "workspace_order accepts numbers and letters in the given order" {
+    let config = Config.parse(
+        "version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"w\", \"10\", \"E\"]",
+    )?
+    let expected: [spaceman.WorkspaceId; 5] = [
+        spaceman.WorkspaceId.one(),
+        spaceman.WorkspaceId.named('Q')?,
+        spaceman.WorkspaceId.named('W')?,
+        spaceman.WorkspaceId.new(10)?,
+        spaceman.WorkspaceId.named('E')?,
+    ]
+    assert std.slice.eq(config.workspace_order(), expected)
+    let ordered = config.ordered_workspaces()
+    assert ordered.len() == spaceman.WORKSPACE_COUNT
+    assert ordered[0] == spaceman.WorkspaceId.one()
+    assert ordered[1] == spaceman.WorkspaceId.named('Q')?
+    assert ordered[5] == spaceman.WorkspaceId.two()
+    assert Config.parse("version = 1")?.workspace_order().is_empty()
+}
+
+test "workspace_order rejects duplicate and unknown workspaces" {
+    let duplicate =
+        sample_config_err("version = 1\n[settings]\nworkspace_order = [\"Q\", \"W\", \"q\"]")
+    assert std.text.contains(
+        duplicate,
+        "workspace Q appears more than once in settings.workspace_order",
+    )
+    let numbered = sample_config_err("version = 1\n[settings]\nworkspace_order = [3, \"3\"]")
+    assert std.text.contains(numbered, "workspace 3 appears more than once")
+    let unknown = sample_config_err("version = 1\n[settings]\nworkspace_order = [\"AA\"]")
+    assert std.text.contains(unknown, "workspace must be 1 through 10 or A through Z")
+}
+
+test "accepts named workspace routes and assignments" {
+    let source = "version = 1\n[[rules]]\nbundle_id = \"ai.opencode.desktop\"\naction = \"route\"\nworkspace = \"D\"\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"main\"\n"
+    let config = Config.parse(source)?
+    let d = spaceman.WorkspaceId.named('D')?
+    assert config.patch("ai.opencode.desktop", sample_config_window(.None))
+        == spaceman.DispositionPatch.from_disposition(.Route(d))
+    assert config.named_workspaces() == [d, d]
+    assert config.has_workspace_route(d)
+    assert !config.has_workspace_route(spaceman.WorkspaceId.one())
+}
+
+test "rejects obsolete keyboard mapping override" {
+    assert (try Config.parse("version = 1\nkey_mapping = 'dvorak'")).is_err()
+}
+
+test "parses hud setting with enabled default" {
+    assert Config.default().hud()
+    assert Config.parse("version = 1")?.hud()
+    assert Config.parse("version = 1\n[settings]\n")?.hud()
+    assert !Config.parse("version = 1\n[settings]\nhud = false\n")?.hud()
+    assert (try Config.parse("version = 1\n[settings]\nunknown = true\n")).is_err()
+}
+
+test "parses hud_style with icons default" {
+    assert Config.default().hud_style() == .Icons
+    assert Config.parse("version = 1")?.hud_style() == .Icons
+    assert Config.parse("version = 1\n[settings]\nhud = false\n")?.hud_style() == .Icons
+    let styles: [spaceman.HudStyle; 2] = [.Layouts, .Icons]
+    for style in styles {
+        let label = style.to_str()
+        let source = "version = 1\n[settings]\nhud_style = \"$label\"\n"
+        assert Config.parse(source)?.hud_style() == style
+        assert spaceman.HudStyle.parse(label) == .Some(style)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nhud_style = \"grid\"\n")).is_err()
+    assert (try Config.parse("version = 1\n[settings]\nhud_style = true\n")).is_err()
+    assert spaceman.HudStyle.parse("Icons") == .None
+}
+
+test "parses hud_position with bottom default" {
+    assert Config.default().hud_position() == .Bottom
+    assert Config.parse("version = 1")?.hud_position() == .Bottom
+    assert Config.parse("version = 1\n[settings]\nhud = false\n")?.hud_position() == .Bottom
+    let positions: [spaceman.HudPosition; 2] = [.Bottom, .Top]
+    for position in positions {
+        let label = position.to_str()
+        let source = "version = 1\n[settings]\nhud_position = \"$label\"\n"
+        assert Config.parse(source)?.hud_position() == position
+        assert spaceman.HudPosition.parse(label) == .Some(position)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nhud_position = \"center\"\n")).is_err()
+    assert (try Config.parse("version = 1\n[settings]\nhud_position = true\n")).is_err()
+    assert spaceman.HudPosition.parse("Top") == .None
+}
+
+test "parses layout with dwindle default" {
+    assert Config.default().layout() == .Dwindle
+    assert Config.parse("version = 1")?.layout() == .Dwindle
+    assert Config.parse("version = 1\n[settings]\nhud = false\n")?.layout() == .Dwindle
+    let modes: [spaceman.LayoutMode; 2] = [.Dwindle, .Columns]
+    for mode in modes {
+        let label = mode.to_str()
+        let source = "version = 1\n[settings]\nlayout = \"$label\"\n"
+        assert Config.parse(source)?.layout() == mode
+        assert spaceman.LayoutMode.parse(label) == .Some(mode)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nlayout = \"bsp\"\n")).is_err()
+    assert (try Config.parse("version = 1\n[settings]\nlayout = true\n")).is_err()
+    assert spaceman.LayoutMode.parse("Dwindle") == .None
+}
+
+test "parses labs with the scratchpad off by default" {
+    let sources: [str; 2] = ["version = 1", "version = 1\n[labs]\n"]
+    for source in sources {
+        let config = Config.parse(source)?
+        assert !config.labs().scratchpad
+        assert !config.shortcuts().scratchpad
+    }
+    assert !Config.default().labs().scratchpad
+    let config = Config.parse("version = 1\n[labs]\nscratchpad = true\n")?
+    assert config.labs().scratchpad
+    assert config.shortcuts().scratchpad
+    assert (try Config.parse("version = 1\n[labs]\nwarp_drive = true\n")).is_err()
+    assert (try Config.parse("version = 1\n[labs]\nscratchpad = 1\n")).is_err()
+}
+
+test "parses config with all eleven retired labs without error" {
+    let source = "version = 1\n[labs]\n        portrait_edge_rows = true\n        physical_displays = true\n        recent_focus = true\n        swipe_switch = true\n        empty_workspace_focus = true\n        float_follows_display = true\n        workspace_steps = true\n        four_finger_swipe = true\n        single_window_height = true\n        route_all_windows = true\n        menu_bar_icon_style = true\n"
+    let config = Config.parse(source)?
+    assert config.swipe_fingers() == .Four
+    assert !config.labs().activity
+    assert !config.labs().scratchpad
+}
+
+test "parses labs with activity off by default" {
+    let sources: [str; 2] = ["version = 1", "version = 1\n[labs]\n"]
+    for source in sources {
+        let config = Config.parse(source)?
+        assert !config.labs().activity
+        assert !config.labs().is_enabled(.Activity)
+    }
+    assert !Config.default().labs().activity
+    let config = Config.parse("version = 1\n[labs]\nactivity = true\n")?
+    assert config.labs().activity
+    assert config.labs().is_enabled(.Activity)
+    assert !config.labs().is_enabled(.Scratchpad)
+    let both = Config.parse("version = 1\n[labs]\nscratchpad = true\nactivity = true\n")?
+    assert both.labs().is_enabled(.Scratchpad)
+    assert both.labs().is_enabled(.Activity)
+    assert !both.labs().is_enabled(.FocusFollowsMouse)
+}
+
+test "lab features round trip their keys" {
+    for feature in spaceman.LAB_FEATURES {
+        assert spaceman.LabFeature.parse(feature.key()) == .Some(feature)
+    }
+    assert spaceman.LabFeature.parse("activity") == .Some(.Activity)
+    assert spaceman.LabFeature.Activity.key() == "activity"
+    assert spaceman.LabFeature.parse("scroll") == .None
+    assert spaceman.LabFeature.parse("") == .None
+}
+
+test "parses update_channel with stable default" {
+    assert Config.default().update_channel() == .Stable
+    assert Config.parse("version = 1")?.update_channel() == .Stable
+    let channels: [spaceman.UpdateChannel; 2] = [.Stable, .Dev]
+    for channel in channels {
+        let label = channel.to_str()
+        let source = "version = 1\n[settings]\nupdate_channel = \"$label\"\n"
+        assert Config.parse(source)?.update_channel() == channel
+        assert spaceman.UpdateChannel.parse(label) == .Some(channel)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nupdate_channel = \"beta\"\n")).is_err()
+}
+
+test "parses mouse_follows_focus with off default" {
+    assert Config.default().mouse_follows_focus() == .Off
+    assert Config.parse("version = 1")?.mouse_follows_focus() == .Off
+    let modes: [spaceman.MouseFollowsFocus; 3] = [.Off, .Display, .Window]
+    for mode in modes {
+        let label = mode.to_str()
+        let source = "version = 1\n[settings]\nmouse_follows_focus = \"$label\"\n"
+        assert Config.parse(source)?.mouse_follows_focus() == mode
+        assert spaceman.MouseFollowsFocus.parse(label) == .Some(mode)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nmouse_follows_focus = \"monitor\"\n")).is_err()
+    assert (try Config.parse("version = 1\n[settings]\nmouse_follows_focus = true\n")).is_err()
+    assert spaceman.MouseFollowsFocus.parse("Display") == .None
+}
+
+test "menu_bar_icon applies directly" {
+    assert Config.default().menu_bar_icon() == .Full
+    let icons: [spaceman.MenuBarIcon; 3] = [.Full, .Compact, .Off]
+    for icon in icons {
+        let label = icon.to_str()
+        let source = "version = 1\n[settings]\nmenu_bar_icon = \"$label\"\n"
+        assert Config.parse(source)?.menu_bar_icon() == icon
+        assert spaceman.MenuBarIcon.parse(label) == .Some(icon)
+    }
+    assert (try Config.parse("version = 1\n[settings]\nmenu_bar_icon = \"tiny\"\n")).is_err()
+}
+
+test "spacing defaults to none and parses every key" {
+    assert Config.default().spacing().is_none()
+    assert Config.parse("version = 1")?.spacing().is_none()
+    assert Config.parse("version = 1\n[settings]\nhud = false\n")?.spacing().is_none()
+    let config = Config.parse(
+        "version = 1\n[settings]\nsingle_window_max_width = 1600\n[settings.gaps]\ninner = 8\ntop = 32\nbottom = 4\nleft = 0\nright = 128\n",
+    )?
+    assert config.spacing() == spaceman.Spacing {
+        inner: 8
+        top: 32
+        bottom: 4
+        left: 0
+        right: 128
+        single_window_max_width: 1600
+        single_window_max_height: 0
+    }
+    let height = "version = 1\n[settings]\nsingle_window_max_height = 1050\n"
+    assert Config.parse(height)?.spacing().single_window_max_height == 1050
+    let partial = Config.parse("version = 1\n[settings.gaps]\ninner = 12\n")?
+    assert partial.spacing().inner == 12
+    assert partial.spacing().top == 0
+}
+
+test "spacing rejects out of range and unknown keys with clear messages" {
+    let cases: [(str, str); 7] = [
+        (
+            "[settings.gaps]\ninner = -1",
+            "settings.gaps.inner must be between 0 and 48 px, got -1",
+        ),
+        (
+            "[settings.gaps]\ninner = 49",
+            "settings.gaps.inner must be between 0 and 48 px, got 49",
+        ),
+        (
+            "[settings.gaps]\ntop = 129",
+            "settings.gaps.top must be between 0 and 128 px, got 129",
+        ),
+        (
+            "[settings.gaps]\nright = -4",
+            "settings.gaps.right must be between 0 and 128 px, got -4",
+        ),
+        (
+            "[settings]\nsingle_window_max_width = 100",
+            "settings.single_window_max_width must be 0 (off) or between 320 and 16384 px, got 100",
+        ),
+        (
+            "[settings]\nsingle_window_max_width = 99999",
+            "settings.single_window_max_width must be 0 (off) or between 320 and 16384 px, got 99999",
+        ),
+        (
+            "[settings]\nsingle_window_max_height = 200",
+            "settings.single_window_max_height must be 0 (off) or between 320 and 16384 px, got 200",
+        ),
+    ]
+    for (snippet, message) in cases {
+        let error = sample_config_err("version = 1\n$snippet\n")
+        assert error == message
+    }
+    assert (try Config.parse("version = 1\n[settings.gaps]\nvertical = 4\n")).is_err()
+    assert (try Config.parse("version = 1\n[settings.gaps]\ninner = 1.5\n")).is_err()
+}
+
+test "outer pads only the edges the file leaves out" {
+    assert sample_config_edges("inner = 6\nouter = 8\ntop = 0")? == [0, 8, 8, 8]
+    assert sample_config_edges("outer = 8")? == [8, 8, 8, 8]
+    assert sample_config_edges("outer = 128")? == [128, 128, 128, 128]
+    assert sample_config_edges("outer = 8\ntop = 1\nbottom = 2\nleft = 3\nright = 4")?
+        == [1, 2, 3, 4]
+    assert sample_config_edges("outer = 8\ntop = 0\nbottom = 0\nleft = 0\nright = 0")?
+        == [0, 0, 0, 0]
+    let spacing = Config.parse("version = 1\n[settings.gaps]\nouter = 8\n")?.spacing()
+    assert spacing.inner == 0
+    assert spacing.single_window_max_width == 0
+    assert sample_config_edges("top = 32\nright = 12")? == [32, 0, 0, 12]
+    assert sample_config_edges("outer = 0\ntop = 32\nright = 12")? == [32, 0, 0, 12]
+}
+
+test "outer takes the same range as an edge" {
+    let cases: [(str, str); 4] = [
+        ("outer = -1", "settings.gaps.outer must be between 0 and 128 px, got -1"),
+        ("outer = 129", "settings.gaps.outer must be between 0 and 128 px, got 129"),
+        (
+            "outer = 129\ntop = 1\nbottom = 2\nleft = 3\nright = 4",
+            "settings.gaps.outer must be between 0 and 128 px, got 129",
+        ),
+        ("outer = 8\ntop = 129", "settings.gaps.top must be between 0 and 128 px, got 129"),
+    ]
+    for (gaps, message) in cases {
+        let error = sample_config_err("version = 1\n[settings.gaps]\n$gaps\n")
+        assert error == message
+    }
+    let bad_types: [str; 3] = ["8.0", "\"8\"", "true"]
+    for outer in bad_types {
+        assert (try Config.parse("version = 1\n[settings.gaps]\nouter = $outer\n")).is_err()
+    }
+}
+
+test "shortcuts default to built-ins and reject bad bindings" {
+    assert Config.parse("version = 1")?.shortcuts() == spaceman.Shortcuts.default()
+    let cases: [(str, str); 4] = [
+        ("[shortcuts.bindings]\n\"super+q\" = \"float\"", "unknown modifier"),
+        ("[shortcuts.bindings]\n\"alt+q\" = \"close\"", "unknown command"),
+        ("[shortcuts]\ndefaults = false", "needs at least one binding"),
+        ("[shortcuts]\nmode = \"replace\"", "unknown field"),
+    ]
+    for (snippet, message) in cases {
+        let error = sample_config_err("version = 1\n$snippet")
+        assert std.text.contains(error, message)
+    }
+}
+
+test "shortcuts never bind a plain or shift-only key" {
+    let chords: [str; 6] = [
+        "\"h\"",
+        "\"shift+h\"",
+        "\"shift+left\"",
+        "\"shift+/\"",
+        "\"shift+1\"",
+        "\"space\"",
+    ]
+    for chord in chords {
+        let error = sample_config_err("version = 1\n[shortcuts.bindings]\n$chord = \"float\"")
+        assert std.text.contains(error, "needs at least one of alt, cmd, or ctrl")
+    }
+    assert (try Config.parse("version = 1\n[shortcuts.bindings]\n\"alt+h\" = \"none\"")).is_ok()
+}
+
+// --- Deferred TOML test from src/shortcuts.rs ---
+
+test "option_click_keep_visible defaults true and parses explicit bool" {
+    assert Config.default().shortcuts().option_click_keep_visible
+    assert Config.parse("version = 1\n[shortcuts]\n")?.shortcuts().option_click_keep_visible
+    assert Config.parse("version = 1\n[shortcuts]\noption_click_keep_visible = true\n")?
+        .shortcuts()
+        .option_click_keep_visible
+    assert !Config.parse("version = 1\n[shortcuts]\noption_click_keep_visible = false\n")?
+        .shortcuts()
+        .option_click_keep_visible
+    assert (try Config.parse("version = 1\n[shortcuts]\noption_click_keep_visible = \"no\"\n"))
+        .is_err()
+}
+
+// --- src/config/tests/launch.rs (pure tests) ---
+
+test "workspace launch accepts optional monitor and enables named workspace" {
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\nlaunch = \"com.apple.Music\"\n\n[[workspaces]]\nworkspace = \"G\"\nlaunch = \"com.granola.app\"\n"
+    let config = Config.parse(source)?
+    let m = spaceman.WorkspaceId.named('M')?
+    let g = spaceman.WorkspaceId.named('G')?
+    assert config.workspace_launch(spaceman.WorkspaceId.two()) == .Some("com.tinyspeck.slackmacgap")
+    assert config.workspace_launch(m) == .Some("com.apple.Music")
+    assert config.workspace_launch(g) == .Some("com.granola.app")
+    assert config.workspace_launch(spaceman.WorkspaceId.one()) == .None
+
+    let workspaces = spaceman.Workspaces.default()
+    config.configure_workspaces(mut workspaces)
+    assert workspaces.assignment(spaceman.WorkspaceId.two()) == .Main
+    assert workspaces.assignment(m) == .Secondary
+    assert workspaces.assignment(g) == .Main
+    assert workspaces.is_enabled(m)
+    assert workspaces.is_enabled(g)
+    assert config.named_workspaces() == [m, g]
+}
+
+test "workspace launch validates bundle identifiers and requires monitor or launch" {
+    assert (try Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\n")).err()
+        == .Some(Error { kind: .Invalid, message: "workspace 2 must specify monitor or launch" })
+
+    let bad_ids: [str; 15] = [
+        "",
+        "   ",
+        "Safari",
+        ".com.apple.Safari",
+        "com.apple.Safari.",
+        "com..Safari",
+        "-a",
+        "/Applications/Safari.app",
+        "com.apple.Safari --args",
+        "com.apple.Safari;rm",
+        "com.apple.Safari\nnext",
+        "_invalid.start",
+        "com.prusa3d.slic3r//",
+        "com.prusa3d/slic3r",
+        "/",
+    ]
+    for bad in bad_ids {
+        let encoded = toml.format_toml_string(bad)
+        let source = "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = $encoded\n"
+        assert (try Config.parse(source)).is_err()
+    }
+
+    let suffix = std.text.repeat("a", 252)
+    let long_id = "com.$suffix"
+    assert (try validate_bundle_id(long_id)).is_err()
+    assert (try validate_bundle_id("io.github.user_name.my-app2")).is_ok()
+}
+
+test "bundle_id with one trailing slash is valid" {
+    assert (try validate_bundle_id("com.prusa3d.slic3r/")).is_ok()
+    let source = "version = 1\n[[rules]]\nbundle_id = \"com.prusa3d.slic3r/\"\naction = \"float\"\n"
+    assert (try Config.parse(source)).is_ok()
+}
+
+test "workspace launch accepts multi-app arrays, validates duplicates, and preserves single-string format" {
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n\n[[workspaces]]\nworkspace = \"R\"\nlaunch = [\"com.mitchellh.ghostty\"]\n"
+    let config = Config.parse(source)?
+    let r = spaceman.WorkspaceId.named('R')?
+    assert config.workspace_launch(spaceman.WorkspaceId.two()) == .Some("com.tinyspeck.slackmacgap")
+    assert std.slice.eq(
+        config.workspace_launches(spaceman.WorkspaceId.two()),
+        ["com.tinyspeck.slackmacgap"],
+    )
+    assert config.workspace_launch(spaceman.WorkspaceId.three()) == .Some("com.mitchellh.ghostty")
+    assert std.slice.eq(
+        config.workspace_launches(spaceman.WorkspaceId.three()),
+        ["com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser"],
+    )
+    assert std.slice.eq(config.workspace_launches(r), ["com.mitchellh.ghostty"])
+    assert config.workspace_launches(spaceman.WorkspaceId.one()).is_empty()
+    assert config.named_workspaces() == [r]
+
+    assert (try Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = []\n")).err()
+        == .Some(Error { kind: .Invalid, message: "workspace 2 launch cannot be empty" })
+
+    let bad_member = sample_config_err(
+        "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"not a bundle\"]\n",
+    )
+    assert std.text.contains(bad_member, "workspace 2 launch")
+
+    assert (try Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.brave.Browser\", \"COM.BRAVE.BROWSER\"]\n",
+    )).err() == .Some(Error {
+        kind: .Invalid
+        message: "workspace 2 launch lists \"COM.BRAVE.BROWSER\" more than once"
+    })
+
+    let single = WorkspaceLaunch.new(spaceman.WorkspaceId.two(), ["com.brave.Browser"])?
+    let single_toml = single.to_toml_str()
+    assert "launch = $single_toml\n" == "launch = \"com.brave.Browser\"\n"
+    assert single.to_json_str() == "\"com.brave.Browser\""
+    assert single.first() == .Some("com.brave.Browser")
+
+    let multi = WorkspaceLaunch.new(
+        spaceman.WorkspaceId.three(),
+        ["com.mitchellh.ghostty", "com.apple.Notes"],
+    )?
+    assert multi.to_json_str() == "[\"com.mitchellh.ghostty\",\"com.apple.Notes\"]"
+    assert multi.to_toml_str() == "[\"com.mitchellh.ghostty\", \"com.apple.Notes\"]"
+}
+
+// --- src/config/tests/swipe.rs (pure tests) ---
+
+test "trackpad_swipe parses directly without a lab" {
+    assert Config.default().trackpad_swipe()
+    assert Config.parse("version = 1")?.trackpad_swipe()
+    assert !Config.parse("version = 1\n[settings]\ntrackpad_swipe = false\n")?.trackpad_swipe()
+    assert Config.parse("version = 1\n[settings]\ntrackpad_swipe = true\n")?.trackpad_swipe()
+    assert (try Config.parse("version = 1\n[settings]\ntrackpad_swipe = \"off\"\n")).is_err()
+}
+
+test "trackpad_swipe_fingers defaults to three, validates, and honors legacy lab" {
+    assert Config.default().swipe_fingers() == .Three
+    assert Config.parse("version = 1")?.swipe_fingers() == .Three
+    assert Config.parse("version = 1\n[settings]\ntrackpad_swipe_fingers = 3\n")?.swipe_fingers()
+        == .Three
+    assert Config.parse("version = 1\n[settings]\ntrackpad_swipe_fingers = 4\n")?.swipe_fingers()
+        == .Four
+    assert Config.parse("version = 1\n[labs]\nfour_finger_swipe = true\n")?.swipe_fingers()
+        == .Four
+    assert Config.parse(
+        "version = 1\n[settings]\ntrackpad_swipe_fingers = 3\n[labs]\nfour_finger_swipe = true\n",
+    )?.swipe_fingers() == .Three
+
+    let invalid_counts: [i64; 4] = [0, 2, 5, -3]
+    for invalid in invalid_counts {
+        let err = sample_config_err("version = 1\n[settings]\ntrackpad_swipe_fingers = $invalid\n")
+        assert err == "settings.trackpad_swipe_fingers must be 3 or 4, got $invalid"
+    }
+    let non_ints: [str; 3] = ["3.5", "\"4\"", "true"]
+    for non_int in non_ints {
+        assert (try Config.parse("version = 1\n[settings]\ntrackpad_swipe_fingers = $non_int\n"))
+            .is_err()
+    }
+}
+
+test "trackpad_swipe_threshold defaults to fifteen and validates bounds" {
+    assert Config.default().trackpad_swipe_threshold() == spaceman.Swipe.Threshold.normal()
+    assert Config.parse("version = 1")?.trackpad_swipe_threshold()
+        == spaceman.Swipe.Threshold.normal()
+    let valid_percents: [u8; 6] = [3, 6, 10, 15, 25, 40]
+    for percent in valid_percents {
+        let config =
+            Config.parse("version = 1\n[settings]\ntrackpad_swipe_threshold = $percent\n")?
+        assert config.trackpad_swipe_threshold().percent() == percent
+    }
+    let invalid_percents: [i64; 5] = [-1, 0, 2, 41, 100]
+    for invalid in invalid_percents {
+        let err =
+            sample_config_err("version = 1\n[settings]\ntrackpad_swipe_threshold = $invalid\n")
+        assert err == "settings.trackpad_swipe_threshold must be between 3 and 40%, got $invalid"
+    }
+    let non_ints: [str; 4] = ["15.5", "\"15\"", "true", "\"short\""]
+    for non_int in non_ints {
+        assert (try Config.parse("version = 1\n[settings]\ntrackpad_swipe_threshold = $non_int\n"))
+            .is_err()
+    }
+}
+
+test "trackpad_swipe_suppress_scroll defaults true and parses explicit bool" {
+    assert Config.default().trackpad_swipe_suppress_scroll()
+    assert Config.parse("version = 1")?.trackpad_swipe_suppress_scroll()
+    assert Config.parse("version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = true\n")?
+        .trackpad_swipe_suppress_scroll()
+    assert !Config.parse("version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = false\n")?
+        .trackpad_swipe_suppress_scroll()
+    assert (try Config.parse(
+        "version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = \"no\"\n",
+    )).is_err()
+}
+
+// --- src/config/labs.rs tests ---
+
+test "from_fn sets every lab feature independently" {
+    assert (spaceman.LabsConfig.from_fn { _ => false }) == spaceman.LabsConfig {}
+    for target in spaceman.LAB_FEATURES {
+        let labs = spaceman.LabsConfig.from_fn { feature => feature == target }
+        for feature in spaceman.LAB_FEATURES {
+            assert labs.is_enabled(feature) == (feature == target)
+        }
+    }
+}
+
+test "window_overlay round trips through toml" {
+    let labs = LabsDocument.parse("window_overlay = true")?.to_config()
+    assert labs.window_overlay
+    assert labs.is_enabled(.WindowOverlay)
+    assert (spaceman.LabsConfig.from_fn { _ => false }) == spaceman.LabsConfig {}
+    let written = LabsDocument.from_config(labs).to_toml_str()
+    assert std.text.contains(written, "window_overlay = true")
+    assert LabsDocument.parse(written)?.to_config() == labs
+    assert spaceman.LabFeature.parse("window_overlay") == .Some(.WindowOverlay)
+}
+
+test "command_tab is off by default and round trips" {
+    assert !(spaceman.LabsConfig {}).command_tab
+    let labs = LabsDocument.parse("command_tab = true")?.to_config()
+    assert labs.is_enabled(.CommandTab)
+    let written = LabsDocument.from_config(labs).to_toml_str()
+    assert std.text.contains(written, "command_tab = true")
+    assert spaceman.LabFeature.parse("command_tab") == .Some(.CommandTab)
+}
+
+test "swipe_scrub is off by default and round trips" {
+    assert !(spaceman.LabsConfig {}).swipe_scrub
+    let labs = LabsDocument.parse("swipe_scrub = true")?.to_config()
+    assert labs.is_enabled(.SwipeScrub)
+    let written = LabsDocument.from_config(labs).to_toml_str()
+    assert std.text.contains(written, "swipe_scrub = true")
+    assert spaceman.LabFeature.parse("swipe_scrub") == .Some(.SwipeScrub)
+}
+
+test "retired labs deserialize to default and round trip cleanly" {
+    assert LabsDocument.parse("physical_displays = true\n")?.to_config() == spaceman.LabsConfig {}
+    let legacy = "\nportrait_edge_rows = true\nphysical_displays = true\nrecent_focus = true\nswipe_switch = true\nempty_workspace_focus = true\nfloat_follows_display = true\nworkspace_steps = true\nfour_finger_swipe = true\nsingle_window_height = true\nroute_all_windows = true\nmenu_bar_icon_style = true\nactivity = true\n"
+    let raw = LabsDocument.parse(legacy)?
+    assert spaceman.RETIRED_LAB_KEYS.len() == RETIRED_LAB_COUNT
+    assert raw.retired("four_finger_swipe") == .Some(true)
+    let labs = raw.to_config()
+    assert labs.activity
+    assert labs == spaceman.LabsConfig { activity: true }
+    let written = LabsDocument.from_config(labs).to_toml_str()
+    assert std.text.contains(written, "activity = true")
+    assert LabsDocument.parse(written)?.to_config() == labs
+    for retired in spaceman.RETIRED_LAB_KEYS {
+        assert !std.text.contains(written, retired)
+        assert spaceman.LabFeature.parse(retired) == .None
+    }
+    let active_only = raw.active()
+    assert active_only == .Some(LabsDocument { activity: .Some(true) })
+    assert LabsDocument.parse("physical_displays = true\n")?.active() == .None
+}
+
+// --- Additional pure contract checks ---
+
+test "parse_at, boolean settings, ignore rules, set_workspace_monitor, and LabsDocument edits" {
+    assert (try Config.parse_at("/tmp/config.toml", "version = 2")).err()
+        == .Some(Error { kind: .Invalid, message: "/tmp/config.toml: unsupported config version 2; expected 1" })
+
+    let config = Config.parse(
+        "version = 1\n[settings]\npause_on_builtin_display = true\nper_display_workspaces = true\nfloat_new_windows = true\n[[rules]]\nbundle_id = 'com.granola.app'\naction = 'ignore'\n",
+    )?
+    assert config.pause_on_builtin_display()
+    assert config.per_display_workspaces()
+    assert config.float_new_windows()
+    assert config.has_ignore_rules()
+    assert !Config.default().has_ignore_rules()
+
+    let one = spaceman.WorkspaceId.one()
+    let d = spaceman.WorkspaceId.named('D')?
+    config.set_workspace_monitor(one, .Secondary)
+    assert config.workspace_monitor(one) == .Secondary
+    assert config.workspace_monitors().len() == 1
+    config.set_workspace_monitor(one, .Main)
+    assert config.workspace_monitors().is_empty()
+    config.set_workspace_monitor(d, .Main)
+    assert config.named_workspaces() == [d]
+
+    let document = LabsDocument.default()
+    assert document.is_empty()
+    document.set(.FocusBorder, .Some(true))
+    assert !document.is_empty()
+    assert document.is_set(.FocusBorder)
+    assert document.is_enabled(.FocusBorder)
+    assert document.get(.FocusBorder) == .Some(true)
+    document.set(.FocusBorder, .Some(false))
+    assert document.is_set(.FocusBorder)
+    assert !document.is_enabled(.FocusBorder)
+    document.set(.FocusBorder, .None)
+    assert document.is_empty()
+}
+
+test "title_contains uses full Unicode lowercasing for final sigma and dotted I" {
+    let source = "version = 1\n\n[[rules]]\ntitle_contains = \"ΟΔΟΣ\"\naction = \"float\"\n\n[[rules]]\ntitle_contains = \"İ\"\naction = \"pin\"\n"
+    let config = Config.parse(source)?
+    assert config.patch("com.example.App", sample_config_window(.Some("ΟΔΟΣ")))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+    assert config.patch("com.example.App", sample_config_window(.Some("ΟΔΟΣΤ")))
+        == spaceman.DispositionPatch.none()
+    assert config.patch("com.example.App", sample_config_window(.Some("i\u{0307}")))
+        == spaceman.DispositionPatch.from_disposition(.Pinned)
+}
+
+test "WorkspaceLaunch normalizes single-element TOML arrays and rejects empty arrays" {
+    let from_str = WorkspaceLaunch.from_toml(.Str("a"))?
+    let from_array = WorkspaceLaunch.from_toml(.Array([.Str("a")]))?
+    assert from_str == from_array
+    assert match from_array.to_toml_value() {
+        .Str(value) => value == "a"
+        _ => false
+    }
+    assert from_array.to_toml_str() == "\"a\""
+    assert from_array.to_json_str() == "\"a\""
+
+    let two = spaceman.WorkspaceId.two()
+    let expected_empty = Error { kind: .Invalid, message: "workspace 2 launch cannot be empty" }
+    let empty_from_toml = WorkspaceLaunch.from_toml(.Array([]))?
+    assert (try empty_from_toml.validate(two)).err() == .Some(expected_empty)
+    assert (try WorkspaceLaunch.new(two, [])).err() == .Some(Error {
+        kind: .Invalid
+        message: "workspace 2 launch cannot be empty"
+    })
+}
+
+test "parse_toml populates Error.Kind.Parse with line and column" {
+    let result = try Config.parse("version = 1\n[settings\n")
+    assert result.is_err()
+    if result.err() is .Some(error) {
+        assert error.kind == .Parse
+        assert error.line == .Some(2)
+        assert error.column.is_some()
+    }
+}

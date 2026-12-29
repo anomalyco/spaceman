@@ -1,0 +1,386 @@
+/// Incremental 24-hour journal tailing and row formatting for Settings > Activity (matches oracle
+/// `agent/src/activity.rs`).
+namespace spaceman_agent
+
+/// Incremental tail cache over `(journal_rotated, journal)` pruned to the last 24 hours.
+priv struct SettingsActivityCache {
+    priv loaded: bool
+    priv live_stamp: Option<SettingsFileStamp>
+    priv rotated_stamp: Option<SettingsFileStamp>
+    priv live_offset: u64
+    priv lines: Vec<spaceman.JournalLine>
+    priv skipped: u64
+    priv read_error: Option<str>
+    priv cached_activity: Option<spaceman.macos.SettingsWindow.Activity>
+}
+
+priv fn settings_activity_cache_new() -> SettingsActivityCache {
+    SettingsActivityCache {
+        loaded: false
+        live_stamp: .None
+        rotated_stamp: .None
+        live_offset: 0u64
+        lines: []
+        skipped: 0u64
+        read_error: .None
+        cached_activity: .None
+    }
+}
+
+priv fn settings_plural_suffix(count: u64) -> str {
+    if count == 1u64 { "" } else { "s" }
+}
+
+priv fn settings_human_restore_reason(reason: str) -> str {
+    if reason == "pause" {
+        "Paused automatic tiling"
+    } else if reason == "restore all" {
+        "Paused or quitting Spaceman"
+    } else if reason == "startup without saved workspaces" {
+        "Startup recovery without saved workspaces"
+    } else {
+        reason.clone()
+    }
+}
+
+priv fn settings_capitalized_ascii(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let first = text.byte(0u64)
+    if first >= 128u8 {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(text.len())
+    out.push(std.text.from_scalar(std.text.ascii_upper(first).to_u32()))
+    if text.len() > 1u64 {
+        out.push(text[1u64..text.len()])
+    }
+    out
+}
+
+priv fn settings_activity_row(
+    line: spaceman.JournalLine,
+    now_ms: u64,
+) -> Option<spaceman.macos.SettingsWindow.ActivityEntry> {
+    let age = spaceman.human_age(now_ms, line.t)
+    match line.event {
+        .Start { version, restored_state, slots, parked, remembered_apps, .. } => {
+            let state_text = if restored_state {
+                "Resumed saved workspaces"
+            } else {
+                "Fresh workspace state"
+            }
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Neutral
+                title: "Agent started (v$version)"
+                detail: "$state_text · $slots slots, $parked parked, $remembered_apps apps in memory"
+                age
+            })
+        }
+        .Stop => .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+            tone: .Ok
+            title: "Agent stopped cleanly"
+            detail: "Saved workspace state before exit."
+            age
+        })
+        .Restore { reason, requested, failed } => {
+            if failed == 0u64 {
+                let suffix = settings_plural_suffix(requested)
+                .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                    tone: .Ok
+                    title: "Restored $requested parked window$suffix"
+                    detail: settings_human_restore_reason(reason)
+                    age
+                })
+            } else {
+                let suffix = settings_plural_suffix(failed)
+                .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                    tone: .Warning
+                    title: "Window restore had $failed failure$suffix"
+                    detail: settings_human_restore_reason(reason)
+                    age
+                })
+            }
+        }
+        .Recall { bundle_id, workspace, floating, .. } => {
+            let mode = if floating { "floating" } else { "tiled" }
+            let app = spaceman.short_bundle_name(bundle_id)
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Neutral
+                title: "Recalled $app to Workspace ${workspace.to_str()}"
+                detail: "Matched remembered $mode placement ($bundle_id)"
+                age
+            })
+        }
+        .WrongPlacement { bundle_id, source, placed, moved_to, .. } => {
+            let app = spaceman.short_bundle_name(bundle_id)
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Warning
+                title: "Hand-moved $app from ${placed.to_str()} to ${moved_to.to_str()}"
+                detail: "Originally ${source.label()}"
+                age
+            })
+        }
+        .Anomaly { state: .Begin, anomaly, .. } => {
+            let workspace_suffix = match anomaly.workspace {
+                .Some(workspace) => " on Workspace ${workspace.to_str()}"
+                .None => ""
+            }
+            let app = spaceman.short_bundle_name(anomaly.bundle_id)
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Warning
+                title: "${anomaly.kind.display_label()}: $app$workspace_suffix"
+                detail: settings_capitalized_ascii(anomaly.kind.meaning())
+                age
+            })
+        }
+        .Anomaly { state: .End, anomaly, duration_ms } => {
+            let label = std.text.ascii_lower_str(anomaly.kind.display_label())
+            let app = spaceman.short_bundle_name(anomaly.bundle_id)
+            let milliseconds = duration_ms ?? 0u64
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Ok
+                title: "Resolved $label: $app"
+                detail: "Settled after ${spaceman.human_duration(milliseconds)}"
+                age
+            })
+        }
+        .MarkedWrong => .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+            tone: .Neutral
+            title: "Snapshot saved"
+            detail: "Recorded the full arrangement for spaceman doctor."
+            age
+        })
+        .SecureInput { state: .Blocked, app, .. } => {
+            let detail = match app {
+                .Some(holder) => "Held by $holder. ⌃⌥ and ⌘⌥ shortcuts keep working."
+                .None => "⌃⌥ and ⌘⌥ shortcuts keep working."
+            }
+            .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+                tone: .Warning
+                title: "Secure Input paused ⌥ shortcuts"
+                detail
+                age
+            })
+        }
+        .EventTapDisabled { reason: .Timeout } => .Some(spaceman.macos.SettingsWindow.ActivityEntry {
+            tone: .Warning
+            title: "macOS turned off the key check"
+            detail: "Spaceman was slow to answer and turned it back on."
+            age
+        })
+        .Diff
+        | .Snapshot
+        | .RecallExpired
+        | .Remembered
+        | .SecureInput
+        | .EventTapDisabled => .None
+    }
+}
+
+priv fn settings_build_activity(
+    lines: [spaceman.JournalLine],
+    now_ms: u64,
+) -> spaceman.macos.SettingsWindow.Activity {
+    let since_ms = std.u64.saturating_sub(now_ms, SETTINGS_ACTIVITY_WINDOW_MS)
+    let summary = spaceman.Doctor.Summary.new(lines, since_ms, now_ms)
+    let recent: Vec<spaceman.macos.SettingsWindow.ActivityEntry> = []
+    let index = summary.lines.len()
+    while index > 0u64 && recent.len() < SETTINGS_ACTIVITY_MAX_ROWS {
+        index = index - 1u64
+        if settings_activity_row(summary.lines[index], now_ms) is .Some(entry) {
+            recent.push(move entry)
+        }
+    }
+    let (top_anomaly_label, top_anomaly_count): (Option<str>, u64) = match summary.top_anomaly() {
+        .Some((kind, count)) => (.Some(kind.display_label()), count)
+        .None => (.None, 0u64)
+    }
+    let last_snapshot_age: Option<str> = if summary.marked.is_empty() {
+        .None
+    } else {
+        let last_t = summary.marked[summary.marked.len() - 1u64]
+        .Some(spaceman.human_age(now_ms, last_t))
+    }
+    spaceman.macos.SettingsWindow.Activity {
+        read_error: .None
+        total_events: summary.lines.len()
+        starts: summary.starts.len()
+        restores: summary.restores.len()
+        restore_failures: summary.restore_failures
+        recalled: summary.recalled()
+        wrong_placements: summary.wrong_placements()
+        anomaly_count: summary.anomaly_count()
+        open_anomalies: summary.open_anomalies()
+        top_anomaly_label
+        top_anomaly_count
+        last_snapshot_age
+        preview_rss_bytes: .None
+        preview_fd_count: .None
+        recent
+    }
+}
+
+priv fn settings_activity_read_full(
+    rotated_path: str,
+    live_path: str,
+) -> (Vec<spaceman.JournalLine>, u64, u64) needs { std.sys.Fs } fails { spaceman.store.Error } {
+    let rotated_paths: [str; 1] = [rotated_path.clone()]
+    let rotated = spaceman.store.read_journal(rotated_paths)?
+    let live = spaceman.store.read_journal_from(live_path, 0u64)?
+    let skipped = std.u64.saturating_add(rotated.skipped, live.skipped)
+    let live_offset = live.offset
+    let lines = move rotated.lines
+    lines.append_move(move live.lines)
+    (move lines, skipped, live_offset)
+}
+
+priv fn settings_activity_same_file(
+    previous: Option<SettingsFileStamp>,
+    current: Option<SettingsFileStamp>,
+) -> bool {
+    match (previous, current) {
+        (.Some(previous_stamp), .Some(current_stamp)) =>
+            previous_stamp.file_id.is_some() && previous_stamp.file_id == current_stamp.file_id
+        _ => false
+    }
+}
+
+/// Reads or incrementally tails `live_path` (reloading `[rotated_path, live_path]` on first load,
+/// `.Force`, rotation, truncation, inode replacement, or a prior read failure), pruning cached
+/// lines older than 24 hours.
+priv fn settings_activity_poll_paths(
+    mut cache: SettingsActivityCache,
+    live_path: str,
+    rotated_path: str,
+    now_ms: u64,
+    mode: ActivityReload,
+) -> spaceman.macos.SettingsWindow.Activity needs { std.sys.Fs } {
+    let cutoff = std.u64.saturating_sub(now_ms, SETTINGS_ACTIVITY_WINDOW_MS)
+    let live_stamp = settings_file_stamp(live_path)
+    let rotated_stamp = settings_file_stamp(rotated_path)
+    let force = mode is .Force
+
+    if !force
+        && cache.loaded
+        && cache.live_stamp == live_stamp
+        && cache.rotated_stamp == rotated_stamp
+    {
+        cache.lines.retain { line => line.t >= cutoff }
+    } else {
+        let live_size = match live_stamp {
+            .Some(stamp) => stamp.size
+            .None => 0u64
+        }
+        let can_tail = !force
+            && cache.loaded
+            && cache.read_error.is_none()
+            && cache.rotated_stamp == rotated_stamp
+            && settings_activity_same_file(cache.live_stamp, live_stamp)
+            && live_size >= cache.live_offset
+        if can_tail {
+            if live_size > cache.live_offset {
+                match try spaceman.store.read_journal_from(live_path, cache.live_offset) {
+                    .Ok(tail) => {
+                        cache.live_offset = tail.offset
+                        cache.skipped = std.u64.saturating_add(cache.skipped, tail.skipped)
+                        cache.lines.append_move(move tail.lines)
+                        cache.lines.retain { line => line.t >= cutoff }
+                        cache.live_stamp = live_stamp
+                    }
+                    .Err(failure) => {
+                        cache.read_error = .Some(failure.to_str())
+                        cache.live_stamp = .None
+                        cache.live_offset = 0u64
+                    }
+                }
+            } else {
+                cache.lines.retain { line => line.t >= cutoff }
+                cache.live_stamp = live_stamp
+            }
+        } else {
+            cache.loaded = true
+            cache.live_stamp = live_stamp
+            cache.rotated_stamp = rotated_stamp
+            match try settings_activity_read_full(rotated_path, live_path) {
+                .Ok((lines, skipped, live_offset)) => {
+                    let kept = move lines
+                    kept.retain { line => line.t >= cutoff }
+                    cache.read_error = .None
+                    cache.lines = move kept
+                    cache.skipped = skipped
+                    cache.live_offset = live_offset
+                }
+                .Err(failure) => {
+                    cache.read_error = .Some(failure.to_str())
+                    cache.lines.clear()
+                    cache.skipped = 0u64
+                    cache.live_offset = 0u64
+                }
+            }
+        }
+    }
+
+    let activity = match cache.read_error {
+        .Some(message) => spaceman.macos.SettingsWindow.Activity {
+            read_error: .Some(message.clone())
+        }
+        .None => settings_build_activity(cache.lines.view_of(), now_ms)
+    }
+    cache.cached_activity = .Some(activity.clone())
+    activity
+}
+
+priv fn refresh_settings_activity(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    now: std.time.Instant,
+    mode: ActivityReload,
+) -> Option<spaceman.macos.SettingsWindow.Activity> needs { std.sys.Fs, std.sys.Clock } {
+    let force = mode is .Force
+    let (taken_cache, early_activity) = state.with_mutex { mut s =>
+        let elapsed_due = spaceman.duration_ge(
+            spaceman.elapsed_since(s.settings.last_activity_refresh, now),
+            spaceman.duration_from_ms(SETTINGS_ACTIVITY_REFRESH_MS),
+        )
+        if !force
+            && !s.settings.activity_dirty
+            && !elapsed_due
+            && s.settings.activity_cache.cached_activity.is_some()
+        {
+            let none_cache: Option<SettingsActivityCache> = .None
+            (none_cache, s.settings.activity_cache.cached_activity.clone())
+        } else {
+            let cache = std.mem.replace(
+                mut s.settings.activity_cache,
+                settings_activity_cache_new(),
+            )
+            let some_cache: Option<SettingsActivityCache> = .Some(move cache)
+            let none_activity: Option<spaceman.macos.SettingsWindow.Activity> = .None
+            (some_cache, none_activity)
+        }
+    }
+    let .Some(cache) = move taken_cache else {
+        return early_activity
+    }
+    let now_ms = spaceman.store.unix_millis()
+    let activity = settings_activity_poll_paths(
+        mut cache,
+        paths.journal,
+        paths.journal_rotated,
+        now_ms,
+        mode,
+    )
+    let cache_slot: Option<SettingsActivityCache> = .Some(move cache)
+    state.with_mutex { mut s =>
+        if s.settings.open {
+            if cache_slot.take() is .Some(updated) {
+                s.settings.activity_cache = move updated
+            }
+            s.settings.activity_dirty = false
+            s.settings.last_activity_refresh = now
+        }
+    }
+    .Some(activity)
+}

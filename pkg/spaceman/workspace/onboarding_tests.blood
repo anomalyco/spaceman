@@ -1,0 +1,622 @@
+namespace spaceman
+
+priv const ONBOARDING_TEST_LAPTOP: i32 = 1512
+priv const ONBOARDING_TEST_WIDE: i32 = 2560
+priv const ONBOARDING_TEST_TITLE: str = "Quarterly numbers, do not share"
+
+@derive(Eq, Show)
+priv struct OnboardingTileRow {
+    priv number: u8
+    priv tiles: Vec<str>
+}
+
+priv fn sample_onboarding_row(number: u8, move tiles: Vec<str>) -> OnboardingTileRow {
+    OnboardingTileRow { number, tiles: move tiles }
+}
+
+priv fn sample_onboarding_ws(number: u8) -> WorkspaceId fails { WorkspaceId.Error } {
+    WorkspaceId.new(number)?
+}
+
+priv fn sample_onboarding_lane(
+    width: i32,
+    first: u8,
+    last: u8,
+) -> OnboardingPlan.Lane fails { WorkspaceId.Error } {
+    let workspaces: Vec<WorkspaceId> = []
+    for number in first.to_u64()..(last.to_u64() + 1) {
+        workspaces.push(WorkspaceId.new(number.to_u8())?)
+    }
+    OnboardingPlan.Lane { width, workspaces: move workspaces }
+}
+
+priv fn sample_onboarding_window() -> OnboardingPlan.Window {
+    OnboardingPlan.Window {
+        resizable: true
+        width: 1200
+        height: 800
+    }
+}
+
+priv fn sample_onboarding_fixed(width: i32, height: i32) -> OnboardingPlan.Window {
+    OnboardingPlan.Window {
+        resizable: false
+        width
+        height
+    }
+}
+
+priv fn sample_onboarding_app(bundle_id: str, count: u64) -> OnboardingPlan.App {
+    OnboardingPlan.App {
+        bundle_id: bundle_id.clone()
+        category: .None
+        windows: Vec.filled<OnboardingPlan.Window>(count, sample_onboarding_window())
+    }
+}
+
+priv fn sample_onboarding_single(
+    width: i32,
+    move apps: Vec<OnboardingPlan.App>,
+) -> OnboardingPlan.Inventory fails { WorkspaceId.Error } {
+    OnboardingPlan.Inventory {
+        apps: move apps
+        main: sample_onboarding_lane(width, 1, 10)?
+        secondary: .None
+    }
+}
+
+priv fn sample_onboarding_dual(
+    move apps: Vec<OnboardingPlan.App>,
+) -> OnboardingPlan.Inventory fails { WorkspaceId.Error } {
+    OnboardingPlan.Inventory {
+        apps: move apps
+        main: sample_onboarding_lane(ONBOARDING_TEST_LAPTOP, 1, 5)?
+        secondary: .Some(sample_onboarding_lane(ONBOARDING_TEST_WIDE, 6, 10)?)
+    }
+}
+
+/// Each shown workspace's tiles, by number.
+priv fn sample_onboarding_tiles(plan: OnboardingPlan) -> Vec<OnboardingTileRow> {
+    let rows = Vec.with_capacity<OnboardingTileRow>(plan.workspaces.len())
+    for entry in plan.workspaces {
+        let number = entry.workspace.number() ?? 0u8
+        assert number != 0
+        rows.push(OnboardingTileRow {
+            number
+            tiles: entry.tiles.clone()
+        })
+    }
+    rows
+}
+
+priv fn sample_onboarding_category_role(kind: str) -> OnboardingPlan.Role {
+    let full = "public.app-category.$kind"
+    OnboardingPlan.role("org.example.unknown", .Some(move full))
+}
+
+priv fn sample_onboarding_observed(pid: i32, bundle_id: str, count: u32) -> AppObservation {
+    let app_id = AppInstanceId.new(pid, 1)
+    let windows = Vec.with_capacity<ObservedWindow>(count.to_u64())
+    for index in 0..count.to_u64() {
+        windows.push(ObservedWindow {
+            id: PhysicalWindowId.new(app_id, (index + 1).to_u32())
+            frame: Rect.new(10, 20, 1100, 700)
+            resizable: true
+            title: .Some(ONBOARDING_TEST_TITLE.clone())
+            document: .None
+        })
+    }
+    .Complete {
+        app: ObservedApplication {
+            id: app_id
+            bundle_id: bundle_id.clone()
+        }
+        focused: .None
+        windows: move windows
+    }
+}
+
+priv fn sample_onboarding_frame_eq(actual: [f32; 4], expected: [f32; 4]) -> bool {
+    actual[0] == expected[0]
+        && actual[1] == expected[1]
+        && actual[2] == expected[2]
+        && actual[3] == expected[3]
+}
+
+test "onboarding: well-known apps have roles whatever their case" {
+    assert OnboardingPlan.role("com.apple.Safari", .None) == .Web
+    assert OnboardingPlan.role("COM.GOOGLE.CHROME", .None) == .Web
+    assert OnboardingPlan.role("com.mitchellh.ghostty", .None) == .Code
+    assert OnboardingPlan.role("com.jetbrains.intellij", .None) == .Code
+    assert OnboardingPlan.role("com.tinyspeck.slackmacgap", .None) == .Chat
+    assert OnboardingPlan.role("com.apple.mail", .None) == .Chat
+    assert OnboardingPlan.role("com.figma.Desktop", .None) == .Docs
+    assert OnboardingPlan.role("com.spotify.client", .None) == .Media
+    assert OnboardingPlan.role("org.example.unknown", .None) == .Other
+    // A prefix is a prefix, not a substring.
+    assert OnboardingPlan.role("org.com.jetbrains.fake", .None) == .Other
+}
+
+test "onboarding: an unknown app falls back to its launch services category" {
+    assert sample_onboarding_category_role("developer-tools") == .Code
+    assert sample_onboarding_category_role("social-networking") == .Chat
+    assert sample_onboarding_category_role("business") == .Chat
+    assert sample_onboarding_category_role("productivity") == .Docs
+    assert sample_onboarding_category_role("graphics-design") == .Docs
+    assert sample_onboarding_category_role("music") == .Media
+    assert sample_onboarding_category_role("video") == .Media
+    assert sample_onboarding_category_role("action-games") == .Media
+    assert sample_onboarding_category_role("utilities") == .Other
+    assert OnboardingPlan.role("org.example.unknown", .Some("nonsense")) == .Other
+    // The table wins over a category that disagrees with it.
+    assert OnboardingPlan.role("com.apple.Safari", .Some("public.app-category.productivity")) == .Web
+
+    // The category decides the workspace: an unknown developer tool joins the terminal.
+    let tool = sample_onboarding_app("org.example.profiler", 1)
+    tool.category = .Some("public.app-category.developer-tools")
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_WIDE,
+        [sample_onboarding_app("com.apple.Terminal", 1), move tool],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let rows = sample_onboarding_tiles(plan)
+    assert rows[1] == sample_onboarding_row(2, ["com.apple.Terminal", "org.example.profiler"])
+}
+
+test "onboarding: one display gives each role its own workspace" {
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.spotify.client", 1),
+            sample_onboarding_app("com.apple.Notes", 1),
+            sample_onboarding_app("com.tinyspeck.slackmacgap", 1),
+            sample_onboarding_app("com.apple.Terminal", 1),
+            sample_onboarding_app("com.apple.Safari", 1),
+            sample_onboarding_app("org.example.unknown", 1),
+        ],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let expected: Vec<OnboardingTileRow> = [
+        sample_onboarding_row(1, ["com.apple.Safari"]),
+        sample_onboarding_row(2, ["com.apple.Terminal"]),
+        sample_onboarding_row(3, ["com.tinyspeck.slackmacgap"]),
+        // An app nobody knows shares the Docs workspace.
+        sample_onboarding_row(4, ["com.apple.Notes", "org.example.unknown"]),
+        sample_onboarding_row(5, ["com.spotify.client"]),
+    ]
+    assert sample_onboarding_tiles(plan) == expected
+    assert plan.floating.is_empty()
+    assert plan.workspaces.all { entry => entry.screen == .Main }
+}
+
+test "onboarding: four browser windows on a laptop spread over two workspaces" {
+    // A first-run report: four Chrome windows must not all be crammed onto workspace 1.
+    let alone_inv = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [sample_onboarding_app("com.google.Chrome", 4)],
+    )?
+    let alone = OnboardingPlan.from_inventory(alone_inv)
+    let expected_alone: Vec<OnboardingTileRow> = [
+        sample_onboarding_row(1, ["com.google.Chrome", "com.google.Chrome"]),
+        sample_onboarding_row(2, ["com.google.Chrome", "com.google.Chrome"]),
+        sample_onboarding_row(3, []),
+        sample_onboarding_row(4, []),
+    ]
+    assert sample_onboarding_tiles(alone) == expected_alone
+
+    // With other roles at home, the rest takes the first workspace still empty.
+    let busy_inv = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.google.Chrome", 4),
+            sample_onboarding_app("com.apple.Terminal", 1),
+            sample_onboarding_app("com.tinyspeck.slackmacgap", 1),
+        ],
+    )?
+    let busy = OnboardingPlan.from_inventory(busy_inv)
+    let expected_busy: Vec<OnboardingTileRow> = [
+        sample_onboarding_row(1, ["com.google.Chrome", "com.google.Chrome"]),
+        sample_onboarding_row(2, ["com.apple.Terminal"]),
+        sample_onboarding_row(3, ["com.tinyspeck.slackmacgap"]),
+        sample_onboarding_row(4, ["com.google.Chrome", "com.google.Chrome"]),
+    ]
+    assert sample_onboarding_tiles(busy) == expected_busy
+    for entry in busy.workspaces {
+        assert entry.tiles.len() <= 2
+    }
+}
+
+test "onboarding: a wide display takes three tiles and splits four evenly" {
+    let three_inv = sample_onboarding_single(
+        ONBOARDING_TEST_WIDE,
+        [sample_onboarding_app("com.google.Chrome", 3)],
+    )?
+    let three = OnboardingPlan.from_inventory(three_inv)
+    let three_rows = sample_onboarding_tiles(three)
+    assert three_rows[0] == sample_onboarding_row(1, ["com.google.Chrome", "com.google.Chrome", "com.google.Chrome"])
+
+    let four_inv = sample_onboarding_single(
+        ONBOARDING_TEST_WIDE,
+        [sample_onboarding_app("com.google.Chrome", 4)],
+    )?
+    let four = OnboardingPlan.from_inventory(four_inv)
+    let four_rows = sample_onboarding_tiles(four)
+    assert four_rows[0] == sample_onboarding_row(1, ["com.google.Chrome", "com.google.Chrome"])
+    assert four_rows[1] == sample_onboarding_row(2, ["com.google.Chrome", "com.google.Chrome"])
+
+    assert sample_onboarding_lane(1728, 1, 5)?.capacity() == 2
+    assert sample_onboarding_lane(1729, 1, 5)?.capacity() == 3
+    let seven_two: Vec<u64> = [2, 2, 2, 1]
+    let five_three: Vec<u64> = [3, 2]
+    let empty: Vec<u64> = []
+    assert onboarding_chunk_sizes(7, 2) == seven_two
+    assert onboarding_chunk_sizes(5, 3) == five_three
+    assert onboarding_chunk_sizes(0, 3) == empty
+}
+
+test "onboarding: utilities and fixed-size windows float beside the tiles" {
+    // A first-run report: tiled apps and floating utilities open together.
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.google.Chrome", 1),
+            OnboardingPlan.App {
+                bundle_id: "com.apple.calculator"
+                category: .None
+                windows: [sample_onboarding_fixed(230, 408)]
+            },
+            // Resizable, and still a utility.
+            sample_onboarding_app("com.1password.1password", 1),
+            sample_onboarding_app("com.apple.Stickies", 3),
+            sample_onboarding_app("anomaly.hex", 1),
+            // One real window and one fixed-size panel: only the window is a tile.
+            OnboardingPlan.App {
+                bundle_id: "com.apple.Terminal"
+                category: .None
+                windows: [sample_onboarding_window(), sample_onboarding_fixed(600, 400)]
+            },
+            // An unknown app whose only window can't be resized.
+            OnboardingPlan.App {
+                bundle_id: "org.example.panel"
+                category: .None
+                windows: [sample_onboarding_fixed(900, 700)]
+            },
+        ],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let expected_floating: Vec<str> = [
+        "com.apple.calculator",
+        "com.1password.1password",
+        "com.apple.Stickies",
+        "anomaly.hex",
+        "org.example.panel",
+    ]
+    assert plan.floating == expected_floating
+    let rows = sample_onboarding_tiles(plan)
+    assert rows[0] == sample_onboarding_row(1, ["com.google.Chrome"])
+    assert rows[1] == sample_onboarding_row(2, ["com.apple.Terminal"])
+    assert plan.tile_count() == 2
+    // Only a floating app Spaceman would otherwise tile needs a rule: these utilities float by
+    // default, and the panel can't be resized.
+    assert plan.float_rules(inventory).is_empty()
+    assert plan.tile_rules(inventory).is_empty()
+}
+
+test "onboarding: a small window floats only for an app nobody knows" {
+    let small = OnboardingPlan.Window {
+        resizable: true
+        width: 320
+        height: 240
+    }
+    let unknown = OnboardingPlan.App {
+        bundle_id: "org.example.widget"
+        category: .Some("public.app-category.utilities")
+        windows: [small]
+    }
+    let terminal = OnboardingPlan.App {
+        bundle_id: "com.apple.Terminal"
+        category: .None
+        windows: [small]
+    }
+    assert unknown.floats()
+    assert !terminal.floats()
+    // One side small is a narrow window, not a utility.
+    let narrow = OnboardingPlan.App {
+        bundle_id: "org.example.sidebar"
+        category: .None
+        windows: [OnboardingPlan.Window {
+            resizable: true
+            width: 320
+            height: 900
+        }]
+    }
+    assert !narrow.floats()
+}
+
+test "onboarding: two displays keep web and code on main and the rest on secondary" {
+    let inventory = sample_onboarding_dual([
+        sample_onboarding_app("com.apple.Safari", 1),
+        sample_onboarding_app("com.apple.Terminal", 1),
+        sample_onboarding_app("com.tinyspeck.slackmacgap", 1),
+        sample_onboarding_app("com.apple.mail", 1),
+        sample_onboarding_app("com.apple.Notes", 1),
+        sample_onboarding_app("com.spotify.client", 1),
+    ])?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let expected: Vec<OnboardingTileRow> = [
+        sample_onboarding_row(1, ["com.apple.Safari"]),
+        sample_onboarding_row(2, ["com.apple.Terminal"]),
+        sample_onboarding_row(6, ["com.tinyspeck.slackmacgap", "com.apple.mail"]),
+        sample_onboarding_row(7, ["com.apple.Notes"]),
+        sample_onboarding_row(8, ["com.spotify.client"]),
+    ]
+    assert sample_onboarding_tiles(plan) == expected
+    let screens = [entry.screen for entry in plan.workspaces]
+    let expected_screens: Vec<OnboardingPlan.Screen> = [
+        .Main,
+        .Main,
+        .Secondary,
+        .Secondary,
+        .Secondary,
+    ]
+    assert screens == expected_screens
+
+    // With little open, each display still shows its first two workspaces.
+    let quiet_inv = sample_onboarding_dual([sample_onboarding_app("com.apple.Safari", 2)])?
+    let quiet = OnboardingPlan.from_inventory(quiet_inv)
+    let quiet_numbers = [row.number for row in sample_onboarding_tiles(quiet)]
+    let expected_numbers: Vec<u8> = [1, 2, 6, 7]
+    assert quiet_numbers == expected_numbers
+
+    // A browser's overflow stays on its own display while there is room.
+    let many_inv = sample_onboarding_dual([
+        sample_onboarding_app("com.google.Chrome", 4),
+        sample_onboarding_app("com.tinyspeck.slackmacgap", 1),
+    ])?
+    let many = OnboardingPlan.from_inventory(many_inv)
+    let many_rows = sample_onboarding_tiles(many)
+    assert many_rows[0] == sample_onboarding_row(1, ["com.google.Chrome", "com.google.Chrome"])
+    assert many_rows[1] == sample_onboarding_row(2, ["com.google.Chrome", "com.google.Chrome"])
+}
+
+test "onboarding: every tile is placed even when every workspace is taken" {
+    let inventory = OnboardingPlan.Inventory {
+        apps: [
+            sample_onboarding_app("com.google.Chrome", 9),
+            sample_onboarding_app("com.apple.Terminal", 2),
+            sample_onboarding_app("com.tinyspeck.slackmacgap", 1),
+        ]
+        main: sample_onboarding_lane(ONBOARDING_TEST_LAPTOP, 1, 3)?
+        secondary: .None
+    }
+    let plan = OnboardingPlan.from_inventory(inventory)
+    assert plan.tile_count() == 12
+    assert plan.workspaces.len() == 3
+}
+
+test "onboarding: a display without workspaces plans nothing to tile" {
+    let inventory = OnboardingPlan.Inventory {
+        apps: [
+            sample_onboarding_app("com.apple.Safari", 2),
+            sample_onboarding_app("com.apple.Stickies", 1),
+        ]
+        main: OnboardingPlan.Lane {}
+        secondary: .None
+    }
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let expected_floating: Vec<str> = ["com.apple.Stickies"]
+    assert plan.workspaces.is_empty()
+    assert plan.floating == expected_floating
+    assert plan.is_trivial()
+}
+
+test "onboarding: one window or none is nothing to arrange" {
+    let empty_inv = sample_onboarding_single(ONBOARDING_TEST_LAPTOP, [])?
+    assert OnboardingPlan.from_inventory(empty_inv).is_trivial()
+    let one_inv = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [sample_onboarding_app("com.apple.Safari", 1)],
+    )?
+    assert OnboardingPlan.from_inventory(one_inv).is_trivial()
+    // Floating utilities alone don't make an arrangement.
+    let with_float_inv = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.apple.Safari", 1),
+            sample_onboarding_app("com.apple.Stickies", 4),
+        ],
+    )?
+    assert OnboardingPlan.from_inventory(with_float_inv).is_trivial()
+    let two_inv = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [sample_onboarding_app("com.apple.Safari", 2)],
+    )?
+    assert !OnboardingPlan.from_inventory(two_inv).is_trivial()
+}
+
+test "onboarding: a tile moves to another workspace by drag or click" {
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.apple.Safari", 2),
+            sample_onboarding_app("com.apple.Terminal", 1),
+        ],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let ws1 = sample_onboarding_ws(1)?
+    let ws2 = sample_onboarding_ws(2)?
+    let ws3 = sample_onboarding_ws(3)?
+    let ws4 = sample_onboarding_ws(4)?
+    let ws9 = sample_onboarding_ws(9)?
+
+    assert plan.move_tile(ws1, 1, ws2)
+    let rows = sample_onboarding_tiles(plan)
+    assert rows[0] == sample_onboarding_row(1, ["com.apple.Safari"])
+    assert rows[1] == sample_onboarding_row(2, ["com.apple.Terminal", "com.apple.Safari"])
+    // Nothing moves onto the same workspace, from an empty place or to one not shown.
+    assert !plan.move_tile(ws1, 0, ws1)
+    assert !plan.move_tile(ws3, 0, ws1)
+    assert !plan.move_tile(ws1, 0, ws9)
+    assert plan.tile_count() == 3
+
+    // A click sends a tile to the next workspace shown, and wraps.
+    assert plan.next_workspace(ws1) == .Some(ws2)
+    assert plan.next_workspace(ws4) == .Some(ws1)
+    assert plan.next_workspace(ws9) == .None
+}
+
+test "onboarding: floating toggles both ways and tiling returns to the role's workspace" {
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.apple.Safari", 1),
+            sample_onboarding_app("com.apple.Notes", 2),
+            sample_onboarding_app("com.apple.Stickies", 2),
+        ],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let stickies_only: Vec<str> = ["com.apple.Stickies"]
+    let stickies_and_notes: Vec<str> = ["com.apple.Stickies", "com.apple.Notes"]
+    let notes_only: Vec<str> = ["com.apple.Notes"]
+    assert plan.floating == stickies_only
+
+    plan.set_floating("com.apple.Notes", .Floating, inventory)
+    assert plan.floating == stickies_and_notes
+    let after_float = sample_onboarding_tiles(plan)
+    assert after_float[3] == sample_onboarding_row(4, [])
+    // Stickies floats by default; only Notes needs a rule.
+    assert plan.float_rules(inventory) == notes_only
+
+    plan.set_floating("com.apple.Notes", .Tiled, inventory)
+    assert plan.floating == stickies_only
+    let after_tile = sample_onboarding_tiles(plan)
+    assert after_tile[3] == sample_onboarding_row(4, ["com.apple.Notes", "com.apple.Notes"])
+
+    // A utility can be tiled if that is what someone wants: it joins the Docs workspace.
+    plan.set_floating("com.apple.Stickies", .Tiled, inventory)
+    assert plan.floating.is_empty()
+    assert plan.float_rules(inventory).is_empty()
+    // It floats by default, so tiling it takes a tile rule.
+    assert plan.tile_rules(inventory) == stickies_only
+    assert plan.workspaces[3].tiles.len() == 4
+
+    // Asking for what is already so, or for an app that isn't open, changes nothing.
+    let before = plan.clone()
+    plan.set_floating("com.apple.Safari", .Tiled, inventory)
+    plan.set_floating("org.example.closed", .Tiled, inventory)
+    assert plan == before
+}
+
+test "onboarding: the arrangement lists each app's windows in plan order and never a route rule" {
+    let inventory = sample_onboarding_single(
+        ONBOARDING_TEST_LAPTOP,
+        [
+            sample_onboarding_app("com.google.Chrome", 4),
+            sample_onboarding_app("com.apple.Terminal", 1),
+            sample_onboarding_app("com.apple.Stickies", 2),
+        ],
+    )?
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let arrangement = plan.arrangement()
+    let ws1 = sample_onboarding_ws(1)?
+    let ws2 = sample_onboarding_ws(2)?
+    let ws3 = sample_onboarding_ws(3)?
+    let expected: Vec<OnboardingPlan.ArrangedApp> = [
+        OnboardingPlan.ArrangedApp {
+            bundle_id: "com.google.Chrome"
+            slots: [.Tile(ws1), .Tile(ws1), .Tile(ws3), .Tile(ws3)]
+        },
+        OnboardingPlan.ArrangedApp {
+            bundle_id: "com.apple.Terminal"
+            slots: [.Tile(ws2)]
+        },
+        OnboardingPlan.ArrangedApp {
+            bundle_id: "com.apple.Stickies"
+            slots: [.Float]
+        },
+    ]
+    assert arrangement.apps == expected
+    // The plan moves open windows and asks for no rule here: Stickies floats by default, and a
+    // browser or a terminal is never pinned to a workspace.
+    assert plan.float_rules(inventory).is_empty()
+    assert plan.tile_rules(inventory).is_empty()
+}
+
+test "onboarding: nothing built from an observation carries a window title" {
+    let observation = NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            sample_onboarding_observed(10, "com.google.Chrome", 2),
+            // A second instance of the same app merges into the first.
+            sample_onboarding_observed(11, "com.google.Chrome", 1),
+            sample_onboarding_observed(12, "com.apple.Stickies", 1),
+            // An app with no windows isn't open as far as a plan goes.
+            sample_onboarding_observed(13, "com.apple.Notes", 0),
+            .Unavailable {
+                app: AppInstanceId.new(14, 1)
+                error: "busy"
+            },
+        ]
+    }
+    let inventory = OnboardingPlan.Inventory.from_observation(
+        observation,
+        sample_onboarding_lane(ONBOARDING_TEST_LAPTOP, 1, 10)?,
+        .None,
+    )
+    assert inventory.apps.len() == 2
+    assert inventory.apps[0].windows.len() == 3
+    assert inventory.apps[0].windows[0] == OnboardingPlan.Window {
+        resizable: true
+        width: 1100
+        height: 700
+    }
+
+    let plan = OnboardingPlan.from_inventory(inventory)
+    let arrangement = plan.arrangement()
+    let rendered: Vec<str> = [
+        std.text.show(inventory),
+        std.text.show(plan),
+        std.text.show(arrangement),
+        std.text.show(plan.float_rules(inventory)),
+        std.text.show(plan.tile_rules(inventory)),
+    ]
+    for text in rendered {
+        assert !text.contains(ONBOARDING_TEST_TITLE)
+        assert !text.contains("title")
+        assert !text.contains("Quarterly")
+    }
+}
+
+test "onboarding: dwindle halves the last tile's space across its longer side" {
+    assert OnboardingPlan.dwindle(0).is_empty()
+
+    let one = OnboardingPlan.dwindle(1)
+    assert one.len() == 1
+    assert sample_onboarding_frame_eq(one[0], [0.0, 0.0, 1.0, 1.0])
+
+    let two = OnboardingPlan.dwindle(2)
+    assert two.len() == 2
+    assert sample_onboarding_frame_eq(two[0], [0.0, 0.0, 0.5, 1.0])
+    assert sample_onboarding_frame_eq(two[1], [0.5, 0.0, 0.5, 1.0])
+
+    let three = OnboardingPlan.dwindle(3)
+    assert three.len() == 3
+    assert sample_onboarding_frame_eq(three[0], [0.0, 0.0, 0.5, 1.0])
+    assert sample_onboarding_frame_eq(three[1], [0.5, 0.0, 0.5, 0.5])
+    assert sample_onboarding_frame_eq(three[2], [0.5, 0.5, 0.5, 0.5])
+
+    let four = OnboardingPlan.dwindle(4)
+    assert sample_onboarding_frame_eq(four[2], [0.5, 0.5, 0.25, 0.5])
+    assert sample_onboarding_frame_eq(four[3], [0.75, 0.5, 0.25, 0.5])
+
+    // The tiles cover the workspace exactly.
+    let eps: f32 = 0.00001
+    for count in 1u64..7u64 {
+        let area: f32 = 0.0
+        for frame in OnboardingPlan.dwindle(count) {
+            area += frame[2] * frame[3]
+        }
+        assert std.f32.abs(area - 1.0) < eps
+    }
+}

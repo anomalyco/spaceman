@@ -1,0 +1,374 @@
+/// A pointer gesture in progress. Drag and resize previews are evaluated over the workspace's saved
+/// layout and written to the sibling tiles only; the engine's layout changes once, on mouse-up. A
+/// gesture that ends any other way (pause, a lost mouse-up sample, another command) puts the saved
+/// layout back.
+namespace spaceman.runtime
+
+@derive(Eq, Show)
+priv enum GestureOverlay.Kind {
+    /// A title-bar drag: the layout when it began, where the pointer has been, the drop target its
+    /// last preview showed, any destination workspace whose sibling tiles are previewed, and the
+    /// drop-slot outline.
+    Drag {
+        layout: spaceman.LayoutTree
+        pointer_bounds: Option<PointerBounds>
+        shown: Option<((i32, i32), DragDropTarget)>
+        target_snapshot: Option<(spaceman.WorkspaceId, spaceman.DeckMode, spaceman.LayoutTree)>
+        previewed_target: Option<spaceman.WorkspaceId>
+        drop_outline: Option<UiDragOutline>
+        started_in_fullscreen: bool
+    }
+    /// A border drag, previewed by resizing a copy of the engine.
+    Resize
+}
+
+@derive(Eq, Show)
+priv struct GestureOverlay {
+    priv window: spaceman.PhysicalWindowId
+    priv workspace: spaceman.WorkspaceId
+    priv kind: GestureOverlay.Kind
+}
+
+priv fn gesture_active_drag_outline(
+    gesture: GestureOverlay,
+    visible: [ResolvedWorkspace],
+    workspaces: spaceman.Workspaces,
+) -> Option<UiDragOutline> {
+    let .Drag {
+        layout,
+        target_snapshot,
+        drop_outline,
+        started_in_fullscreen,
+        ..
+    } = gesture.kind else {
+        return .None
+    }
+    let .Some(outline) = drop_outline else {
+        return .None
+    }
+    if workspaces.workspace_of(gesture.window) != .Some(gesture.workspace) {
+        return .None
+    }
+    let source_is_monocle = workspaces.deck(gesture.workspace).is_monocle()
+    if !source_is_monocle && started_in_fullscreen {
+        return .None
+    }
+    let source_index: Option<u64> = for index in 0..visible.len() {
+        if visible[index].workspace == gesture.workspace {
+            break .Some(index)
+        }
+    } else {
+        .None
+    }
+    let .Some(source_idx) = source_index else {
+        return .None
+    }
+    let outline_index: Option<u64> = for index in 0..visible.len() {
+        if visible[index].display_id == outline.display_id {
+            break .Some(index)
+        }
+    } else {
+        .None
+    }
+    let .Some(outline_idx) = outline_index else {
+        return .None
+    }
+    if outline.display_id == visible[source_idx].display_id {
+        if source_is_monocle || workspaces.engine(gesture.workspace).layout() != layout {
+            return .None
+        }
+    } else {
+        let .Some((target_ws, target_deck, target_layout)) = target_snapshot else {
+            return .None
+        }
+        if visible[outline_idx].workspace != target_ws
+            || workspaces.deck(target_ws) != target_deck
+            || workspaces.engine(target_ws).layout() != target_layout
+        {
+            return .None
+        }
+    }
+    .Some(outline.clone())
+}
+
+/// End a gesture that will get no mouse-up commit: write the workspace's saved layout back over its
+/// previewed siblings. With the button still held (pause mid-drag) the dragged window is left to
+/// the user.
+priv fn abandon_gesture(
+    mut runtime: WorkspaceRuntime,
+    outputs: Option<view DisplayOutputs>,
+) needs { Backend } {
+    let taken = runtime.gesture.take()
+    let .Some(overlay) = move taken else {
+        return
+    }
+    let .Some(known_outputs) = outputs else {
+        return
+    }
+    let GestureOverlay { window: overlay_window, workspace: overlay_workspace, kind } = move overlay
+    let mouse_down = Backend.mouse_down()
+    if is_workspace_visible(runtime, overlay_workspace, known_outputs) {
+        let output = output_for(runtime.workspaces, overlay_workspace, known_outputs)
+        if mouse_down {
+            let settings = layout_settings(runtime, output)
+            let placements = runtime.workspaces.engine(overlay_workspace).placements(settings)
+            runtime.workspaces.deck(overlay_workspace).place(mut placements, settings.single())
+            let cancel = runtime.cancel_policy
+            let _ = Backend.apply_managed_during_drag(
+                placements.view_of(),
+                settings,
+                overlay_window,
+                cancel,
+            )
+        } else {
+            Backend.log(
+                "gesture: abandoned $overlay_window on workspace ${overlay_workspace.to_str()}; restoring its layout",
+            )
+            forget_readback(mut runtime, overlay_workspace, overlay_window)
+            let _ = layout_workspace(mut runtime, overlay_workspace, output)
+        }
+    }
+    match move kind {
+        .Drag { previewed_target, .. } => {
+            if previewed_target is .Some(target) {
+                if target != overlay_workspace {
+                    let phase: GesturePhase = if mouse_down { .Preview } else { .Commit }
+                    let _ = restore_previewed_workspace(
+                        mut runtime,
+                        target,
+                        overlay_window,
+                        phase,
+                        known_outputs,
+                    )
+                }
+            }
+        }
+        .Resize => {}
+    }
+}
+
+/// Restore any sibling frames shifted by an in-progress drag or resize preview before an explicit
+/// `WorkerAction` runs with the mouse button still held, so workspace switches never snapshot
+/// temporary preview frames into `parked-windows.json` while keeping the gesture's release context
+/// (`window`, `workspace`, `layout`, `pointer_bounds`, `shown`, `started_in_fullscreen`) intact.
+priv fn suspend_gesture_preview(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let taken = runtime.gesture.take()
+    let .Some(overlay) = move taken else {
+        return
+    }
+    let GestureOverlay { window, workspace: source, kind } = move overlay
+    let prev_target: Option<spaceman.WorkspaceId> = .None
+    let updated_kind: GestureOverlay.Kind = match move kind {
+        .Drag {
+            layout,
+            pointer_bounds,
+            shown,
+            target_snapshot,
+            previewed_target,
+            started_in_fullscreen,
+            ..
+        } => {
+            prev_target = previewed_target
+            .Drag {
+                layout: move layout
+                pointer_bounds
+                shown
+                target_snapshot: move target_snapshot
+                previewed_target: .None
+                drop_outline: .None
+                started_in_fullscreen
+            }
+        }
+        .Resize => .Resize
+    }
+    runtime.gesture = .Some(GestureOverlay {
+        window
+        workspace: source
+        kind: move updated_kind
+    })
+    let _ = restore_previewed_workspace(mut runtime, source, window, .Preview, outputs)
+    if prev_target is .Some(prev) {
+        if prev != source {
+            let _ = restore_previewed_workspace(mut runtime, prev, window, .Preview, outputs)
+        }
+    }
+}
+
+/// Tear down a superseded `GestureOverlay`, restoring `other.workspace` whenever
+/// `.Some(other.workspace) != current_source` as well as any cross-display `previewed_target`.
+priv fn restore_superseded_overlay(
+    mut runtime: WorkspaceRuntime,
+    move other: GestureOverlay,
+    current_source: Option<spaceman.WorkspaceId>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> u64 needs { Backend } {
+    let GestureOverlay { window, workspace, kind } = move other
+    let failed: u64 = 0
+    if current_source != .Some(workspace) {
+        failed = failed + restore_previewed_workspace(mut runtime, workspace, window, phase, outputs)
+    }
+    match move kind {
+        .Drag { previewed_target, .. } => {
+            if previewed_target is .Some(prev) {
+                if prev != workspace {
+                    failed = failed
+                        + restore_previewed_workspace(mut runtime, prev, window, phase, outputs)
+                }
+            }
+        }
+        .Resize => {}
+    }
+    failed
+}
+
+priv fn take_and_restore_superseded_gesture(
+    mut runtime: WorkspaceRuntime,
+    current_source: Option<spaceman.WorkspaceId>,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> u64 needs { Backend } {
+    let taken = runtime.gesture.take()
+    let .Some(other) = move taken else {
+        return 0
+    }
+    restore_superseded_overlay(mut runtime, move other, current_source, phase, outputs)
+}
+
+/// Put `workspace`'s tiles back to its saved layout after a cross-display drag preview left
+/// `workspace`. While `phase` is `.Preview` or `Backend.mouse_down()` is true, writes through
+/// `apply_managed_during_drag` so macOS does not defer the write while the mouse button is still
+/// held.
+priv fn restore_previewed_workspace(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    dragged: spaceman.PhysicalWindowId,
+    phase: GesturePhase,
+    outputs: DisplayOutputs,
+) -> u64 needs { Backend } {
+    if !is_workspace_visible(runtime, workspace, outputs) {
+        return 0
+    }
+    let while_dragging = phase is .Preview || Backend.mouse_down()
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    if while_dragging {
+        let settings = layout_settings(runtime, output)
+        preview_saved_layout(mut runtime, workspace, settings, dragged)
+    } else {
+        layout_workspace(mut runtime, workspace, output).failed
+    }
+}
+
+/// The window's own frame is the user's now, not a refused write.
+priv fn forget_readback(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+) {
+    let index = workspace.index()
+    let _ = runtime.frame_state[index].constrained.remove(window)
+    let _ = runtime.frame_state[index].applied.remove(window)
+}
+
+/// Write `placements` to every tile but the one under the pointer, without recording them as
+/// targets: a preview must not read back as a bounce.
+priv fn apply_gesture_preview(
+    mut runtime: WorkspaceRuntime,
+    move placements: Vec<spaceman.Placement>,
+    workspace: spaceman.WorkspaceId,
+    settings: spaceman.Settings,
+    dragged: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend } {
+    runtime.workspaces.deck(workspace).place(mut placements, settings.single())
+    let cancel = runtime.cancel_policy
+    let results = Backend.apply_managed_during_drag(placements.view_of(), settings, dragged, cancel)
+    failed_results(results.view_of())
+}
+
+priv fn resize_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    phase: GesturePhase,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let .Some(workspace) = runtime.workspaces.workspace_of(window) else {
+        let failed = take_and_restore_superseded_gesture(mut runtime, .None, phase, outputs)
+        if phase is .Preview {
+            return runtime_status(runtime, failed, outputs)
+        }
+        return cycle_workspace(mut runtime, move outputs)?
+    }
+    if !is_workspace_visible(runtime, workspace, outputs)
+        || !runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+        || park_table_contains(runtime.parked, window)
+    {
+        let failed = take_and_restore_superseded_gesture(mut runtime, .None, phase, outputs)
+        return runtime_status(runtime, failed, outputs)
+    }
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    let settings = layout_settings(runtime, output)
+    if runtime.workspaces.deck(workspace).is_monocle() {
+        // Fullscreen Layout has no split to resize: the tile keeps its display-sized frame once the
+        // button is released.
+        let current_source: Option<spaceman.WorkspaceId> = match phase {
+            .Preview => .None
+            .Commit => .Some(workspace)
+        }
+        let prev_failed =
+            take_and_restore_superseded_gesture(mut runtime, current_source, phase, outputs)
+        if phase is .Preview {
+            return runtime_status(runtime, prev_failed, outputs)
+        }
+        forget_readback(mut runtime, workspace, window)
+        let _ = runtime.exact_spacing_workspaces.insert(workspace)
+        let layout = layout_workspace(mut runtime, workspace, output)
+        return runtime_status(runtime, prev_failed + layout.failed, outputs)
+    }
+    let had_resize_preview = match runtime.gesture {
+        .Some(gesture) => gesture.workspace == workspace && gesture.kind is .Resize
+        .None => false
+    }
+    let prev_failed =
+        take_and_restore_superseded_gesture(mut runtime, .Some(workspace), phase, outputs)
+    if phase is .Preview {
+        runtime.gesture = .Some(GestureOverlay {
+            window
+            workspace
+            kind: .Resize
+        })
+        // Every preview reads the frame against the saved layout, so siblings follow the edge
+        // without the split moving under it.
+        let engine = runtime.workspaces.engine(workspace).to_owned()
+        let _ = engine.resize_window(window, frame, settings, runtime.minimum_sizes)
+        let _ = engine.fit_minimums(settings, runtime.minimum_sizes)
+        let placements = engine.placements(settings)
+        let failed = apply_gesture_preview(mut runtime, move placements, workspace, settings, window)
+        return runtime_status(runtime, prev_failed + failed, outputs)
+    }
+    // Mouse-up: one edit against the saved layout, however the previews went (#387).
+    forget_readback(mut runtime, workspace, window)
+    // The user sized this window by hand, so it may sit a point or two off its tile; the next
+    // retile writes the workspace exactly (#506).
+    let _ = runtime.exact_spacing_workspaces.insert(workspace)
+    let minimums = runtime.minimum_sizes.clone()
+    let changed = runtime.workspaces.with_engine(workspace) { engine =>
+        engine.resize_window(window, frame, settings, minimums)
+    }
+    let failed: u64 = if changed || had_resize_preview {
+        if changed {
+            departed_spaces_forget_active_return(
+                mut runtime.space_transition.departed_layouts,
+                workspace,
+            )
+        }
+        layout_workspace_during_drag(mut runtime, workspace, output, .Some(window)).failed
+    } else {
+        0
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    runtime_status(runtime, prev_failed + failed, outputs)
+}

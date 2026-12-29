@@ -1,0 +1,3174 @@
+/// Ported from frozen oracle inline `#[test]` suites in `src/app/app_loop.rs` and
+/// `src/app/app_loop/{actions,automatic,builtin_display,controls,dispatch,exit,hover,input,
+/// live_shortcuts,probe,publish,restart,status_text,swipes}.rs`, plus end-to-end
+/// `AppLoop` <-> `WorkspaceRuntime` pump tests (privacy, `[labs] window_overlay`, and app-hide
+/// reflow / 50 ms activation refresh).
+///
+/// Deferred `command_tab.rs`, `scrub.rs`, and `swipes.rs`'s host-side `dispatch_swipe_event` test
+/// (which exercises `Action::SwipeScrub` and run-loop waking) are intentionally omitted.
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct AppLoopSuite {
+}
+
+priv fn AppLoopSuite.builtin_only() -> DisplayTopology {
+    DisplayTopology { builtin: 1, external: 0 }
+}
+
+priv fn AppLoopSuite.docked() -> DisplayTopology {
+    DisplayTopology { builtin: 1, external: 1 }
+}
+
+priv fn AppLoopSuite.clamshell() -> DisplayTopology {
+    DisplayTopology { builtin: 0, external: 1 }
+}
+
+priv fn AppLoopSuite.studio_single() -> DisplayTopology {
+    DisplayTopology { builtin: 0, external: 1 }
+}
+
+priv fn AppLoopSuite.studio_dual() -> DisplayTopology {
+    DisplayTopology { builtin: 0, external: 2 }
+}
+
+priv fn AppLoopSuite.idle_ready_gate() -> RefreshGate {
+    RefreshGate {
+        window_created: false
+        event_dirty: false
+        fallback_due: false
+        activation_ready: true
+    }
+}
+
+priv fn AppLoopSuite.start_instant() -> std.time.Instant {
+    std.time.Instant { ns: LOOP_HOST_CLOCK_START_NS }
+}
+
+priv fn AppLoopSuite.at_ms(start: std.time.Instant, millis: u64) -> std.time.Instant {
+    spaceman.instant_add(start, spaceman.duration_from_ms(millis))
+}
+
+priv fn AppLoopSuite.update_host(
+    body: (mut FakeLoopHostState) -> (),
+) needs { LoopHost.TestControl } {
+    let state = LoopHost.TestControl.snapshot_host()
+    body(mut state)
+    LoopHost.TestControl.replace_host(move state)
+}
+
+priv fn AppLoopSuite.take_ghost_updates() -> Vec<Vec<UiGhostDisplay>> needs { LoopHost.TestControl } {
+    let state = LoopHost.TestControl.snapshot_host()
+    let updates = std.mem.replace(mut state.ghost_updates, [])
+    LoopHost.TestControl.replace_host(move state)
+    updates
+}
+
+priv fn AppLoopSuite.set_asleep(flag: spaceman.ToggleState) needs { LoopHost.TestControl } {
+    AppLoopSuite.update_host { mut s => s.asleep = flag.is_on() }
+}
+
+priv fn AppLoopSuite.clear_status_launch() needs { LoopHost.TestControl } {
+    AppLoopSuite.update_host { mut s => s.status_launch = .None }
+}
+
+priv fn AppLoopSuite.status_launch() -> Option<LoginItemStatus> needs { LoopHost.TestControl } {
+    LoopHost.TestControl.snapshot_host().status_launch
+}
+
+/// Builds a paused, idle `AppLoop` matching oracle `app_loop::tests::test_agent`.
+priv fn AppLoopSuite.paused_agent() -> AppLoop needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let init = app_loop_test_init()
+    init.paused_after_skip = true
+    let agent = AppLoop.new(move init)
+    let _ = LoopHost.TestControl.take_worker_commands()
+    LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+    assert agent.tick() == .Continue
+    let _ = LoopHost.TestControl.take_worker_commands()
+    let _ = AppLoopSuite.take_ghost_updates()
+    agent.last_error = .None
+    agent.ui_dirty = false
+    agent
+}
+
+priv fn AppLoopSuite.retrying_worker() -> WorkerDispatch needs { LoopHost } {
+    let worker = worker_dispatch_new()
+    worker_dispatch_request_restore(mut worker, .Restore)
+    worker_dispatch_defer_restore_retry(mut worker)
+    worker
+}
+
+priv fn AppLoopSuite.empty_status(workspace: spaceman.WorkspaceId) -> CycleStatus {
+    let status = test_empty_status()
+    status.active = [workspace]
+    status
+}
+
+priv fn AppLoopSuite.sample_ghost_displays() -> Vec<UiGhostDisplay> {
+    [
+        UiGhostDisplay {
+            display_id: "main-id"
+            screen: test_rect(0, 0, 1280, 800)
+            workspace: .Some(test_ws(2))
+            slots: [
+                UiGhostSlot {
+                    key: 1
+                    bundle_id: "com.tinyspeck.slackmacgap"
+                    frame: test_rect(12, 40, 1256, 748)
+                    single: true
+                },
+            ]
+        },
+    ]
+}
+
+priv fn AppLoopSuite.unplug(mut policy: BuiltinDisplayPolicy) -> BuiltinDisplayAction {
+    let sample = BuiltinDisplaySample {
+        enabled: true
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.builtin_only()
+    }
+    assert builtin_display_evaluate(mut policy, sample) == .None
+    builtin_display_evaluate(mut policy, sample)
+}
+
+priv fn AppLoopSuite.read_settings(hud: spaceman.ToggleState) -> SettingsSnapshot {
+    let hud_on = hud.is_on()
+    SettingsSnapshot {
+        hud: hud_on
+        shortcuts: spaceman.Shortcuts.default()
+        trackpad_swipe: true
+        swipe_fingers: .Three
+        swipe_threshold: if hud_on {
+            spaceman.Swipe.Threshold.normal()
+        } else {
+            spaceman.Swipe.Threshold.short()
+        }
+        trackpad_swipe_suppress_scroll: true
+        menu_bar_icon: .Full
+        labs: spaceman.LabsConfig {}
+        pause_on_builtin_display: false
+    }
+}
+
+priv fn AppLoopSuite.probe_next(
+    mut state: ProbeState,
+    now: std.time.Instant,
+    refresh: ProbeState.Refresh,
+    mut reads: u32,
+    status: LoginItemStatus,
+) -> Option<HostProbe> {
+    let loaded: Option<SettingsSnapshot> = if state.needs_config(.None) {
+        .Some(AppLoopSuite.read_settings(.On))
+    } else {
+        .None
+    }
+    let polled: Option<std.Result<LoginItemStatus, str>> = if state.needs_login(now, refresh) {
+        reads = reads + 1
+        .Some(.Ok(status))
+    } else {
+        .None
+    }
+    state.record(now, refresh, .None, .None, move loaded, move polled)
+}
+
+priv fn AppLoopSuite.secret_observation(
+    bundle_id: str,
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+    title: str,
+    document: str,
+) -> spaceman.NativeObservation {
+    let observed = spaceman.ObservedWindow {
+        id: window
+        frame: rect
+        resizable: true
+        title: .Some(title.clone())
+        document: .Some(document.clone())
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: window.app
+                    bundle_id: bundle_id.clone()
+                }
+                focused: .Some(window)
+                windows: [move observed]
+            },
+        ]
+    }
+}
+
+priv fn AppLoopSuite.advance_both_ms(
+    millis: u64,
+) needs { Backend.TestControl, LoopHost.TestControl } {
+    Backend.TestControl.advance_ms(millis)
+    LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(millis))
+}
+
+priv fn AppLoopSuite.overlay_contains_window(
+    overlay: UiWindowOverlay,
+    window: spaceman.PhysicalWindowId,
+    bundle_id: str,
+) -> bool {
+    for display in overlay.displays {
+        for card in display.windows {
+            if card.window == window && card.bundle_id == .Some(bundle_id.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn AppLoopSuite.assert_no_secret_in_host_logs(
+    secret: str,
+) needs { LoopHost.TestControl } {
+    for line in LoopHost.TestControl.recorded_logs() {
+        assert !std.text.contains(line, secret)
+    }
+}
+
+priv fn AppLoopSuite.settle_e2e_boot(
+    mut agent: AppLoop,
+    mut runtime: WorkspaceRuntime,
+) needs { Backend, LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    for _ in 0..4 {
+        let commands = LoopHost.TestControl.take_worker_commands()
+        if commands.is_empty() {
+            break
+        }
+        for command in move commands {
+            if runtime.execute(move command) is .Some(result) {
+                LoopHost.TestControl.push_worker_result(move result)
+            }
+        }
+        assert agent.tick() == .Continue
+    }
+    assert LoopHost.TestControl.take_worker_commands().is_empty()
+}
+
+priv fn AppLoopSuite.pump_expect_retile(
+    mut runtime: WorkspaceRuntime,
+) needs { Backend, LoopHost.TestControl } {
+    let commands = LoopHost.TestControl.take_worker_commands()
+    assert commands.len() == 1
+    assert commands[0] is .Action { action: .Retile, .. }
+    for command in move commands {
+        if runtime.execute(move command) is .Some(result) {
+            LoopHost.TestControl.push_worker_result(move result)
+        }
+    }
+}
+
+priv fn AppLoopSuite.two_app_observation(
+    win_a: spaceman.PhysicalWindowId,
+    rect_a: spaceman.Rect,
+    win_b: spaceman.PhysicalWindowId,
+    rect_b: Option<spaceman.Rect>,
+    focused_app: spaceman.AppInstanceId,
+) -> spaceman.NativeObservation {
+    let focused_a: Option<spaceman.PhysicalWindowId> =
+        if focused_app == win_a.app { .Some(win_a) } else { .None }
+    let (focused_b, windows_b): (Option<spaceman.PhysicalWindowId>, Vec<spaceman.ObservedWindow>) =
+        match rect_b {
+            .Some(rect) => {
+                let focus: Option<spaceman.PhysicalWindowId> =
+                    if focused_app == win_b.app { .Some(win_b) } else { .None }
+                (focus, [test_observed(win_b, rect)])
+            }
+            .None => (.None, [])
+        }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: win_a.app
+                    bundle_id: "com.apple.Terminal"
+                }
+                focused: focused_a
+                windows: [test_observed(win_a, rect_a)]
+            },
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: win_b.app
+                    bundle_id: "com.apple.Safari"
+                }
+                focused: focused_b
+                windows: move windows_b
+            },
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop.rs (4 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: terminate and restored in same tick upgrades update before relaunch" {
+    let paths: [bool; 2] = [false, true]
+    for use_fast_path in paths {
+        provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+            let agent = AppLoopSuite.paused_agent()
+            let now = LoopHost.now()
+            agent.exit_intent = .Some(.Update)
+            agent.pending_restart = .Some(pending_restart_new(
+                spaceman.instant_sub(now, spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS)),
+                .Resume,
+            ))
+            agent.resume_after_update = true
+            worker_dispatch_request_restore(mut agent.worker, .Restore)
+
+            LoopHost.TestControl.push_action(.Terminate)
+            LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+
+            let outcome = if use_fast_path {
+                agent.drain_fast_actions()
+            } else {
+                agent.tick()
+            }
+            assert outcome == .TerminateAppKit
+            assert agent.exit_intent == .Some(.Terminate)
+            assert agent.pending_restart == .None
+            assert !agent.resume_after_update
+            // Must not run ExitIntent.Update install/relaunch path when Terminate arrived.
+            assert agent.last_error == .None
+        }
+    }
+}
+
+test "app_loop: terminate during quit replies to appkit even when deadline elapsed" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        let now = LoopHost.now()
+        agent.exit_intent = .Some(.Quit)
+        agent.pending_quit = .Some(pending_quit_new(
+            spaceman.instant_sub(now, spaceman.duration_from_secs(QUIT_RESTORE_DEADLINE_SECS)),
+        ))
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+
+        LoopHost.TestControl.push_action(.Terminate)
+        assert agent.tick() == .TerminateAppKit
+        assert agent.exit_intent == .Some(.Terminate)
+    }
+}
+
+test "app_loop: finish update without exit and clear update failed keep reopen notice" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        agent.exit_intent = .Some(.Update)
+        agent.pending_restart = .Some(pending_restart_new(LoopHost.now(), .Resume))
+        agent.resume_after_update = true
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+
+        let reopen =
+            "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        agent_finish_update_without_exit(mut agent, reopen, .StayPaused)
+        assert agent.exit_intent == .None
+        assert agent.pending_restart == .None
+        assert !agent.resume_after_update
+        assert !agent.pending_automatic_start
+        assert agent.ui_dirty
+        assert agent.last_error == .Some(reopen.clone())
+
+        // Revision updates outside Failed must never clear the manual-reopen notice.
+        agent_clear_update_failed_error(mut agent)
+        assert agent.last_error == .Some(reopen.clone())
+
+        // By contrast, update_failed resumes automatic tiling and clears cleanly.
+        agent.exit_intent = .Some(.Update)
+        agent.resume_after_update = true
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        agent_update_failed(mut agent, "swap refused")
+        assert agent.pending_automatic_start
+        assert agent.last_error == .Some("Update failed: swap refused")
+        agent_clear_update_failed_error(mut agent)
+        assert agent.last_error == .None
+    }
+}
+
+test "app_loop: ghost displays deduplicate steady state schedule expiry and clear on pause or untrusted" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        agent.automatic = true
+        agent.accessibility = true
+        let _ = AppLoopSuite.take_ghost_updates()
+        let two = test_ws(2)
+
+        // Steady-state empty cycles emit zero ghost_displays updates.
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(AppLoopSuite.empty_status(two))
+            focus_cues: UiFocusCues.default()
+        })
+        let _ = agent_drain_results(mut agent)
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Active launch publishes once, deduplicates identical repeat, and arms observation_recheck.
+        let expiry = spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(15))
+        let sample = AppLoopSuite.sample_ghost_displays()
+        let launching = AppLoopSuite.empty_status(two)
+        launching.close_recheck = .Some(expiry)
+        launching.ghost_displays = sample.clone()
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move launching)
+            focus_cues: UiFocusCues.default()
+        })
+        let _ = agent_drain_results(mut agent)
+        assert AppLoopSuite.take_ghost_updates() == [sample.clone()]
+        assert agent.observation_recheck == .Some(expiry)
+
+        // Repeat identical status emits nothing (deduplicated).
+        let repeat = AppLoopSuite.empty_status(two)
+        repeat.close_recheck = .Some(expiry)
+        repeat.ghost_displays = sample.clone()
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move repeat)
+            focus_cues: UiFocusCues.default()
+        })
+        let _ = agent_drain_results(mut agent)
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Cancelled cycles retry immediately without flickering Ghost Slots away.
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Err(.Cancelled)
+            focus_cues: UiFocusCues.default()
+        })
+        let _ = agent_drain_results(mut agent)
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Untrusted Accessibility suppresses immediately, and re-granting restores while active.
+        let empty: Vec<UiGhostDisplay> = []
+        agent.accessibility = false
+        agent_sync_ghost_displays(mut agent)
+        assert AppLoopSuite.take_ghost_updates() == [empty.clone()]
+        agent.accessibility = true
+        agent_sync_ghost_displays(mut agent)
+        assert AppLoopSuite.take_ghost_updates() == [sample.clone()]
+
+        // A non-cancelled worker error clears Ghost Slots so expiry failures never leave overlays
+        // stuck.
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Err(.Message { message: "transient ax failure" })
+            focus_cues: UiFocusCues.default()
+        })
+        let _ = agent_drain_results(mut agent)
+        assert AppLoopSuite.take_ghost_updates() == [empty.clone()]
+
+        // Restore active state, then verify pause / stop automatic clears immediately.
+        agent_set_ghost_displays(mut agent, move sample)
+        let _ = AppLoopSuite.take_ghost_updates()
+        agent_stop_automatic_and_restore(mut agent, .Restore)
+        assert AppLoopSuite.take_ghost_updates() == [empty]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/actions.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: terminate during restart or update upgrades without cancelling logout" {
+    let intents: [ExitIntent; 2] = [.Restart, .Update]
+    for intent in intents {
+        provide { LoopHost.Memory } {
+            let start = LoopHost.now()
+            let later = spaceman.instant_add(start, spaceman.duration_from_secs(5))
+            let exit_intent: Option<ExitIntent> = .Some(intent)
+            let pending_restart: Option<PendingRestart> =
+                .Some(pending_restart_new(start, .Resume))
+            let pending_quit: Option<PendingQuit> = .None
+
+            assert app_loop_upgrade_exit_to_terminate(
+                later,
+                mut exit_intent,
+                mut pending_restart,
+                mut pending_quit,
+            )
+            assert exit_intent == .Some(.Terminate)
+            assert pending_restart == .None
+            assert pending_quit.is_some()
+
+            // The old restart deadline can no longer cancel the logout.
+            let worker = AppLoopSuite.retrying_worker()
+            let next_retry: Option<std.time.Instant> =
+                .Some(spaceman.instant_add(later, spaceman.duration_from_secs(1)))
+            let restart_deadline = spaceman.instant_add(
+                start,
+                spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+            )
+            assert app_loop_expire_pending_restart(
+                restart_deadline,
+                mut pending_restart,
+                mut exit_intent,
+                mut next_retry,
+                mut worker,
+            ) == .None
+            assert exit_intent == .Some(.Terminate)
+
+            // The new quit deadline bounds the logout restore cleanly.
+            let quit_deadline = spaceman.instant_add(
+                later,
+                spaceman.duration_from_secs(QUIT_RESTORE_DEADLINE_SECS),
+            )
+            assert app_loop_expire_pending_quit(
+                spaceman.instant_sub(quit_deadline, spaceman.duration_from_ms(1)),
+                mut pending_quit,
+                exit_intent,
+                worker,
+            ) == .None
+            assert app_loop_expire_pending_quit(
+                quit_deadline,
+                mut pending_quit,
+                exit_intent,
+                worker,
+            ) == .Some(.GaveUp)
+        }
+    }
+}
+
+test "app_loop: terminate during quit preserves existing deadline and duplicate terminate is noop" {
+    let start = AppLoopSuite.start_instant()
+    let later = spaceman.instant_add(start, spaceman.duration_from_secs(5))
+    let original = pending_quit_new(start)
+    let exit_intent: Option<ExitIntent> = .Some(.Quit)
+    let pending_restart: Option<PendingRestart> = .None
+    let pending_quit: Option<PendingQuit> = .Some(original)
+
+    assert app_loop_upgrade_exit_to_terminate(
+        later,
+        mut exit_intent,
+        mut pending_restart,
+        mut pending_quit,
+    )
+    assert exit_intent == .Some(.Terminate)
+    assert pending_quit == .Some(original)
+
+    // A second Terminate keeps the pending termination and deadline intact.
+    assert !app_loop_upgrade_exit_to_terminate(
+        spaceman.instant_add(later, spaceman.duration_from_secs(2)),
+        mut exit_intent,
+        mut pending_restart,
+        mut pending_quit,
+    )
+    assert exit_intent == .Some(.Terminate)
+    assert pending_quit == .Some(original)
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/automatic.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: fallback retile throttles sleep probes and retiles immediately on wake" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        agent.automatic = true
+        agent.accessibility = true
+        let fallback = spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS)
+        let start = LoopHost.now()
+        agent.last_refresh = start
+        let idle_ready = AppLoopSuite.idle_ready_gate()
+        AppLoopSuite.set_asleep(.On)
+
+        // First elapsed fallback while displays sleep: skips retile, clears ghosts, and advances
+        // `last_refresh` to throttle further sleep probes.
+        agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+        let _ = AppLoopSuite.take_ghost_updates()
+        let t1 = spaceman.instant_add(start, fallback)
+        assert !agent_refresh_due_awake(mut agent, t1, fallback, idle_ready)
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 1
+        assert agent.last_refresh == t1
+        assert !AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Subsequent ticks inside the next fallback interval do NOT enter the sleep-probe branch
+        // (neither `last_refresh` nor active ghost displays change).
+        agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+        let _ = AppLoopSuite.take_ghost_updates()
+        assert !agent_refresh_due_awake(
+            mut agent,
+            spaceman.instant_add(t1, tick_interval()),
+            fallback,
+            idle_ready,
+        )
+        assert !agent_refresh_due_awake(
+            mut agent,
+            spaceman.instant_sub(spaceman.instant_add(t1, fallback), spaceman.duration_from_ms(1)),
+            fallback,
+            idle_ready,
+        )
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 1
+        assert agent.last_refresh == t1
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Once the fallback interval elapses again, probe once more while still asleep.
+        let t2 = spaceman.instant_add(t1, fallback)
+        assert !agent_refresh_due_awake(mut agent, t2, fallback, idle_ready)
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 2
+        assert agent.last_refresh == t2
+        assert !AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Wake invalidation (`event_dirty`) retiles immediately without waiting for the next
+        // fallback or probing sleep.
+        agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+        let _ = AppLoopSuite.take_ghost_updates()
+        let wake_tick = spaceman.instant_add(t2, tick_interval())
+        let dirty_gate = RefreshGate {
+            window_created: false
+            event_dirty: true
+            fallback_due: false
+            activation_ready: true
+        }
+        assert agent_refresh_due_awake(mut agent, wake_tick, fallback, dirty_gate)
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 2
+        assert agent.last_refresh == t2
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+
+        // Even without a wake notification, the next fallback tick detects wake and retiles
+        // without advancing `last_refresh` until the caller sends the retile.
+        AppLoopSuite.set_asleep(.Off)
+        let t3 = spaceman.instant_add(t2, fallback)
+        assert agent_refresh_due_awake(mut agent, t3, fallback, idle_ready)
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 3
+        assert agent.last_refresh == t2
+    }
+}
+
+test "app_loop: refresh due awake avoids sleep probe when fallback not decisive" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        agent.automatic = true
+        agent.accessibility = true
+        let fallback = spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS)
+        let start = LoopHost.now()
+        agent.last_refresh = start
+        let due = spaceman.instant_add(start, fallback)
+        // Keep displays asleep with an active ghost display: any unwanted sleep-probe hit would
+        // return false, advance `last_refresh`, and clear ghost displays.
+        AppLoopSuite.set_asleep(.On)
+        agent_set_ghost_displays(mut agent, AppLoopSuite.sample_ghost_displays())
+        let _ = AppLoopSuite.take_ghost_updates()
+
+        assert !agent_refresh_due_awake(
+            mut agent,
+            spaceman.instant_add(start, tick_interval()),
+            fallback,
+            AppLoopSuite.idle_ready_gate(),
+        )
+        assert !agent_refresh_due_awake(
+            mut agent,
+            due,
+            fallback,
+            RefreshGate {
+                window_created: false
+                event_dirty: false
+                fallback_due: false
+                activation_ready: false
+            },
+        )
+        assert agent_refresh_due_awake(
+            mut agent,
+            start,
+            fallback,
+            RefreshGate {
+                window_created: true
+                event_dirty: false
+                fallback_due: false
+                activation_ready: false
+            },
+        )
+        assert agent_refresh_due_awake(
+            mut agent,
+            due,
+            fallback,
+            RefreshGate {
+                window_created: false
+                event_dirty: true
+                fallback_due: false
+                activation_ready: true
+            },
+        )
+        assert agent_refresh_due_awake(
+            mut agent,
+            due,
+            fallback,
+            RefreshGate {
+                window_created: false
+                event_dirty: false
+                fallback_due: true
+                activation_ready: true
+            },
+        )
+        assert LoopHost.TestControl.snapshot_host().displays_asleep_calls == 0
+        assert agent.last_refresh == start
+        assert AppLoopSuite.take_ghost_updates().is_empty()
+    }
+}
+
+test "app_loop: drain_fast_actions sends NoteSessionLocked before a same-batch hotkey" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let lock_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+        LoopHost.TestControl.push_action(.Worker {
+            action: .SwitchWorkspace { workspace: test_ws(2) }
+        })
+
+        assert agent.drain_fast_actions() == .Continue
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] == .NoteSessionLocked { at: lock_at }
+        assert !input_queue_is_empty(agent.pending_inputs)
+
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.drain_fast_actions() == .Continue
+        let second = LoopHost.TestControl.take_worker_commands()
+        assert second.len() == 1
+        assert second[0] is .Action { action: .SwitchWorkspace, .. }
+    }
+}
+test "app_loop: session lock edge clears a missed hotkey press on the same tick" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        agent_key_event(
+            mut agent,
+            .OptionChord { key_code: 0x12u32, modifiers: spaceman.OPTION_KEY },
+        )
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(750))
+        let lock_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+
+        assert agent.tick() == .Continue
+        let sent = LoopHost.TestControl.take_worker_commands()
+        assert sent.len() == 1
+        assert sent[0] == .NoteSessionLocked { at: lock_at }
+        assert input_queue_is_empty(agent.pending_inputs)
+        let logs = AppLoopInputPort.TestControl.input_logs()
+        assert !(logs.any { line => std.text.contains(line, "registering shortcuts again") })
+    }
+}
+
+test "app_loop: session lock edge dispatches NoteSessionLocked immediately and before unlock retile when busy" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        // Idle lock edge dispatches NoteSessionLocked immediately with zero Retile.
+        let lock_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+        assert agent.tick() == .Continue
+        let sent = LoopHost.TestControl.take_worker_commands()
+        assert sent.len() == 1
+        assert sent[0] == .NoteSessionLocked { at: lock_at }
+        assert agent.session_lock_noted
+        assert agent.pending_session_lock_at.is_none()
+
+        // Completing NoteSessionLocked while still locked neither invalidates nor retiles.
+        let invalidations_before = LoopHost.TestControl.snapshot_host().invalidations
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        assert agent.session_lock_noted
+
+        // Unlock with dirty events dispatches Retile and clears session_lock_noted once done.
+        AppLoopSuite.update_host { mut s =>
+            s.locked = false
+            s.events_dirty = true
+        }
+        assert agent.tick() == .Continue
+        let unlock_sent = LoopHost.TestControl.take_worker_commands()
+        assert unlock_sent.len() == 1
+        assert unlock_sent[0] is .Action { action: .Retile, .. }
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        assert !agent.session_lock_noted
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // While the worker is busy, a lock edge queues and runs before the unlock Retile without
+        // consuming events_dirty.
+        AppLoopSuite.update_host { mut s => s.events_dirty = true }
+        assert agent.tick() == .Continue
+        let busy_sent = LoopHost.TestControl.take_worker_commands()
+        assert busy_sent.len() == 1
+        assert busy_sent[0] is .Action { action: .Retile, .. }
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(50))
+        let busy_lock_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+            s.events_dirty = true
+        }
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        assert agent.pending_session_lock_at == .Some(busy_lock_at)
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(50))
+        AppLoopSuite.update_host { mut s => s.locked = false }
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let first_after = LoopHost.TestControl.take_worker_commands()
+        assert first_after.len() == 1
+        assert first_after[0] == .NoteSessionLocked { at: busy_lock_at }
+        assert LoopHost.TestControl.snapshot_host().events_dirty
+
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        let second_after = LoopHost.TestControl.take_worker_commands()
+        assert second_after.len() == 1
+        assert second_after[0] is .Action { action: .Retile, .. }
+        assert !agent.session_lock_noted
+    }
+}
+
+test "app_loop: idle sleep fallback dispatches NoteSessionLocked once per sleep cycle" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        let fallback = spaceman.duration_from_secs(IDLE_FALLBACK_REFRESH_INTERVAL_SECS)
+
+        AppLoopSuite.set_asleep(.On)
+        LoopHost.TestControl.advance_clock(fallback)
+        let first_sleep_at = LoopHost.now()
+        assert agent.tick() == .Continue
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] == .NoteSessionLocked { at: first_sleep_at }
+
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Second fallback tick while still asleep sends neither NoteSessionLocked nor Retile.
+        LoopHost.TestControl.advance_clock(fallback)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Wake and complete a cycle, then verify a second sleep emits NoteSessionLocked again.
+        AppLoopSuite.set_asleep(.Off)
+        LoopHost.TestControl.advance_clock(fallback)
+        assert agent.tick() == .Continue
+        let wake = LoopHost.TestControl.take_worker_commands()
+        assert wake.len() == 1
+        assert wake[0] is .Action { action: .Retile, .. }
+        assert !agent.session_lock_noted
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        AppLoopSuite.set_asleep(.On)
+        LoopHost.TestControl.advance_clock(fallback)
+        let second_sleep_at = LoopHost.now()
+        assert agent.tick() == .Continue
+        let second = LoopHost.TestControl.take_worker_commands()
+        assert second.len() == 1
+        assert second[0] == .NoteSessionLocked { at: second_sleep_at }
+    }
+}
+
+test "app_loop: unlock while NoteSessionLocked is in flight resets flag and invalidates events" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let lock_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+        assert agent.tick() == .Continue
+        let sent = LoopHost.TestControl.take_worker_commands()
+        assert sent.len() == 1
+        assert sent[0] == .NoteSessionLocked { at: lock_at }
+
+        // A chord seen while locked is cleared on unlock completion without replaying.
+        agent_key_event(
+            mut agent,
+            .OptionChord { key_code: 0x12u32, modifiers: spaceman.OPTION_KEY },
+        )
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(750))
+
+        let invalidations_before = LoopHost.TestControl.snapshot_host().invalidations
+        AppLoopSuite.update_host { mut s => s.locked = false }
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        assert !agent.session_lock_noted
+        assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before + 1
+        assert input_queue_is_empty(agent.pending_inputs)
+        let logs = AppLoopInputPort.TestControl.input_logs()
+        assert !(logs.any { line => std.text.contains(line, "registering shortcuts again") })
+        let after = LoopHost.TestControl.take_worker_commands()
+        assert after.len() == 1
+        assert after[0] is .Action { action: .Retile, .. }
+
+        // Sanity check that the same chord is actually watched and healed once unlocked.
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        agent_key_event(
+            mut agent,
+            .OptionChord { key_code: 0x12u32, modifiers: spaceman.OPTION_KEY },
+        )
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(750))
+        assert agent.tick() == .Continue
+        let healed_logs = AppLoopInputPort.TestControl.input_logs()
+        assert healed_logs.any { line => std.text.contains(line, "registering shortcuts again") }
+    }
+}
+
+test "app_loop: timer tolerance relaxes when idle or paused and tightens when interactive" {
+    let zero = spaceman.duration_from_ms(0)
+    let active = spaceman.duration_from_ms(ACTIVE_TIMER_TOLERANCE_MS)
+    let idle = std.time.nanos(APP_LOOP_IDLE_TIMER_TOLERANCE_NS)
+
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: true
+        restore_or_exit: true
+    }) == zero
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: true
+        automatic_interactive: true
+    }) == zero
+    // Restoration and exit work keep 0 ms tolerance even while paused.
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: false
+        restore_or_exit: true
+    }) == zero
+    // Paused never pins tolerance to 0 ms for stale automatic-only flags.
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: false
+        restore_or_exit: false
+        automatic_interactive: true
+        recent_activity: true
+        focus_follows_mouse: true
+    }) == idle
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: true
+        recent_activity: true
+    }) == active
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: true
+        focus_follows_mouse: true
+    }) == active
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {
+        automatic: true
+    }) == idle
+    assert app_loop_select_timer_tolerance(TimerToleranceInput {}) == idle
+    assert spaceman.duration_le(idle, std.time.nanos(TICK_INTERVAL_MS * 1_000_000 / 2))
+}
+
+test "app_loop: re-locking during an in-flight unlock Retile dispatches NoteSessionLocked" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        // Lock 1 dispatches and completes while still locked.
+        let lock1_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+        assert agent.tick() == .Continue
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] == .NoteSessionLocked { at: lock1_at }
+        assert agent.is_session_lock_noted()
+
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Unlock fires an event-dirty Retile that stays in flight.
+        AppLoopSuite.update_host { mut s =>
+            s.locked = false
+            s.events_dirty = true
+        }
+        assert agent.tick() == .Continue
+        let unlock = LoopHost.TestControl.take_worker_commands()
+        assert unlock.len() == 1
+        assert unlock[0] is .Action { action: .Retile, .. }
+
+        // Lock 2 arrives while the unlock Retile is still in flight.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(100))
+        let lock2_at = LoopHost.now()
+        AppLoopSuite.update_host { mut s =>
+            s.locked = true
+            s.session_locked = true
+        }
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        assert agent.pending_session_lock_at == .Some(lock2_at)
+
+        // Retile completes while still locked; Lock 2's NoteSessionLocked is dispatched.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(50))
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let relock = LoopHost.TestControl.take_worker_commands()
+        assert relock.len() == 1
+        assert relock[0] == .NoteSessionLocked { at: lock2_at }
+        assert agent.is_session_lock_noted()
+    }
+}
+
+test "app_loop: can_pace_for_sleep ignores focus_follows_mouse once idle" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        agent.focus_follows_mouse = true
+        app_loop_test_settle_boot(mut agent)
+        let active = spaceman.duration_from_ms(ACTIVE_TIMER_TOLERANCE_MS)
+
+        // Recent activity blocks sleep pacing.
+        assert agent.timer_tolerance() == active
+        assert !agent.can_pace_for_sleep()
+
+        // Advancing past RECENT_ACTIVITY_SECS while asleep dispatches NoteSessionLocked (busy).
+        AppLoopSuite.set_asleep(.On)
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(RECENT_ACTIVITY_SECS))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        assert agent.timer_tolerance() == spaceman.duration_from_ms(0)
+        assert !agent.can_pace_for_sleep()
+
+        // Once idle past RECENT_ACTIVITY_SECS, tolerance stays 5 ms while sleep pacing is allowed.
+        LoopHost.TestControl.push_worker_result(.SessionLockNoted)
+        assert agent.tick() == .Continue
+        assert agent.timer_tolerance() == active
+        assert agent.can_pace_for_sleep()
+
+        // Interactive state blocks sleep pacing again.
+        agent.mouse_was_down = true
+        assert !agent.can_pace_for_sleep()
+        agent.mouse_was_down = false
+        assert agent.can_pace_for_sleep()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/builtin_display.rs (9 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: disconnect external auto pauses and reconnect auto resumes" {
+    let policy = builtin_display_policy_default()
+    let docked = AppLoopSuite.docked()
+    let builtin_only = AppLoopSuite.builtin_only()
+
+    // Docked laptop stays active.
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: docked
+    }) == .None
+    assert !policy.auto_paused_for_builtin
+
+    // Unplugging external display triggers auto-pause after 2 consecutive samples.
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+
+    // Staying on built-in display while paused does nothing.
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: builtin_only
+    }) == .None
+    assert policy.auto_paused_for_builtin
+
+    // Reconnecting external while still restoring waits until restoration completes.
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: true
+        topology: docked
+    }) == .None
+    assert policy.auto_paused_for_builtin
+
+    // Reconnecting external without Accessibility permission does not resume.
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: false
+        restoring: false
+        topology: docked
+    }) == .None
+    assert policy.auto_paused_for_builtin
+
+    // Once Accessibility is trusted and restoration is done, reconnect auto-resumes on 1 sample.
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: docked
+    }) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}
+
+test "app_loop: single builtin only glitch does not auto pause and resets debounce" {
+    let policy = builtin_display_policy_default()
+    let builtin_sample = BuiltinDisplaySample {
+        enabled: true
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.builtin_only()
+    }
+    let docked_sample = BuiltinDisplaySample {
+        enabled: true
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.docked()
+    }
+
+    assert builtin_display_evaluate(mut policy, builtin_sample) == .None
+    assert !policy.auto_paused_for_builtin
+
+    assert builtin_display_evaluate(mut policy, docked_sample) == .None
+
+    assert builtin_display_evaluate(mut policy, builtin_sample) == .None
+    assert !policy.auto_paused_for_builtin
+
+    assert builtin_display_evaluate(mut policy, builtin_sample) == .AutoPause
+    assert policy.auto_paused_for_builtin
+}
+
+test "app_loop: clamshell reconnect auto resumes too" {
+    let policy = builtin_display_policy_default()
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.clamshell()
+    }) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}
+
+test "app_loop: manual pause on external is never overridden on reconnect" {
+    let policy = builtin_display_policy_default()
+    builtin_display_on_manual_pause(mut policy)
+    assert !policy.auto_paused_for_builtin
+
+    let builtin_paused = BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.builtin_only()
+    }
+    assert builtin_display_evaluate(mut policy, builtin_paused) == .None
+    assert builtin_display_evaluate(mut policy, builtin_paused) == .None
+    assert !policy.auto_paused_for_builtin
+
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.docked()
+    }) == .None
+    assert !policy.auto_paused_for_builtin
+}
+
+test "app_loop: manual resume on builtin stays active until display topology changes" {
+    let policy = builtin_display_policy_default()
+    let builtin_only = AppLoopSuite.builtin_only()
+
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+
+    assert builtin_display_on_start(mut policy, .Manual, .On, .Some(builtin_only)) == .Start
+    assert !policy.auto_paused_for_builtin
+
+    for _ in 0..3 {
+        assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+            enabled: true
+            automatic: true
+            trusted: true
+            restoring: false
+            topology: builtin_only
+        }) == .None
+        assert !policy.auto_paused_for_builtin
+    }
+
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.docked()
+    }) == .None
+
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+}
+
+test "app_loop: internal start auto pauses immediately on builtin without suppressing policy" {
+    let policy = builtin_display_policy_default()
+    let builtin_only = AppLoopSuite.builtin_only()
+    let docked = AppLoopSuite.docked()
+
+    assert builtin_display_on_start(mut policy, .Automatic, .On, .Some(builtin_only)) == .AutoPause
+    assert policy.auto_paused_for_builtin
+
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: docked
+    }) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+
+    assert builtin_display_on_start(mut policy, .Automatic, .On, .Some(docked)) == .Start
+    assert !policy.auto_paused_for_builtin
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+
+    builtin_display_on_setting_changed(mut policy, .Off)
+    assert builtin_display_on_start(mut policy, .Automatic, .Off, .Some(builtin_only)) == .Start
+    assert !policy.auto_paused_for_builtin
+}
+
+test "app_loop: desktop mac with zero builtin displays never auto pauses" {
+    let policy = builtin_display_policy_default()
+    let topologies: [DisplayTopology; 3] = [
+        AppLoopSuite.studio_dual(),
+        AppLoopSuite.studio_single(),
+        DisplayTopology {},
+    ]
+    for topology in topologies {
+        assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+            enabled: true
+            automatic: true
+            trusted: true
+            restoring: false
+            topology
+        }) == .None
+        assert !policy.auto_paused_for_builtin
+    }
+    assert !builtin_display_should_start_auto_paused(
+        mut policy,
+        .On,
+        .Some(AppLoopSuite.studio_single()),
+    )
+    assert !builtin_display_should_start_auto_paused(
+        mut policy,
+        .On,
+        .Some(AppLoopSuite.studio_dual()),
+    )
+}
+
+test "app_loop: disabled setting never auto pauses and clears auto pause state" {
+    let policy = builtin_display_policy_default()
+    let builtin_only = AppLoopSuite.builtin_only()
+
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: false
+        automatic: true
+        trusted: true
+        restoring: false
+        topology: builtin_only
+    }) == .None
+    assert !builtin_display_should_start_auto_paused(mut policy, .Off, .Some(builtin_only))
+
+    assert AppLoopSuite.unplug(mut policy) == .AutoPause
+    builtin_display_on_setting_changed(mut policy, .Off)
+    assert !policy.auto_paused_for_builtin
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: false
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.docked()
+    }) == .None
+}
+
+test "app_loop: startup auto pause sets flag only when enabled and builtin only" {
+    let policy = builtin_display_policy_default()
+    assert !builtin_display_should_start_auto_paused(mut policy, .On, .Some(AppLoopSuite.docked()))
+    assert !policy.auto_paused_for_builtin
+
+    assert builtin_display_should_start_auto_paused(
+        mut policy,
+        .On,
+        .Some(AppLoopSuite.builtin_only()),
+    )
+    assert policy.auto_paused_for_builtin
+
+    assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
+        enabled: true
+        automatic: false
+        trusted: true
+        restoring: false
+        topology: AppLoopSuite.docked()
+    }) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/controls.rs (7 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: resuming ends the retries of a pause that left a window parked" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let next_retry: Option<std.time.Instant> = .None
+
+        // The pause's first pass is still putting windows back.
+        worker_dispatch_request_restore(mut worker, .Restore)
+        assert app_loop_end_pause_retries(mut worker, mut next_retry, .Running).is_none()
+        assert worker_dispatch_is_restoring_or_pending(worker)
+
+        // It left one window parked and waits for the next retry.
+        worker_dispatch_defer_restore_retry(mut worker)
+        let deadline = spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(1))
+        next_retry = .Some(deadline)
+        let saved = app_loop_end_pause_retries(mut worker, mut next_retry, .Running)
+        assert saved == .Some(.Some(deadline))
+        assert worker.lifecycle == .Idle
+        assert next_retry == .None
+
+        // If starting automatic tiling did not succeed, retries are re-armed with the preserved
+        // deadline so recovery never silently stops.
+        let .Some(previous) = saved else {
+            assert false
+            return
+        }
+        app_loop_rearm_pause_retries(mut worker, mut next_retry, previous)
+        assert worker.lifecycle == .RestoreRetryDue { kind: .Restore }
+        assert next_retry == .Some(deadline)
+    }
+}
+
+test "app_loop: resuming waits for an undo that is still retrying" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let next_retry: Option<std.time.Instant> = .Some(LoopHost.now())
+        worker_dispatch_request_restore(mut worker, .Undo)
+        worker_dispatch_defer_restore_retry(mut worker)
+
+        assert app_loop_end_pause_retries(mut worker, mut next_retry, .Running).is_none()
+        assert worker.lifecycle == .RestoreRetryDue { kind: .Undo }
+        assert next_retry.is_some()
+    }
+}
+
+test "app_loop: resuming does not cancel restore retries while exiting" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let next_retry: Option<std.time.Instant> =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(1)))
+        worker_dispatch_request_restore(mut worker, .Restore)
+        worker_dispatch_defer_restore_retry(mut worker)
+
+        assert app_loop_end_pause_retries(mut worker, mut next_retry, .Exiting).is_none()
+        assert worker.lifecycle == .RestoreRetryDue { kind: .Restore }
+        assert next_retry.is_some()
+    }
+}
+
+test "app_loop: post mutation debug request never coalesces into in flight batch" {
+    provide { LoopHost.Memory } {
+        let queue = debug_requests_default()
+        debug_requests_push(mut queue, 1)
+        assert debug_requests_should_dispatch(queue, DebugRequestsGate {})
+        debug_requests_mark_dispatched(mut queue)
+
+        // While req 1 is in flight, a second debug arrives after a switch/pause.
+        debug_requests_push(mut queue, 2)
+        assert !debug_requests_should_dispatch(queue, DebugRequestsGate { worker_busy: true })
+        assert !debug_requests_should_dispatch(queue, DebugRequestsGate {})
+
+        // First result answers ONLY req 1; req 2 remains pending for a fresh dispatch.
+        debug_requests_respond_in_flight(mut queue, .Ok("{\"before\":true}"))
+        assert LoopHost.TestControl.control_response(1) == .Some(.Ok("{\"before\":true}"))
+        assert LoopHost.TestControl.control_response(2) == .None
+
+        // Still yields to pending inputs and restores.
+        assert !debug_requests_should_dispatch(
+            queue,
+            DebugRequestsGate { has_pending_inputs: true },
+        )
+        assert !debug_requests_should_dispatch(
+            queue,
+            DebugRequestsGate { restoring_or_pending: true },
+        )
+        assert debug_requests_should_dispatch(queue, DebugRequestsGate {})
+
+        debug_requests_mark_dispatched(mut queue)
+        debug_requests_respond_in_flight(mut queue, .Ok("{\"after\":true}"))
+        assert LoopHost.TestControl.control_response(2) == .Some(.Ok("{\"after\":true}"))
+        assert debug_requests_is_empty(queue)
+    }
+}
+
+test "app_loop: fail all drains both in flight and pending debug requests" {
+    provide { LoopHost.Memory } {
+        let queue = debug_requests_default()
+        debug_requests_push(mut queue, 1)
+        debug_requests_mark_dispatched(mut queue)
+        debug_requests_push(mut queue, 2)
+
+        debug_requests_fail_all(mut queue, "Spaceman agent is stopping")
+        assert LoopHost.TestControl.control_response(1)
+            == .Some(.Err("Spaceman agent is stopping"))
+        assert LoopHost.TestControl.control_response(2)
+            == .Some(.Err("Spaceman agent is stopping"))
+        assert debug_requests_is_empty(queue)
+    }
+}
+
+test "app_loop: debug dispatches between restore retries without losing retry state" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        assert worker_dispatch_send_restore(mut worker)
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        worker_dispatch_defer_restore_retry(mut worker)
+        assert !worker_dispatch_is_busy(worker)
+        assert !worker_dispatch_has_pending_initial_restore(worker)
+        assert worker_dispatch_is_restoring(worker)
+
+        let queue = debug_requests_default()
+        debug_requests_push(mut queue, 7)
+        assert debug_requests_should_dispatch(queue, DebugRequestsGate {
+            worker_busy: worker_dispatch_is_busy(worker)
+            restoring_or_pending: worker_dispatch_has_pending_initial_restore(worker)
+            has_pending_inputs: false
+        })
+        assert worker_dispatch_send(mut worker, .Debug { outputs: .None })
+        debug_requests_mark_dispatched(mut queue)
+        let sent = LoopHost.TestControl.take_worker_commands()
+        assert sent.len() == 1
+        assert sent[0] is .Debug { outputs: .None }
+
+        worker_dispatch_finish_command(mut worker)
+        debug_requests_respond_in_flight(mut queue, .Ok("{\"parked\":1}"))
+        assert LoopHost.TestControl.control_response(7) == .Some(.Ok("{\"parked\":1}"))
+        // RestoreRetryDue stays intact so the next timer tick retries restoration.
+        assert worker_dispatch_is_restoring(worker)
+        assert !worker_dispatch_is_busy(worker)
+    }
+}
+
+test "app_loop: pause while already paused retries restoration and clears retry timer" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let retry: Option<std.time.Instant> = .None
+
+        assert app_loop_retry_paused_restore(mut worker, mut retry, .Running)
+            == .Ok("already paused; restore queued")
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] is .RestoreAll
+        assert worker_dispatch_is_restoring(worker)
+
+        // Deferred retry timer is cleared and retried immediately on another pause.
+        worker_dispatch_defer_restore_retry(mut worker)
+        retry = .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(5)))
+        assert app_loop_retry_paused_restore(mut worker, mut retry, .Running)
+            == .Ok("already paused; restore queued")
+        assert retry.is_none()
+        let second = LoopHost.TestControl.take_worker_commands()
+        assert second.len() == 1
+        assert second[0] is .RestoreAll
+
+        // While stopping, pause reports an error without queueing a new restore.
+        assert app_loop_retry_paused_restore(mut worker, mut retry, .Exiting)
+            == .Err("Spaceman agent is stopping")
+
+        // With a disconnected worker, pause reports worker unavailability honestly.
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        worker_dispatch_finish_restore(mut worker)
+        assert app_loop_retry_paused_restore(mut worker, mut retry, .Running)
+            == .Err("Spaceman worker is unavailable")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/dispatch.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "app_loop: disconnected worker enters terminal gone state" {
+    provide { LoopHost.Memory } {
+        let dispatch = worker_dispatch_new()
+        assert !worker_dispatch_is_gone(dispatch)
+
+        worker_dispatch_reset_disconnected(mut dispatch)
+        assert worker_dispatch_is_gone(dispatch)
+        assert !worker_dispatch_is_busy(dispatch)
+        assert !worker_dispatch_is_restoring(dispatch)
+        assert !worker_dispatch_is_restoring_or_pending(dispatch)
+
+        // Even while the channel is still connected, a gone dispatch refuses all transitions.
+        assert !worker_dispatch_send(mut dispatch, .Stop)
+        assert !worker_dispatch_send_restore(mut dispatch)
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        worker_dispatch_defer_restore_retry(mut dispatch)
+        assert worker_dispatch_start_pending_restore(mut dispatch) == .None
+        assert worker_dispatch_is_gone(dispatch)
+        assert !worker_dispatch_is_busy(dispatch)
+        assert !worker_dispatch_is_restoring_or_pending(dispatch)
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Disconnecting the worker also transitions a fresh dispatch to gone on send failure.
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        let second = worker_dispatch_new()
+        assert !worker_dispatch_send(mut second, .Stop)
+        assert worker_dispatch_is_gone(second)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/exit.rs (6 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: a stalled quit or terminate exits at the deadline" {
+    let intents: [ExitIntent; 2] = [.Quit, .Terminate]
+    for intent in intents {
+        provide { LoopHost.Memory } {
+            let worker = AppLoopSuite.retrying_worker()
+            let start = LoopHost.now()
+            let pending: Option<PendingQuit> = .Some(pending_quit_new(start))
+            let deadline = spaceman.instant_add(
+                start,
+                spaceman.duration_from_secs(QUIT_RESTORE_DEADLINE_SECS),
+            )
+            let before = spaceman.instant_sub(deadline, spaceman.duration_from_ms(1))
+            assert app_loop_expire_pending_quit(before, mut pending, .Some(intent), worker) == .None
+            assert pending.is_some()
+            assert app_loop_expire_pending_quit(deadline, mut pending, .Some(intent), worker)
+                == .Some(.GaveUp)
+            assert pending == .None
+        }
+    }
+}
+
+test "app_loop: a restore in flight at the deadline gets a bounded grace" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        worker_dispatch_request_restore(mut worker, .Restore)
+        assert worker_dispatch_is_busy(worker)
+        let start = LoopHost.now()
+        let pending: Option<PendingQuit> = .Some(pending_quit_new(start))
+        let deadline = spaceman.instant_add(
+            start,
+            spaceman.duration_from_secs(QUIT_RESTORE_DEADLINE_SECS),
+        )
+        let grace_end = spaceman.instant_add(
+            deadline,
+            spaceman.duration_from_secs(QUIT_IN_FLIGHT_GRACE_SECS),
+        )
+        let intent: Option<ExitIntent> = .Some(.Quit)
+        assert app_loop_expire_pending_quit(deadline, mut pending, intent, worker) == .None
+        let late = spaceman.instant_sub(grace_end, spaceman.duration_from_ms(1))
+        assert app_loop_expire_pending_quit(late, mut pending, intent, worker) == .None
+
+        // The result arrives with windows still parked: exit now rather than retry.
+        let finished = AppLoopSuite.retrying_worker()
+        assert app_loop_expire_pending_quit(late, mut pending, intent, finished) == .Some(.GaveUp)
+
+        // A restore that never returns is abandoned once the grace ends.
+        let stuck: Option<PendingQuit> = .Some(pending_quit_new(start))
+        assert app_loop_expire_pending_quit(grace_end, mut stuck, intent, worker)
+            == .Some(.Abandoned)
+        assert stuck == .None
+    }
+}
+
+test "app_loop: a gone worker lets quit and terminate exit immediately" {
+    let intents: [ExitIntent; 2] = [.Quit, .Terminate]
+    for intent in intents {
+        provide { LoopHost.Memory } {
+            LoopHost.TestControl.set_worker_disconnected(.On)
+            let worker = worker_dispatch_new()
+            worker_dispatch_request_restore(mut worker, .Restore)
+            assert worker_dispatch_is_gone(worker)
+            assert !worker_dispatch_is_busy(worker)
+            let start = LoopHost.now()
+            let pending: Option<PendingQuit> = .Some(pending_quit_new(start))
+            assert app_loop_expire_pending_quit(start, mut pending, .Some(intent), worker)
+                == .Some(.WorkerGone)
+            assert pending == .None
+        }
+    }
+}
+
+test "app_loop: only quit and terminate exit past a gone worker" {
+    provide { LoopHost.Memory } {
+        let alive = AppLoopSuite.retrying_worker()
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        let gone = worker_dispatch_new()
+        assert !worker_dispatch_send_restore(mut gone)
+        assert worker_dispatch_is_gone(gone)
+
+        let quits: [ExitIntent; 2] = [.Quit, .Terminate]
+        for intent in quits {
+            assert app_loop_exits_without_worker(.Some(intent), gone)
+            assert !app_loop_exits_without_worker(.Some(intent), alive)
+        }
+        // A restart or update would relaunch with windows still parked: it stays blocked.
+        let blocked: [Option<ExitIntent>; 3] = [.Some(.Restart), .Some(.Update), .None]
+        for intent in blocked {
+            assert !app_loop_exits_without_worker(intent, gone)
+        }
+    }
+}
+
+test "app_loop: restart and update never take the quit deadline" {
+    let intents: [Option<ExitIntent>; 3] = [.Some(.Restart), .Some(.Update), .None]
+    for intent in intents {
+        provide { LoopHost.Memory } {
+            let worker = AppLoopSuite.retrying_worker()
+            let start = LoopHost.now()
+            let pending: Option<PendingQuit> = .Some(pending_quit_new(start))
+            let past = spaceman.instant_add(
+                start,
+                spaceman.duration_from_secs(
+                    QUIT_RESTORE_DEADLINE_SECS + QUIT_IN_FLIGHT_GRACE_SECS,
+                ),
+            )
+            assert app_loop_expire_pending_quit(past, mut pending, intent, worker) == .None
+            assert pending == .None
+        }
+    }
+}
+
+test "app_loop: the quit deadline is well inside logouts patience" {
+    // macOS cancels a logout an app holds for long; restart's 45 s is the outer bound.
+    assert QUIT_RESTORE_DEADLINE_SECS + QUIT_IN_FLIGHT_GRACE_SECS < RESTART_RESTORE_DEADLINE_SECS
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/hover.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: only a pointer that moved and rested hovers once" {
+    let start = AppLoopSuite.start_instant()
+    let hover = hover_tracker_default()
+    // Resting where it started: no movement, no hover.
+    assert hover_tracker_observe(mut hover, .Some((10, 10)), AppLoopSuite.at_ms(start, 0)) == .None
+    assert hover_tracker_observe(mut hover, .Some((10, 10)), AppLoopSuite.at_ms(start, 500)) == .None
+    // Moving, then passing through quickly.
+    assert hover_tracker_observe(mut hover, .Some((50, 10)), AppLoopSuite.at_ms(start, 525)) == .None
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 550)) == .None
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 650)) == .None
+    // Rested long enough: one hover, then nothing until it moves again.
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 700))
+        == .Some((90, 10))
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 2000)) == .None
+    assert hover_tracker_observe(mut hover, .Some((95, 10)), AppLoopSuite.at_ms(start, 2025)) == .None
+    assert hover_tracker_observe(mut hover, .Some((95, 10)), AppLoopSuite.at_ms(start, 2175))
+        == .Some((95, 10))
+}
+
+test "app_loop: an interruption waits for the pointer to move again" {
+    let start = AppLoopSuite.start_instant()
+    let hover = hover_tracker_default()
+    let _ = hover_tracker_observe(mut hover, .Some((0, 0)), AppLoopSuite.at_ms(start, 0))
+    let _ = hover_tracker_observe(mut hover, .Some((5, 0)), AppLoopSuite.at_ms(start, 25))
+    // A button went down (a click or a drag) before the rest finished.
+    hover_tracker_interrupt(mut hover)
+    assert hover_tracker_observe(mut hover, .Some((40, 0)), AppLoopSuite.at_ms(start, 50)) == .None
+    assert hover_tracker_observe(mut hover, .Some((40, 0)), AppLoopSuite.at_ms(start, 400)) == .None
+    assert hover_tracker_observe(mut hover, .Some((41, 0)), AppLoopSuite.at_ms(start, 425)) == .None
+    assert hover_tracker_observe(mut hover, .Some((41, 0)), AppLoopSuite.at_ms(start, 575))
+        == .Some((41, 0))
+}
+
+test "app_loop: a hover held back by a space slide fires again once it settles" {
+    // #1005: the worker got to the hover while a Space slide held layout.
+    let start = AppLoopSuite.start_instant()
+    let hover = hover_tracker_default()
+    let _ = hover_tracker_observe(mut hover, .Some((0, 0)), AppLoopSuite.at_ms(start, 0))
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 25)) == .None
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 175))
+        == .Some((90, 10))
+    hover_tracker_dispatched(mut hover, (90, 10))
+    hover_tracker_finished(mut hover, .Some(AppLoopSuite.at_ms(start, 600)))
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 400)) == .None
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 600))
+        == .Some((90, 10))
+    // Once, as usual.
+    hover_tracker_dispatched(mut hover, (90, 10))
+    hover_tracker_finished(mut hover, .None)
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 2000)) == .None
+}
+
+test "app_loop: a held back hover stays dropped after an interruption or a move" {
+    let start = AppLoopSuite.start_instant()
+    let hover = hover_tracker_default()
+    let _ = hover_tracker_observe(mut hover, .Some((0, 0)), AppLoopSuite.at_ms(start, 0))
+    let _ = hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 25))
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 175))
+        == .Some((90, 10))
+    hover_tracker_dispatched(mut hover, (90, 10))
+    // A keyboard focus command chose focus while the hover ran (#732).
+    hover_tracker_note_action(mut hover, .Focus { direction: .Left })
+    hover_tracker_finished(mut hover, .Some(AppLoopSuite.at_ms(start, 300)))
+    assert hover_tracker_observe(mut hover, .Some((90, 10)), AppLoopSuite.at_ms(start, 1000)) == .None
+
+    // The pointer moved on: its own rest hovers there, not the old point.
+    let _ = hover_tracker_observe(mut hover, .Some((0, 0)), AppLoopSuite.at_ms(start, 1025))
+    let _ = hover_tracker_observe(mut hover, .Some((50, 10)), AppLoopSuite.at_ms(start, 1050))
+    assert hover_tracker_observe(mut hover, .Some((50, 10)), AppLoopSuite.at_ms(start, 1200))
+        == .Some((50, 10))
+    hover_tracker_dispatched(mut hover, (50, 10))
+    let _ = hover_tracker_observe(mut hover, .Some((60, 10)), AppLoopSuite.at_ms(start, 1225))
+    hover_tracker_finished(mut hover, .Some(AppLoopSuite.at_ms(start, 1300)))
+    assert hover_tracker_observe(mut hover, .Some((60, 10)), AppLoopSuite.at_ms(start, 1300)) == .None
+    assert hover_tracker_observe(mut hover, .Some((60, 10)), AppLoopSuite.at_ms(start, 1375))
+        == .Some((60, 10))
+}
+
+test "app_loop: a focus command during the rest cancels the pending hover" {
+    // #732: the pointer moved onto a tile, and a direction command chose focus before the rest
+    // finished.
+    let start = AppLoopSuite.start_instant()
+    let hover = hover_tracker_default()
+    let _ = hover_tracker_observe(mut hover, .Some((350, 620)), AppLoopSuite.at_ms(start, 0))
+    assert hover_tracker_observe(mut hover, .Some((1770, 575)), AppLoopSuite.at_ms(start, 25))
+        == .None
+    hover_tracker_note_action(mut hover, .Focus { direction: .Right })
+    hover_tracker_note_action(mut hover, .Focus { direction: .Left })
+    assert hover_tracker_observe(mut hover, .Some((1770, 575)), AppLoopSuite.at_ms(start, 50))
+        == .None
+    assert hover_tracker_observe(mut hover, .Some((1770, 575)), AppLoopSuite.at_ms(start, 700))
+        == .None
+    // A fresh move hovers as usual.
+    assert hover_tracker_observe(mut hover, .Some((1780, 575)), AppLoopSuite.at_ms(start, 725))
+        == .None
+    assert hover_tracker_observe(mut hover, .Some((1780, 575)), AppLoopSuite.at_ms(start, 875))
+        == .Some((1780, 575))
+    // Passive workspace switches also cancel a pending hover rest.
+    assert hover_tracker_observe(mut hover, .Some((1785, 575)), AppLoopSuite.at_ms(start, 900))
+        == .None
+    hover_tracker_note_action(mut hover, .SelectWorkspace { workspace: test_ws(2) })
+    assert hover_tracker_observe(mut hover, .Some((1785, 575)), AppLoopSuite.at_ms(start, 1200))
+        == .None
+    // Actions that choose no focus leave a pending rest alone.
+    assert hover_tracker_observe(mut hover, .Some((1790, 575)), AppLoopSuite.at_ms(start, 1225))
+        == .None
+    hover_tracker_note_action(mut hover, .Balance)
+    assert hover_tracker_observe(mut hover, .Some((1790, 575)), AppLoopSuite.at_ms(start, 1375))
+        == .Some((1790, 575))
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/input.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "app_loop: hotkey reinstall preserves update and unapplied shortcut errors" {
+    let update_reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let last_error: Option<str> = .Some(update_reason.clone())
+    app_loop_clear_hotkey_reinstall_error(mut last_error)
+    assert last_error == .Some(update_reason)
+
+    let shortcut_reason = "${APP_LOOP_SHORTCUTS_NOT_APPLIED}: conflict"
+    let shortcut_error: Option<str> = .Some(shortcut_reason.clone())
+    app_loop_clear_hotkey_reinstall_error(mut shortcut_error)
+    assert shortcut_error == .Some(shortcut_reason)
+
+    let hotkey_error: Option<str> = .Some("Hotkeys unavailable: could not register")
+    app_loop_clear_hotkey_reinstall_error(mut hotkey_error)
+    assert hotkey_error == .None
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/live_shortcuts.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "app_loop: only a rollback that kept its shortcuts says they still run" {
+    assert app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: true
+        registered: true
+        rejected: true
+    })
+    assert !app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: false
+        registered: false
+        rejected: true
+    })
+    assert !app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: false
+        registered: true
+        rejected: true
+    })
+    assert !app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: true
+        registered: false
+        rejected: true
+    })
+    assert !app_loop_rejected_table_keeps_previous(RejectedShortcutsState {
+        automatic: true
+        registered: true
+        rejected: false
+    })
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/probe.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: login status is read once per ttl" {
+    let reads: u32 = 0
+    let state = ProbeState.default()
+    let start = AppLoopSuite.start_instant()
+    let first = AppLoopSuite.probe_next(mut state, start, .Scheduled, mut reads, .Disabled)
+    let .Some(first_probe) = first else {
+        assert false
+        return
+    }
+    assert first_probe.launch_at_login == .Some(.Ok(.Disabled))
+
+    let second: u64 = 1
+    while second < 30 {
+        let at = spaceman.instant_add(start, spaceman.duration_from_secs(second))
+        let probe = AppLoopSuite.probe_next(mut state, at, .Scheduled, mut reads, .Disabled)
+        assert probe == .None
+        second = second + 1
+    }
+    assert reads == 1
+
+    let at = spaceman.instant_add(start, login_status_ttl())
+    let next_probe = AppLoopSuite.probe_next(mut state, at, .Scheduled, mut reads, .Enabled)
+    assert reads == 2
+    let .Some(enabled_probe) = next_probe else {
+        assert false
+        return
+    }
+    assert enabled_probe.launch_at_login == .Some(.Ok(.Enabled))
+}
+
+test "app_loop: forced refresh reads and reports even when fresh" {
+    let reads: u32 = 0
+    let state = ProbeState.default()
+    let start = AppLoopSuite.start_instant()
+    let status: LoginItemStatus = .RequiresApproval
+    let _ = AppLoopSuite.probe_next(mut state, start, .Scheduled, mut reads, status)
+    let probe = AppLoopSuite.probe_next(mut state, start, .Forced, mut reads, status)
+    assert reads == 2
+    let .Some(emitted) = probe else {
+        assert false
+        return
+    }
+    assert emitted.launch_at_login == .Some(.Ok(status))
+}
+
+test "app_loop: config changes never carry a cached login status" {
+    let reads: u32 = 0
+    let state = ProbeState.default()
+    let start = AppLoopSuite.start_instant()
+    let _ = AppLoopSuite.probe_next(mut state, start, .Scheduled, mut reads, .Disabled)
+
+    let stamp: Option<std.time.Timestamp> = .Some(std.time.Timestamp { ns: 0 })
+    assert state.needs_config(stamp)
+    assert !state.needs_login(start, .Scheduled)
+    let emitted = state.record(
+        start,
+        .Scheduled,
+        .None,
+        stamp,
+        .Some(AppLoopSuite.read_settings(.Off)),
+        .None,
+    )
+    let .Some(probe) = emitted else {
+        assert false
+        return
+    }
+    assert probe.launch_at_login == .None
+    let .Some(settings) = probe.config else {
+        assert false
+        return
+    }
+    assert !settings.hud
+    assert settings.shortcuts == spaceman.Shortcuts.default()
+    assert settings.trackpad_swipe
+    assert settings.swipe_fingers == .Three
+    assert settings.swipe_threshold == spaceman.Swipe.Threshold.short()
+    assert settings.trackpad_swipe_suppress_scroll
+    assert settings.menu_bar_icon == .Full
+    assert settings.labs == spaceman.LabsConfig {}
+    assert !settings.pause_on_builtin_display
+    assert !probe.login_change_requested
+}
+
+test "app_loop: explicit login mutation reports requested and refreshes ttl" {
+    let state = ProbeState.default()
+    let start = AppLoopSuite.start_instant()
+    let emitted = state.record(
+        start,
+        .Scheduled,
+        .Some(.Ok(.Enabled)),
+        .None,
+        .Some(AppLoopSuite.read_settings(.On)),
+        .None,
+    )
+    let .Some(probe) = emitted else {
+        assert false
+        return
+    }
+    assert probe.login_change_requested
+    assert probe.launch_at_login == .Some(.Ok(.Enabled))
+
+    // Follow-up tick within TTL skips redundant smd reads.
+    let later = spaceman.instant_add(start, spaceman.duration_from_secs(5))
+    assert !state.needs_login(later, .Scheduled)
+    let follow = state.record(later, .Scheduled, .None, .None, .None, .None)
+    assert follow == .None
+}
+
+test "app_loop: failed login mutation preserves os baseline across ttl" {
+    let state = ProbeState.default()
+    let start = AppLoopSuite.start_instant()
+    let _ = state.record(
+        start,
+        .Scheduled,
+        .None,
+        .None,
+        .Some(AppLoopSuite.read_settings(.On)),
+        .Some(.Ok(.Disabled)),
+    )
+    let failed_at = spaceman.instant_add(start, spaceman.duration_from_secs(1))
+    assert !state.needs_login_baseline()
+    let failed = state.record(
+        failed_at,
+        .Scheduled,
+        .Some(.Err("smd error")),
+        .None,
+        .None,
+        .None,
+    )
+    let .Some(failed_probe) = failed else {
+        assert false
+        return
+    }
+    assert failed_probe.login_change_requested
+    assert failed_probe.launch_at_login == .Some(.Err("smd error"))
+
+    // When TTL later expires and OS status is still Disabled, do not emit a background probe that
+    // would erase UiLaunchAtLogin.Failed.
+    let after_at = spaceman.instant_add(failed_at, login_status_ttl())
+    assert state.needs_login(after_at, .Scheduled)
+    let after_ttl = state.record(
+        after_at,
+        .Scheduled,
+        .None,
+        .None,
+        .None,
+        .Some(.Ok(.Disabled)),
+    )
+    assert after_ttl == .None
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/publish.rs (1 test)
+// ---------------------------------------------------------------------------
+
+test "app_loop: login probe updates both snapshot and menu item" {
+    provide { LoopHost.Memory } {
+        let ui: UiLaunchAtLogin = .Off
+        AppLoopSuite.clear_status_launch()
+        app_loop_apply_login_probe(mut ui, .Ok(.Enabled))
+        assert ui == .On
+        assert AppLoopSuite.status_launch() == .Some(.Enabled)
+
+        AppLoopSuite.clear_status_launch()
+        app_loop_apply_login_probe(mut ui, .Ok(.RequiresApproval))
+        assert ui == .NeedsApproval
+        assert AppLoopSuite.status_launch() == .Some(.RequiresApproval)
+
+        AppLoopSuite.clear_status_launch()
+        app_loop_apply_login_probe(mut ui, .Ok(.Disabled))
+        assert ui == .Off
+        assert AppLoopSuite.status_launch() == .Some(.Disabled)
+
+        AppLoopSuite.clear_status_launch()
+        app_loop_apply_login_probe(mut ui, .Err("unknown"))
+        assert ui == .Failed { message: "unknown" }
+        assert AppLoopSuite.status_launch() == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/restart.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: restart deadline cancels retry and resumes automatic after 45 seconds" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let start = LoopHost.now()
+        let pending: Option<PendingRestart> = .Some(pending_restart_new(start, .Resume))
+        let exit_intent: Option<ExitIntent> = .Some(.Restart)
+        let next_retry: Option<std.time.Instant> =
+            .Some(spaceman.instant_add(start, spaceman.duration_from_secs(1)))
+        let deadline = spaceman.instant_add(
+            start,
+            spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+        )
+
+        worker_dispatch_request_restore(mut worker, .Restore)
+        worker_dispatch_defer_restore_retry(mut worker)
+        assert worker.lifecycle == .RestoreRetryDue { kind: .Restore }
+
+        // Before the 45 s deadline, the restart stays armed and retrying.
+        assert app_loop_expire_pending_restart(
+            spaceman.instant_sub(deadline, spaceman.duration_from_ms(1)),
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .None
+        assert exit_intent == .Some(.Restart)
+        assert next_retry.is_some()
+        assert worker.lifecycle == .RestoreRetryDue { kind: .Restore }
+
+        // At the 45 s deadline, the restart cancels cleanly and asks to resume automatic tiling.
+        assert app_loop_expire_pending_restart(
+            deadline,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .Some(CancelledRestart { resume: .Resume })
+        assert pending == .None
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert worker.lifecycle == .Idle
+        assert !worker_dispatch_is_restoring_or_pending(worker)
+    }
+}
+
+test "app_loop: restart deadline waits for in flight restore then resumes without quitting" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let start = LoopHost.now()
+        let pending: Option<PendingRestart> = .Some(pending_restart_new(start, .Resume))
+        let exit_intent: Option<ExitIntent> = .Some(.Restart)
+        let next_retry: Option<std.time.Instant> = .None
+        let deadline = spaceman.instant_add(
+            start,
+            spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+        )
+
+        worker_dispatch_request_restore(mut worker, .Restore)
+        assert worker.lifecycle == .Restoring { kind: .Restore, again: .None }
+
+        assert app_loop_expire_pending_restart(
+            deadline,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .Some(CancelledRestart { resume: .Resume })
+        assert exit_intent == .None
+        assert worker.lifecycle == .CancellingRestore
+        assert worker_dispatch_is_busy(worker)
+        assert worker_dispatch_is_cancelling_restore(worker)
+        assert !worker_dispatch_is_restoring(worker)
+        assert worker_dispatch_is_restoring_or_pending(worker)
+
+        // When the in-flight restore finally returns, finish_restore transitions cleanly to Idle.
+        worker_dispatch_finish_restore(mut worker)
+        assert worker.lifecycle == .Idle
+        assert !worker_dispatch_is_busy(worker)
+        assert !worker_dispatch_is_restoring_or_pending(worker)
+    }
+}
+
+test "app_loop: restart deadline keeps paused mode when started paused" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let start = LoopHost.now()
+        let pending: Option<PendingRestart> = .Some(pending_restart_new(start, .StayPaused))
+        let exit_intent: Option<ExitIntent> = .Some(.Restart)
+        let next_retry: Option<std.time.Instant> =
+            .Some(spaceman.instant_add(start, spaceman.duration_from_secs(1)))
+        let deadline = spaceman.instant_add(
+            start,
+            spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+        )
+
+        worker_dispatch_request_restore(mut worker, .Restore)
+        worker_dispatch_defer_restore_retry(mut worker)
+
+        assert app_loop_expire_pending_restart(
+            deadline,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .Some(CancelledRestart { resume: .StayPaused })
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert worker.lifecycle == .Idle
+    }
+}
+
+test "app_loop: update deadline cancels the update instead of relaunching mid restore" {
+    provide { LoopHost.Memory } {
+        let worker = worker_dispatch_new()
+        let start = LoopHost.now()
+        let pending: Option<PendingRestart> = .Some(pending_restart_new(start, .Resume))
+        let exit_intent: Option<ExitIntent> = .Some(.Update)
+        let next_retry: Option<std.time.Instant> =
+            .Some(spaceman.instant_add(start, spaceman.duration_from_secs(1)))
+        let deadline = spaceman.instant_add(
+            start,
+            spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS),
+        )
+
+        worker_dispatch_request_restore(mut worker, .Restore)
+        worker_dispatch_defer_restore_retry(mut worker)
+
+        assert app_loop_expire_pending_restart(
+            spaceman.instant_sub(deadline, spaceman.duration_from_ms(1)),
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .None
+        assert exit_intent == .Some(.Update)
+
+        assert app_loop_expire_pending_restart(
+            deadline,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+        ) == .Some(CancelledRestart { resume: .Resume })
+        // No exit is armed any more, so a late Restored { failed: 0 } cannot install.
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert worker.lifecycle == .Idle
+    }
+}
+
+test "app_loop: restart deadline never cancels quit or terminate" {
+    let intents: [ExitIntent; 2] = [.Quit, .Terminate]
+    for intent in intents {
+        provide { LoopHost.Memory } {
+            let worker = worker_dispatch_new()
+            let start = LoopHost.now()
+            let pending: Option<PendingRestart> = .Some(pending_restart_new(start, .Resume))
+            let exit_intent: Option<ExitIntent> = .Some(intent)
+            let next_retry: Option<std.time.Instant> =
+                .Some(spaceman.instant_add(start, spaceman.duration_from_secs(1)))
+            let past = spaceman.instant_add(
+                start,
+                spaceman.duration_from_secs(RESTART_RESTORE_DEADLINE_SECS + 60),
+            )
+
+            worker_dispatch_request_restore(mut worker, .Restore)
+            worker_dispatch_defer_restore_retry(mut worker)
+
+            assert app_loop_expire_pending_restart(
+                past,
+                mut pending,
+                mut exit_intent,
+                mut next_retry,
+                mut worker,
+            ) == .None
+            assert pending == .None
+            assert exit_intent == .Some(intent)
+            assert next_retry.is_some()
+            assert worker.lifecycle == .RestoreRetryDue { kind: .Restore }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/status_text.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: automatic resume and clean cycles preserve update install failure" {
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let last_error: Option<str> = .Some(reason.clone())
+    let enabled = "Automatic tiling enabled \u{00b7} Workspaces 1 / 6"
+
+    let resumed_status = status_automatic_started(mut last_error, enabled)
+    assert resumed_status == reason
+    assert last_error == .Some(reason.clone())
+
+    let cycle_status = status_worker_update(mut last_error, .Clear, .Ok(0))
+    assert cycle_status == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+
+    let failed_ops_status = status_worker_update(mut last_error, .Clear, .Ok(2))
+    assert failed_ops_status == .Some("2 window operations failed")
+    assert last_error == .Some(reason)
+}
+
+test "app_loop: automatic start and clean cycles still clear non update errors" {
+    let enabled = "Automatic tiling enabled \u{00b7} Workspaces 1 / 6"
+    let last_error: Option<str> = .Some("Accessibility permission is required")
+    let status = status_automatic_started(mut last_error, enabled)
+    assert status == enabled
+    assert last_error == .None
+
+    let worker_error: Option<str> = .Some("Workspace 2 could not restore all of its windows")
+    assert status_worker_update(mut worker_error, .Clear, .Ok(0)) == .None
+    assert worker_error == .None
+
+    let shortcuts_error: Option<str> = .Some("Shortcuts not applied: conflict")
+    assert status_automatic_started(mut shortcuts_error, enabled) == enabled
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+    assert status_worker_update(mut shortcuts_error, .Keep, .Ok(0)) == .None
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+}
+
+test "app_loop: failed window operations reach last error until a clean cycle" {
+    let last_error: Option<str> = .None
+    assert status_worker_update(mut last_error, .Clear, .Ok(1))
+        == .Some("1 window operation failed")
+    assert last_error == .Some("1 window operation failed")
+
+    assert status_worker_update(mut last_error, .Clear, .Ok(0)) == .None
+    assert last_error == .None
+
+    let shortcuts_error: Option<str> = .Some("Shortcuts not applied: conflict")
+    assert status_worker_update(mut shortcuts_error, .Keep, .Ok(3))
+        == .Some("3 window operations failed")
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+}
+
+test "app_loop: window operation failures are recognized and cleared when tiling stops" {
+    assert is_window_operations_failed_error(window_operations_failed_status(1))
+    assert is_window_operations_failed_error(window_operations_failed_status(12))
+    assert !is_window_operations_failed_error("window operation failed")
+    assert !is_window_operations_failed_error("Workspace 2 could not restore all of its windows")
+
+    let last_error: Option<str> = .None
+    let _ = status_worker_update(mut last_error, .Clear, .Ok(1))
+    status_clear_window_operations_failed(mut last_error)
+    assert last_error == .None
+
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let update_error: Option<str> = .Some(reason.clone())
+    status_clear_window_operations_failed(mut update_error)
+    assert update_error == .Some(reason)
+}
+
+test "app_loop: routine cancellations keep a retained operation failure in both surfaces" {
+    let last_error: Option<str> = .None
+    let _ = status_worker_update(mut last_error, .Clear, .Ok(2))
+    assert status_worker_update(mut last_error, .Clear, .Err(.Cancelled))
+        == .Some("2 window operations failed")
+    assert last_error == .Some("2 window operations failed")
+}
+
+test "app_loop: routine cancellations preserve retained errors and never store cancelled" {
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let last_error: Option<str> = .Some(reason.clone())
+
+    assert status_worker_update(mut last_error, .Clear, .Err(.Cancelled)) == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+
+    assert status_worker_update(mut last_error, .Clear, .Ok(0)) == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+
+    assert !status_record_paused_worker_error(mut last_error, .Cancelled)
+    assert last_error == .Some(reason)
+
+    let empty: Option<str> = .None
+    assert status_worker_update(mut empty, .Clear, .Err(.Cancelled)) == .None
+    assert empty == .None
+    assert !status_record_paused_worker_error(mut empty, .Cancelled)
+    assert empty == .None
+
+    assert status_worker_update(
+        mut empty,
+        .Clear,
+        .Err(.Message { message: "Observation error: unavailable" }),
+    ) == .Some("Observation error: unavailable")
+    assert empty == .Some("Observation error: unavailable")
+    assert status_record_paused_worker_error(mut empty, .Message { message: "Restore error" })
+    assert empty == .Some("Restore error")
+}
+
+test "app_loop: clear accessibility required error clears only permission required error" {
+    provide { LoopHost.Memory } {
+        let required_text = LoopHost.permission_required_error()
+        let required: Option<str> = .Some(required_text.clone())
+        status_clear_accessibility_required(mut required, required_text)
+        assert required == .None
+
+        let update = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+        let retained: Option<str> = .Some(update.clone())
+        status_clear_accessibility_required(mut retained, required_text)
+        assert retained == .Some(update)
+
+        let shortcuts: Option<str> = .Some("Shortcuts not applied: conflict")
+        status_clear_accessibility_required(mut shortcuts, required_text)
+        assert shortcuts == .Some("Shortcuts not applied: conflict")
+    }
+}
+
+test "app_loop: automatic start and worker cycles retain manual reopen notice" {
+    let notice =
+        "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+    let enabled = "Automatic tiling enabled \u{00b7} Workspaces 1 / 6"
+    let last_error: Option<str> = .Some(notice.clone())
+    assert !status_is_update_failed(last_error)
+    assert status_is_retained_update(last_error)
+
+    assert status_automatic_started(mut last_error, enabled) == notice
+    assert last_error == .Some(notice.clone())
+
+    assert status_worker_update(mut last_error, .Clear, .Ok(0)) == .Some(notice.clone())
+    assert last_error == .Some(notice.clone())
+
+    assert status_worker_update(mut last_error, .Clear, .Err(.Cancelled)) == .Some(notice.clone())
+    assert last_error == .Some(notice.clone())
+
+    assert status_worker_update(mut last_error, .Clear, .Ok(2))
+        == .Some("2 window operations failed")
+    assert last_error == .Some(notice)
+}
+
+// ---------------------------------------------------------------------------
+// src/app/app_loop/swipes.rs (2 of 3 tests; host-side dispatch_swipe_event skipped)
+// ---------------------------------------------------------------------------
+
+test "app_loop: monitor is off whenever paused or exiting and filters only when swipes and suppression run" {
+    let flags: [bool; 2] = [false, true]
+    for trackpad_swipe in flags {
+        for suppress_scroll in flags {
+            assert app_loop_desired_swipe_monitor_mode(
+                SwipeMonitorInput {
+                    automatic: false
+                    enabled: trackpad_swipe
+                    suppress_scroll
+                },
+                .Running,
+            ) == .Off
+            assert app_loop_desired_swipe_monitor_mode(
+                SwipeMonitorInput {
+                    automatic: true
+                    enabled: trackpad_swipe
+                    suppress_scroll
+                },
+                .Exiting,
+            ) == .Off
+        }
+    }
+
+    assert app_loop_desired_swipe_monitor_mode(
+        SwipeMonitorInput { automatic: true, enabled: true, suppress_scroll: true },
+        .Running,
+    ) == .SuppressScroll
+    assert app_loop_desired_swipe_monitor_mode(
+        SwipeMonitorInput { automatic: true, enabled: true, suppress_scroll: false },
+        .Running,
+    ) == .ListenOnly
+    assert app_loop_desired_swipe_monitor_mode(
+        SwipeMonitorInput { automatic: true, enabled: false, suppress_scroll: true },
+        .Running,
+    ) == .ListenOnly
+    assert app_loop_desired_swipe_monitor_mode(
+        SwipeMonitorInput { automatic: true, enabled: false, suppress_scroll: false },
+        .Running,
+    ) == .ListenOnly
+}
+
+test "app_loop: unhealthy or missing swipe monitor is replaced even when mode is unchanged" {
+    let modes: [SwipeMonitorMode; 2] = [.ListenOnly, .SuppressScroll]
+    for want_mode in modes {
+        let other_mode: SwipeMonitorMode = if want_mode is .ListenOnly {
+            .SuppressScroll
+        } else {
+            .ListenOnly
+        }
+        assert app_loop_keeps_swipe_monitor(
+            .Some(InstalledSwipeMonitor { mode: want_mode, health: .Healthy }),
+            want_mode,
+        )
+        // A tap macOS disabled or invalidated must be replaced (#1033).
+        assert !app_loop_keeps_swipe_monitor(
+            .Some(InstalledSwipeMonitor { mode: want_mode, health: .Unhealthy }),
+            want_mode,
+        )
+        // A failed install must be retried.
+        assert !app_loop_keeps_swipe_monitor(.None, want_mode)
+        assert !app_loop_keeps_swipe_monitor(
+            .Some(InstalledSwipeMonitor { mode: other_mode, health: .Healthy }),
+            want_mode,
+        )
+    }
+}
+
+test "app_loop: swipe health check reinstalls unhealthy tap and quiets repeated install failures" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        // First tick arms the 5 s deadline while the installed tap stays healthy.
+        assert agent.tick() == .Continue
+        AppLoopSuite.update_host { mut s =>
+            s.swipe_configs.clear()
+            s.swipe_healthy = false
+        }
+
+        // Before 5 s elapse, no health check runs.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(4))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().swipe_configs.is_empty()
+
+        // At 5 s, the unhealthy tap is reinstalled and logged.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(1))
+        assert agent.tick() == .Continue
+        let reinstalled = LoopHost.TestControl.snapshot_host().swipe_configs
+        assert reinstalled.len() == 1
+        assert reinstalled[0].mode != .Off
+        assert LoopHost.TestControl.snapshot_host().swipe_healthy
+        let reinstall_logs: u64 = 0
+        for line in LoopHost.TestControl.recorded_logs() {
+            if std.text.contains(line, "trackpad swipe listener stopped; reinstalling") {
+                reinstall_logs += 1
+            }
+        }
+        assert reinstall_logs == 1
+
+        // Repeated install failures retry every 5 s while logging only the first failure in a row.
+        AppLoopSuite.update_host { mut s =>
+            s.swipe_configs.clear()
+            s.swipe_healthy = false
+            s.swipe_error = .Some("tap denied")
+        }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(5))
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(5))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().swipe_configs.len() == 2
+        let failure_logs: u64 = 0
+        for line in LoopHost.TestControl.recorded_logs() {
+            if std.text.contains(line, "trackpad swipes unavailable: tap denied") {
+                failure_logs += 1
+            }
+        }
+        assert failure_logs == 1
+
+        // Once an install succeeds, a subsequent failure logs again.
+        AppLoopSuite.update_host { mut s =>
+            s.swipe_error = .None
+        }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(5))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().swipe_healthy
+
+        // Pausing drops the monitor and clears the failure latch without retrying while paused.
+        AppLoopSuite.update_host { mut s =>
+            s.swipe_healthy = false
+            s.swipe_error = .Some("tap denied")
+        }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(5))
+        assert agent.tick() == .Continue
+        let after_recovery_logs: u64 = 0
+        for line in LoopHost.TestControl.recorded_logs() {
+            if std.text.contains(line, "trackpad swipes unavailable: tap denied") {
+                after_recovery_logs += 1
+            }
+        }
+        assert after_recovery_logs == 2
+        agent_stop_automatic(mut agent)
+        assert !agent.swipe_install_failed
+        AppLoopSuite.update_host { mut s => s.swipe_configs.clear() }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(10))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().swipe_configs.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end AppLoop <-> WorkspaceRuntime pump tests (3 tests)
+// ---------------------------------------------------------------------------
+
+test "app_loop: e2e pump runs boot debug privacy switch park and quit restore" {
+    provide { Backend.Memory } {
+        let secret_title = "TOP-SECRET-E2E-WINDOW-TITLE-9482"
+        let secret_document = "file:///private/vault/top-secret-e2e-doc-9482.txt"
+        let win = test_window(42)
+        let rect = test_frame(50)
+        Backend.TestControl.set_frame(win, rect)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frontmost(.Some(win.app))
+        Backend.TestControl.set_observation(.Some(AppLoopSuite.secret_observation(
+            "com.apple.Terminal",
+            win,
+            rect,
+            secret_title,
+            secret_document,
+        )))
+
+        app_loop_test_run_e2e_pump(secret_title, secret_document, test_outputs())
+
+        Backend.TestControl.assert_no_leaked_secret(secret_title)
+        Backend.TestControl.assert_no_leaked_secret(secret_document)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "app_loop: e2e window overlay warms shows hides without leaking title and works after switch" {
+    provide { Backend.Memory } {
+        let secret_title = "SECRET-TERMINAL-OVERLAY-TITLE-7731"
+        let secret_document = "file:///private/vault/secret-overlay-7731.sh"
+        let term = test_window(11)
+        let rect = test_frame(40)
+        let outputs = test_single_output()
+        Backend.TestControl.set_frame(term, rect)
+        Backend.TestControl.set_focused(.Some(term))
+        Backend.TestControl.set_frontmost(.Some(term.app))
+        Backend.TestControl.set_observation(.Some(AppLoopSuite.secret_observation(
+            "com.apple.Terminal",
+            term,
+            rect,
+            secret_title,
+            secret_document,
+        )))
+
+        let .Ok(config) = (try spaceman.config.Config.parse("version = 1\n[labs]\nwindow_overlay = true\n")) else {
+            assert false
+            return
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+
+        provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+            LoopHost.TestControl.set_outputs(outputs.clone())
+            let init = app_loop_test_init()
+            init.settings.labs.window_overlay = true
+            let chord = init.settings.shortcuts.modifier.with_shift()
+            let agent = AppLoop.new(move init)
+            AppLoopSuite.settle_e2e_boot(mut agent, mut runtime)
+
+            // Hold Option+Shift: armed at t=0, warms at 60 ms, shows by 200 ms.
+            AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+                modifiers: chord
+                mouse: .Up
+            })
+            assert agent.tick() == .Continue
+            assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+            AppLoopSuite.advance_both_ms(60)
+            assert agent.tick() == .Continue
+            let _ = app_loop_test_pump_worker(mut runtime)
+            assert agent.tick() == .Continue
+            assert LoopHost.TestControl.recorded_overlay_news().is_empty()
+
+            AppLoopSuite.advance_both_ms(140)
+            assert agent.tick() == .Continue
+            let _ = app_loop_test_pump_worker(mut runtime)
+            assert agent.tick() == .Continue
+
+            let shown_news = LoopHost.TestControl.recorded_overlay_news()
+            assert !shown_news.is_empty()
+            let .Show { overlay } = shown_news[shown_news.len() - 1] else {
+                assert false
+                return
+            }
+            assert !overlay.displays.is_empty()
+            assert AppLoopSuite.overlay_contains_window(overlay, term, "com.apple.Terminal")
+            let rendered = "$overlay"
+            assert !std.text.contains(rendered, secret_title)
+            assert !std.text.contains(rendered, secret_document)
+
+            // Release Option+Shift -> Hide is published.
+            AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+                modifiers: spaceman.Modifiers.default()
+                mouse: .Up
+            })
+            assert agent.tick() == .Continue
+            let after_release = LoopHost.TestControl.recorded_overlay_news()
+            assert after_release.len() == shown_news.len() + 1
+            assert after_release[after_release.len() - 1] is .Hide
+
+            // Switch to workspace 2 then back to workspace 1, then hold Option+Shift for 450 ms.
+            LoopHost.TestControl.push_control(
+                10,
+                .Queue { action: .SwitchWorkspace { workspace: test_ws(2) } },
+            )
+            assert agent.tick() == .Continue
+            assert LoopHost.TestControl.control_response(10)
+                == .Some(.Ok("switch to workspace 2 queued"))
+            let _ = app_loop_test_pump_worker(mut runtime)
+            assert agent.tick() == .Continue
+            assert runtime.parked_len() == 1
+
+            LoopHost.TestControl.push_control(
+                11,
+                .Queue { action: .SwitchWorkspace { workspace: test_ws(1) } },
+            )
+            assert agent.tick() == .Continue
+            assert LoopHost.TestControl.control_response(11)
+                == .Some(.Ok("switch to workspace 1 queued"))
+            let _ = app_loop_test_pump_worker(mut runtime)
+            assert agent.tick() == .Continue
+            assert runtime.parked_len() == 0
+
+            let before_second_hold = LoopHost.TestControl.recorded_overlay_news().len()
+            AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+                modifiers: chord
+                mouse: .Up
+            })
+            assert agent.tick() == .Continue
+            for _ in 0..18 {
+                AppLoopSuite.advance_both_ms(25)
+                assert agent.tick() == .Continue
+                let _ = app_loop_test_pump_worker(mut runtime)
+            }
+            assert agent.tick() == .Continue
+
+            let second_news = LoopHost.TestControl.recorded_overlay_news()
+            assert second_news.len() > before_second_hold
+            let saw_show = false
+            for index in before_second_hold..second_news.len() {
+                match second_news[index] {
+                    .Show { overlay: snapshot } => {
+                        assert AppLoopSuite.overlay_contains_window(
+                            snapshot,
+                            term,
+                            "com.apple.Terminal",
+                        )
+                        let text = "$snapshot"
+                        assert !std.text.contains(text, secret_title)
+                        assert !std.text.contains(text, secret_document)
+                        saw_show = true
+                    }
+                    .Hide => assert false
+                }
+            }
+            assert saw_show
+
+            AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+                modifiers: spaceman.Modifiers.default()
+                mouse: .Up
+            })
+            assert agent.tick() == .Continue
+            let final_news = LoopHost.TestControl.recorded_overlay_news()
+            assert final_news[final_news.len() - 1] is .Hide
+
+            AppLoopSuite.assert_no_secret_in_host_logs(secret_title)
+            AppLoopSuite.assert_no_secret_in_host_logs(secret_document)
+        }
+
+        Backend.TestControl.assert_no_leaked_secret(secret_title)
+        Backend.TestControl.assert_no_leaked_secret(secret_document)
+    }
+}
+
+test "app_loop: e2e app hide reflow retiles on next 25ms tick and activation refresh at 50ms" {
+    provide { Backend.Memory } {
+        let app_a = test_app(101)
+        let app_b = test_app(202)
+        let win_a = test_window_for(app_a, 1)
+        let win_b = test_window_for(app_b, 2)
+        let rect_a = test_rect(0, 0, 480, 760)
+        let rect_b = test_rect(500, 0, 480, 760)
+        let outputs = test_single_output()
+
+        Backend.TestControl.set_frame(win_a, rect_a)
+        Backend.TestControl.set_frame(win_b, rect_b)
+        Backend.TestControl.set_focused(.Some(win_a))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        Backend.TestControl.set_observation(.Some(AppLoopSuite.two_app_observation(
+            win_a,
+            rect_a,
+            win_b,
+            .Some(rect_b),
+            app_a,
+        )))
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+
+        provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+            LoopHost.TestControl.set_outputs(outputs.clone())
+            AppLoopSuite.update_host { mut s => s.frontmost = .Some(app_a) }
+            let agent = AppLoop.new(app_loop_test_init())
+            AppLoopSuite.settle_e2e_boot(mut agent, mut runtime)
+
+            let .Some(tiled_a) = Backend.TestControl.frame_of(win_a) else {
+                assert false
+                return
+            }
+            let .Some(tiled_b) = Backend.TestControl.frame_of(win_b) else {
+                assert false
+                return
+            }
+            assert tiled_a.width < 900
+
+            // Hide app_b (Cmd+H): sticky `events_dirty` triggers a Retile on the very next 25 ms
+            // tick without waiting for the 1 s fallback interval.
+            fake_update_state { mut s =>
+                if s.frames.remove(win_b) is .Some(saved) {
+                    s.server_frames.insert(win_b, saved)
+                }
+                let _ = s.ordered_out.insert(win_b.window_id)
+                let _ = s.set_aside.insert(win_b)
+            }
+            Backend.TestControl.set_observation(.Some(AppLoopSuite.two_app_observation(
+                win_a,
+                tiled_a,
+                win_b,
+                .None,
+                app_a,
+            )))
+            AppLoopSuite.update_host { mut s => s.events_dirty = true }
+
+            AppLoopSuite.advance_both_ms(25)
+            assert agent.tick() == .Continue
+            AppLoopSuite.pump_expect_retile(mut runtime)
+            assert agent.tick() == .Continue
+
+            let .Some(expanded_a) = Backend.TestControl.frame_of(win_a) else {
+                assert false
+                return
+            }
+            assert expanded_a.width > tiled_a.width
+
+            // Unhide and activate app_b: `frontmost_changed` arms `activation_refresh_at = 50 ms`,
+            // which invalidates events and dispatches a Retile once 50 ms elapse (not at 0 or 25).
+            fake_update_state { mut s =>
+                let _ = s.set_aside.remove(win_b)
+                let _ = s.ordered_out.remove(win_b.window_id)
+                let restored = match s.server_frames.remove(win_b) {
+                    .Some(saved) => saved
+                    .None => tiled_b
+                }
+                s.frames.insert(win_b, restored)
+                s.unhidden_at = .Some(s.clock)
+            }
+            Backend.TestControl.set_focused(.Some(win_b))
+            Backend.TestControl.set_frontmost(.Some(app_b))
+            Backend.TestControl.set_observation(.Some(AppLoopSuite.two_app_observation(
+                win_a,
+                expanded_a,
+                win_b,
+                .Some(tiled_b),
+                app_b,
+            )))
+            let invalidations_before = LoopHost.TestControl.snapshot_host().invalidations
+            AppLoopSuite.update_host { mut s =>
+                s.frontmost = .Some(app_b)
+                s.frontmost_changed = true
+                s.events_dirty = false
+            }
+
+            // t = +25 ms (activation observed, 0 ms of 50 ms settle elapsed).
+            AppLoopSuite.advance_both_ms(25)
+            assert agent.tick() == .Continue
+            assert agent.activation_refresh_at.is_some()
+            assert LoopHost.TestControl.take_worker_commands().is_empty()
+            assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before
+
+            // t = +50 ms (25 ms of 50 ms settle elapsed): still waiting.
+            AppLoopSuite.advance_both_ms(25)
+            assert agent.tick() == .Continue
+            assert LoopHost.TestControl.take_worker_commands().is_empty()
+            assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before
+
+            // t = +75 ms (50 ms of 50 ms settle elapsed): invalidates and retiles cleanly.
+            AppLoopSuite.advance_both_ms(25)
+            assert agent.tick() == .Continue
+            assert agent.activation_refresh_at.is_none()
+            assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before + 1
+            AppLoopSuite.pump_expect_retile(mut runtime)
+            assert agent.tick() == .Continue
+
+            let .Some(reflowed_a) = Backend.TestControl.frame_of(win_a) else {
+                assert false
+                return
+            }
+            assert reflowed_a.width == tiled_a.width
+            assert Backend.TestControl.frame_of(win_b).is_some()
+        }
+    }
+}
+
+test "app_loop: worker dispatch clears cancellation before non-stop sends only" {
+    provide { LoopHost.Memory } {
+        let dispatch = worker_dispatch_new()
+        LoopHost.set_cancelled(.On)
+        assert worker_dispatch_send(mut dispatch, .Debug { outputs: .None })
+        assert !LoopHost.TestControl.is_worker_cancelled()
+
+        // Requesting a restore while busy queues it without un-cancelling the running command.
+        LoopHost.set_cancelled(.On)
+        worker_dispatch_request_restore(mut dispatch, .Restore)
+        assert LoopHost.TestControl.is_worker_cancelled()
+
+        // Stopping must never un-cancel an in-flight command.
+        worker_dispatch_stop()
+        assert LoopHost.TestControl.is_worker_cancelled()
+
+        // Once the running command finishes, starting the pending restore clears cancellation.
+        worker_dispatch_finish_command(mut dispatch)
+        assert worker_dispatch_start_pending_restore(mut dispatch) == .Some(true)
+        assert !LoopHost.TestControl.is_worker_cancelled()
+        // Verify the flag observed inside send_worker itself (not merely cleared afterward).
+        assert LoopHost.TestControl.take_cancelled_at_send() == [false, true, false]
+    }
+}
+
+test "app_loop: apply_settings syncs swipe monitor once with new suppress_scroll" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.trackpad_swipe = false
+        init.settings.trackpad_swipe_suppress_scroll = true
+        init.settings.swipe_threshold = spaceman.Swipe.Threshold.normal()
+        let agent = AppLoop.new(move init)
+        app_loop_test_settle_boot(mut agent)
+        AppLoopSuite.update_host { mut s => s.swipe_configs.clear() }
+
+        // Flipping (false, true) -> (true, false) stays ListenOnly with zero transient
+        // SuppressScroll tap install.
+        let next = SettingsSnapshot.from_config(spaceman.config.Config.default())
+        next.trackpad_swipe = true
+        next.trackpad_swipe_suppress_scroll = false
+        next.swipe_threshold = spaceman.Swipe.Threshold.normal()
+        agent_apply_settings(mut agent, move next)
+        assert LoopHost.TestControl.snapshot_host().swipe_configs.is_empty()
+
+        // Changing threshold and suppress_scroll together issues a single sync_swipe_monitor call.
+        let both = SettingsSnapshot.from_config(spaceman.config.Config.default())
+        both.trackpad_swipe = true
+        both.trackpad_swipe_suppress_scroll = true
+        both.swipe_threshold = spaceman.Swipe.Threshold.short()
+        agent_apply_settings(mut agent, move both)
+        let recorded = LoopHost.TestControl.snapshot_host().swipe_configs
+        assert recorded.len() == 1
+        assert recorded[0].mode == .SuppressScroll
+        assert recorded[0].threshold == spaceman.Swipe.Threshold.short()
+    }
+}
+
+test "app_loop: cancelled retile_before_input re-arms before releasing held input" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        LoopHost.TestControl.set_space_change_at(.Some(LoopHost.now()))
+        LoopHost.TestControl.push_action(.Worker { action: .Focus { direction: .Right } })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(700))
+        assert agent.tick() == .Continue
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] is .Action { action: .Retile, .. }
+
+        // If the #770 retile is cancelled (e.g. by frontmost_changed), it runs again before the
+        // held Focus command is released.
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Err(.Cancelled)
+            focus_cues: UiFocusCues.default()
+        })
+        assert agent.tick() == .Continue
+        let retry = LoopHost.TestControl.take_worker_commands()
+        assert retry.len() == 1
+        assert retry[0] is .Action { action: .Retile, .. }
+
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let released = LoopHost.TestControl.take_worker_commands()
+        assert released.len() == 1
+        assert released[0] is .Action { action: .Focus { direction: .Right }, .. }
+    }
+}
+
+test "app_loop: non-retile status preserves active space_hold_until while retile clears it" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let hold = spaceman.instant_add(LoopHost.now(), spaceman.duration_from_ms(500))
+        agent.space_hold_until = .Some(hold)
+
+        // Non-retile command returning space_hold_until: .None keeps the active hold.
+        LoopHost.TestControl.push_action(.Worker { action: .MarkWrong { moment: .None } })
+        assert agent.tick() == .Continue
+        let mark_commands = LoopHost.TestControl.take_worker_commands()
+        assert mark_commands.len() == 1
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        assert agent.space_hold_until == .Some(hold)
+
+        // A completed Retile is allowed to clear space_hold_until to .None.
+        LoopHost.TestControl.push_action(.Worker { action: .Retile })
+        assert agent.tick() == .Continue
+        let retile_commands = LoopHost.TestControl.take_worker_commands()
+        assert retile_commands.len() == 1
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        assert agent.space_hold_until == .None
+
+        // An expired hold is dropped when a non-retile command completes.
+        let short_hold = spaceman.instant_add(LoopHost.now(), spaceman.duration_from_ms(100))
+        agent.space_hold_until = .Some(short_hold)
+        LoopHost.TestControl.push_action(.Worker { action: .MarkWrong { moment: .None } })
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(100))
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        assert agent.space_hold_until == .None
+    }
+}
+
+test "app_loop: ctl settings runs accessibility grant transition and emits sorted JSON keys" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        LoopHost.TestControl.set_trusted(.Off)
+        let init = app_loop_test_init()
+        init.trusted = false
+        init.settings.hud = true
+        let agent = AppLoop.new(move init)
+        let _ = LoopHost.TestControl.take_worker_commands()
+        agent.accessibility_requested = true
+        agent.last_error = .Some(LoopHost.permission_required_error())
+        agent.ui_dirty = false
+        AppLoopSuite.update_host { mut s => s.guide_active = true }
+
+        LoopHost.TestControl.set_trusted(.On)
+        LoopHost.TestControl.push_control(77, .Settings)
+        assert agent_drain_controls(mut agent) == .None
+
+        assert agent.accessibility
+        assert !LoopHost.permission_guide_active()
+        assert !agent.accessibility_requested
+        assert agent.last_error == .None
+        assert agent.ui_dirty
+        assert LoopHost.TestControl.snapshot_host().status_accessibility == .On
+        assert LoopHost.TestControl.control_response(77) == .Some(.Ok(
+            "{\"accessibility\":true,\"active_workspaces\":[1,6],\"automatic\":false,\"hud\":true,\"last_error\":null,\"launch_at_login\":\"disabled\",\"update\":\"unavailable\",\"update_version\":null,\"version\":\"0.3.11\"}",
+        ))
+    }
+}
+
+test "app_loop: RestartKeepParked refuses mid-drag and hides a shown window overlay on exit" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.labs.window_overlay = true
+        let chord = init.settings.shortcuts.modifier.with_shift()
+        let agent = AppLoop.new(move init)
+        app_loop_test_settle_boot(mut agent)
+
+        // Resetting while the overlay is not shown does not publish a spurious .Hide.
+        agent_reset_window_overlay(mut agent)
+        assert LoopHost.TestControl.recorded_overlay_news().is_empty()
+
+        // Mid-drag with an idle worker is refused.
+        let win = test_window(10)
+        let start = test_rect(0, 0, 400, 300)
+        let moved = test_rect(120, 80, 400, 300)
+        gesture_tracker_begin_at(mut agent.gesture_tracker, [(win, start)], .Some((100, 20)))
+        let _ = gesture_tracker_preview(
+            mut agent.gesture_tracker,
+            { _ => .Some(moved) },
+            .Some((220, 100)),
+        )
+        assert gesture_tracker_is_dragging(agent.gesture_tracker)
+        LoopHost.TestControl.push_control(81, .RestartKeepParked)
+        assert agent_drain_controls(mut agent) == .None
+        assert LoopHost.TestControl.control_response(81)
+            == .Some(.Err("Spaceman is busy; retry restart"))
+        gesture_tracker_clear(mut agent.gesture_tracker)
+
+        // Show the Window overlay, then issue RestartKeepParked: .Hide is published before .Quit.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: chord
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(60))
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+        let status = AppLoopSuite.empty_status(test_ws(1))
+        status.window_overlay = .Some(UiWindowOverlay { displays: [] })
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move status)
+            focus_cues: UiFocusCues.default()
+        })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(90))
+        assert agent.tick() == .Continue
+        assert agent.input.overlay_hold().is_shown()
+
+        LoopHost.TestControl.push_control(82, .RestartKeepParked)
+        assert agent.tick() == .Quit
+        let news = LoopHost.TestControl.recorded_overlay_news()
+        assert news.len() == 2
+        assert news[0] is .Show
+        assert news[1] is .Hide
+    }
+}
+
+test "app_loop: window overlay ignores stale snapshot from prior hold and keeps queued snapshot" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.labs.window_overlay = true
+        let chord = init.settings.shortcuts.modifier.with_shift()
+        let agent = AppLoop.new(move init)
+        app_loop_test_settle_boot(mut agent)
+
+        // Hold 1 arms and dispatches Snapshot #1.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: chord
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(60))
+        assert agent.tick() == .Continue
+        let first = LoopHost.TestControl.take_worker_commands()
+        assert first.len() == 1
+        assert first[0] is .Action { action: .WindowOverlay { command: .Snapshot }, .. }
+
+        // Release Hold 1 while Snapshot #1 is still in flight, then arm and warm Hold 2.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: spaceman.Modifiers.default()
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: chord
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(60))
+        assert agent.tick() == .Continue
+        assert input_queue_has_window_overlay_snapshot(agent.pending_inputs)
+        assert agent.window_overlay.snapshot_pending
+
+        // Snapshot #1 returns: ignored as stale, and snapshot_pending stays true for Snapshot #2.
+        let stale = AppLoopSuite.empty_status(test_ws(1))
+        stale.window_overlay = .Some(UiWindowOverlay { displays: [] })
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move stale)
+            focus_cues: UiFocusCues.default()
+        })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.window_overlay.warm.is_none()
+        assert agent.window_overlay.snapshot_pending
+
+        // Releasing Hold 2 before Snapshot #2 dispatches drops it from pending_inputs.
+        AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+            modifiers: spaceman.Modifiers.default()
+            mouse: .Up
+        })
+        assert agent.tick() == .Continue
+        assert !input_queue_has_window_overlay_snapshot(agent.pending_inputs)
+        assert !agent.window_overlay.snapshot_pending
+    }
+}
+
+test "app_loop: coalesced restore clears next_restore_retry once started and completed" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.next_restore_retry == .None
+        let second = LoopHost.TestControl.take_worker_commands()
+        assert second.len() == 1
+        assert second[0] is .RestoreAll
+
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(1)))
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.next_restore_retry == .None
+        assert agent.worker.lifecycle == .Idle
+    }
+}
+
+test "app_loop: worker disconnect teardown runs once without churning UI or status text" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.current_status_text() == .Some("Worker stopped unexpectedly")
+
+        let snapshots_after = LoopHost.TestControl.snapshot_host().snapshots.len()
+        let custom = "Exit blocked \u{00b7} restoration unavailable"
+        LoopHost.set_status_text(custom)
+        agent.ui_dirty = false
+
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.current_status_text() == .Some(custom)
+        assert LoopHost.TestControl.snapshot_host().snapshots.len() == snapshots_after
+        assert !agent.ui_dirty
+    }
+}
+
+test "app_loop: disabled trackpad swipe is ignored without preempting in-flight retile" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.trackpad_swipe = false
+        init.settings.swipe_fingers = .Three
+        let agent = AppLoop.new(move init)
+        app_loop_test_settle_boot(mut agent)
+
+        assert worker_dispatch_send(
+            mut agent.worker,
+            .Action { action: .Retile, outputs: test_outputs() },
+        )
+        assert !LoopHost.TestControl.is_worker_cancelled()
+
+        LoopHost.TestControl.push_action(.Worker {
+            action: .Swipe { swipe: .Left, fingers: .Three, point: (100, 100) }
+        })
+        agent_drain_actions(mut agent)
+        assert input_queue_is_empty(agent.pending_inputs)
+        assert !LoopHost.TestControl.is_worker_cancelled()
+    }
+}
+
+test "app_loop: encodes snapshot as control settings JSON with approval, checking, named, and error" {
+    let .Ok(named_m) = (try spaceman.WorkspaceId.named('M')) else {
+        assert false
+        return
+    }
+    let snapshot = UiAgentSnapshot {
+        accessibility: true
+        automatic: false
+        hud: false
+        launch_at_login: .NeedsApproval
+        update: .Checking
+        active_workspaces: [spaceman.WorkspaceId.three(), named_m]
+        last_error: .Some("Hotkeys unavailable")
+        secure_input: .None
+        running_shortcuts: .None
+        shortcut_workspaces: .None
+        undo_ack: 0
+    }
+    let encoded = snapshot.to_settings_json("0.3.11")
+    assert encoded == "{\"accessibility\":true,\"active_workspaces\":[3,\"M\"],\"automatic\":false,\"hud\":false,\"last_error\":\"Hotkeys unavailable\",\"launch_at_login\":\"requires-approval\",\"update\":\"checking\",\"update_version\":null,\"version\":\"0.3.11\"}"
+}

@@ -1,0 +1,113 @@
+/// Package contract error for `spaceman.macos` and mapping from `SM_ERR_*` status codes.
+///
+/// Privacy invariant: error messages never include window titles or `AXDocument` values.
+namespace spaceman.macos
+
+/// Category of a `spaceman.macos` failure.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Error.Kind {
+    Unsupported
+    PermissionRequired
+    Invalid
+    NotFound
+    Cancelled
+    Unavailable
+    Gone
+    MainThread
+    Wire
+    Failed
+}
+
+/// Failure returned by fallible `Host`, `Platform`, and SMW1 codec operations.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+pub fn Error.new(kind: Error.Kind, message: str) -> Error {
+    Error { kind, message: message.clone() }
+}
+
+pub fn Error.unsupported() -> Error {
+    Error { kind: .Unsupported, message: "macOS platform operation is unsupported on this target" }
+}
+
+pub fn Error.wire(message: str) -> Error {
+    Error { kind: .Wire, message: message.clone() }
+}
+
+pub fn Error.to_str(error: Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Error {
+    fn show(error: Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Maps a native `SM_ERR_*` return code into `Error.Kind`.
+priv fn error_kind_from_status(code: i32) -> Error.Kind {
+    if code == SM_ERR_UNSUPPORTED {
+        .Unsupported
+    } else if code == SM_ERR_PERMISSION {
+        .PermissionRequired
+    } else if code == SM_ERR_INVALID {
+        .Invalid
+    } else if code == SM_ERR_NOT_FOUND {
+        .NotFound
+    } else if code == SM_ERR_CANCELLED {
+        .Cancelled
+    } else if code == SM_ERR_UNAVAILABLE {
+        .Unavailable
+    } else if code == SM_ERR_GONE {
+        .Gone
+    } else if code == SM_ERR_MAIN_THREAD {
+        .MainThread
+    } else {
+        .Failed
+    }
+}
+
+/// Maps a non-zero native `SM_ERR_*` status code and operation label into `Error`.
+priv fn error_from_status(code: i32, operation: str) -> Error {
+    let kind = error_kind_from_status(code)
+    let message = match kind {
+        .Unsupported => "$operation is unsupported on this target"
+        .PermissionRequired => "$operation requires Accessibility permission"
+        .Invalid => "$operation received invalid arguments"
+        .NotFound => "$operation target was not found"
+        .Cancelled => "$operation was cancelled"
+        .Unavailable => "$operation is temporarily unavailable"
+        .Gone => "$operation target is gone"
+        .MainThread => "$operation must run on the main thread"
+        .Wire => "$operation returned malformed wire data"
+        .Failed => "$operation failed (status $code)"
+    }
+    Error { kind, message }
+}
+
+/// Converts a `spaceman.macos.Error` into `spaceman.runtime.Backend.Error`.
+pub fn Error.to_backend_error(error: Error) -> spaceman.runtime.Backend.Error {
+    let kind: spaceman.runtime.Backend.Error.Kind = match error.kind {
+        .PermissionRequired => .PermissionRequired
+        .Cancelled => .Cancelled
+        .Unavailable | .Gone | .NotFound | .Unsupported | .MainThread => .Unavailable
+        .Invalid | .Wire | .Failed => .Snapshot
+    }
+    spaceman.runtime.Backend.Error { kind, message: error.message.clone() }
+}
+
+/// Converts a `spaceman.macos.Error` into `spaceman.runtime.LoopHost.Error`.
+pub fn Error.to_loop_host_error(
+    error: Error,
+    fallback: spaceman.runtime.LoopHost.Error.Kind,
+) -> spaceman.runtime.LoopHost.Error {
+    let kind: spaceman.runtime.LoopHost.Error.Kind = match error.kind {
+        .PermissionRequired => .PermissionRequired
+        .Unavailable | .Unsupported | .MainThread | .NotFound | .Gone => .Unavailable
+        _ => fallback
+    }
+    spaceman.runtime.LoopHost.Error { kind, message: error.message.clone() }
+}

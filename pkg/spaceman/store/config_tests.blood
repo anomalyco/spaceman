@@ -1,0 +1,327 @@
+/// Filesystem-backed config persistence tests for `spaceman.store`.
+///
+/// Ports the 11 deferred `save_workspace_monitor` tests from oracle `src/config/tests.rs` (9),
+/// `src/config/tests/launch.rs` (1), and `src/config/tests/swipe.rs` (1), plus atomic group-write
+/// permission preservation across `umask` and first-run `ctrl+alt` shortcut modifier parsing.
+namespace spaceman.store
+
+test "saving_a_workspace_monitor_keeps_hud_position" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-hud-position")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[settings]\nhud_position = \"top\"\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert saved.hud_position() == .Top
+        assert std.sys.Fs.read_text(path)?.contains("hud_position = \"top\"")
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_layout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[settings]\nlayout = \"columns\"\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert saved.layout() == .Columns
+        assert std.sys.Fs.read_text(path)?.contains("layout = \"columns\"")
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_the_labs_table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-labs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[labs]\nscratchpad = true\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.one(), .Secondary)?
+        assert saved.labs().scratchpad
+        assert load_config_at(path)?.labs().scratchpad
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_mouse_follows_focus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-mff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[settings]\nmouse_follows_focus = \"display\"\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert saved.mouse_follows_focus() == .Display
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_the_workspace_order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"W\"]\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        let order = saved.workspace_order()
+        assert order.len() == 3
+        assert order[0] == spaceman.WorkspaceId.one()
+        assert order[1] == spaceman.WorkspaceId.named('Q')?
+        assert order[2] == spaceman.WorkspaceId.named('W')?
+    }
+}
+
+test "save_workspace_monitor_persists_overrides_and_clears_built_in_defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "nested")
+        let path = std.path.join(dir, "config.toml")
+        let ws1 = spaceman.WorkspaceId.one()
+
+        let saved = save_workspace_monitor_at(path, ws1, .Secondary)?
+        let workspaces = spaceman.Workspaces.default()
+        saved.configure_workspaces(mut workspaces)
+        assert workspaces.assignment(ws1) == .Secondary
+        let written = std.sys.Fs.read_text(path)?
+        assert written.contains("monitor = \"secondary\"")
+
+        let reset = save_workspace_monitor_at(path, ws1, .Main)?
+        reset.configure_workspaces(mut workspaces)
+        assert workspaces.assignment(ws1) == .Main
+        let cleared = std.sys.Fs.read_text(path)?
+        assert !cleared.contains("[[workspaces]]")
+
+        let named = spaceman.WorkspaceId.named('D')?
+        let kept = save_workspace_monitor_at(path, named, .Main)?
+        let named_list = kept.named_workspaces()
+        assert named_list.len() == 1
+        assert named_list[0] == named
+        let kept_text = std.sys.Fs.read_text(path)?
+        assert kept_text.contains("workspace = \"D\"")
+    }
+}
+
+test "save_workspace_monitor_preserves_symlink_target_without_sidecar_files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let target = std.path.join(dir, "dotfiles.toml")
+        let link = std.path.join(dir, "config.toml")
+        std.sys.write_text(target, "version = 1\n")?
+        std.sys.Fs.symlink("dotfiles.toml", link)?
+
+        let _ = save_workspace_monitor_at(link, spaceman.WorkspaceId.two(), .Secondary)?
+
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        let written = std.sys.Fs.read_text(target)?
+        assert written.contains("monitor = \"secondary\"")
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_spacing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-spacing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let source = "version = 1\n[settings]\nsingle_window_max_width = 1440\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\nleft = 20\n"
+        std.sys.write_text(path, source)?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert saved.spacing().inner == 6
+        assert saved.spacing().left == 20
+        assert saved.spacing().single_window_max_width == 1440
+
+        let written = std.sys.Fs.read_text(path)?
+        // Keep the `outer` shorthand rather than expanding `bottom` and `right`.
+        assert written.contains("inner = 6")
+        assert written.contains("outer = 8")
+        assert written.contains("top = 0")
+        assert written.contains("left = 20")
+        assert !written.contains("bottom")
+        assert !written.contains("right")
+        let reloaded = load_config_at(path)?
+        assert reloaded.spacing().bottom == 8
+        assert reloaded.spacing().right == 8
+        assert reloaded.spacing().top == 0
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_shortcuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-shortcuts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let source = "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+left\" = \"move-direction left\"\n"
+        std.sys.write_text(path, source)?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert !saved.shortcuts().defaults
+        assert saved.shortcuts().bindings.len() == 1
+    }
+}
+
+test "save_workspace_monitor_preserves_launch_when_clearing_monitor_override" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-launch-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let source = "version = 1\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        std.sys.write_text(path, source)?
+
+        let ws2 = spaceman.WorkspaceId.two()
+        let saved = save_workspace_monitor_at(path, ws2, .Main)?
+        match saved.workspace_launch(ws2) {
+            .Some(bundle_id) => assert bundle_id == "com.tinyspeck.slackmacgap"
+            .None => assert false
+        }
+        let written = std.sys.Fs.read_text(path)?
+        assert !written.contains("monitor")
+        assert written.contains("launch = \"com.tinyspeck.slackmacgap\"")
+    }
+}
+
+test "saving_a_workspace_monitor_keeps_trackpad_swipe_threshold" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-swipe-threshold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        std.sys.write_text(path, "version = 1\n[settings]\ntrackpad_swipe_threshold = 6\n")?
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.two(), .Secondary)?
+        assert saved.trackpad_swipe_threshold() == spaceman.Swipe.Threshold.short()
+        assert std.sys.Fs.read_text(path)?.contains("trackpad_swipe_threshold = 6")
+    }
+}
+
+test "write_atomic_preserves_group_write_mode_across_umask" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-atomic-group-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+
+        write_atomic(path, b"one")?
+        set_path_mode(path, 0o664u32)?
+        write_atomic(path, b"two")?
+
+        assert std.sys.Fs.read_text(path)? == "two"
+        let meta = stat_follow(path)?
+        assert (meta.mode & 0o777u16) == 0o664u16
+    }
+}
+
+test "first_run_seeded_config_parses_with_ctrl_alt_modifier" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-first-run-modifier")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = std.path.join(dir, "config.toml")
+
+        assert seed_first_run_config_at(dir, path, { => true })?
+        let loaded = load_config_at(path)?
+        let expected = spaceman.Modifiers.parse("ctrl+alt")?
+        assert loaded.shortcuts().modifier == expected
+        assert loaded.shortcuts().modifier.source() == "ctrl+alt"
+    }
+}
+
+test "apply_config_edit_at_skips_write_when_unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-apply-unchanged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let source = "# Keep me.\nversion = 1\n"
+        std.sys.write_text(path, source)?
+        let before = stat_follow(path)?
+        assert before.file_id().is_some()
+
+        let edited = apply_config_edit_at(path, .SetHud { state: .On })?
+        assert edited.source == source
+        assert edited.revision == spaceman.config.source_revision(source)
+        let after = stat_follow(path)?
+        assert after.file_id() == before.file_id()
+        assert std.sys.Fs.read_text(path)? == source
+    }
+}
+
+test "apply_config_edit_at_rejects_invalid_file_without_modifying_it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-apply-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let invalid = "version = 99\n"
+        std.sys.write_text(path, invalid)?
+        let before = stat_follow(path)?
+
+        let result = try apply_config_edit_at(path, .SetHud { state: .Off })
+        match result {
+            .Err(error) => {
+                assert error.kind == .Invalid
+                assert std.text.starts_with(error.message, "$path: ")
+            }
+            .Ok(_) => assert false
+        }
+        assert stat_follow(path)?.file_id() == before.file_id()
+        assert std.sys.Fs.read_text(path)? == invalid
+    }
+}
+
+test "apply_config_edit_at_seeds_missing_file_only_when_changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-apply-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+
+        let unchanged = apply_config_edit_at(path, .SetHud { state: .On })?
+        assert unchanged.source == "version = 1\n"
+        assert unchanged.revision == spaceman.config.MISSING_CONFIG_REVISION
+        assert read_config_source_at(path)? == .None
+
+        let changed = apply_config_edit_at(path, .SetHud { state: .Off })?
+        assert !changed.config.hud()
+        assert changed.revision != spaceman.config.MISSING_CONFIG_REVISION
+        assert changed.revision == spaceman.config.source_revision(changed.source)
+        let written = std.sys.Fs.read_text(path)?
+        assert written == changed.source
+        assert std.text.starts_with(written, "version = 1\n")
+        assert written.contains("hud = false")
+    }
+}
+
+test "save_workspace_monitor_creates_missing_file_for_default_assignment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-config-default-create")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+
+        let saved = save_workspace_monitor_at(path, spaceman.WorkspaceId.one(), .Main)?
+        assert saved.workspace_monitor(spaceman.WorkspaceId.one()) == .Main
+        assert std.sys.Fs.read_text(path)? == "version = 1\n"
+    }
+}
+
+test "format_config_error_preserves_symlink_depth_message" {
+    let depth_msg = "too many levels of symbolic links while resolving /tmp/config.toml"
+    assert format_config_error(std.sys.io(.Invalid, depth_msg)) == depth_msg
+    assert format_config_error(std.sys.io(.Invalid, "/tmp/config.toml"))
+        == "Invalid argument (os error 22)"
+}
+
+test "write_atomic_preserves_special_mode_bits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-atomic-special-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+
+        write_atomic(path, b"one")?
+        set_path_mode(path, 0o1600u32)?
+        write_atomic(path, b"two")?
+
+        assert std.sys.Fs.read_text(path)? == "two"
+        let meta = stat_follow(path)?
+        assert (meta.mode & 0o7777u16) == 0o1600u16
+    }
+}

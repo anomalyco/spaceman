@@ -1,0 +1,303 @@
+/// Bounds-checked little-endian SMW1 binary writer, reader, and sensitive-buffer wiping helpers.
+///
+/// Strings are length-prefixed (`u32 byte_len + raw UTF-8`) so embedded NUL bytes never truncate.
+/// Zero `std.Unsafe`: `std.mem.volatile_zero` is a safe intrinsic.
+namespace spaceman.macos
+
+/// Maximum single SMW1 payload accepted when growing a reply buffer from `copy_pending` (64 MiB).
+priv const WIRE_MAX_REPLY_BYTES: u64 = 67_108_864u64
+
+/// Byte-offset cursor over a borrowed `[u8]` SMW1 buffer.
+@derive(Copy, Eq, Show)
+priv struct WireCursor {
+    priv at: u64
+}
+
+
+priv fn wire_cursor_new() -> WireCursor {
+    WireCursor { at: 0 }
+}
+
+priv fn wire_remaining(data: [u8], cursor: WireCursor) -> u64 {
+    if cursor.at <= data.len() {
+        data.len() - cursor.at
+    } else {
+        0
+    }
+}
+
+priv fn wire_require(data: [u8], cursor: WireCursor, need: u64) fails { Error } {
+    if wire_remaining(data, cursor) < need {
+        fail Error.wire("truncated SMW1 payload")
+    }
+}
+
+priv fn wire_expect_end(data: [u8], cursor: WireCursor) fails { Error } {
+    if cursor.at != data.len() {
+        fail Error.wire("trailing bytes in SMW1 payload")
+    }
+}
+
+priv fn wire_wipe_slice(mut bytes: [u8]) {
+    std.mem.volatile_zero(mut bytes)
+}
+
+
+// ---------------------------------------------------------------------------
+// Writer helpers (`mut out: Vec<u8>` first per Blood Canon)
+// ---------------------------------------------------------------------------
+
+priv fn wire_begin(kind: u16, initial_capacity: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(std.num.max(initial_capacity, 8u64))
+    wire_write_header(mut out, kind)
+    out
+}
+
+priv fn wire_write_header(mut out: Vec<u8>, kind: u16) {
+    out.push_u32_le(SM_WIRE_MAGIC)
+    out.push_u16_le(SM_WIRE_VERSION)
+    out.push_u16_le(kind)
+}
+
+priv fn wire_write_u8(mut out: Vec<u8>, value: u8) {
+    out.push(value)
+}
+
+priv fn wire_write_u16(mut out: Vec<u8>, value: u16) {
+    out.push_u16_le(value)
+}
+
+priv fn wire_write_u32(mut out: Vec<u8>, value: u32) {
+    out.push_u32_le(value)
+}
+
+priv fn wire_write_u64(mut out: Vec<u8>, value: u64) {
+    out.push_u64_le(value)
+}
+
+priv fn wire_write_i32(mut out: Vec<u8>, value: i32) {
+    out.push_u32_le(value.to_u32())
+}
+
+priv fn wire_write_i64(mut out: Vec<u8>, value: i64) {
+    out.push_u64_le(value.to_u64())
+}
+
+priv fn wire_write_f32(mut out: Vec<u8>, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn wire_write_f64(mut out: Vec<u8>, value: f64) {
+    out.push_u64_le(std.f64.to_bits(value))
+}
+
+priv fn wire_write_str(mut out: Vec<u8>, value: str) {
+    let len = std.num.min(value.len(), std.u32.MAX.to_u64())
+    out.push_u32_le(len.to_u32())
+    if len > 0 {
+        out.push_str_range(value, 0, len)
+    }
+}
+
+priv fn wire_write_optional_str(mut out: Vec<u8>, value: Option<str>) {
+    match value {
+        .Some(text) => {
+            out.push(1u8)
+            wire_write_str(mut out, text)
+        }
+        .None => out.push(0u8)
+    }
+}
+
+priv fn wire_write_rect(mut out: Vec<u8>, rect: spaceman.Rect) {
+    wire_write_i32(mut out, rect.x)
+    wire_write_i32(mut out, rect.y)
+    wire_write_i32(mut out, rect.width)
+    wire_write_i32(mut out, rect.height)
+}
+
+priv fn wire_write_app_id(mut out: Vec<u8>, app: spaceman.AppInstanceId) {
+    wire_write_u64(mut out, app.launched_at)
+    wire_write_i32(mut out, app.pid)
+}
+
+priv fn wire_write_window_id(mut out: Vec<u8>, window: spaceman.PhysicalWindowId) {
+    wire_write_u64(mut out, window.app.launched_at)
+    wire_write_i32(mut out, window.app.pid)
+    wire_write_u32(mut out, window.window_id)
+}
+
+priv fn wire_write_workspace(mut out: Vec<u8>, workspace: spaceman.WorkspaceId) {
+    out.push(workspace.unique_key())
+}
+
+priv fn wire_write_optional_workspace(mut out: Vec<u8>, workspace: Option<spaceman.WorkspaceId>) {
+    match workspace {
+        .Some(id) => out.push(id.unique_key())
+        .None => out.push(0u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader helpers
+// ---------------------------------------------------------------------------
+
+priv fn wire_read_u8(data: [u8], mut cursor: WireCursor) -> u8 fails { Error } {
+    wire_require(data, cursor, 1)?
+    let value = data[cursor.at]
+    cursor.at += 1
+    value
+}
+
+priv fn wire_read_bool(data: [u8], mut cursor: WireCursor) -> bool fails { Error } {
+    let raw = wire_read_u8(data, mut cursor)?
+    if raw == 0u8 {
+        false
+    } else if raw == 1u8 {
+        true
+    } else {
+        fail Error.wire("invalid boolean byte in SMW1 payload")
+    }
+}
+
+priv fn wire_read_u16(data: [u8], mut cursor: WireCursor) -> u16 fails { Error } {
+    wire_require(data, cursor, 2)?
+    let value = std.bytes.load_u16_le(data, cursor.at)
+    cursor.at += 2
+    value
+}
+
+priv fn wire_read_u32(data: [u8], mut cursor: WireCursor) -> u32 fails { Error } {
+    wire_require(data, cursor, 4)?
+    let value = std.bytes.load_u32_le(data, cursor.at)
+    cursor.at += 4
+    value
+}
+
+priv fn wire_read_u64(data: [u8], mut cursor: WireCursor) -> u64 fails { Error } {
+    wire_require(data, cursor, 8)?
+    let value = std.bytes.load_u64_le(data, cursor.at)
+    cursor.at += 8
+    value
+}
+
+priv fn wire_read_i32(data: [u8], mut cursor: WireCursor) -> i32 fails { Error } {
+    wire_require(data, cursor, 4)?
+    let value = std.bytes.load_i32_le(data, cursor.at)
+    cursor.at += 4
+    value
+}
+
+priv fn wire_read_i64(data: [u8], mut cursor: WireCursor) -> i64 fails { Error } {
+    wire_require(data, cursor, 8)?
+    let value = std.bytes.load_i64_le(data, cursor.at)
+    cursor.at += 8
+    value
+}
+
+priv fn wire_read_f32(data: [u8], mut cursor: WireCursor) -> f32 fails { Error } {
+    let bits = wire_read_u32(data, mut cursor)?
+    std.f32.from_bits(bits)
+}
+
+priv fn wire_read_f64(data: [u8], mut cursor: WireCursor) -> f64 fails { Error } {
+    let bits = wire_read_u64(data, mut cursor)?
+    std.f64.from_bits(bits)
+}
+
+priv fn wire_read_header(data: [u8], mut cursor: WireCursor, expected_kind: u16) fails { Error } {
+    let magic = wire_read_u32(data, mut cursor)?
+    let version = wire_read_u16(data, mut cursor)?
+    let kind = wire_read_u16(data, mut cursor)?
+    if magic != SM_WIRE_MAGIC {
+        fail Error.wire("invalid SMW1 magic")
+    }
+    if version != SM_WIRE_VERSION {
+        fail Error.wire("unsupported SMW1 version $version")
+    }
+    if kind != expected_kind {
+        fail Error.wire("unexpected SMW1 kind $kind (expected $expected_kind)")
+    }
+}
+
+priv fn wire_read_str(data: [u8], mut cursor: WireCursor) -> str fails { Error } {
+    let len = wire_read_u32(data, mut cursor)?.to_u64()
+    wire_require(data, cursor, len)?
+    let start = cursor.at
+    let end = start + len
+    cursor.at = end
+    match try std.bytes.to_str(data[start..end]) {
+        .Ok(text) => text
+        .Err(_) => fail Error.wire("invalid UTF-8 in SMW1 string")
+    }
+}
+
+priv fn wire_read_optional_str(data: [u8], mut cursor: WireCursor) -> Option<str> fails { Error } {
+    let tag = wire_read_u8(data, mut cursor)?
+    if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(wire_read_str(data, mut cursor)?)
+    } else {
+        fail Error.wire("invalid optional-string tag in SMW1 payload")
+    }
+}
+
+priv fn wire_read_rect(data: [u8], mut cursor: WireCursor) -> spaceman.Rect fails { Error } {
+    let x = wire_read_i32(data, mut cursor)?
+    let y = wire_read_i32(data, mut cursor)?
+    let width = wire_read_i32(data, mut cursor)?
+    let height = wire_read_i32(data, mut cursor)?
+    spaceman.Rect { x, y, width, height }
+}
+
+priv fn wire_read_app_id(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> spaceman.AppInstanceId fails { Error } {
+    let launched_at = wire_read_u64(data, mut cursor)?
+    let pid = wire_read_i32(data, mut cursor)?
+    spaceman.AppInstanceId { pid, launched_at }
+}
+
+priv fn wire_read_window_id(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> spaceman.PhysicalWindowId fails { Error } {
+    let launched_at = wire_read_u64(data, mut cursor)?
+    let pid = wire_read_i32(data, mut cursor)?
+    let window_id = wire_read_u32(data, mut cursor)?
+    spaceman.PhysicalWindowId {
+        app: spaceman.AppInstanceId { pid, launched_at }
+        window_id
+    }
+}
+
+priv fn wire_decode_workspace(raw: u8) -> spaceman.WorkspaceId fails { Error } {
+    if raw == 0u8 || raw.to_u64() > spaceman.WORKSPACE_TOTAL_SLOTS {
+        fail Error.wire("invalid workspace key $raw in SMW1 payload")
+    }
+    spaceman.WorkspaceId.from_index((raw - 1u8).to_u64())
+}
+
+priv fn wire_decode_direction(raw: u8) -> spaceman.Direction fails { Error } {
+    if raw == SM_DIR_LEFT {
+        .Left
+    } else if raw == SM_DIR_UP {
+        .Up
+    } else if raw == SM_DIR_DOWN {
+        .Down
+    } else if raw == SM_DIR_RIGHT {
+        .Right
+    } else {
+        fail Error.wire("invalid direction code $raw in SMW1 payload")
+    }
+}
+
+/// Decodes a raw UTF-8 slice returned by a non-SMW1 string C call (such as `bundle_id`).
+priv fn wire_utf8_to_str(data: [u8], operation: str) -> str fails { Error } {
+    match try std.bytes.to_str(data) {
+        .Ok(text) => text
+        .Err(_) => fail Error.wire("$operation returned invalid UTF-8")
+    }
+}

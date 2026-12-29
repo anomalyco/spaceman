@@ -1,0 +1,235 @@
+/// Shared filesystem, bounded process, and JSON comparison primitives for `spaceman-dev` parity runners.
+namespace spaceman_dev
+
+/// `std.sys.RawCommand` in Blood v0.0.26 has no `timeout_ns`, so raw non-UTF-8 arguments are
+/// encoded as POSIX `%b` octal `\0NNN` escapes, decoded via `printf -v`, and passed to `exec` so
+/// `std.sys.run_bytes` owns and kills the process group on timeout.
+priv const RAW_ARG_SCRIPT: str =
+    "printf -v p '%b' \"\x243\"; exec \"\x241\" \"\x242\" \"\x24p\""
+
+/// `std.sys.Stream` in Blood v0.0.26 has no `Fd` or `ClosedPipe` variant. The right-hand subshell
+/// closes its read end (`0<&-`) before touching the ready marker so the left-hand subshell always
+/// execs `binary` with stdout wired to an already-closed pipe.
+priv const EPIPE_PRE_CLOSED_SCRIPT: str =
+    "r=\x241; a=\x242; b=\x243; shift 3; { while [ ! -e \"\x24r\" ]; do :; done; exec -a \"\x24a\" \"\x24b\" \"\x24@\"; } | { exec 0<&-; : > \"\x24r\"; }; exit \"\x24{PIPESTATUS[0]}\""
+
+/// Reads a single byte from `binary`'s stdout into the marker file via `/bin/dd`, then closes the
+/// read end so subsequent writes hit `EPIPE` under a bounded process-group deadline.
+priv const EPIPE_AFTER_FIRST_BYTE_SCRIPT: str =
+    "m=\x241; a=\x242; b=\x243; shift 3; { exec -a \"\x24a\" \"\x24b\" \"\x24@\"; } | { /bin/dd bs=1 count=1 of=\"\x24m\" 2>/dev/null; exec 0<&-; }; exit \"\x24{PIPESTATUS[0]}\""
+
+@derive(Copy, Eq)
+priv enum EpipeMode {
+    PreClosed
+    AfterFirstByte
+}
+
+priv struct EpipeSpec {
+    priv binary: str
+    priv argv0: str
+    priv mode: EpipeMode
+    priv scratch_dir: str
+    priv tag: str
+    priv timeout_ns: u64
+}
+
+priv struct EpipeResult {
+    priv returncode: i32
+    priv stderr: Vec<u8>
+    priv saw_first_byte: bool
+}
+
+priv fn remove_os_best_effort(path: std.path.OsPath) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_os(path) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+priv fn exit_to_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0 - number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn encode_octal_arg(raw_arg: [u8], label: str) -> str fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(raw_arg.len() * 5)
+    for i in 0..raw_arg.len() {
+        let b = raw_arg[i]
+        if b == 0u8 {
+            fail std.sys.io(.Invalid, label)
+        }
+        out.push_byte('\\')
+        out.push_byte('0')
+        out.push_byte('0' + (b / 64u8))
+        out.push_byte('0' + ((b / 8u8) % 8u8))
+        out.push_byte('0' + (b % 8u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Runs `binary subcommand <raw_arg>` with a raw-byte argument (no embedded NUL) under
+/// `timeout_ns`, killing the process group on deadline via `std.sys.run_bytes`.
+priv fn run_raw_arg_timed(
+    binary: str,
+    subcommand: str,
+    raw_arg: [u8],
+    move env: Vec<str>,
+    timeout_ns: u64,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let encoded = encode_octal_arg(raw_arg, binary)?
+    let command_args = Vec.with_capacity<str>(6)
+    command_args.push("-c")
+    command_args.push(RAW_ARG_SCRIPT.clone())
+    command_args.push("_")
+    command_args.push(binary.clone())
+    command_args.push(subcommand.clone())
+    command_args.push(move encoded)
+    let command = std.sys.Command {
+        program: "/bin/bash",
+        args: command_args,
+        cwd: "",
+        env: .Some(move env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns,
+    }
+    let output = std.sys.run_bytes(command, 0)?
+    if output.truncated {
+        fail std.sys.io(.Invalid, binary)
+    }
+    output
+}
+
+/// Runs `spec.binary` with stdout wired to a pipe closed either before `exec` or after its first
+/// byte, with `SIGPIPE` reset to `SIG_DFL` and `spec.timeout_ns` enforced on the process group.
+priv fn run_epipe_timed(
+    spec: EpipeSpec,
+    args: [str],
+    move env: Vec<str>,
+) -> EpipeResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let marker_path = std.path.join(spec.scratch_dir, "marker-${spec.tag}")
+    let err_path = std.path.join(spec.scratch_dir, "stderr-${spec.tag}")
+    let script = match spec.mode {
+        .PreClosed => EPIPE_PRE_CLOSED_SCRIPT.clone()
+        .AfterFirstByte => EPIPE_AFTER_FIRST_BYTE_SCRIPT.clone()
+    }
+    let command_args = Vec.with_capacity<str>(args.len() + 6)
+    command_args.push("-c")
+    command_args.push(move script)
+    command_args.push("_")
+    command_args.push(marker_path.clone())
+    command_args.push(spec.argv0.clone())
+    command_args.push(spec.binary.clone())
+    for arg in args {
+        command_args.push(arg.clone())
+    }
+    let command = std.sys.Command {
+        program: "/bin/bash",
+        args: command_args,
+        cwd: "",
+        env: .Some(move env),
+        stdout: .Null,
+        stderr: .File { path: err_path.clone(), append: false },
+        timeout_ns: spec.timeout_ns,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .File { path: err_path.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    let status = std.sys.IoChild.wait(move child)?
+    let stderr = std.sys.Fs.read(err_path)?
+    let saw_first_byte = match spec.mode {
+        .PreClosed => false
+        .AfterFirstByte => match try std.sys.Fs.read(marker_path) {
+            .Ok(bytes) => !bytes.is_empty()
+            .Err(err) => if err.kind is .NotFound { false } else { fail err }
+        }
+    }
+    EpipeResult {
+        returncode: exit_to_code(status),
+        stderr,
+        saw_first_byte,
+    }
+}
+
+priv fn json_numbers_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    if left is .Number { value: ln } && right is .Number { value: rn } && ln.text == rn.text {
+        return true
+    }
+    if left.as_i64() is .Some(li) && right.as_i64() is .Some(ri) {
+        return li == ri
+    }
+    if left.as_u64() is .Some(lu) && right.as_u64() is .Some(ru) {
+        return lu == ru
+    }
+    if left.as_f64() is .Some(lf) && right.as_f64() is .Some(rf) {
+        return lf == rf
+    }
+    false
+}
+
+/// Order-independent JSON value equality (last duplicate object key wins).
+priv fn json_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => right is .Null
+        .Bool { value: lb } => match right {
+            .Bool { value: rb } => lb == rb
+            _ => false
+        }
+        .Number => if right is .Number {
+            json_numbers_equal(left, right)
+        } else {
+            false
+        }
+        .Str { value: ls } => match right {
+            .Str { value: rs } => ls == rs
+            _ => false
+        }
+        .List { items: litems } => match right {
+            .List { items: ritems } => {
+                if litems.len() != ritems.len() {
+                    return false
+                }
+                for i in 0..litems.len() {
+                    if !json_equal(litems[i], ritems[i]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .Object { keys: lkeys, values: lvals } => match right {
+            .Object { keys: rkeys, values: rvals } => {
+                let llen = std.num.min<u64>(lkeys.len(), lvals.len())
+                let rlen = std.num.min<u64>(rkeys.len(), rvals.len())
+                let lset = std.BTreeSet.new<str>()
+                for i in 0..llen {
+                    let _ = lset.insert(lkeys[i].clone())
+                }
+                let rset = std.BTreeSet.new<str>()
+                for i in 0..rlen {
+                    let _ = rset.insert(rkeys[i].clone())
+                }
+                if lset.len() != rset.len() {
+                    return false
+                }
+                for key in lset.to_vec_cloned() {
+                    let .Ok(lv) = (try left.get(key)) else { return false }
+                    let .Ok(rv) = (try right.get(key)) else { return false }
+                    if !json_equal(lv, rv) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}

@@ -1,0 +1,546 @@
+/// `spaceman rules` subcommands (`list`, `add`, `remove`) matching the frozen Spaceman 0.3.11
+/// oracle.
+namespace spaceman_cli
+
+priv const ONE_RULE_ACTION: str = "specify only one of --workspace, --float, --pin, --tile, or --ignore"
+
+@derive(Copy, Eq, Show)
+priv enum RuleAction {
+    Workspace { workspace: spaceman.WorkspaceId }
+    Float
+    Pin
+    Tile
+    Ignore
+}
+
+@derive(Eq, Show)
+priv struct RuleAddOptions {
+    priv app: Option<str>
+    priv title: Option<str>
+    priv title_contains: Option<str>
+    priv action: RuleAction
+    /// `--windows first|all`, written as the route rule's `windows` key.
+    priv windows: Option<spaceman.RouteWindows>
+    priv position: Option<u64>
+    priv format: OutputFormat
+}
+
+@derive(Eq, Show)
+priv enum RuleRemoveTarget {
+    Index { position: u64 }
+    App { bundle_id: str }
+}
+
+/// Runs `spaceman rules <subcommand> [args...]`.
+pub fn run_rules(
+    executable: str,
+    args: [str],
+    path_override: Option<str>,
+) -> Outcome needs { std.sys.Env, std.sys.Fs } {
+    if args.is_empty() {
+        return Outcome.usage(rules_help(executable))
+    }
+    let sub = args[0].clone()
+    let rest = tail_args(args)
+    let wants_help = is_help_flag(sub)
+        || sub == "help"
+        || (if sub == "add" {
+            rules_add_requests_help(rest.view_of())
+        } else {
+            has_help_flag(rest.view_of())
+        })
+    if wants_help {
+        return Outcome.ok(rules_help(executable))
+    }
+
+    let result = match sub {
+        "list" => try run_rules_list(rest.view_of(), path_override)
+        "add" => try run_rules_add(rest.view_of(), path_override)
+        "remove" => try run_rules_remove(rest.view_of(), path_override)
+        _ => {
+            return Outcome.usage(
+                "unknown rules subcommand: $sub\n\n${rules_help(executable)}",
+            )
+        }
+    }
+
+    match result {
+        .Ok(output) => Outcome.ok(output)
+        .Err(error) => Outcome.err(error.to_str())
+    }
+}
+
+priv fn run_rules_list(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if !positional.is_empty() {
+        fail Error { message: "unexpected argument: ${positional[0]}" }
+    }
+    let path = resolve_config_path(path_override)?
+    let (doc, _) = ConfigDocument.load_at(path)?
+    if format == .Json {
+        let views = doc.rule_views()
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_array("rules", { w =>
+                for rule in views {
+                    rule.write_json(mut w)
+                }
+            })
+        }
+        return to_json_pretty(w.finish())?
+    }
+    if doc.rules.is_empty() {
+        return "No rules configured."
+    }
+    let lines = Vec.with_capacity<str>(doc.rules.len())
+    for i in 0..doc.rules.len() {
+        let number = i + 1
+        let summary = format_rule_summary(doc.rules[i])
+        lines.push("$number. $summary")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn rules_add_requests_help(args: [str]) -> bool {
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        if is_help_flag(arg) {
+            return true
+        }
+        let takes_value = match arg {
+            "--app" | "--bundle-id" | "--title" | "--title-contains" | "--workspace" | "--windows" | "--position" => true
+            _ => false
+        }
+        if takes_value {
+            index += 2
+        } else {
+            index += 1
+        }
+    }
+    false
+}
+
+priv fn split_long_flag(arg: str) -> (str, Option<str>) {
+    if (try std.text.split_once(arg, "=")) is .Ok(pair) {
+        if pair.before.starts_with("--") {
+            return (pair.before, .Some(pair.after))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn next_rule_flag_value(
+    mut index: u64,
+    args: [str],
+    flag: str,
+    inline_value: Option<str>,
+) -> str fails { Error } {
+    if inline_value is .Some(value) {
+        return value.clone()
+    }
+    index += 1
+    if index < args.len() {
+        return args[index].clone()
+    }
+    fail Error { message: "missing value for $flag" }
+}
+
+priv fn parse_rules_add_options(args: [str]) -> RuleAddOptions fails { Error } {
+    let app: Option<str> = .None
+    let title: Option<str> = .None
+    let title_contains: Option<str> = .None
+    let action: Option<RuleAction> = .None
+    let position: Option<u64> = .None
+    let windows: Option<spaceman.RouteWindows> = .None
+    let format: OutputFormat = .Text
+
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        let (flag, inline_value) = split_long_flag(arg)
+        match flag {
+            "--app" | "--bundle-id" => {
+                if app.is_some() {
+                    fail Error { message: "$flag specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                try {
+                    spaceman.config.validate_bundle_id(value)?
+                } catch {
+                    reason => fail Error { message: "$flag ${reason.to_str()}" }
+                }
+                app = .Some(move value)
+            }
+            "--title" => {
+                if title.is_some() {
+                    fail Error { message: "--title specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                if value.is_empty() {
+                    fail Error { message: "--title cannot be empty" }
+                }
+                title = .Some(move value)
+            }
+            "--title-contains" => {
+                if title_contains.is_some() {
+                    fail Error { message: "--title-contains specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                if value.is_empty() {
+                    fail Error { message: "--title-contains cannot be empty" }
+                }
+                title_contains = .Some(move value)
+            }
+            "--workspace" => {
+                if action.is_some() {
+                    fail Error { message: ONE_RULE_ACTION }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                let workspace = parse_workspace_arg(value)?
+                action = .Some(.Workspace(workspace))
+            }
+            "--float" => {
+                if inline_value.is_some() {
+                    fail Error { message: "--float does not take a value" }
+                }
+                if action.is_some() {
+                    fail Error { message: ONE_RULE_ACTION }
+                }
+                action = .Some(.Float)
+            }
+            "--pin" => {
+                if inline_value.is_some() {
+                    fail Error { message: "--pin does not take a value" }
+                }
+                if action.is_some() {
+                    fail Error { message: ONE_RULE_ACTION }
+                }
+                action = .Some(.Pin)
+            }
+            "--tile" => {
+                if inline_value.is_some() {
+                    fail Error { message: "--tile does not take a value" }
+                }
+                if action.is_some() {
+                    fail Error { message: ONE_RULE_ACTION }
+                }
+                action = .Some(.Tile)
+            }
+            "--ignore" => {
+                if inline_value.is_some() {
+                    fail Error { message: "--ignore does not take a value" }
+                }
+                if action.is_some() {
+                    fail Error { message: ONE_RULE_ACTION }
+                }
+                action = .Some(.Ignore)
+            }
+            "--windows" => {
+                if windows.is_some() {
+                    fail Error { message: "--windows specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                let .Some(parsed) = spaceman.RouteWindows.parse(value) else {
+                    let quoted = spaceman.format_debug_str(value)
+                    fail Error { message: "--windows takes \"first\" or \"all\", got $quoted" }
+                }
+                windows = .Some(parsed)
+            }
+            "--position" => {
+                if position.is_some() {
+                    fail Error { message: "--position specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                let parsed = match spaceman.parse_rust_u64(value) {
+                    .Some(number) if number > 0 => number
+                    _ => {
+                        let quoted = spaceman.format_debug_str(value)
+                        fail Error {
+                            message: "--position must be a positive 1-based integer, got $quoted"
+                        }
+                    }
+                }
+                position = .Some(parsed)
+            }
+            "--json" => {
+                if inline_value.is_some() {
+                    fail Error { message: "--json does not take a value" }
+                }
+                format = .Json
+            }
+            _ => fail Error { message: "unknown argument for rules add: $arg" }
+        }
+        index += 1
+    }
+
+    if app.is_none() && title.is_none() && title_contains.is_none() {
+        fail Error { message: "rules add requires --app <bundle-id> (or --title <title>)" }
+    }
+    let .Some(chosen_action) = action else {
+        fail Error {
+            message: "rules add requires one of --workspace <ws>, --float, --pin, --tile, or --ignore"
+        }
+    }
+    if windows.is_some() && !(chosen_action is .Workspace(_)) {
+        fail Error { message: "--windows applies only to a route rule; add --workspace <ws>" }
+    }
+
+    RuleAddOptions {
+        app: move app
+        title: move title
+        title_contains: move title_contains
+        action: chosen_action
+        windows
+        position
+        format
+    }
+}
+
+priv fn run_rules_add(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let options = parse_rules_add_options(args)?
+    let path = resolve_config_path(path_override)?
+    apply_rules_add_at(path, move options)?
+}
+
+priv fn apply_rules_add_at(
+    path: str,
+    move options: RuleAddOptions,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let action_pair: (str, Option<spaceman.WorkspaceId>) = match options.action {
+        .Workspace(target) => ("route", .Some(target))
+        .Float => ("float", .None)
+        .Pin => ("pin", .None)
+        .Tile => ("tile", .None)
+        .Ignore => ("ignore", .None)
+    }
+    let (action_name, workspace) = move action_pair
+    let requested_position = options.position
+    let format = options.format
+    let rule = RuleDocument {
+        bundle_id: move options.app
+        title: move options.title
+        title_contains: move options.title_contains
+        action: move action_name
+        workspace
+        windows: options.windows
+    }
+
+    let display_index = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        let insert_at = match requested_position {
+            .Some(position) => {
+                let max_position = doc.rules.len() + 1
+                if position > max_position {
+                    return .Err(Error {
+                        message: "--position $position is out of range (valid: 1..=$max_position)"
+                    })
+                }
+                position - 1
+            }
+            .None => doc.rules.len()
+        }
+        let change: EditChange = .Changed
+        match try doc.rules.insert(insert_at, rule.clone()) {
+            .Ok(_) => .Ok((insert_at + 1, change))
+            .Err(_) => .Err(Error { message: "rule position out of range" })
+        }
+    })?
+
+    if format == .Json {
+        let added = RuleView.from_document(display_index, rule)
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.key("rule")
+            added.write_json(mut w)
+        }
+        to_json_pretty(w.finish())?
+    } else {
+        let summary = format_rule_summary(rule)
+        "added rule $display_index: $summary"
+    }
+}
+
+priv fn is_all_ascii_digits(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if !std.text.is_ascii_digit(text.byte(at)) {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn parse_rules_remove_args(args: [str]) -> (RuleRemoveTarget, OutputFormat) fails { Error } {
+    let format: OutputFormat = .Text
+    let explicit_app: Option<str> = .None
+    let positional: Vec<str> = []
+    let index: u64 = 0
+    let after_double_dash = false
+
+    while index < args.len() {
+        let arg = args[index]
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true
+            index += 1
+            continue
+        }
+        if !after_double_dash {
+            let (flag, inline_value) = split_long_flag(arg)
+            match flag {
+                "--json" => {
+                    if inline_value.is_some() {
+                        fail Error { message: "--json does not take a value" }
+                    }
+                    format = .Json
+                    index += 1
+                    continue
+                }
+                "--app" | "--bundle-id" => {
+                    if explicit_app.is_some() {
+                        fail Error { message: "$flag specified more than once" }
+                    }
+                    let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                    if spaceman.trimmed_unicode(value).is_empty() {
+                        fail Error { message: "$flag cannot be empty" }
+                    }
+                    explicit_app = .Some(move value)
+                    index += 1
+                    continue
+                }
+                other if other.starts_with("-") => {
+                    fail Error { message: "unknown option for rules remove: $arg" }
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone())
+        index += 1
+    }
+
+    match move explicit_app {
+        .Some(bundle_id) => {
+            if positional.is_empty() {
+                (.App(move bundle_id), format)
+            } else {
+                fail Error {
+                    message: "pass either --app <bundle-id> or a positional <index-or-bundle-id>, not both"
+                }
+            }
+        }
+        .None => {
+            if positional.len() != 1 {
+                fail Error {
+                    message: "usage: spaceman rules remove (<index-or-bundle-id> | --app <bundle-id>) [--json]"
+                }
+            }
+            let target = positional[0].clone()
+            if !target.is_empty() && is_all_ascii_digits(target) {
+                let parsed = match spaceman.parse_rust_u64(target) {
+                    .Some(number) if number > 0 => number
+                    _ => {
+                        let quoted = spaceman.format_debug_str(target)
+                        fail Error {
+                            message: "rule index must be a positive 1-based integer, got $quoted"
+                        }
+                    }
+                }
+                (.Index(parsed), format)
+            } else if spaceman.trimmed_unicode(target).is_empty() {
+                fail Error { message: "bundle ID cannot be empty" }
+            } else {
+                (.App(move target), format)
+            }
+        }
+    }
+}
+
+priv fn run_rules_remove(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (target, format) = parse_rules_remove_args(args)?
+    let path = resolve_config_path(path_override)?
+
+    let (removed, remaining) = ConfigDocument.edit_locked_removing(path, { mut doc: ConfigDocument =>
+        let removed_views: Vec<RuleView> = []
+        let positions: Vec<u64> = []
+        match target {
+            .Index(position) => {
+                if position == 0 || position > doc.rules.len() {
+                    let count = doc.rules.len()
+                    return .Err(Error {
+                        message: "rule index $position is out of range ($count rules configured)"
+                    })
+                }
+                let .Ok(rule) = (try doc.rules.remove(position - 1)) else {
+                    return .Err(Error { message: "rule index out of range" })
+                }
+                removed_views.push(RuleView.from_document(position, rule))
+                positions.push(position - 1)
+            }
+            .App(bundle_id) => {
+                let existing = std.mem.replace(mut doc.rules, [])
+                let kept = Vec.with_capacity<RuleDocument>(existing.len())
+                let index: u64 = 0
+                for rule in move existing {
+                    let matches_app = match rule.bundle_id {
+                        .Some(value) => spaceman.same_bundle_id(value, bundle_id)
+                        .None => false
+                    }
+                    if matches_app {
+                        removed_views.push(RuleView.from_document(index + 1, rule))
+                        positions.push(index)
+                    } else {
+                        kept.push(move rule)
+                    }
+                    index += 1
+                }
+                doc.rules = move kept
+                if removed_views.is_empty() {
+                    let quoted = spaceman.format_debug_str(bundle_id)
+                    return .Err(Error { message: "no rules found for bundle_id $quoted" })
+                }
+            }
+        }
+        let left = doc.rules.len()
+        let removed_positions: Option<Vec<u64>> = .Some(move positions)
+        .Ok(((move removed_views, left), move removed_positions))
+    })?
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_array("removed", { w =>
+                for entry in removed {
+                    entry.write_json(mut w)
+                }
+            })
+            w.field_u64("remaining", remaining)
+        }
+        to_json_pretty(w.finish())?
+    } else if removed.len() == 1 {
+        let entry = removed[0]
+        let rule = RuleDocument {
+            bundle_id: entry.bundle_id.clone()
+            title: entry.title.clone()
+            title_contains: entry.title_contains.clone()
+            action: entry.action.clone()
+            workspace: entry.workspace
+            windows: entry.windows
+        }
+        let summary = format_rule_summary(rule)
+        "removed rule ${entry.index}: $summary"
+    } else {
+        "removed ${removed.len()} rules ($remaining remaining)"
+    }
+}

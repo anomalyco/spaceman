@@ -1,0 +1,1541 @@
+/// Oracle parity tests ported from `agent/src/rules/` (`shortcuts/tests.rs`, `settings_tests.rs`,
+/// `filters_tests.rs`, `tests.rs`, `tests/comments.rs`, and `tests/spacing.rs`).
+namespace spaceman.config
+
+priv const PARITY_EMPTY_SOURCE: str = "# Spaceman configuration.\nversion = 1\n"
+
+priv const PARITY_SHORTCUTS_SOURCE: str = "# Spaceman configuration.\nversion = 1\n\n[[rules]]\nbundle_id = \"com.example.Helper\"\naction = \"float\"\n\n# My keys.\n[shortcuts.bindings]\n# Arrows move windows.\n\"alt+left\" = \"move-direction left\"\n"
+
+priv const PARITY_RULES_SOURCE: str = "# Spaceman configuration.\nversion = 1\n\n[[rules]]\nbundle_id = \"com.example.Helper\"\naction = \"float\"\n\n[[rules]]\n# Browser's agent window.\nbundle_id = \"com.example.Browser\"\ntitle = \"OpenCode Browser agents - Browser\"\naction = \"route\"\nworkspace = 9\n\n[[rules]]\nbundle_id = \"com.example.Messages\"\naction = \"route\"\nworkspace = \"M\"\n\n[[workspaces]]\nworkspace = \"5\"\nmonitor = \"main\"\n"
+
+priv const PARITY_COMMENTED_RULES: str = "version = 1\n\n# My window rules.\n\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.example.B\"\n# action = \"ignore\"\n\n[[rules]]\nbundle_id = \"com.example.C\"\naction = \"float\"\n"
+
+priv fn parity_gaps_source(body: str) -> str {
+    "# Mine.\nversion = 1\n\n[settings.gaps]\n$body"
+}
+
+priv fn parity_window(title: str) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }
+            window_id: 1
+        }
+        frame: spaceman.Rect { x: 0, y: 0, width: 800, height: 600 }
+        resizable: true
+        title: .Some(title.clone())
+        document: .None
+    }
+}
+
+priv fn parity_has_explicit_monitor(
+    config: Config,
+    workspace: spaceman.WorkspaceId,
+    expected: spaceman.DisplaySelector,
+) -> bool {
+    for entry in config.workspace_monitors() {
+        if entry.0 == workspace && entry.1 == expected {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/shortcuts/tests.rs`
+// ---------------------------------------------------------------------------
+
+test "rebinding_a_built_in_keeps_comments_and_unbinds_its_old_chord" {
+    let edited = apply_edit(PARITY_SHORTCUTS_SOURCE, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("ctrl+alt+h")?)
+    })?
+    assert edited.source.contains("# My keys.")
+    assert edited.source.contains("# Arrows move windows.")
+    assert edited.source.contains("\"alt+left\" = \"move-direction left\"")
+    assert edited.source.contains("\"ctrl+alt+h\" = \"focus left\"")
+    assert edited.config.shortcuts().binding(spaceman.Chord.parse("alt+h")?) == .Disabled
+    assert inspect_rules(edited.source)?.len() == 1
+    assert has_custom_shortcuts(edited.source)
+}
+
+test "unbinding_a_custom_command_removes_its_binding" {
+    // `Edit.SetShortcut` derives the built-in default chord from `BUILT_IN_ACTION_DEFAULTS`
+    // rather than taking an explicit `default: Option<Chord>` parameter, so use a command with
+    // no built-in default (`balance`) and also check `move-direction left` under `defaults = false`.
+    let custom_source = std.text.replace(PARITY_SHORTCUTS_SOURCE, "move-direction left", "balance")
+    let edited = apply_edit(custom_source, .SetShortcut {
+        command: "balance"
+        chord: .None
+    })?
+    assert !has_custom_shortcuts(edited.source)
+    assert edited.source.contains("action = \"float\"")
+
+    let no_defaults = "version = 1\n\n[[rules]]\nbundle_id = \"com.example.Helper\"\naction = \"float\"\n\n[shortcuts]\ndefaults = false\n\n[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n\"alt+left\" = \"move-direction left\"\n"
+    let cleared = apply_edit(no_defaults, .SetShortcut {
+        command: "move-direction left"
+        chord: .None
+    })?
+    assert !cleared.source.contains("alt+left")
+    assert !cleared.source.contains("alt+shift+h")
+    assert cleared.source.contains("\"alt+1\" = \"switch 1\"")
+    assert cleared.source.contains("action = \"float\"")
+    let last_removed = try apply_edit(cleared.source, .SetShortcut {
+        command: "switch 1"
+        chord: .None
+    })
+    assert last_removed is .Err(Error { kind: .Invalid, .. })
+}
+
+test "taking_a_chord_that_holds_none_replaces_it_whatever_its_spelling" {
+    let source = "version = 1\n[shortcuts.bindings]\n\"Option + H\" = \"none\"\n"
+    let edited = apply_edit(source, .SetShortcut {
+        command: "balance"
+        chord: .Some(spaceman.Chord.parse("alt+h")?)
+    })?
+    assert edited.config.shortcuts().binding(spaceman.Chord.parse("alt+h")?) == .Bound(.Balance)
+    assert edited.config.shortcuts().bindings.len() == 1
+}
+
+test "a_command_keeps_one_chord" {
+    let source = "version = 1\n[shortcuts.bindings]\n\"alt+b\" = \"balance\"\n\"ctrl+alt+b\" = \"balance\"\n"
+    let edited = apply_edit(source, .SetShortcut {
+        command: "balance"
+        chord: .Some(spaceman.Chord.parse("cmd+alt+b")?)
+    })?
+    assert edited.config.shortcuts().bindings.len() == 1
+    assert edited.config.shortcuts().binding(spaceman.Chord.parse("cmd+alt+b")?) == .Bound(.Balance)
+}
+
+test "vacating_a_borrowed_built_in_or_scratchpad_chord_leaves_none" {
+    let source = "version = 1\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n"
+    let alt_h = spaceman.Chord.parse("alt+h")?
+    let ctrl_cmd_b = spaceman.Chord.parse("ctrl+cmd+b")?
+    let alt_a = spaceman.Chord.parse("alt+a")?
+    let alt_backslash = spaceman.Chord.parse("alt+\\")?
+
+    let s1 = apply_edit(source, .SetShortcut { command: "focus left", chord: .None })?
+    let s2 = apply_edit(s1.source, .SetShortcut { command: "balance", chord: .Some(alt_h) })?
+    let s3 = apply_edit(s2.source, .SetShortcut { command: "balance", chord: .Some(ctrl_cmd_b) })?
+    assert s3.config.shortcuts().binding(alt_h) == .Disabled
+    assert s3.config.shortcuts().binding(ctrl_cmd_b) == .Bound(.Balance)
+
+    let s4 = apply_edit(s3.source, .SetShortcut { command: "balance", chord: .Some(alt_a) })?
+    let s5 = apply_edit(s4.source, .SetShortcut { command: "balance", chord: .None })?
+    assert s5.config.shortcuts().binding(alt_a) == .Disabled
+
+    let s6 = apply_edit(s5.source, .SetShortcut { command: "balance", chord: .Some(alt_backslash) })?
+    let s7 = apply_edit(s6.source, .SetShortcut { command: "balance", chord: .None })?
+    assert s7.config.shortcuts().binding(alt_backslash) == .Disabled
+}
+
+test "active_named_workspace_suppresses_built_in_default_chord_only" {
+    let ws_h = spaceman.WorkspaceId.named('H')?
+    let ws_a = spaceman.WorkspaceId.named('A')?
+    let alt_h = spaceman.Chord.parse("alt+h")?
+    let ctrl_alt_h = spaceman.Chord.parse("ctrl+alt+h")?
+    let alt_a = spaceman.Chord.parse("alt+a")?
+
+    // Unbinding or rebinding `focus left` while unconfigured `H` is active must not write
+    // `"alt+h" = "none"`, because `H` suppresses `focus left`'s built-in default chord.
+    let unbound = apply_edit("version = 1\n", .SetShortcut {
+        command: "focus left"
+        chord: .None
+        active_named: [ws_h]
+    })?
+    assert !has_custom_shortcuts(unbound.source)
+    assert unbound.config.shortcuts().binding(alt_h) == .Unset
+
+    let rebound = apply_edit("version = 1\n", .SetShortcut {
+        command: "focus left"
+        chord: .Some(ctrl_alt_h)
+        active_named: [ws_h]
+    })?
+    assert rebound.config.shortcuts().binding(ctrl_alt_h) == .Bound(.Focus(.Left))
+    assert rebound.config.shortcuts().binding(alt_h) == .Unset
+
+    // Binding explicitly back to `alt+h` stays in `[shortcuts.bindings]` while `H` is active.
+    let explicit = apply_edit("version = 1\n", .SetShortcut {
+        command: "focus left"
+        chord: .Some(alt_h)
+        active_named: [ws_h]
+    })?
+    assert explicit.config.shortcuts().binding(alt_h) == .Bound(.Focus(.Left))
+
+    // `is_implicit_shortcut` still checks only `config.toml` named workspaces, so vacating
+    // `alt+a` for an active-only (unconfigured) workspace `A` removes the binding cleanly.
+    let borrowed = "version = 1\n[shortcuts.bindings]\n\"alt+a\" = \"balance\"\n"
+    let vacated = apply_edit(borrowed, .SetShortcut {
+        command: "balance"
+        chord: .None
+        active_named: [ws_a]
+    })?
+    assert vacated.config.shortcuts().binding(alt_a) == .Unset
+    assert !has_custom_shortcuts(vacated.source)
+}
+
+test "modifier_round_trip_preserves_suppression_when_destination_holds_explicit_binding" {
+    let ctrl_alt = spaceman.Modifiers { control: true, option: true }
+    let ctrl = spaceman.Modifiers { control: true }
+    let alt_h = spaceman.Chord.parse("alt+h")?
+    let ctrl_alt_h = spaceman.Chord.parse("ctrl+alt+h")?
+    let ctrl_h = spaceman.Chord.parse("ctrl+h")?
+
+    let s1 = apply_edit("version = 1\n", .SetShortcut {
+        command: "focus left"
+        chord: .Some(ctrl_alt_h)
+    })?
+    assert s1.config.shortcuts().binding(ctrl_alt_h) == .Bound(.Focus(.Left))
+    assert s1.config.shortcuts().binding(alt_h) == .Disabled
+
+    // Switch base modifier to Control+Option (colliding with ctrl+alt+h) and back to Option.
+    let s2 = apply_edit(s1.source, .SetShortcutModifier { modifier: ctrl_alt })?
+    assert s2.config.shortcuts().binding(ctrl_alt_h) == .Bound(.Focus(.Left))
+    assert s2.config.shortcuts().binding(alt_h) == .Unset
+
+    let s3 = apply_edit(s2.source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert s3.config.shortcuts().binding(ctrl_alt_h) == .Bound(.Focus(.Left))
+    assert s3.config.shortcuts().binding(alt_h) == .Disabled
+
+    // Two-hop Option -> Control+Option -> Control also keeps focus left on ctrl+alt+h alone.
+    let s4 = apply_edit(s3.source, .SetShortcutModifier { modifier: ctrl_alt })?
+    let s5 = apply_edit(s4.source, .SetShortcutModifier { modifier: ctrl })?
+    assert s5.config.shortcuts().binding(ctrl_alt_h) == .Bound(.Focus(.Left))
+    assert s5.config.shortcuts().binding(ctrl_h) == .Disabled
+}
+
+test "resetting_shortcuts_or_choosing_option_preserves_detached_section_heading" {
+    let source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+
+    let reset = apply_edit(source, .ResetShortcuts)?
+    assert reset.source.contains("# Keyboard tuning.")
+    assert reset.source.contains("# Other settings.")
+    assert !reset.source.contains("[shortcuts]")
+
+    let option = apply_edit(source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert option.source.contains("# Keyboard tuning.")
+    assert option.source.contains("# Other settings.")
+    assert !option.source.contains("[shortcuts]")
+}
+
+test "choosing_option_or_resetting_shortcuts_preserves_detached_modifier_comment" {
+    let source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\n\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+
+    let option = apply_edit(source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert !option.source.contains("[shortcuts]")
+    assert !option.source.contains("modifier =")
+    let opt_kb = std.text.find(option.source, "# Keyboard tuning.")?
+    let opt_note = std.text.find(option.source, "# Base modifier note.")?
+    let opt_other = std.text.find(option.source, "# Other settings.")?
+    assert opt_kb < opt_note && opt_note < opt_other
+
+    let reset = apply_edit(source, .ResetShortcuts)?
+    assert !reset.source.contains("[shortcuts]")
+    let reset_kb = std.text.find(reset.source, "# Keyboard tuning.")?
+    let reset_note = std.text.find(reset.source, "# Base modifier note.")?
+    let reset_other = std.text.find(reset.source, "# Other settings.")?
+    assert reset_kb < reset_note && reset_note < reset_other
+
+    let sibling_source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\n\nmodifier = \"ctrl+alt\"\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    let sibling = apply_edit(sibling_source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert sibling.source.contains("# Keyboard tuning.")
+    assert sibling.source.contains("# Base modifier note.")
+    assert sibling.source.contains("\"alt+x\" = \"balance\"")
+    assert !sibling.source.contains("modifier =")
+
+    // Control: directly attached modifier note (no blank line) leaves with modifier.
+    let attached_source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    let attached_opt = apply_edit(attached_source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert !attached_opt.source.contains("# Base modifier note.")
+    let attached_reset = apply_edit(attached_source, .ResetShortcuts)?
+    assert !attached_reset.source.contains("# Base modifier note.")
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/settings_tests.rs`
+// ---------------------------------------------------------------------------
+
+test "turning_a_lab_off_keeps_a_commented_out_lab" {
+    let source = "version = 1\n\n[labs]\nactivity = true\n\n# Off until I try it:\n# focus_follows_mouse = true\n\nwindow_overlay = true\ncommand_tab = true\n"
+    let edited = apply_edit(source, .SetLab { feature: .WindowOverlay, state: .Off })?
+    assert !edited.source.contains("window_overlay")
+    assert edited.source.contains("# Off until I try it:\n# focus_follows_mouse = true\n\ncommand_tab = true")
+}
+
+test "a_default_setting_keeps_a_heading_above_it" {
+    let source = "version = 1\n\n[settings]\nhud = false\n\n# Tiling notes.\n\nlayout = \"columns\"\nmouse_follows_focus = \"window\"\n"
+    let edited = apply_edit(source, .SetLayout { mode: .Dwindle })?
+    assert !edited.source.contains("layout =")
+    assert edited.source.contains("# Tiling notes.")
+
+    // The last key of a table, before another table.
+    let last_source = "version = 1\n\n[settings]\nhud = false\n\n# Laptop notes.\n\npause_on_builtin_display = true\n\n[labs]\nactivity = true\n"
+    let last_edited = apply_edit(last_source, .SetPauseOnBuiltinDisplay { state: .Off })?
+    assert !last_edited.source.contains("pause_on_builtin_display")
+    let note = std.text.find(last_edited.source, "# Laptop notes.")?
+    let labs = std.text.find(last_edited.source, "[labs]")?
+    assert note < labs
+}
+
+test "emptying_a_table_keeps_the_note_above_its_only_key" {
+    let source = "version = 1\n\n# Settings heading.\n\n[settings]\n\n# Laptop notes.\n\npause_on_builtin_display = true\n"
+    let edited = apply_edit(source, .SetPauseOnBuiltinDisplay { state: .Off })?
+    assert !edited.source.contains("[settings]")
+    let heading = std.text.find(edited.source, "# Settings heading.")?
+    let note = std.text.find(edited.source, "# Laptop notes.")?
+    assert heading < note
+}
+
+test "a_zero_gap_keeps_a_heading_above_it" {
+    let source = "version = 1\n\n[settings.gaps]\ninner = 6\n\n# Room for the bar.\n\ntop = 32\nleft = 8\n"
+    let spacing = Config.parse(source)?.spacing()
+    spacing.top = 0
+    let edited = apply_edit(source, .SetSpacing { spacing })?
+    assert !edited.source.contains("top =")
+    assert edited.source.contains("# Room for the bar.\n\nleft = 8")
+}
+
+test "a_note_directly_above_a_removed_key_goes_with_it" {
+    let source = "version = 1\n\n[labs]\nactivity = true\n# Trying this week.\nwindow_overlay = true\n"
+    let edited = apply_edit(source, .SetLab { feature: .WindowOverlay, state: .Off })?
+    assert !edited.source.contains("# Trying this week.")
+    assert edited.source.contains("activity = true")
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/filters_tests.rs`
+// ---------------------------------------------------------------------------
+
+test "moving_the_every_window_rule_keeps_comments_and_other_tables" {
+    let browser = "com.example.Browser"
+    let source = "version = 1\n\n[settings]\nhud = false\n\n[[rules]]\nbundle_id = \"com.example.Chat\"\naction = \"route\"\nworkspace = 2\n\n# Browser lives on 1.\n[[rules]]\nbundle_id = \"com.example.Browser\"\naction = \"route\"\nworkspace = 1 # home\n\n[[rules]]\nbundle_id = \"com.example.Mail\"\naction = \"float\"\n\n[[workspaces]]\nworkspace = 9\nmonitor = \"main\"\n"
+    let expected = "version = 1\n\n[settings]\nhud = false\n\n[[rules]]\nbundle_id = \"com.example.Chat\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\nbundle_id = \"com.example.Mail\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.Browser\"\ntitle_contains = \"Notes\"\naction = \"route\"\nworkspace = 2\n\n# Browser lives on 1.\n[[rules]]\nbundle_id = \"com.example.Browser\"\naction = \"route\"\nworkspace = 1 # home\n\n[[workspaces]]\nworkspace = 9\nmonitor = \"main\"\n"
+    let edited = apply_edit(source, .AddRule {
+        bundle_id: browser.clone()
+        title_contains: .Some("Notes")
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    assert edited.source == expected
+    assert edited.config.patch(browser, parity_window("Notes"))
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.two()))
+    assert edited.config.patch(browser, parity_window("News"))
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.one()))
+    assert !edited.config.hud()
+}
+
+test "a_filter_with_quotes_and_unicode_round_trips" {
+    let filter = "Work \u{2014} \"Q4\" \\ plan"
+    let edited = apply_edit("version = 1\n", .AddRule {
+        bundle_id: "com.example.Browser"
+        title_contains: .Some(filter.clone())
+        action: .Route { workspace: spaceman.WorkspaceId.one() }
+    })?
+    let rules = inspect_rules(edited.source)?
+    assert rules.len() == 1
+    assert rules[0].title_contains == .Some(filter)
+}
+
+test "inline_rules_take_filters_and_keep_their_order_rule" {
+    let browser = "com.example.Browser"
+    let source = "version = 1\nrules = [\n  { bundle_id = \"com.example.Browser\", action = \"route\", workspace = 1 },\n  { bundle_id = \"com.example.Mail\", action = \"float\" },\n]\n"
+    let added = apply_edit(source, .AddRule {
+        bundle_id: browser.clone()
+        title_contains: .Some("Work")
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let rules = inspect_rules(added.source)?
+    assert rules.len() == 3
+    assert rules[0].bundle_id == .Some("com.example.Mail")
+    assert rules[1].title_contains == .Some("Work")
+    assert rules[2].exact_title.is_none() && rules[2].title_contains.is_none()
+    assert added.source.starts_with("version = 1\nrules = [\n")
+    assert added.config.patch(browser, parity_window("Work \u{2014} inbox"))
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.two()))
+    assert added.config.patch(browser, parity_window("News"))
+        == spaceman.DispositionPatch.from_disposition(.Route(spaceman.WorkspaceId.one()))
+
+    let updated = apply_edit(added.source, .UpdateRule {
+        index: 1
+        revision: added.revision
+        title_filter: .Set { value: .Some("Docs") }
+        action: rules[1].action
+    })?
+    let updated_rules = inspect_rules(updated.source)?
+    assert updated_rules[1].title_contains == .Some("Docs")
+}
+
+test "UpdateRule rejects unchanged title filter when another rule already matches" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.example.Browser\"\ntitle_contains = \"Work\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.Browser\"\ntitle_contains = \"work\"\naction = \"pin\"\n"
+    let duplicate = try apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Set { value: .Some("Work") }
+        action: .Float
+    })
+    assert duplicate is .Err(_)
+
+    // Action-only updates using `.Keep` remain allowed.
+    let kept = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Keep
+        action: .Ignore
+    })?
+    let kept_rules = inspect_rules(kept.source)?
+    assert kept_rules[0].action == .Ignore
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/tests.rs`
+// ---------------------------------------------------------------------------
+
+test "adds_to_an_empty_file" {
+    let edited = apply_edit(PARITY_EMPTY_SOURCE, .AddRule {
+        bundle_id: "com.example.Helper"
+        title_contains: .None
+        action: .Float
+    })?
+    assert inspect_rules(edited.source)?.len() == 1
+}
+
+test "set_app_place_updates_bundle_rule_without_touching_title_rules" {
+    let browser = "com.example.Browser"
+    assert read_app_wide_rule(PARITY_RULES_SOURCE, browser) == .None
+    let routed = apply_edit(PARITY_RULES_SOURCE, .SetAppWideRule {
+        bundle_id: browser.clone()
+        action: .Some(.Route { workspace: spaceman.WorkspaceId.one() })
+    })?
+    assert read_app_wide_rule(routed.source, browser)
+        == .Some(.Route { workspace: spaceman.WorkspaceId.one() })
+
+    let floated = apply_edit(routed.source, .SetAppWideRule {
+        bundle_id: browser.clone()
+        action: .Some(.Float)
+    })?
+    assert read_app_wide_rule(floated.source, browser) == .Some(.Float)
+
+    let cleared = apply_edit(floated.source, .SetAppWideRule {
+        bundle_id: browser.clone()
+        action: .None
+    })?
+    assert read_app_wide_rule(cleared.source, browser) == .None
+
+    let rules = inspect_rules(cleared.source)?
+    let has_title_rule = for rule in rules {
+        if rule.bundle_id == .Some(browser.clone())
+            && rule.exact_title == .Some("OpenCode Browser agents - Browser")
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_title_rule
+}
+
+test "spacing_lands_beside_existing_settings_and_keeps_their_comments" {
+    let rules_start = std.text.find(PARITY_RULES_SOURCE, "[[rules]]")?
+    let tail_slice: view str = PARITY_RULES_SOURCE[rules_start..PARITY_RULES_SOURCE.len()]
+    let tail = tail_slice.to_owned()
+    let source = "version = 1\n[settings]\n# Quiet.\nhud = false\n\n$tail"
+
+    let edited = apply_edit(source, .SetSpacing {
+        spacing: spaceman.Spacing { inner: 6, left: 40 }
+    })?
+    assert !edited.config.hud()
+    assert edited.config.spacing().inner == 6
+    assert edited.config.spacing().left == 40
+    assert edited.source.contains("# Quiet.\nhud = false")
+    let gaps_pos = std.text.find(edited.source, "[settings.gaps]")?
+    let rules_pos = std.text.find(edited.source, "[[rules]]")?
+    assert gaps_pos < rules_pos
+
+    let cleared = apply_edit(edited.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert cleared.source == source
+}
+
+test "empty_inline_rules_array_supports_adding_an_app" {
+    let source = "version = 1\nrules = []\n"
+    assert inspect_rules(source)?.is_empty()
+    let edited = apply_edit(source, .AddRule {
+        bundle_id: "com.example.Only"
+        title_contains: .None
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let rules = inspect_rules(edited.source)?
+    assert rules.len() == 1
+    assert rules[0].bundle_id == .Some("com.example.Only")
+    assert rules[0].action == .Route { workspace: spaceman.WorkspaceId.two() }
+}
+
+test "keep_named_on_main_preserves_monitor_comments_in_tables_and_inline_arrays" {
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let table_src = "version = 1\n\n[[workspaces]]\nworkspace = \"D\"\n# Docked display note.\nmonitor = \"secondary\" # trailing monitor note\n"
+    let edited = apply_edit(table_src, .SetWorkspaceMonitor {
+        workspace: ws_d
+        selector: .Main
+    })?
+    assert parity_has_explicit_monitor(edited.config, ws_d, .Main)
+    assert edited.source.contains("# Docked display note.")
+    assert edited.source.contains("# trailing monitor note")
+
+    let inline_src = "version = 1\nworkspaces = [\n  # Keep D enabled.\n  { workspace = \"D\", monitor = \"secondary\" },\n]\n"
+    let inline_edited = apply_edit(inline_src, .SetWorkspaceMonitor {
+        workspace: ws_d
+        selector: .Main
+    })?
+    assert parity_has_explicit_monitor(inline_edited.config, ws_d, .Main)
+    assert inline_edited.source.contains("# Keep D enabled.")
+}
+
+test "set_workspace_monitor_absent_default_controls_unconfigured_named_workspace" {
+    let ws_z = spaceman.WorkspaceId.named('Z')?
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let empty = "version = 1\n"
+
+    let kept_absent = apply_edit(empty, .SetWorkspaceMonitor {
+        workspace: ws_z
+        selector: .Main
+        absent_default: .KeepAbsent
+    })?
+    assert !kept_absent.changed
+    assert kept_absent.source == empty
+    assert kept_absent.config.named_workspaces().is_empty()
+
+    let declared_src = "version = 1\n\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n"
+    let kept_declared = apply_edit(declared_src, .SetWorkspaceMonitor {
+        workspace: ws_d
+        selector: .Main
+        absent_default: .KeepAbsent
+    })?
+    assert parity_has_explicit_monitor(kept_declared.config, ws_d, .Main)
+
+    // Default `.Declare` matches `save_workspace_monitor_at` and declares an unconfigured name.
+    let declared = apply_edit(empty, .SetWorkspaceMonitor {
+        workspace: ws_z
+        selector: .Main
+    })?
+    assert declared.changed
+    assert parity_has_explicit_monitor(declared.config, ws_z, .Main)
+}
+
+test "inline_rules_array_reads_adds_moves_and_removes_without_losing_entries" {
+    let ws_m = spaceman.WorkspaceId.named('M')?
+    let ws_3 = spaceman.WorkspaceId.three()
+    let variants: [str; 3] = [
+        "version = 1\nrules = [\n  { bundle_id = \"com.example.First\", action = \"float\" },\n  { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" },\n]\n",
+        "# Spaceman configuration.\nversion = 1\n\nrules = [\n  # Keep this comment.\n  { bundle_id = \"com.example.First\", action = \"float\" },\n  { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" },\n]\n",
+        "version = 1\nrules = [{ bundle_id = \"com.example.First\", action = \"float\" }, { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" }]\n",
+    ]
+
+    for source in variants {
+        let initial = inspect_rules(source)?
+        assert initial.len() == 2
+        assert initial[0].bundle_id == .Some("com.example.First")
+        assert initial[0].action == .Float
+        assert initial[1].bundle_id == .Some("com.example.Second")
+        assert initial[1].action == .Route { workspace: ws_m }
+        assert Config.parse(source)?.named_workspaces() == [ws_m]
+
+        let added = apply_edit(source, .AddRule {
+            bundle_id: "com.example.Third"
+            title_contains: .None
+            action: .Float
+        })?
+        let after_add = inspect_rules(added.source)?
+        assert after_add.len() == 3
+        assert after_add[0].bundle_id == .Some("com.example.First")
+        assert after_add[1].bundle_id == .Some("com.example.Second")
+        assert after_add[2].bundle_id == .Some("com.example.Third")
+        assert after_add[2].action == .Float
+
+        let moved_first = apply_edit(added.source, .UpdateRule {
+            index: 0
+            revision: added.revision
+            title_filter: .Keep
+            action: .Route { workspace: ws_3 }
+        })?
+        let moved_second = apply_edit(moved_first.source, .UpdateRule {
+            index: 1
+            revision: moved_first.revision
+            title_filter: .Keep
+            action: .Float
+        })?
+        let moved = inspect_rules(moved_second.source)?
+        assert moved.len() == 3
+        assert moved[0].action == .Route { workspace: ws_3 }
+        assert moved[1].action == .Float
+        assert moved[2].action == .Float
+
+        let r1 = apply_edit(moved_second.source, .RemoveRule { index: 1, revision: moved_second.revision })?
+        assert inspect_rules(r1.source)?.len() == 2
+        let r2 = apply_edit(r1.source, .RemoveRule { index: 1, revision: r1.revision })?
+        let r3 = apply_edit(r2.source, .RemoveRule { index: 0, revision: r2.revision })?
+        assert inspect_rules(r3.source)?.is_empty()
+        assert !r3.source.contains("rules")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/tests/comments.rs`
+// ---------------------------------------------------------------------------
+
+test "removing_a_rule_keeps_a_commented_out_rule" {
+    let edited = apply_edit(PARITY_COMMENTED_RULES, .RemoveRule {
+        index: 1
+        revision: source_revision(PARITY_COMMENTED_RULES)
+    })?
+    assert edited.source.contains("Disabled for now")
+    assert edited.source.contains("My window rules")
+    assert inspect_rules(edited.source)?.len() == 1
+}
+
+test "removing_the_first_rule_keeps_the_heading_comment" {
+    let edited = apply_edit(PARITY_COMMENTED_RULES, .RemoveRule {
+        index: 0
+        revision: source_revision(PARITY_COMMENTED_RULES)
+    })?
+    assert edited.source.contains("My window rules")
+    assert edited.source.contains("Disabled for now")
+    let rules = inspect_rules(edited.source)?
+    assert rules.len() == 1
+    assert rules[0].bundle_id == .Some("com.example.C")
+}
+
+test "control_changing_a_rule_keeps_both_comments" {
+    let edited = apply_edit(PARITY_COMMENTED_RULES, .UpdateRule {
+        index: 1
+        revision: source_revision(PARITY_COMMENTED_RULES)
+        title_filter: .Keep
+        action: .Ignore
+    })?
+    assert edited.source.contains("Disabled for now") && edited.source.contains("My window rules")
+}
+
+test "clearing_last_layout_spacing_preserves_detached_section_headings" {
+    let width_source = "version = 1\n\n# Layout notes.\n\n[settings]\nsingle_window_max_width = 1680\n"
+    let width_edited = apply_edit(width_source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert width_edited.source.contains("# Layout notes.")
+    assert !width_edited.source.contains("[settings]")
+
+    let gaps_source = "version = 1\n\n# Gap notes.\n\n[settings.gaps]\ninner = 6\n"
+    let gaps_edited = apply_edit(gaps_source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert gaps_edited.source.contains("# Gap notes.")
+    assert !gaps_edited.source.contains("[settings.gaps]")
+}
+
+test "clearing_last_setting_keeps_header_with_detached_comment_before_subtable" {
+    let commented = "version = 1\n\n[settings]\n# Keep note inside settings.\n\nhud = false\n\n[settings.gaps]\nouter = 10\n"
+    let kept = apply_edit(commented, .SetHud { state: .On })?
+    assert kept.source == "version = 1\n\n[settings]\n# Keep note inside settings.\n\n[settings.gaps]\nouter = 10\n"
+
+    let bare = "version = 1\n\n[settings]\nhud = false\n\n[settings.gaps]\nouter = 10\n"
+    let dropped = apply_edit(bare, .SetHud { state: .On })?
+    assert dropped.source == "version = 1\n\n[settings.gaps]\nouter = 10\n"
+}
+
+// ---------------------------------------------------------------------------
+// Ported from oracle `agent/src/rules/tests/spacing.rs`
+// ---------------------------------------------------------------------------
+
+test "unrelated_edits_keep_outer_and_its_explicit_edges" {
+    let ws_2 = spaceman.WorkspaceId.two()
+    let bodies: [str; 2] = [
+        "inner = 6\nouter = 8 # Everywhere.\ntop = 0\nleft = 8\n",
+        "inner = 6\nouter = 0\ntop = 0\nleft = 8\n",
+    ]
+    for body in bodies {
+        let initial = parity_gaps_source(body)
+        let before = Config.parse(initial)?.spacing()
+        let s1 = apply_edit(initial, .SetSpacing { spacing: before })?
+        let s2 = apply_edit(s1.source, .SetHud { state: .Off })?
+        let s3 = apply_edit(s2.source, .SetHud { state: .On })?
+        let s4 = apply_edit(s3.source, .SetWorkspaceMonitor { workspace: ws_2, selector: .Secondary })?
+        let s5 = apply_edit(s4.source, .SetWorkspaceMonitor { workspace: ws_2, selector: .Main })?
+        assert s5.source == initial
+
+        let wider = before
+        wider.inner = 10
+        let s6 = apply_edit(s5.source, .SetSpacing { spacing: wider })?
+        let expected_body = std.text.replace(body, "inner = 6", "inner = 10")
+        assert s6.source == parity_gaps_source(expected_body)
+
+        let capped = wider
+        capped.single_window_max_width = 1680
+        let s7 = apply_edit(s6.source, .SetSpacing { spacing: capped })?
+        assert s7.source.contains(expected_body)
+        assert s7.config.spacing() == capped
+    }
+}
+
+test "editing_one_edge_leaves_the_others_following_outer" {
+    let initial = parity_gaps_source("inner = 6\nouter = 8\n")
+    let top_only = Config.parse(initial)?.spacing()
+    top_only.top = 30
+    let s1 = apply_edit(initial, .SetSpacing { spacing: top_only })?
+    assert s1.source == parity_gaps_source("inner = 6\nouter = 8\ntop = 30\n")
+
+    let all_edges = s1.config.spacing().with_edges(12)
+    let s2 = apply_edit(s1.source, .SetSpacing { spacing: all_edges })?
+    assert s2.config.spacing().uniform_edges() == .Some(12)
+    assert s2.source.contains("outer = 8\n")
+}
+
+test "inline_settings_keep_outer_when_something_else_changes" {
+    let sources: [str; 4] = [
+        "version = 1\n[settings]\nhud = true\ngaps = { inner = 6, outer = 8, top = 0 }\n",
+        "version = 1\nsettings = { hud = true, gaps = { inner = 6, outer = 8, top = 0 } }\n",
+        "version = 1\n[settings]\nhud = true\ngaps.inner = 6\ngaps.outer = 8\ngaps.top = 0\n",
+        "version = 1\nsettings.hud = true\nsettings.gaps.inner = 6\nsettings.gaps.outer = 8\nsettings.gaps.top = 0\n",
+    ]
+    for source in sources {
+        let before = Config.parse(source)?.spacing()
+        let wider = before
+        wider.inner = 10
+        let s1 = apply_edit(source, .SetSpacing { spacing: wider })?
+        assert s1.source == std.text.replace(source, "inner = 6", "inner = 10")
+
+        let s2 = apply_edit(s1.source, .SetHud { state: .Off })?
+        assert s2.config.spacing() == wider
+        assert !s2.config.hud()
+
+        let zero_left = wider
+        zero_left.left = 0
+        let s3 = apply_edit(s2.source, .SetSpacing { spacing: zero_left })?
+        assert s3.config.spacing() == zero_left
+
+        let s4 = apply_edit(s3.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+        assert s4.config.spacing() == spaceman.Spacing.none()
+        assert s4.source.contains("outer = 8")
+    }
+
+    let inline_base = "version = 1\nsettings = { hud = false }\n"
+    let edges = spaceman.Spacing.none().with_edges(8)
+    let with_edges = apply_edit(inline_base, .SetSpacing { spacing: edges })?
+    assert with_edges.config.spacing() == edges
+    assert !with_edges.config.hud()
+    let no_edges = apply_edit(with_edges.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    let restored = apply_edit(no_edges.source, .SetHud { state: .On })?
+    assert restored.source == "version = 1\n"
+
+    // Nested empty inline `gaps = {}` inside `settings = { ... }` is also pruned.
+    let nested = "version = 1\nsettings = { hud = false, gaps = { top = 8 } }\n"
+    let nested_cleared = apply_edit(nested, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    let nested_restored = apply_edit(nested_cleared.source, .SetHud { state: .On })?
+    assert nested_restored.source == "version = 1\n"
+}
+
+test "edits_keep_the_comments_around_outer" {
+    let sources: [str; 2] = [
+        "version = 1\n[settings.gaps]\nouter = 8 # Around.\n# Between.\ninner = 6 # Tight.\ntop = 0\n",
+        "version = 1\n[settings]\ngaps = {\n  outer = 8, # Around.\n  inner = 6, # Tight.\n  top = 0,\n}\n",
+    ]
+    for source in sources {
+        let wider = Config.parse(source)?.spacing()
+        assert source.contains("outer = 8")
+        wider.inner = 10
+        let edited = apply_edit(source, .SetSpacing { spacing: wider })?
+        assert edited.source == std.text.replace(source, "inner = 6", "inner = 10")
+    }
+
+    let source = "version = 1\nsettings = {\n  gaps = { outer = 8 }, # Around.\n  single_window_max_width = 1440, # Wide.\n}\n"
+    let wider = Config.parse(source)?.spacing()
+    assert source.contains("1440")
+    wider.single_window_max_width = 1680
+    let edited = apply_edit(source, .SetSpacing { spacing: wider })?
+    assert edited.source == std.text.replace(source, "1440", "1680")
+}
+
+// ---------------------------------------------------------------------------
+// Additional oracle parity tests from `agent/src/rules/`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct EditParitySuite {}
+
+priv fn EditParitySuite.has_any_monitor(
+    config: Config,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    for entry in config.workspace_monitors() {
+        if entry.0 == workspace {
+            return true
+        }
+    }
+    false
+}
+
+test "config_edit: unbinding leaves none on the built-in chord" {
+    let edited = apply_edit("version = 1\n", .SetShortcut {
+        command: "float"
+        chord: .None
+    })?
+    assert edited.config.shortcuts().binding(spaceman.Chord.parse("alt+shift+space")?) == .Disabled
+    assert edited.config.shortcuts().bindings.len() == 1
+    assert edited.source.contains("[shortcuts.bindings]")
+    assert !edited.source.contains("[shortcuts]\n")
+}
+
+test "config_edit: modifier moves unbound built-ins with it" {
+    let source = "version = 1\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n\"alt+shift+h\" = \"none\"\n\"alt+b\" = \"balance\"\n"
+    let ctrl_alt = spaceman.Modifiers { control: true, option: true }
+    let moved = apply_edit(source, .SetShortcutModifier { modifier: ctrl_alt })?
+    let shortcuts = moved.config.shortcuts()
+    assert shortcuts.modifier.control && shortcuts.modifier.option
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+h")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+shift+h")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("alt+h")?) == .Unset
+    // An explicit binding is an exact chord, so it stays where it was.
+    assert shortcuts.binding(spaceman.Chord.parse("alt+b")?) == .Bound(.Balance)
+
+    let restored = apply_edit(moved.source, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    assert !restored.source.contains("modifier")
+    assert restored.config.shortcuts().binding(spaceman.Chord.parse("alt+h")?) == .Disabled
+}
+
+test "config_edit: modifier keeps fixed scratchpad unbinds in place" {
+    let source = "version = 1\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n[shortcuts.bindings]\n'alt+\\' = 'none'\n'alt+shift+\\' = 'none'\n'alt+h' = 'none'\n'alt+a' = 'none'\n"
+    let ctrl_alt = spaceman.Modifiers { control: true, option: true }
+    let edited = apply_edit(source, .SetShortcutModifier { modifier: ctrl_alt })?
+    let shortcuts = edited.config.shortcuts()
+    assert shortcuts.binding(spaceman.Chord.parse("alt+\\")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("alt+shift+\\")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+\\")?) == .Unset
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+shift+\\")?) == .Unset
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+h")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("ctrl+alt+a")?) == .Disabled
+    assert shortcuts.binding(spaceman.Chord.parse("alt+h")?) == .Unset
+    assert shortcuts.binding(spaceman.Chord.parse("alt+a")?) == .Unset
+}
+
+test "config_edit: clearing or rebinding explicit built-in shortcut preserves retained key comment" {
+    let source = "version = 1\n\n# Shortcut section.\n[shortcuts.bindings]\n# Focus note.\n\"alt+h\" = \"focus left\"\n# Balance note.\n\"alt+shift+b\" = \"balance\"\n"
+
+    let cleared = apply_edit(source, .SetShortcut {
+        command: "focus left"
+        chord: .None
+    })?
+    assert cleared.source.contains("\"alt+h\" = \"none\"")
+    assert cleared.source.contains("# Focus note.")
+    assert cleared.source.contains("# Balance note.")
+
+    let rebound = apply_edit(source, .SetShortcut {
+        command: "focus left"
+        chord: .Some(spaceman.Chord.parse("ctrl+cmd+h")?)
+    })?
+    assert rebound.source.contains("\"alt+h\" = \"none\"")
+    assert rebound.source.contains("\"ctrl+cmd+h\" = \"focus left\"")
+    assert rebound.source.contains("# Focus note.")
+    assert rebound.source.contains("# Balance note.")
+}
+
+test "config_edit: reset removes the table and keeps everything else" {
+    let ctrl_alt = spaceman.Modifiers { control: true, option: true }
+    let changed = apply_edit(PARITY_SHORTCUTS_SOURCE, .SetShortcutModifier { modifier: ctrl_alt })?
+    let reset = apply_edit(changed.source, .ResetShortcuts)?
+    assert !reset.source.contains("shortcuts")
+    assert reset.source.contains("# Spaceman configuration.")
+    assert reset.config.shortcuts() == spaceman.Shortcuts.default()
+}
+
+test "config_edit: a title_contains rule writes valid toml ahead of the every-window rule" {
+    let safari = "com.apple.Safari"
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = spaceman.WorkspaceId.two()
+    let ws3 = spaceman.WorkspaceId.three()
+
+    let s1 = apply_edit("version = 1\n", .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .None
+        action: .Route { workspace: ws3 }
+    })?
+    let s2 = apply_edit(s1.source, .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .Some("Work")
+        action: .Route { workspace: ws1 }
+    })?
+    let s3 = apply_edit(s2.source, .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .Some("Notes")
+        action: .Route { workspace: ws2 }
+    })?
+
+    let expected = "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work\"\naction = \"route\"\nworkspace = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Notes\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 3\n"
+    assert s3.source == expected
+    // Re-parsing preserves the rendered config (spaceman.config has no mutable Doc wrapper).
+    assert Config.parse(s3.source)?.patch(safari, parity_window("Start Page"))
+        == spaceman.DispositionPatch.from_disposition(.Route(ws3))
+    assert s3.config.patch(safari, parity_window("Work \u{2014} Pull request 42"))
+        == spaceman.DispositionPatch.from_disposition(.Route(ws1))
+    assert s3.config.patch(safari, parity_window("Fix layout - notes"))
+        == spaceman.DispositionPatch.from_disposition(.Route(ws2))
+    assert s3.config.patch(safari, parity_window("Start Page"))
+        == spaceman.DispositionPatch.from_disposition(.Route(ws3))
+}
+
+// Note: direct `Doc::rule_matching` assertions are omitted because `RuleEdit.find_matching_rule`
+// is file-local; case-insensitive and filter-scoped matching is exercised through `AddRule` below.
+test "config_edit: the same app and filter moves its rule instead of doubling it" {
+    let safari = "com.apple.Safari"
+    let s1 = apply_edit("version = 1\n", .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .Some("Work")
+        action: .Route { workspace: spaceman.WorkspaceId.one() }
+    })?
+    let s2 = apply_edit(s1.source, .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .Some("work")
+        action: .Route { workspace: spaceman.WorkspaceId.four() }
+    })?
+    let s3 = apply_edit(s2.source, .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .None
+        action: .Float
+    })?
+    let s4 = apply_edit(s3.source, .AddRule {
+        bundle_id: safari.clone()
+        title_contains: .None
+        action: .Pin
+    })?
+    let rules = inspect_rules(s4.source)?
+    assert rules.len() == 2
+    assert rules[0].title_contains == .Some("Work")
+    assert rules[0].action == .Route { workspace: spaceman.WorkspaceId.four() }
+    assert rules[1].action == .Pin
+}
+
+test "config_edit: setting a filter moves a shadowed rule ahead and rejects stale revision" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"float\"\n"
+    let old_rev = source_revision(source)
+    let updated = apply_edit(source, .UpdateRule {
+        index: 1
+        revision: old_rev
+        title_filter: .Set { value: .Some("Picture in Picture") }
+        action: .Float
+    })?
+    let expected = "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Picture in Picture\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 1\n"
+    assert updated.source == expected
+    assert updated.config.patch("com.apple.Safari", parity_window("Picture in Picture"))
+        == spaceman.DispositionPatch.from_disposition(.Floating)
+
+    let stale = try apply_edit(updated.source, .UpdateRule {
+        index: 1
+        revision: old_rev
+        title_filter: .Set { value: .None }
+        action: .Float
+    })
+    assert stale is .Err(_)
+}
+
+test "config_edit: windows key stays while a rule routes and goes when it stops" {
+    let source = "version = 1\n[[rules]]\nbundle_id = \"com.example.Browser\"\naction = \"route\"\nworkspace = 4\nwindows = \"all\"\n"
+    let rerouted = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Keep
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    assert rerouted.source.contains("windows = \"all\"")
+
+    let floated = apply_edit(rerouted.source, .UpdateRule {
+        index: 0
+        revision: rerouted.revision
+        title_filter: .Keep
+        action: .Float
+    })?
+    assert !floated.source.contains("windows")
+}
+
+test "config_edit: mixed case bundle id reuses orders and edits rules in place" {
+    let source = "version = 1\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 3\n"
+    assert read_app_wide_rule(source, "com.apple.safari")
+        == .Some(.Route { workspace: spaceman.WorkspaceId.three() })
+
+    let s1 = apply_edit(source, .AddRule {
+        bundle_id: "com.apple.safari"
+        title_contains: .Some("Work")
+        action: .Route { workspace: spaceman.WorkspaceId.one() }
+    })?
+    let r1 = inspect_rules(s1.source)?
+    assert r1.len() == 2
+    assert r1[0].title_contains == .Some("Work")
+    assert r1[1].title_contains is .None && r1[1].exact_title is .None
+
+    let s2 = apply_edit(s1.source, .AddRule {
+        bundle_id: "COM.APPLE.SAFARI"
+        title_contains: .Some("work")
+        action: .Route { workspace: spaceman.WorkspaceId.two() }
+    })?
+    let r2 = inspect_rules(s2.source)?
+    assert r2.len() == 2
+    assert r2[0].action == .Route { workspace: spaceman.WorkspaceId.two() }
+
+    let s3 = apply_edit(s2.source, .SetAppWideRule {
+        bundle_id: "COM.APPLE.SAFARI"
+        action: .Some(.Float)
+    })?
+    assert inspect_rules(s3.source)?.len() == 2
+    assert read_app_wide_rule(s3.source, "com.apple.Safari") == .Some(.Float)
+
+    let s4 = apply_edit(s3.source, .SetAppWideRule {
+        bundle_id: "com.apple.safari"
+        action: .None
+    })?
+    let r4 = inspect_rules(s4.source)?
+    assert r4.len() == 1
+    assert r4[0].title_contains == .Some("Work")
+}
+
+test "config_edit: empty inline workspaces array supports assigning a display" {
+    let source = "version = 1\nworkspaces = []\n"
+    let ws2 = spaceman.WorkspaceId.two()
+    assert !EditParitySuite.has_any_monitor(Config.parse(source)?, ws2)
+    let edited = apply_edit(source, .SetWorkspaceMonitor {
+        workspace: ws2
+        selector: .Secondary
+    })?
+    assert parity_has_explicit_monitor(edited.config, ws2, .Secondary)
+}
+
+test "config_edit: removing all rules or rules before another section keeps detached comments in place" {
+    let orders: [(u64, u64); 2] = [(0, 0), (1, 0)]
+    for (first, second) in orders {
+        let s1 = apply_edit(PARITY_COMMENTED_RULES, .RemoveRule {
+            index: first
+            revision: source_revision(PARITY_COMMENTED_RULES)
+        })?
+        let s2 = apply_edit(s1.source, .RemoveRule {
+            index: second
+            revision: s1.revision
+        })?
+        assert inspect_rules(s2.source)?.is_empty()
+        assert s2.source.contains("My window rules")
+        assert s2.source.contains("Disabled for now")
+    }
+
+    let commented_base = PARITY_COMMENTED_RULES
+    let with_following = "$commented_base\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n"
+    let removed_before = apply_edit(with_following, .RemoveRule {
+        index: 1
+        revision: source_revision(with_following)
+    })?
+    let note_pos = std.text.find(removed_before.source, "Disabled for now")?
+    let bindings_pos = std.text.find(removed_before.source, "[shortcuts.bindings]")?
+    assert note_pos < bindings_pos
+
+    let attached = "version = 1\n\n# Section heading.\n\n# Float app A.\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.C\"\naction = \"float\"\n"
+    let removed_attached = apply_edit(attached, .RemoveRule {
+        index: 0
+        revision: source_revision(attached)
+    })?
+    assert removed_attached.source.contains("Section heading")
+    assert !removed_attached.source.contains("Float app A")
+
+    let eof_comment = "version = 1\n\n# Heading.\n\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n# Footer at EOF.\n"
+    let removed_eof = apply_edit(eof_comment, .RemoveRule {
+        index: 0
+        revision: source_revision(eof_comment)
+    })?
+    let heading_pos = std.text.find(removed_eof.source, "Heading.")?
+    let footer_pos = std.text.find(removed_eof.source, "Footer at EOF.")?
+    assert heading_pos < footer_pos
+
+    let inline = "version = 1\n\n# Inline rules heading.\n\nrules = [\n  # First block.\n\n  { bundle_id = \"com.example.A\", action = \"float\" },\n\n  # Disabled inline rule:\n  # { bundle_id = \"com.example.B\", action = \"ignore\" },\n\n  { bundle_id = \"com.example.C\", action = \"float\" },\n]\n"
+    let i1 = apply_edit(inline, .RemoveRule {
+        index: 1
+        revision: source_revision(inline)
+    })?
+    assert i1.source.contains("Inline rules heading.")
+    assert i1.source.contains("First block.")
+    assert i1.source.contains("Disabled inline rule:")
+    let i2 = apply_edit(i1.source, .RemoveRule {
+        index: 0
+        revision: i1.revision
+    })?
+    assert i2.source.contains("Inline rules heading.")
+    assert i2.source.contains("First block.")
+    assert i2.source.contains("Disabled inline rule:")
+}
+
+test "config_edit: workspace display edits preserve key and detached comments" {
+    let nine = spaceman.WorkspaceId.new(9)?
+
+    let s1 = "version = 1\n\n[[workspaces]]\n# Unchanged workspace key.\nworkspace = 9\n# Display note.\nmonitor = \"Studio Display\"\n"
+    let e1 = apply_edit(s1, .SetWorkspaceMonitor { workspace: nine, selector: .Main })?
+    assert e1.source.contains("# Unchanged workspace key.")
+    assert e1.source.contains("# Display note.")
+    assert parity_has_explicit_monitor(e1.config, nine, .Main)
+
+    // Workspace 9 defaults to secondary, so selecting .Secondary clears its override.
+    let s2 = "version = 1\n\n# Display note.\n\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n\n[[workspaces]]\nworkspace = 4\nmonitor = \"secondary\"\n"
+    let e2 = apply_edit(s2, .SetWorkspaceMonitor { workspace: nine, selector: .Secondary })?
+    assert e2.source.contains("# Display note.")
+    assert !EditParitySuite.has_any_monitor(e2.config, nine)
+
+    let s3 = "version = 1\n\n# Display note.\n\nworkspaces = [\n  { workspace = 9, monitor = \"Studio Display\" },\n]\n"
+    let e3 = apply_edit(s3, .SetWorkspaceMonitor { workspace: nine, selector: .Secondary })?
+    assert e3.source.contains("# Display note.")
+    assert !EditParitySuite.has_any_monitor(e3.config, nine)
+
+    let s4 = "version = 1\n\n# Display note.\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n"
+    let e4 = apply_edit(s4, .SetWorkspaceMonitor { workspace: nine, selector: .Secondary })?
+    assert !e4.source.contains("# Display note.")
+}
+
+test "config_edit: rule placement and settings edits preserve retained key comments" {
+    let source = "version = 1\n\n# Detached rules heading.\n\n[[rules]]\n# Bundle note.\nbundle_id = \"com.example.App\"\n# Action note.\naction = \"route\"\n# Workspace note.\nworkspace = 2\n"
+    let ws3 = spaceman.WorkspaceId.three()
+
+    let rerouted = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Keep
+        action: .Route { workspace: ws3 }
+    })?
+    assert rerouted.source.contains("# Detached rules heading.")
+    assert rerouted.source.contains("# Bundle note.")
+    assert rerouted.source.contains("# Action note.")
+    assert rerouted.source.contains("# Workspace note.")
+    let rerouted_rules = inspect_rules(rerouted.source)?
+    assert rerouted_rules[0].action == .Route { workspace: ws3 }
+
+    let floated = apply_edit(source, .UpdateRule {
+        index: 0
+        revision: source_revision(source)
+        title_filter: .Keep
+        action: .Float
+    })?
+    assert !floated.source.contains("workspace =")
+    assert floated.source.contains("# Bundle note.")
+    assert floated.source.contains("# Action note.")
+    let floated_rules = inspect_rules(floated.source)?
+    assert floated_rules[0].action == .Float
+
+    let settings_src = "version = 1\n\n[settings]\n# Mode note.\nmouse_follows_focus = \"display\"\n\n[settings.gaps]\n# Gap note.\ninner = 8\n\n[shortcuts]\n# Modifier note.\nmodifier = \"control\"\n"
+    let m1 = apply_edit(settings_src, .SetMouseFollowsFocus { mode: .Window })?
+    let spacing = m1.config.spacing()
+    spacing.inner = 12
+    let m2 = apply_edit(m1.source, .SetSpacing { spacing })?
+    let m3 = apply_edit(m2.source, .SetShortcutModifier {
+        modifier: spaceman.Modifiers { control: true, option: true }
+    })?
+    assert m3.source.contains("# Mode note.")
+    assert m3.source.contains("# Gap note.")
+    assert m3.source.contains("# Modifier note.")
+}
+
+test "config_edit: spacing shows the edges outer resolves to" {
+    let source = parity_gaps_source("inner = 6\nouter = 8\ntop = 0\n")
+    let parsed = Config.parse(source)?
+    let expected = spaceman.Spacing.none().with_edges(8)
+    expected.inner = 6
+    expected.top = 0
+    assert parsed.spacing() == expected
+    let saved = apply_edit(source, .SetSpacing { spacing: expected })?
+    assert saved.config.spacing() == expected
+}
+
+test "config_edit: an edge set to zero does not fall back to outer" {
+    for key in spaceman.SPACING_EDGE_KEYS {
+        let base = parity_gaps_source("outer = 8\n")
+        let spacing = Config.parse(base)?.spacing()
+        key.set(mut spacing, 0)
+        let s1 = apply_edit(base, .SetSpacing { spacing })?
+        let .Some(name) = key.gap_name() else {
+            assert false
+            return
+        }
+        assert s1.source == parity_gaps_source("outer = 8\n$name = 0\n")
+        assert s1.config.spacing() == spacing
+
+        let inner = s1.config.spacing()
+        inner.inner = 4
+        let s2 = apply_edit(s1.source, .SetSpacing { spacing: inner })?
+        assert s2.config.spacing() == inner
+
+        let raised = spaceman.Spacing.none().with_edges(8)
+        let s3 = apply_edit(s2.source, .SetSpacing { spacing: raised })?
+        assert s3.config.spacing() == raised
+    }
+
+    let cleared = apply_edit(
+        parity_gaps_source("inner = 6\nouter = 8\n"),
+        .SetSpacing { spacing: spaceman.Spacing.none() },
+    )?
+    assert cleared.source == parity_gaps_source("outer = 8\ntop = 0\nbottom = 0\nleft = 0\nright = 0\n")
+    assert cleared.config.spacing() == spaceman.Spacing.none()
+}
+
+test "config_edit: spacing without outer still drops an edge set to zero" {
+    let base = parity_gaps_source("inner = 6\nleft = 20\n")
+    let next = Config.parse(base)?.spacing()
+    next.left = 0
+    let s1 = apply_edit(base, .SetSpacing { spacing: next })?
+    assert s1.source == parity_gaps_source("inner = 6\n")
+    let s2 = apply_edit(s1.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert s2.source == "# Mine.\nversion = 1\n"
+}
+
+test "config_edit: unrelated edits leave an explicit zero for a later outer" {
+    let sources: [str; 3] = [
+        "version = 1\n\n[settings] # Displays.\n\n[settings.gaps]\ninner = 6\ntop = 0\n",
+        "version = 1\n\n[settings] # Displays.\ngaps = { inner = 6, top = 0 } # Flush.\n",
+        "version = 1\n\n[settings] # Displays.\ngaps = { top = 0 } # Flush.\n",
+    ]
+    for source in sources {
+        let next = Config.parse(source)?.spacing()
+        next.single_window_max_width = 1680
+        let edited = apply_edit(source, .SetSpacing { spacing: next })?
+        assert std.text.replace(edited.source, "single_window_max_width = 1680\n", "") == source
+        let with_outer = std.text.replace(
+            std.text.replace(edited.source, "top = 0", "outer = 8, top = 0"),
+            "inner = 6\nouter = 8, top = 0",
+            "inner = 6\nouter = 8\ntop = 0",
+        )
+        let padded = Config.parse(with_outer)?
+        assert padded.spacing().top == 0
+        assert padded.spacing().left == 8
+    }
+}
+
+test "config_edit: trackpad swipe threshold writes presets and omits fifteen default" {
+    let source = "# Trackpad notes.\n\nversion = 1\n"
+    let short = apply_edit(source, .SetSwipeThreshold {
+        threshold: spaceman.Swipe.Threshold.short()
+    })?
+    assert short.source.contains("trackpad_swipe_threshold = 6")
+    assert short.config.trackpad_swipe_threshold() == spaceman.Swipe.Threshold.short()
+
+    let reset = apply_edit(short.source, .SetSwipeThreshold {
+        threshold: spaceman.Swipe.Threshold.normal()
+    })?
+    assert !reset.source.contains("trackpad_swipe_threshold")
+    assert !reset.source.contains("[settings]")
+    assert reset.source.contains("# Trackpad notes.")
+}
+
+test "config_edit: reads rules in file order" {
+    let rules = inspect_rules(PARITY_RULES_SOURCE)?
+    assert rules.len() == 3
+    assert rules[0].action == .Float
+    assert rules[1].action == .Route { workspace: spaceman.WorkspaceId.new(9)? }
+    assert rules[1].exact_title == .Some("OpenCode Browser agents - Browser")
+    assert rules[2].action == .Route { workspace: spaceman.WorkspaceId.named('M')? }
+}
+
+test "config_edit: moving a rule keeps comments and the rest of the file" {
+    let ws3 = spaceman.WorkspaceId.three()
+    let s1 = apply_edit(PARITY_RULES_SOURCE, .UpdateRule {
+        index: 1
+        revision: source_revision(PARITY_RULES_SOURCE)
+        title_filter: .Keep
+        action: .Float
+    })?
+    let s2 = apply_edit(s1.source, .UpdateRule {
+        index: 0
+        revision: s1.revision
+        title_filter: .Keep
+        action: .Route { workspace: ws3 }
+    })?
+    assert s2.source.contains("# Browser's agent window.")
+    assert s2.source.contains("title = \"OpenCode Browser agents - Browser\"")
+    assert s2.source.contains("workspace = 3\n")
+    let rules = inspect_rules(s2.source)?
+    assert rules[0].action == .Route { workspace: ws3 }
+    assert rules[1].action == .Float
+}
+
+test "config_edit: adds and removes rules" {
+    let ws2 = spaceman.WorkspaceId.two()
+    let added = apply_edit(PARITY_RULES_SOURCE, .AddRule {
+        bundle_id: "com.example.Chat"
+        title_contains: .None
+        action: .Route { workspace: ws2 }
+    })?
+    let removed = apply_edit(added.source, .RemoveRule {
+        index: 0
+        revision: added.revision
+    })?
+    let rules = inspect_rules(removed.source)?
+    assert rules.len() == 3
+    assert rules[0].bundle_id == .Some("com.example.Browser")
+    assert rules[2].bundle_id == .Some("com.example.Chat")
+    assert rules[2].action == .Route { workspace: ws2 }
+}
+
+test "config_edit: a tile rule reads back and the hud float replaces it in place" {
+    let source = "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.systempreferences\"\naction = \"tile\"\n"
+    assert read_app_wide_rule(source, "com.apple.systempreferences") == .Some(.Tile)
+
+    let floated = apply_edit(source, .SetAppWideRule {
+        bundle_id: "com.apple.systempreferences"
+        action: .Some(.Float)
+    })?
+    let rules = inspect_rules(floated.source)?
+    assert rules.len() == 1
+    assert rules[0].action == .Float
+
+    let tiled = apply_edit(floated.source, .UpdateRule {
+        index: 0
+        revision: floated.revision
+        title_filter: .Keep
+        action: .Tile
+    })?
+    assert tiled.source.contains("action = \"tile\"")
+}
+
+test "config_edit: mouse follows focus round trips preserving comments and leaves off out" {
+    assert Config.parse(PARITY_RULES_SOURCE)?.mouse_follows_focus() == .Off
+    let display = apply_edit(PARITY_RULES_SOURCE, .SetMouseFollowsFocus { mode: .Display })?
+    assert display.config.mouse_follows_focus() == .Display
+    assert display.source.contains("# Browser's agent window.")
+    assert display.source.contains("mouse_follows_focus = \"display\"")
+
+    let window = apply_edit(display.source, .SetMouseFollowsFocus { mode: .Window })?
+    assert window.config.mouse_follows_focus() == .Window
+    assert window.source.contains("mouse_follows_focus = \"window\"")
+
+    let off = apply_edit(window.source, .SetMouseFollowsFocus { mode: .Off })?
+    assert off.config.mouse_follows_focus() == .Off
+    assert !off.source.contains("[settings]")
+    assert off.source.contains("# Browser's agent window.")
+}
+
+test "config_edit: spacing round trips and leaves the file as it was" {
+    assert Config.parse(PARITY_RULES_SOURCE)?.spacing() == spaceman.Spacing.none()
+    let spacing = spaceman.Spacing.none().with_edges(12)
+    spacing.inner = 8
+    spacing.single_window_max_width = 1680
+    let s1 = apply_edit(PARITY_RULES_SOURCE, .SetSpacing { spacing })?
+    assert s1.config.spacing() == spacing
+    assert s1.source.contains("# Browser's agent window.")
+    assert s1.source.contains("[settings.gaps]\ninner = 8\n")
+    assert s1.source.contains("single_window_max_width = 1680")
+
+    let taller = spacing
+    taller.top = 30
+    let s2 = apply_edit(s1.source, .SetSpacing { spacing: taller })?
+    assert s2.config.spacing().top == 30
+    assert s2.config.spacing().left == 12
+
+    let cleared = apply_edit(s2.source, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    assert cleared.source == PARITY_RULES_SOURCE
+}
+
+test "config_edit: inline workspaces array reads updates adds and clears assignments" {
+    let ws2 = spaceman.WorkspaceId.two()
+    let ws9 = spaceman.WorkspaceId.new(9)?
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let variants: [str; 2] = [
+        "version = 1\nworkspaces = [{ workspace = 9, monitor = \"main\" }]\n",
+        "# Spaceman configuration.\nversion = 1\n\nworkspaces = [\n  # Keep workspace 9 on main.\n  { workspace = 9, monitor = \"main\" },\n]\n",
+    ]
+    for source in variants {
+        let initial = Config.parse(source)?
+        assert parity_has_explicit_monitor(initial, ws9, .Main)
+        assert !EditParitySuite.has_any_monitor(initial, ws2)
+
+        let after_add = apply_edit(source, .SetWorkspaceMonitor {
+            workspace: ws2
+            selector: .Secondary
+        })?
+        assert parity_has_explicit_monitor(after_add.config, ws9, .Main)
+        assert parity_has_explicit_monitor(after_add.config, ws2, .Secondary)
+
+        let studio = spaceman.DisplaySelector.Preferred { value: "Studio Display" }
+        let u1 = apply_edit(after_add.source, .SetWorkspaceMonitor {
+            workspace: ws9
+            selector: studio.clone()
+        })?
+        let u2 = apply_edit(u1.source, .SetWorkspaceMonitor {
+            workspace: ws_d
+            selector: .Secondary
+        })?
+        assert parity_has_explicit_monitor(u2.config, ws9, studio)
+        assert parity_has_explicit_monitor(u2.config, ws_d, .Secondary)
+        assert u2.config.named_workspaces() == [ws_d]
+
+        // Clearing numbered overrides removes them; solely declared D stays on main.
+        let c1 = apply_edit(u2.source, .SetWorkspaceMonitor { workspace: ws2, selector: .Main })?
+        let c2 = apply_edit(c1.source, .SetWorkspaceMonitor { workspace: ws9, selector: .Secondary })?
+        let c3 = apply_edit(c2.source, .SetWorkspaceMonitor { workspace: ws_d, selector: .Main })?
+        assert !EditParitySuite.has_any_monitor(c3.config, ws9)
+        assert parity_has_explicit_monitor(c3.config, ws_d, .Main)
+        assert c3.config.named_workspaces() == [ws_d]
+
+        // Once a route rule references D, clearing drops the now-redundant entry cleanly.
+        let routed = apply_edit(c3.source, .AddRule {
+            bundle_id: "com.example.App"
+            title_contains: .None
+            action: .Route { workspace: ws_d }
+        })?
+        let empty = apply_edit(routed.source, .SetWorkspaceMonitor { workspace: ws_d, selector: .Main })?
+        assert !EditParitySuite.has_any_monitor(empty.config, ws_d)
+        assert !empty.source.contains("workspaces")
+    }
+}
+
+test "config_edit: workspace launch round trips and coexists with monitor in tables and inline arrays" {
+    let ws2 = spaceman.WorkspaceId.two()
+    let ws_m = spaceman.WorkspaceId.named('M')?
+    let sources: [str; 2] = [
+        "version = 1\n",
+        "version = 1\nworkspaces = [{ workspace = 9, monitor = \"main\" }]\n",
+    ]
+    for source in sources {
+        let s1 = apply_edit(source, .ToggleWorkspaceLaunch {
+            workspace: ws2
+            bundle_id: .Some("com.example.Chat")
+        })?
+        let s2 = apply_edit(s1.source, .ToggleWorkspaceLaunch {
+            workspace: ws_m
+            bundle_id: .Some("com.example.Music")
+        })?
+        assert s2.config.workspace_launch(ws2) == .Some("com.example.Chat")
+        assert s2.config.workspace_launch(ws_m) == .Some("com.example.Music")
+        assert s2.config.named_workspaces().contains(ws_m)
+
+        let s3 = apply_edit(s2.source, .SetWorkspaceMonitor { workspace: ws2, selector: .Secondary })?
+        let s4 = apply_edit(s3.source, .SetWorkspaceMonitor { workspace: ws2, selector: .Main })?
+        assert s4.config.workspace_launch(ws2) == .Some("com.example.Chat")
+        assert !EditParitySuite.has_any_monitor(s4.config, ws2)
+
+        let s5 = apply_edit(s4.source, .ToggleWorkspaceLaunch {
+            workspace: ws_m
+            bundle_id: .None
+        })?
+        assert s5.config.workspace_launch(ws_m) is .None
+        assert parity_has_explicit_monitor(s5.config, ws_m, .Main)
+    }
+}
+
+test "config_edit: multi-app workspace launch survives monitor edits" {
+    let ws3 = spaceman.WorkspaceId.three()
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n"
+    let initial = Config.parse(source)?
+    let initial_launches = initial.workspace_launches(ws3)
+    assert initial_launches.len() == 2
+    assert initial_launches[0] == "com.mitchellh.ghostty"
+    assert initial_launches[1] == "com.apple.Notes"
+
+    let cleared_mon = apply_edit(source, .SetWorkspaceMonitor { workspace: ws3, selector: .Main })?
+    assert !EditParitySuite.has_any_monitor(cleared_mon.config, ws3)
+    let kept_launches = cleared_mon.config.workspace_launches(ws3)
+    assert kept_launches.len() == 2
+    assert kept_launches[0] == "com.mitchellh.ghostty"
+    assert kept_launches[1] == "com.apple.Notes"
+
+    let one = apply_edit(cleared_mon.source, .ToggleWorkspaceLaunch {
+        workspace: ws3
+        bundle_id: .Some("com.mitchellh.ghostty")
+    })?
+    assert one.source.contains("launch = \"com.apple.Notes\"")
+
+    let two = apply_edit(one.source, .ToggleWorkspaceLaunch {
+        workspace: ws3
+        bundle_id: .Some("com.example.Browser")
+    })?
+    let two_launches = two.config.workspace_launches(ws3)
+    assert two_launches.len() == 2
+    assert two_launches[0] == "com.apple.Notes"
+    assert two_launches[1] == "com.example.Browser"
+
+    let none = apply_edit(two.source, .ToggleWorkspaceLaunch {
+        workspace: ws3
+        bundle_id: .None
+    })?
+    assert none.config.workspace_launches(ws3).is_empty()
+}
+
+test "config_edit: dotted and inline subtable edits keep detached comments in section order" {
+    // 1. Dotted bindings under [shortcuts] with [labs] above and [settings] below.
+    let dotted_shortcuts = "version = 1\n\n[labs]\nactivity = true\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings.\"alt+b\" = \"balance\"\n\n[settings]\nhud = false\n"
+    let e1 = apply_edit(dotted_shortcuts, .SetShortcut { command: "balance", chord: .None })?
+    let labs1 = std.text.find(e1.source, "[labs]")?
+    let sc1 = std.text.find(e1.source, "[shortcuts]")?
+    let note1 = std.text.find(e1.source, "# Custom bindings")?
+    let set1 = std.text.find(e1.source, "[settings]")?
+    assert labs1 < sc1 && sc1 < note1 && note1 < set1
+
+    // 2. Inline gaps subtable inside [settings] with a detached heading above it.
+    let inline_gaps = "version = 1\n\n[settings]\nhud = false\n\n# Gap notes\n\ngaps = { inner = 6 }\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let e2 = apply_edit(inline_gaps, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    let set2 = std.text.find(e2.source, "[settings]")?
+    let note2 = std.text.find(e2.source, "# Gap notes")?
+    let sc2 = std.text.find(e2.source, "[shortcuts]")?
+    assert set2 < note2 && note2 < sc2
+
+    // 3. Root dotted key settings.gaps.inner = 6 before [shortcuts].
+    let root_dotted = "version = 1\n\n# Root gap note\n\nsettings.gaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let e3 = apply_edit(root_dotted, .SetSpacing { spacing: spaceman.Spacing.none() })?
+    let note3 = std.text.find(e3.source, "# Root gap note")?
+    let sc3 = std.text.find(e3.source, "[shortcuts]")?
+    assert note3 < sc3
+
+    // 4. Inline bindings inside [shortcuts] that stays non-empty after clearing balance.
+    let inline_bindings_non_empty = "version = 1\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings = { \"alt+b\" = \"balance\", \"alt+x\" = \"float\" }\n\n[settings]\nhud = false\n"
+    let e4 = apply_edit(inline_bindings_non_empty, .SetShortcut { command: "balance", chord: .None })?
+    let _ = Config.parse(e4.source)?
+    let sc4 = std.text.find(e4.source, "[shortcuts]")?
+    let note4 = std.text.find(e4.source, "# Custom bindings")?
+    // pkg/toml edits inline tables in place instead of promoting them to [shortcuts.bindings]
+    // (recorded in docs/blood-gaps.md section 3); verify valid TOML, remaining binding, and order.
+    let bind4 = std.text.find(e4.source, "bindings = {")?
+    let set4 = std.text.find(e4.source, "[settings]")?
+    assert !e4.source.contains("[shortcuts.bindings]")
+    assert !e4.source.contains("alt+b")
+    assert e4.source.contains("\"alt+x\" = \"float\"")
+    assert sc4 < note4 && note4 < bind4 && bind4 < set4
+
+    // 5. Inline bindings inside [shortcuts] that becomes empty after clearing its sole binding.
+    let inline_bindings_empty = "version = 1\n\n[labs]\nactivity = true\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings = { \"alt+b\" = \"balance\" }\n\n[settings]\nhud = false\n"
+    let e5 = apply_edit(inline_bindings_empty, .SetShortcut { command: "balance", chord: .None })?
+    let labs5 = std.text.find(e5.source, "[labs]")?
+    let sc5 = std.text.find(e5.source, "[shortcuts]")?
+    let note5 = std.text.find(e5.source, "# Custom bindings")?
+    let set5 = std.text.find(e5.source, "[settings]")?
+    assert labs5 < sc5 && sc5 < note5 && note5 < set5
+
+    // 6a. Root inline shortcuts = { modifier = "control" } kept non-empty after binding balance.
+    let root_inline = "version = 1\n\n# Shortcut section\n\nshortcuts = { modifier = \"control\" }\n\n[settings]\nhud = false\n"
+    let e6a = apply_edit(root_inline, .SetShortcut {
+        command: "balance"
+        chord: .Some(spaceman.Chord.parse("alt+b")?)
+    })?
+    let _ = Config.parse(e6a.source)?
+    let note6a = std.text.find(e6a.source, "# Shortcut section")?
+    // pkg/toml edits root inline tables in place instead of promoting them to [shortcuts].
+    let sc6a = std.text.find(e6a.source, "shortcuts = {")?
+    let set6a = std.text.find(e6a.source, "[settings]")?
+    assert !e6a.source.contains("[shortcuts]")
+    assert !e6a.source.contains("[shortcuts.bindings]")
+    assert e6a.source.contains("modifier = \"control\"")
+    assert e6a.source.contains("\"alt+b\" = \"balance\"")
+    assert e6a.config.shortcuts().modifier == spaceman.Modifiers.parse("control")?
+    assert note6a < sc6a && sc6a < set6a
+
+    // 6b. Root inline shortcuts = { modifier = "control" } emptied back to Option.
+    let e6 = apply_edit(root_inline, .SetShortcutModifier { modifier: spaceman.Modifiers.OPTION })?
+    let note6 = std.text.find(e6.source, "# Shortcut section")?
+    let set6 = std.text.find(e6.source, "[settings]")?
+    assert note6 < set6
+}
+
+/// Companion to `hud_tests.blood`'s `app_context_menu_respects_the_built_in_float_defaults`
+/// (lives here because `spaceman.macos` does not depend on `spaceman.config`).
+test "config_edit: built-in float app context menu picks write tile then pin without workspace" {
+    let stickies = "com.apple.Stickies"
+    assert spaceman.floats_by_default(stickies)
+    let tiled = apply_edit("version = 1\n", .SetAppWideRule {
+        bundle_id: stickies.clone()
+        action: .Some(.Tile)
+    })?
+    assert tiled.source.contains("action = \"tile\"")
+    let _ = Config.parse(tiled.source)?
+    let pinned = apply_edit(tiled.source, .SetAppWideRule {
+        bundle_id: stickies.clone()
+        action: .Some(.Pin)
+    })?
+    assert pinned.source.contains("action = \"pin\"")
+    assert !pinned.source.contains("workspace")
+    let _ = Config.parse(pinned.source)?
+}

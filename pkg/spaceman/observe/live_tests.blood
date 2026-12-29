@@ -1,0 +1,259 @@
+namespace spaceman
+
+priv fn sample_live_app() -> AppInstanceId {
+    AppInstanceId.new(10, 1)
+}
+
+priv fn sample_live_window(window_id: u32, x: i32, y: i32) -> ObservedWindow {
+    ObservedWindow {
+        id: PhysicalWindowId.new(sample_live_app(), window_id)
+        frame: Rect.new(x, y, 560, 400)
+    }
+}
+
+priv fn sample_live_observation(move windows: Vec<ObservedWindow>) -> NativeObservation {
+    NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: ObservedApplication {
+                    id: sample_live_app()
+                    bundle_id: "com.example.Editor"
+                }
+                focused: .None
+                windows: move windows
+            },
+        ]
+    }
+}
+
+priv fn sample_live_scoped_ids(observation: NativeObservation) -> Vec<u32> {
+    if observation.applications.len() != 1 {
+        return []
+    }
+    match observation.applications[0] {
+        .Complete { windows, .. } => [window.id.window_id for window in windows]
+        .Unavailable | .Terminated(_) => []
+    }
+}
+
+test "only mismatched observed frames need application" {
+    let app = AppInstanceId.new(10, 1)
+    let window = PhysicalWindowId.new(app, 20)
+    let settings = Settings {
+        output: Rect { width: 200, height: 100 }
+        frame_tolerance: 2
+        spacing: Spacing.none()
+        layout: LayoutMode.default()
+    }
+    let observation = NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: ObservedApplication {
+                    id: app
+                    bundle_id: "com.example.Editor"
+                }
+                focused: .Some(window)
+                windows: [
+                    ObservedWindow {
+                        id: window
+                        frame: Rect { width: 100, height: 100 }
+                    },
+                ]
+            },
+        ]
+    }
+    let reconciliation = reconcile(
+        Model.default(),
+        observation,
+        Reconciliation.Evidence.default(),
+        settings,
+    )
+
+    assert applicable_placements(observation, reconciliation, settings).len() == 1
+
+    let matched_frame = reconciliation.placements[0].frame
+    observation.applications = [
+        .Complete {
+            app: ObservedApplication {
+                id: app
+                bundle_id: "com.example.Editor"
+            }
+            focused: .Some(window)
+            windows: [ObservedWindow { id: window, frame: matched_frame }]
+        },
+    ]
+    assert applicable_placements(observation, reconciliation, settings).is_empty()
+}
+
+test "one missing snapshot does not authoritatively remove a running app's windows" {
+    let app = AppInstanceId.new(10, 1)
+    let window = PhysicalWindowId.new(app, 20)
+    let settings = Settings {
+        output: Rect { width: 200, height: 100 }
+        frame_tolerance: 2
+        spacing: Spacing.none()
+        layout: LayoutMode.default()
+    }
+    let initial = reconcile(
+        Model.default(),
+        NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: ObservedApplication {
+                        id: app
+                        bundle_id: "com.example.Editor"
+                    }
+                    focused: .Some(window)
+                    windows: [ObservedWindow { id: window, frame: settings.output }]
+                },
+            ]
+        },
+        Reconciliation.Evidence.default(),
+        settings,
+    )
+    let known = std.BTreeMap.new<AppInstanceId, str>()
+    known.insert(app, "com.example.Editor")
+
+    let missing = NativeObservation { cycle: 2 }
+    append_absent_applications_with(mut missing, mut known) { _ => .AbsentWithEvidence }
+    let kept = reconcile(
+        initial.model,
+        missing,
+        Reconciliation.Evidence.default(),
+        settings,
+    )
+
+    assert missing.applications.len() == 1
+    let .Unavailable { app: missing_app, .. } = missing.applications[0] else {
+        assert false
+        return
+    }
+    assert missing_app == app
+    assert kept.model.workspace.slots == initial.model.workspace.slots
+    assert kept.model.workspace.slots[0].bound_window() == .Some(window)
+
+    let confirmed_absent = NativeObservation { cycle: 3 }
+    append_absent_applications_with(mut confirmed_absent, mut known) { _ => .AbsentEmpty }
+    let removed = reconcile(
+        initial.model,
+        confirmed_absent,
+        Reconciliation.Evidence.default(),
+        settings,
+    )
+
+    assert confirmed_absent.applications.len() == 1
+    let .Complete { windows, .. } = confirmed_absent.applications[0] else {
+        assert false
+        return
+    }
+    assert windows.is_empty()
+    assert removed.model.workspace.slots.is_empty()
+}
+
+test "terminated absent apps are forgotten and emitted in deterministic order" {
+    let app_a = AppInstanceId.new(5, 1)
+    let app_b = AppInstanceId.new(20, 1)
+    let app_c = AppInstanceId.new(30, 1)
+    let known = std.BTreeMap.new<AppInstanceId, str>()
+    known.insert(app_b, "com.example.B")
+    known.insert(app_a, "com.example.A")
+
+    let observation = NativeObservation {
+        cycle: 1
+        applications: [
+            .Complete {
+                app: ObservedApplication { id: app_c, bundle_id: "com.example.C" }
+                focused: .None
+                windows: []
+            },
+        ]
+    }
+    append_absent_applications_with(mut observation, mut known) { app =>
+        if app == app_a { .Terminated } else { .AbsentWithEvidence }
+    }
+
+    assert !known.contains(app_a)
+    assert known.contains(app_b)
+    assert known.contains(app_c)
+    assert observation.applications.len() == 3
+    assert observation.applications[1] == .Terminated(app_a)
+    assert observation.applications[2] == .Unavailable {
+        app: app_b
+        error: "application was absent from the Core Graphics snapshot"
+    }
+}
+
+test "a followed window stays in scope after moving far on its display" {
+    let start = sample_live_observation([sample_live_window(20, -1200, 0)])
+    let scope = WindowScope.discover(start, 20, Rect {})?
+
+    let moved = sample_live_observation([sample_live_window(20, -880, 320)])
+    scope.filter(mut moved)
+
+    assert sample_live_scoped_ids(moved) == [20u32]
+    assert scope.frame.x == -1200
+}
+
+test "a replacement is found near the followed window's latest frame" {
+    let start = sample_live_observation([sample_live_window(20, -1200, 0)])
+    let scope = WindowScope.discover(start, 20, Rect {})?
+    let moved = sample_live_observation([sample_live_window(20, -880, 320)])
+    scope.filter(mut moved)
+
+    let replaced = sample_live_observation([
+        sample_live_window(30, -1200, 0),
+        sample_live_window(31, -870, 330),
+    ])
+    scope.filter(mut replaced)
+
+    assert sample_live_scoped_ids(replaced) == [31u32]
+}
+
+test "window scope rejects ineligible windows and ignores excluded siblings" {
+    let start = sample_live_observation([
+        sample_live_window(20, 0, 0),
+        sample_live_window(21, 10, 10),
+    ])
+    let missing = try WindowScope.discover(start, 99, Rect {})
+    assert missing.err() == .Some(WindowScope.Error { window_id: 99 })
+    assert (WindowScope.Error { window_id: 99 }).to_str() == "window 99 is not currently eligible"
+
+    let scope = WindowScope.discover(start, 20, Rect.new(0, 0, 1440, 900))?
+    let only_sibling = sample_live_observation([sample_live_window(21, 0, 0)])
+    scope.filter(mut only_sibling)
+    assert only_sibling.applications.len() == 1
+    assert only_sibling.applications[0] == .Unavailable {
+        app: sample_live_app()
+        error: "scoped window is settling or absent"
+    }
+}
+
+test "window scope settles for eight missing cycles before reporting empty" {
+    let start = sample_live_observation([sample_live_window(20, 0, 0)])
+    let scope = WindowScope.discover(start, 20, Rect {})?
+
+    for cycle in 1u64..9u64 {
+        let absent = NativeObservation { cycle }
+        scope.filter(mut absent)
+        assert absent.applications.len() == 1
+        assert absent.applications[0] is .Unavailable
+    }
+
+    let gone = NativeObservation { cycle: 9 }
+    scope.filter(mut gone)
+    assert gone.applications.len() == 1
+    assert gone.applications[0] == .Complete {
+        app: ObservedApplication {
+            id: sample_live_app()
+            bundle_id: "com.example.Editor"
+        }
+        focused: .None
+        windows: []
+    }
+}

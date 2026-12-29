@@ -1,0 +1,404 @@
+namespace spaceman
+
+priv fn sample_navigation_sized(
+    id: u32,
+    workspace: u8,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> NavigationTile fails { WorkspaceId.Error } {
+    NavigationTile {
+        workspace: WorkspaceId.new(workspace)?
+        window: PhysicalWindowId.new(AppInstanceId.new(id.to_i32(), 1), id)
+        frame: Rect.new(x, y, width, height)
+        display: .None
+    }
+}
+
+priv fn sample_navigation_tile(
+    id: u32,
+    workspace: u8,
+    x: i32,
+    y: i32,
+) -> NavigationTile fails { WorkspaceId.Error } {
+    sample_navigation_sized(id, workspace, x, y, 500, 500)?
+}
+
+priv fn sample_navigation_tile_id(found: Option<NavigationTile>) -> Option<u32> {
+    match found {
+        .Some(tile) => .Some(tile.window.window_id)
+        .None => .None
+    }
+}
+
+priv fn sample_navigation_window(
+    tiles: [NavigationTile],
+    window_id: u32,
+) -> PhysicalWindowId fails { NotFound } {
+    let index = tiles.find_index({ tile => tile.window.window_id == window_id }).get()?
+    tiles[index].window
+}
+
+priv fn sample_navigation_target_id(
+    tiles: [NavigationTile],
+    origin_id: u32,
+    direction: Direction,
+) -> Option<u32> fails { NotFound } {
+    let focused = sample_navigation_window(tiles, origin_id)?
+    sample_navigation_tile_id(NavigationTile.target(tiles, focused, direction))
+}
+
+priv fn sample_navigation_rescue_id(
+    tiles: [NavigationTile],
+    origin: Rect,
+    direction: Direction,
+) -> Option<u32> {
+    sample_navigation_tile_id(NavigationTile.rescue(tiles, origin, direction))
+}
+
+priv fn sample_navigation_rank(order: [u32], window_id: u32) -> Option<u64> {
+    order.find_index { id => id == window_id }
+}
+
+priv fn sample_navigation_by_recency(
+    tiles: [NavigationTile],
+    origin_id: u32,
+    direction: Direction,
+    order: Vec<u32>,
+) -> Option<u32> fails { NotFound } {
+    let focused = sample_navigation_window(tiles, origin_id)?
+    let found = NavigationTile.target_by_recency(tiles, focused, direction) { window =>
+        sample_navigation_rank(order, window.window_id)
+    }
+    sample_navigation_tile_id(found)
+}
+
+/// A narrow master column beside three stacked tiles on a portrait display, 8 px gaps.
+priv fn sample_navigation_master_and_stack() -> Vec<NavigationTile> fails { WorkspaceId.Error } {
+    [
+        sample_navigation_sized(1, 1, 0, 0, 600, 2560)?,
+        sample_navigation_sized(2, 1, 608, 0, 832, 848)?,
+        sample_navigation_sized(3, 1, 608, 856, 832, 848)?,
+        sample_navigation_sized(4, 1, 608, 1712, 832, 848)?,
+    ]
+}
+
+priv fn sample_navigation_portrait_split(
+    upper: i32,
+) -> Vec<NavigationTile> fails { WorkspaceId.Error } {
+    [
+        sample_navigation_sized(1, 1, 2560, -539, 720, 700)?,
+        sample_navigation_sized(2, 1, 2560, 161, 720, 1830)?,
+        sample_navigation_sized(3, 1, 3280, -539, 720, upper)?,
+        sample_navigation_sized(4, 1, 3280, -539 + upper, 720, 2530 - upper)?,
+    ]
+}
+
+test "left from any tile of a stack reaches the master column" {
+    let tiles = sample_navigation_master_and_stack()?
+    let stacked_ids: [u32; 3] = [2, 3, 4]
+    for stacked in stacked_ids {
+        assert sample_navigation_target_id(tiles, stacked, .Left)? == .Some(1)
+        assert sample_navigation_target_id(tiles, stacked, .Right)?.is_none()
+    }
+    assert sample_navigation_target_id(tiles, 2, .Down)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 4, .Up)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 2, .Up)?.is_none()
+    assert sample_navigation_target_id(tiles, 4, .Down)?.is_none()
+    // The master reaches the stacked tile level with its center.
+    assert sample_navigation_target_id(tiles, 1, .Right)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 1, .Left)?.is_none()
+}
+
+test "down from any tile of a row reaches the wide tile below" {
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 848, 600)?,
+        sample_navigation_sized(2, 1, 856, 0, 848, 600)?,
+        sample_navigation_sized(3, 1, 1712, 0, 848, 600)?,
+        sample_navigation_sized(4, 1, 0, 608, 2560, 832)?,
+    ]
+    let top_ids: [u32; 3] = [1, 2, 3]
+    for top in top_ids {
+        assert sample_navigation_target_id(tiles, top, .Down)? == .Some(4)
+        assert sample_navigation_target_id(tiles, top, .Up)?.is_none()
+    }
+    assert sample_navigation_target_id(tiles, 1, .Right)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 3, .Left)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 4, .Up)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 4, .Down)?.is_none()
+    assert sample_navigation_target_id(tiles, 4, .Left)?.is_none()
+    assert sample_navigation_target_id(tiles, 4, .Right)?.is_none()
+}
+
+test "resized panes keep their adjacent neighbors" {
+    // A 20% left column split top/bottom beside an 80% column.
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 512, 300)?,
+        sample_navigation_sized(2, 1, 0, 308, 512, 1132)?,
+        sample_navigation_sized(3, 1, 520, 0, 2040, 1440)?,
+    ]
+    assert sample_navigation_target_id(tiles, 1, .Right)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 2, .Right)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 3, .Left)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 1, .Down)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 2, .Up)? == .Some(1)
+}
+
+test "grid moves one cell at a time and stops at the edges" {
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 1000, 700)?,
+        sample_navigation_sized(2, 1, 1008, 0, 1000, 700)?,
+        sample_navigation_sized(3, 1, 0, 708, 1000, 700)?,
+        sample_navigation_sized(4, 1, 1008, 708, 1000, 700)?,
+    ]
+    assert sample_navigation_target_id(tiles, 1, .Right)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 1, .Down)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 4, .Left)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 4, .Up)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 1, .Left)?.is_none()
+    assert sample_navigation_target_id(tiles, 1, .Up)?.is_none()
+    assert sample_navigation_target_id(tiles, 4, .Right)?.is_none()
+    assert sample_navigation_target_id(tiles, 4, .Down)?.is_none()
+}
+
+test "crosses to the nearest tile on a staggered display" {
+    // A display split in two, one to its lower right sharing no band, and one below it.
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 1000, 600)?,
+        sample_navigation_sized(2, 1, 1008, 0, 1000, 600)?,
+        sample_navigation_sized(3, 6, 2600, 700, 1400, 900)?,
+        sample_navigation_sized(4, 7, 600, 1800, 800, 400)?,
+    ]
+    assert sample_navigation_target_id(tiles, 2, .Right)? == .Some(3)
+    assert sample_navigation_target_id(tiles, 3, .Left)? == .Some(2)
+    assert sample_navigation_target_id(tiles, 1, .Down)? == .Some(4)
+    assert sample_navigation_target_id(tiles, 2, .Down)? == .Some(4)
+    assert sample_navigation_target_id(tiles, 1, .Left)?.is_none()
+    assert sample_navigation_target_id(tiles, 3, .Right)?.is_none()
+}
+
+test "rescues focus from a floating window onto the tiles" {
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 1000, 800)?,
+        sample_navigation_sized(2, 1, 1008, 0, 1000, 800)?,
+    ]
+    // A dialog floating over the right tile.
+    let dialog = Rect.new(1200, 200, 400, 300)
+    assert sample_navigation_rescue_id(tiles, dialog, .Left) == .Some(1)
+    // A panel straddling both tiles still lands on the side pressed.
+    let panel = Rect.new(700, 300, 600, 200)
+    assert sample_navigation_rescue_id(tiles, panel, .Left) == .Some(1)
+    assert sample_navigation_rescue_id(tiles, panel, .Right) == .Some(2)
+    // Nothing lies that way: the nearest tile still takes focus.
+    assert sample_navigation_rescue_id(tiles, dialog, .Right) == .Some(2)
+    let empty: Vec<NavigationTile> = []
+    assert NavigationTile.rescue(empty, dialog, .Left).is_none()
+}
+
+test "chooses geometric neighbors in all directions" {
+    let center = sample_navigation_tile(1, 1, 500, 500)?
+    let tiles: Vec<NavigationTile> = [
+        center,
+        sample_navigation_tile(2, 1, 0, 500)?,
+        sample_navigation_tile(3, 1, 500, 1000)?,
+        sample_navigation_tile(4, 1, 500, 0)?,
+        sample_navigation_tile(5, 1, 1000, 500)?,
+    ]
+
+    assert NavigationTile.target(tiles, center.window, .Left).get()?.window.window_id == 2
+    assert NavigationTile.target(tiles, center.window, .Down).get()?.window.window_id == 3
+    assert NavigationTile.target(tiles, center.window, .Up).get()?.window.window_id == 4
+    assert NavigationTile.target(tiles, center.window, .Right).get()?.window.window_id == 5
+}
+
+test "ignores small vertical offset between side by side displays" {
+    let left = sample_navigation_tile(1, 1, 0, 30)?
+    let right = sample_navigation_tile(2, 6, 2560, 0)?
+    let tiles: Vec<NavigationTile> = [left, right]
+
+    assert NavigationTile.target(tiles, left.window, .Right) == .Some(right)
+    assert NavigationTile.target(tiles, left.window, .Up).is_none()
+    assert NavigationTile.target(tiles, right.window, .Left) == .Some(left)
+    assert NavigationTile.target(tiles, right.window, .Down).is_none()
+}
+
+test "tall side display never skips middle display and empty display rescues in direction" {
+    // Portrait left and right displays extending above and below a landscape center (#356).
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(60, 6, -1440, -583, 1440, 506)?,
+        sample_navigation_sized(61, 6, -1440, -77, 1440, 506)?,
+        sample_navigation_sized(62, 6, -1440, 429, 1440, 506)?,
+        sample_navigation_sized(63, 6, -1440, 935, 1440, 506)?,
+        sample_navigation_sized(64, 6, -1440, 1441, 1440, 506)?,
+        sample_navigation_sized(10, 1, 0, 30, 1280, 1410)?,
+        sample_navigation_sized(11, 1, 1280, 30, 1280, 1410)?,
+        sample_navigation_sized(90, 9, 2560, -539, 1440, 2530)?,
+    ]
+    // Top and bottom rows on the left display reach the nearest tile on center, never right.
+    assert sample_navigation_target_id(tiles, 60, .Right)? == .Some(10)
+    assert sample_navigation_target_id(tiles, 64, .Right)? == .Some(10)
+    // From center, moving right reaches right and moving left reaches left.
+    assert sample_navigation_target_id(tiles, 11, .Right)? == .Some(90)
+    assert sample_navigation_target_id(tiles, 10, .Left)? == .Some(62)
+    // From right, moving left reaches center's right column, never skipping to left.
+    assert sample_navigation_target_id(tiles, 90, .Left)? == .Some(11)
+
+    // Rescuing from an empty center display picks the display in the pressed direction (#355).
+    let outer: Vec<NavigationTile> = [
+        sample_navigation_sized(60, 6, -1440, -583, 1440, 2530)?,
+        sample_navigation_sized(90, 9, 2560, -539, 1440, 2530)?,
+    ]
+    let center = Rect.new(0, 30, 2560, 1410)
+    assert sample_navigation_tile_id(
+        NavigationTile.rescue_from_display(outer, center, .Some(center), .Right),
+    ) == .Some(90)
+    assert sample_navigation_tile_id(
+        NavigationTile.rescue_from_display(outer, center, .Some(center), .Left),
+    ) == .Some(60)
+}
+
+test "the most recent bordering tile wins" {
+    // `1 | (2 / 3)` on a 1280 by 800 display, the pair 200 and 600 tall.
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 640, 800)?,
+        sample_navigation_sized(2, 1, 640, 0, 640, 200)?,
+        sample_navigation_sized(3, 1, 640, 200, 640, 600)?,
+    ]
+    assert sample_navigation_target_id(tiles, 1, .Right)? == .Some(3)
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1, 2, 3])? == .Some(2)
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1, 3, 2])? == .Some(3)
+    // A tile focused since starting outranks one that never was.
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1, 2])? == .Some(2)
+    // With none ranked, the geometric choice stands.
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1])? == .Some(3)
+    // `1 / (2 | 3)` on a portrait display.
+    let portrait: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 1080, 960)?,
+        sample_navigation_sized(2, 1, 0, 960, 540, 960)?,
+        sample_navigation_sized(3, 1, 540, 960, 540, 960)?,
+    ]
+    assert sample_navigation_by_recency(portrait, 1, .Down, [1, 3, 2])? == .Some(3)
+    assert sample_navigation_by_recency(portrait, 1, .Down, [1, 2, 3])? == .Some(2)
+}
+
+test "recency never reaches past a nearer tile" {
+    // `1 | (2 / (3 | 4))`: 4 lies further right than 2 and 3.
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 640, 800)?,
+        sample_navigation_sized(2, 1, 640, 0, 640, 400)?,
+        sample_navigation_sized(3, 1, 640, 400, 320, 400)?,
+        sample_navigation_sized(4, 1, 960, 400, 320, 400)?,
+    ]
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1, 4, 3, 2])? == .Some(3)
+    assert sample_navigation_by_recency(tiles, 1, .Right, [1, 4, 2, 3])? == .Some(2)
+    // Only 4 was focused: the geometric choice between 2 and 3 stands.
+    let geometric = sample_navigation_target_id(tiles, 1, .Right)?
+    assert sample_navigation_by_recency(tiles, 1, .Right, [4])? == geometric
+    // Another workspace's tiles are never ranked.
+    let displays = tiles.clone()
+    displays.push(sample_navigation_sized(5, 6, 1280, 0, 640, 800)?)
+    assert sample_navigation_by_recency(displays, 2, .Right, [5, 4])? == .Some(5)
+}
+
+test "a short shared edge still borders" {
+    // Two columns of two rows on a 1440 by 2530 portrait display; the
+    // right column's split sits just below the left one's (#525).
+    let uppers: [i32; 2] = [706, 712]
+    for upper in uppers {
+        let tiles = sample_navigation_portrait_split(upper)?
+        assert sample_navigation_target_id(tiles, 2, .Right)? == .Some(4)
+        assert sample_navigation_by_recency(tiles, 2, .Right, [2, 3, 4])? == .Some(3)
+    }
+    // Splits that only meet at a corner, off by rounding, don't border.
+    let corner = sample_navigation_portrait_split(701)?
+    assert sample_navigation_by_recency(corner, 2, .Right, [2, 3, 4])? == .Some(4)
+    let apart = sample_navigation_portrait_split(690)?
+    assert sample_navigation_by_recency(apart, 2, .Right, [2, 3, 4])? == .Some(4)
+}
+
+test "a window capped short of its tile does not border across the gap" {
+    // As above, but the upper right window accepted 600 of its 766
+    // points, ending 100 points above the lower left tile (#648).
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 2560, -539, 720, 700)?,
+        sample_navigation_sized(2, 1, 2560, 161, 720, 1830)?,
+        sample_navigation_sized(3, 1, 3280, -539, 720, 766)?,
+        sample_navigation_sized(4, 1, 3280, 227, 720, 1764)?,
+    ]
+    let w2 = sample_navigation_window(tiles, 2)?
+    let w3 = sample_navigation_window(tiles, 3)?
+    let w4 = sample_navigation_window(tiles, 4)?
+    let capped = NavigationTile.bordering_accepted(tiles, w2, .Right) { window =>
+        if window.window_id == 3 {
+            .Some(Rect.new(3280, -539, 720, 600))
+        } else {
+            .None
+        }
+    }
+    let expected_capped: Vec<PhysicalWindowId> = [w4]
+    assert capped == expected_capped
+    // Uncapped, both right tiles border it.
+    let uncapped = NavigationTile.bordering_accepted(tiles, w2, .Right) { _ => .None }
+    let expected_uncapped: Vec<PhysicalWindowId> = [w3, w4]
+    assert uncapped == expected_uncapped
+}
+
+test "a window capped along the direction still borders" {
+    // A left column beside a full-height right tile; the upper left
+    // window accepted 500 of its 700 points of width (#648).
+    let tiles: Vec<NavigationTile> = [
+        sample_navigation_sized(1, 1, 0, 0, 700, 500)?,
+        sample_navigation_sized(2, 1, 0, 500, 700, 500)?,
+        sample_navigation_sized(3, 1, 700, 0, 700, 1000)?,
+    ]
+    let w1 = sample_navigation_window(tiles, 1)?
+    let w2 = sample_navigation_window(tiles, 2)?
+    let w3 = sample_navigation_window(tiles, 3)?
+    let narrow = NavigationTile.bordering_accepted(tiles, w3, .Left) { window =>
+        if window.window_id == 1 {
+            .Some(Rect.new(0, 0, 500, 500))
+        } else {
+            .None
+        }
+    }
+    let expected: Vec<PhysicalWindowId> = [w1, w2]
+    assert narrow == expected
+}
+
+test "direction strings round trip" {
+    let directions: [Direction; 4] = [.Left, .Down, .Up, .Right]
+    for direction in directions {
+        assert Direction.parse(direction.to_str())? == direction
+    }
+    let bad = try Direction.parse("diagonal")
+    match bad {
+        .Err(error) => { assert error.to_str() == "invalid direction \"diagonal\"" }
+        .Ok(_) => { assert false }
+    }
+    let with_nul = "a"
+    std.text.push_scalar(mut with_nul, 0)
+    with_nul.push("b")
+    let cases: [(str, str); 5] = [
+        ("x\"y", "invalid direction \"x\\\"y\""),
+        ("it's", "invalid direction \"it's\""),
+        ("a\\b\t\r\n", "invalid direction \"a\\\\b\\t\\r\\n\""),
+        (with_nul, "invalid direction \"a\\0b\""),
+        ("\u{001B}\u{007F}", "invalid direction \"\\u{1b}\\u{7f}\""),
+    ]
+    for entry in cases {
+        let (input, expected) = entry
+        match try Direction.parse(input) {
+            .Err(error) => { assert error.to_str() == expected }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "intersection handles extreme i32 frames without overflow" {
+    let a = Rect.new(std.i32.MAX - 10, std.i32.MAX - 20, 100, 80)
+    let b = Rect.new(std.i32.MAX - 5, std.i32.MAX - 15, 100, 80)
+    assert navigation_intersection(a, b) == .Some(Rect.new(std.i32.MAX - 5, std.i32.MAX - 15, 95, 75))
+    let far_left = Rect.new(std.i32.MIN, std.i32.MIN, 50, 50)
+    assert navigation_intersection(far_left, a).is_none()
+}

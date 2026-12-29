@@ -1,0 +1,928 @@
+/// Comment-preserving TOML merging for `spaceman` CLI edits to `config.toml`.
+///
+/// Built on `pkg/toml`'s validated lossless CST (`toml.parse_with`, `toml.parse_cst_bytes_with`,
+/// `toml.edit_with`, `toml.check_with`) and `spaceman.config`'s comment-preserving span helpers.
+/// Keys and entries an edit did not change keep their text, comments, and order; changed values
+/// keep surrounding comments; removed keys and entries drop their attached comments while keeping
+/// blank-line-separated detached comments and trailing EOF comments in place.
+namespace spaceman_cli
+
+/// Returns `source` updated to hold `rendered`'s TOML content while preserving comments, order,
+/// and formatting everywhere else, or `.None` when either document fails to parse or an edit
+/// cannot be applied cleanly.
+pub fn merge_into(source: str, rendered: str) -> Option<str> {
+    match try merge_into_strict(source, rendered) {
+        .Ok(merged) => .Some(merged)
+        .Err(_) => .None
+    }
+}
+
+/// Returns `source` without the entries of its root `key` array at the zero-based `positions`,
+/// each removed with its attached comments, or `.None` when `source` fails to parse, `key` is not
+/// an array, or any position is out of bounds.
+///
+/// `merge_into` matches entries by value, so it cannot distinguish two equal entries. Edits that
+/// remove entries by position drop them here first in descending order so the merge pairs the
+/// survivors one to one with their own comments.
+pub fn remove_entries(source: str, key: str, positions: [u64]) -> Option<str> {
+    match try remove_entries_strict(source, key, positions) {
+        .Ok(trimmed) => .Some(trimmed)
+        .Err(_) => .None
+    }
+}
+
+priv fn merge_fail(message: str) -> Error {
+    Error { kind: .Edit, message: message.clone() }
+}
+
+priv fn merge_parse_value(source: str, spec: toml.Spec) -> toml.Value fails { Error } {
+    try {
+        toml.parse_with(source, spec)?
+    } catch {
+        err => fail merge_fail(err.msg)
+    }
+}
+
+priv fn merge_check(source: str, spec: toml.Spec) fails { Error } {
+    try {
+        toml.check_with(source, spec)?
+    } catch {
+        err => fail merge_fail(err.msg)
+    }
+}
+
+priv fn merge_set_raw(source: str, path: str, raw_value: str, spec: toml.Spec) -> str fails { Error } {
+    let ops: Vec<toml.EditOp> = [
+        .Set { path: path.clone(), raw_value: raw_value.clone(), as_string: false },
+    ]
+    try {
+        toml.edit_with(source, ops.view_of(), spec)?
+    } catch {
+        _ => fail merge_fail("failed to set TOML path $path")
+    }
+}
+
+priv fn merge_remove_path(source: str, path: str, spec: toml.Spec) -> str fails { Error } {
+    try {
+        spaceman.config.remove_path(source, path, spec)?
+    } catch {
+        err => fail merge_fail(err.to_str())
+    }
+}
+
+priv fn merge_remove_array_table(
+    source: str,
+    key: str,
+    index: u64,
+    spec: toml.Spec,
+) -> str fails { Error } {
+    try {
+        spaceman.config.remove_array_table(source, key, index, spec)?
+    } catch {
+        err => fail merge_fail(err.to_str())
+    }
+}
+
+priv fn merge_insert_array_table(
+    source: str,
+    key: str,
+    index: u64,
+    fields: [(str, str)],
+    spec: toml.Spec,
+) -> str fails { Error } {
+    try {
+        spaceman.config.insert_array_table(source, key, index, fields, spec)?
+    } catch {
+        err => fail merge_fail(err.to_str())
+    }
+}
+
+priv fn remove_entries_strict(source: str, key: str, positions: [u64]) -> str fails { Error } {
+    let spec = spaceman.config.TOML_SPEC
+    let normalized = normalize_crlf(source)
+    let root = merge_parse_value(normalized, spec)?
+    let .Some(.Array(items)) = root.get(key) else {
+        fail merge_fail("$key is not an array")
+    }
+    let sorted = Vec.with_capacity<u64>(positions.len())
+    for pos in positions {
+        sorted.push(pos)
+    }
+    sorted.sort_u64()
+    sorted.dedup()
+    if sorted.is_empty() {
+        return normalized
+    }
+    if sorted[sorted.len() - 1] >= items.len() {
+        fail merge_fail("position out of bounds for $key")
+    }
+    let key_segment = spaceman.config.format_toml_key(key)
+    if find_cst_array(normalized, key_segment, spec) is .Some(old_array) {
+        if old_array.elements.len() == items.len() {
+            let steps = Vec.with_capacity<ArrayStep>(old_array.elements.len() - sorted.len())
+            let drop_at: u64 = 0
+            for idx in 0..old_array.elements.len() {
+                if drop_at < sorted.len() && sorted[drop_at] == idx {
+                    drop_at += 1
+                    continue
+                }
+                steps.push(ArrayStep {
+                    from_old: .Some(idx)
+                    element: old_array.elements[idx].clone()
+                })
+            }
+            let rebuilt = rebuild_array(old_array, steps.view_of())
+            let current = spaceman.config.splice_bytes(normalized, old_array.start, old_array.end, rebuilt)
+            merge_check(current, spec)?
+            return current
+        }
+    }
+    let current = normalized
+    let i = sorted.len()
+    while i > 0 {
+        i -= 1
+        current = merge_remove_array_table(current, key, sorted[i], spec)?
+    }
+    merge_check(current, spec)?
+    current
+}
+
+priv fn merge_into_strict(source: str, rendered: str) -> str fails { Error } {
+    let spec = spaceman.config.TOML_SPEC
+    let normalized = normalize_crlf(source)
+    let old_root = merge_parse_value(normalized, spec)?
+    let new_root = merge_parse_value(rendered, spec)?
+    if same_toml_value(old_root, new_root) {
+        return normalized
+    }
+    let .Table(old_entries) = old_root else {
+        fail merge_fail("source root is not a table")
+    }
+    let .Table(new_entries) = new_root else {
+        fail merge_fail("rendered root is not a table")
+    }
+    let current = merge_table_entries(
+        normalized,
+        rendered,
+        "",
+        old_entries.view_of(),
+        new_entries.view_of(),
+        spec,
+    )?
+    merge_check(current, spec)?
+    current
+}
+
+priv fn join_toml_path(prefix: str, key: str) -> str {
+    let segment = spaceman.config.format_toml_key(key)
+    if prefix.is_empty() {
+        segment
+    } else {
+        "$prefix.$segment"
+    }
+}
+
+priv fn find_toml_entry_index(entries: [toml.Entry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_table_array(items: [toml.Value]) -> bool {
+    for item in items {
+        if !(item is .Table(_)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn merge_table_entries(
+    source: str,
+    rendered: str,
+    prefix: str,
+    old_entries: [toml.Entry],
+    new_entries: [toml.Entry],
+    spec: toml.Spec,
+) -> str fails { Error } {
+    let current = source.clone()
+
+    // Remove keys and tables absent from the rendered document, keeping detached comments.
+    for old_entry in old_entries {
+        if find_toml_entry_index(new_entries, old_entry.key).is_some() {
+            continue
+        }
+        let path = join_toml_path(prefix, old_entry.key)
+        if prefix.is_empty() {
+            if old_entry.value is .Array(items) {
+                if !items.is_empty() && is_table_array(items.view_of()) {
+                    // Removing entries descending also hoists detached comments out of inline arrays.
+                    let i = items.len()
+                    while i > 0 {
+                        i -= 1
+                        current = merge_remove_array_table(current, old_entry.key, i, spec)?
+                    }
+                }
+            }
+        }
+        current = merge_remove_path(current, path, spec)?
+    }
+
+    // Update changed keys in place and insert newly added keys in rendered order.
+    for new_entry in new_entries {
+        match find_toml_entry_index(old_entries, new_entry.key) {
+            .Some(old_idx) => {
+                if same_toml_value(old_entries[old_idx].value, new_entry.value) {
+                    continue
+                }
+                let target = MergeTarget.at(prefix, new_entry.key)
+                current = merge_value_at(
+                    current,
+                    rendered,
+                    target,
+                    old_entries[old_idx].value,
+                    new_entry.value,
+                    spec,
+                )?
+            }
+            .None => {
+                let target = MergeTarget.at(prefix, new_entry.key)
+                current = insert_value_at(current, rendered, target, new_entry.value, spec)?
+            }
+        }
+    }
+
+    current
+}
+
+/// Location of a TOML key being merged or inserted.
+priv struct MergeTarget {
+    priv is_root: bool
+    priv key: str
+    priv path: str
+}
+
+priv fn MergeTarget.at(prefix: str, key: str) -> MergeTarget {
+    MergeTarget {
+        is_root: prefix.is_empty()
+        key: key.clone()
+        path: join_toml_path(prefix, key)
+    }
+}
+
+priv fn merge_value_at(
+    source: str,
+    rendered: str,
+    target: MergeTarget,
+    old_value: toml.Value,
+    new_value: toml.Value,
+    spec: toml.Spec,
+) -> str fails { Error } {
+    match (old_value, new_value) {
+        (.Table(old_sub), .Table(new_sub)) => {
+            merge_table_entries(source, rendered, target.path, old_sub.view_of(), new_sub.view_of(), spec)?
+        }
+        (.Array(old_items), .Array(new_items)) => {
+            if target.is_root && !new_items.is_empty() && is_table_array(old_items.view_of()) && is_table_array(new_items.view_of()) {
+                merge_root_table_array(source, rendered, target.key, old_items.view_of(), new_items.view_of(), spec)?
+            } else {
+                merge_inline_array_at(source, rendered, target.path, old_items.view_of(), new_items.view_of(), spec)?
+            }
+        }
+        (.Table(_), _) => {
+            let trimmed = merge_remove_path(source, target.path, spec)?
+            insert_value_at(trimmed, rendered, target, new_value, spec)?
+        }
+        (_, .Table(_)) => {
+            let trimmed = merge_remove_path(source, target.path, spec)?
+            insert_value_at(trimmed, rendered, target, new_value, spec)?
+        }
+        _ => {
+            let raw = format_rendered_value(rendered, target.path, new_value, spec)
+            merge_set_raw(source, target.path, raw, spec)?
+        }
+    }
+}
+
+/// One element of a parsed inline TOML array with its surrounding `toml_edit`-style decor.
+priv struct ArrayElement {
+    priv prefix: str
+    priv raw_value: str
+    priv suffix: str
+}
+
+/// Lossless view of an inline TOML array span and its element decor.
+priv struct ParsedArray {
+    priv start: u64
+    priv end: u64
+    priv elements: Vec<ArrayElement>
+    priv trailing_comma: bool
+    priv trailing: str
+}
+
+/// One output element for `rebuild_array`, optionally continuing an element from the old array.
+priv struct ArrayStep {
+    priv from_old: Option<u64>
+    priv element: ArrayElement
+}
+
+priv fn slice_source(source: str, start: u64, end: u64) -> str {
+    let slice: view str = source[start..end]
+    slice.to_owned()
+}
+
+/// Normalizes CRLF line endings to LF to match `toml_edit`'s `DocumentMut::to_string()` encoding,
+/// which strips `\r` from every `RawString` and emits `\n` for newlines.
+priv fn normalize_crlf(source: str) -> str {
+    if !std.text.contains(source, "\r\n") {
+        return source.clone()
+    }
+    std.text.replace(source, "\r\n", "\n")
+}
+
+priv fn extract_cst_array(source: str, arr: toml.CstArray) -> ParsedArray {
+    let close_at = arr.span.end - 1
+    let cursor = arr.span.start + 1
+    let elements = Vec.with_capacity<ArrayElement>(arr.items.len())
+    let last_has_comma = false
+    for item in arr.items {
+        let prefix = slice_source(source, cursor, item.value_span.start)
+        let raw_value = slice_source(source, item.value_span.start, item.value_span.end)
+        let suffix = match item.comma_span {
+            .Some(comma) => {
+                cursor = comma.end
+                last_has_comma = true
+                slice_source(source, item.value_span.end, comma.start)
+            }
+            .None => {
+                cursor = close_at
+                last_has_comma = false
+                slice_source(source, item.value_span.end, close_at)
+            }
+        }
+        elements.push(ArrayElement {
+            prefix: move prefix
+            raw_value: move raw_value
+            suffix: move suffix
+        })
+    }
+    let trailing = slice_source(source, cursor, close_at)
+    ParsedArray {
+        start: arr.span.start
+        end: arr.span.end
+        elements: move elements
+        trailing_comma: !arr.items.is_empty() && last_has_comma
+        trailing: move trailing
+    }
+}
+
+priv fn match_cst_section_addr(addr: [toml.AddrPart], segs: [toml.PathSeg]) -> Option<u64> {
+    let si: u64 = 0
+    for part in addr {
+        if si >= segs.len() { return .None }
+        let .Key(name) = segs[si] else { return .None }
+        if name != part.key { return .None }
+        si += 1
+        if part.aot_index is .Some(actual) {
+            if si >= segs.len() { return .None }
+            let .Index(raw) = segs[si] else { return .None }
+            if raw < 0 || raw.to_u64() != actual { return .None }
+            si += 1
+        }
+    }
+    .Some(si)
+}
+
+priv fn match_cst_keys(keys: [toml.KeySegment], segs: [toml.PathSeg], start: u64) -> Option<u64> {
+    if start + keys.len() > segs.len() { return .None }
+    for i in 0..keys.len() {
+        let .Key(name) = segs[start + i] else { return .None }
+        if name != keys[i].name { return .None }
+    }
+    .Some(start + keys.len())
+}
+
+priv fn find_cst_array_in_value(
+    source: str,
+    value: toml.CstValue,
+    segs: [toml.PathSeg],
+    pos: u64,
+) -> Option<ParsedArray> {
+    if pos == segs.len() {
+        if value is .Array(arr) {
+            return .Some(extract_cst_array(source, arr))
+        }
+        return .None
+    }
+    match value {
+        .Array(arr) => {
+            let .Index(raw) = segs[pos] else { return .None }
+            if raw < 0 { return .None }
+            let idx = raw.to_u64()
+            if idx >= arr.items.len() { return .None }
+            find_cst_array_in_value(source, arr.items[idx].value, segs, pos + 1)
+        }
+        .InlineTable(table) => {
+            for entry in table.entries {
+                if match_cst_keys(entry.keys.view_of(), segs, pos) is .Some(next_pos) {
+                    if find_cst_array_in_value(source, entry.value, segs, next_pos) is .Some(found) {
+                        return .Some(move found)
+                    }
+                }
+            }
+            .None
+        }
+        .Scalar(_) => .None
+    }
+}
+
+priv fn find_cst_array(source: str, path: str, spec: toml.Spec) -> Option<ParsedArray> {
+    let .Ok(segs) = (try toml.parse_segments_with(path, spec)) else { return .None }
+    if segs.is_empty() { return .None }
+    let bytes: [u8] = source
+    let .Ok(doc) = (try toml.parse_cst_bytes_with(bytes, spec)) else { return .None }
+    let seg_view = segs.view_of()
+    for sec in doc.sections {
+        let .Some(pos) = match_cst_section_addr(sec.addr.view_of(), seg_view) else {
+            continue
+        }
+        if pos >= seg_view.len() { continue }
+        for item in sec.items {
+            if item is .Entry(entry) {
+                if match_cst_keys(entry.keys.view_of(), seg_view, pos) is .Some(next_pos) {
+                    if find_cst_array_in_value(source, entry.value, seg_view, next_pos) is .Some(found) {
+                        return .Some(move found)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn append_detached_comment(existing: str, comment: str) -> str {
+    if existing.is_empty() {
+        comment.clone()
+    } else {
+        spaceman.config.join_comment_prefix(existing, comment)
+    }
+}
+
+/// Rebuilds an inline array from `steps`, preserving each kept element's decor and the trailing
+/// comma, and moving any detached comment above a removed element onto the next surviving element
+/// or before the closing bracket (matching oracle `src/cli/merge.rs` `rebuild_array`).
+priv fn rebuild_array(old_array: ParsedArray, steps: [ArrayStep]) -> str {
+    let merged = Vec.with_capacity<ArrayElement>(steps.len())
+    let pending = ""
+    let next_old: u64 = 0
+    for step in steps {
+        let element = step.element.clone()
+        if step.from_old is .Some(old_idx) {
+            for gone in next_old..old_idx {
+                if spaceman.config.detached_comments(old_array.elements[gone].prefix) is .Some(comment) {
+                    pending = append_detached_comment(pending, comment)
+                }
+            }
+            next_old = old_idx + 1
+            if !pending.is_empty() {
+                element.prefix = spaceman.config.join_comment_prefix(pending, element.prefix)
+                pending = ""
+            }
+        }
+        merged.push(move element)
+    }
+    for gone in next_old..old_array.elements.len() {
+        if spaceman.config.detached_comments(old_array.elements[gone].prefix) is .Some(comment) {
+            pending = append_detached_comment(pending, comment)
+        }
+    }
+    let trailing = if pending.is_empty() {
+        old_array.trailing.clone()
+    } else {
+        let comment = if old_array.trailing.starts_with("\r") || old_array.trailing.starts_with("\n") {
+            spaceman.trimmed_unicode_end(pending)
+        } else {
+            pending
+        }
+        "$comment${old_array.trailing}"
+    }
+    let out = "["
+    for i in 0..merged.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(merged[i].prefix)
+        out.push(merged[i].raw_value)
+        out.push(merged[i].suffix)
+    }
+    if old_array.trailing_comma && !merged.is_empty() {
+        out.push(",")
+    }
+    out.push(trailing)
+    out.push("]")
+    out
+}
+
+priv fn merge_inline_array_at(
+    source: str,
+    rendered: str,
+    path: str,
+    old_items: [toml.Value],
+    new_items: [toml.Value],
+    spec: toml.Spec,
+) -> str fails { Error } {
+    if old_items.len() == new_items.len() {
+        let current = source.clone()
+        for i in 0..new_items.len() {
+            if !same_toml_value(old_items[i], new_items[i]) {
+                let item_path = "$path[$i]"
+                match (old_items[i], new_items[i]) {
+                    (.Table(old_sub), .Table(new_sub)) => {
+                        current = merge_table_entries(
+                            current,
+                            rendered,
+                            item_path,
+                            old_sub.view_of(),
+                            new_sub.view_of(),
+                            spec,
+                        )?
+                    }
+                    (.Array(old_sub), .Array(new_sub)) => {
+                        current = merge_inline_array_at(
+                            current,
+                            rendered,
+                            item_path,
+                            old_sub.view_of(),
+                            new_sub.view_of(),
+                            spec,
+                        )?
+                    }
+                    _ => {
+                        let raw = format_rendered_value(rendered, item_path, new_items[i], spec)
+                        current = merge_set_raw(current, item_path, raw, spec)?
+                    }
+                }
+            }
+        }
+        return current
+    }
+    if find_cst_array(source, path, spec) is .Some(old_array) {
+        if old_array.elements.len() == old_items.len() {
+            let new_array = find_cst_array(rendered, path, spec)
+            let plan = align_toml_entries(old_items, new_items)
+            let steps = Vec.with_capacity<ArrayStep>(plan.len())
+            for step in plan {
+                let new_idx = step.1
+                match step.0 {
+                    .Some(old_idx) => {
+                        steps.push(ArrayStep {
+                            from_old: .Some(old_idx)
+                            element: old_array.elements[old_idx].clone()
+                        })
+                    }
+                    .None => {
+                        let element = match new_array {
+                            .Some(parsed_new) if new_idx < parsed_new.elements.len() => {
+                                parsed_new.elements[new_idx].clone()
+                            }
+                            _ => ArrayElement {
+                                prefix: if new_idx == 0 { "" } else { " " }
+                                raw_value: format_toml_value_inline(new_items[new_idx])
+                                suffix: ""
+                            }
+                        }
+                        steps.push(ArrayStep { from_old: .None, element: move element })
+                    }
+                }
+            }
+            let rebuilt = rebuild_array(old_array, steps.view_of())
+            return spaceman.config.splice_bytes(source, old_array.start, old_array.end, rebuilt)
+        }
+    }
+    let raw = format_rendered_array(rendered, path, new_items, spec)
+    merge_set_raw(source, path, raw, spec)?
+}
+
+priv fn merge_root_table_array(
+    source: str,
+    rendered: str,
+    key: str,
+    old_items: [toml.Value],
+    new_items: [toml.Value],
+    spec: toml.Spec,
+) -> str fails { Error } {
+    let key_segment = spaceman.config.format_toml_key(key)
+    if find_cst_array(source, key_segment, spec).is_some() {
+        return merge_inline_array_at(source, rendered, key_segment, old_items, new_items, spec)?
+    }
+    let plan = align_toml_entries(old_items, new_items)
+    let kept = Vec.filled<bool>(old_items.len(), false)
+    for step in plan {
+        if step.0 is .Some(old_idx) {
+            kept[old_idx] = true
+        }
+    }
+
+    let current = source.clone()
+    let i = old_items.len()
+    while i > 0 {
+        i -= 1
+        if !kept[i] {
+            current = merge_remove_array_table(current, key, i, spec)?
+        }
+    }
+
+    for step in plan {
+        let new_idx = step.1
+        let .Table(new_sub) = new_items[new_idx] else {
+            fail merge_fail("expected table entry in $key")
+        }
+        match step.0 {
+            .Some(old_idx) => {
+                if !same_toml_value(old_items[old_idx], new_items[new_idx]) {
+                    let .Table(old_sub) = old_items[old_idx] else {
+                        fail merge_fail("expected table entry in $key")
+                    }
+                    let entry_prefix = "$key_segment[$new_idx]"
+                    current = merge_table_entries(
+                        current,
+                        rendered,
+                        entry_prefix,
+                        old_sub.view_of(),
+                        new_sub.view_of(),
+                        spec,
+                    )?
+                }
+            }
+            .None => {
+                let entry_prefix = "$key_segment[$new_idx]"
+                let fields = rendered_table_entries_to_fields(rendered, entry_prefix, new_sub.view_of(), spec)
+                current = merge_insert_array_table(current, key, new_idx, fields.view_of(), spec)?
+            }
+        }
+    }
+
+    current
+}
+
+priv fn insert_value_at(
+    source: str,
+    rendered: str,
+    target: MergeTarget,
+    value: toml.Value,
+    spec: toml.Spec,
+) -> str fails { Error } {
+    match value {
+        .Table(entries) => {
+            if entries.is_empty() {
+                return append_empty_table_section(source, target.path, spec)?
+            }
+            let current = source.clone()
+            for entry in entries {
+                let child = MergeTarget.at(target.path, entry.key)
+                current = insert_value_at(current, rendered, child, entry.value, spec)?
+            }
+            current
+        }
+        .Array(items) => {
+            if target.is_root && !items.is_empty() && is_table_array(items.view_of()) {
+                let current = source.clone()
+                for i in 0..items.len() {
+                    let .Table(entries) = items[i] else {
+                        fail merge_fail("expected table entry in ${target.key}")
+                    }
+                    let entry_prefix = "${target.path}[$i]"
+                    let fields = rendered_table_entries_to_fields(rendered, entry_prefix, entries.view_of(), spec)
+                    current = merge_insert_array_table(current, target.key, i, fields.view_of(), spec)?
+                }
+                return current
+            }
+            let raw = format_rendered_array(rendered, target.path, items.view_of(), spec)
+            merge_set_raw(source, target.path, raw, spec)?
+        }
+        _ => {
+            let raw = format_toml_value_inline(value)
+            merge_set_raw(source, target.path, raw, spec)?
+        }
+    }
+}
+
+priv fn append_empty_table_section(source: str, table_path: str, spec: toml.Spec) -> str fails { Error } {
+    let bytes: [u8] = source
+    let doc = try {
+        toml.parse_cst_bytes_with(bytes, spec)?
+    } catch {
+        err => fail merge_fail(err.msg)
+    }
+    let eol = spaceman.config.document_line_ending(doc)
+    let header = "[$table_path]$eol"
+    let rendered = if bytes.is_empty() || spaceman.config.is_blank_range(bytes, 0, bytes.len()) {
+        header
+    } else {
+        let repl = ""
+        if bytes[bytes.len() - 1] != '\n' {
+            repl.push(eol)
+            repl.push(eol)
+        } else if spaceman.config.previous_blank_line_start(bytes, bytes.len()).is_none() {
+            repl.push(eol)
+        }
+        repl.push(header)
+        spaceman.config.splice_bytes(source, bytes.len(), bytes.len(), repl)
+    }
+    merge_check(rendered, spec)?
+    rendered
+}
+
+priv fn format_rendered_array(
+    rendered: str,
+    path: str,
+    items: [toml.Value],
+    spec: toml.Spec,
+) -> str {
+    if find_cst_array(rendered, path, spec) is .Some(parsed) {
+        return slice_source(rendered, parsed.start, parsed.end)
+    }
+    format_toml_array_inline(items)
+}
+
+priv fn format_rendered_value(
+    rendered: str,
+    path: str,
+    value: toml.Value,
+    spec: toml.Spec,
+) -> str {
+    if value is .Array(items) {
+        return format_rendered_array(rendered, path, items.view_of(), spec)
+    }
+    format_toml_value_inline(value)
+}
+
+priv fn rendered_table_entries_to_fields(
+    rendered: str,
+    prefix: str,
+    entries: [toml.Entry],
+    spec: toml.Spec,
+) -> Vec<(str, str)> {
+    let fields = Vec.with_capacity<(str, str)>(entries.len())
+    for entry in entries {
+        let field_path = join_toml_path(prefix, entry.key)
+        fields.push((entry.key.clone(), format_rendered_value(rendered, field_path, entry.value, spec)))
+    }
+    fields
+}
+
+priv fn table_entries_to_fields(entries: [toml.Entry]) -> Vec<(str, str)> {
+    let fields = Vec.with_capacity<(str, str)>(entries.len())
+    for entry in entries {
+        fields.push((entry.key.clone(), format_toml_value_inline(entry.value)))
+    }
+    fields
+}
+
+priv fn format_toml_array_inline(items: [toml.Value]) -> str {
+    if items.is_empty() {
+        return "[]"
+    }
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(format_toml_value_inline(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn format_toml_value_inline(value: toml.Value) -> str {
+    match value {
+        .Str(text) => format_toml_string(text)
+        .Int(number) => "$number"
+        .Bool(flag) => if flag { "true" } else { "false" }
+        .Float(number) => {
+            if std.f64.is_nan(number) {
+                "nan"
+            } else if std.f64.is_infinite(number) {
+                if number < 0.0 { "-inf" } else { "inf" }
+            } else {
+                let text = "$number"
+                if !std.text.contains(text, ".") && !std.text.contains(text, "e") && !std.text.contains(text, "E") {
+                    "$text.0"
+                } else {
+                    text
+                }
+            }
+        }
+        .DateTime { raw, .. } => raw.clone()
+        .Array(items) => format_toml_array_inline(items.view_of())
+        .Table(entries) => {
+            let fields = table_entries_to_fields(entries.view_of())
+            spaceman.config.format_inline_table(fields.view_of())
+        }
+    }
+}
+
+/// For each new element in order, returns the old element it continues, if any. Equal lengths pair
+/// by position (an edit in place); otherwise a longest common subsequence of equal elements keeps
+/// untouched entries and their attached comments around an insertion or removal.
+priv fn align_toml_entries(
+    old_items: [toml.Value],
+    new_items: [toml.Value],
+) -> Vec<(Option<u64>, u64)> {
+    let old_len = old_items.len()
+    let new_len = new_items.len()
+    if old_len == new_len {
+        let plan = Vec.with_capacity<(Option<u64>, u64)>(new_len)
+        for j in 0..new_len {
+            plan.push((.Some(j), j))
+        }
+        return plan
+    }
+    let width = new_len + 1
+    let longest = Vec.filled<u64>((old_len + 1) * width, 0)
+    let ri = old_len
+    while ri > 0 {
+        ri -= 1
+        let rj = new_len
+        while rj > 0 {
+            rj -= 1
+            let cell = if same_toml_value(old_items[ri], new_items[rj]) {
+                longest[(ri + 1) * width + rj + 1] + 1
+            } else {
+                let down = longest[(ri + 1) * width + rj]
+                let right = longest[ri * width + rj + 1]
+                if down >= right { down } else { right }
+            }
+            longest[ri * width + rj] = cell
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let plan = Vec.with_capacity<(Option<u64>, u64)>(new_len)
+    while j < new_len {
+        if i < old_len && same_toml_value(old_items[i], new_items[j]) {
+            plan.push((.Some(i), j))
+            i += 1
+            j += 1
+        } else if i < old_len && longest[(i + 1) * width + j] >= longest[i * width + j + 1] {
+            i += 1
+        } else {
+            plan.push((.None, j))
+            j += 1
+        }
+    }
+    plan
+}
+
+priv fn same_date_kind(a: toml.DateKind, b: toml.DateKind) -> bool {
+    match (a, b) {
+        (.OffsetDateTime, .OffsetDateTime) => true
+        (.LocalDateTime, .LocalDateTime) => true
+        (.LocalDate, .LocalDate) => true
+        (.LocalTime, .LocalTime) => true
+        _ => false
+    }
+}
+
+priv fn same_toml_tables(a: [toml.Entry], b: [toml.Entry]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for entry in a {
+        let .Some(idx) = find_toml_entry_index(b, entry.key) else {
+            return false
+        }
+        if !same_toml_value(entry.value, b[idx].value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_toml_value(a: toml.Value, b: toml.Value) -> bool {
+    match (a, b) {
+        (.Str(left), .Str(right)) => left == right
+        (.Int(left), .Int(right)) => left == right
+        (.Float(left), .Float(right)) => std.f64.to_bits(left) == std.f64.to_bits(right)
+        (.Bool(left), .Bool(right)) => left == right
+        (.DateTime { raw: left, kind: left_kind }, .DateTime { raw: right, kind: right_kind }) => {
+            same_date_kind(left_kind, right_kind) && left == right
+        }
+        (.Array(left), .Array(right)) => {
+            if left.len() != right.len() {
+                return false
+            }
+            for i in 0..left.len() {
+                if !same_toml_value(left[i], right[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        (.Table(left), .Table(right)) => same_toml_tables(left.view_of(), right.view_of())
+        _ => false
+    }
+}

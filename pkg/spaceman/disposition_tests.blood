@@ -1,0 +1,66 @@
+namespace spaceman
+
+test "DispositionPatch.over is associative with none as identity" {
+    let managements: Vec<Option<Management>> = [
+        .None,
+        .Some(.Tile),
+        .Some(.Float),
+        .Some(.Pin),
+        .Some(.Ignore),
+    ]
+    let homes: Vec<Option<WorkspaceId>> = [
+        .None,
+        .Some(WorkspaceId.two()),
+        .Some(WorkspaceId.new(7)?),
+    ]
+    let patches: Vec<DispositionPatch> = [DispositionPatch.none()]
+    for management in managements {
+        for home in homes {
+            patches.push(DispositionPatch { management, home })
+        }
+    }
+    let identity = DispositionPatch.none()
+    for a in patches {
+        assert a.over(identity) == a
+        assert identity.over(a) == a
+        for b in patches {
+            for c in patches {
+                assert a.over(b).over(c) == a.over(b.over(c))
+            }
+        }
+    }
+}
+
+test "a route rule keeps a default float and a tile rule overrides it" {
+    let fallback = DispositionPatch.managed(.Float)
+    let route = DispositionPatch.from_disposition(.Route(WorkspaceId.two()))
+    assert route.over(fallback) == DispositionPatch {
+        management: .Some(.Float)
+        home: .Some(WorkspaceId.two())
+    }
+    let tile = DispositionPatch.from_disposition(.Tiled)
+    let fixed_size = DispositionPatch.from_traits(WindowTraits { resizable: false, tiled: false })
+    assert !tile.over(fallback).over(fixed_size).floats()
+    assert DispositionPatch.none().over(fixed_size).floats()
+    assert !DispositionPatch.from_traits(WindowTraits { resizable: false, tiled: true }).floats()
+    assert DispositionPatch.from_disposition(.Pinned).floats()
+    assert DispositionPatch.from_disposition(.Pinned).pins()
+    assert DispositionPatch.from_disposition(.Ignored).is_ignored()
+}
+
+test "built-in utilities float and everything else stays managed" {
+    let float_patch = DispositionPatch.managed(.Float)
+    assert DispositionPatch.for_bundle("com.apple.Stickies") == float_patch
+    assert DispositionPatch.for_bundle("com.apple.stickies") == float_patch
+    assert DispositionPatch.for_bundle("com.apple.Safari") == DispositionPatch.none()
+    assert DispositionPatch.for_bundle("com.mitchellh.ghostty") == DispositionPatch.none()
+    assert DispositionPatch.for_bundle("") == DispositionPatch.none()
+}
+
+test "built-in floating bundle table has no case-insensitive duplicates" {
+    for i in 0..FLOATING_BUNDLES.len() {
+        for j in 0..i {
+            assert !same_bundle_id(FLOATING_BUNDLES[i], FLOATING_BUNDLES[j])
+        }
+    }
+}

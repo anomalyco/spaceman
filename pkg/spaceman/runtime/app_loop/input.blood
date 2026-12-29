@@ -1,0 +1,124 @@
+/// The agent's side of `spaceman.InputSupervisor`: routes delivered Carbon hotkeys, passive key
+/// tap events, Secure Input ticks, layout checks, and missed-press healing into `AppLoop`. The
+/// native `InputPort` implementation lives in the host agent. Zero capabilities, zero FFI, zero
+/// unsafe.
+namespace spaceman.runtime
+
+priv fn agent_automatic_mode(agent: AppLoop) -> spaceman.AutomaticMode {
+    if agent.automatic { .Active } else { .Paused }
+}
+
+/// Carbon delivered hotkey `id`.
+priv fn agent_hotkey_delivered(
+    mut agent: AppLoop,
+    id: u32,
+) needs { LoopHost, spaceman.InputPort } {
+    let mode = agent_automatic_mode(agent)
+    let pressed = agent.input.hotkey(LoopHost.now(), id, mode)
+    let overlay = pressed.overlay
+    let run = move pressed.run
+    agent_window_overlay_changed(mut agent, overlay)
+    if move run is .Some(action) {
+        agent_queue_worker_input(mut agent, .Action { action: move action })
+    }
+}
+
+/// What the passive key tap heard.
+priv fn agent_key_event(
+    mut agent: AppLoop,
+    event: spaceman.KeyEvent,
+) needs { LoopHost, spaceman.InputPort } {
+    let secure_before = agent.input.secure_input()
+    let overlay = agent.input.key(LoopHost.now(), event)
+    if agent.input.secure_input() != secure_before {
+        agent.ui_dirty = true
+    }
+    agent_window_overlay_changed(mut agent, overlay)
+}
+
+/// Reads Secure Input and the Window overlay's chord.
+priv fn agent_tick_input(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    let secure_before = agent.input.secure_input()
+    let mode = agent_automatic_mode(agent)
+    let overlay = agent.input.tick(LoopHost.now(), mode)
+    if agent.input.secure_input() != secure_before {
+        agent.ui_dirty = true
+    }
+    agent_window_overlay_changed(mut agent, overlay)
+}
+
+/// While tiling: registers the hotkeys again after a layout change or an undelivered press, and
+/// runs that press.
+priv fn agent_tick_hotkey_health(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    let upkeep = agent.input.check_layout(LoopHost.now())
+    agent_apply_input_upkeep(mut agent, move upkeep)
+    if !agent.automatic {
+        return
+    }
+    let healed = agent.input.heal(LoopHost.now())
+    if move healed is .Some(entry) {
+        let heal_upkeep = move entry.upkeep
+        let run = move entry.run
+        agent_apply_input_upkeep(mut agent, move heal_upkeep)
+        if agent.automatic {
+            agent_queue_worker_input(mut agent, .Action { action: move run })
+        }
+    }
+}
+
+/// Unregisters the hotkeys as tiling stops. A table saved during a hold is adopted for the next
+/// start, so its rejection no longer stands.
+priv fn agent_release_hotkeys(mut agent: AppLoop) needs { spaceman.InputPort } {
+    let adopted = agent.input.stop()
+    if adopted && agent_has_shortcuts_not_applied(agent) {
+        agent.last_error = .None
+        agent.ui_dirty = true
+    }
+}
+
+/// Does what a change to the hotkey registration asks.
+priv fn agent_apply_input_upkeep(
+    mut agent: AppLoop,
+    move upkeep: spaceman.InputSupervisor.Upkeep,
+) needs { LoopHost, spaceman.InputPort } {
+    match move upkeep {
+        .Kept => {}
+        .Registered => {
+            app_loop_clear_hotkey_reinstall_error(mut agent.last_error)
+            agent.ui_dirty = true
+        }
+        .Applied => {
+            if agent_has_shortcuts_not_applied(agent) {
+                agent.last_error = .None
+            }
+            agent.ui_dirty = true
+        }
+        .Trouble { message } => {
+            LoopHost.set_status_text(message)
+            agent.last_error = .Some(move message)
+            agent.ui_dirty = true
+        }
+        .Lost { message } => {
+            let status = message.clone()
+            agent.last_error = .Some(move message)
+            agent_stop_automatic_and_restore(mut agent, .Restore)
+            LoopHost.set_status_text(status)
+        }
+        .Rejected { reason } => agent_shortcuts_not_applied(mut agent, reason)
+        .RejectedLost { error, rejected } => {
+            agent_shortcuts_not_applied(mut agent, rejected)
+            agent_stop_automatic_and_restore(mut agent, .Restore)
+            LoopHost.set_status_text("Hotkeys unavailable: $error")
+        }
+    }
+}
+
+/// Clears `last_error` after re-registering the active shortcut table, preserving retained
+/// diagnostics that re-registration does not resolve (`Update failed:` and
+/// `Shortcuts not applied:`).
+priv fn app_loop_clear_hotkey_reinstall_error(mut last_error: Option<str>) {
+    let keep = status_is_retained_update(last_error) || status_is_shortcuts_not_applied(last_error)
+    if !keep {
+        last_error = .None
+    }
+}

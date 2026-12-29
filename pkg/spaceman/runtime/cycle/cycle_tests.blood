@@ -1,0 +1,4236 @@
+/// Ported oracle tests for Fullscreen Layout, window rules (including exact-title Brave routing
+/// and title privacy), reconciliation, settled omissions, park settle grace, ordered-out / native
+/// fullscreen return, Chrome profile menu popups, and Little Arc / Little Ardia popups.
+///
+/// Oracle sources:
+/// - fullscreen.rs
+/// - rules.rs (+ exact-title Brave precedence and privacy test)
+/// - reconciliation.rs
+/// - settled_omission.rs
+/// - settle_grace.rs
+/// - ordered_out.rs
+/// - reported/chrome_profile_menu.rs
+/// - reported/little_browser_popup.rs
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct CycleSuite {
+}
+
+@derive(Copy, Eq, Show)
+priv enum CycleSiblingState {
+    OrderedOut
+    Minimized
+}
+
+priv const CYCLE_SUITE_MAIN: u32 = 10
+priv const CYCLE_SUITE_SECOND: u32 = 11
+priv const CYCLE_SUITE_ARDIA: str = "com.ardia.browser"
+priv const CYCLE_SUITE_ARC: str = "company.thebrowser.Browser"
+
+priv fn CycleSuite.app_window(
+    pid: i32,
+    launched_at: u64,
+    window_id: u32,
+) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app_launch(pid, launched_at), window_id)
+}
+
+priv fn CycleSuite.studio_display() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "studio-display-id"
+            name: "Studio Display"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+    ])
+}
+
+priv fn CycleSuite.column(x: i32, width: i32) -> spaceman.Rect {
+    test_rect(x, 30, width, 1410)
+}
+
+priv fn CycleSuite.empty_observation() -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: []
+    }
+}
+
+priv fn CycleSuite.apps_observation(
+    apps: [(str, spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (bundle_id, window, rect) in apps {
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: bundle_id.clone()
+            }
+            focused: .None
+            windows: [test_observed(window, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn CycleSuite.one_app_observation(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    let app_id = if windows.is_empty() { test_app(1) } else { windows[0].0.app }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: app_id
+                    bundle_id: bundle_id.clone()
+                }
+                focused
+                windows: move observed
+            },
+        ]
+    }
+}
+
+priv fn CycleSuite.with_resizable(
+    move obs: spaceman.NativeObservation,
+    target: spaceman.PhysicalWindowId,
+    resizable: spaceman.ToggleState,
+) -> spaceman.NativeObservation {
+    let flag = resizable.is_on()
+    let cycle_num = obs.cycle
+    let mouse_down = obs.mouse_down
+    let updated: Vec<spaceman.AppObservation> = []
+    for entry in move obs.applications {
+        match move entry {
+            .Complete { app, focused, windows } => {
+                let next_windows: Vec<spaceman.ObservedWindow> = []
+                for window in move windows {
+                    if window.id == target {
+                        window.resizable = flag
+                    }
+                    next_windows.push(move window)
+                }
+                updated.push(.Complete { app: move app, focused, windows: move next_windows })
+            }
+            other => updated.push(move other)
+        }
+    }
+    spaceman.NativeObservation {
+        cycle: cycle_num
+        mouse_down
+        applications: move updated
+    }
+}
+
+priv fn CycleSuite.with_title(
+    move obs: spaceman.NativeObservation,
+    target: spaceman.PhysicalWindowId,
+    title: str,
+) -> spaceman.NativeObservation {
+    let cycle_num = obs.cycle
+    let mouse_down = obs.mouse_down
+    let updated: Vec<spaceman.AppObservation> = []
+    for entry in move obs.applications {
+        match move entry {
+            .Complete { app, focused, windows } => {
+                let next_windows: Vec<spaceman.ObservedWindow> = []
+                for window in move windows {
+                    if window.id == target {
+                        window.title = .Some(title.clone())
+                    }
+                    next_windows.push(move window)
+                }
+                updated.push(.Complete { app: move app, focused, windows: move next_windows })
+            }
+            other => updated.push(move other)
+        }
+    }
+    spaceman.NativeObservation {
+        cycle: cycle_num
+        mouse_down
+        applications: move updated
+    }
+}
+
+priv fn CycleSuite.retile(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let outcome = test_run_action(mut runtime, .Retile, test_outputs())
+    assert outcome is .Ok(_)
+}
+
+priv fn CycleSuite.switch_to(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn CycleSuite.toggle_fullscreen(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try toggle_fullscreen_layout(mut runtime, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn CycleSuite.toggle_float_ok(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try toggle_float(mut runtime, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn CycleSuite.toggle_pin_ok(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try toggle_pin(mut runtime, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn CycleSuite.move_focused_ok(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    let fallback = outputs.clone()
+    match (try move_focused(mut runtime, target, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            runtime_status(runtime, 0, fallback)
+        }
+    }
+}
+
+priv fn CycleSuite.has_apply_for(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply { window, .. } {
+            if window == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn CycleSuite.has_any_apply() -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Apply {
+            return true
+        }
+    }
+    false
+}
+
+priv fn CycleSuite.was_written(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        match call {
+            .Apply { window, .. } | .SetPosition { window, .. } => {
+                if window == target {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn CycleSuite.count_focus_calls(
+    target: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    let count: u64 = 0
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            if window == target {
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+priv fn CycleSuite.contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for window in windows {
+        if window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn CycleSuite.visible_numbers(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Vec<u8> {
+    let numbers: Vec<u8> = []
+    for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.workspace.number() is .Some(number) {
+            numbers.push(number)
+        }
+    }
+    numbers
+}
+
+priv fn CycleSuite.snapshot_slots(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> Vec<(spaceman.SlotId, Option<spaceman.PhysicalWindowId>, Option<u32>)> {
+    let engine = runtime.workspaces.engine(workspace)
+    let layout = engine.layout()
+    let out: Vec<(spaceman.SlotId, Option<spaceman.PhysicalWindowId>, Option<u32>)> = []
+    for slot in engine.model().workspace.slots {
+        out.push((slot.id, slot.bound_window(), layout.weight(slot.id)))
+    }
+    out
+}
+
+priv fn CycleSuite.second_window_home(
+    config_source: str,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let tiled = test_window(20)
+    let opened = test_window(21)
+    fake_update_state { mut s =>
+        s.observation = .Some(test_observation_for_windows(
+            "com.example.Test",
+            opened,
+            [(tiled, test_frame(50)), (opened, test_frame(100))],
+        ))
+        s.frames.insert(tiled, test_frame(50))
+        s.frames.insert(opened, test_frame(100))
+    }
+    let runtime = test_runtime_with_config(test_parse_config(config_source))
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.one())
+    runtime.workspaces.workspace_of(opened)
+}
+
+priv fn CycleSuite.route_huddle_into(
+    layout: str,
+    tiled: [spaceman.PhysicalWindowId],
+    arrange: (mut WorkspaceRuntime) -> (),
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    let created = test_window(40)
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let x: i32 = 1050
+    for win in tiled {
+        windows.push((win, test_frame(x)))
+        x = x + 250
+    }
+    windows.push((created, test_frame(100)))
+    let observed = CycleSuite.with_title(
+        test_observation_for_windows("com.example.Test", created, windows.view_of()),
+        created,
+        "Huddle",
+    )
+    fake_update_state { mut s =>
+        s.observation = .Some(observed.clone())
+        for (win, rect) in windows {
+            s.frames.insert(win, rect)
+        }
+    }
+    let config = test_parse_config(
+        "version = 1\n[settings]\nlayout = '$layout'\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Huddle'\naction = 'route'\nworkspace = 6",
+    )
+    let runtime = test_runtime_with_config(move config)
+    for win in tiled {
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), win)
+    }
+    arrange(mut runtime)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+    (move runtime, created)
+}
+
+// ---------------------------------------------------------------------------
+// fullscreen.rs (16 tests)
+// ---------------------------------------------------------------------------
+
+test "cycle: ghostty native tab replacement preserves workspace and fullscreen layout" {
+    provide { Backend.Memory } {
+        let previous = test_window(10)
+        let replacement = test_window(11)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for("com.mitchellh.ghostty", previous, normal))
+            s.focused = .Some(previous)
+            s.frames.insert(previous, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.mitchellh.ghostty'\naction = 'route'\nworkspace = 2",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), previous)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, test_outputs())
+        let accepted = test_frame_of(previous)
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for("com.mitchellh.ghostty", previous, accepted)),
+        )
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(previous)
+            s.frames.insert(replacement, accepted)
+            s.observation = .Some(test_observation_for(
+                "com.mitchellh.ghostty",
+                replacement,
+                accepted,
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(replacement)
+        assert test_frame_of(replacement) == test_outputs().main().frame
+        assert !park_table_contains(runtime.parked, replacement)
+    }
+}
+
+test "cycle: fullscreen layout toggles without changing tile order" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(500))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        let outputs = test_outputs()
+
+        let entered = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        assert test_frame_of(first) == outputs.main().frame
+        assert test_frame_of(second) == outputs.main().frame
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert entered.layouts[0].mode is .Fullscreen
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [first, second]
+
+        let exited = CycleSuite.toggle_fullscreen(mut runtime, outputs)
+        assert test_frame_of(first).width == 500
+        assert test_frame_of(second).x == 500
+        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert exited.layouts[0].mode is .Split
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [first, second]
+    }
+}
+
+test "cycle: removing the last window exits fullscreen layout" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(win)
+            s.observation = .Some(test_observation(win, test_frame(50)))
+            s.frames.insert(win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        let _ = runtime.focus.fullscreen_restore.insert(spaceman.WorkspaceId.one())
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(win)
+            s.observation = .Some(CycleSuite.empty_observation())
+        }
+        let status = test_cycle_ok(mut runtime, outputs)
+
+        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.focus.fullscreen_restore.is_empty()
+        assert status.layouts[0].mode is .Split
+    }
+}
+
+test "cycle: fullscreen layout remembers native same app focus changes" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let outputs = test_outputs()
+        let output = outputs.main().frame
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(50)), (second, test_frame(500))],
+            ))
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(500))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                second,
+                [(first, output), (second, output)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, outputs)
+
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(second)
+    }
+}
+
+test "cycle: fullscreen layout activates persisted cross app focus after restart" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let focused = CycleSuite.app_window(2, 2, 20)
+        let output = test_outputs().main().frame
+        let persisted = spaceman.Workspaces.default()
+        for (id, win) in [(10u64, first), (20u64, focused)] {
+            persisted.with_engine(spaceman.WorkspaceId.one()) { engine =>
+                engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(id), win))
+            }
+        }
+        persisted.remember_focus(spaceman.WorkspaceId.one(), focused)
+        persisted.set_deck(spaceman.WorkspaceId.one(), .Monocle)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: first.app
+                            bundle_id: "com.example.First"
+                        }
+                        focused: .Some(first)
+                        windows: [test_observed(first, output)]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: focused.app
+                            bundle_id: "com.example.Second"
+                        }
+                        focused: .Some(focused)
+                        windows: [test_observed(focused, output)]
+                    },
+                ]
+            })
+            s.frames.insert(first, output)
+            s.frames.insert(focused, output)
+        }
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .Some(persisted.state()),
+        )
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert CycleSuite.count_focus_calls(focused) >= 1
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(focused)
+    }
+}
+
+test "cycle: failed fullscreen focus restore does not fight later focus" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let persisted_focus = test_window(20)
+        let output = test_outputs().main().frame
+        let persisted = spaceman.Workspaces.default()
+        for (id, win) in [(10u64, first), (20u64, persisted_focus)] {
+            persisted.with_engine(spaceman.WorkspaceId.one()) { engine =>
+                engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(id), win))
+            }
+        }
+        persisted.remember_focus(spaceman.WorkspaceId.one(), persisted_focus)
+        persisted.set_deck(spaceman.WorkspaceId.one(), .Monocle)
+
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.focus_succeeds = false
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, output), (persisted_focus, output)],
+            ))
+            s.frames.insert(first, output)
+            s.frames.insert(persisted_focus, output)
+        }
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .Some(persisted.state()),
+        )
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert CycleSuite.count_focus_calls(persisted_focus) == 1
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(first)
+    }
+}
+
+test "cycle: switching away and back restores fullscreen layout focus" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let focused = test_window(20)
+        let incoming = test_window(30)
+        let outputs = test_outputs()
+        let incoming_normal = test_frame(100)
+        let incoming_parked = test_main_parked_frame(incoming_normal)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(focused, test_frame(500))
+            s.frames.insert(incoming, incoming_parked)
+        }
+        let runtime = test_runtime_with_parked([(incoming, incoming_normal)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), focused)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, incoming)
+
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        Backend.TestControl.set_focused(.Some(focused))
+        let _ = CycleSuite.switch_to(mut runtime, target, outputs.clone())
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.one(), outputs.clone())
+
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == outputs.main().frame
+        assert test_frame_of(focused) == outputs.main().frame
+        assert Backend.focused_window() == .Some(focused)
+    }
+}
+
+test "cycle: selecting an active fullscreen workspace preserves its current focus" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let focused = test_window(20)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(focused, test_frame(500))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), focused)
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        Backend.TestControl.set_focused(.Some(focused))
+
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.one(), outputs)
+
+        assert Backend.focused_window() == .Some(focused)
+    }
+}
+
+test "cycle: leaving a fullscreen workspace parks the front window last" {
+    provide { Backend.Memory } {
+        let back = test_window(10)
+        let middle = test_window(20)
+        let front = test_window(30)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(front)
+            s.stacking = .Some([30u32, 999u32, 20u32, 10u32])
+            for win in [back, middle, front] {
+                s.frames.insert(win, test_frame(50))
+            }
+        }
+        let runtime = test_runtime()
+        for win in [front, back, middle] {
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+        }
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), outputs)
+
+        let parked_order: Vec<u32> = []
+        for call in Backend.TestControl.recorded_calls() {
+            if call is .SetPosition { window, .. } {
+                parked_order.push(window.window_id)
+            }
+        }
+        assert parked_order == [10u32, 20u32, 30u32]
+    }
+}
+
+test "cycle: directional focus steps through a fullscreen stack then crosses displays" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let third = test_window(30)
+        let neighbor = test_window(40)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            for win in [first, second, third] {
+                s.frames.insert(win, test_frame(50))
+            }
+            s.frames.insert(neighbor, test_frame(1200))
+        }
+        let runtime = test_runtime()
+        for win in [first, second, third] {
+            test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+        }
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), neighbor)
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+
+        let steps: Vec<(spaceman.Direction, u32)> = [
+            (.Left, 10u32),
+            (.Up, 10u32),
+            (.Right, 20u32),
+            (.Down, 30u32),
+            (.Right, 40u32),
+        ]
+        for (direction, expected_id) in steps {
+            let moved = try focus_relative(mut runtime, direction, outputs.clone())
+            assert moved is .Ok(_)
+            let .Some(current) = Backend.focused_window() else {
+                assert false
+                return
+            }
+            assert current.window_id == expected_id
+        }
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+    }
+}
+
+test "cycle: opening a new tiled window keeps fullscreen layout and emits hud" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.observation = .Some(test_observation(first, test_frame(50)))
+            s.frames.insert(first, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == outputs.main().frame
+
+        fake_update_state { mut s =>
+            s.frames.insert(second, test_frame(400))
+            s.focused = .Some(second)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                second,
+                [(first, outputs.main().frame), (second, test_frame(400))],
+            ))
+        }
+        let status = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert status.layouts[0].mode is .Fullscreen
+        assert test_frame_of(first) == outputs.main().frame
+        assert test_frame_of(second) == outputs.main().frame
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(second)
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.workspace == spaceman.WorkspaceId.one()
+        assert hud.kind == .Fullscreen { enabled: true }
+        let found_index: Option<u64> = for i in 0..hud.displays[0].workspaces.len() {
+            if hud.displays[0].workspaces[i].workspace == spaceman.WorkspaceId.one() {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(ws_index) = found_index else {
+            assert false
+            return
+        }
+        let ws_hud = hud.displays[0].workspaces[ws_index]
+        assert ws_hud.fullscreen
+        assert ws_hud.tiles.len() == 2
+        let .Some(first_slot) = runtime.workspaces.engine(spaceman.WorkspaceId.one()).slot_for_window(first) else {
+            assert false
+            return
+        }
+        let .Some(second_slot) = runtime.workspaces.engine(spaceman.WorkspaceId.one()).slot_for_window(second) else {
+            assert false
+            return
+        }
+        let keys: Vec<u64> = []
+        for tile in ws_hud.tiles {
+            keys.push(tile.key)
+        }
+        assert keys == [first_slot.raw, second_slot.raw]
+        assert ws_hud.front_tile == .Some(second_slot.raw)
+
+        // Steady-state cycles do not spam the HUD.
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            second,
+            [(first, outputs.main().frame), (second, outputs.main().frame)],
+        )))
+        assert test_cycle_ok(mut runtime, outputs).hud.is_none()
+    }
+}
+
+test "cycle: opening a floating window preserves fullscreen layout" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let dialog = test_window(20)
+        let outputs = test_outputs()
+        fake_update_state { mut s =>
+            s.focused = .Some(tiled)
+            s.observation = .Some(test_observation(tiled, test_frame(50)))
+            s.frames.insert(tiled, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+
+        let observed = CycleSuite.with_resizable(
+            test_observation_for_windows(
+                "com.example.Test",
+                dialog,
+                [(tiled, outputs.main().frame), (dialog, test_frame(300))],
+            ),
+            dialog,
+            .Off,
+        )
+        Backend.TestControl.set_frame(dialog, test_frame(300))
+        Backend.TestControl.set_observation(.Some(move observed))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(tiled) == outputs.main().frame
+        assert test_frame_of(dialog) == test_frame(300)
+        assert runtime.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: reappearing parked tile keeps fullscreen layout and emits hud" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let returning = test_window(30)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(40)), (second, test_frame(500))],
+            ))
+            s.frames.insert(first, test_frame(40))
+            s.frames.insert(second, test_frame(500))
+            s.frames.insert(returning, test_main_parked_frame(test_frame(100)))
+        }
+        let runtime = test_runtime_with_parked([(returning, test_frame(100))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        test_bind(mut runtime, test_ws(2), returning)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, test_outputs())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == test_frame_of(second)
+
+        fake_update_state { mut s =>
+            s.frames.insert(returning, test_frame(100))
+            s.focused = .Some(returning)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                returning,
+                [(first, test_frame(40)), (second, test_frame(500)), (returning, test_frame(100))],
+            ))
+        }
+        guard_departure(mut runtime, .Some(returning), .Some(returning.app))
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(returning) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, returning)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().len() == 3
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        for id in [first, second, returning] {
+            assert test_frame_of(id) == test_outputs().main().frame
+        }
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.workspace == spaceman.WorkspaceId.one()
+        assert hud.kind == .Fullscreen { enabled: true }
+        assert test_cycle_ok(mut runtime, test_outputs()).hud.is_none()
+    }
+}
+
+test "cycle: reappearing parked floating window preserves fullscreen layout" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        let floating = test_window(30)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(40)), (second, test_frame(500))],
+            ))
+            s.frames.insert(first, test_frame(40))
+            s.frames.insert(second, test_frame(500))
+            s.frames.insert(floating, test_main_parked_frame(test_frame(100)))
+        }
+        let runtime = test_runtime_with_parked([(floating, test_frame(100))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        runtime.workspaces.own_floating(floating, test_ws(2))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = CycleSuite.toggle_fullscreen(mut runtime, test_outputs())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+
+        let returned = CycleSuite.with_resizable(
+            test_observation_for_windows(
+                "com.example.Test",
+                floating,
+                [(first, test_frame(40)), (second, test_frame(500)), (floating, test_frame(100))],
+            ),
+            floating,
+            .Off,
+        )
+        Backend.TestControl.set_frame(floating, test_frame(100))
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_observation(.Some(move returned))
+        guard_departure(mut runtime, .Some(floating), .Some(floating.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.floating_workspace_of(floating) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, floating)
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == test_outputs().main().frame
+        assert test_frame_of(second) == test_outputs().main().frame
+    }
+}
+
+test "cycle: routing moving and unfloating preserve fullscreen layout" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let routed = CycleSuite.app_window(2, 2, 20)
+        let moved = CycleSuite.app_window(3, 3, 30)
+        let unfloated = CycleSuite.app_window(4, 4, 40)
+        let outputs = test_outputs()
+        let secondary_frame = outputs.displays()[1].frame
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Routed'\naction = 'route'\nworkspace = 6",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(existing)
+            s.frontmost = .Some(existing.app)
+            s.frames.insert(existing, secondary_frame)
+            s.frames.insert(routed, test_frame(50))
+            s.frames.insert(moved, test_frame(100))
+            s.frames.insert(unfloated, secondary_frame)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: existing.app
+                            bundle_id: "com.example.Existing"
+                        }
+                        focused: .Some(existing)
+                        windows: [test_observed(existing, secondary_frame)]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: routed.app
+                            bundle_id: "com.example.Routed"
+                        }
+                        focused: .None
+                        windows: [test_observed(routed, test_frame(50))]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: moved.app
+                            bundle_id: "com.example.Moved"
+                        }
+                        focused: .None
+                        windows: [test_observed(moved, test_frame(100))]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: unfloated.app
+                            bundle_id: "com.example.Unfloated"
+                        }
+                        focused: .None
+                        windows: [test_observed(unfloated, secondary_frame)]
+                    },
+                ]
+            })
+        }
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), existing)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), moved)
+        runtime.workspaces.float(unfloated, spaceman.WorkspaceId.six(), .Manual)
+        runtime.workspaces.set_deck(spaceman.WorkspaceId.six(), .Monocle)
+        runtime.workspaces.remember_focus(spaceman.WorkspaceId.six(), existing)
+
+        // 1. Routing onto visible Fullscreen Layout workspace 6 keeps Monocle and cues HUD.
+        let routed_status = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.workspace_of(routed) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(routed) == secondary_frame
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.six()) == .Some(existing)
+        let .Some(routed_hud) = routed_status.hud else {
+            assert false
+            return
+        }
+        assert routed_hud.workspace == spaceman.WorkspaceId.six()
+        assert routed_hud.kind == .Fullscreen { enabled: true }
+
+        // 2. Moving a tiled window onto workspace 6 keeps Monocle.
+        Backend.TestControl.set_focused(.Some(moved))
+        Backend.TestControl.set_frontmost(.Some(moved.app))
+        let moved_status = CycleSuite.move_focused_ok(
+            mut runtime,
+            spaceman.WorkspaceId.six(),
+            outputs.clone(),
+        )
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.workspace_of(moved) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(moved) == secondary_frame
+        let .Some(moved_hud) = moved_status.hud else {
+            assert false
+            return
+        }
+        assert moved_hud.kind == .Moved
+
+        // 3. Unfloating onto workspace 6 keeps Monocle and cues the Fullscreen HUD.
+        Backend.TestControl.set_focused(.Some(unfloated))
+        Backend.TestControl.set_frontmost(.Some(unfloated.app))
+        let unfloat_status = CycleSuite.toggle_float_ok(mut runtime, outputs)
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.workspace_of(unfloated) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(unfloated) == secondary_frame
+        assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.six()) == .Some(unfloated)
+        let .Some(unfloat_hud) = unfloat_status.hud else {
+            assert false
+            return
+        }
+        assert unfloat_hud.workspace == spaceman.WorkspaceId.six()
+        assert unfloat_hud.kind == .Fullscreen { enabled: true }
+    }
+}
+
+test "cycle: routing onto a hidden fullscreen workspace preserves mode without hud" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let routed = CycleSuite.app_window(2, 2, 20)
+        let two = test_ws(2)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Routed'\naction = 'route'\nworkspace = 2",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(routed)
+            s.frontmost = .Some(routed.app)
+            s.observation = .Some(test_observation_for("com.example.Routed", routed, test_frame(50)))
+            s.frames.insert(existing, test_main_parked_frame(test_frame(100)))
+            s.frames.insert(routed, test_frame(50))
+        }
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, two, existing)
+        Backend.TestControl.seed_parked_entry(existing, test_frame(100))
+        let _ = park_table_insert(mut runtime.parked, existing, test_frame(100), .Some("main-id"))
+        runtime.workspaces.set_deck(two, .Monocle)
+
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.deck(two).is_monocle()
+        assert runtime.workspaces.workspace_of(routed) == .Some(two)
+        assert status.hud.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rules.rs (21 tests) + exact-title Brave precedence and privacy test
+// ---------------------------------------------------------------------------
+
+test "cycle: new ghostty window opens on its current display active workspace" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let created = test_window(11)
+        let main_frame = test_frame(50)
+        let secondary_frame = test_frame(1050)
+        fake_update_state { mut s =>
+            s.focused = .Some(created)
+            s.frontmost = .Some(created.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.mitchellh.ghostty",
+                created,
+                [(existing, main_frame), (created, secondary_frame)],
+            ))
+            s.frames.insert(existing, main_frame)
+            s.frames.insert(created, secondary_frame)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(created).x >= 1000
+    }
+}
+
+test "cycle: bundle route applies to initial window while secondary windows stay on active workspace" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let created = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, test_frame(50)), (created, test_frame(100))],
+            ))
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(created, test_frame(100))
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(created).x < 1000
+    }
+}
+
+test "cycle: windows all sends a later window to the route" {
+    provide { Backend.Memory } {
+        let rule = "[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\n"
+        let cases: Vec<(str, spaceman.WorkspaceId)> = [
+            ("windows = 'first'", spaceman.WorkspaceId.one()),
+            ("", spaceman.WorkspaceId.one()),
+            ("windows = 'all'", spaceman.WorkspaceId.six()),
+        ]
+        for (windows_clause, home) in cases {
+            let source = "version = 1\n${rule}${windows_clause}\n"
+            assert CycleSuite.second_window_home(source) == .Some(home)
+        }
+    }
+}
+
+test "cycle: title route rule routes matching secondary window" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let created = test_window(11)
+        let observed = CycleSuite.with_title(
+            test_observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, test_frame(50)), (created, test_frame(100))],
+            ),
+            created,
+            "Huddle",
+        )
+        Backend.TestControl.set_frame(existing, test_frame(50))
+        Backend.TestControl.set_frame(created, test_frame(100))
+        Backend.TestControl.set_observation(.Some(move observed))
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Huddle'\naction = 'route'\nworkspace = 6",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(created).x >= 1000
+    }
+}
+
+test "cycle: exact title Brave rule beats subsequent bundle rule without leaking title" {
+    provide { Backend.Memory } {
+        let secret_title = "OpenCode Browser agents - Brave"
+        let normal_title = "Private Everyday Tab - Brave"
+        let config_source = "version = 1\n[[rules]]\nbundle_id = 'com.brave.Browser'\ntitle = 'OpenCode Browser agents - Brave'\naction = 'route'\nworkspace = 9\n[[rules]]\nbundle_id = 'com.brave.Browser'\naction = 'route'\nworkspace = 1\n"
+        let outputs = test_outputs()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws9 = test_ws(9)
+
+        // 1. Exact-title window as the very first Brave window routes to workspace 9, not 1.
+        let agent_win = test_window(50)
+        let first_obs = CycleSuite.with_title(
+            test_observation_for("com.brave.Browser", agent_win, test_frame(50)),
+            agent_win,
+            secret_title,
+        )
+        Backend.TestControl.set_frame(agent_win, test_frame(50))
+        Backend.TestControl.set_focused(.Some(agent_win))
+        Backend.TestControl.set_frontmost(.Some(agent_win.app))
+        Backend.TestControl.set_observation(.Some(move first_obs))
+        let runtime = test_runtime_with_config(test_parse_config(config_source))
+        let _ = CycleSuite.switch_to(mut runtime, ws2, outputs.clone())
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert runtime.workspaces.workspace_of(agent_win) == .Some(ws9)
+        assert park_table_contains(runtime.parked, agent_win)
+
+        let debug_first = runtime_debug_state(mut runtime, outputs)
+        test_assert_privacy(secret_title, .Some(debug_first))
+
+        // 2. Non-matching initial Brave window falls through to the bundle-only rule (ws 1), and a
+        //    later exact-title Brave window still routes to ws 9 without leaking either title.
+        Backend.TestControl.reset_state()
+        let main_win = test_window(51)
+        let later_agent = test_window(52)
+        let main_obs = CycleSuite.with_title(
+            test_observation_for("com.brave.Browser", main_win, test_frame(50)),
+            main_win,
+            normal_title,
+        )
+        Backend.TestControl.set_frame(main_win, test_frame(50))
+        Backend.TestControl.set_focused(.Some(main_win))
+        Backend.TestControl.set_frontmost(.Some(main_win.app))
+        Backend.TestControl.set_observation(.Some(move main_obs))
+        let runtime2 = test_runtime_with_config(test_parse_config(config_source))
+        let _ = CycleSuite.switch_to(mut runtime2, ws2, outputs.clone())
+        let _ = test_cycle_ok(mut runtime2, outputs.clone())
+        assert runtime2.workspaces.workspace_of(main_win) == .Some(ws1)
+
+        let both_obs = CycleSuite.with_title(
+            CycleSuite.with_title(
+                test_observation_for_windows(
+                    "com.brave.Browser",
+                    later_agent,
+                    [(main_win, test_frame_of(main_win)), (later_agent, test_frame(120))],
+                ),
+                main_win,
+                normal_title,
+            ),
+            later_agent,
+            secret_title,
+        )
+        Backend.TestControl.set_frame(later_agent, test_frame(120))
+        Backend.TestControl.set_focused(.Some(later_agent))
+        Backend.TestControl.set_observation(.Some(move both_obs))
+        let _ = test_cycle_ok(mut runtime2, outputs.clone())
+        assert runtime2.workspaces.workspace_of(main_win) == .Some(ws1)
+        assert runtime2.workspaces.workspace_of(later_agent) == .Some(ws9)
+
+        let debug_second: Option<DebugSnapshot> = .Some(runtime_debug_state(mut runtime2, outputs))
+        test_assert_privacy(secret_title, debug_second)
+        test_assert_privacy(normal_title, debug_second)
+    }
+}
+
+test "cycle: columns route into a visible workspace joins its focused tile split" {
+    provide { Backend.Memory } {
+        let left = test_window(30)
+        let right = test_window(31)
+        let (_, created) = CycleSuite.route_huddle_into("columns", [left, right]) { mut rt =>
+            rt.workspaces.with_engine(spaceman.WorkspaceId.six()) { engine =>
+                engine.remember_insertion_focus(left)
+            }
+        }
+
+        assert test_frame_of(left).x < test_frame_of(created).x
+        assert test_frame_of(created).x < test_frame_of(right).x
+    }
+}
+
+test "cycle: columns route joins a nested focused split and keeps the other column" {
+    provide { Backend.Memory } {
+        let top = test_window(30)
+        let right = test_window(31)
+        let below = test_window(32)
+        let (_, created) = CycleSuite.route_huddle_into("columns", [top, right, below]) { mut rt =>
+            rt.workspaces.with_engine(spaceman.WorkspaceId.six()) { engine =>
+                assert engine.move_window_relative(below, top, .Down)
+                engine.remember_insertion_focus(below)
+            }
+        }
+
+        let top_frame = test_frame_of(top)
+        let below_frame = test_frame_of(below)
+        let created_frame = test_frame_of(created)
+        let right_frame = test_frame_of(right)
+        assert below_frame.x == top_frame.x && created_frame.x == top_frame.x
+        assert top_frame.y < below_frame.y && below_frame.y < created_frame.y
+        assert right_frame.width == top_frame.width
+        assert right_frame.x > top_frame.x
+        assert right_frame.height > top_frame.height * 2
+    }
+}
+
+test "cycle: dwindle route splits the clicked tile not the one remembered from the last visit" {
+    provide { Backend.Memory } {
+        let left = test_window(30)
+        let right = test_window(31)
+        let (_, created) = CycleSuite.route_huddle_into("dwindle", [left, right]) { mut rt =>
+            rt.workspaces.remember_focus(spaceman.WorkspaceId.six(), left)
+            rt.workspaces.with_engine(spaceman.WorkspaceId.six()) { engine =>
+                engine.remember_insertion_focus(right)
+            }
+        }
+
+        let left_frame = test_frame_of(left)
+        let right_frame = test_frame_of(right)
+        let created_frame = test_frame_of(created)
+        assert left_frame.x < right_frame.x
+        assert created_frame.x == right_frame.x
+        assert created_frame.width == right_frame.width
+        assert left_frame.height > right_frame.height
+        assert left_frame.height > created_frame.height
+    }
+}
+
+test "cycle: floating rule converts existing and new windows to floating ownership" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let created = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, test_frame(50)), (created, test_frame(1050))],
+            ))
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(created, test_frame(1050))
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(existing) == .None
+        assert runtime.workspaces.floating_workspace_of(existing) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(created) == .None
+        assert runtime.workspaces.floating_workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "cycle: ignore rule releases the window and never adopts it" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let ignored = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                existing,
+                [(existing, test_frame(50)), (ignored, test_frame(400))],
+            ))
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(ignored, test_frame(400))
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'ignore'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of_any(existing) == .None
+        assert runtime.workspaces.workspace_of_any(ignored) == .None
+        assert park_table_is_empty(runtime.parked)
+    }
+}
+
+test "cycle: app spanning workspaces keeps current display routing" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let secondary = test_window(11)
+        let created = test_window(12)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                created,
+                [(main, test_frame(50)), (secondary, test_frame(1050)), (created, test_frame(1100))],
+            ))
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(secondary, test_frame(1050))
+            s.frames.insert(created, test_frame(1100))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main)
+        test_bind(mut runtime, spaceman.WorkspaceId.six(), secondary)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "cycle: simultaneous new windows stay on their display active workspace" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let first = test_window(11)
+        let second = test_window(12)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                second,
+                [(existing, test_frame(50)), (first, test_frame(1050)), (second, test_frame(1100))],
+            ))
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(first, test_frame(1050))
+            s.frames.insert(second, test_frame(1100))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.six())
+        assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(first).x >= 1000
+        assert test_frame_of(second).x >= 1000
+    }
+}
+
+test "cycle: new window opens on active workspace even when app has window on inactive workspace" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let created = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, test_frame(50)), (created, test_frame(1050))],
+            ))
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(created, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(2), existing)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.six())
+        assert !park_table_contains(runtime.parked, created)
+        let outputs = test_outputs()
+        let .Some(secondary) = outputs.secondary() else {
+            assert false
+            return
+        }
+        assert secondary.frame.contains_center(test_frame_of(created))
+    }
+}
+
+test "cycle: floating rule owns window without adding it to layout" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.frames.insert(win, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).model().workspace.slots.is_empty()
+        assert runtime.workspaces.workspace_of(win) == .None
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        assert !CycleSuite.has_any_apply()
+    }
+}
+
+test "cycle: tiled window keeps its tile through modal sheet non resizable state" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let sibling = test_window(11)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(50)), (sibling, test_frame(550))],
+            ))
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(sibling, test_frame(550))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert (try resize_focused(mut runtime, .Grow, test_outputs())) is .Ok(_)
+
+        let slots_before = CycleSuite.snapshot_slots(runtime, spaceman.WorkspaceId.one())
+        let first_frame = test_frame_of(first)
+        let sibling_frame = test_frame_of(sibling)
+        assert first_frame.width > sibling_frame.width
+        assert sibling_frame.width < test_outputs().main().frame.width
+
+        // A window-modal sheet temporarily flips the tiled window non-resizable.
+        fake_update_state { mut s =>
+            if s.observation.take() is .Some(obs) {
+                s.observation = .Some(CycleSuite.with_resizable(move obs, first, .Off))
+            }
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(first) == .None
+        assert CycleSuite.snapshot_slots(runtime, spaceman.WorkspaceId.one()) == slots_before
+        assert test_frame_of(first) == first_frame
+        assert test_frame_of(sibling) == sibling_frame
+
+        // When the sheet closes and resizable returns to true, tiling resumes normally.
+        fake_update_state { mut s =>
+            if s.observation.take() is .Some(obs) {
+                s.observation = .Some(CycleSuite.with_resizable(move obs, first, .On))
+            }
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert CycleSuite.snapshot_slots(runtime, spaceman.WorkspaceId.one()) == slots_before
+        assert test_frame_of(first) == first_frame
+        assert test_frame_of(sibling) == sibling_frame
+
+        assert (try resize_focused(mut runtime, .Grow, test_outputs())) is .Ok(_)
+        assert test_frame_of(first).width > first_frame.width
+    }
+}
+
+test "cycle: newly opened non resizable dialog floats without tiling" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let dialog = test_window(11)
+        let dialog_frame = test_frame(300)
+        let observed = CycleSuite.with_resizable(
+            test_observation_for_windows(
+                "com.example.Test",
+                dialog,
+                [(tiled, test_frame(50)), (dialog, dialog_frame)],
+            ),
+            dialog,
+            .Off,
+        )
+        Backend.TestControl.set_frame(tiled, test_frame(50))
+        Backend.TestControl.set_frame(dialog, dialog_frame)
+        Backend.TestControl.set_observation(.Some(move observed))
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(dialog) == .None
+        assert runtime.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(tiled) == test_outputs().main().frame
+        assert test_frame_of(dialog) == dialog_frame
+        assert !CycleSuite.has_apply_for(dialog)
+    }
+}
+
+test "cycle: a tile rule tiles a window that looks like a dialog until toggled to float" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let dialog = test_window(11)
+        let observed = CycleSuite.with_resizable(
+            test_observation_for_windows(
+                "com.example.Test",
+                dialog,
+                [(tiled, test_frame(50)), (dialog, test_frame(300))],
+            ),
+            dialog,
+            .Off,
+        )
+        Backend.TestControl.set_focused(.Some(dialog))
+        Backend.TestControl.set_frontmost(.Some(dialog.app))
+        Backend.TestControl.set_frame(tiled, test_frame(50))
+        Backend.TestControl.set_frame(dialog, test_frame(300))
+        Backend.TestControl.set_observation(.Some(move observed))
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'tile'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(dialog) == .None
+        assert CycleSuite.has_apply_for(dialog)
+
+        // Toggle Float still wins over the tile rule, and keeps winning.
+        let _ = CycleSuite.toggle_float_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(dialog) == .None
+        assert runtime.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: manual float and float rule still release tiled windows immediately" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let sibling = test_window(11)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frontmost = .Some(first.app)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, test_frame(50)), (sibling, test_frame(550))],
+            ))
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(sibling, test_frame(550))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = CycleSuite.toggle_float_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert runtime.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.is_manual_float(first)
+        assert test_frame_of(sibling) == test_outputs().main().frame
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert runtime.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.one())
+
+        let float_config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        runtime.replace_config(move float_config)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(sibling) == .None
+        assert runtime.workspaces.floating_workspace_of(sibling) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: route rule moves only inserted window to inactive workspace" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.frames.insert(win, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2",
+        )
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(win) == .Some(test_ws(2))
+        assert park_table_contains(runtime.parked, win)
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().is_empty()
+    }
+}
+
+test "cycle: cross display route survives later reconciliation in same cycle" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.frames.insert(win, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6",
+        )
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.six())
+        assert test_frame_of(win).x >= 1000
+    }
+}
+
+test "cycle: unmanaged route is rejected before insertion" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.frames.insert(win, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6",
+        )
+        let runtime = WorkspaceRuntime.new(.Main, std.BTreeMap.new(), move config, .None)
+
+        assert (try cycle_workspace(mut runtime, test_outputs())) is .Err(_)
+        assert runtime.workspaces.workspace_of(win) == .None
+    }
+}
+
+test "cycle: startup splash window does not suppress bundle route for main window" {
+    provide { Backend.Memory } {
+        let splash = test_window(640)
+        let main_window = test_window(641)
+        let splash_frame = test_rect(350, 250, 300, 300)
+        let main_frame = test_rect(50, 30, 900, 700)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Discord'\naction = 'route'\nworkspace = 6",
+        )
+
+        let splash_obs = CycleSuite.with_resizable(
+            test_observation_for_windows("com.example.Discord", splash, [(splash, splash_frame)]),
+            splash,
+            .Off,
+        )
+        Backend.TestControl.set_frame(splash, splash_frame)
+        Backend.TestControl.set_focused(.Some(splash))
+        Backend.TestControl.set_frontmost(.Some(splash.app))
+        Backend.TestControl.set_observation(.Some(move splash_obs))
+        let runtime = test_runtime_with_config(move config)
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(splash) == .Some(spaceman.WorkspaceId.six())
+
+        let both_obs = CycleSuite.with_resizable(
+            test_observation_for_windows(
+                "com.example.Discord",
+                main_window,
+                [(splash, splash_frame), (main_window, main_frame)],
+            ),
+            splash,
+            .Off,
+        )
+        Backend.TestControl.set_frame(main_window, main_frame)
+        Backend.TestControl.set_focused(.Some(main_window))
+        Backend.TestControl.set_observation(.Some(move both_obs))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(main_window) == .Some(spaceman.WorkspaceId.six())
+
+        let secondary = test_window(642)
+        let with_second = test_observation_for_windows(
+            "com.example.Discord",
+            secondary,
+            [(main_window, test_frame_of(main_window)), (secondary, main_frame)],
+        )
+        Backend.TestControl.set_frame(secondary, main_frame)
+        Backend.TestControl.set_focused(.Some(secondary))
+        Backend.TestControl.set_observation(.Some(move with_second))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(secondary) == .Some(spaceman.WorkspaceId.two())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reconciliation.rs (18 tests)
+// ---------------------------------------------------------------------------
+
+test "cycle: closing the only window of a running app reflows surviving windows" {
+    provide { Backend.Memory } {
+        let terminal = test_window(10)
+        let popup = CycleSuite.app_window(2, 1, 20)
+        fake_update_state { mut s =>
+            s.frames.insert(terminal, test_frame(50))
+            s.frames.insert(popup, test_frame(500))
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: terminal.app
+                            bundle_id: "com.mitchellh.ghostty"
+                        }
+                        focused: .Some(terminal)
+                        windows: [test_observed(terminal, test_frame(50))]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: popup.app
+                            bundle_id: "com.example.Popup"
+                        }
+                        focused: .Some(popup)
+                        windows: [test_observed(popup, test_frame(500))]
+                    },
+                ]
+            })
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(terminal).width == 500
+
+        let terminal_frame = test_frame_of(terminal)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(popup)
+            s.observation = .Some(test_observation_for(
+                "com.mitchellh.ghostty",
+                terminal,
+                terminal_frame,
+            ))
+            s.server_snapshot_unavailable = true
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(terminal).width == 500
+
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = false
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        assert test_frame_of(terminal) == outputs.main().frame
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [terminal]
+    }
+}
+
+test "cycle: configured third display has an independent visible workspace" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        assert CycleSuite.visible_numbers(runtime, test_three_outputs()) == [1u8, 6u8, 9u8]
+    }
+}
+
+test "cycle: missing preferred display falls back without double visibility" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        assert CycleSuite.visible_numbers(runtime, test_outputs()) == [1u8, 6u8]
+    }
+}
+
+test "cycle: active preferred workspace falls back and returns after hotplug" {
+    provide { Backend.Memory } {
+        Backend.TestControl.set_observation(.Some(CycleSuite.empty_observation()))
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'",
+        )
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_three_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert CycleSuite.visible_numbers(runtime, test_outputs()) == [9u8, 6u8]
+
+        let _ = test_cycle_ok(mut runtime, test_three_outputs())
+        assert CycleSuite.visible_numbers(runtime, test_three_outputs()) == [1u8, 6u8, 9u8]
+    }
+}
+
+test "cycle: transient frame failure preserves inactive window ownership" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        fake_update_state { mut s =>
+            s.frame_outcome = .Some(.Unavailable)
+            s.frames.insert(win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, win)
+
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let .Some(server_frames) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert failed == 1
+        assert runtime.workspaces.workspace_of(win) == .Some(workspace)
+        assert park_table_is_empty(runtime.parked)
+    }
+}
+
+test "cycle: cycle reconciles and applies through the fake backend" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.frames.insert(win, normal)
+        }
+        let runtime = WorkspaceRuntime.new(
+            .Main,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .None,
+        )
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).model().workspace.slots.len() == 1
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        assert CycleSuite.has_apply_for(win)
+    }
+}
+
+test "cycle: on screen window omitted from one snapshot keeps its slot" {
+    provide { Backend.Memory } {
+        let kept = test_window(10)
+        let closed = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows("com.example.Test", kept, []))
+            s.frames.insert(kept, test_frame(50))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), kept)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), closed)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(kept) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(closed) == .Some(spaceman.WorkspaceId.one())
+
+        let stale = spaceman.instant_sub(
+            Backend.now(),
+            spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2),
+        )
+        runtime.omitted_windows.insert(kept, omission_new(stale))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(kept) == .None
+        assert runtime.workspaces.workspace_of(closed) == .None
+        assert runtime.omitted_windows.is_empty()
+    }
+}
+
+test "cycle: omission settling ends when the window is observed again" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows("com.example.Test", win, []))
+            s.frames.insert(win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.omitted_windows.contains(win)
+
+        Backend.TestControl.set_observation(.Some(test_observation(win, test_frame(50))))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.omitted_windows.is_empty()
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: early open event rechecks until the new window can split its sibling" {
+    provide { Backend.Memory } {
+        let sibling = CycleSuite.app_window(1, 1, 10)
+        let opening = CycleSuite.app_window(2, 1, 20)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.frames.insert(sibling, full)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Sibling", sibling, full),
+            ]))
+            s.frontmost = .Some(opening.app)
+        }
+        let runtime = test_runtime()
+        let start = Backend.now()
+        let until: Option<std.time.Instant> = .Some(
+            spaceman.instant_add(start, spaceman.duration_from_ms(WINDOW_OPENING_SETTLE_MS)),
+        )
+        let ready_at = spaceman.instant_add(start, spaceman.duration_from_ms(180))
+        let now = start
+        while spaceman.instant_lt(now, ready_at) {
+            if spaceman.instant_lt(start, now) {
+                Backend.TestControl.set_focused(.Some(opening))
+            }
+            let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+            assert runtime.workspaces.workspace_of(opening) == .None
+            assert test_frame_of(sibling) == full
+            let .Some(next) = opening_recheck(
+                now,
+                until,
+                .Some(opening.app),
+                status.missing_frontmost_window,
+            ) else {
+                assert false
+                return
+            }
+            now = next
+        }
+        let upper = spaceman.instant_add(
+            ready_at,
+            spaceman.duration_from_ms(WINDOW_OPENING_RECHECK_MS),
+        )
+        assert spaceman.instant_lt(now, upper)
+
+        fake_update_state { mut s =>
+            s.frames.insert(opening, full)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Sibling", sibling, full),
+                ("com.example.Opening", opening, full),
+            ]))
+        }
+        let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert test_frame_of(sibling).width == 1280
+        assert test_frame_of(opening).width == 1280
+        assert opening_recheck(
+            now,
+            until,
+            .Some(opening.app),
+            status.missing_frontmost_window,
+        ).is_none()
+    }
+}
+
+test "cycle: closed window its app keeps ordered out gives up its tile" {
+    provide { Backend.Memory } {
+        let editor = CycleSuite.app_window(681, 1, 54)
+        let voice = CycleSuite.app_window(271, 1, 2515)
+        let agent = CycleSuite.app_window(992, 1, 2583)
+        let outputs = CycleSuite.studio_display()
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Editor", editor, CycleSuite.column(0, 853)),
+                ("com.example.Voice", voice, CycleSuite.column(853, 860)),
+                ("com.example.Agent", agent, CycleSuite.column(1706, 854)),
+            ]))
+            s.frames.insert(editor, CycleSuite.column(0, 853))
+            s.frames.insert(voice, CycleSuite.column(853, 860))
+            s.frames.insert(agent, CycleSuite.column(1706, 854))
+        }
+        let runtime = test_runtime()
+        let workspace = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, workspace, editor)
+        test_bind(mut runtime, workspace, voice)
+        test_bind(mut runtime, workspace, agent)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert test_frame_of(voice).x == 853
+
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Editor", editor, CycleSuite.column(0, 853)),
+                ("com.example.Agent", agent, CycleSuite.column(1706, 854)),
+            ]))
+            let _ = s.frames.remove(voice)
+            s.server_frames.insert(voice, CycleSuite.column(853, 860))
+            let _ = s.ordered_out.insert(voice.window_id)
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(voice) == .Some(workspace)
+
+        let stale = spaceman.instant_sub(
+            Backend.now(),
+            spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2),
+        )
+        runtime.omitted_windows.insert(voice, omission_new(stale))
+        let _ = test_cycle_ok(mut runtime, outputs)
+
+        assert runtime.workspaces.workspace_of(voice) == .None
+        assert test_frame_of(editor) == CycleSuite.column(0, 1280)
+        assert test_frame_of(agent) == CycleSuite.column(1280, 1280)
+    }
+}
+
+test "cycle: workspace whose windows all leave the screen keeps its tiles" {
+    provide { Backend.Memory } {
+        let editor = CycleSuite.app_window(681, 1, 54)
+        let agent = CycleSuite.app_window(992, 1, 2583)
+        let outputs = CycleSuite.studio_display()
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Editor", editor, CycleSuite.column(0, 1280)),
+                ("com.example.Agent", agent, CycleSuite.column(1280, 1280)),
+            ]))
+            s.frames.insert(editor, CycleSuite.column(0, 1280))
+            s.frames.insert(agent, CycleSuite.column(1280, 1280))
+        }
+        let runtime = test_runtime()
+        let workspace = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, workspace, editor)
+        test_bind(mut runtime, workspace, agent)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.apps_observation([]))
+            for win in [editor, agent] {
+                if s.frames.remove(win) is .Some(rect) {
+                    s.server_frames.insert(win, rect)
+                }
+                let _ = s.ordered_out.insert(win.window_id)
+            }
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let stale = spaceman.instant_sub(
+            Backend.now(),
+            spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2),
+        )
+        for win in [editor, agent] {
+            runtime.omitted_windows.insert(win, omission_new(stale))
+        }
+        let _ = test_cycle_ok(mut runtime, outputs)
+
+        assert (fake_inspect_state { s => s.close_probes.is_empty() })
+        assert runtime.workspaces.workspace_of(editor) == .Some(workspace)
+        assert runtime.workspaces.workspace_of(agent) == .Some(workspace)
+        assert runtime.omitted_windows.is_empty()
+    }
+}
+
+test "cycle: restored slots for a dead application are retired" {
+    provide { Backend.Memory } {
+        let dead = test_window(10)
+        let persisted = spaceman.Workspaces.default()
+        persisted.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), dead))
+        }
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.empty_observation())
+            s.running_apps = .Some(std.BTreeSet.new())
+        }
+        let runtime = WorkspaceRuntime.new(
+            .Both,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .Some(persisted.state()),
+        )
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(dead) == .None
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).model().workspace.slots.is_empty()
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "cycle: an app that quits while hidden releases its tiles and recovery metadata" {
+    provide { Backend.Memory } {
+        let survivor = test_window(10)
+        let dead = CycleSuite.app_window(2, 2, 20)
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(survivor.app)
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.empty_observation())
+            s.running_apps = .Some(running.clone())
+            s.frames.insert(survivor, test_frame(50))
+        }
+        let runtime = test_runtime_with_parked([(survivor, test_frame(50)), (dead, test_frame(500))])
+        let hidden = test_ws(3)
+        test_bind(mut runtime, hidden, survivor)
+        test_bind(mut runtime, hidden, dead)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(dead) == .None
+        assert runtime.workspaces.workspace_of(survivor) == .Some(hidden)
+        assert runtime.workspaces.engine(hidden).model().workspace.slots.len() == 1
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+        assert !park_table_contains(runtime.parked, dead)
+        assert !Backend.TestControl.persisted_parked().contains(dead)
+        assert Backend.TestControl.persisted_parked().contains(survivor)
+        assert park_table_contains(runtime.parked, survivor)
+    }
+}
+
+test "cycle: a failed incarnation lookup does not forget a hidden app the window server still lists" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.empty_observation())
+            s.running_apps = .Some(std.BTreeSet.new())
+            s.frames.insert(first, test_frame(50))
+            s.frames.insert(second, test_frame(500))
+        }
+        let runtime = test_runtime_with_parked([(first, test_frame(50)), (second, test_frame(500))])
+        let hidden = test_ws(3)
+        test_bind(mut runtime, hidden, first)
+        test_bind(mut runtime, hidden, second)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(first) == .Some(hidden)
+        assert runtime.workspaces.workspace_of(second) == .Some(hidden)
+        assert park_table_contains(runtime.parked, first)
+        assert park_table_contains(runtime.parked, second)
+    }
+}
+
+test "cycle: asynchronously clamped window settles without reapplying every cycle" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let huddle = test_window(11)
+        let settings = test_window(12)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.tinyspeck.slackmacgap",
+                settings,
+                [(main, test_frame(50)), (huddle, test_frame(350)), (settings, test_frame(650))],
+            ))
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(huddle, test_frame(350))
+            s.frames.insert(settings, test_frame(650))
+        }
+        let columns = test_parse_config("version = 1\n[settings]\nlayout = \"columns\"\n")
+        let runtime = test_runtime_with_config(move columns)
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+        let target = test_frame_of(huddle)
+        assert target.height == 800
+
+        let clamped = test_rect(target.x, target.y, target.width, 520)
+        Backend.TestControl.set_frame(huddle, clamped)
+
+        for _ in 0..3 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+            assert test_frame_of(huddle) == clamped
+            assert runtime.frame_state[ws].constrained.get_cloned(huddle) == .Some((target, clamped))
+        }
+
+        let visible = visible_workspaces(runtime, outputs)
+        let .Some(server) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let windows = arranged_windows(runtime, server)
+        assert journal_anomalies(runtime, outputs, visible.view_of(), windows.view_of(), server).is_empty()
+
+        Backend.TestControl.remove_frame(settings)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 2
+        assert test_frame_of(huddle) == test_rect(500, 0, 500, 800)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert !runtime.frame_state[ws].constrained.contains(huddle)
+    }
+}
+
+test "cycle: varying async bounces freeze after attempt limit and clear on target change" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let huddle = test_window(11)
+        let settings = test_window(12)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.tinyspeck.slackmacgap",
+                settings,
+                [(main, test_frame(50)), (huddle, test_frame(350)), (settings, test_frame(650))],
+            ))
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(huddle, test_frame(350))
+            s.frames.insert(settings, test_frame(650))
+        }
+        let columns = test_parse_config("version = 1\n[settings]\nlayout = \"columns\"\n")
+        let runtime = test_runtime_with_config(move columns)
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+        let target = test_frame_of(huddle)
+        assert target.height == 800
+
+        for height in [520i32, 560, 480, 600, 440, 640, 420, 660, 400, 680, 380, 700] {
+            Backend.TestControl.set_frame(huddle, test_rect(target.x, target.y, target.width, height))
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+        }
+
+        let limit = APPLY_ATTEMPT_LIMIT.to_u64()
+        assert (fake_inspect_state { s => s.observed_apply_count }) == limit
+        assert runtime.frame_state[ws].apply_attempts.get_cloned(huddle) == .Some((target, APPLY_ATTEMPT_LIMIT))
+        assert runtime.frame_state[ws].constrained.contains(huddle)
+
+        let visible = visible_workspaces(runtime, outputs)
+        let .Some(server) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let windows = arranged_windows(runtime, server)
+        assert journal_anomalies(runtime, outputs, visible.view_of(), windows.view_of(), server).is_empty()
+
+        Backend.TestControl.remove_frame(settings)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == limit + 1
+        assert test_frame_of(huddle) == test_rect(500, 0, 500, 800)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert !runtime.frame_state[ws].apply_attempts.contains(huddle)
+        assert !runtime.frame_state[ws].constrained.contains(huddle)
+    }
+}
+
+test "cycle: varying constrained rejections freeze and clear on user gesture" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let stubborn = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.tinyspeck.slackmacgap",
+                main,
+                [(main, test_frame(50)), (stubborn, test_frame(550))],
+            ))
+            s.managed_outcome = .Some(.Constrained)
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(stubborn, test_frame(550))
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+        let target = test_rect(500, 0, 500, 800)
+
+        for height in [520i32, 560, 480, 600, 440, 640] {
+            Backend.TestControl.set_frame(stubborn, test_rect(target.x, target.y, target.width, height))
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+        }
+
+        let limit = APPLY_ATTEMPT_LIMIT.to_u64()
+        assert (fake_inspect_state { s => s.observed_apply_count }) == limit
+        assert runtime.frame_state[ws].apply_attempts.get_cloned(stubborn) == .Some((target, APPLY_ATTEMPT_LIMIT))
+
+        fake_update_state { mut s =>
+            s.managed_outcome = .None
+        }
+        let _ = runtime.execute(.Gesture {
+            gesture: FinalGesture.drop(stubborn, (750, 400))
+            phase: .Commit
+            outputs: outputs.clone()
+        })
+        assert test_frame_of(stubborn) == target
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert !runtime.frame_state[ws].apply_attempts.contains(stubborn)
+        assert !runtime.frame_state[ws].constrained.contains(stubborn)
+    }
+}
+
+test "cycle: delayed async bounce after matching ticks freezes and clears on target change" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let mini = test_window(11)
+        let settings = test_window(12)
+        fake_update_state { mut s =>
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(mini, test_frame(350))
+            s.frames.insert(settings, test_frame(650))
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Electron",
+                settings,
+                [(main, test_frame(50)), (mini, test_frame(350)), (settings, test_frame(650))],
+            ))
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let target = test_frame_of(mini)
+        for _ in 0..2 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+            assert runtime.frame_state[ws].applied.contains(mini)
+        }
+
+        let clamped = test_rect(target.x, target.y, target.width, 520)
+        Backend.TestControl.set_frame(mini, clamped)
+        for _ in 0..2 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+            assert runtime.frame_state[ws].constrained.get_cloned(mini) == .Some((target, clamped))
+            assert runtime.frame_state[ws].apply_attempts.get_cloned(mini) == .Some((target, 1u8))
+        }
+
+        for height in [560i32, 480, 600, 440, 640, 420] {
+            Backend.TestControl.set_frame(mini, test_rect(target.x, target.y, target.width, height))
+            let before = fake_inspect_state { s => s.observed_apply_count }
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            if (fake_inspect_state { s => s.observed_apply_count }) > before {
+                assert test_frame_of(mini) == target
+                let _ = test_cycle_ok(mut runtime, outputs.clone())
+                let _ = test_cycle_ok(mut runtime, outputs.clone())
+            }
+        }
+        let limit = APPLY_ATTEMPT_LIMIT.to_u64()
+        assert (fake_inspect_state { s => s.observed_apply_count }) == limit
+        assert runtime.frame_state[ws].apply_attempts.get_cloned(mini) == .Some((target, APPLY_ATTEMPT_LIMIT))
+        assert runtime.frame_state[ws].constrained.contains(mini)
+
+        Backend.TestControl.remove_frame(settings)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == limit + 1
+        assert test_frame_of(mini).width == 500
+        assert test_frame_of(mini).height == 800
+        assert !runtime.frame_state[ws].apply_attempts.contains(mini)
+        assert !runtime.frame_state[ws].constrained.contains(mini)
+
+        Backend.TestControl.advance_ms(ASYNC_BOUNCE_SETTLE_MS)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert !runtime.frame_state[ws].applied.contains(mini)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// settled_omission.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+priv fn CycleSuite.listed(
+    focused: u32,
+    ids: [u32],
+) -> spaceman.NativeObservation needs { Backend.TestControl } {
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for id in ids {
+        let win = test_window(id)
+        let rect = match Backend.TestControl.frame_of(win) {
+            .Some(found) => found
+            .None => test_frame(50)
+        }
+        windows.push((win, rect))
+    }
+    test_observation_for_windows("com.example.Test", test_window(focused), windows.view_of())
+}
+
+priv fn CycleSuite.tiles(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> Vec<spaceman.PhysicalWindowId> {
+    runtime.workspaces.engine(workspace).bound_windows()
+}
+
+priv fn CycleSuite.split_pair() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let main_win = test_window(CYCLE_SUITE_MAIN)
+    let second_win = test_window(CYCLE_SUITE_SECOND)
+    fake_update_state { mut s =>
+        s.frames.insert(main_win, test_frame(50))
+        s.frames.insert(second_win, test_frame(50))
+        s.focused = .Some(main_win)
+        s.frontmost = .Some(main_win.app)
+    }
+    let obs = CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN, CYCLE_SUITE_SECOND])
+    Backend.TestControl.set_observation(.Some(move obs))
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), main_win)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    runtime
+}
+
+priv fn CycleSuite.omit_until_retired(
+    mut runtime: WorkspaceRuntime,
+) needs { Backend, Backend.TestControl } {
+    let obs = CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN])
+    Backend.TestControl.set_observation(.Some(move obs))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.workspace_of(test_window(CYCLE_SUITE_SECOND)) == .Some(spaceman.WorkspaceId.one())
+    Backend.TestControl.advance_ms(OMISSION_SETTLE_SECS * 1000 + 100)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert runtime.workspaces.residency(test_window(CYCLE_SUITE_SECOND)) == .None
+    assert test_frame_of(test_window(CYCLE_SUITE_MAIN)) == test_outputs().main().frame
+}
+
+priv fn CycleSuite.relist(
+    mut runtime: WorkspaceRuntime,
+    focused: u32,
+) needs { Backend, Backend.TestControl } {
+    let obs = CycleSuite.listed(focused, [CYCLE_SUITE_MAIN, CYCLE_SUITE_SECOND])
+    Backend.TestControl.set_observation(.Some(move obs))
+    let _ = Backend.TestControl.take_calls()
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+}
+
+priv fn CycleSuite.assert_floats_in_place(
+    runtime: WorkspaceRuntime,
+) needs { Backend.TestControl } {
+    let second_win = test_window(CYCLE_SUITE_SECOND)
+    let is_auto_float = match runtime.workspaces.residency(second_win) {
+        .Some(.Floating { workspace, cause: .Automatic, .. }) => workspace == spaceman.WorkspaceId.one()
+        _ => false
+    }
+    assert is_auto_float
+    assert !CycleSuite.was_written(second_win)
+    assert test_frame_of(test_window(CYCLE_SUITE_MAIN)) == test_outputs().main().frame
+}
+
+priv fn CycleSuite.held() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let runtime = CycleSuite.split_pair()
+    CycleSuite.omit_until_retired(mut runtime)
+    CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+    CycleSuite.assert_floats_in_place(runtime)
+    runtime
+}
+
+test "cycle: a relisted second window floats in place until steady then tiles once" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        let half_ms = OMISSION_SETTLE_SECS * 500
+
+        Backend.TestControl.advance_ms(half_ms)
+        Backend.TestControl.set_observation(.Some(CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN])))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance_ms(half_ms)
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        CycleSuite.assert_floats_in_place(runtime)
+        Backend.TestControl.advance_ms(half_ms)
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        CycleSuite.assert_floats_in_place(runtime)
+
+        Backend.TestControl.advance_ms(half_ms)
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        let expected: Vec<spaceman.PhysicalWindowId> = [test_window(CYCLE_SUITE_MAIN), test_window(CYCLE_SUITE_SECOND)]
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.one()) == expected
+        assert runtime.settled_omissions.is_empty()
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.one()) == expected
+    }
+}
+
+test "cycle: an unavailable snapshot proves nothing for settled omission" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        let half_ms = OMISSION_SETTLE_SECS * 500
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Unavailable { app: test_window(CYCLE_SUITE_MAIN).app, error: "timed out" },
+            ]
+        }))
+        Backend.TestControl.advance_ms(half_ms)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.settled_omissions.contains(test_window(CYCLE_SUITE_SECOND))
+
+        Backend.TestControl.advance_ms(half_ms)
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert runtime.workspaces.workspace_of(test_window(CYCLE_SUITE_SECOND)) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: another new window tiles at once while one is held" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        Backend.TestControl.set_frame(test_window(12), test_frame(50))
+        Backend.TestControl.set_observation(
+            .Some(CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN, CYCLE_SUITE_SECOND, 12u32])),
+        )
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(test_window(12)) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(test_window(CYCLE_SUITE_SECOND)).is_some()
+    }
+}
+
+test "cycle: a lone window back after a settled omission tiles at once" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.split_pair()
+        CycleSuite.omit_until_retired(mut runtime)
+
+        Backend.TestControl.remove_frame(test_window(CYCLE_SUITE_MAIN))
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_observation(.Some(CycleSuite.listed(CYCLE_SUITE_SECOND, [])))
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(test_window(CYCLE_SUITE_MAIN)) == .None
+
+        Backend.TestControl.set_focused(.Some(test_window(CYCLE_SUITE_SECOND)))
+        Backend.TestControl.set_observation(.Some(CycleSuite.listed(CYCLE_SUITE_SECOND, [CYCLE_SUITE_SECOND])))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(test_window(CYCLE_SUITE_SECOND)) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.settled_omissions.is_empty()
+    }
+}
+
+test "cycle: a float or tile rule still decides for a relisted window" {
+    provide { Backend.Memory } {
+        for action in ["float", "tile"] {
+            let runtime = CycleSuite.split_pair()
+            CycleSuite.omit_until_retired(mut runtime)
+            runtime.config = test_parse_config(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = '$action'",
+            )
+            CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            let floats = runtime.workspaces.floating_workspace_of(test_window(CYCLE_SUITE_SECOND)).is_some()
+            assert floats == (action == "float")
+            assert runtime.settled_omissions.is_empty()
+        }
+    }
+}
+
+test "cycle: a route for the first window only still holds the second" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.split_pair()
+        CycleSuite.omit_until_retired(mut runtime)
+        runtime.config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 1",
+        )
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        CycleSuite.assert_floats_in_place(runtime)
+    }
+}
+
+test "cycle: toggle float on a held window tiles it at once" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        let second_win = test_window(CYCLE_SUITE_SECOND)
+        Backend.TestControl.set_focused(.Some(second_win))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_SECOND)
+        let _ = CycleSuite.toggle_float_ok(mut runtime, test_outputs())
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.one()) == [test_window(CYCLE_SUITE_MAIN), second_win]
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.settled_omissions.is_empty()
+
+        let _ = CycleSuite.toggle_float_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(second_win)
+    }
+}
+
+test "cycle: pin or move keeps a held window where the user put it" {
+    provide { Backend.Memory } {
+        let second_win = test_window(CYCLE_SUITE_SECOND)
+        let runtime = CycleSuite.held()
+        Backend.TestControl.set_focused(.Some(second_win))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_SECOND)
+        let _ = CycleSuite.toggle_pin_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_SECOND)
+        assert runtime.workspaces.is_manual_float(second_win)
+        assert runtime.workspaces.is_pinned_by_hand(second_win)
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.one()) == [test_window(CYCLE_SUITE_MAIN)]
+
+        let runtime2 = CycleSuite.held()
+        let moved = try move_window(mut runtime2, second_win, spaceman.WorkspaceId.two(), test_outputs())
+        assert moved is .Ok(_)
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        CycleSuite.relist(mut runtime2, CYCLE_SUITE_MAIN)
+        assert runtime2.workspaces.floating_workspace_of(second_win) == .Some(spaceman.WorkspaceId.two())
+        assert runtime2.workspaces.is_manual_float(second_win)
+        assert runtime2.settled_omissions.is_empty()
+    }
+}
+
+test "cycle: relisted window tiles on the workspace it came back on not the one switched to" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        let second_win = test_window(CYCLE_SUITE_SECOND)
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        for _ in 0..3 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS))
+            CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        }
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.two()).is_empty()
+        assert runtime.workspaces.floating_workspace_of(second_win) == .Some(spaceman.WorkspaceId.one())
+
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert runtime.workspaces.floating_workspace_of(second_win).is_some()
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.one()) == [test_window(CYCLE_SUITE_MAIN), second_win]
+        assert CycleSuite.tiles(runtime, spaceman.WorkspaceId.two()).is_empty()
+    }
+}
+
+test "cycle: a window that really closes leaves nothing behind" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.held()
+        let second_win = test_window(CYCLE_SUITE_SECOND)
+        Backend.TestControl.remove_frame(second_win)
+        Backend.TestControl.set_observation(.Some(CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN])))
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.residency(second_win) == .None
+        assert runtime.settled_omissions.is_empty()
+    }
+}
+
+test "cycle: a pinned hand float comes back pinned in place" {
+    provide { Backend.Memory } {
+        let runtime = CycleSuite.split_pair()
+        let main_win = test_window(CYCLE_SUITE_MAIN)
+        let second_win = test_window(CYCLE_SUITE_SECOND)
+        Backend.TestControl.set_focused(.Some(second_win))
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_SECOND)
+        let _ = CycleSuite.toggle_float_ok(mut runtime, test_outputs())
+        let _ = CycleSuite.toggle_pin_ok(mut runtime, test_outputs())
+        let floated = test_frame_of(second_win)
+
+        Backend.TestControl.set_focused(.Some(main_win))
+        Backend.TestControl.set_observation(.Some(CycleSuite.listed(CYCLE_SUITE_MAIN, [CYCLE_SUITE_MAIN])))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        Backend.TestControl.advance_ms(2500)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.residency(second_win) == .None
+
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert runtime.workspaces.is_manual_float(second_win)
+        assert runtime.workspaces.is_pinned_by_hand(second_win)
+        assert test_frame_of(second_win) == floated
+        assert test_frame_of(main_win) == test_outputs().main().frame
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        CycleSuite.relist(mut runtime, CYCLE_SUITE_MAIN)
+        assert !park_table_contains(runtime.parked, second_win)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// settle_grace.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "cycle: background unhide during a fresh park is re-parked without waiting for the grace" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let unhidden = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, test_frame(50)), (unhidden, test_frame(600))],
+            ))
+            s.frontmost = .Some(test_app_launch(999, 999))
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(unhidden, test_frame(600))
+        }
+        let runtime = test_runtime_with_parked([(unhidden, test_frame(400))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, unhidden)
+        let now = Backend.now()
+        park_table_park_applied_from(mut runtime.parked, unhidden, now, test_frame(400))
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert park_table_get(runtime.parked, unhidden) == .Some(test_frame(400))
+        assert runtime.workspaces.workspace_of(unhidden) == .Some(hidden)
+        assert !test_outputs().union().contains_center(test_frame_of(unhidden))
+    }
+}
+
+test "cycle: stale readback after a cross display park waits out the grace" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let moved = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(tiled, test_frame(50)))
+            s.frontmost = .Some(test_app_launch(999, 999))
+            s.frozen_server_frames = true
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(moved, test_frame(400))
+            s.server_frames.insert(moved, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, moved)
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let secondary = outputs.displays()[1].frame
+
+        assert park_window_across(mut runtime, moved, main, secondary, outputs) == .Applied
+        let .Some(recovery) = park_table_get(runtime.parked, moved) else {
+            assert false
+            return
+        }
+        assert recovery != test_frame(400)
+        let writes = fake_inspect_state { s => s.parked_writes.len() }
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+
+        let .Some(server_frames) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert (fake_inspect_state { s => s.parked_writes.len() }) == writes
+        assert park_table_reparks(runtime.parked, moved) == 0
+        assert park_table_get(runtime.parked, moved) == .Some(recovery)
+        assert runtime.workspaces.workspace_of(moved) == .Some(hidden)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ordered_out.rs (23 tests)
+// ---------------------------------------------------------------------------
+
+priv fn CycleSuite.ordered_out_pair(
+    bundle: str,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let kept = CycleSuite.app_window(10, 1, 100)
+    let missing = CycleSuite.app_window(20, 1, 200)
+    let left = CycleSuite.column(0, 1280)
+    let right = CycleSuite.column(1280, 1280)
+    fake_update_state { mut s =>
+        s.frames.insert(kept, left)
+        s.frames.insert(missing, right)
+        s.observation = .Some(CycleSuite.apps_observation([
+            ("com.example.Kept", kept, left),
+            (bundle.clone(), missing, right),
+        ]))
+    }
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), kept)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), missing)
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+    fake_update_state { mut s =>
+        s.observation = .Some(CycleSuite.apps_observation([("com.example.Kept", kept, left)]))
+        let _ = s.frames.remove(missing)
+        s.server_frames.insert(missing, right)
+        let _ = s.ordered_out.insert(missing.window_id)
+    }
+    (move runtime, kept, missing)
+}
+
+priv fn CycleSuite.set_aside_window(
+    window: spaceman.PhysicalWindowId,
+) needs { Backend.TestControl } {
+    fake_update_state { mut s =>
+        if s.frames.remove(window) is .Some(rect) {
+            s.server_frames.insert(window, rect)
+        } else {
+            assert false
+        }
+        let _ = s.ordered_out.insert(window.window_id)
+        let _ = s.set_aside.insert(window)
+    }
+}
+
+priv fn CycleSuite.fullscreen_pair(
+    move config: spaceman.config.Config,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let first = CycleSuite.app_window(10, 1, 100)
+    let second = CycleSuite.app_window(20, 1, 200)
+    let left = CycleSuite.column(0, 1280)
+    let right = CycleSuite.column(1280, 1280)
+    fake_update_state { mut s =>
+        s.focused = .Some(second)
+        s.frames.insert(first, left)
+        s.frames.insert(second, right)
+        s.observation = .Some(CycleSuite.apps_observation([
+            ("com.example.First", first, left),
+            ("com.example.Second", second, right),
+        ]))
+    }
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+    let _ = CycleSuite.toggle_fullscreen(mut runtime, CycleSuite.studio_display())
+    assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+    (move runtime, first, second)
+}
+
+priv fn CycleSuite.fullscreen_pair_set_aside() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let (runtime, first, second) = CycleSuite.fullscreen_pair(spaceman.config.Config.default())
+    Backend.TestControl.set_focused(.None)
+    Backend.TestControl.set_observation(.Some(CycleSuite.apps_observation([])))
+    for win in [first, second] {
+        CycleSuite.set_aside_window(win)
+    }
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+    for win in [first, second] {
+        assert runtime.workspaces.workspace_of(win) == .None
+    }
+    (move runtime, first, second)
+}
+
+priv fn CycleSuite.bring_back(
+    mut runtime: WorkspaceRuntime,
+    windows: [(str, spaceman.PhysicalWindowId)],
+) needs { Backend, Backend.TestControl } {
+    let left = CycleSuite.column(0, 1280)
+    let right = CycleSuite.column(1280, 1280)
+    let observed: Vec<(str, spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let index: u64 = 0
+    for (bundle, win) in windows {
+        let fallback = if index == 0 { left } else { right }
+        let chosen = fake_inspect_state { s =>
+            if s.set_aside.contains(win) {
+                fallback
+            } else {
+                match s.frames.get_cloned(win) {
+                    .Some(existing) => existing
+                    .None => fallback
+                }
+            }
+        }
+        fake_update_state { mut s =>
+            let _ = s.set_aside.remove(win)
+            let _ = s.server_frames.remove(win)
+            let _ = s.ordered_out.remove(win.window_id)
+            s.frames.insert(win, chosen)
+        }
+        observed.push((bundle.clone(), win, chosen))
+        index = index + 1
+    }
+    Backend.TestControl.set_observation(.Some(CycleSuite.apps_observation(observed.view_of())))
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+}
+
+priv fn CycleSuite.sibling_of_native_fullscreen_returns(
+    sibling_state: CycleSiblingState,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let fullscreen = CycleSuite.app_window(10, 1, 100)
+    let sibling = CycleSuite.app_window(10, 1, 101)
+    let left = CycleSuite.column(0, 1280)
+    let right = CycleSuite.column(1280, 1280)
+    let full = CycleSuite.column(0, 2560)
+    fake_update_state { mut s =>
+        s.focused = .Some(fullscreen)
+        s.frames.insert(fullscreen, left)
+        s.frames.insert(sibling, right)
+        s.observation = .Some(CycleSuite.one_app_observation(
+            "com.example.Browser",
+            .None,
+            [(fullscreen, left), (sibling, right)],
+        ))
+    }
+    let runtime = test_runtime()
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), fullscreen)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), sibling)
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+    let sibling_frame = test_frame_of(sibling)
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(fullscreen)
+        s.server_frames.insert(fullscreen, full)
+        let _ = s.native_fullscreen.insert(fullscreen)
+        let _ = s.frames.remove(sibling)
+        s.server_frames.insert(sibling, sibling_frame)
+        let _ = s.ordered_out.insert(sibling.window_id)
+        if sibling_state is .Minimized {
+            let _ = s.set_aside.insert(sibling)
+        }
+        s.focused = .None
+        s.observation = .Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: fullscreen.app
+                        bundle_id: "com.example.Browser"
+                    }
+                    focused: .None
+                    windows: []
+                },
+            ]
+        })
+    }
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+    Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+    assert runtime.workspaces.workspace_of(fullscreen) == .None
+    assert runtime.workspaces.workspace_of(sibling) == .None
+
+    let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+    fake_update_state { mut s =>
+        let _ = s.native_fullscreen.remove(fullscreen)
+        let _ = s.set_aside.remove(sibling)
+        let _ = s.server_frames.remove(fullscreen)
+        let _ = s.server_frames.remove(sibling)
+        let _ = s.ordered_out.remove(sibling.window_id)
+        s.frames.insert(fullscreen, full)
+        s.frames.insert(sibling, sibling_frame)
+        s.observation = .Some(CycleSuite.one_app_observation(
+            "com.example.Browser",
+            .None,
+            [(fullscreen, full), (sibling, sibling_frame)],
+        ))
+    }
+    let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+    (move runtime, fullscreen, sibling)
+}
+
+test "cycle: confirmed last window close reflows the sibling in the same cycle" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Closing")
+        fake_update_state { mut s =>
+            let _ = s.apps_confirming_no_windows.insert(missing.app)
+        }
+        let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert (fake_inspect_state { s => s.close_probes.clone() }) == [missing.app]
+        assert status.close_recheck.is_none()
+        assert runtime.workspaces.workspace_of(missing) == .None
+        assert test_frame_of(kept) == CycleSuite.column(0, 2560)
+    }
+}
+
+test "cycle: uncertain close requests one early retry" {
+    provide { Backend.Memory } {
+        for confirmed_on_retry in [false, true] {
+            let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Closing")
+            let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+            let .Some(deadline) = status.close_recheck else {
+                assert false
+                return
+            }
+            let max_deadline = spaceman.instant_add(Backend.now(), spaceman.duration_from_ms(75))
+            assert spaceman.instant_le(deadline, max_deadline)
+            assert test_frame_of(kept) == CycleSuite.column(0, 1280)
+
+            if confirmed_on_retry {
+                fake_update_state { mut s =>
+                    let _ = s.apps_confirming_no_windows.insert(missing.app)
+                }
+            }
+            let wait = spaceman.elapsed_since(Backend.now(), deadline)
+            Backend.TestControl.advance(wait)
+            let retry_status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+            assert retry_status.close_recheck.is_none()
+            let expected_width: i32 = if confirmed_on_retry { 2560 } else { 1280 }
+            assert test_frame_of(kept).width == expected_width
+            assert runtime.workspaces.workspace_of(missing).is_none() == confirmed_on_retry
+            let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+            assert (fake_inspect_state { s => s.close_probes.clone() }) == [missing.app, missing.app]
+        }
+    }
+}
+
+test "cycle: recheck reflows when the ordered out surface disappears" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Closing")
+        let first = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert first.close_recheck.is_some()
+        assert test_frame_of(kept) == CycleSuite.column(0, 1280)
+
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(missing)
+        }
+        let next = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert next.close_recheck.is_none()
+        assert runtime.workspaces.workspace_of(missing) == .None
+        assert test_frame_of(kept) == CycleSuite.column(0, 2560)
+        assert (fake_inspect_state { s => s.close_probes.len() }) == 1
+    }
+}
+
+test "cycle: stale ax sibling during space switch does not confirm a close" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Closing")
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(kept.window_id)
+            let _ = s.apps_confirming_no_windows.insert(missing.app)
+        }
+        let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert (fake_inspect_state { s => s.close_probes.is_empty() })
+        assert status.close_recheck.is_none()
+        assert runtime.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: multiple missing slots of one app keep the ordinary grace period" {
+    provide { Backend.Memory } {
+        let (runtime, _, missing) = CycleSuite.ordered_out_pair("com.example.Closing")
+        let another = CycleSuite.app_window(missing.app.pid, missing.app.launched_at, 201)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), another)
+        fake_update_state { mut s =>
+            let _ = s.apps_confirming_no_windows.insert(missing.app)
+        }
+        let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert (fake_inspect_state { s => s.close_probes.is_empty() })
+        assert status.close_recheck.is_none()
+        for win in [missing, another] {
+            assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        }
+    }
+}
+
+test "cycle: a possible tab replacement or incomplete snapshot keeps its tile" {
+    provide { Backend.Memory } {
+        for bundle in ["com.mitchellh.ghostty", "com.example.Busy"] {
+            let (runtime, kept, missing) = CycleSuite.ordered_out_pair(bundle)
+            fake_update_state { mut s =>
+                if bundle == "com.example.Busy" {
+                    if s.observation.take() is .Some(obs) {
+                        obs.applications.push(.Unavailable { app: missing.app, error: "timeout" })
+                        s.observation = .Some(move obs)
+                    }
+                }
+                let _ = s.apps_confirming_no_windows.insert(missing.app)
+            }
+            let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+            assert (fake_inspect_state { s => s.close_probes.is_empty() })
+            assert status.close_recheck.is_none()
+            assert runtime.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.one())
+            assert test_frame_of(kept) == CycleSuite.column(0, 1280)
+        }
+    }
+}
+
+test "cycle: hidden or minimized window reflows the sibling in the same cycle" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Hidden")
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(missing)
+        }
+        let status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert status.close_recheck.is_none()
+        assert (fake_inspect_state { s => s.close_probes.is_empty() })
+        assert runtime.workspaces.workspace_of(missing) == .None
+        assert test_frame_of(kept) == CycleSuite.column(0, 2560)
+    }
+}
+
+test "cycle: an app keeps its tiles while one of its windows is still settling" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Minimized")
+        let settling = CycleSuite.app_window(missing.app.pid, missing.app.launched_at, 201)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), settling)
+        fake_update_state { mut s =>
+            if s.server_frames.get_cloned(missing) is .Some(right) {
+                s.server_frames.insert(settling, right)
+            }
+            let _ = s.ordered_out.insert(settling.window_id)
+            let _ = s.set_aside.insert(missing)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        for win in [missing, settling] {
+            assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        }
+        assert test_frame_of(kept) != CycleSuite.column(0, 2560)
+    }
+}
+
+test "cycle: a parked window keeps its tile through the settle" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Parked")
+        let right = CycleSuite.column(1280, 1280)
+        Backend.TestControl.seed_parked_entry(missing, right)
+        let _ = park_table_insert(mut runtime.parked, missing, right, .None)
+        park_table_park_applied(mut runtime.parked, missing, Backend.now())
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(missing)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(kept) == CycleSuite.column(0, 1280)
+    }
+}
+
+test "cycle: a minimized only window releases its tile with nothing else observed" {
+    provide { Backend.Memory } {
+        let only = CycleSuite.app_window(20, 1, 200)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.frames.insert(only, full)
+            s.observation = .Some(CycleSuite.apps_observation([("com.example.Only", only, full)]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), only)
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        fake_update_state { mut s =>
+            s.observation = .Some(CycleSuite.apps_observation([]))
+            let _ = s.frames.remove(only)
+            s.server_frames.insert(only, full)
+            let _ = s.ordered_out.insert(only.window_id)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(only) == .Some(spaceman.WorkspaceId.one())
+
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(only)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(only) == .None
+    }
+}
+
+test "cycle: returning to a workspace leaves a window minimized while away alone" {
+    provide { Backend.Memory } {
+        let minimized = test_window(10)
+        let ordinary = test_window(11)
+        let minimized_frame = test_frame(50)
+        let ordinary_frame = test_frame(500)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                minimized,
+                [(minimized, minimized_frame), (ordinary, ordinary_frame)],
+            ))
+            s.frames.insert(minimized, minimized_frame)
+            s.frames.insert(ordinary, ordinary_frame)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), minimized)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), ordinary)
+        runtime.workspaces.remember_focus(spaceman.WorkspaceId.one(), minimized)
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), test_outputs())
+        assert park_table_contains(runtime.parked, minimized)
+        assert park_table_contains(runtime.parked, ordinary)
+
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(minimized)
+            let _ = s.ordered_out.insert(minimized.window_id)
+            s.calls.clear()
+        }
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.one(), test_outputs())
+
+        assert !park_table_contains(runtime.parked, minimized)
+        assert !park_table_contains(runtime.parked, ordinary)
+        assert runtime.workspaces.workspace_of(minimized) == .None
+        assert runtime.workspaces.workspace_of(ordinary) == .Some(spaceman.WorkspaceId.one())
+        let after = test_frame_of(minimized)
+        assert after.x == minimized_frame.x && after.y == minimized_frame.y
+        for call in Backend.TestControl.recorded_calls() {
+            match call {
+                .Focus { window } | .Raise { window } | .Apply { window, .. } => {
+                    assert window != minimized
+                }
+                _ => {}
+            }
+        }
+        assert CycleSuite.count_focus_calls(ordinary) >= 1
+    }
+}
+
+test "cycle: hiding every fullscreen tile keeps fullscreen layout for their return" {
+    provide { Backend.Memory } {
+        let (runtime, first, second) = CycleSuite.fullscreen_pair_set_aside()
+        CycleSuite.bring_back(
+            mut runtime,
+            [("com.example.First", first), ("com.example.Second", second)],
+        )
+
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        for win in [first, second] {
+            assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+            assert test_frame_of(win) == CycleSuite.column(0, 2560)
+        }
+    }
+}
+
+test "cycle: a different window arriving first ends the set aside fullscreen hold" {
+    provide { Backend.Memory } {
+        let (runtime, first, _) = CycleSuite.fullscreen_pair_set_aside()
+        let other = CycleSuite.app_window(30, 1, 300)
+
+        CycleSuite.bring_back(mut runtime, [("com.example.Other", other)])
+        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+
+        CycleSuite.bring_back(
+            mut runtime,
+            [("com.example.Other", other), ("com.example.First", first)],
+        )
+        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+    }
+}
+
+test "cycle: fullscreen tiles minimized one at a time resume fullscreen layout" {
+    provide { Backend.Memory } {
+        let (runtime, first, second) = CycleSuite.fullscreen_pair(spaceman.config.Config.default())
+        let full = CycleSuite.column(0, 2560)
+
+        CycleSuite.set_aside_window(first)
+        Backend.TestControl.set_observation(
+            .Some(CycleSuite.apps_observation([("com.example.Second", second, full)])),
+        )
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+
+        Backend.TestControl.set_focused(.None)
+        CycleSuite.set_aside_window(second)
+        Backend.TestControl.set_observation(.Some(CycleSuite.apps_observation([])))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(second) == .None
+
+        CycleSuite.bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == full
+
+        CycleSuite.bring_back(
+            mut runtime,
+            [("com.example.First", first), ("com.example.Second", second)],
+        )
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        for win in [first, second] {
+            assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+            assert test_frame_of(win) == full
+        }
+    }
+}
+
+test "cycle: fullscreen tiles minimized while away resume fullscreen layout" {
+    provide { Backend.Memory } {
+        let (runtime, first, second) = CycleSuite.fullscreen_pair(spaceman.config.Config.default())
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+        assert park_table_contains(runtime.parked, first)
+        assert park_table_contains(runtime.parked, second)
+
+        fake_update_state { mut s =>
+            for win in [first, second] {
+                let _ = s.set_aside.insert(win)
+                let _ = s.ordered_out.insert(win.window_id)
+            }
+        }
+        let _ = CycleSuite.switch_to(
+            mut runtime,
+            spaceman.WorkspaceId.one(),
+            CycleSuite.studio_display(),
+        )
+        for win in [first, second] {
+            assert runtime.workspaces.workspace_of(win) == .None
+        }
+
+        CycleSuite.bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == CycleSuite.column(0, 2560)
+    }
+}
+
+test "cycle: a set aside tile routed back while hidden resumes fullscreen layout" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.First'\naction = 'route'\nworkspace = 1",
+        )
+        let (runtime, first, second) = CycleSuite.fullscreen_pair(move config)
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_observation(.Some(CycleSuite.apps_observation([])))
+        for win in [first, second] {
+            CycleSuite.set_aside_window(win)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+
+        CycleSuite.bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_contains(runtime.parked, first)
+
+        let _ = CycleSuite.switch_to(
+            mut runtime,
+            spaceman.WorkspaceId.one(),
+            CycleSuite.studio_display(),
+        )
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(first) == CycleSuite.column(0, 2560)
+    }
+}
+
+test "cycle: leaving native fullscreen resumes fullscreen layout" {
+    provide { Backend.Memory } {
+        let (runtime, first, second) = CycleSuite.fullscreen_pair(spaceman.config.Config.default())
+        let full = CycleSuite.column(0, 2560)
+
+        CycleSuite.set_aside_window(first)
+        Backend.TestControl.set_observation(
+            .Some(CycleSuite.apps_observation([("com.example.Second", second, full)])),
+        )
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(second)
+            s.server_frames.insert(second, full)
+            let _ = s.native_fullscreen.insert(second)
+            s.focused = .None
+            s.observation = .Some(CycleSuite.apps_observation([("com.example.Second", second, full)]))
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(second) == .None
+
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(second)
+        }
+        CycleSuite.bring_back(mut runtime, [("com.example.Second", second)])
+
+        assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert test_frame_of(second) == full
+    }
+}
+
+test "cycle: leaving native fullscreen returns a split tile to its place" {
+    provide { Backend.Memory } {
+        let first = CycleSuite.app_window(10, 1, 100)
+        let second = CycleSuite.app_window(20, 1, 200)
+        let left = CycleSuite.column(0, 1280)
+        let right = CycleSuite.column(1280, 1280)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.focused = .Some(first)
+            s.frames.insert(first, left)
+            s.frames.insert(second, right)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.First", first, left),
+                ("com.example.Second", second, right),
+            ]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert test_frame_of(first) == left
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(first)
+            s.server_frames.insert(first, full)
+            let _ = s.native_fullscreen.insert(first)
+            s.focused = .None
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(first) == .None
+        assert test_frame_of(second) == full
+
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(first)
+            let _ = s.server_frames.remove(first)
+            s.frames.insert(first, right)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Second", second, full),
+                ("com.example.First", first, right),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(first) == left
+        assert test_frame_of(second) == right
+    }
+}
+
+test "cycle: leaving native fullscreen returns to the workspace it left" {
+    provide { Backend.Memory } {
+        let browser = CycleSuite.app_window(10, 1, 100)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.focused = .Some(browser)
+            s.frames.insert(browser, full)
+            s.observation = .Some(CycleSuite.apps_observation([("com.example.Browser", browser, full)]))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), browser)
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(browser)
+            s.server_frames.insert(browser, full)
+            let _ = s.native_fullscreen.insert(browser)
+            s.focused = .None
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(browser) == .None
+
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(browser)
+        }
+        CycleSuite.bring_back(mut runtime, [("com.example.Browser", browser)])
+
+        assert runtime.workspaces.workspace_of(browser) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_contains(runtime.parked, browser)
+    }
+}
+
+test "cycle: a routed window leaving native fullscreen returns to the workspace it left" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Browser'\naction = 'route'\nworkspace = 1",
+        )
+        let fullscreen = CycleSuite.app_window(10, 1, 100)
+        let other = CycleSuite.app_window(10, 1, 101)
+        let left = CycleSuite.column(0, 1280)
+        let right = CycleSuite.column(1280, 1280)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.focused = .Some(fullscreen)
+            s.frames.insert(fullscreen, left)
+            s.frames.insert(other, right)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.example.Browser",
+                .None,
+                [(fullscreen, left), (other, right)],
+            ))
+        }
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), fullscreen)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), other)
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(fullscreen)
+            s.server_frames.insert(fullscreen, full)
+            let _ = s.native_fullscreen.insert(fullscreen)
+            s.focused = .None
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.example.Browser",
+                .None,
+                [(other, right)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.workspace_of(fullscreen) == .None
+        assert runtime.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.one())
+
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+        let other_frame = test_frame_of(other)
+        fake_update_state { mut s =>
+            let _ = s.native_fullscreen.remove(fullscreen)
+            let _ = s.server_frames.remove(fullscreen)
+            s.frames.insert(fullscreen, full)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.example.Browser",
+                .None,
+                [(fullscreen, full), (other, other_frame)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_contains(runtime.parked, fullscreen)
+    }
+}
+
+test "cycle: a sibling released with a native fullscreen window returns to its workspace" {
+    provide { Backend.Memory } {
+        let (runtime, fullscreen, sibling) =
+            CycleSuite.sibling_of_native_fullscreen_returns(.OrderedOut)
+        assert runtime.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(sibling) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "cycle: a minimized sibling of a native fullscreen window is not sent back" {
+    provide { Backend.Memory } {
+        let (runtime, fullscreen, sibling) =
+            CycleSuite.sibling_of_native_fullscreen_returns(.Minimized)
+        assert runtime.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(sibling) != .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, sibling)
+    }
+}
+
+test "cycle: an unavailable apps tiles are not probed for native fullscreen" {
+    provide { Backend.Memory } {
+        let (runtime, kept, missing) = CycleSuite.ordered_out_pair("com.example.Busy")
+        fake_update_state { mut s =>
+            if s.observation.take() is .Some(obs) {
+                obs.applications.push(.Unavailable { app: missing.app, error: "timeout" })
+                s.observation = .Some(move obs)
+            }
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        assert runtime.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.one())
+        let probes = fake_inspect_state { s => s.native_fullscreen_probes.clone() }
+        assert !CycleSuite.contains_window(probes.view_of(), missing)
+        assert !CycleSuite.contains_window(probes.view_of(), kept)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/chrome_profile_menu.rs (2 tests)
+// ---------------------------------------------------------------------------
+
+test "cycle: closing an unobserved popup follows the focus it chose" {
+    provide { Backend.Memory } {
+        let work = test_window(10)
+        let personal = test_window(11)
+        let menu = test_window(99)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let parked = test_main_parked_frame(test_frame(50))
+        fake_update_state { mut s =>
+            s.frames.insert(work, test_frame(50))
+            s.frames.insert(personal, parked)
+            s.focused = .Some(work)
+            s.frontmost = .Some(work.app)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.google.Chrome",
+                .Some(work),
+                [(work, test_frame(50)), (personal, parked)],
+            ))
+        }
+        let runtime = test_runtime_with_parked([(personal, test_frame(50))])
+        test_bind(mut runtime, ws1, work)
+        test_bind(mut runtime, ws2, personal)
+        CycleSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+
+        let work_frame = test_frame_of(work)
+        let personal_frame = test_frame_of(personal)
+        fake_update_state { mut s =>
+            s.server_frames.insert(menu, test_frame(60))
+            s.focused = .Some(menu)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.google.Chrome",
+                .None,
+                [(work, work_frame), (personal, personal_frame)],
+            ))
+        }
+        CycleSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((menu, ws1))
+
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(menu)
+            s.focused = .Some(personal)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.google.Chrome",
+                .Some(personal),
+                [(work, work_frame), (personal, personal_frame)],
+            ))
+        }
+        CycleSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert !park_table_contains(runtime.parked, personal)
+    }
+}
+
+test "cycle: a popup closing with no focused window follows the pick reported later" {
+    provide { Backend.Memory } {
+        let editor = CycleSuite.app_window(2, 1, 20)
+        let personal = test_window(11)
+        let menu = test_window(99)
+        let parked = test_main_parked_frame(test_frame(50))
+        fake_update_state { mut s =>
+            s.frames.insert(editor, test_frame(50))
+            s.frames.insert(personal, parked)
+            s.server_frames.insert(menu, test_frame(60))
+            s.focused = .Some(menu)
+            s.frontmost = .Some(menu.app)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.google.Chrome",
+                .None,
+                [(personal, parked)],
+            ))
+        }
+        let runtime = test_runtime_with_parked([(personal, test_frame(50))])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), editor)
+        test_bind(mut runtime, spaceman.WorkspaceId.two(), personal)
+        CycleSuite.retile(mut runtime)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((menu, spaceman.WorkspaceId.one()))
+
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(menu)
+            s.focused = .None
+            s.calls.clear()
+        }
+        for _ in 0..2 {
+            CycleSuite.retile(mut runtime)
+            assert is_workspace_visible(runtime, spaceman.WorkspaceId.one(), test_outputs())
+            assert park_table_contains(runtime.parked, personal)
+            assert Backend.TestControl.recorded_calls().is_empty()
+        }
+
+        fake_update_state { mut s =>
+            s.focused = .Some(personal)
+            s.observation = .Some(CycleSuite.one_app_observation(
+                "com.google.Chrome",
+                .Some(personal),
+                [(personal, parked)],
+            ))
+        }
+        CycleSuite.retile(mut runtime)
+        assert is_workspace_visible(runtime, spaceman.WorkspaceId.two(), test_outputs())
+        assert !park_table_contains(runtime.parked, personal)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/little_browser_popup.rs (3 tests)
+// ---------------------------------------------------------------------------
+
+priv fn CycleSuite.little_frame() -> spaceman.Rect {
+    test_rect(50, 80, 900, 640)
+}
+
+priv fn CycleSuite.little_browser_observation(
+    bundle_id: str,
+    focused: spaceman.PhysicalWindowId,
+    main: (spaceman.PhysicalWindowId, spaceman.Rect),
+    little: (spaceman.PhysicalWindowId, spaceman.Rect),
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: main.0.app
+                    bundle_id: bundle_id.clone()
+                }
+                focused: .Some(focused)
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: main.0
+                        frame: main.1
+                        resizable: true
+                        title: .Some("Main")
+                        document: .None
+                    },
+                    spaceman.ObservedWindow {
+                        id: little.0
+                        frame: little.1
+                        resizable: false
+                        title: .Some("Little Ardia")
+                        document: .None
+                    },
+                ]
+            },
+        ]
+    }
+}
+
+test "cycle: little ardia floats by default shows in debug and supports focus and moves" {
+    provide { Backend.Memory } {
+        let main = test_window(10)
+        let little = test_window(11)
+        let popup = CycleSuite.little_frame()
+        fake_update_state { mut s =>
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(little, popup)
+            s.focused = .Some(little)
+            s.frontmost = .Some(little.app)
+            s.observation = .Some(CycleSuite.little_browser_observation(
+                CYCLE_SUITE_ARDIA,
+                little,
+                (main, test_frame(50)),
+                (little, popup),
+            ))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(little) == .None
+        assert runtime.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.one())
+        assert test_frame_of(main) == test_outputs().main().frame
+        assert test_frame_of(little) == popup
+
+        let debug = runtime_debug_state(mut runtime, test_outputs())
+        let in_debug: bool = for entry in debug.floating {
+            if entry.window == little {
+                break true
+            }
+        } else {
+            false
+        }
+        assert in_debug
+
+        assert (try cycle_focus(mut runtime, test_outputs())) is .Ok(_)
+        assert Backend.focused_window() == .Some(main)
+        assert (try cycle_focus(mut runtime, test_outputs())) is .Ok(_)
+        assert Backend.focused_window() == .Some(little)
+
+        let _ = CycleSuite.move_focused_ok(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        assert runtime.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, little)
+
+        let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        assert !park_table_contains(runtime.parked, little)
+        assert test_frame_of(little) == popup
+        assert park_table_contains(runtime.parked, main)
+    }
+}
+
+test "cycle: explicit tile rule tiles little ardia and constrained little arc" {
+    provide { Backend.Memory } {
+        let cases: Vec<(str, Option<i32>)> = [
+            (CYCLE_SUITE_ARDIA, .None),
+            (CYCLE_SUITE_ARC, .Some(490)),
+        ]
+        for (bundle_id, clamp_width) in cases {
+            Backend.TestControl.reset_state()
+            let main = test_window(10)
+            let little = test_window(11)
+            let popup = CycleSuite.little_frame()
+            fake_update_state { mut s =>
+                s.frames.insert(main, test_frame(50))
+                s.frames.insert(little, popup)
+                if clamp_width is .Some(width) {
+                    s.minimum_widths.insert(little, width)
+                }
+                s.focused = .Some(little)
+                s.frontmost = .Some(little.app)
+                s.observation = .Some(CycleSuite.little_browser_observation(
+                    bundle_id,
+                    little,
+                    (main, test_frame(50)),
+                    (little, popup),
+                ))
+            }
+            let config = test_parse_config(
+                "version = 1\n[[rules]]\nbundle_id = '$bundle_id'\naction = 'tile'",
+            )
+            let runtime = test_runtime_with_config(move config)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            assert runtime.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.one())
+            assert runtime.workspaces.workspace_of(little) == .Some(spaceman.WorkspaceId.one())
+            assert runtime.workspaces.floating_workspace_of(little) == .None
+            assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [main, little]
+            assert test_frame_of(little).x == 500
+            assert test_frame_of(little).y == 0
+        }
+    }
+}
+
+test "cycle: link opening little ardia from another workspace stays floating where opened" {
+    provide { Backend.Memory } {
+        let slack = CycleSuite.app_window(2, 2, 20)
+        let main = test_window(10)
+        let little = test_window(11)
+        let popup = CycleSuite.little_frame()
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '$CYCLE_SUITE_ARDIA'\naction = 'route'\nworkspace = 2",
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(slack, test_frame(50))
+            s.frames.insert(main, test_frame(50))
+            s.frames.insert(little, popup)
+            s.focused = .Some(main)
+            s.frontmost = .Some(main.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 1
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: slack.app
+                            bundle_id: "com.tinyspeck.slackmacgap"
+                        }
+                        focused: .Some(slack)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: slack
+                                frame: test_frame(50)
+                                resizable: true
+                                title: .Some("Slack")
+                                document: .None
+                            },
+                        ]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: main.app
+                            bundle_id: CYCLE_SUITE_ARDIA
+                        }
+                        focused: .Some(main)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: main
+                                frame: test_frame(50)
+                                resizable: true
+                                title: .Some("Main")
+                                document: .None
+                            },
+                        ]
+                    },
+                ]
+            })
+        }
+        let runtime = test_runtime_with_config(move config)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, main)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+
+        // User clicks a link in Slack on workspace 1 -> Little Ardia opens and takes focus.
+        fake_update_state { mut s =>
+            s.focused = .Some(little)
+            s.frontmost = .Some(little.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 1
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: slack.app
+                            bundle_id: "com.tinyspeck.slackmacgap"
+                        }
+                        focused: .Some(slack)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: slack
+                                frame: test_frame(50)
+                                resizable: true
+                                title: .Some("Slack")
+                                document: .None
+                            },
+                        ]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: main.app
+                            bundle_id: CYCLE_SUITE_ARDIA
+                        }
+                        focused: .Some(little)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: main
+                                frame: test_frame(50)
+                                resizable: true
+                                title: .Some("Main")
+                                document: .None
+                            },
+                            spaceman.ObservedWindow {
+                                id: little
+                                frame: popup
+                                resizable: false
+                                title: .Some("Little Ardia")
+                                document: .None
+                            },
+                        ]
+                    },
+                ]
+            })
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.two())
+        assert test_frame_of(little) == popup
+    }
+}
+
+test "cycle: own frontmost process is never reported as missing a window" {
+    provide { Backend.Memory } {
+        let sibling = CycleSuite.app_window(1, 1, 10)
+        let own = CycleSuite.app_window(4242, 1, 20)
+        let other = CycleSuite.app_window(4243, 1, 30)
+        let full = CycleSuite.column(0, 2560)
+        Backend.TestControl.set_process_id(4242)
+        fake_update_state { mut s =>
+            s.frames.insert(sibling, full)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Sibling", sibling, full),
+            ]))
+            s.frontmost = .Some(own.app)
+            s.focused = .Some(own)
+        }
+        let runtime = test_runtime()
+        let own_status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert own_status.missing_frontmost_window == .None
+
+        fake_update_state { mut s =>
+            s.frontmost = .Some(other.app)
+            s.focused = .Some(other)
+        }
+        let other_status = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert other_status.missing_frontmost_window == .Some(other.app)
+    }
+}
+
+test "cycle: transient unavailable apply backs off exponentially without freezing or hiding misplaced" {
+    provide { Backend.Memory } {
+        let slow = test_window(10)
+        let initial = test_frame(50)
+        fake_update_state { mut s =>
+            s.frames.insert(slow, initial)
+            s.observation = .Some(test_observation_for("com.example.Slow", slow, initial))
+            s.managed_outcome = .Some(.Unavailable)
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+        let ws = spaceman.WorkspaceId.one().index()
+        let target = test_rect(0, 0, 1000, 800)
+
+        let start = Backend.now()
+        let first_status = test_cycle_ok(mut runtime, outputs.clone())
+        let expected_first = spaceman.instant_add(start, spaceman.duration_from_ms(250))
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+        assert first_status.close_recheck == .Some(expected_first)
+
+        // Still inside the 250 ms cooldown: skipped and deadline preserved.
+        Backend.TestControl.advance_ms(100)
+        let skipped_status = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 1
+        assert skipped_status.close_recheck == .Some(expected_first)
+
+        // Retries past APPLY_ATTEMPT_LIMIT with doubling cooldowns (250, 500, 1000, 2000 ms).
+        Backend.TestControl.advance_ms(150)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 2
+
+        Backend.TestControl.advance_ms(500)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 3
+
+        Backend.TestControl.advance_ms(1_000)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 4
+        assert !runtime.frame_state[ws].apply_attempts.contains(slow)
+        assert !runtime.frame_state[ws].constrained.contains(slow)
+        assert unavailable_retry_delay_ms(10u8) == UNAVAILABLE_RETRY_MAX_MS
+
+        // Because `.Unavailable` is not marked `constrained`, `.Misplaced` stays visible.
+        let visible = visible_workspaces(runtime, outputs)
+        let .Some(server) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let windows = arranged_windows(runtime, server)
+        let anomalies = journal_anomalies(runtime, outputs, visible.view_of(), windows.view_of(), server)
+        assert anomalies.any { anomaly => anomaly.kind == .Misplaced && anomaly.window == slow.window_id }
+
+        // Once the app responds, the next due retry tiles it and clears backoff state.
+        fake_update_state { mut s => s.managed_outcome = .None }
+        Backend.TestControl.advance_ms(2_000)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert (fake_inspect_state { s => s.observed_apply_count }) == 5
+        assert test_frame_of(slow) == target
+        assert !runtime.frame_state[ws].unavailable_retry.contains(slow)
+    }
+}
+
+test "cycle: retired slot of exited app logs departing bundle id instead of unknown" {
+    provide { Backend.Memory } {
+        let win = CycleSuite.app_window(7, 1, 70)
+        let full = CycleSuite.column(0, 2560)
+        fake_update_state { mut s =>
+            s.frames.insert(win, full)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.Departing", win, full),
+            ]))
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        Backend.TestControl.remove_frame(win)
+        fake_update_state { mut s =>
+            s.running_apps = .Some(std.BTreeSet.new())
+            s.observation = .Some(CycleSuite.apps_observation([]))
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        let logged = fake_inspect_state { s =>
+            s.logs.any { line =>
+                std.text.contains(line, "retired slot")
+                    && std.text.contains(line, "com.example.Departing absent")
+            }
+        }
+        assert logged
+    }
+}
+
+test "cycle: fullscreen set-aside prunes closed and rebound-elsewhere tiles" {
+    provide { Backend.Memory } {
+        let (runtime, first, second) = CycleSuite.fullscreen_pair(spaceman.config.Config.default())
+        let ws1 = spaceman.WorkspaceId.one()
+        let full = CycleSuite.column(0, 2560)
+
+        CycleSuite.set_aside_window(first)
+        Backend.TestControl.set_observation(
+            .Some(CycleSuite.apps_observation([("com.example.Second", second, full)])),
+        )
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        // Close `first` while `second` is set aside so ws 1 empties holding only `second`.
+        fake_update_state { mut s =>
+            let _ = s.server_frames.remove(first)
+            let _ = s.set_aside.remove(first)
+            let _ = s.ordered_out.remove(first.window_id)
+        }
+        Backend.TestControl.set_focused(.None)
+        CycleSuite.set_aside_window(second)
+        Backend.TestControl.set_observation(.Some(CycleSuite.apps_observation([])))
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+
+        {
+            let .Some(held) = runtime.fullscreen_set_aside.get_view(ws1) else {
+                assert false
+                return
+            }
+            assert held.windows.len() == 1
+            assert held.windows.contains(second)
+            assert !held.windows.contains(first)
+        }
+
+        // Unhiding `second` onto ws 2 prunes it from ws 1's held set.
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+        CycleSuite.bring_back(mut runtime, [("com.example.Second", second)])
+        assert runtime.workspaces.workspace_of(second) == .Some(test_ws(2))
+        assert !runtime.fullscreen_set_aside.contains(ws1)
+    }
+}
+
+test "cycle: own frontmost window preserves departure guard on empty workspace" {
+    provide { Backend.Memory } {
+        let app_win = CycleSuite.app_window(1, 1, 10)
+        let own = CycleSuite.app_window(4242, 1, 20)
+        let full = CycleSuite.column(0, 2560)
+        Backend.TestControl.set_process_id(4242)
+        fake_update_state { mut s =>
+            s.frames.insert(app_win, full)
+            s.observation = .Some(CycleSuite.apps_observation([
+                ("com.example.App", app_win, full),
+            ]))
+            s.frontmost = .Some(app_win.app)
+            s.focused = .Some(app_win)
+        }
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        let _ = CycleSuite.switch_to(mut runtime, test_ws(2), CycleSuite.studio_display())
+        assert runtime.workspaces.active_for(.Main) == .Some(test_ws(2))
+        let mru_len_before = runtime.focus.mru.len()
+
+        // Opening Spaceman's own Settings window must not clear the departure guard or touch MRU.
+        fake_update_state { mut s =>
+            s.frontmost = .Some(own.app)
+            s.focused = .Some(own)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.active_for(.Main) == .Some(test_ws(2))
+        assert runtime.focus.mru.len() == mru_len_before
+
+        // Closing Settings returns macOS focus to the parked window; stay on empty ws 2.
+        fake_update_state { mut s =>
+            s.frontmost = .Some(app_win.app)
+            s.focused = .Some(app_win)
+        }
+        let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
+        assert runtime.workspaces.active_for(.Main) == .Some(test_ws(2))
+    }
+}
+
+test "cycle: layout_workspace keeps exact spacing when minimum-size refit defers" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        let ws1 = spaceman.WorkspaceId.one()
+        let output = test_rect(0, 0, 1000, 800)
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, first)
+        test_bind(mut runtime, ws1, second)
+        fake_update_state { mut s =>
+            s.frames.insert(first, test_rect(0, 0, 650, 800))
+            s.frames.insert(second, test_rect(650, 0, 350, 800))
+            s.apply_outcomes = [.Constrained, .Applied, .Deferred, .Deferred]
+        }
+        let _ = runtime.exact_spacing_workspaces.insert(ws1)
+
+        let status = layout_workspace(mut runtime, ws1, output)
+        assert status.deferred
+        assert runtime.exact_spacing_workspaces.contains(ws1)
+    }
+}
+
+test "cycle: restored manual float holds first-window route on first cycle after restart" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let a1 = test_window(10)
+        let a2 = test_window(11)
+        let f1 = test_rect(50, 50, 400, 400)
+        let f2 = test_rect(500, 50, 400, 400)
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.workspaces.float(a1, ws1, .Restored)
+        let obs = test_observation_for_windows("com.example.Test", a2, [(a1, f1), (a2, f2)])
+        fake_update_state { mut s =>
+            s.frames.insert(a1, f1)
+            s.frames.insert(a2, f2)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.residency(a1) is .Some(.Floating { cause: .Manual, .. })
+        assert runtime.workspaces.workspace_of(a2) == .Some(ws1)
+    }
+}

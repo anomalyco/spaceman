@@ -1,0 +1,144 @@
+/// Pure TTL and change-detection cache for the background Launch at Login and `config.toml` probe.
+/// Thread/task spawning and OS I/O live in the host agent; this file only tracks what was last
+/// read and whether a `HostProbe` should be emitted. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// How long a Launch at Login reading stays fresh (seconds). Each reading is an XPC round trip to
+/// `smd`; Spaceman's own toggle reports its result directly, so the probe only has to notice
+/// changes made in System Settings.
+pub const LOGIN_STATUS_TTL_SECS: u64 = 30
+
+/// `LOGIN_STATUS_TTL_SECS` as a `std.time.Duration`.
+pub fn login_status_ttl() -> std.time.Duration {
+    spaceman.duration_from_secs(LOGIN_STATUS_TTL_SECS)
+}
+
+/// Whether a probe cycle is a routine poll or an explicit Launch at Login refresh.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProbeState.Refresh {
+    Scheduled
+    Forced
+}
+
+/// What the background probe last read.
+@derive(Eq, Show)
+pub struct ProbeState {
+    priv config: Option<(Option<std.time.Timestamp>, Option<SettingsSnapshot>)>
+    priv login: Option<(std.time.Instant, std.Result<LoginItemStatus, str>)>
+}
+
+pub fn ProbeState.default() -> ProbeState {
+    ProbeState {
+        config: .None
+        login: .None
+    }
+}
+
+impl std.Default for ProbeState {
+    fn default() -> ProbeState { ProbeState.default() }
+}
+
+/// Whether `config.toml` needs to be loaded for `config_stamp`.
+pub fn ProbeState.needs_config(
+    state: ProbeState,
+    config_stamp: Option<std.time.Timestamp>,
+) -> bool {
+    match state.config {
+        .Some((stamp, _)) => stamp != config_stamp
+        .None => true
+    }
+}
+
+/// Whether Launch at Login needs to be queried at `now` for a non-mutation cycle.
+pub fn ProbeState.needs_login(
+    state: ProbeState,
+    now: std.time.Instant,
+    refresh: ProbeState.Refresh,
+) -> bool {
+    if refresh is .Forced {
+        return true
+    }
+    match state.login {
+        .Some((read_at, _)) =>
+            spaceman.duration_ge(spaceman.elapsed_since(read_at, now), login_status_ttl())
+        .None => true
+    }
+}
+
+/// Whether a failed Launch at Login mutation needs a fresh OS status baseline (no prior reading
+/// is cached yet).
+pub fn ProbeState.needs_login_baseline(state: ProbeState) -> bool {
+    state.login.is_none()
+}
+
+/// Records one probe cycle and returns the `HostProbe` to emit, if anything changed.
+///
+/// - `loaded_config` is consumed only when `needs_config` is true (`.None` means the file failed
+///   to load or was absent).
+/// - `mutation_result` carries the outcome of an explicit Toggle/Set request.
+/// - `polled_login` carries the fresh OS login-item reading when `needs_login` was true (or the
+///   fallback baseline when `mutation_result` failed and `needs_login_baseline` was true).
+pub fn ProbeState.record(
+    mut state: ProbeState,
+    now: std.time.Instant,
+    refresh: ProbeState.Refresh,
+    move mutation_result: Option<std.Result<LoginItemStatus, str>>,
+    config_stamp: Option<std.time.Timestamp>,
+    move loaded_config: Option<SettingsSnapshot>,
+    move polled_login: Option<std.Result<LoginItemStatus, str>>,
+) -> Option<HostProbe> {
+    let previous_config = state.config.take()
+    let (config_changed, read) = match move previous_config {
+        .Some((stamp, cached)) if stamp == config_stamp => (false, move cached)
+        _ => (true, move loaded_config)
+    }
+    let config = read.clone()
+    state.config = .Some((config_stamp, move read))
+
+    let login_change_requested = mutation_result.is_some()
+    let launch_at_login: Option<std.Result<LoginItemStatus, str>> = .None
+    match move mutation_result {
+        .Some(status) => {
+            if status.is_ok() {
+                state.login = .Some((now, status.clone()))
+            } else {
+                // Keep the underlying OS status as the baseline so the next TTL poll does not
+                // overwrite `UiLaunchAtLogin.Failed` unless the OS status actually changes.
+                let previous_login = state.login.take()
+                match move previous_login {
+                    .Some((_, prev)) => state.login = .Some((now, move prev))
+                    .None => match move polled_login {
+                        .Some(baseline) => state.login = .Some((now, move baseline))
+                        .None => {}
+                    }
+                }
+            }
+            launch_at_login = .Some(move status)
+        }
+        .None => {
+            if ProbeState.needs_login(state, now, refresh) {
+                if move polled_login is .Some(status) {
+                    let changed = match state.login {
+                        .Some((_, last)) => last != status
+                        .None => true
+                    }
+                    if (refresh is .Forced) || changed {
+                        launch_at_login = .Some(status.clone())
+                    }
+                    state.login = .Some((now, move status))
+                }
+            }
+        }
+    }
+
+    if config_changed || launch_at_login.is_some() {
+        .Some(HostProbe {
+            launch_at_login: move launch_at_login
+            login_change_requested
+            config_stamp
+            config: move config
+        })
+    } else {
+        .None
+    }
+}

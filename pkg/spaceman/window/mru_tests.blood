@@ -1,0 +1,127 @@
+namespace spaceman
+
+priv fn sample_mru_window(id: u32) -> PhysicalWindowId {
+    PhysicalWindowId {
+        app: AppInstanceId { pid: 1, launched_at: 1 }
+        window_id: id
+    }
+}
+
+priv fn sample_mru_tile(workspace: u8, slot: u64, window_id: u32) -> WindowMru.Entry fails { WorkspaceId.Error } {
+    let ws = WorkspaceId.new(workspace)?
+    WindowMru.Entry {
+        identity: .Tile { workspace: ws, slot: SlotId.new(slot) }
+        workspace: ws
+        window: sample_mru_window(window_id)
+    }
+}
+
+priv fn sample_mru_float(workspace: u8, window_id: u32) -> WindowMru.Entry fails { WorkspaceId.Error } {
+    let win = sample_mru_window(window_id)
+    WindowMru.Entry {
+        identity: .Float(win)
+        workspace: WorkspaceId.new(workspace)?
+        window: win
+    }
+}
+
+priv fn sample_mru_order(mru: WindowMru) -> Vec<u32> {
+    [entry.window.window_id for entry in mru.entries()]
+}
+
+test "touching moves a window to the front once" {
+    let mru = WindowMru.default()
+    assert mru.is_empty()
+    assert mru.touch(sample_mru_tile(1, 1, 10)?)
+    assert !mru.is_empty()
+    assert mru.touch(sample_mru_tile(2, 2, 20)?)
+    assert mru.touch(sample_mru_float(1, 30)?)
+    assert !mru.touch(sample_mru_float(1, 30)?)
+    assert mru.touch(sample_mru_tile(1, 1, 10)?)
+    let expected: Vec<u32> = [10, 30, 20]
+    assert sample_mru_order(mru) == expected
+    assert mru.rank(sample_mru_tile(2, 2, 20)?.identity) == .Some(2)
+}
+
+test "a rebound slot replaces its old entry" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(sample_mru_tile(1, 1, 10)?)
+    let _ = mru.touch(sample_mru_tile(1, 2, 20)?)
+    // A native tab took slot 1's place: the same slot, a new window.
+    let _ = mru.touch(sample_mru_tile(1, 1, 11)?)
+    let expected: Vec<u32> = [11, 20]
+    assert sample_mru_order(mru) == expected
+}
+
+test "previous target skips the current window" {
+    let mru = WindowMru.default()
+    assert mru.previous_target(.None) == .None
+    let _ = mru.touch(sample_mru_tile(1, 1, 10)?)
+    let first = sample_mru_tile(1, 1, 10)?.identity
+    assert mru.previous_target(.Some(first)) == .None
+    let _ = mru.touch(sample_mru_tile(2, 2, 20)?)
+    let second = sample_mru_tile(2, 2, 20)?.identity
+    assert mru.previous_target(.Some(second)).get()?.window.window_id == 10
+    // Focus on a window the history does not know: the most recent one.
+    let unknown = sample_mru_float(3, 99)?.identity
+    assert mru.previous_target(.Some(unknown)).get()?.window.window_id == 20
+}
+
+test "in workspace keeps recency order" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(sample_mru_tile(1, 1, 10)?)
+    let _ = mru.touch(sample_mru_tile(2, 2, 20)?)
+    let _ = mru.touch(sample_mru_float(1, 30)?)
+    let ids: Vec<u32> = [entry.window.window_id for entry in mru.in_workspace(WorkspaceId.one())]
+    let expected: Vec<u32> = [30, 10]
+    assert ids == expected
+}
+
+test "resolving follows moves, drops gone windows, and dedupes" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(sample_mru_tile(1, 1, 10)?)
+    let _ = mru.touch(sample_mru_tile(2, 2, 20)?)
+    let _ = mru.touch(sample_mru_float(1, 30)?)
+    let _ = mru.touch(sample_mru_tile(3, 4, 40)?)
+    let moved_40 = sample_mru_tile(1, 7, 40)?
+    let floated_20 = sample_mru_float(2, 20)?
+    let collapsed_10 = sample_mru_tile(1, 1, 10)?
+    // 40 moved to workspace 1 as slot 7, 30 closed, and 20 floated on workspace 2.
+    let changed = mru.retain_resolved { entry =>
+        if entry.window.window_id == 40 { .Some(moved_40) }
+        else if entry.window.window_id == 30 { .None }
+        else if entry.window.window_id == 20 { .Some(floated_20) }
+        else { .Some(entry) }
+    }
+    assert changed
+    let expected: Vec<u32> = [40, 20, 10]
+    assert sample_mru_order(mru) == expected
+    assert mru.rank(moved_40.identity) == .Some(0)
+    let unchanged = mru.retain_resolved { entry => .Some(entry) }
+    assert !unchanged
+    // Two entries resolving to one window keep the more recent.
+    let _ = mru.retain_resolved { _ => .Some(collapsed_10) }
+    let single: Vec<u32> = [10]
+    assert sample_mru_order(mru) == single
+}
+
+test "the history is capped" {
+    let mru = WindowMru.default()
+    let limit = MRU_CAPACITY.to_u32() + 5
+    for id in 0..limit {
+        let _ = mru.touch(sample_mru_float(1, id)?)
+    }
+    assert mru.len() == MRU_CAPACITY
+    assert mru.front().get()?.window.window_id == MRU_CAPACITY.to_u32() + 4
+}
+
+test "window identity targets and formats as slot or window" {
+    let tile_target = sample_mru_tile(1, 7, 40)?.identity.target()
+    let float_target = sample_mru_float(2, 99)?.identity.target()
+    assert tile_target == .Slot(SlotId.new(7))
+    assert float_target == .Window(99)
+    assert tile_target.to_str() == "slot 7"
+    assert "$tile_target" == "slot 7"
+    assert float_target.to_str() == "window 99"
+    assert "$float_target" == "window 99"
+}

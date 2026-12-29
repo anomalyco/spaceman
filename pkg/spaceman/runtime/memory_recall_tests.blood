@@ -1,0 +1,951 @@
+/// Focused regression tests for window-memory recording, recall routing, and per-display recall.
+namespace spaceman.runtime
+
+priv const RECALL_SUITE_BUNDLE: str = "com.example.Recall"
+
+@derive(Copy)
+priv struct MemoryRecallSuite {
+}
+
+priv fn MemoryRecallSuite.remembered_window(
+    workspace: u8,
+    frame: spaceman.Rect,
+    kind: MemoryWindowKind,
+    move title: Option<str>,
+    move document: Option<str>,
+) -> spaceman.RememberedWindow {
+    spaceman.RememberedWindow {
+        workspace: test_ws(workspace)
+        frame
+        floating: kind == .Floating
+        tile: .None
+        document: move document
+        title: move title
+    }
+}
+
+priv fn MemoryRecallSuite.observed(
+    id: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    resizable: bool,
+    move title: Option<str>,
+) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id
+        frame
+        resizable
+        title: move title
+        document: .None
+    }
+}
+
+priv fn MemoryRecallSuite.complete_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    move windows: Vec<spaceman.ObservedWindow>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() }
+                focused
+                windows: move windows
+            },
+        ]
+    }
+}
+
+priv fn MemoryRecallSuite.empty_observation() -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] }
+}
+
+priv fn MemoryRecallSuite.unavailable_observation(
+    apps: [spaceman.AppInstanceId],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for app in apps {
+        applications.push(.Unavailable { app, error: "unavailable" })
+    }
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: move applications }
+}
+
+priv fn MemoryRecallSuite.seed_running(
+    apps: [spaceman.AppInstanceId],
+) needs { Backend.TestControl } {
+    let set = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app in apps {
+        let _ = set.insert(app)
+    }
+    fake_update_state { mut s => s.running_apps = .Some(set.clone()) }
+}
+
+priv fn MemoryRecallSuite.pending_since(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+) -> Option<std.time.Instant> {
+    match runtime.memory.pending.get_view(bundle_id) {
+        .Some(entry) => .Some(entry.1)
+        .None => .None
+    }
+}
+
+priv fn MemoryRecallSuite.pending_first_frame(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+) -> Option<spaceman.Rect> {
+    match runtime.memory.pending.get_view(bundle_id) {
+        .Some(entry) => if entry.0.is_empty() { .None } else { .Some(entry.0[0].frame) }
+        .None => .None
+    }
+}
+
+priv fn MemoryRecallSuite.has_recall_expired() -> bool needs { Backend.TestControl } {
+    fake_inspect_state { s =>
+        s.journal.any { event => event is .RecallExpired }
+    }
+}
+
+test "memory recall: post-apply frame settles after one cycle plus settle window" {
+    provide { Backend.Memory } {
+        let win = test_window_for(test_app_launch(10, 1), 10)
+        let tiled = test_rect(0, 0, 1000, 800)
+        Backend.TestControl.set_frame(win, test_frame(50))
+        MemoryRecallSuite.seed_running([win.app])
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, test_frame(50))),
+        )
+        let runtime = test_runtime()
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert MemoryRecallSuite.pending_first_frame(runtime, RECALL_SUITE_BUNDLE) == .Some(tiled)
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, tiled)),
+        )
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        let .Some(saved) = runtime.memory.memory.get(RECALL_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert saved.windows.len() == 1
+        assert saved.windows[0].frame == tiled
+    }
+}
+
+test "memory recall: bouncing window re-applied to pending frame resets settle timer" {
+    provide { Backend.Memory } {
+        let win = test_window_for(test_app_launch(11, 1), 11)
+        let tiled = test_rect(0, 0, 1000, 800)
+        Backend.TestControl.set_frame(win, test_frame(50))
+        MemoryRecallSuite.seed_running([win.app])
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, test_frame(50))),
+        )
+        let runtime = test_runtime()
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        let first_since = MemoryRecallSuite.pending_since(runtime, RECALL_SUITE_BUNDLE)
+        assert first_since.is_some()
+
+        // Move the window away so the next cycle re-applies it back to the same pending frame.
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        let bounce_at = Backend.now()
+        Backend.TestControl.set_frame(win, test_frame(120))
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, test_frame(120))),
+        )
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.memory.memory.get(RECALL_SUITE_BUNDLE).is_none()
+        assert MemoryRecallSuite.pending_since(runtime, RECALL_SUITE_BUNDLE) == .Some(bounce_at)
+
+        // Holding steady for a full settle window after the bounce commits normally.
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, tiled)),
+        )
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.memory.memory.get(RECALL_SUITE_BUNDLE).is_some()
+    }
+}
+
+test "memory recall: unchanged restore overlays onscreen frame without extra snapshot call" {
+    provide { Backend.Memory } {
+        let win = test_window_for(test_app_launch(12, 1), 12)
+        let recovery = test_rect(0, 0, 1000, 800)
+        let parked_frame = test_main_parked_frame(recovery)
+        let runtime = test_runtime_with_parked([(win, recovery)])
+        test_bind(mut runtime, test_ws(1), win)
+        runtime.memory.bundles.insert(win.app, RECALL_SUITE_BUNDLE.clone())
+        let seeded_at = Backend.now()
+        runtime.memory.pending.insert(
+            RECALL_SUITE_BUNDLE.clone(),
+            ([MemoryRecallSuite.remembered_window(1, recovery, .Tiled, .None, .None)], seeded_at),
+        )
+        MemoryRecallSuite.seed_running([win.app])
+        Backend.TestControl.set_frame(win, parked_frame)
+        Backend.TestControl.set_observation(
+            .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, recovery)),
+        )
+
+        // End-to-end restore_visible with exact recovery frame keeps `since` and avoids parked frame.
+        Backend.TestControl.advance(spaceman.duration_from_secs(4))
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert !park_table_contains(runtime.parked, win)
+        assert MemoryRecallSuite.pending_first_frame(runtime, RECALL_SUITE_BUNDLE) == .Some(recovery)
+        assert MemoryRecallSuite.pending_since(runtime, RECALL_SUITE_BUNDLE) == .Some(seeded_at)
+
+        // Direct `.Unchanged` call overlays `onscreen_snapshot` with zero `window_server_frames` IPC.
+        let stale_server = std.BTreeMap.new<u32, spaceman.Rect>()
+        stale_server.insert(win.window_id, parked_frame)
+        let onscreen = std.BTreeMap.new<u32, spaceman.Rect>()
+        onscreen.insert(win.window_id, recovery)
+        let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+        let _ = parked_before.insert(win)
+        fake_update_state { mut s => s.server_frames_calls = 0 }
+        record_window_memory(
+            mut runtime,
+            .Some(stale_server),
+            .Some(onscreen),
+            parked_before,
+            .Unchanged,
+            test_observation_for(RECALL_SUITE_BUNDLE, win, recovery),
+        )
+        assert (fake_inspect_state { s => s.server_frames_calls }) == 0
+        assert MemoryRecallSuite.pending_first_frame(runtime, RECALL_SUITE_BUNDLE) == .Some(recovery)
+        assert MemoryRecallSuite.pending_since(runtime, RECALL_SUITE_BUNDLE) == .Some(seeded_at)
+    }
+}
+
+test "memory recall: missing server snapshot with empty observation preserves pending and memory" {
+    provide { Backend.Memory } {
+        let app = test_app_launch(13, 1)
+        let w1 = test_window_for(app, 131)
+        let w2 = test_window_for(app, 132)
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(1, test_frame(50), .Tiled, .Some("One"), .None),
+                MemoryRecallSuite.remembered_window(2, test_frame(80), .Tiled, .Some("Two"), .None),
+            ],
+            1,
+        )
+        let runtime = test_runtime_with_parked([(w2, test_frame(80))])
+        runtime.restore_window_memory(move saved)
+        test_bind(mut runtime, test_ws(1), w1)
+        test_bind(mut runtime, test_ws(2), w2)
+        runtime.memory.bundles.insert(app, RECALL_SUITE_BUNDLE.clone())
+        let other = "com.example.Pending"
+        let since = Backend.now()
+        runtime.memory.pending.insert(
+            other.clone(),
+            ([MemoryRecallSuite.remembered_window(1, test_frame(40), .Tiled, .None, .None)], since),
+        )
+        let empty_parked = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+        record_window_memory(
+            mut runtime,
+            .None,
+            .None,
+            empty_parked,
+            .Unchanged,
+            MemoryRecallSuite.empty_observation(),
+        )
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 5))
+        record_window_memory(
+            mut runtime,
+            .None,
+            .None,
+            empty_parked,
+            .Applied,
+            MemoryRecallSuite.empty_observation(),
+        )
+        assert MemoryRecallSuite.pending_since(runtime, other) == .Some(since)
+        let .Some(kept) = runtime.memory.memory.get(RECALL_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert kept.windows.len() == 2
+        assert kept.windows[0].title == .Some("One")
+        assert kept.windows[1].title == .Some("Two")
+    }
+}
+
+test "memory recall: seeded bundle holds recording only when saved memory has identity" {
+    provide { Backend.Memory } {
+        let single_bundle = "com.example.Single"
+        let multi_bundle = "com.example.Multi"
+        let single = test_window_for(test_app_launch(20, 1), 20)
+        let multi_app = test_app_launch(21, 1)
+        let m1 = test_window_for(multi_app, 211)
+        let m2 = test_window_for(multi_app, 212)
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            single_bundle,
+            [MemoryRecallSuite.remembered_window(1, test_frame(10), .Tiled, .None, .None)],
+            1,
+        )
+        assert saved.record(
+            multi_bundle,
+            [
+                MemoryRecallSuite.remembered_window(
+                    2,
+                    test_frame(50),
+                    .Tiled,
+                    .Some("Alpha"),
+                    .Some("file:///example/alpha"),
+                ),
+                MemoryRecallSuite.remembered_window(
+                    3,
+                    test_frame(80),
+                    .Tiled,
+                    .Some("Beta"),
+                    .None,
+                ),
+            ],
+            1,
+        )
+        let runtime = test_runtime_with_parked([
+            (single, test_frame(60)),
+            (m1, test_frame(90)),
+            (m2, test_frame(120)),
+        ])
+        runtime.restore_window_memory(move saved)
+        test_bind(mut runtime, test_ws(2), single)
+        test_bind(mut runtime, test_ws(2), m1)
+        test_bind(mut runtime, test_ws(3), m2)
+        runtime.known_apps[test_ws(2).index()].insert(single.app, "")
+        runtime.known_apps[test_ws(2).index()].insert(multi_app, "")
+        runtime.known_apps[test_ws(3).index()].insert(multi_app, "")
+        MemoryRecallSuite.seed_running([single.app, multi_app])
+        fake_update_state { mut s =>
+            s.frames.insert(single, test_main_parked_frame(test_frame(60)))
+            s.frames.insert(m1, test_main_parked_frame(test_frame(90)))
+            s.frames.insert(m2, test_main_parked_frame(test_frame(120)))
+            s.app_bundle_ids.insert(single.app, single_bundle.clone())
+            s.app_bundle_ids.insert(multi_app, multi_bundle.clone())
+            s.observation = .Some(MemoryRecallSuite.unavailable_observation([single.app, multi_app]))
+        }
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 1))
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+
+        assert runtime.memory.seeded_bundles.contains(single.app)
+        assert runtime.memory.seeded_bundles.contains(multi_app)
+        let .Some(single_saved) = runtime.memory.memory.get(single_bundle) else {
+            assert false
+            return
+        }
+        assert single_saved.windows.len() == 1
+        assert single_saved.windows[0].workspace == test_ws(2)
+        let .Some(multi_saved) = runtime.memory.memory.get(multi_bundle) else {
+            assert false
+            return
+        }
+        assert multi_saved.windows[0].title == .Some("Alpha")
+        assert multi_saved.windows[0].document == .Some("file:///example/alpha")
+        assert multi_saved.windows[1].title == .Some("Beta")
+    }
+}
+
+test "memory recall: first-window route rule lets sibling satisfy target in reverse order" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '$RECALL_SUITE_BUNDLE'\naction = 'route'\nworkspace = 2\n",
+        )
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .Some("Two"), .None),
+                MemoryRecallSuite.remembered_window(3, test_frame(80), .Tiled, .Some("Three"), .None),
+            ],
+            1,
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.restore_window_memory(move saved)
+        let app = test_app_launch(30, 1)
+        let w_ws3 = test_window_for(app, 301)
+        let w_ws2 = test_window_for(app, 302)
+        Backend.TestControl.set_frame(w_ws3, test_frame(80))
+        Backend.TestControl.set_frame(w_ws2, test_frame(50))
+        MemoryRecallSuite.seed_running([app])
+        Backend.TestControl.set_observation(.Some(MemoryRecallSuite.complete_observation(
+            RECALL_SUITE_BUNDLE,
+            app,
+            .Some(w_ws3),
+            [
+                MemoryRecallSuite.observed(w_ws3, test_frame(80), true, .Some("Three")),
+                MemoryRecallSuite.observed(w_ws2, test_frame(50), true, .Some("Two")),
+            ],
+        )))
+
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(w_ws3) == .Some(test_ws(3))
+        assert runtime.workspaces.workspace_of(w_ws2) == .Some(test_ws(2))
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(RECALL_WINDOW_SECS + 5))
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert !MemoryRecallSuite.has_recall_expired()
+    }
+}
+
+test "memory recall: manual-float claim holds route across failed first park" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '$RECALL_SUITE_BUNDLE'\naction = 'route'\nworkspace = 2\n",
+        )
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(
+                    2,
+                    test_frame(50),
+                    .Floating,
+                    .Some("FloatTwo"),
+                    .None,
+                ),
+                MemoryRecallSuite.remembered_window(
+                    3,
+                    test_frame(80),
+                    .Tiled,
+                    .Some("TileThree"),
+                    .None,
+                ),
+            ],
+            1,
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.restore_window_memory(move saved)
+        let app = test_app_launch(31, 1)
+        let w0 = test_window_for(app, 310)
+        let w1 = test_window_for(app, 311)
+        Backend.TestControl.set_frame(w0, test_frame(50))
+        MemoryRecallSuite.seed_running([app])
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(w0)
+            s.observation = .Some(MemoryRecallSuite.complete_observation(
+                RECALL_SUITE_BUNDLE,
+                app,
+                .Some(w0),
+                [MemoryRecallSuite.observed(w0, test_frame(50), true, .Some("FloatTwo"))],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of_any(w0).is_none()
+
+        // Intervening cycle omits the still-unowned float: its outstanding claim must still reserve
+        // the first-window route to workspace 2 so `w1` keeps its recalled workspace 3 tile.
+        Backend.TestControl.set_frame(w1, test_frame(80))
+        fake_update_state { mut s =>
+            s.observation = .Some(MemoryRecallSuite.complete_observation(
+                RECALL_SUITE_BUNDLE,
+                app,
+                .Some(w1),
+                [MemoryRecallSuite.observed(w1, test_frame(80), true, .Some("TileThree"))],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(w1) == .Some(test_ws(3))
+        assert runtime.workspaces.workspace_of_any(w0).is_none()
+
+        // When the float returns and parking succeeds, it still lands on workspace 2.
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(w0)
+            s.observation = .Some(MemoryRecallSuite.complete_observation(
+                RECALL_SUITE_BUNDLE,
+                app,
+                .Some(w0),
+                [MemoryRecallSuite.observed(w0, test_frame(50), true, .Some("FloatTwo"))],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, test_single_output())
+        assert runtime.workspaces.workspace_of(w1) == .Some(test_ws(3))
+        assert runtime.workspaces.floating_workspace_of(w0) == .Some(test_ws(2))
+    }
+}
+
+test "memory recall: stop flushes only settled pending entries and honors lock cutoff" {
+    provide { Backend.Memory } {
+        let settled = "com.example.Settled"
+        let fresh = "com.example.Fresh"
+        let runtime = test_runtime()
+        let t0 = Backend.now()
+        runtime.memory.pending.insert(
+            settled.clone(),
+            ([MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .None, .None)], t0),
+        )
+        Backend.TestControl.advance(spaceman.duration_from_secs(6))
+        let t6 = Backend.now()
+        runtime.memory.pending.insert(
+            fresh.clone(),
+            ([MemoryRecallSuite.remembered_window(3, test_frame(80), .Tiled, .None, .None)], t6),
+        )
+        Backend.TestControl.advance(spaceman.duration_from_secs(4))
+        assert runtime.execute(.Stop).is_none()
+        assert runtime.memory.memory.get(settled).is_some()
+        assert runtime.memory.memory.get(fresh).is_none()
+        assert Backend.TestControl.persisted_window_memory().is_some()
+
+        // Locked cutoff: settled only if >= 10s had elapsed before `lock_started_at`.
+        let locked_rt = test_runtime()
+        let start = Backend.now()
+        locked_rt.memory.pending.insert(
+            settled.clone(),
+            ([MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .None, .None)], start),
+        )
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        locked_rt.memory.pending.insert(
+            fresh.clone(),
+            ([MemoryRecallSuite.remembered_window(3, test_frame(80), .Tiled, .None, .None)], Backend.now()),
+        )
+        Backend.TestControl.advance(spaceman.duration_from_secs(5))
+        memory_note_session_locked(mut locked_rt, Backend.now())
+        fake_update_state { mut s => s.screen_locked = true }
+        Backend.TestControl.advance(spaceman.duration_from_secs(30))
+        assert locked_rt.execute(.Stop).is_none()
+        assert locked_rt.memory.memory.get(settled).is_some()
+        assert locked_rt.memory.memory.get(fresh).is_none()
+    }
+}
+
+test "memory recall: ignored and unmanaged windows do not consume recall or trigger arrangement" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = '$RECALL_SUITE_BUNDLE'\ntitle = 'Helper'\naction = 'ignore'\n",
+        )
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .Some("A"), .None),
+                MemoryRecallSuite.remembered_window(3, test_frame(80), .Tiled, .Some("B"), .None),
+            ],
+            1,
+        )
+        let runtime = WorkspaceRuntime.new(.Main, std.BTreeMap.new(), move config, .None)
+        runtime.restore_window_memory(move saved)
+        let app = test_app_launch(40, 1)
+        let _ = runtime.memory.seeded_bundles.insert(app)
+        runtime.memory.departed.insert(
+            RECALL_SUITE_BUNDLE.clone(),
+            DepartedApp {
+                at: Backend.now()
+                earliest_unix_ms: 1_000
+                unix_ms: 1_000
+                lock_state: .Unlocked
+            },
+        )
+        let visible = visible_workspaces(runtime, test_outputs())
+        let obs_app = spaceman.ObservedApplication { id: app, bundle_id: RECALL_SUITE_BUNDLE.clone() }
+        let ignored = MemoryRecallSuite.observed(
+            test_window_for(app, 401),
+            test_frame(50),
+            true,
+            .Some("Helper"),
+        )
+        let unmanaged = MemoryRecallSuite.observed(
+            test_window_for(app, 402),
+            test_frame(1050),
+            true,
+            .Some("A"),
+        )
+        prepare_recall(mut runtime, obs_app, [ignored.clone(), unmanaged], visible.view_of())
+        assert runtime.memory.seeded_bundles.contains(app)
+        assert !runtime.memory.considered.contains(app)
+        assert !runtime.memory.seen_bundles.contains(RECALL_SUITE_BUNDLE)
+        assert runtime.memory.departed.contains(RECALL_SUITE_BUNDLE)
+
+        // Past startup and relaunch windows, 1 real + 1 ignored does not restore a 2-ws arrangement.
+        let _ = runtime.memory.departed.remove(RECALL_SUITE_BUNDLE)
+        Backend.TestControl.advance(spaceman.duration_from_secs(RECALL_WINDOW_SECS + 5))
+        let real = MemoryRecallSuite.observed(
+            test_window_for(app, 403),
+            test_frame(50),
+            true,
+            .Some("A"),
+        )
+        prepare_recall(mut runtime, obs_app, [real, ignored], visible.view_of())
+        assert !runtime.memory.seeded_bundles.contains(app)
+        assert runtime.memory.considered.contains(app)
+        assert !runtime.memory.recalls.contains(app)
+    }
+}
+
+test "memory recall: automatic float flipping to resizable claims tiled recall" {
+    provide { Backend.Memory } {
+        let configs: Vec<str> = [
+            "version = 1\n",
+            "version = 1\n[settings]\nfloat_new_windows = true\n",
+        ]
+        let pid: i32 = 50
+        let wid: u32 = 500
+        for source in configs {
+            let saved = spaceman.WindowMemory.default()
+            assert saved.record(
+                RECALL_SUITE_BUNDLE,
+                [MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .None, .None)],
+                1,
+            )
+            let runtime = test_runtime_with_config(test_parse_config(source))
+            runtime.restore_window_memory(move saved)
+            let app = test_app_launch(pid, 1)
+            let win = test_window_for(app, wid)
+            pid += 1
+            wid += 1
+            Backend.TestControl.set_frame(win, test_frame(50))
+            MemoryRecallSuite.seed_running([app])
+            Backend.TestControl.set_observation(.Some(MemoryRecallSuite.complete_observation(
+                RECALL_SUITE_BUNDLE,
+                app,
+                .Some(win),
+                [MemoryRecallSuite.observed(win, test_frame(50), false, .None)],
+            )))
+            let _ = test_cycle_ok(mut runtime, test_single_output())
+            assert runtime.workspaces.floating_workspace_of(win) == .Some(test_ws(1))
+
+            Backend.TestControl.set_observation(.Some(MemoryRecallSuite.complete_observation(
+                RECALL_SUITE_BUNDLE,
+                app,
+                .Some(win),
+                [MemoryRecallSuite.observed(win, test_frame(50), true, .None)],
+            )))
+            let _ = test_cycle_ok(mut runtime, test_single_output())
+            assert runtime.workspaces.workspace_of(win) == .Some(test_ws(2))
+            assert runtime.workspaces.floating_workspace_of(win).is_none()
+            Backend.TestControl.remove_frame(win)
+        }
+    }
+}
+
+test "memory recall: live set-aside and fullscreen windows hold recording until closed" {
+    provide { Backend.Memory } {
+        for use_fullscreen in [false, true] {
+            let app = test_app_launch(if use_fullscreen { 61 } else { 60 }, 1)
+            let w1 = test_window_for(app, 601)
+            let w2 = test_window_for(app, 602)
+            let saved = spaceman.WindowMemory.default()
+            assert saved.record(
+                RECALL_SUITE_BUNDLE,
+                [
+                    MemoryRecallSuite.remembered_window(1, test_frame(50), .Tiled, .Some("One"), .None),
+                    MemoryRecallSuite.remembered_window(2, test_frame(80), .Tiled, .Some("Two"), .None),
+                ],
+                1,
+            )
+            let runtime = test_runtime_with_parked([(w2, test_frame(80))])
+            runtime.restore_window_memory(move saved)
+            test_bind(mut runtime, test_ws(2), w2)
+            runtime.memory.bundles.insert(app, RECALL_SUITE_BUNDLE.clone())
+            if use_fullscreen {
+                runtime.space_transition.departed_layouts.fullscreen_tiles.by_window.insert(
+                    w1,
+                    (test_ws(1), .None),
+                )
+            } else {
+                let _ = runtime.released_set_aside_tiles.insert(w1)
+            }
+            let server = std.BTreeMap.new<u32, spaceman.Rect>()
+            server.insert(w1.window_id, test_frame(50))
+            server.insert(w2.window_id, test_main_parked_frame(test_frame(80)))
+            let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+            let _ = parked_before.insert(w2)
+            let obs = MemoryRecallSuite.complete_observation(RECALL_SUITE_BUNDLE, app, .None, [])
+
+            record_window_memory(mut runtime, .Some(server), .None, parked_before, .Unchanged, obs)
+            Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 2))
+            record_window_memory(mut runtime, .Some(server), .None, parked_before, .Unchanged, obs)
+            match runtime.memory.memory.get(RECALL_SUITE_BUNDLE) {
+                .Some(held) => {
+                    assert held.windows.len() == 2
+                    assert held.windows[0].title == .Some("One")
+                    assert held.windows[1].title == .Some("Two")
+                }
+                .None => {
+                    assert false
+                    return
+                }
+            }
+
+            // Once the released window disappears from server_frames, memory shrinks after settling.
+            let _ = server.remove(w1.window_id)
+            record_window_memory(mut runtime, .Some(server), .None, parked_before, .Unchanged, obs)
+            Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 1))
+            record_window_memory(mut runtime, .Some(server), .None, parked_before, .Unchanged, obs)
+            let .Some(shrunk) = runtime.memory.memory.get(RECALL_SUITE_BUNDLE) else {
+                assert false
+                return
+            }
+            assert shrunk.windows.len() == 1
+            assert shrunk.windows[0].workspace == test_ws(2)
+        }
+    }
+}
+
+test "memory recall: per-display same-number workspaces trigger arrangement recall on cold launch" {
+    provide { Backend.Memory } {
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(2, test_frame(50), .Tiled, .Some("Main"), .None),
+                MemoryRecallSuite.remembered_window(2, test_frame(1050), .Tiled, .Some("Sec"), .None),
+            ],
+            1,
+        )
+        let config = test_parse_config("version = 1\n[settings]\nper_display_workspaces = true\n")
+        let runtime = test_runtime_with_config(move config)
+        let outs = test_outputs()
+        sync_display_pools(mut runtime, outs)
+        runtime.displays.known = .Some(outs.clone())
+        runtime.restore_window_memory(move saved)
+        Backend.TestControl.advance(spaceman.duration_from_secs(RECALL_WINDOW_SECS + 5))
+
+        let app = test_app_launch(70, 1)
+        let w_main = test_window_for(app, 701)
+        let w_sec = test_window_for(app, 702)
+        Backend.TestControl.set_frame(w_main, test_frame(50))
+        Backend.TestControl.set_frame(w_sec, test_frame(1050))
+        MemoryRecallSuite.seed_running([app])
+        Backend.TestControl.set_observation(.Some(MemoryRecallSuite.complete_observation(
+            RECALL_SUITE_BUNDLE,
+            app,
+            .Some(w_main),
+            [
+                MemoryRecallSuite.observed(w_main, test_frame(50), true, .Some("Main")),
+                MemoryRecallSuite.observed(w_sec, test_frame(1050), true, .Some("Sec")),
+            ],
+        )))
+        let _ = test_cycle_ok(mut runtime, move outs)
+        let .Some(sec_ws2) = spaceman.WorkspaceId.for_pool(1, 2) else {
+            assert false
+            return
+        }
+        assert runtime.workspaces.workspace_of(w_main) == .Some(test_ws(2))
+        assert runtime.workspaces.workspace_of(w_sec) == .Some(sec_ws2)
+    }
+}
+
+test "memory recall: note_departure records locked when lock_started_at is set" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let app = test_app_launch(80, 1)
+        runtime.memory.bundles.insert(app, RECALL_SUITE_BUNDLE.clone())
+        memory_note_session_locked(mut runtime, Backend.now())
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.displays_asleep = false
+        }
+        note_departure(mut runtime, app)
+        let .Some(entry) = runtime.memory.departed.get_cloned(RECALL_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert entry.lock_state == .Locked
+    }
+}
+
+test "memory recall: bundle probe retries transient none with cap and upgrades skipped scope" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let missing = test_app_launch(90, 1)
+        let skipped = test_app_launch(91, 1)
+        runtime.known_apps[test_ws(1).index()].insert(missing, "")
+        MemoryRecallSuite.seed_running([missing, skipped])
+        fake_update_state { mut s =>
+            s.app_bundle_ids.insert(skipped, "com.example.Later")
+        }
+        let obs = MemoryRecallSuite.unavailable_observation([missing, skipped])
+
+        // Attempt 1 for both: `missing` gets RetryAfter(5s, 1); `skipped` gets RememberedOnlySkipped.
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 2
+        assert !runtime.memory.bundles.contains(skipped)
+
+        // Before 5s: neither is re-probed.
+        Backend.TestControl.advance(spaceman.duration_from_secs(BUNDLE_PROBE_RETRY_SECS - 1))
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 2
+
+        // At 5s: attempt 2 for `missing` only.
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 3
+
+        // At 10s: attempt 3 for `missing` (reaches cap -> Done).
+        Backend.TestControl.advance(spaceman.duration_from_secs(BUNDLE_PROBE_RETRY_SECS))
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 4
+
+        // Past cap: no 4th attempt for `missing`.
+        Backend.TestControl.advance(spaceman.duration_from_secs(BUNDLE_PROBE_RETRY_SECS * 2))
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 4
+
+        // Once `skipped` becomes tracked (.AnyValid), it is probed and seeded.
+        runtime.known_apps[test_ws(1).index()].insert(skipped, "")
+        seed_missing_app_bundles(mut runtime, obs)
+        assert (fake_inspect_state { s => s.app_bundle_id_calls.len() }) == 5
+        assert runtime.memory.bundles.get_cloned(skipped) == .Some("com.example.Later")
+    }
+}
+
+test "memory recall: rehoming disconnected pool rehomes and clamps claimed recall placements" {
+    provide { Backend.Memory } {
+        let config = test_parse_config("version = 1\n[settings]\nper_display_workspaces = true\n")
+        let runtime = test_runtime_with_config(move config)
+        sync_display_pools(mut runtime, test_outputs())
+        let .Some(sec_ws3) = spaceman.WorkspaceId.for_pool(1, 3) else {
+            assert false
+            return
+        }
+        let app = test_app_launch(95, 1)
+        let win = test_window_for(app, 951)
+        let sec_frame = test_frame(1200)
+        let claimed = std.BTreeMap.new<spaceman.PhysicalWindowId, RecalledPlacement>()
+        claimed.insert(
+            win,
+            RecalledPlacement {
+                workspace: sec_ws3
+                frame: sec_frame
+                floating: true
+                reserved_route: .Some(test_ws(3))
+                tile: .None
+            },
+        )
+        runtime.memory.recalls.insert(
+            app,
+            Recall {
+                bundle_id: RECALL_SUITE_BUNDLE.clone()
+                opened: Backend.now()
+                remaining: []
+                claimed: move claimed
+            },
+        )
+
+        let single = test_single_output()
+        let main_frame = single.main().frame
+        sync_display_pools(mut runtime, single)
+
+        let .Some(rehomed) = memory_recalled(runtime.memory, win) else {
+            assert false
+            return
+        }
+        let empty: Vec<spaceman.Rect> = []
+        assert rehomed.workspace == test_ws(3)
+        assert rehomed.frame == spaceman.Rect.onto_displays(sec_frame, empty.view_of(), main_frame)
+    }
+}
+
+test "memory recall: failed post-apply refresh neither stages nor commits stale frame" {
+    provide { Backend.Memory } {
+        let outputs = test_single_output()
+        let saved_frame = test_frame(120)
+        let bounced = test_frame(30)
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [MemoryRecallSuite.remembered_window(1, saved_frame, .Tiled, .None, .None)],
+            1,
+        )
+        let runtime = test_runtime()
+        runtime.restore_window_memory(move saved)
+        let app = test_app_launch(96, 1)
+        let win = test_window_for(app, 961)
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), win)
+        MemoryRecallSuite.seed_running([app])
+        // Cycle 1 and cycle 2 (10+ s apart): window bounces back to `bounced`, gets re-applied to
+        // the full display, and only the second `window_server_frames` read (refresh) returns None.
+        for attempt in 0u64..2u64 {
+            if attempt == 1u64 {
+                Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 2))
+            }
+            fake_update_state { mut s =>
+                s.frames.insert(win, bounced)
+                let _ = s.server_frames.remove(win)
+                s.observation = .Some(test_observation_for(RECALL_SUITE_BUNDLE, win, bounced))
+                s.window_server_frames_calls = 0
+                s.fail_window_server_frames_on_call = .Some(2u64)
+            }
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+            assert (fake_inspect_state { s => s.window_server_frames_calls }) == 2u64
+            assert test_frame_of(win) == outputs.main().frame
+            assert !runtime.memory.pending.contains(RECALL_SUITE_BUNDLE)
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 2))
+        let _ = runtime.execute(.Stop)
+        let .Some(kept) = runtime.memory.memory.get(RECALL_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert kept.windows.len() == 1
+        assert kept.windows[0].frame == saved_frame
+    }
+}
+
+test "memory recall: missing post-restore onscreen frame skips bundle without staging parked frame" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let saved_one = test_frame(40)
+        let saved_two = test_frame(500)
+        let parked_one = test_main_parked_frame(saved_one)
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [
+                MemoryRecallSuite.remembered_window(1, saved_one, .Tiled, .Some("One"), .None),
+                MemoryRecallSuite.remembered_window(1, saved_two, .Tiled, .Some("Two"), .None),
+            ],
+            1,
+        )
+        let runtime = test_runtime()
+        runtime.restore_window_memory(move saved)
+        let app = test_app_launch(97, 1)
+        let w1 = test_window_for(app, 971)
+        let w2 = test_window_for(app, 972)
+        test_bind(mut runtime, one, w1)
+        test_bind(mut runtime, one, w2)
+        runtime.memory.bundles.insert(app, RECALL_SUITE_BUNDLE.clone())
+        let stale_server = std.BTreeMap.new<u32, spaceman.Rect>()
+        stale_server.insert(w1.window_id, parked_one)
+        stale_server.insert(w2.window_id, saved_two)
+        let partial_onscreen = std.BTreeMap.new<u32, spaceman.Rect>()
+        partial_onscreen.insert(w2.window_id, saved_two)
+        let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+        let _ = parked_before.insert(w1)
+        let obs = MemoryRecallSuite.complete_observation(
+            RECALL_SUITE_BUNDLE,
+            app,
+            .Some(w1),
+            [
+                MemoryRecallSuite.observed(w1, saved_one, true, .Some("One")),
+                MemoryRecallSuite.observed(w2, saved_two, true, .Some("Two")),
+            ],
+        )
+        record_window_memory(mut runtime, .Some(stale_server), .None, parked_before, .Unchanged, obs)
+        assert !runtime.memory.pending.contains(RECALL_SUITE_BUNDLE)
+        record_window_memory(
+            mut runtime,
+            .Some(stale_server),
+            .Some(partial_onscreen),
+            parked_before,
+            .Unchanged,
+            obs,
+        )
+        assert !runtime.memory.pending.contains(RECALL_SUITE_BUNDLE)
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 2))
+        let _ = runtime.execute(.Stop)
+        let .Some(kept) = runtime.memory.memory.get(RECALL_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert kept.windows.len() == 2
+        assert kept.windows[0].frame == saved_one
+        assert kept.windows[1].frame == saved_two
+    }
+}

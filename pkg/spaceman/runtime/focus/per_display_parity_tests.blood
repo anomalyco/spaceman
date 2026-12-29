@@ -1,0 +1,1392 @@
+/// Ported oracle parity tests for dual-selector workspace moves, per-display
+/// workspace pools, pool rehoming, empty-workspace moves, and same-display
+/// selector alias edits.
+///
+/// Oracle sources (commit 611e2519): dual_selector_move.rs,
+/// per_display_workspaces.rs, per_display_workspaces/rehome.rs,
+/// empty_workspace_move.rs, reported/config_same_display_alias.rs.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct PerDisplayParitySuite {
+}
+
+priv fn PerDisplayParitySuite.named_ws(label: str) -> spaceman.WorkspaceId {
+    match (try spaceman.WorkspaceId.parse(label)) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.pool_ws(pool: u64, number: u8) -> spaceman.WorkspaceId {
+    match spaceman.WorkspaceId.for_pool(pool, number) {
+        .Some(id) => id
+        .None => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.sec_ws(number: u8) -> spaceman.WorkspaceId {
+    PerDisplayParitySuite.pool_ws(1, number)
+}
+
+priv fn PerDisplayParitySuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn PerDisplayParitySuite.per_display_config(extra: str) -> spaceman.config.Config {
+    test_parse_config("version = 1\n[settings]\nper_display_workspaces = true\n$extra")
+}
+
+priv fn PerDisplayParitySuite.runtime_with_state(
+    move config: spaceman.config.Config,
+    move state: spaceman.WorkspaceState,
+) -> WorkspaceRuntime {
+    WorkspaceRuntime.new(.Both, std.BTreeMap.new(), move config, .Some(move state))
+}
+
+priv fn PerDisplayParitySuite.main_only(outputs: DisplayOutputs) -> DisplayOutputs {
+    test_outputs_from([outputs.main().to_owned()])
+}
+
+priv fn PerDisplayParitySuite.visible_on(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    display_id: str,
+) -> Option<spaceman.WorkspaceId> {
+    for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == display_id {
+            return .Some(resolved.workspace)
+        }
+    }
+    .None
+}
+
+priv fn PerDisplayParitySuite.visible_pool_on(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    display_id: str,
+) -> Option<u64> {
+    match PerDisplayParitySuite.visible_on(runtime, outputs, display_id) {
+        .Some(workspace) => workspace.pool()
+        .None => .None
+    }
+}
+
+priv fn PerDisplayParitySuite.is_absent_or_unpooled(
+    workspace: Option<spaceman.WorkspaceId>,
+) -> bool {
+    match workspace {
+        .None => true
+        .Some(id) => id.pool().is_none()
+    }
+}
+
+priv fn PerDisplayParitySuite.act(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.execute_debug_active(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.WorkspaceId> needs { Backend } {
+    let status = PerDisplayParitySuite.act(mut runtime, outputs.clone(), move action)
+    assert status.failed == 0
+    match runtime.execute(.Debug { outputs: .Some(outputs.clone()) }) {
+        .Some(.Debug { snapshot: .Some(snapshot) }) => move snapshot.active_workspaces
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.complete_app(
+    window: spaceman.PhysicalWindowId,
+    bundle_id: str,
+    rect: spaceman.Rect,
+    focused: spaceman.ToggleState,
+) -> spaceman.AppObservation {
+    let focus: Option<spaceman.PhysicalWindowId> = if focused.is_on() {
+        .Some(window)
+    } else {
+        .None
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: window.app
+            bundle_id: bundle_id.clone()
+        }
+        focused: focus
+        windows: [test_observed(window, rect)]
+    }
+}
+
+priv fn PerDisplayParitySuite.empty_app(
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+) -> spaceman.AppObservation {
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: app
+            bundle_id: bundle_id.clone()
+        }
+        focused: .None
+        windows: []
+    }
+}
+
+priv fn PerDisplayParitySuite.observation_from(
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn PerDisplayParitySuite.seed_focused_window(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.focused = .Some(window)
+        s.frontmost = .Some(window.app)
+        s.frames.insert(window, rect)
+    }
+}
+
+priv fn PerDisplayParitySuite.has_warp_call() -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .WarpPointer {
+            return true
+        }
+    }
+    false
+}
+
+priv fn PerDisplayParitySuite.has_launch_call(
+    target: str,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .LaunchApplication { bundle_id } && bundle_id == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn PerDisplayParitySuite.must_recovery(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect {
+    match park_table_get(runtime.parked, window) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.coder_logs_observation(
+    main_win: spaceman.PhysicalWindowId,
+    main_rect: spaceman.Rect,
+    coder: spaceman.PhysicalWindowId,
+    coder_rect: spaceman.Rect,
+    logs: spaceman.PhysicalWindowId,
+    logs_rect: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    PerDisplayParitySuite.observation_from([
+        PerDisplayParitySuite.complete_app(main_win, "com.example.Main", main_rect, .Off),
+        PerDisplayParitySuite.complete_app(coder, "com.example.Coder", coder_rect, .On),
+        PerDisplayParitySuite.complete_app(logs, "com.example.Logs", logs_rect, .Off),
+    ])
+}
+
+priv fn PerDisplayParitySuite.setup_secondary_with_hidden(
+    main_win: spaceman.PhysicalWindowId,
+    sec_vis: spaceman.PhysicalWindowId,
+    sec_hidden: spaceman.PhysicalWindowId,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    fake_update_state { mut s =>
+        s.focused = .Some(main_win)
+        s.frontmost = .Some(main_win.app)
+        s.frames.insert(main_win, test_frame(50))
+        s.frames.insert(sec_vis, test_frame(1050))
+        s.frames.insert(sec_hidden, test_frame(1100))
+    }
+    let runtime = test_runtime_with_config(PerDisplayParitySuite.per_display_config(""))
+    runtime.note_outputs(test_outputs())
+    test_bind(mut runtime, test_ws(1), main_win)
+    test_bind(mut runtime, PerDisplayParitySuite.sec_ws(1), sec_vis)
+    test_bind(mut runtime, PerDisplayParitySuite.sec_ws(2), sec_hidden)
+
+    Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+        PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame(50), .On),
+        PerDisplayParitySuite.complete_app(sec_vis, "com.example.SecVis", test_frame(1050), .Off),
+        PerDisplayParitySuite.empty_app(sec_hidden.app, "com.example.SecHidden"),
+    ])))
+    let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+    assert park_table_contains(runtime.parked, sec_hidden)
+    move runtime
+}
+
+priv fn PerDisplayParitySuite.portrait_displays() -> DisplayOutputs {
+    let base = test_three_outputs()
+    let list = base.displays()
+    let d0 = DisplayOutput {
+        id: list[0].id.clone()
+        name: list[0].name.clone()
+        frame: test_rect(0, 30, 2560, 1410)
+        is_main: true
+    }
+    let d1 = DisplayOutput {
+        id: list[1].id.clone()
+        name: list[1].name.clone()
+        frame: test_rect(-1440, -583, 1440, 2530)
+        is_main: false
+    }
+    let d2 = DisplayOutput {
+        id: list[2].id.clone()
+        name: list[2].name.clone()
+        frame: test_rect(2560, -539, 1440, 2530)
+        is_main: false
+    }
+    let bounds: Vec<spaceman.Rect> = [
+        test_rect(0, 0, 2560, 1440),
+        test_rect(-1440, -613, 1440, 2560),
+        test_rect(2560, -569, 1440, 2560),
+    ]
+    match (try DisplayOutputs.with_bounds([move d0, move d1, move d2], move bounds)) {
+        .Ok(outputs) => move outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+priv fn PerDisplayParitySuite.configured_rig(
+    move config: spaceman.config.Config,
+    displays: DisplayOutputs,
+    tiles: [(u8, u32, u64)],
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let list = displays.displays()
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (_, id, display_index) in tiles {
+        let win = test_window(id)
+        let output = list[display_index].frame
+        let rect = test_rect(output.x + 50, output.y + 50, 400, 300)
+        Backend.TestControl.set_frame(win, rect)
+        observed.push(test_observed(win, rect))
+    }
+    let applications: Vec<spaceman.AppObservation> = []
+    if !tiles.is_empty() {
+        let first = test_window(tiles[0].1)
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: first.app
+                bundle_id: "com.example.Test"
+            }
+            focused: .Some(first)
+            windows: move observed
+        })
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+    }
+    Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from(
+        move applications,
+    )))
+    let runtime = test_runtime_with_config(move config)
+    for (n, id, _) in tiles {
+        test_bind(mut runtime, test_ws(n), test_window(id))
+    }
+    let _ = PerDisplayParitySuite.execute_debug_active(mut runtime, .Retile, displays)
+    move runtime
+}
+
+priv fn PerDisplayParitySuite.alias_config(
+    monitor: str,
+    layout: str,
+    inner: u32,
+) -> spaceman.config.Config {
+    let source = "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = 'display'\n[settings.gaps]\ninner = $inner\n"
+    for (n, selector) in [
+        (4u8, "secondary"),
+        (5u8, monitor.clone()),
+        (6u8, "secondary-id"),
+        (7u8, "third-id"),
+        (8u8, "third-id"),
+        (9u8, "third-id"),
+        (10u8, "third-id"),
+    ] {
+        source.push("\n[[workspaces]]\nworkspace = $n\nmonitor = '$selector'\n")
+    }
+    test_parse_config(source)
+}
+
+// ---------------------------------------------------------------------------
+// dual_selector_move.rs (remaining 8 of 10 tests)
+// ---------------------------------------------------------------------------
+
+test "dual_selector_move: disabling per display workspaces preserves and promotes named workspaces" {
+    provide { Backend.Memory } {
+        let outs = test_three_outputs()
+        let list = outs.displays()
+        let ext = list[1].id.clone()
+        let third = list[2].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let named_b = PerDisplayParitySuite.named_ws("B")
+        let named_z = PerDisplayParitySuite.named_ws("Z")
+        let pool1_ws2 = PerDisplayParitySuite.pool_ws(1, 2)
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+
+        let on_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n",
+        )
+        let off_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n",
+        )
+        let runtime = test_runtime_with_config(move on_config)
+        sync_display_pools(mut runtime, outs)
+        runtime.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+
+        runtime.replace_config(move off_config)
+        sync_display_pools(mut runtime, outs)
+
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(named_a)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, third) == .Some(named_b)
+        assert PerDisplayParitySuite.is_absent_or_unpooled(
+            runtime.workspaces.previous_for(.Preferred { value: ext.clone() }),
+        )
+        assert PerDisplayParitySuite.is_absent_or_unpooled(
+            runtime.workspaces.previous_for(.Secondary),
+        )
+
+        // Turning per_display_workspaces off and deleting an unused named workspace in one reload
+        // disables it instead of promoting it, and clears orphaned previous history on the pool lane.
+        Backend.TestControl.reset_state()
+        let on_with_z = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'Z'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n",
+        )
+        let runtime2 = test_runtime_with_config(move on_with_z)
+        sync_display_pools(mut runtime2, outs)
+        runtime2.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        runtime2.replace_config(spaceman.config.Config.default())
+        sync_display_pools(mut runtime2, outs)
+        assert !runtime2.workspaces.is_enabled(named_z)
+        assert !runtime2.workspaces.is_enabled(named_a)
+        assert runtime2.workspaces.previous_for(.Preferred { value: ext.clone() }) == .None
+
+        // Keeping B on ext while deleting A (in Preferred(ext)'s previous) clears previous and
+        // disables A; deleting Z (assigned to ext and in its previous) disables Z as well.
+        Backend.TestControl.reset_state()
+        let on_ab = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n",
+        )
+        let off_b_only = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n",
+        )
+        let runtime3 = test_runtime_with_config(move on_ab)
+        sync_display_pools(mut runtime3, outs)
+        runtime3.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        runtime3.replace_config(move off_b_only)
+        sync_display_pools(mut runtime3, outs)
+        assert !runtime3.workspaces.is_enabled(named_a)
+        assert runtime3.workspaces.previous_for(.Preferred { value: ext.clone() }) == .None
+
+        Backend.TestControl.reset_state()
+        let on_z_only = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'Z'\nmonitor = '$ext'\n",
+        )
+        let runtime4 = test_runtime_with_config(move on_z_only)
+        sync_display_pools(mut runtime4, outs)
+        runtime4.workspaces.switch_on(ext, pool1_ws2, .Some(named_z))
+        runtime4.replace_config(spaceman.config.Config.default())
+        sync_display_pools(mut runtime4, outs)
+        assert !runtime4.workspaces.is_enabled(named_z)
+
+        // Unvisited named workspace on monitor='secondary' must not be fabricated into
+        // lanes[Secondary] across restart or hijack Secondary away from workspace 6 on toggle-off.
+        Backend.TestControl.reset_state()
+        let on_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        let off_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        let runtime5 = test_runtime_with_config(on_sec_a.clone())
+        sync_display_pools(mut runtime5, outs)
+        runtime5.workspaces.switch_on(ext, pool1_ws3, .None)
+        let saved = runtime5.workspaces.state()
+
+        Backend.TestControl.reset_state()
+        let restarted5 = PerDisplayParitySuite.runtime_with_state(move on_sec_a, move saved)
+        assert restarted5.workspaces.active_for(.Secondary) == .None
+        sync_display_pools(mut restarted5, outs)
+        assert PerDisplayParitySuite.visible_on(restarted5, outs, ext) == .Some(pool1_ws3)
+        restarted5.replace_config(move off_sec_a)
+        sync_display_pools(mut restarted5, outs)
+        assert PerDisplayParitySuite.visible_on(restarted5, outs, ext) == .Some(spaceman.WorkspaceId.six())
+    }
+}
+
+test "dual_selector_move: per display secondary named workspace transitions cleanly live and offline" {
+    provide { Backend.Memory } {
+        let outs = test_three_outputs()
+        let main_id = outs.main().id.clone()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        let on_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        let off_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+
+        let runtime = test_runtime_with_config(on_sec_a.clone())
+        sync_display_pools(mut runtime, outs)
+        runtime.workspaces.switch_on(main_id, six, .None)
+        runtime.workspaces.switch_on(ext, named_a, .None)
+        runtime.workspaces.switch_on(ext, pool1_ws3, .Some(named_a))
+        let saved_vis = runtime.workspaces.state()
+
+        // Offline restart with per_display_workspaces = false (with saved display_pools).
+        Backend.TestControl.reset_state()
+        let offline = PerDisplayParitySuite.runtime_with_state(off_sec_a.clone(), move saved_vis)
+        sync_display_pools(mut offline, outs)
+        assert PerDisplayParitySuite.visible_on(offline, outs, main_id) == .Some(one)
+        assert PerDisplayParitySuite.visible_on(offline, outs, ext) == .Some(six)
+
+        // Offline restart after unplugging secondary displays.
+        let main_only = PerDisplayParitySuite.main_only(outs)
+        Backend.TestControl.reset_state()
+        let runtime_unplug = PerDisplayParitySuite.runtime_with_state(
+            move on_sec_a,
+            runtime.workspaces.state(),
+        )
+        sync_display_pools(mut runtime_unplug, main_only)
+        let saved_empty_pools = runtime_unplug.workspaces.state()
+
+        Backend.TestControl.reset_state()
+        let offline_empty = PerDisplayParitySuite.runtime_with_state(
+            off_sec_a.clone(),
+            move saved_empty_pools,
+        )
+        sync_display_pools(mut offline_empty, outs)
+        assert PerDisplayParitySuite.visible_on(offline_empty, outs, ext) == .Some(six)
+
+        // Live toggle-off.
+        Backend.TestControl.reset_state()
+        runtime.replace_config(move off_sec_a)
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, main_id) == .Some(one)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(six)
+    }
+}
+
+test "dual_selector_move: per display custom monitor overrides and removed lanes transition cleanly" {
+    provide { Backend.Memory } {
+        let outs = test_three_outputs()
+        let list = outs.displays()
+        let main_id = outs.main().id.clone()
+        let third = list[2].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let on_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        let custom_on = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 7\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n",
+        )
+        let custom_off = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 7\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n",
+        )
+
+        let runtime = test_runtime_with_config(custom_on.clone())
+        sync_display_pools(mut runtime, outs)
+        runtime.workspaces.switch_on(main_id, test_ws(7), .None)
+        runtime.replace_config(custom_off.clone())
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, main_id) == .Some(test_ws(7))
+        assert PerDisplayParitySuite.visible_on(runtime, outs, third) == .Some(test_ws(9))
+
+        // Seed front for third while showing 9, then restart offline with per_display_workspaces = true.
+        runtime.workspaces.switch_on(third, test_ws(9), .None)
+        let saved_nine = runtime.workspaces.state()
+        Backend.TestControl.reset_state()
+        let restarted_on = PerDisplayParitySuite.runtime_with_state(custom_on.clone(), move saved_nine)
+        sync_display_pools(mut restarted_on, outs)
+        assert PerDisplayParitySuite.visible_pool_on(restarted_on, outs, third) == .Some(2)
+
+        // Main showing named A (monitor = 'main'), then offline restart with per_display = true and
+        // A moved to 'secondary': Main must stay visible on workspace 1.
+        Backend.TestControl.reset_state()
+        let a_main_config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n",
+        )
+        let runtime_main = test_runtime_with_config(move a_main_config)
+        runtime_main.workspaces.switch_on(main_id, named_a, .Some(spaceman.WorkspaceId.one()))
+        let saved_main_a = runtime_main.workspaces.state()
+        Backend.TestControl.reset_state()
+        let restarted_main = PerDisplayParitySuite.runtime_with_state(move on_sec_a, move saved_main_a)
+        sync_display_pools(mut restarted_main, outs)
+        assert PerDisplayParitySuite.visible_on(restarted_main, outs, main_id) == .Some(spaceman.WorkspaceId.one())
+
+        // custom_on -> custom_off while third is disconnected, both live and offline:
+        // third must get 9 (not unvisited B) when connected.
+        let two_outs = test_outputs_from([list[0].clone(), list[1].clone()])
+        Backend.TestControl.reset_state()
+        let runtime_unplugged = test_runtime_with_config(custom_on.clone())
+        sync_display_pools(mut runtime_unplugged, two_outs)
+        let saved_unplugged = runtime_unplugged.workspaces.state()
+        runtime_unplugged.replace_config(custom_off.clone())
+        sync_display_pools(mut runtime_unplugged, outs)
+        assert PerDisplayParitySuite.visible_on(runtime_unplugged, outs, third) == .Some(test_ws(9))
+
+        Backend.TestControl.reset_state()
+        let offline_unplugged = PerDisplayParitySuite.runtime_with_state(
+            custom_off.clone(),
+            move saved_unplugged,
+        )
+        sync_display_pools(mut offline_unplugged, outs)
+        assert PerDisplayParitySuite.visible_on(offline_unplugged, outs, third) == .Some(test_ws(9))
+
+        // Undocked single-display boot in per_display_workspaces = true must not seed unvisited B
+        // into state.active or clobber 9 on offline per_display = false restart.
+        let main_only = PerDisplayParitySuite.main_only(outs)
+        Backend.TestControl.reset_state()
+        let runtime_undocked = test_runtime_with_config(move custom_on)
+        sync_display_pools(mut runtime_undocked, main_only)
+        let saved_undocked = runtime_undocked.workspaces.state()
+        Backend.TestControl.reset_state()
+        let offline_undocked = PerDisplayParitySuite.runtime_with_state(
+            move custom_off,
+            move saved_undocked,
+        )
+        sync_display_pools(mut offline_undocked, outs)
+        assert PerDisplayParitySuite.visible_on(offline_undocked, outs, third) == .Some(test_ws(9))
+    }
+}
+
+test "dual_selector_move: removing preferred lane before enabling per display does not leak front to named workspace" {
+    provide { Backend.Memory } {
+        let outs = test_three_outputs()
+        let third = outs.displays()[2].id.clone()
+        let nine_only = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n",
+        )
+        let b_on_per_display = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n",
+        )
+
+        let runtime = test_runtime_with_config(move nine_only)
+        runtime.workspaces.switch_on(third, test_ws(9), .None)
+        runtime.replace_config(spaceman.config.Config.default())
+        let saved_after_remove = runtime.workspaces.state()
+        runtime.replace_config(b_on_per_display.clone())
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_pool_on(runtime, outs, third) == .Some(2)
+
+        Backend.TestControl.reset_state()
+        let offline = PerDisplayParitySuite.runtime_with_state(
+            move b_on_per_display,
+            move saved_after_remove,
+        )
+        sync_display_pools(mut offline, outs)
+        assert PerDisplayParitySuite.visible_pool_on(offline, outs, third) == .Some(2)
+    }
+}
+
+test "dual_selector_move: per display reassign and move workspace fall back to pool not unvisited named" {
+    provide { Backend.Memory } {
+        let outs = test_outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+
+        // 1. Live replace_config moving shown named A off Preferred(ext) while unvisited B shares it.
+        let ab_uuid = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n",
+        )
+        let a_main_b_uuid = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n",
+        )
+        let runtime = test_runtime_with_config(move ab_uuid)
+        sync_display_pools(mut runtime, outs)
+        runtime.workspaces.switch_on(ext, pool1_ws3, .None)
+        runtime.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(named_a)
+        runtime.replace_config(move a_main_b_uuid)
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(pool1_ws3)
+
+        // 2. Same when A and unvisited B are on monitor = 'secondary'.
+        let ab_sec = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = 'secondary'\n",
+        )
+        let a_main_b_sec = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = 'secondary'\n",
+        )
+        Backend.TestControl.reset_state()
+        let runtime_sec = test_runtime_with_config(ab_sec.clone())
+        sync_display_pools(mut runtime_sec, outs)
+        runtime_sec.workspaces.switch_on(ext, pool1_ws3, .None)
+        runtime_sec.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        runtime_sec.replace_config(move a_main_b_sec)
+        sync_display_pools(mut runtime_sec, outs)
+        assert runtime_sec.workspaces.active_for(.Secondary) == .None
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(pool1_ws3)
+
+        // 3. After restart with A (monitor = 'secondary') shown on ext and pool 1 at pool1_ws3,
+        //    moving A off ext reveals pool1_ws3 (not B or pool1_ws1).
+        Backend.TestControl.reset_state()
+        let pre_restart = test_runtime_with_config(ab_sec.clone())
+        sync_display_pools(mut pre_restart, outs)
+        pre_restart.workspaces.switch_on(ext, pool1_ws3, .None)
+        pre_restart.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        let saved = pre_restart.workspaces.state()
+
+        let a_win = test_window(401)
+        PerDisplayParitySuite.seed_focused_window(a_win, test_frame(1050))
+        let restarted = PerDisplayParitySuite.runtime_with_state(move ab_sec, move saved)
+        sync_display_pools(mut restarted, outs)
+        test_bind(mut restarted, named_a, a_win)
+        assert PerDisplayParitySuite.visible_on(restarted, outs, ext) == .Some(named_a)
+
+        assert (try move_workspace_to_display(mut restarted, .Next, outs.clone())) is .Ok(_)
+        assert PerDisplayParitySuite.visible_on(restarted, outs, ext) == .Some(pool1_ws3)
+    }
+}
+
+test "dual_selector_move: move workspace prefers own selector over unplugged or cold preferred lanes" {
+    provide { Backend.Memory } {
+        let outs = test_outputs()
+        let main_id = outs.main().id.clone()
+        let ext = outs.displays()[1].id.clone()
+
+        // 1. Unplugged monitor workspace must not hijack Main when moving workspace 1 off Main.
+        let unplugged_config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'unplugged-id'\n",
+        )
+        let w1 = test_window(501)
+        PerDisplayParitySuite.seed_focused_window(w1, test_frame(50))
+        let runtime1 = test_runtime_with_config(move unplugged_config)
+        test_bind(mut runtime1, spaceman.WorkspaceId.one(), w1)
+        assert (try move_workspace_to_display(mut runtime1, .Next, outs.clone())) is .Ok(_)
+        assert PerDisplayParitySuite.visible_on(runtime1, outs, main_id) == .Some(spaceman.WorkspaceId.two())
+
+        // 2. Cold-boot-seeded Preferred(ext) named workspace must not hijack Secondary when moving 6 off.
+        let cold_preferred_config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n",
+        )
+        let w6 = test_window(502)
+        PerDisplayParitySuite.seed_focused_window(w6, test_frame(1050))
+        let runtime2 = test_runtime_with_config(move cold_preferred_config)
+        test_bind(mut runtime2, spaceman.WorkspaceId.six(), w6)
+        assert (try move_workspace_to_display(mut runtime2, .Next, outs.clone())) is .Ok(_)
+        assert PerDisplayParitySuite.visible_on(runtime2, outs, ext) == .Some(test_ws(7))
+    }
+}
+
+test "dual_selector_move: unplugging only fronted display prunes abandoned secondary named lane" {
+    provide { Backend.Memory } {
+        let outs = test_outputs()
+        let ext = outs.displays()[1].id.clone()
+        let main_only = PerDisplayParitySuite.main_only(outs)
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+        let on_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        let off_sec_a = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+
+        let runtime = test_runtime_with_config(move on_sec_a)
+        sync_display_pools(mut runtime, outs)
+        runtime.workspaces.switch_on(ext, named_a, .None)
+        runtime.workspaces.switch_on(ext, pool1_ws3, .Some(named_a))
+        sync_display_pools(mut runtime, main_only)
+        assert runtime.workspaces.active_for(.Secondary) == .None
+
+        let saved = runtime.workspaces.state()
+        Backend.TestControl.reset_state()
+        let offline = PerDisplayParitySuite.runtime_with_state(move off_sec_a, move saved)
+        sync_display_pools(mut offline, outs)
+        assert PerDisplayParitySuite.visible_on(offline, outs, ext) == .Some(spaceman.WorkspaceId.six())
+
+        Backend.TestControl.reset_state()
+        runtime.replace_config(PerDisplayParitySuite.per_display_config(""))
+        assert !runtime.workspaces.is_enabled(named_a)
+    }
+}
+
+test "dual_selector_move: move named workspace to secondary and switch to secondary named preserve target and pool" {
+    provide { Backend.Memory } {
+        let outs = test_outputs()
+        let main_id = outs.main().id.clone()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let named_d = PerDisplayParitySuite.named_ws("D")
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+
+        // 1. Moving named A from unplugged-uuid (shown on Main) to ext (Secondary) must not
+        //    self-prune the newly staged Secondary -> A target lane.
+        let unplugged_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'unplugged-uuid'\n",
+        )
+        let win_a = test_window(601)
+        PerDisplayParitySuite.seed_focused_window(win_a, test_frame(50))
+        let runtime = test_runtime_with_config(move unplugged_config)
+        sync_display_pools(mut runtime, outs)
+        test_bind(mut runtime, named_a, win_a)
+        runtime.workspaces.switch_on(main_id, named_a, .Some(spaceman.WorkspaceId.one()))
+        assert (try move_workspace_to_display(mut runtime, .Next, outs.clone())) is .Ok(_)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(named_a)
+
+        // 2. Switching pool1_ws3 -> A (Preferred(ext)) -> D (Secondary) prunes unfronted
+        //    Preferred(ext) -> A back to pool1_ws3 so restart preserves pool1_ws3.
+        let ad_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'D'\nmonitor = 'secondary'\n",
+        )
+        Backend.TestControl.reset_state()
+        let runtime2 = test_runtime_with_config(ad_config.clone())
+        sync_display_pools(mut runtime2, outs)
+        runtime2.workspaces.switch_on(ext, pool1_ws3, .None)
+        runtime2.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        runtime2.workspaces.switch_on(ext, named_d, .Some(named_a))
+        assert runtime2.workspaces.active_for(.Preferred { value: ext.clone() }) == .Some(pool1_ws3)
+
+        let saved = runtime2.workspaces.state()
+        let restarted = PerDisplayParitySuite.runtime_with_state(move ad_config, move saved)
+        assert restarted.workspaces.active_for(.Preferred { value: ext.clone() }) == .Some(pool1_ws3)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// per_display_workspaces.rs (remaining 8 of 10 tests)
+// ---------------------------------------------------------------------------
+
+test "per_display_workspaces: route rules target focused display workspace in per display mode" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let routed_win = PerDisplayParitySuite.app_window(3, 30)
+        PerDisplayParitySuite.seed_focused_window(main_win, test_frame(50))
+        let config = PerDisplayParitySuite.per_display_config(
+            "[[rules]]\nbundle_id = \"com.example.Routed\"\naction = \"route\"\nworkspace = 3\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        assert focus_tracker_history(runtime.focus).current == .Some(PerDisplayParitySuite.sec_ws(1))
+
+        Backend.TestControl.set_frame(routed_win, test_frame(100))
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame(50), .On),
+            PerDisplayParitySuite.complete_app(routed_win, "com.example.Routed", test_frame(100), .Off),
+        ])))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+
+        assert runtime.workspaces.workspace_of(routed_win) == .Some(PerDisplayParitySuite.sec_ws(3))
+        assert park_table_contains(runtime.parked, routed_win)
+    }
+}
+
+test "per_display_workspaces: disconnecting secondary display rehomes visible and parked windows onto main" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_vis = PerDisplayParitySuite.app_window(2, 20)
+        let sec_hidden = PerDisplayParitySuite.app_window(3, 30)
+        let runtime = PerDisplayParitySuite.setup_secondary_with_hidden(main_win, sec_vis, sec_hidden)
+
+        let single = PerDisplayParitySuite.main_only(test_outputs())
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame_of(main_win), .On),
+            PerDisplayParitySuite.complete_app(sec_vis, "com.example.SecVis", test_frame_of(sec_vis), .Off),
+        ])))
+        let status = PerDisplayParitySuite.act(mut runtime, single.clone(), .Retile)
+
+        assert status.active == [test_ws(1)]
+        assert runtime.workspaces.workspace_of(main_win) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_vis) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_hidden) == .Some(test_ws(2))
+        let recovery = PerDisplayParitySuite.must_recovery(runtime, sec_hidden)
+        assert single.main().frame.contains_center(recovery)
+        assert (try runtime.workspaces.state().validate()) is .Ok(_)
+    }
+}
+
+test "per_display_workspaces: clamshell and primary display swap rehome extra pool without duplicate main pools" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let sec_vis = PerDisplayParitySuite.app_window(2, 20)
+        let sec_hidden = PerDisplayParitySuite.app_window(3, 30)
+        let runtime = PerDisplayParitySuite.setup_secondary_with_hidden(main_win, sec_vis, sec_hidden)
+
+        // Close laptop lid: "secondary-id" remains connected and becomes main.
+        let clamshell = test_outputs_from([
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: true
+            },
+        ])
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame_of(main_win), .On),
+            PerDisplayParitySuite.complete_app(sec_vis, "com.example.SecVis", test_frame_of(sec_vis), .Off),
+        ])))
+        let status = PerDisplayParitySuite.act(mut runtime, clamshell.clone(), .Retile)
+
+        assert status.active == [test_ws(1)]
+        assert !runtime.workspaces.is_enabled(PerDisplayParitySuite.sec_ws(1))
+        assert runtime.workspaces.workspace_of(main_win) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_vis) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_hidden) == .Some(test_ws(2))
+        let recovery = PerDisplayParitySuite.must_recovery(runtime, sec_hidden)
+        assert clamshell.main().frame.contains_center(recovery)
+        assert (try runtime.workspaces.state().validate()) is .Ok(_)
+    }
+}
+
+test "per_display_workspaces: launch on switch works per display and routes arriving window to secondary pool" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let launched_win = PerDisplayParitySuite.app_window(9, 90)
+        PerDisplayParitySuite.seed_focused_window(main_win, test_frame(50))
+        let config = PerDisplayParitySuite.per_display_config(
+            "[[workspaces]]\nworkspace = 2\nlaunch = \"com.example.Notes\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        let sec2 = PerDisplayParitySuite.sec_ws(2)
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        let switched = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SwitchWorkspace { workspace: test_ws(2) },
+        )
+        assert switched.active == [test_ws(1), sec2]
+        assert PerDisplayParitySuite.has_launch_call("com.example.Notes")
+
+        Backend.TestControl.set_frame(launched_win, test_frame(100))
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame(50), .On),
+            PerDisplayParitySuite.complete_app(launched_win, "com.example.Notes", test_frame(100), .Off),
+        ])))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert runtime.workspaces.workspace_of(launched_win) == .Some(sec2)
+        assert test_frame_of(launched_win).x >= 1000
+    }
+}
+
+test "per_display_workspaces: relaunched routed app keeps remembered display pool and split weights" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let coder_v1 = PerDisplayParitySuite.app_window(20, 200)
+        let logs = PerDisplayParitySuite.app_window(30, 300)
+        let sec2 = PerDisplayParitySuite.sec_ws(2)
+        let config = PerDisplayParitySuite.per_display_config(
+            "[[rules]]\nbundle_id = \"com.example.Coder\"\naction = \"route\"\nworkspace = 2\n[[rules]]\nbundle_id = \"com.example.Logs\"\naction = \"route\"\nworkspace = 2\n",
+        )
+        PerDisplayParitySuite.seed_focused_window(main_win, test_frame(50))
+        let runtime = test_runtime_with_config(move config)
+        runtime.restore_window_memory(spaceman.WindowMemory.default())
+        let past = spaceman.instant_sub(
+            Backend.now(),
+            spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+        )
+        runtime.memory.started_at = .Some(past)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        // Focus Secondary and switch Secondary to sec_ws(2), then open Coder and Logs at 70/30.
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        let _ = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SwitchWorkspace { workspace: test_ws(2) },
+        )
+        fake_update_state { mut s =>
+            s.frames.insert(coder_v1, test_frame(1050))
+            s.frames.insert(logs, test_frame(1550))
+            s.focused = .Some(coder_v1)
+            s.frontmost = .Some(coder_v1.app)
+        }
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.coder_logs_observation(
+            main_win,
+            test_frame_of(main_win),
+            coder_v1,
+            test_frame(1050),
+            logs,
+            test_frame(1550),
+        )))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+        let _ = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .ResizeTo { axis: .Horizontal, points: 700 },
+        )
+        assert test_frame_of(coder_v1).width == 700
+        assert test_frame_of(logs).width == 300
+
+        // Settle window memory on sec_ws(2).
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.coder_logs_observation(
+            main_win,
+            test_frame_of(main_win),
+            coder_v1,
+            test_frame_of(coder_v1),
+            logs,
+            test_frame_of(logs),
+        )))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS + 1))
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.coder_logs_observation(
+            main_win,
+            test_frame_of(main_win),
+            coder_v1,
+            test_frame_of(coder_v1),
+            logs,
+            test_frame_of(logs),
+        )))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert runtime.memory.memory.get("com.example.Coder").is_some()
+
+        // Hide sec_ws(2) by switching Secondary back to sec_ws(1), then focus Main (ws(1)).
+        let _ = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SwitchWorkspace { workspace: test_ws(1) },
+        )
+        Backend.TestControl.set_focused(.Some(main_win))
+        Backend.TestControl.set_frontmost(.Some(main_win.app))
+        let _ = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SelectWorkspace { workspace: test_ws(1) },
+        )
+
+        // Coder quits while hidden on sec_ws(2) and relaunches within RELAUNCH_WINDOW on Main.
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(main_win.app)
+        let _ = running.insert(logs.app)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(coder_v1)
+            s.running_apps = .Some(running.clone())
+        }
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame_of(main_win), .On),
+        ])))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+
+        let coder_v2 = test_window_for(test_app_launch(21, 2), 201)
+        let _ = running.insert(coder_v2.app)
+        fake_update_state { mut s =>
+            s.running_apps = .Some(running.clone())
+            s.frames.insert(coder_v2, test_frame(100))
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame_of(main_win), .On),
+            PerDisplayParitySuite.complete_app(coder_v2, "com.example.Coder", test_frame(100), .Off),
+        ])))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+
+        assert runtime.workspaces.workspace_of(coder_v2) == .Some(sec2)
+        assert runtime.workspaces.workspace_of(coder_v2) == runtime.workspaces.workspace_of(logs)
+        let _ = PerDisplayParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SelectWorkspace { workspace: sec2 },
+        )
+        assert test_frame_of(coder_v2).x == 1000
+        assert test_frame_of(coder_v2).width == 700
+        assert test_frame_of(logs).width == 300
+    }
+}
+
+test "per_display_workspaces: numbered workspace route ignores leftover monitor while named workspace keeps it" {
+    provide { Backend.Memory } {
+        let named_m = PerDisplayParitySuite.named_ws("M")
+        let main_win = test_window(10)
+        let num_win = PerDisplayParitySuite.app_window(40, 400)
+        let named_win = PerDisplayParitySuite.app_window(50, 500)
+        let config = PerDisplayParitySuite.per_display_config(
+            "[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\n[[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\n[[rules]]\nbundle_id = \"com.example.Num\"\naction = \"route\"\nworkspace = 3\n[[rules]]\nbundle_id = \"com.example.Named\"\naction = \"route\"\nworkspace = \"M\"\n",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(num_win, test_frame(100))
+            s.frames.insert(named_win, test_frame(150))
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), main_win)
+        assert runtime.workspaces.assignment(named_m) == .Secondary
+
+        Backend.TestControl.set_observation(.Some(PerDisplayParitySuite.observation_from([
+            PerDisplayParitySuite.complete_app(main_win, "com.example.Main", test_frame(50), .On),
+            PerDisplayParitySuite.complete_app(num_win, "com.example.Num", test_frame(100), .Off),
+            PerDisplayParitySuite.complete_app(named_win, "com.example.Named", test_frame(150), .Off),
+        ])))
+        let _ = PerDisplayParitySuite.act(mut runtime, test_outputs(), .Retile)
+
+        assert runtime.workspaces.workspace_of(num_win) == .Some(test_ws(3))
+        assert runtime.workspaces.workspace_of(named_win) == .Some(named_m)
+        let named_recovery = PerDisplayParitySuite.must_recovery(runtime, named_win)
+        assert named_recovery.x >= 1000
+    }
+}
+
+test "per_display_workspaces: per display named workspaces boot switch restart and unplug cleanly" {
+    provide { Backend.Memory } {
+        let outs = test_outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = PerDisplayParitySuite.named_ws("A")
+        let main_only = PerDisplayParitySuite.main_only(outs)
+        let pool1_ws1 = PerDisplayParitySuite.pool_ws(1, 1)
+        let pool1_ws2 = PerDisplayParitySuite.pool_ws(1, 2)
+        let pool1_ws3 = PerDisplayParitySuite.pool_ws(1, 3)
+
+        // 1. monitor = '<ext>' cold boots onto pool workspace 1 (not A); restart preserves pool ws 3.
+        let uuid_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n",
+        )
+        let runtime = test_runtime_with_config(uuid_config.clone())
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(pool1_ws1)
+
+        runtime.workspaces.switch_on(ext, pool1_ws3, .Some(pool1_ws1))
+        let saved_ws3 = runtime.workspaces.state()
+        Backend.TestControl.reset_state()
+        let restarted = PerDisplayParitySuite.runtime_with_state(uuid_config.clone(), move saved_ws3)
+        sync_display_pools(mut restarted, outs)
+        assert PerDisplayParitySuite.visible_on(restarted, outs, ext) == .Some(pool1_ws3)
+
+        // Switching to A and restarting preserves A on ext.
+        restarted.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        let saved_a = restarted.workspaces.state()
+        Backend.TestControl.reset_state()
+        let restarted_a = PerDisplayParitySuite.runtime_with_state(move uuid_config, move saved_a)
+        sync_display_pools(mut restarted_a, outs)
+        assert PerDisplayParitySuite.visible_on(restarted_a, outs, ext) == .Some(named_a)
+
+        // Unplug + reconnect while showing A preserves A; while showing pool ws 3 restores pool ws 1.
+        sync_display_pools(mut restarted_a, main_only)
+        sync_display_pools(mut restarted_a, outs)
+        assert PerDisplayParitySuite.visible_on(restarted_a, outs, ext) == .Some(named_a)
+
+        Backend.TestControl.reset_state()
+        sync_display_pools(mut runtime, main_only)
+        sync_display_pools(mut runtime, outs)
+        assert PerDisplayParitySuite.visible_on(runtime, outs, ext) == .Some(pool1_ws1)
+
+        // 2. monitor = 'secondary': switching to A after initial sync works; unplug while showing A
+        //    restores A; unplug after switching away to pool ws 2 restores pool ws 1.
+        let sec_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n",
+        )
+        Backend.TestControl.reset_state()
+        let runtime_sec = test_runtime_with_config(move sec_config)
+        sync_display_pools(mut runtime_sec, outs)
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(pool1_ws1)
+        runtime_sec.workspaces.switch_on(ext, named_a, .Some(pool1_ws1))
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(named_a)
+
+        sync_display_pools(mut runtime_sec, main_only)
+        sync_display_pools(mut runtime_sec, outs)
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(named_a)
+
+        runtime_sec.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(pool1_ws2)
+        sync_display_pools(mut runtime_sec, main_only)
+        sync_display_pools(mut runtime_sec, outs)
+        assert PerDisplayParitySuite.visible_on(runtime_sec, outs, ext) == .Some(pool1_ws1)
+    }
+}
+
+test "per_display_workspaces: menu number shortcuts bind only to focused display" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime_with_config(PerDisplayParitySuite.per_display_config(""))
+        let initial_menu = runtime_status(runtime, 0, test_outputs()).menu
+        assert initial_menu[0].bind_number_shortcuts && !initial_menu[1].bind_number_shortcuts
+        record_focused_workspace(mut runtime, PerDisplayParitySuite.sec_ws(1))
+        let updated_menu = runtime_status(runtime, 0, test_outputs()).menu
+        assert !updated_menu[0].bind_number_shortcuts && updated_menu[1].bind_number_shortcuts
+    }
+}
+
+// ---------------------------------------------------------------------------
+// per_display_workspaces/rehome.rs (2 of 2 tests)
+// ---------------------------------------------------------------------------
+
+test "per_display_rehome: rehome pool preserves monocle on empty main target and keeps occupied split" {
+    provide { Backend.Memory } {
+        let main_w1 = test_window(10)
+        let sec_w1 = PerDisplayParitySuite.app_window(2, 20)
+        let sec_w2a = PerDisplayParitySuite.app_window(3, 30)
+        let sec_w2b = PerDisplayParitySuite.app_window(4, 40)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_w1)
+            s.frontmost = .Some(main_w1.app)
+            s.frames.insert(main_w1, test_frame(50))
+            s.frames.insert(sec_w1, test_frame(1050))
+            s.frames.insert(sec_w2a, test_frame(1100))
+            s.frames.insert(sec_w2b, test_frame(1150))
+        }
+
+        let sec1 = PerDisplayParitySuite.sec_ws(1)
+        let sec2 = PerDisplayParitySuite.sec_ws(2)
+        let runtime = test_runtime_with_config(PerDisplayParitySuite.per_display_config(""))
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, test_ws(1), main_w1)
+        test_bind(mut runtime, sec1, sec_w1)
+        test_bind(mut runtime, sec2, sec_w2a)
+        test_bind(mut runtime, sec2, sec_w2b)
+        runtime.workspaces.remember_focus(test_ws(1), main_w1)
+        runtime.workspaces.remember_focus(sec1, sec_w1)
+        runtime.workspaces.remember_focus(sec2, sec_w2b)
+        runtime.workspaces.set_deck(sec1, .Monocle)
+        runtime.workspaces.set_deck(sec2, .Monocle)
+
+        let main_only = PerDisplayParitySuite.main_only(test_outputs())
+        sync_display_pools(mut runtime, main_only)
+
+        assert runtime.workspaces.workspace_of(sec_w2b) == .Some(test_ws(2))
+        assert runtime.workspaces.deck(test_ws(2)).is_monocle()
+        assert runtime.workspaces.preferred_focus(test_ws(2)) == .Some(sec_w2b)
+        assert runtime.workspaces.workspace_of(main_w1) == .Some(test_ws(1))
+        assert runtime.workspaces.workspace_of(sec_w1) == .Some(test_ws(1))
+        assert !runtime.workspaces.deck(test_ws(1)).is_monocle()
+        assert runtime.workspaces.preferred_focus(test_ws(1)) == .Some(main_w1)
+    }
+}
+
+test "per_display_rehome: set per display false and restore pools preserve monocle and active tile intent" {
+    provide { Backend.Memory } {
+        let sec_a = test_window(71)
+        let sec_b = test_window(72)
+        let sec3 = PerDisplayParitySuite.sec_ws(3)
+        let runtime = test_runtime_with_config(PerDisplayParitySuite.per_display_config(""))
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, sec3, sec_a)
+        test_bind(mut runtime, sec3, sec_b)
+        runtime.workspaces.remember_focus(sec3, sec_b)
+        runtime.workspaces.set_deck(sec3, .Monocle)
+
+        let saved = runtime.workspaces.state()
+
+        runtime.workspaces.set_pool_mode_with(.Shared, spaceman.Workspaces.default_assignment)
+        assert runtime.workspaces.deck(test_ws(3)).is_monocle()
+        assert runtime.workspaces.preferred_focus(test_ws(3)) == .Some(sec_b)
+
+        let restored = spaceman.Workspaces.default()
+        restored.restore(move saved)
+        assert restored.deck(test_ws(3)).is_monocle()
+        assert restored.preferred_focus(test_ws(3)) == .Some(sec_b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// empty_workspace_move.rs (3 ported; 3 in displays_tests.blood)
+// ---------------------------------------------------------------------------
+
+test "empty_workspace_move: a focused window on a visible workspace still wins" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let other = test_window(60)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.frames.insert(other, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), main_win)
+        test_bind(mut runtime, test_ws(6), other)
+
+        assert (try switch_workspace(mut runtime, test_ws(6), test_three_outputs(), .Direct)) is .Ok(_)
+        // Simulate focus settling on ws(6) before the user clicks main on ws(1).
+        Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+        Backend.TestControl.set_focused(.Some(main_win))
+        assert (try move_workspace_to_display(mut runtime, .Next, test_three_outputs())) is .Ok(_)
+
+        let persisted = Backend.TestControl.persisted_workspace_monitors()
+        assert !persisted.is_empty()
+        assert persisted[0].0 == test_ws(1)
+    }
+}
+
+test "empty_workspace_move: per display move workspace on empty workspace is a no op" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\nmouse_follows_focus = 'window'\n",
+        )
+        let main_win = test_window(10)
+        let sec_ws2 = PerDisplayParitySuite.pool_ws(1, 2)
+        Backend.TestControl.set_frame(main_win, test_frame(50))
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), main_win)
+
+        assert (try switch_workspace(mut runtime, sec_ws2, test_outputs(), .Direct)) is .Ok(_)
+        fake_update_state { mut s =>
+            s.calls.clear()
+        }
+
+        let .Ok(status) = (try move_workspace_to_display(mut runtime, .Next, test_outputs())) else {
+            assert false
+            return
+        }
+        assert status.active == [spaceman.WorkspaceId.one(), sec_ws2]
+        assert status.hud.is_none()
+        assert !PerDisplayParitySuite.has_warp_call()
+    }
+}
+
+test "empty_workspace_move: per display move workspace rolls back on mid loop failure" {
+    provide { Backend.Memory } {
+        let config = PerDisplayParitySuite.per_display_config("")
+        let w1 = test_window(10)
+        let w2 = test_window(11)
+        let sec_ws4 = PerDisplayParitySuite.pool_ws(1, 4)
+        let main_ws2 = spaceman.WorkspaceId.two()
+        let sec_ws2 = PerDisplayParitySuite.pool_ws(1, 2)
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.frontmost = .Some(w1.app)
+            s.frames.insert(w1, test_frame(50))
+            s.frames.insert(w2, test_frame(300))
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(test_outputs())
+        runtime.workspaces.show_on("main-id", main_ws2)
+        runtime.workspaces.show_on("secondary-id", sec_ws4)
+        runtime.workspaces.own_floating(w1, main_ws2)
+        runtime.workspaces.own_floating(w2, main_ws2)
+        fake_update_state { mut s =>
+            s.persist_workspace_state_count = 0
+            // Call 1: passive switch of Secondary to sec_ws2; Call 2: moving w1; Call 3: moving w2.
+            s.fail_persist_workspace_state_on_call = .Some(3)
+        }
+
+        let result = try move_workspace_to_display(mut runtime, .Next, test_outputs())
+        assert result is .Err(_)
+        assert runtime.workspaces.workspace_of_any(w1) == .Some(main_ws2)
+        assert runtime.workspaces.workspace_of_any(w2) == .Some(main_ws2)
+        assert runtime.workspaces.windows(sec_ws2).is_empty()
+        let visible: Vec<spaceman.WorkspaceId> = []
+        for resolved in visible_workspaces(runtime, test_outputs()) {
+            visible.push(resolved.workspace)
+        }
+        assert visible == [main_ws2, sec_ws4]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reported/config_same_display_alias.rs (remaining 2 of 4 tests)
+// ---------------------------------------------------------------------------
+
+test "config_same_display_alias: move after alias edit reveals the workspace shown before" {
+    provide { Backend.Memory } {
+        let displays = PerDisplayParitySuite.portrait_displays()
+        let targets: Vec<spaceman.DisplayTarget> = [
+            .Next,
+            .Selector { selector: spaceman.DisplaySelector.parse("third-id") },
+            .Selector { selector: spaceman.DisplaySelector.parse("Projector") },
+        ]
+        for target in targets {
+            let runtime = PerDisplayParitySuite.configured_rig(
+                PerDisplayParitySuite.alias_config("secondary", "dwindle", 0),
+                displays,
+                [(2u8, 20u32, 0u64), (4u8, 40u32, 1u64), (5u8, 50u32, 1u64), (6u8, 60u32, 1u64), (7u8, 70u32, 2u64)],
+            )
+            for n in [6u8, 4u8, 5u8] {
+                let _ = PerDisplayParitySuite.execute_debug_active(
+                    mut runtime,
+                    .SwitchWorkspace { workspace: test_ws(n) },
+                    displays,
+                )
+            }
+            runtime.replace_config(PerDisplayParitySuite.alias_config("secondary-id", "dwindle", 0))
+            let _ = PerDisplayParitySuite.execute_debug_active(mut runtime, .Retile, displays)
+            assert is_workspace_visible(runtime, test_ws(5), displays)
+            Backend.TestControl.set_focused(.Some(test_window(50)))
+
+            let _ = PerDisplayParitySuite.execute_debug_active(
+                mut runtime,
+                .MoveWorkspaceToDisplay { target: target.clone() },
+                displays,
+            )
+            assert is_workspace_visible(runtime, test_ws(5), displays)
+            assert is_workspace_visible(runtime, test_ws(4), displays)
+            assert !is_workspace_visible(runtime, test_ws(6), displays)
+            assert !park_table_contains(runtime.parked, test_window(40))
+            assert park_table_contains(runtime.parked, test_window(60))
+        }
+    }
+}
+
+test "config_same_display_alias: shown workspace selector edit ignores another displays newer record" {
+    provide { Backend.Memory } {
+        let displays = PerDisplayParitySuite.portrait_displays()
+        let all = displays.displays()
+        let unplugged = test_outputs_from([all[0].clone(), all[2].clone()])
+        let runtime = PerDisplayParitySuite.configured_rig(
+            PerDisplayParitySuite.alias_config("secondary", "dwindle", 0),
+            displays,
+            [],
+        )
+        for n in [9u8, 6u8] {
+            let _ = PerDisplayParitySuite.execute_debug_active(
+                mut runtime,
+                .SwitchWorkspace { workspace: test_ws(n) },
+                displays,
+            )
+        }
+        let debug_unplugged = PerDisplayParitySuite.execute_debug_active(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(4) },
+            unplugged,
+        )
+        assert debug_unplugged == [test_ws(6), test_ws(4)]
+
+        let debug_reconnected = PerDisplayParitySuite.execute_debug_active(mut runtime, .Retile, displays)
+        assert debug_reconnected == [test_ws(1), test_ws(6), test_ws(9)]
+
+        let config = PerDisplayParitySuite.alias_config("secondary", "dwindle", 0)
+        config.set_workspace_monitor(test_ws(6), .Secondary)
+        runtime.replace_config(move config)
+        let debug_after = PerDisplayParitySuite.execute_debug_active(mut runtime, .Retile, displays)
+        assert debug_after == [test_ws(1), test_ws(6), test_ws(9)]
+    }
+}

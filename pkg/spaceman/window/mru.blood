@@ -1,0 +1,156 @@
+/// Cross-workspace most-recently-used window history for the Desk Switcher.
+///
+/// Pure and title-free. A tile is known by its logical slot (`(WorkspaceId, SlotId)`), so a
+/// native-tab replacement that rebinds the slot keeps its place; a float is known by its
+/// window. Each entry also carries the physical window it last stood for, only as a hint to
+/// follow it when it leaves its slot or float (a move to another workspace, Toggle Float).
+/// The runtime decides which focus reports count; this module only orders what it is told.
+namespace spaceman
+
+/// The most windows the history remembers; older ones fall off the back.
+pub const MRU_CAPACITY: u64 = 64
+
+/// A window as the Desk Switcher knows it: its logical identity, never a native handle.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowIdentity {
+    /// A tile: its slot on its workspace.
+    Tile {
+        workspace: WorkspaceId
+        slot: SlotId
+    }
+    /// A float (a summoned Scratchpad window included): its window.
+    Float { window: PhysicalWindowId }
+}
+
+/// The target `switch-target` takes to focus this window on its workspace.
+pub fn WindowIdentity.target(identity: WindowIdentity) -> SwitchWindowTarget {
+    match identity {
+        .Tile { slot, .. } => .Slot(slot)
+        .Float(window) => .Window(window.window_id)
+    }
+}
+
+/// The window a switch focuses on the workspace it shows.
+@derive(Copy, Eq, Ord, Hash)
+pub enum SwitchWindowTarget {
+    /// The tile in this slot.
+    Slot { slot: SlotId }
+    /// The window-server window with this number, tile or float.
+    Window { window_id: u32 }
+}
+
+pub fn SwitchWindowTarget.to_str(target: SwitchWindowTarget) -> str {
+    match target {
+        .Slot(slot) => "slot ${slot.raw}"
+        .Window(window_id) => "window $window_id"
+    }
+}
+
+impl std.Show for SwitchWindowTarget {
+    fn show(target: SwitchWindowTarget, mut out: str) {
+        out.push(target.to_str())
+    }
+}
+
+/// One remembered window in the MRU history.
+@derive(Copy, Eq, Show)
+pub struct WindowMru.Entry {
+    pub identity: WindowIdentity
+    /// The workspace that owns it (a float's home; a tile's is its identity's).
+    pub workspace: WorkspaceId
+    /// The physical window it last stood for.
+    pub window: PhysicalWindowId
+}
+
+/// Managed windows, most recently focused first, across every workspace.
+@derive(Eq, Show)
+pub struct WindowMru {
+    priv entries: Vec<WindowMru.Entry>
+}
+
+pub fn WindowMru.default() -> WindowMru {
+    WindowMru { entries: [] }
+}
+
+impl std.Default for WindowMru {
+    fn default() -> WindowMru { WindowMru.default() }
+}
+
+/// Two entries for one window: the same logical identity, or the same physical window.
+priv fn WindowMru.same_window(a: WindowMru.Entry, b: WindowMru.Entry) -> bool {
+    a.identity == b.identity || a.window == b.window
+}
+
+/// `entry` took focus: it moves to the front. Returns whether the order changed.
+pub fn WindowMru.touch(mut mru: WindowMru, entry: WindowMru.Entry) -> bool {
+    if !mru.entries.is_empty() && mru.entries[0] == entry {
+        return false
+    }
+    mru.entries.retain { known => !WindowMru.same_window(known, entry) }
+    if mru.entries.len() >= MRU_CAPACITY {
+        mru.entries.truncate(MRU_CAPACITY - 1)
+    }
+    try {
+        mru.entries.insert_copy(0, entry)?
+    } catch {
+        std.NotFound { .. } => mru.entries.push(entry)
+    }
+    true
+}
+
+/// The most recently focused window.
+pub fn WindowMru.front(mru: WindowMru) -> Option<WindowMru.Entry> {
+    if mru.entries.is_empty() { .None } else { .Some(mru.entries[0]) }
+}
+
+/// Every remembered window, most recent first.
+pub fn WindowMru.entries(mru: WindowMru) -> [WindowMru.Entry] {
+    mru.entries.view_of()
+}
+
+/// Where `identity` stands, 0 being the most recent.
+pub fn WindowMru.rank(mru: WindowMru, identity: WindowIdentity) -> Option<u64> {
+    mru.entries.find_index { entry => entry.identity == identity }
+}
+
+/// Where a quick switch goes: the most recent window other than `current`.
+pub fn WindowMru.previous_target(
+    mru: WindowMru,
+    current: Option<WindowIdentity>,
+) -> Option<WindowMru.Entry> {
+    mru.entries.find { entry => current != .Some(entry.identity) }
+}
+
+/// The windows `workspace` owns, most recent first.
+pub fn WindowMru.in_workspace(mru: WindowMru, workspace: WorkspaceId) -> Vec<WindowMru.Entry> {
+    [entry for entry in mru.entries if entry.workspace == workspace]
+}
+
+/// Re-reads every entry through `resolve`, which says what it stands for now: itself, the
+/// slot or float its window moved to, or `.None` once the window is gone (closed, retired,
+/// hidden in the Scratchpad). Order is kept, and an entry that now names a window a more
+/// recent one already names is dropped. Returns whether anything changed.
+pub fn WindowMru.retain_resolved(
+    mut mru: WindowMru,
+    resolve: WindowMru.Entry -> Option<WindowMru.Entry>,
+) -> bool {
+    let resolved = Vec.with_capacity<WindowMru.Entry>(mru.entries.len())
+    for entry in mru.entries {
+        let .Some(next) = resolve(entry) else { continue }
+        let duplicate = resolved.any { known => WindowMru.same_window(known, next) }
+        if !duplicate {
+            resolved.push(next)
+        }
+    }
+    let changed = resolved != mru.entries
+    mru.entries = move resolved
+    changed
+}
+
+pub fn WindowMru.len(mru: WindowMru) -> u64 {
+    mru.entries.len()
+}
+
+pub fn WindowMru.is_empty(mru: WindowMru) -> bool {
+    mru.entries.is_empty()
+}

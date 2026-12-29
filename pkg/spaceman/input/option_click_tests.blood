@@ -1,0 +1,445 @@
+namespace spaceman
+
+priv const SAMPLE_OPTION_SELF_PID: i32 = 999
+priv const SAMPLE_OPTION_FRONT_PID: i32 = 100
+priv const SAMPLE_OPTION_OTHER_PID: i32 = 200
+
+priv fn sample_option_menu_bars() -> Vec<Rect> {
+    let bars: Vec<Rect> = [Rect.new(0, 0, 1728, 37), Rect.new(1728, 0, 2560, 25)]
+    bars
+}
+
+priv fn sample_option_app_window(pid: i32, layer: i64, frame: Rect) -> HitWindow {
+    HitWindow {
+        owner_pid: pid
+        layer
+        alpha: 1.0
+        frame
+        ignores_mouse_events: false
+        owner_name: .Some("App")
+        bundle_id: .Some("com.example.App")
+    }
+}
+
+priv fn sample_option_window(
+    owner_pid: i32,
+    layer: i64,
+    alpha: f64,
+    frame: Rect,
+    ignores_mouse_events: bool,
+    move owner_name: Option<str>,
+    move bundle_id: Option<str>,
+) -> HitWindow {
+    HitWindow {
+        owner_pid
+        layer
+        alpha
+        frame
+        ignores_mouse_events
+        owner_name: move owner_name
+        bundle_id: move bundle_id
+    }
+}
+
+test "strips option on cross app normal and floating windows" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(100, 100, 800, 600)),
+        sample_option_app_window(SAMPLE_OPTION_FRONT_PID, 0, Rect.new(0, 37, 1728, 1080)),
+    ]
+    let normal = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert normal.should_strip_option()
+
+    let floating: Vec<HitWindow> = [
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 3, Rect.new(100, 100, 400, 300)),
+    ]
+    let palette = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (200, 200)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: floating.clone()
+    }
+    assert palette.should_strip_option()
+}
+
+test "preserves option on same app clicks" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_app_window(SAMPLE_OPTION_FRONT_PID, 0, Rect.new(100, 100, 800, 600)),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 37, 1728, 1080)),
+    ]
+    let context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !context.should_strip_option()
+}
+
+test "preserves option in menu bar strips and status or popup layers" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 0, 2560, 1440)),
+    ]
+    let primary_bar = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (1400, 18)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !primary_bar.should_strip_option()
+
+    let secondary_bar = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (2000, 12)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !secondary_bar.should_strip_option()
+
+    for layer in [MAIN_MENU_LAYER, 25, POP_UP_MENU_LAYER] {
+        let stacked: Vec<HitWindow> = [
+            sample_option_window(
+                55,
+                layer,
+                1.0,
+                Rect.new(0, 0, 1728, 30),
+                false,
+                .Some("ThirdPartyStatus"),
+                .Some("com.example.Status"),
+            ),
+            sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 0, 1728, 1080)),
+        ]
+        let empty_bars: Vec<Rect> = []
+        let context = OptionClickContext {
+            enabled: true
+            option_held: true
+            point: (500, 15)
+            frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+            self_pid: SAMPLE_OPTION_SELF_PID
+            menu_bar_strips: move empty_bars
+            windows: stacked.clone()
+        }
+        assert !context.should_strip_option()
+    }
+
+    let own_menu: Vec<HitWindow> = [
+        sample_option_window(
+            SAMPLE_OPTION_SELF_PID,
+            POP_UP_MENU_LAYER,
+            1.0,
+            Rect.new(1200, 37, 260, 320),
+            false,
+            .Some("Spaceman"),
+            .Some("anomaly.spaceman"),
+        ),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 37, 1728, 1080)),
+    ]
+    let own_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (1300, 100)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: own_menu.clone()
+    }
+    assert !own_context.should_strip_option()
+}
+
+test "preserves option on dock control center and system chrome" {
+    let bars = sample_option_menu_bars()
+    let dock: Vec<HitWindow> = [
+        sample_option_window(
+            42,
+            DOCK_LAYER,
+            1.0,
+            Rect.new(400, 1010, 900, 70),
+            false,
+            .Some("Dock"),
+            .Some("com.apple.dock"),
+        ),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 37, 1728, 1080)),
+    ]
+    let dock_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (600, 1040)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: dock.clone()
+    }
+    assert !dock_context.should_strip_option()
+
+    let chrome_cases: Vec<(Option<str>, Option<str>)> = [
+        (.Some("Control Center"), .Some("com.apple.controlcenter")),
+        (.Some("Centre de controle"), .Some("com.apple.controlcenter")),
+        (.Some("SystemUIServer"), .None),
+        (.Some("Notification Center"), .None),
+        (.None, .Some("com.apple.notificationcenterui")),
+        (.Some("Spotlight"), .Some("com.apple.Spotlight")),
+    ]
+    for chrome_case in move chrome_cases {
+        let (owner_name, bundle_id) = move chrome_case
+        let chrome: Vec<HitWindow> = [
+            sample_option_window(
+                77,
+                3,
+                1.0,
+                Rect.new(1200, 45, 360, 420),
+                false,
+                move owner_name,
+                move bundle_id,
+            ),
+            sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 37, 1728, 1080)),
+        ]
+        let context = OptionClickContext {
+            enabled: true
+            option_held: true
+            point: (1300, 150)
+            frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+            self_pid: SAMPLE_OPTION_SELF_PID
+            menu_bar_strips: bars.clone()
+            windows: chrome.clone()
+        }
+        assert !context.should_strip_option()
+    }
+}
+
+test "preserves option on desktop wallpaper and empty desktop" {
+    let bars = sample_option_menu_bars()
+    let wallpaper: Vec<HitWindow> = [
+        sample_option_window(
+            50,
+            -2_147_483_623,
+            1.0,
+            Rect.new(0, 0, 1728, 1117),
+            false,
+            .Some("Wallpaper"),
+            .Some("com.apple.wallpaper.agent"),
+        ),
+    ]
+    let wallpaper_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (500, 500)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: wallpaper.clone()
+    }
+    assert !wallpaper_context.should_strip_option()
+
+    let empty: Vec<HitWindow> = []
+    let desktop_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (500, 500)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: move empty
+    }
+    assert !desktop_context.should_strip_option()
+}
+
+test "skips transparent windows and spaceman overlays" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_window(
+            333,
+            25,
+            0.0,
+            Rect.new(0, 0, 1728, 1117),
+            false,
+            .Some("GhostOverlay"),
+            .None,
+        ),
+        sample_option_window(
+            334,
+            25,
+            std.f64.NAN,
+            Rect.new(0, 0, 1728, 1117),
+            false,
+            .Some("NanOverlay"),
+            .None,
+        ),
+        sample_option_window(
+            SAMPLE_OPTION_SELF_PID,
+            25,
+            1.0,
+            Rect.new(0, 0, 1728, 1117),
+            true,
+            .Some("Spaceman"),
+            .Some("anomaly.spaceman"),
+        ),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(100, 100, 800, 600)),
+    ]
+    let overlay_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert overlay_context.should_strip_option()
+
+    let auto_hidden_bar: Vec<HitWindow> = [
+        sample_option_window(
+            SAMPLE_OPTION_SELF_PID,
+            25,
+            1.0,
+            Rect.new(1200, 0, 48, 24),
+            false,
+            .Some("Spaceman"),
+            .Some("anomaly.spaceman"),
+        ),
+        sample_option_window(
+            88,
+            MAIN_MENU_LAYER,
+            1.0,
+            Rect.new(0, 0, 1728, 24),
+            false,
+            .Some("Window Server"),
+            .None,
+        ),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(0, 0, 1728, 1080)),
+    ]
+    let empty_bars: Vec<Rect> = []
+    let menu_bar_context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (1220, 12)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: move empty_bars
+        windows: auto_hidden_bar.clone()
+    }
+    assert !menu_bar_context.should_strip_option()
+}
+
+test "preserves option on interactive window overlay card over unfocused app" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_window(
+            SAMPLE_OPTION_SELF_PID,
+            25,
+            1.0,
+            Rect.new(0, 0, 1728, 1117),
+            false,
+            .Some("Spaceman"),
+            .Some("anomaly.spaceman"),
+        ),
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(100, 100, 800, 600)),
+    ]
+    let context = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !context.should_strip_option()
+}
+
+test "handles spaceman settings window like normal app window" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_window(
+            SAMPLE_OPTION_SELF_PID,
+            0,
+            1.0,
+            Rect.new(200, 200, 900, 650),
+            false,
+            .Some("Spaceman"),
+            .Some("anomaly.spaceman"),
+        ),
+        sample_option_app_window(SAMPLE_OPTION_FRONT_PID, 0, Rect.new(0, 37, 1728, 1080)),
+    ]
+    let other_frontmost = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (400, 400)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert other_frontmost.should_strip_option()
+
+    let self_frontmost = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (400, 400)
+        frontmost_pid: .Some(SAMPLE_OPTION_SELF_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !self_frontmost.should_strip_option()
+}
+
+test "skips when disabled option not held or no frontmost app" {
+    let bars = sample_option_menu_bars()
+    let windows: Vec<HitWindow> = [
+        sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(100, 100, 800, 600)),
+    ]
+    let disabled = OptionClickContext {
+        enabled: false
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !disabled.should_strip_option()
+
+    let no_option = OptionClickContext {
+        enabled: true
+        option_held: false
+        point: (300, 300)
+        frontmost_pid: .Some(SAMPLE_OPTION_FRONT_PID)
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !no_option.should_strip_option()
+
+    let no_frontmost = OptionClickContext {
+        enabled: true
+        option_held: true
+        point: (300, 300)
+        frontmost_pid: .None
+        self_pid: SAMPLE_OPTION_SELF_PID
+        menu_bar_strips: bars.clone()
+        windows: windows.clone()
+    }
+    assert !no_frontmost.should_strip_option()
+}

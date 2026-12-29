@@ -1,0 +1,222 @@
+/// Toggle Float: residency transitions between a workspace's tiles and its floats.
+///
+/// Floating a tile takes its slot and floats it in place; tiling a float adopts it into its
+/// workspace's tiles directly (`Workspaces.adopt_tile`). Neither drops the window and runs a
+/// nested observation cycle hoping reconciliation adopts it again, so a window's route or recall
+/// can never pull it to another workspace on the way.
+namespace spaceman.runtime
+
+priv const FLOAT_STAYS_FLOATING: str = "Focused window stays floating: a window rule or its application keeps it out of the tiling"
+
+/// Float the focused window above its workspace's tiles, or tile it again.
+///
+/// Floating is workspace ownership, not a rule: a first float lifts the window to a centered card
+/// over its display (`Rect.centered_float`), a later one restores where it last floated
+/// (`Rect.clamped_to`), and either way it follows its workspace across switches, parks and restores
+/// with it, and reconciliation leaves it alone until the user toggles it back.
+priv fn toggle_float(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let .Some(window) = current_focus(mut runtime) else {
+        fail .Message("Focused window is unavailable")
+    }
+    toggle_float_window(mut runtime, window, move outputs)?
+}
+
+/// `toggle_float` for `window`, focused or not (the Window overlay Lab's card).
+priv fn toggle_float_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    if is_own_process(window.app.pid) {
+        // Spaceman's own Settings or setup window is never managed: nothing to float.
+        return runtime_status(runtime, 0, outputs)
+    }
+    if runtime.workspaces.workspace_of_any(window).is_none() {
+        // A window observed for the first time may not be bound yet.
+        let _ = cycle_workspace(mut runtime, outputs.clone())?
+    }
+    let .Some(home) = runtime.workspaces.workspace_of_any(window) else {
+        fail .Message("Focused window is not managed by Spaceman")
+    }
+    let was_pinned = runtime.workspaces.is_pinned(window)
+    // A pin shows on whichever workspace its display shows, which need not be its home, so toggling
+    // float tiles it onto that visible workspace instead of rejecting it as inactive.
+    let workspace = if was_pinned {
+        let visible = visible_workspaces(runtime, outputs)
+        let .Some(shown) = shown_workspace_for(mut runtime, window, visible.view_of(), outputs) else {
+            fail .Message("Focused window is not on an active workspace")
+        }
+        shown.workspace
+    } else {
+        home
+    }
+    if !is_workspace_visible(runtime, workspace, outputs) {
+        fail .Message("Focused window is not on an active workspace")
+    }
+    let _ = ensure_managed_workspace(runtime, workspace)?
+    if runtime.workspaces.workspace_of(window).is_some() {
+        float_window(mut runtime, window, workspace, move outputs)?
+    } else {
+        let focused = was_pinned && current_focus(mut runtime) == .Some(window)
+        let status = float_tile_window(mut runtime, window, workspace, outputs.clone())?
+        if focused {
+            record_focused_workspace(mut runtime, workspace)
+            focus_tracker_note_shown_focus(mut runtime.focus, window, workspace)
+            let hud = status.hud.take()
+            status = runtime_status(runtime, status.failed, outputs)
+            status.hud = move hud
+        }
+        status
+    }
+}
+
+priv fn float_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let settings = layout_settings(runtime, output_for(runtime.workspaces, workspace, outputs))
+    let target = float_target_frame(runtime, window, settings.usable())
+    // Detach from the tiles first so the remaining windows re-fill its space on the very next
+    // layout.
+    forget_window_on(mut runtime, workspace, window, settings.canvas())
+    runtime.workspaces.float(window, workspace, .Manual)
+    let status = commands_relayout_persist(mut runtime, workspace, outputs)?
+    if target is .Some(frame) {
+        // An app may refuse the size (a minimum, an aspect ratio, a sheet): its position still
+        // lands, so an unconfirmed frame is no reason to stop floating. Remember the float we asked
+        // for; the next toggle keeps it.
+        let _ = Backend.set_float_frame(window, frame)
+        runtime.float_frames.insert(window, frame)
+    }
+    status
+}
+
+/// Drop remembered float frames no workspace, parked record or omission still knows: a float
+/// forgotten by reconciliation never passes through `forget_window_on`.
+priv fn prune_float_frames(mut runtime: WorkspaceRuntime) {
+    for window in runtime.float_frames.keys_cloned() {
+        let known = runtime.workspaces.workspace_of_any(window).is_some()
+            || park_table_contains(runtime.parked, window)
+            || runtime.omitted_windows.contains(window)
+        if !known {
+            let _ = runtime.float_frames.remove(window)
+        }
+    }
+}
+
+/// Where `window` floats on `area`: where it last floated (clamped onto the display it is shown on
+/// now), or a first float's centered lift over the frame it holds as a tile.
+priv fn float_target_frame(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    area: spaceman.Rect,
+) -> Option<spaceman.Rect> needs { Backend } {
+    if runtime.float_frames.get_cloned(window) is .Some(remembered) {
+        return .Some(spaceman.Rect.clamped_to(remembered, area))
+    }
+    let tiled: Option<spaceman.Rect> = match (try Backend.frame(window)).ok() {
+        .Some(frame) => .Some(frame)
+        .None => Backend.window_server_frame(window)
+    }
+    let .Some(frame) = tiled else {
+        return .None
+    }
+    .Some(spaceman.Rect.centered_float(area, frame))
+}
+
+priv fn float_tile_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let blocked = keeps_floating(mut runtime, window, outputs)
+    match move blocked {
+        .Some(reason) => fail .Message(move reason)
+        .None => {}
+    }
+    tile_in_place(mut runtime, window, workspace, move outputs)?
+}
+
+/// Why a float cannot join the tiles even by hand: a float or pin rule, a built-in float default,
+/// or a fixed size. Reads the window afresh, since a sheet or title may have changed since the
+/// last cycle.
+priv fn keeps_floating(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: DisplayOutputs,
+) -> Option<str> needs { Backend } {
+    let observation = match try Backend.snapshot(0, outputs) {
+        .Ok(snapshot) => snapshot
+        .Err(_) => return .Some("Focused window is unavailable")
+    }
+    for application in observation.applications {
+        if application is .Complete { app, windows, .. } {
+            for observed in windows {
+                if observed.id == window {
+                    let traits = spaceman.DispositionPatch.from_traits(spaceman.WindowTraits {
+                        resizable: observed.resizable
+                        tiled: false
+                    })
+                    let patch = runtime.config.patch(app.bundle_id, observed).over(traits)
+                    if patch.floats() || patch.is_ignored() {
+                        return .Some(FLOAT_STAYS_FLOATING)
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .Some("Focused window is unavailable")
+}
+
+/// Adopts a window that holds no tile into `workspace`'s tiles, where its workspace would insert a
+/// new window, and lays them out.
+priv fn tile_in_place(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // Remember where the float sat, so the next Toggle Float restores it instead of lifting it
+    // centered again.
+    if runtime.workspaces.floating_workspace_of(window).is_some() {
+        if (try Backend.frame(window)).ok() is .Some(frame) {
+            runtime.float_frames.insert(window, frame)
+        }
+    }
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    let canvas = layout_settings(runtime, output).canvas()
+    let anchor = runtime.workspaces.engine(workspace).insertion_focus()
+    let mode = runtime.config.layout()
+    runtime.workspaces.adopt_tile(window, workspace, mode, canvas, anchor)
+    if runtime.workspaces.deck(workspace).is_monocle() {
+        runtime.workspaces.remember_focus(workspace, window)
+    }
+    let status = commands_relayout_persist(mut runtime, workspace, outputs)?
+    if is_workspace_visible(runtime, workspace, outputs) && is_stacked_fullscreen(runtime, workspace) {
+        status.hud = .Some(hud_for(runtime, workspace, .Fullscreen { enabled: true }, .None, outputs))
+    }
+    // A restore still awaiting confirmation (a summon that has not landed) keeps its recovery
+    // frame: make that the tile, not the frame it floated at.
+    if park_table_contains(runtime.parked, window) {
+        let applied_target: Option<spaceman.Rect> =
+            match runtime.frame_state[workspace.index()].applied.get_view(window) {
+                .Some(applied) => .Some(applied.target)
+                .None => .None
+            }
+        let tile_frame: Option<spaceman.Rect> = match applied_target {
+            .Some(frame) => .Some(frame)
+            .None => (try Backend.frame(window)).ok()
+        }
+        if tile_frame is .Some(frame) {
+            let _ = record_recovery(mut runtime, window, frame)
+        }
+    }
+    status
+}

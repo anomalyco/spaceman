@@ -1,0 +1,672 @@
+/// Main-thread-only (non-shareable) macOS host service (`Host`) and its `Host.Live` layer.
+///
+/// Because `Host.Live` requires `MainNative` (non-shareable), Blood statically forbids calling
+/// `Host` from any `fork` task. Every `Host.Live` operation guards directly with
+/// `if !(std.os.target() is .MacOs)` so Linux builds strip all `spaceman_mac_*` symbols.
+namespace spaceman.macos
+
+priv const HOST_SMALL_BUFFER_BYTES: u64 = 1_024u64
+priv const HOST_DEFAULT_BUFFER_BYTES: u64 = 8_192u64
+priv const HOST_EVENTS_BUFFER_BYTES: u64 = 65_536u64
+priv const HOST_PREVIEW_BUFFER_BYTES: u64 = 262_144u64
+
+/// Reply sent to AppKit's pending `NSTerminateLater` request.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TerminateReply {
+    Cancel
+    Proceed
+}
+
+/// Main-thread-only AppKit, display, Carbon hotkey, TIS, input-tap, and overlay UI service.
+pub service Host {
+    // App lifecycle and run loop
+    fn app_init() fails { Error }
+    fn set_dock_icon(state: spaceman.ToggleState)
+    fn pump(timeout_ms: u32, tolerance_ms: u32) fails { Error }
+    fn poll_events() -> EventBatch fails { Error }
+    fn terminate_allow_next()
+    fn terminate_reply(reply: TerminateReply)
+    fn terminate_cancel()
+    /// Last-resort `_exit(code)` when the worker remains wedged past the quit restore deadline.
+    /// Call only after closing `control.sock` and flushing `state_writer`.
+    fn force_exit(code: i32)
+    fn bundle_id() -> str fails { Error }
+    fn bundle_path() -> str fails { Error }
+    fn bundle_info_string(key: str) -> Option<str> fails { Error }
+    fn path_writable(path: str) -> bool
+    fn os_version() -> OsVersion
+    fn redirect_stderr(path: str) fails { Error }
+    fn open_url(url: str) fails { Error }
+    fn open_file(path: str) fails { Error }
+    fn reveal_file(path: str) fails { Error }
+    fn motion_policy() -> MotionPolicy
+    fn install_stop_signals()
+    fn stop_requested() -> bool
+    fn app_name(bundle_id: str) -> str
+
+    // Displays and AX event monitor
+    fn outputs() -> spaceman.runtime.DisplayOutputs fails { Error }
+    fn events_start() fails { Error }
+    fn events_stop()
+    fn events_refresh_apps()
+    fn events_invalidate()
+
+    // Hotkeys, keyboard layout, and input taps
+    fn register_hotkeys(
+        move plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { Error }
+    fn unregister_hotkeys(id: spaceman.HotkeyRegistrationId)
+    fn clear_hotkeys()
+    fn keyboard_layout() -> spaceman.KeyboardLayout fails { Error }
+    fn keyboard_layout_fingerprint() -> spaceman.KeyboardLayout.Fingerprint fails { Error }
+    fn set_key_tap(state: spaceman.ToggleState) fails { Error }
+    fn set_option_click_guard(state: spaceman.ToggleState) fails { Error }
+    fn sync_swipe_monitor(config: spaceman.runtime.SwipeMonitorConfig) fails { Error }
+    fn swipe_monitor_healthy() -> bool
+    fn swipes_note(note: SwipeNote, at_sec: f64)
+
+    // UI surfaces and offscreen PNG preview
+    fn apply_status_item(snapshot: StatusItem.Snapshot) fails { Error }
+    fn apply_hud(command: Hud.Command) fails { Error }
+    fn apply_window_overlay(
+        news: spaceman.runtime.UiWindowOverlay.News,
+        motion: MotionPolicy,
+    ) fails { Error }
+    fn apply_drag_outline(
+        outline: Option<spaceman.runtime.UiDragOutline>,
+        motion: MotionPolicy,
+    ) fails { Error }
+    fn apply_settings(command: SettingsWindow.Command) fails { Error }
+    fn show_permission_guide()
+    fn close_permission_guide()
+    fn permission_guide_active() -> bool
+    fn settings_focus() -> spaceman.runtime.SettingsFocus
+    fn prompt_accessibility_trust() -> bool
+    fn render_preview_png(
+        scene: PreviewScene,
+        width_pt: u32,
+        height_pt: u32,
+        scale: u32,
+    ) -> Vec<u8> fails { Error }
+}
+
+/// Live macOS provider for `Host` (main thread only; non-shareable).
+pub layer Host.Live: Host needs { MainNative, WorkerNative } {
+    fn app_init() fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.app_init()
+        if rc != SM_OK { fail error_from_status(rc, "app_init") }
+    }
+
+    fn set_dock_icon(state: spaceman.ToggleState) {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.app_set_dock_icon(if state.is_on() { 1u8 } else { 0u8 })
+    }
+
+    fn pump(timeout_ms: u32, tolerance_ms: u32) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc: i32 = MainNative.pump(timeout_ms, tolerance_ms)
+        if rc != SM_OK { fail error_from_status(rc, "pump") }
+    }
+
+    fn poll_events() -> EventBatch fails { Error } {
+        if !(std.os.target() is .MacOs) { return EventBatch.empty() }
+        let header: SmPollHeader = SmPollHeader { sticky_bits: 0, dropped: 0, written: 0 }
+        if MainNative.poll_sticky_if_empty(mut header) != 0u8 {
+            return EventBatch {
+                sticky: StickyFlags.from_bits(header.sticky_bits)
+                dropped: header.dropped
+                malformed: 0u32
+                events: []
+            }
+        }
+        let padded: u64 = std.u64.saturating_add(header.written, 256u64)
+        let cap: u64 = std.num.min(std.num.max(padded, 1_024u64), HOST_EVENTS_BUFFER_BYTES)
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let poll_header: SmPollHeader = SmPollHeader { sticky_bits: 0, dropped: 0, written: 0 }
+            let rc: i32 = MainNative.poll_events(mut poll_header, mut buf)
+            if rc != SM_OK { fail error_from_status(rc, "poll_events") }
+            if poll_header.written > cap {
+                return EventBatch {
+                    sticky: StickyFlags.from_bits(poll_header.sticky_bits)
+                    dropped: poll_header.dropped
+                    malformed: 1u32
+                    events: []
+                }
+            }
+            events_decode_batch(
+                poll_header.sticky_bits,
+                poll_header.dropped,
+                buf[0u64..poll_header.written],
+            )
+        }
+    }
+
+    fn terminate_allow_next() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.terminate_allow_next()
+    }
+
+    fn terminate_reply(reply: TerminateReply) {
+        if !(std.os.target() is .MacOs) { return }
+        let flag: u8 = match reply {
+            .Cancel => 0u8
+            .Proceed => 1u8
+        }
+        MainNative.terminate_reply(flag)
+    }
+
+    fn terminate_cancel() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.terminate_cancel()
+    }
+
+    fn force_exit(code: i32) {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.force_exit(code)
+    }
+
+    fn bundle_id() -> str fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.bundle_id(mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_SMALL_BUFFER_BYTES {
+                    fail Error.wire("bundle_id exceeded buffer capacity")
+                }
+                return wire_utf8_to_str(buf[0u64..out_len], "bundle_id")?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "bundle_id")?
+                return wire_utf8_to_str(raw, "bundle_id")?
+            }
+            fail error_from_status(rc, "bundle_id")
+        }
+    }
+
+    fn bundle_path() -> str fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.bundle_path(mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_SMALL_BUFFER_BYTES {
+                    fail Error.wire("bundle_path exceeded buffer capacity")
+                }
+                return wire_utf8_to_str(buf[0u64..out_len], "bundle_path")?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "bundle_path")?
+                return wire_utf8_to_str(raw, "bundle_path")?
+            }
+            fail error_from_status(rc, "bundle_path")
+        }
+    }
+
+    fn bundle_info_string(key: str) -> Option<str> fails { Error } {
+        if !(std.os.target() is .MacOs) { return .None }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.bundle_info_string(key, mut buf, mut out_len)
+            if rc == SM_ERR_NOT_FOUND {
+                return .None
+            }
+            if rc == SM_OK {
+                if out_len > HOST_SMALL_BUFFER_BYTES {
+                    fail Error.wire("bundle_info_string exceeded buffer capacity")
+                }
+                return .Some(wire_utf8_to_str(buf[0u64..out_len], "bundle_info_string")?)
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "bundle_info_string")?
+                return .Some(wire_utf8_to_str(raw, "bundle_info_string")?)
+            }
+            fail error_from_status(rc, "bundle_info_string")
+        }
+    }
+
+    fn path_writable(path: str) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.path_writable(path) != 0u8
+    }
+
+    fn os_version() -> OsVersion {
+        if !(std.os.target() is .MacOs) {
+            return OsVersion { major: 0, minor: 0, patch: 0 }
+        }
+        let out = OsVersion { major: 0, minor: 0, patch: 0 }
+        MainNative.os_version(mut out)
+        out
+    }
+
+    fn redirect_stderr(path: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.redirect_stderr(path)
+        if rc != SM_OK { fail error_from_status(rc, "redirect_stderr") }
+    }
+
+    fn open_url(url: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.open_url(url)
+        if rc != SM_OK { fail error_from_status(rc, "open_url") }
+    }
+
+    fn open_file(path: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.open_file(path)
+        if rc != SM_OK { fail error_from_status(rc, "open_file") }
+    }
+
+    fn reveal_file(path: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.reveal_file(path)
+        if rc != SM_OK { fail error_from_status(rc, "reveal_file") }
+    }
+
+    fn motion_policy() -> MotionPolicy {
+        if !(std.os.target() is .MacOs) { return .Full }
+        if MainNative.reduce_motion() != 0u8 { .Reduced } else { .Full }
+    }
+
+    fn install_stop_signals() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.install_stop_signals()
+    }
+
+    fn stop_requested() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.stop_requested() != 0u8
+    }
+
+    fn app_name(bundle_id: str) -> str {
+        if !(std.os.target() is .MacOs) { return host_fallback_app_name(bundle_id) }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.app_name(bundle_id, mut buf, mut out_len)
+            if rc == SM_OK && out_len > 0 && out_len <= HOST_SMALL_BUFFER_BYTES {
+                match try std.bytes.to_str(buf[0u64..out_len]) {
+                    .Ok(name) => return name
+                    .Err(_) => {}
+                }
+            } else if rc == SM_ERR_BUFFER_TOO_SMALL {
+                match try platform_copy_pending_plain(out_len, "app_name") {
+                    .Ok(raw) => match try std.bytes.to_str(raw) {
+                        .Ok(name) => {
+                            if !name.is_empty() { return name }
+                        }
+                        .Err(_) => {}
+                    }
+                    .Err(_) => {}
+                }
+            }
+            host_fallback_app_name(bundle_id)
+        }
+    }
+
+    fn outputs() -> spaceman.runtime.DisplayOutputs fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.displays_snapshot(mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_DEFAULT_BUFFER_BYTES {
+                    fail Error.wire("displays_snapshot exceeded buffer capacity")
+                }
+                return observe_decode_displays(buf[0u64..out_len])?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "displays_snapshot")?
+                return observe_decode_displays(raw)?
+            }
+            if rc == SM_ERR_UNAVAILABLE {
+                fail Error.new(
+                    .Unavailable,
+                    spaceman.runtime.SnapshotError.MainScreenUnavailable.to_str(),
+                )
+            }
+            fail error_from_status(rc, "displays_snapshot")
+        }
+    }
+
+    fn events_start() fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.events_start()
+        if rc != SM_OK { fail error_from_status(rc, "events_start") }
+    }
+
+    fn events_stop() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.events_stop()
+    }
+
+    fn events_refresh_apps() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.events_refresh_apps()
+    }
+
+    fn events_invalidate() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.events_invalidate()
+    }
+
+    fn register_hotkeys(
+        move plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let regs = plan.registrations()
+        if regs.len() > std.u32.MAX.to_u64() {
+            fail Error.new(.Invalid, "too many hotkeys to register")
+        }
+        let specs = Vec.with_capacity<SmHotkeySpec>(regs.len())
+        for i in 0..regs.len() {
+            specs.push(SmHotkeySpec {
+                id: i.to_u32()
+                key_code: regs[i].key_code
+                modifiers: regs[i].modifiers
+            })
+        }
+        let fingerprint = plan.fingerprint().to_owned()
+        let failures = Vec.new<str>()
+        for warning in plan.warnings() {
+            failures.push(warning.clone())
+        }
+        let table = spaceman.HotkeyTable.new(move fingerprint)
+        let generation: u64 = 0
+        provide { std.mem.Arena } {
+            let status_cap = std.num.max(regs.len(), 1u64)
+            let statuses: [i32] = std.slice.new<i32>(status_cap, 0i32)
+            let rc = MainNative.hotkeys_replace(specs, mut statuses, mut generation)
+            if rc != SM_OK {
+                fail error_from_status(rc, "hotkeys_replace")
+            }
+            for i in 0..regs.len() {
+                let status = statuses[i]
+                if status == 0i32 {
+                    table.push(regs[i].clone())
+                } else {
+                    let desc = regs[i].description
+                    failures.push("skipped $desc: Carbon status $status")
+                }
+            }
+        }
+        if table.is_empty() {
+            let message = if failures.is_empty() {
+                "no shortcut could be registered"
+            } else {
+                failures[0].clone()
+            }
+            fail Error.new(.Failed, message)
+        }
+        table.set_skipped(move failures)
+        (spaceman.HotkeyRegistrationId.from_raw(generation), move table)
+    }
+
+    fn unregister_hotkeys(id: spaceman.HotkeyRegistrationId) {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.hotkeys_unregister(id.raw())
+    }
+
+    fn clear_hotkeys() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.hotkeys_clear()
+    }
+
+    fn keyboard_layout() -> spaceman.KeyboardLayout fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.keyboard_layout(0u8, mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_DEFAULT_BUFFER_BYTES {
+                    fail Error.wire("keyboard_layout exceeded buffer capacity")
+                }
+                return observe_decode_keyboard_layout(buf[0u64..out_len])?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "keyboard_layout")?
+                return observe_decode_keyboard_layout(raw)?
+            }
+            fail error_from_status(rc, "keyboard_layout")
+        }
+    }
+
+    fn keyboard_layout_fingerprint() -> spaceman.KeyboardLayout.Fingerprint fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.keyboard_layout(1u8, mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_SMALL_BUFFER_BYTES {
+                    fail Error.wire("keyboard_layout_fingerprint exceeded buffer capacity")
+                }
+                return observe_decode_layout_fingerprint(buf[0u64..out_len])?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "keyboard_layout_fingerprint")?
+                return observe_decode_layout_fingerprint(raw)?
+            }
+            fail error_from_status(rc, "keyboard_layout_fingerprint")
+        }
+    }
+
+    fn set_key_tap(state: spaceman.ToggleState) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.keys_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        if rc != SM_OK { fail error_from_status(rc, "keys_set_enabled") }
+    }
+
+    fn set_option_click_guard(state: spaceman.ToggleState) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.option_click_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        if rc != SM_OK { fail error_from_status(rc, "option_click_set_enabled") }
+    }
+
+    fn sync_swipe_monitor(config: spaceman.runtime.SwipeMonitorConfig) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let (enabled, suppress) = match config.mode {
+            .Off => (0u8, 0u8)
+            .ListenOnly => (1u8, 0u8)
+            .SuppressScroll => (1u8, 1u8)
+        }
+        let raw = SmSwipeConfig {
+            enabled
+            fingers: config.fingers.count()
+            threshold_pct: config.threshold.percent()
+            scrub_mode: 0u8
+            suppress_scroll: suppress
+            pad0: 0u8
+            pad1: 0u8
+            pad2: 0u8
+        }
+        let rc = MainNative.swipes_configure(raw)
+        if rc != SM_OK { fail error_from_status(rc, "swipes_configure") }
+    }
+
+    fn swipe_monitor_healthy() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.swipes_is_healthy() != 0u8
+    }
+
+    fn swipes_note(note: SwipeNote, at_sec: f64) {
+        if !(std.os.target() is .MacOs) { return }
+        let kind: u8 = match note {
+            .Hold => SM_SWIPE_NOTE_HOLD
+            .ScrubCommit => SM_SWIPE_NOTE_SCRUB_COMMIT
+            .Reset => SM_SWIPE_NOTE_RESET
+        }
+        MainNative.swipes_note(kind, at_sec)
+    }
+
+    fn apply_status_item(snapshot: StatusItem.Snapshot) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = present_encode_status_item(snapshot)
+        let rc = MainNative.status_item_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "status_item_apply") }
+    }
+
+    fn apply_hud(command: Hud.Command) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = present_encode_hud(command)
+        let rc = MainNative.hud_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "hud_apply") }
+    }
+
+    fn apply_window_overlay(
+        news: spaceman.runtime.UiWindowOverlay.News,
+        motion: MotionPolicy,
+    ) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = present_encode_window_overlay(news, motion)
+        let rc = MainNative.window_overlay_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "window_overlay_apply") }
+    }
+
+    fn apply_drag_outline(
+        outline: Option<spaceman.runtime.UiDragOutline>,
+        motion: MotionPolicy,
+    ) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let reduced = if motion.is_reduced() { SM_DRAG_FLAG_REDUCE_MOTION } else { 0u32 }
+        let rc = match outline {
+            .Some(value) => {
+                let raw = SmDragOutline {
+                    flags: SM_DRAG_FLAG_VISIBLE | reduced
+                    reserved: 0
+                    screen: abi_rect_from(value.screen)
+                    frame: abi_rect_from(value.frame)
+                }
+                MainNative.drag_overlay_apply(value.display_id, raw)
+            }
+            .None => {
+                let raw = SmDragOutline {
+                    flags: reduced
+                    reserved: 0
+                    screen: abi_rect_zero()
+                    frame: abi_rect_zero()
+                }
+                MainNative.drag_overlay_apply("", raw)
+            }
+        }
+        if rc != SM_OK { fail error_from_status(rc, "drag_overlay_apply") }
+    }
+
+    fn apply_settings(command: SettingsWindow.Command) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = settings_encode(command)
+        let rc = MainNative.settings_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "settings_apply") }
+    }
+
+    fn show_permission_guide() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.permission_guide_show()
+    }
+
+    fn close_permission_guide() {
+        if !(std.os.target() is .MacOs) { return }
+        MainNative.permission_guide_close()
+    }
+
+    fn permission_guide_active() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.permission_guide_active() != 0u8
+    }
+
+    fn settings_focus() -> spaceman.runtime.SettingsFocus {
+        if !(std.os.target() is .MacOs) { return spaceman.runtime.SettingsFocus {} }
+        PermissionGuide.decode_settings_focus(MainNative.permission_guide_settings_state())
+    }
+
+    fn prompt_accessibility_trust() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.permission_guide_prompt_trust() != 0u8
+    }
+
+    fn render_preview_png(
+        scene: PreviewScene,
+        width_pt: u32,
+        height_pt: u32,
+        scale: u32,
+    ) -> Vec<u8> fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let (scene_id, payload) = present_encode_preview(scene)
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(HOST_PREVIEW_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.render_preview_png(
+                scene_id,
+                payload,
+                width_pt,
+                height_pt,
+                scale,
+                mut buf,
+                mut out_len,
+            )
+            if rc == SM_OK {
+                if out_len > HOST_PREVIEW_BUFFER_BYTES {
+                    fail Error.wire("render_preview_png exceeded buffer capacity")
+                }
+                let out = Vec.with_capacity_u8(out_len)
+                out.push_bytes(buf[0u64..out_len])
+                return out
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                return platform_copy_pending_plain(out_len, "render_preview_png")?
+            }
+            fail error_from_status(rc, "render_preview_png")
+        }
+    }
+}
+
+/// Returns `true` when `channel` is a recognized stamped `SpacemanReleaseChannel` value.
+priv fn is_stamped_release_channel(channel: str) -> bool {
+    channel == "beta" || channel == "stable" || channel == "dev"
+}
+
+/// Returns the non-empty `CFBundleShortVersionString` when `SpacemanReleaseChannel` is `"beta"`,
+/// `"stable"`, or `"dev"`. Callers validate the returned version with `release.is_version`, the
+/// single Release v1 version contract (also enforced at build time by `spaceman-dev check-version`).
+pub fn stamped_bundle_version() -> Option<str> needs { Host } {
+    let channel = match try Host.bundle_info_string("SpacemanReleaseChannel") {
+        .Ok(.Some(value)) => value
+        .Ok(.None) | .Err(_) => return .None
+    }
+    if !is_stamped_release_channel(channel) {
+        return .None
+    }
+    match try Host.bundle_info_string("CFBundleShortVersionString") {
+        .Ok(.Some(value)) if !value.is_empty() => .Some(value)
+        .Ok(_) | .Err(_) => .None
+    }
+}
+
+/// Pure fallback app name from a bundle identifier (last dot-segment, first Unicode scalar
+/// uppercased, matching oracle `apps::fallback_name`).
+priv fn host_fallback_app_name(bundle_id: str) -> str {
+    let start: u64 = 0
+    for i in 0..bundle_id.len() {
+        if bundle_id.byte(i) == '.' {
+            start = i + 1
+        }
+    }
+    if start >= bundle_id.len() {
+        return ""
+    }
+    let decoded = std.text.decode_char(bundle_id, start)
+    let code: u32 = decoded.c
+    let out = spaceman.uppercased_unicode(std.text.from_scalar(code))
+    let rest_start = start + decoded.len
+    if rest_start < bundle_id.len() {
+        out.push(bundle_id[rest_start..bundle_id.len()])
+    }
+    out
+}

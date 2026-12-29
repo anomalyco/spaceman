@@ -1,0 +1,235 @@
+/// Config file loading, symlink-following atomic saves, and advisory directory locking.
+namespace spaceman.store
+
+/// Maximum symbolic-link hops followed when resolving a dangling config target.
+pub const MAX_SYMLINK_DEPTH: u64 = 40
+
+priv const SYMLINK_DEPTH_PREFIX: str = "too many levels of symbolic links while resolving "
+
+/// Exclusive advisory lock guarding read-modify-write updates to a config file.
+///
+/// Locks the resolved target's parent directory via `flock(2)` so atomic renames never swap the
+/// locked inode and no sidecar lock file is left behind inside a dotfiles repository.
+pub linear struct ConfigLock {
+    priv dir: std.os.Fd
+}
+
+/// Acquires an exclusive advisory lock for editing the config file at `path`.
+pub fn ConfigLock.acquire(path: str) -> ConfigLock needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = resolve_write_target(path)?
+    let parent = parent_dir_or_dot(target)
+    std.sys.Fs.make_dir_all(parent)?
+    let dir = std.sys.Fs.open(parent, .Read)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.lock(dir, .Exclusive)?
+    ConfigLock { dir: move dir }
+}
+
+/// Releases the advisory lock by closing the locked parent directory descriptor.
+pub fn ConfigLock.release(move lock: ConfigLock) needs { std.sys.Fs } {
+    match move lock {
+        ConfigLock { dir } => std.sys.Fs.close_quiet(move dir)
+    }
+}
+
+/// Resolves symbolic links at `path` so config locking and atomic saves operate on the target
+/// file instead of replacing the symbolic link itself.
+pub fn resolve_write_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(meta) if !(meta.kind is .Symlink) => return path.clone()
+        .Ok(_) => {}
+        .Err(error) if error.kind is .NotFound => return path.clone()
+        .Err(error) => fail error
+    }
+    match try std.sys.Fs.resolve(path) {
+        .Ok(resolved) => return resolved.clone()
+        .Err(error) if error.kind is .NotFound => {}
+        .Err(error) => fail error
+    }
+    let current = path.clone()
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match try std.sys.Fs.lstat(current) {
+            .Ok(meta) if meta.kind is .Symlink => {
+                let target = std.sys.Fs.read_link(current)?
+                current = if std.path.is_abs(target) {
+                    target
+                } else {
+                    let parent = parent_dir_or_dot(current)
+                    let base = match try std.sys.Fs.resolve(parent) {
+                        .Ok(resolved) => resolved
+                        .Err(_) => parent
+                    }
+                    std.path.join(base, target)
+                }
+            }
+            .Ok(_) => return current
+            .Err(error) if error.kind is .NotFound => return current
+            .Err(error) => fail error
+        }
+    }
+    fail std.sys.io(.Invalid, "$SYMLINK_DEPTH_PREFIX$path")
+}
+
+/// Atomically replaces the config file at `path`, following symbolic links so a symlinked
+/// `config.toml` stays linked to its updated target.
+pub fn write_config_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = resolve_write_target(path)?
+    write_atomic(target, bytes)?
+}
+
+priv fn parse_config_for_path(path: str, source: str) -> spaceman.config.Config fails { Error } {
+    try {
+        spaceman.config.Config.parse_at(path, source)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+}
+
+priv fn decode_config_utf8(shown: str, bytes: Vec<u8>) -> str fails { Error } {
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Invalid
+            message: "failed to read $shown: stream did not contain valid UTF-8"
+        }
+    }
+}
+
+/// Reads and parses a `config.toml` file at UTF-8 `path`.
+pub fn load_config_at(path: str) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
+    }
+    let source = decode_config_utf8(path, bytes)?
+    parse_config_for_path(path, source)?
+}
+
+/// Reads and parses a `config.toml` file at a lossless `OsPath` (for non-UTF-8 CLI paths).
+pub fn load_config_os_at(
+    path: std.path.OsPath,
+) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
+    let shown = path.to_str_lossy()
+    let bytes = try {
+        std.sys.Fs.read_os(path)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
+    }
+    let source = decode_config_utf8(shown, bytes)?
+    parse_config_for_path(shown, source)?
+}
+
+/// Loads the active `config.toml`, returning `Config.default()` when the file is missing and
+/// failing when `HOME` is unavailable or the file is unreadable or invalid.
+pub fn load_config() -> spaceman.config.Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(path) = config_path()? else {
+        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
+    }
+    let .Some(source) = read_config_source_at(path)? else {
+        return spaceman.config.Config.default()
+    }
+    parse_config_for_path(path, source)?
+}
+
+/// Reads raw UTF-8 `config.toml` text at `path`, returning `.None` when the file does not exist
+/// and failing on I/O errors or invalid UTF-8.
+pub fn read_config_source_at(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let maybe_bytes = try {
+        read_optional_bytes(path)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
+    }
+    let .Some(bytes) = move maybe_bytes else {
+        return .None
+    }
+    .Some(decode_config_utf8(path, bytes)?)
+}
+
+@derive(Copy, Eq)
+priv enum ConfigWritePolicy {
+    IfChanged
+    Always
+}
+
+/// Formats an `IoError` returned by [`resolve_write_target`], [`ConfigLock.acquire`], or
+/// [`write_config_atomic`], preserving the symlink-depth message encoded in `error.path` and
+/// otherwise delegating to [`format_os_error`].
+pub fn format_config_error(error: std.sys.IoError) -> str {
+    if error.kind is .Invalid && std.text.starts_with(error.path, SYMLINK_DEPTH_PREFIX) {
+        return error.path.clone()
+    }
+    format_os_error(error)
+}
+
+priv fn apply_config_edit_with_policy(
+    path: str,
+    edit: spaceman.config.Edit,
+    policy: ConfigWritePolicy,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    let lock = try {
+        ConfigLock.acquire(path)?
+    } catch {
+        error => fail Error { kind: .Lock, message: "failed to lock $path: ${format_config_error(error)}" }
+    }
+    defer ConfigLock.release(move lock)
+
+    let maybe_source = read_config_source_at(path)?
+    let (source, was_missing) = match move maybe_source {
+        .Some(text) => {
+            // Validate the existing file up front so invalid configs fail with the oracle's
+            // `<path>: <error>` message rather than being edited or reported as a write refusal.
+            let _ = parse_config_for_path(path, text)?
+            (text, false)
+        }
+        .None => ("version = 1\n", true)
+    }
+
+    let edited = try {
+        spaceman.config.apply_edit(source, edit)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+    if edited.changed || policy is .Always {
+        let rendered_bytes = std.bytes.of_str(edited.source)
+        try {
+            write_config_atomic(path, rendered_bytes)?
+        } catch {
+            error => fail Error { kind: .Write, message: "failed to write $path: ${format_config_error(error)}" }
+        }
+        return edited
+    }
+    if was_missing {
+        edited.revision = spaceman.config.MISSING_CONFIG_REVISION
+    }
+    edited
+}
+
+/// Atomically applies `edit` to `path` under an exclusive `ConfigLock`, preserving comments and
+/// formatting via `spaceman.config.apply_edit`. Invalid existing files are rejected up front with
+/// `<path>: <error>` and never overwritten; writes happen only when the rendered TOML changes.
+pub fn apply_config_edit_at(
+    path: str,
+    edit: spaceman.config.Edit,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    apply_config_edit_with_policy(path, edit, .IfChanged)?
+}
+
+/// Atomically updates `workspace`'s display assignment in `path` under an exclusive `ConfigLock`,
+/// preserving comments and formatting and always writing the file (creating `version = 1\n` when
+/// `path` is missing, even for a built-in default assignment).
+pub fn save_workspace_monitor_at(
+    path: str,
+    workspace: spaceman.WorkspaceId,
+    selector: spaceman.DisplaySelector,
+) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
+    let edited = apply_config_edit_with_policy(
+        path,
+        .SetWorkspaceMonitor { workspace, selector: selector.clone() },
+        .Always,
+    )?
+    match move edited {
+        spaceman.config.EditedConfig { config, .. } => config
+    }
+}

@@ -1,0 +1,381 @@
+/// Display choice and workspace-row projections for Settings > Workspaces (matches oracle
+/// `agent/src/panes/workspaces/displays.rs`).
+namespace spaceman_agent
+
+@derive(Eq, Show)
+priv struct ConnectedDisplayEntry {
+    priv selector: str
+    priv id: str
+    priv name: str
+    priv frame: spaceman.Rect
+    priv is_main: bool
+    priv is_secondary: bool
+}
+
+@derive(Eq, Show)
+priv struct SettingsDisplayChoice {
+    priv display: spaceman.macos.SettingsWindow.Display
+    priv id: Option<str>
+}
+
+priv fn settings_display_rank(entry: ConnectedDisplayEntry) -> u8 {
+    if entry.is_main {
+        0u8
+    } else if entry.is_secondary {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+priv fn settings_display_looks_builtin(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("built-in") || lower.contains("color lcd")
+}
+
+priv fn settings_extra_display_name(
+    position: u64,
+    entry: ConnectedDisplayEntry,
+    ordered: [ConnectedDisplayEntry],
+) -> str {
+    let name = spaceman.trimmed_unicode(entry.name)
+    if name.is_empty() {
+        return "Display $position"
+    }
+    let same_count: u64 = 0u64
+    let ordinal: u64 = 1u64
+    for other in ordered {
+        if spaceman.trimmed_unicode(other.name) == name {
+            same_count = same_count + 1u64
+            if other.selector == entry.selector {
+                ordinal = same_count
+            }
+        }
+    }
+    if same_count > 1u64 {
+        "$name $ordinal"
+    } else {
+        name
+    }
+}
+
+priv fn settings_extra_display_label(position: u64, name: str, total_displays: u64) -> str {
+    if total_displays > 3u64 || std.text.char_count(name) > SETTINGS_SEGMENT_NAME_MAX {
+        "Display $position"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn settings_builtin_choice(
+    selector: str,
+    label: str,
+    title: str,
+    entry: Option<ConnectedDisplayEntry>,
+) -> SettingsDisplayChoice {
+    match entry {
+        .Some(found) => SettingsDisplayChoice {
+            display: spaceman.macos.SettingsWindow.Display {
+                selector: selector.clone()
+                label: label.clone()
+                title: title.clone()
+                caption: ""
+                is_builtin: settings_display_looks_builtin(found.name)
+                connected: true
+                width: found.frame.width
+                height: found.frame.height
+            }
+            id: .Some(found.id.clone())
+        }
+        .None => SettingsDisplayChoice {
+            display: spaceman.macos.SettingsWindow.Display {
+                selector: selector.clone()
+                label: label.clone()
+                title: title.clone()
+                caption: ""
+                is_builtin: false
+                connected: false
+                width: 0
+                height: 0
+            }
+            id: .None
+        }
+    }
+}
+
+/// Subtitle for a `Connected displays` row under `per_display_workspaces` (matches oracle
+/// `agent/src/panes/workspaces.rs::per_display_row`).
+priv fn settings_per_display_subtitle(name: str, title: str, fallback: str) -> str {
+    if !name.is_empty() && name != title {
+        name.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Builds display choices: Main, Secondary (both always offered), then extra connected displays
+/// sorted left-to-right, top-to-bottom. In `.PerDisplay` mode `display.caption` carries the exact
+/// `per_display_row` subtitle so `SM_WIRE_SETTINGS` needs no extra field.
+priv fn settings_build_display_choices(
+    outputs: Option<spaceman.runtime.DisplayOutputs>,
+    pool_mode: spaceman.WorkspacePoolMode,
+) -> Vec<SettingsDisplayChoice> {
+    let ordered: Vec<ConnectedDisplayEntry> = []
+    if outputs is .Some(snapshot) {
+        let raw = snapshot.displays()
+        for i in 0..raw.len() {
+            let item = raw[i]
+            let selector = snapshot.selector_for(item).to_str()
+            let is_secondary = selector == SETTINGS_SELECTOR_SECONDARY
+            ordered.push(ConnectedDisplayEntry {
+                selector
+                id: item.id.clone()
+                name: item.name.clone()
+                frame: item.frame
+                is_main: item.is_main
+                is_secondary
+            })
+        }
+    }
+    ordered.sort_by { left, right =>
+        std.Ord.cmp(settings_display_rank(left), settings_display_rank(right))
+            .then(std.Ord.cmp(left.frame.x, right.frame.x))
+            .then(std.Ord.cmp(left.frame.y, right.frame.y))
+            .then(std.Ord.cmp(left.selector, right.selector))
+    }
+
+    let main_entry: Option<ConnectedDisplayEntry> = .None
+    let secondary_entry: Option<ConnectedDisplayEntry> = .None
+    let extras: Vec<ConnectedDisplayEntry> = []
+    for entry in ordered {
+        if entry.is_main {
+            if main_entry.is_none() {
+                main_entry = .Some(entry.clone())
+            }
+        } else if entry.is_secondary {
+            if secondary_entry.is_none() {
+                secondary_entry = .Some(entry.clone())
+            }
+        } else {
+            extras.push(entry.clone())
+        }
+    }
+
+    let main_choice = settings_builtin_choice(
+        SETTINGS_SELECTOR_MAIN,
+        "Main",
+        "Main display",
+        main_entry,
+    )
+    main_choice.display.caption = match main_entry {
+        .Some(found) if !found.name.is_empty() => "${found.name} · Default for 1\u{2013}5"
+        _ => "Default for 1\u{2013}5"
+    }
+
+    let secondary_choice = settings_builtin_choice(
+        SETTINGS_SELECTOR_SECONDARY,
+        "Secondary",
+        "Secondary display",
+        secondary_entry,
+    )
+    secondary_choice.display.caption = match secondary_entry {
+        .Some(found) if !found.name.is_empty() => "${found.name} · Default for 6\u{2013}10"
+        .Some(_) => "Default for 6\u{2013}10"
+        .None => "Default for 6\u{2013}10 · main when unplugged"
+    }
+
+    let choices: Vec<SettingsDisplayChoice> = [move main_choice, move secondary_choice]
+    let total = ordered.len()
+    for entry in extras {
+        let position = choices.len() + 1u64
+        let title = settings_extra_display_name(position, entry, ordered.view_of())
+        let label = settings_extra_display_label(position, title, total)
+        choices.push(SettingsDisplayChoice {
+            display: spaceman.macos.SettingsWindow.Display {
+                selector: entry.selector.clone()
+                label
+                title
+                caption: "Display $position"
+                is_builtin: settings_display_looks_builtin(entry.name)
+                connected: true
+                width: entry.frame.width
+                height: entry.frame.height
+            }
+            id: .Some(entry.id.clone())
+        })
+    }
+
+    if !extras.is_empty() {
+        if secondary_entry is .Some(found) {
+            let title = settings_extra_display_name(2u64, found, ordered.view_of())
+            let label = settings_extra_display_label(2u64, title, total)
+            let role = if label == title { "Secondary" } else { label.clone() }
+            choices[1].display.caption = "$role · Default for 6\u{2013}10"
+            choices[1].display.label = label
+            choices[1].display.title = title
+        }
+    }
+    if pool_mode is .PerDisplay {
+        let main_name = match main_entry {
+            .Some(found) => found.name.clone()
+            .None => ""
+        }
+        let main_caption = settings_per_display_subtitle(main_name, choices[0].display.title, "")
+        choices[0].display.caption = main_caption
+        let secondary_name = match secondary_entry {
+            .Some(found) => found.name.clone()
+            .None => ""
+        }
+        let secondary_caption =
+            settings_per_display_subtitle(secondary_name, choices[1].display.title, "")
+        choices[1].display.caption = secondary_caption
+        for i in 0..extras.len() {
+            let index = i + 2u64
+            let position = index + 1u64
+            let caption = settings_per_display_subtitle(
+                extras[i].name,
+                choices[index].display.title,
+                "Display $position",
+            )
+            choices[index].display.caption = caption
+        }
+    }
+    choices
+}
+
+/// Resolves a saved `monitor` selector to a choice index via `DisplayOutputs.resolve_exact`.
+priv fn settings_resolve_display_choice(
+    choices: [SettingsDisplayChoice],
+    outputs: Option<spaceman.runtime.DisplayOutputs>,
+    selector: str,
+) -> Option<u64> {
+    for i in 0..choices.len() {
+        if choices[i].display.selector == selector {
+            return .Some(i)
+        }
+    }
+    let .Some(snapshot) = outputs else {
+        return .None
+    }
+    let parsed = spaceman.DisplaySelector.parse(selector)
+    let .Some(resolved) = snapshot.resolve_exact(parsed) else {
+        return .None
+    }
+    for i in 0..choices.len() {
+        if choices[i].id is .Some(id) && id == resolved.id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn settings_workspace_is_active(
+    workspace: spaceman.WorkspaceId,
+    active_workspaces: [spaceman.WorkspaceId],
+) -> bool {
+    for active in active_workspaces {
+        if active == workspace || active.canonical() == workspace {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settings_build_workspaces(
+    config: spaceman.config.Config,
+    choices: [SettingsDisplayChoice],
+    outputs: Option<spaceman.runtime.DisplayOutputs>,
+    active_workspaces: [spaceman.WorkspaceId],
+    shortcuts: spaceman.Shortcuts,
+) -> Vec<spaceman.macos.SettingsWindow.Workspace> {
+    // Match oracle `Doc::workspaces_with_referenced(WorkspaceId::numbered())`: 1..=10 followed by
+    // sorted referenced named workspaces. `settings.workspace_order` applies only to the HUD, menu
+    // bar, and swipes.
+    let named = config.named_workspaces()
+    let ordered = spaceman.WorkspaceId.all()
+    let out: Vec<spaceman.macos.SettingsWindow.Workspace> = []
+    for workspace in ordered {
+        let is_named = workspace.letter().is_some()
+        if is_named && !named.contains(workspace) {
+            continue
+        }
+        let raw_selector = config.workspace_monitor(workspace).to_str()
+        let (assigned_selector, assigned_connected) =
+            match settings_resolve_display_choice(choices, outputs, raw_selector) {
+                .Some(index) => (
+                    choices[index].display.selector.clone(),
+                    choices[index].display.connected,
+                )
+                .None => (raw_selector, false)
+            }
+        let default_selector = spaceman.DisplaySelector.default_for(workspace).to_str()
+        let switch_hint = spaceman.ShortcutCatalog.workspace_switch_hint(shortcuts, workspace)
+        let raw_launches = config.workspace_launches(workspace)
+        let launches = Vec.with_capacity<str>(raw_launches.len())
+        for bundle in raw_launches {
+            launches.push(bundle.clone())
+        }
+        out.push(spaceman.macos.SettingsWindow.Workspace {
+            workspace
+            label: workspace.to_str()
+            is_named
+            is_active: settings_workspace_is_active(workspace, active_workspaces)
+            assigned_selector
+            default_selector
+            assigned_connected
+            switch_hint
+            launches
+        })
+    }
+    out
+}
+
+/// Applies a `Host.outputs()` read to cached Settings display state. Records the attempt timestamp
+/// and clears `displays_dirty` even on `.None` (matching oracle `agent/src/panes/workspaces.rs`) so
+/// a persistent failure retries on `SETTINGS_DISPLAYS_REFRESH_MS` instead of rebuilding Settings on
+/// every pump, while preserving the previous `cached_outputs`.
+priv fn settings_apply_displays_read(
+    mut settings: SettingsHostState,
+    move fresh: Option<spaceman.runtime.DisplayOutputs>,
+    now: std.time.Instant,
+) -> Option<spaceman.runtime.DisplayOutputs> {
+    settings.displays_dirty = false
+    settings.last_displays_refresh = now
+    match move fresh {
+        .Some(outputs) => {
+            settings.cached_outputs = .Some(outputs.clone())
+            .Some(outputs)
+        }
+        .None => settings.cached_outputs.clone()
+    }
+}
+
+priv fn settings_displays_refresh_due(
+    settings: SettingsHostState,
+    now: std.time.Instant,
+) -> bool {
+    if settings.displays_dirty {
+        return true
+    }
+    (settings.pane is .Workspaces || settings.cached_outputs.is_none())
+        && spaceman.duration_ge(
+            spaceman.elapsed_since(settings.last_displays_refresh, now),
+            spaceman.duration_from_ms(SETTINGS_DISPLAYS_REFRESH_MS),
+        )
+}
+
+priv fn refresh_settings_displays_if_due(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    now: std.time.Instant,
+) -> Option<spaceman.runtime.DisplayOutputs> needs { spaceman.macos.Host } {
+    let (need_refresh, cached) = state.with_mutex { s =>
+        (settings_displays_refresh_due(s.settings, now), s.settings.cached_outputs.clone())
+    }
+    if !need_refresh {
+        return cached
+    }
+    let fresh = (try spaceman.macos.Host.outputs()).ok()
+    state.with_mutex { mut s =>
+        settings_apply_displays_read(mut s.settings, fresh.take(), now)
+    }
+}

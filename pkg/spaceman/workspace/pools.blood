@@ -1,0 +1,510 @@
+/// Per-display workspace pools (`1..=10` per display) when `settings.per_display_workspaces` is on.
+///
+/// Pool `0` holds the main display's numbered workspaces (`WorkspaceId(1..=10)`), while pools
+/// `1..=WORKSPACE_EXTRA_DISPLAY_POOLS` hold extra connected displays' independent `1..=10` sets.
+namespace spaceman
+
+pub fn Workspaces.pool_mode(ws: Workspaces) -> WorkspacePoolMode {
+    ws.pool_mode
+}
+
+pub fn Workspaces.is_per_display(ws: Workspaces) -> bool {
+    ws.pool_mode is .PerDisplay
+}
+
+pub fn Workspaces.set_pool_mode(mut ws: Workspaces, mode: WorkspacePoolMode) {
+    ws.set_pool_mode_with(mode, Workspaces.default_assignment)
+}
+
+pub fn Workspaces.set_pool_mode_with(
+    mut ws: Workspaces,
+    mode: WorkspacePoolMode,
+    fallback: WorkspaceId -> DisplaySelector,
+) {
+    if ws.pool_mode == mode {
+        return
+    }
+    ws.pool_mode = mode
+    match mode {
+        .PerDisplay => {
+            for workspace in WorkspaceId.numbered() {
+                ws.enable(workspace)
+                ws.assignments[workspace.index()] = .Main
+            }
+            let main_needs_reset = match ws.displays.lane(.Main) {
+                .Some(active) => active.pool() != .Some(0) && active.letter().is_none()
+                .None => true
+            }
+            if main_needs_reset {
+                let _ = ws.displays.set_lane(.Main, WorkspaceId.one())
+            }
+            let fronts = ws.displays.fronts()
+            let stale_non_main: Vec<DisplaySelector> = []
+            for (lane, active) in ws.displays.lanes() {
+                if lane != .Main
+                    && (active.pool() == .Some(0)
+                        || (active.letter().is_some()
+                            && !workspace_fronts_contain_lane(fronts, lane)))
+                {
+                    stale_non_main.push(lane.clone())
+                }
+            }
+            for lane in move stale_non_main {
+                ws.displays.remove_lane(lane)
+            }
+            ws.bind_pool_selector(1, .Secondary)
+        }
+        .Shared => {
+            for pool in 1..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+                let _ = ws.rehome_pool_to_main(pool, .Dwindle)
+                ws.disable_pool(pool)
+            }
+            for workspace in WorkspaceId.numbered() {
+                ws.assignments[workspace.index()] = fallback(workspace)
+            }
+            let main_invalid = match ws.displays.lane(.Main) {
+                .Some(active) => !ws.is_enabled(active) || ws.assignments[active.index()] != .Main
+                .None => true
+            }
+            if main_invalid {
+                for candidate in WorkspaceId.all() {
+                    if ws.is_enabled(candidate) && ws.assignments[candidate.index()] == .Main {
+                        let _ = ws.displays.set_lane(.Main, candidate)
+                        break
+                    }
+                } else {
+                    ws.displays.remove_lane(.Main)
+                }
+            }
+            let fronts = ws.displays.fronts()
+            let stale_non_main: Vec<DisplaySelector> = []
+            for (selector, active) in ws.displays.lanes() {
+                if selector != .Main
+                    && (!ws.is_enabled(active)
+                        || ws.assignments[active.index()] != selector
+                        || (active.letter().is_some()
+                            && !workspace_fronts_contain_lane(fronts, selector)))
+                {
+                    stale_non_main.push(selector.clone())
+                }
+            }
+            for selector in move stale_non_main {
+                ws.displays.remove_lane(selector)
+            }
+            for workspace in WorkspaceId.all() {
+                if !ws.is_enabled(workspace) {
+                    continue
+                }
+                let selector = ws.assignment(workspace)
+                if ws.displays.lane(selector).is_none() {
+                    let _ = ws.displays.set_lane(selector, workspace)
+                }
+            }
+        }
+    }
+}
+
+pub fn Workspaces.pool_for_selector(ws: Workspaces, selector: DisplaySelector) -> Option<u64> {
+    if selector == .Main {
+        return .Some(0)
+    }
+    for pool in 1..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+        if WorkspaceId.for_pool(pool, 1) is .Some(first)
+            && ws.is_enabled(first)
+            && ws.assignments[first.index()] == selector
+        {
+            return .Some(pool)
+        }
+    }
+    .None
+}
+
+pub fn Workspaces.bind_pool_selector(mut ws: Workspaces, pool: u64, selector: DisplaySelector) {
+    for number in 1..=WORKSPACE_NUMBERED_COUNT {
+        if WorkspaceId.for_pool(pool, number.to_u8()) is .Some(id) {
+            ws.enable(id)
+            ws.assignments[id.index()] = selector.clone()
+        }
+    }
+    let current = ws.displays.lane(selector)
+    let fronts = ws.displays.fronts()
+    let preserve_named = match current {
+        .Some(active) => active.letter().is_some() && workspace_fronts_contain_lane(fronts, selector)
+        .None => false
+    }
+    let wrong_pool = match current {
+        .Some(active) => active.pool() != .Some(pool)
+        .None => true
+    }
+    if !preserve_named && wrong_pool {
+        if WorkspaceId.for_pool(pool, 1) is .Some(first) {
+            let _ = ws.displays.set_lane(selector, first)
+        }
+    }
+}
+
+pub fn Workspaces.upgrade_pool_selector(
+    mut ws: Workspaces,
+    pool: u64,
+    source: DisplaySelector,
+    target: DisplaySelector,
+) {
+    if source == target {
+        return
+    }
+    for number in 1..=WORKSPACE_NUMBERED_COUNT {
+        if WorkspaceId.for_pool(pool, number.to_u8()) is .Some(id) {
+            ws.assignments[id.index()] = target.clone()
+        }
+    }
+    let moved_prev = ws.displays.previous(source).filter { id => id.pool() == .Some(pool) }
+    if moved_prev.is_some() {
+        ws.displays.remove_previous(source)
+    }
+    let fronts = ws.displays.fronts()
+    let preserve_named = match ws.displays.lane(target) {
+        .Some(active) => active.letter().is_some() && workspace_fronts_contain_lane(fronts, target)
+        .None => false
+    }
+    if ws.displays.lane(source) is .Some(active) && active.pool() == .Some(pool) {
+        ws.displays.rename_front_lanes(source, target)
+        ws.displays.remove_lane(source)
+        if !preserve_named {
+            let _ = ws.displays.set_lane(target, active)
+        }
+    } else if !preserve_named {
+        if WorkspaceId.for_pool(pool, 1) is .Some(first) {
+            let _ = ws.displays.set_lane(target, first)
+        }
+    }
+    if moved_prev is .Some(prev) {
+        ws.displays.set_previous(target, prev)
+    }
+}
+
+pub fn Workspaces.claim_free_pool(mut ws: Workspaces, selector: DisplaySelector) -> Option<u64> {
+    if ws.pool_for_selector(selector) is .Some(existing) {
+        return .Some(existing)
+    }
+    for pool in 1..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+        if WorkspaceId.for_pool(pool, 1) is .Some(first) && !ws.is_enabled(first) {
+            ws.bind_pool_selector(pool, selector)
+            return .Some(pool)
+        }
+    }
+    .None
+}
+
+pub fn Workspaces.prune_unfronted_per_display_named_lanes(mut ws: Workspaces) {
+    if !ws.is_per_display() {
+        return
+    }
+    let fronts = ws.displays.fronts()
+    if fronts.is_empty() {
+        return
+    }
+    let abandoned: Vec<DisplaySelector> = []
+    for (selector, active) in ws.displays.lanes() {
+        if selector != .Main
+            && active.letter().is_some()
+            && !workspace_fronts_contain_lane(fronts, selector)
+        {
+            abandoned.push(selector.clone())
+        }
+    }
+    for selector in move abandoned {
+        if ws.displays.lane(selector) is .Some(active) {
+            match workspace_fallback_lane_replacement(ws, selector, active) {
+                .Some(replacement) => {
+                    let _ = ws.displays.set_lane(selector, replacement)
+                }
+                .None => ws.displays.remove_lane(selector)
+            }
+        }
+    }
+}
+
+pub fn Workspaces.disable_pool(mut ws: Workspaces, pool: u64) {
+    if pool == 0 || pool > WORKSPACE_EXTRA_DISPLAY_POOLS {
+        return
+    }
+    ws.prune_unfronted_per_display_named_lanes()
+    let selector = WorkspaceId.for_pool(pool, 1).map { move id => ws.assignment(id) }
+    for number in 1..=WORKSPACE_NUMBERED_COUNT {
+        if WorkspaceId.for_pool(pool, number.to_u8()) is .Some(id) {
+            let index = id.index()
+            let _ = ws.enabled.remove(id)
+            ws.assignments[index] = .Secondary
+            ws.last_focused[index] = .None
+            ws.last_focused_float[index] = .None
+            ws.decks[index] = .Split
+            if ws.engines[index].is_empty() {
+                ws.engines[index].restore_layout(LayoutTree.default())
+            }
+        }
+    }
+    if selector is .Some(lane)
+        && ws.displays.lane(lane) is .Some(active)
+        && active.pool() == .Some(pool)
+    {
+        ws.displays.remove_lane(lane)
+    }
+    ws.displays.retain_previous { _, id => id.pool() != .Some(pool) }
+}
+
+priv fn Workspaces.promote_rehomed_intent(
+    mut ws: Workspaces,
+    target: WorkspaceId,
+    deck: DeckMode,
+    last_focused: Option<SlotId>,
+) {
+    if deck.is_monocle() {
+        ws.set_deck(target, .Monocle)
+    }
+    if last_focused is .Some(slot) && ws.has_slot(target, slot) {
+        ws.last_focused[target.index()] = .Some(slot)
+    }
+}
+
+/// Moves every slot and float from `pool`'s `1..=10` into Main's `1..=10`, returning every
+/// window moved alongside `(source, target)`. When a Main destination starts empty, it
+/// inherits the rehomed workspace's `DeckMode.Monocle` and `last_focused` active-tile intent.
+pub fn Workspaces.rehome_pool_to_main(
+    mut ws: Workspaces,
+    pool: u64,
+    mode: LayoutMode,
+) -> Vec<(PhysicalWindowId, WorkspaceId, WorkspaceId)> {
+    let moved: Vec<(PhysicalWindowId, WorkspaceId, WorkspaceId)> = []
+    if pool == 0 || pool > WORKSPACE_EXTRA_DISPLAY_POOLS {
+        return moved
+    }
+    for number in 1..=WORKSPACE_NUMBERED_COUNT {
+        let num = number.to_u8()
+        let .Some(source) = WorkspaceId.for_pool(pool, num) else {
+            continue
+        }
+        let target = WorkspaceId.from_index(number - 1)
+        let target_was_empty = ws.engines[target.index()].is_empty()
+        let source_deck = ws.decks[source.index()]
+        let source_last_focused = ws.last_focused[source.index()]
+        let slots = ws.engines[source.index()].take_all_slots(mode, Rect {})
+        for slot in move slots {
+            let window = slot.identity_window()
+            ws.engines[target.index()].insert_slot_with(move slot, mode, Rect {}, .None)
+            moved.push((window, source, target))
+        }
+        if target_was_empty {
+            ws.promote_rehomed_intent(target, source_deck, source_last_focused)
+        }
+        for window in ws.rehome_residency(source, target) {
+            moved.push((window, source, target))
+        }
+        ws.prune_intents(source)
+    }
+    moved
+}
+
+priv fn workspace_saved_display_pools(ws: Workspaces) -> Vec<WorkspaceState.DisplayPool> {
+    if !ws.is_per_display() {
+        return []
+    }
+    let default_layout = LayoutTree.default()
+    let all_floats = ws.floating_entries()
+    let pools: Vec<WorkspaceState.DisplayPool> = []
+    for pool in 1..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+        let .Some(first) = WorkspaceId.for_pool(pool, 1) else {
+            continue
+        }
+        if !ws.is_enabled(first) {
+            continue
+        }
+        let selector = ws.assignment(first)
+        let ids = Vec.with_capacity<WorkspaceId>(WORKSPACE_NUMBERED_COUNT)
+        for number in 1..=WORKSPACE_NUMBERED_COUNT {
+            if WorkspaceId.for_pool(pool, number.to_u8()) is .Some(id) {
+                ids.push(id)
+            }
+        }
+        let has_engine_content = ids.any { id =>
+            let index = id.index()
+            !ws.engines[index].is_empty() || ws.engines[index].layout() != default_layout
+        }
+        let has_float_content = all_floats.any { entry => entry.1.pool() == .Some(pool) }
+        let has_content = has_engine_content || has_float_content
+        let active = ws.displays.lane(selector).filter { id => id.pool() == .Some(pool) }
+        // Skip the untouched placeholder Secondary pool when nothing has used it yet.
+        if selector == .Secondary
+            && !has_content
+            && active == .Some(first)
+            && ws.displays.previous(selector).is_none()
+        {
+            continue
+        }
+        let active_ws = (active ?? first).canonical()
+        let previous_in_pool = ws.displays.previous(selector).filter { id =>
+            id.pool() == .Some(pool)
+                && match active {
+                    .Some(active_pool_ws) => id != active_pool_ws
+                    .None => true
+                }
+        }
+        let previous = previous_in_pool.map { move id => id.canonical() }
+        let layouts = Vec.with_capacity<LayoutTree>(ids.len())
+        let slots = Vec.with_capacity<Vec<WorkspaceState.Slot>>(ids.len())
+        let focused_vec = Vec.with_capacity<Option<SlotId>>(ids.len())
+        let deck_vec = Vec.with_capacity<bool>(ids.len())
+        for id in ids {
+            let index = id.index()
+            let layout = ws.engines[index].layout().to_owned()
+            let saved_slots = [WorkspaceState.Slot.new(slot, layout) for slot in ws.engines[index].slots()]
+            layouts.push(move layout)
+            slots.push(move saved_slots)
+            focused_vec.push(ws.last_focused[index])
+            deck_vec.push(ws.decks[index].is_monocle())
+        }
+        // `all_floats` comes from `WindowTable`'s `BTreeMap`, so keys are already in ascending order.
+        let floating: Vec<(PhysicalWindowId, WorkspaceId)> = [
+            (window, owner.canonical())
+            for (window, owner) in all_floats
+            if owner.pool() == .Some(pool)
+        ]
+        pools.push(WorkspaceState.DisplayPool {
+            selector: move selector
+            active: active_ws
+            previous
+            layouts: move layouts
+            slots: move slots
+            floating: move floating
+            last_focused: workspace_trimmed(move focused_vec) { item => item.is_some() }
+            fullscreen_layout: workspace_trimmed(move deck_vec) { enabled => enabled }
+        })
+    }
+    pools.sort_by { left, right => std.Ord.cmp(left.selector, right.selector) }
+    pools
+}
+
+priv fn workspace_restore_display_pools(
+    mut ws: Workspaces,
+    move pools: Vec<WorkspaceState.DisplayPool>,
+    restored_named_lanes: std.BTreeSet<DisplaySelector>,
+) {
+    if pools.is_empty() {
+        return
+    }
+    if !ws.is_per_display() {
+        // If per_display_workspaces was turned off while stopped, merge saved pool windows
+        // into Main's 1..=10 so no parked window is ever left unowned.
+        for saved_pool in move pools {
+            let slot_count = std.num.min(saved_pool.slots.len(), WORKSPACE_NUMBERED_COUNT)
+            for index in 0..slot_count {
+                let target = WorkspaceId.from_index(index)
+                let target_was_empty = ws.engines[target.index()].is_empty()
+                for saved in saved_pool.slots[index] {
+                    let slot = workspace_reset_unresolved_since(saved.slot())
+                    ws.engines[target.index()].insert_slot(move slot)
+                }
+                if target_was_empty {
+                    let monocle = if index < saved_pool.fullscreen_layout.len() {
+                        saved_pool.fullscreen_layout[index]
+                    } else {
+                        false
+                    }
+                    let deck: DeckMode = if monocle { .Monocle } else { .Split }
+                    let last_focused: Option<SlotId> = if index < saved_pool.last_focused.len() {
+                        saved_pool.last_focused[index]
+                    } else {
+                        .None
+                    }
+                    ws.promote_rehomed_intent(target, deck, last_focused)
+                }
+            }
+            for (window, workspace) in saved_pool.floating {
+                if ws.workspace_of_any(window).is_none() {
+                    ws.float(window, workspace.canonical(), .Restored)
+                }
+            }
+        }
+        return
+    }
+    for pool in 1..=WORKSPACE_EXTRA_DISPLAY_POOLS {
+        ws.disable_pool(pool)
+    }
+    let offset: u64 = 0
+    for saved_pool in move pools {
+        if offset >= WORKSPACE_EXTRA_DISPLAY_POOLS {
+            break
+        }
+        let pool = offset + 1
+        offset += 1
+        let saved_named: Option<WorkspaceId> = if restored_named_lanes.contains(saved_pool.selector) {
+            ws.displays.lane(saved_pool.selector).filter { id => id.letter().is_some() }
+        } else {
+            .None
+        }
+        ws.bind_pool_selector(pool, saved_pool.selector)
+        if saved_named is .Some(named) {
+            let _ = ws.displays.set_lane(saved_pool.selector, named)
+        }
+        let slot_count = std.num.min(saved_pool.slots.len(), WORKSPACE_NUMBERED_COUNT)
+        for index in 0..slot_count {
+            let .Some(workspace) = WorkspaceId.for_pool(pool, (index + 1).to_u8()) else {
+                continue
+            }
+            let ws_index = workspace.index()
+            for saved in saved_pool.slots[index] {
+                let slot = workspace_reset_unresolved_since(saved.slot())
+                ws.engines[ws_index].insert_slot(move slot)
+            }
+            let layout = if index < saved_pool.layouts.len() {
+                saved_pool.layouts[index].clone()
+            } else {
+                let weights = [(saved.id, saved.weight) for saved in saved_pool.slots[index]]
+                LayoutTree.weighted_flat(Axis.default(), weights)
+            }
+            ws.engines[ws_index].restore_layout(move layout)
+        }
+        if saved_named.is_none() {
+            if saved_pool.active.number() is .Some(number) {
+                if WorkspaceId.for_pool(pool, number) is .Some(active) {
+                    let _ = ws.displays.set_lane(saved_pool.selector, active)
+                }
+            }
+        }
+        if saved_pool.previous is .Some(prev_saved) {
+            if prev_saved.number() is .Some(prev_num) {
+                if WorkspaceId.for_pool(pool, prev_num) is .Some(prev)
+                    && ws.displays.lane(saved_pool.selector) != .Some(prev)
+                {
+                    ws.displays.set_previous(saved_pool.selector, prev)
+                }
+            }
+        }
+        for (window, saved_ws) in saved_pool.floating {
+            if saved_ws.number() is .Some(number) {
+                if WorkspaceId.for_pool(pool, number) is .Some(target)
+                    && ws.workspace_of_any(window).is_none()
+                {
+                    ws.float(window, target, .Restored)
+                }
+            }
+        }
+        for number in 1..=WORKSPACE_NUMBERED_COUNT {
+            let .Some(workspace) = WorkspaceId.for_pool(pool, number.to_u8()) else {
+                continue
+            }
+            let index = number - 1
+            let focused: Option<SlotId> = if index < saved_pool.last_focused.len() {
+                saved_pool.last_focused[index].filter { slot => ws.has_slot(workspace, slot) }
+            } else {
+                .None
+            }
+            ws.last_focused[workspace.index()] = focused
+            let monocle = if index < saved_pool.fullscreen_layout.len() {
+                saved_pool.fullscreen_layout[index]
+            } else {
+                false
+            }
+            ws.set_deck(workspace, if monocle { .Monocle } else { .Split })
+        }
+    }
+}

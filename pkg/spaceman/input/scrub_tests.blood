@@ -1,0 +1,197 @@
+namespace spaceman
+
+priv fn sample_scrub_fingers_at(x: f64, y: f64, count: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..count {
+        out.push((x + (i.to_f64() - (count.to_f64() - 1.0) / 2.0) * 0.02, y))
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scrub_frame_no_alloc(
+    mut tracker: ScrubTracker,
+    at: f64,
+    touches: [(f64, f64)],
+) -> Option<ScrubEvent> {
+    tracker.frame(at, touches)
+}
+
+test "half step threshold matches short normal and long presets" {
+    let presets: [Swipe.Threshold; 3] = [
+        Swipe.Threshold.short(),
+        Swipe.Threshold.normal(),
+        Swipe.Threshold.long(),
+    ]
+    let empty: Vec<(f64, f64)> = []
+    for threshold in presets {
+        let half = threshold.fraction()
+        let tracker = ScrubTracker.new(.Three, threshold)
+        assert tracker.frame(0.0, sample_scrub_fingers_at(0.70, 0.5, 3)).is_none()
+
+        // Just shy of half a step: engages HUD, target remains 0, lifting cancels.
+        let before = tracker.frame(0.02, sample_scrub_fingers_at(0.70 - half * 0.90, 0.5, 3))
+        assert before is .Some(.Update { target_offset: 0, .. })
+        assert tracker.frame(0.04, empty) == .Some(.Cancel)
+
+        // Crossing the exact half-step threshold selects +1 and commits +1 on lift.
+        assert tracker.frame(0.10, sample_scrub_fingers_at(0.70, 0.5, 3)).is_none()
+        let at_half = tracker.frame(0.12, sample_scrub_fingers_at(0.70 - half, 0.5, 3))
+        assert at_half is .Some(.Update { progress, target_offset })
+            && (progress.to_f64() - 0.5).abs() < 0.0001
+            && target_offset == 1
+        assert tracker.frame(0.14, empty) == .Some(.Commit(1))
+    }
+}
+
+test "multi workspace forward glide and mid gesture reversal snap without overshoot" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.short())
+    let empty: Vec<(f64, f64)> = []
+    // Short = 6%, so one full workspace step = 12% (0.12).
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.90, 0.5, 3)).is_none()
+
+    // Glide forward 3 steps (1 -> 4): 0.36 travel = 3.0 steps.
+    let last: Option<ScrubEvent> = .None
+    let limit: u64 = 13
+    for step in 1..limit {
+        let x = 0.90 - step.to_f64() * 0.03
+        last = tracker.frame(step.to_f64() * 0.01, sample_scrub_fingers_at(x, 0.5, 3))
+    }
+    assert last is .Some(.Update { progress, target_offset })
+        && (progress.to_f64() - 3.0).abs() < 0.0001
+        && target_offset == 3
+
+    // Reverse back toward +1 (1 -> 4 -> 2): travel 0.144 = 1.2 steps -> highlights +1.
+    let reversed = tracker.frame(0.20, sample_scrub_fingers_at(0.90 - 0.144, 0.5, 3))
+    assert reversed is .Some(.Update { progress, target_offset })
+        && (progress.to_f64() - 1.2).abs() < 0.0001
+        && target_offset == 1
+
+    // Lift commits strictly +1 (what was highlighted at lift, zero overshoot).
+    assert tracker.frame(0.22, empty) == .Some(.Commit(1))
+}
+
+test "returning to origin cancels cleanly even with slight vertical drift" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    let empty: Vec<(f64, f64)> = []
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.60, 0.50, 3)).is_none()
+    // Move to +1 (0.18 left -> 0.6 step).
+    assert tracker.frame(0.05, sample_scrub_fingers_at(0.42, 0.50, 3)) is .Some(.Update { target_offset: 1, .. })
+    // Slide back to origin while drifting vertically by 0.05: must stay scrubbing and track 0.
+    let back = tracker.frame(0.10, sample_scrub_fingers_at(0.58, 0.55, 3))
+    assert back is .Some(.Update { target_offset: 0, .. })
+    // Lift cancels instead of committing.
+    assert tracker.frame(0.12, empty) == .Some(.Cancel)
+    assert !tracker.is_scrubbing()
+}
+
+test "natural scrolling off inverts progress target and commit direction" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    let empty: Vec<(f64, f64)> = []
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.60, 0.5, 3)).is_none()
+    // Moving fingers left is +1 with Natural, -1 with Standard.
+    let raw = tracker.frame(0.05, sample_scrub_fingers_at(0.30, 0.5, 3)).get()?
+    assert raw.for_scroll_direction(.Natural) == .Update { progress: 1.0, target_offset: 1 }
+    assert raw.for_scroll_direction(.Standard) == .Update { progress: -1.0, target_offset: -1 }
+    let commit = tracker.frame(0.08, empty).get()?
+    assert commit.for_scroll_direction(.Natural) == .Commit(1)
+    assert commit.for_scroll_direction(.Standard) == .Commit(-1)
+}
+
+test "vertical mission control and two finger scroll never engage scrub" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    let empty: Vec<(f64, f64)> = []
+    // Two-finger horizontal scroll never engages.
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.60, 0.50, 2)).is_none()
+    assert tracker.frame(0.02, sample_scrub_fingers_at(0.20, 0.50, 2)).is_none()
+    assert !tracker.is_scrubbing()
+
+    // Three-finger vertical swipe (Mission Control) disqualifies the gesture even if
+    // the fingers later drift horizontally before lifting.
+    assert tracker.frame(0.10, sample_scrub_fingers_at(0.50, 0.30, 3)).is_none()
+    assert tracker.frame(0.12, sample_scrub_fingers_at(0.51, 0.40, 3)).is_none()
+    assert tracker.frame(0.14, sample_scrub_fingers_at(0.20, 0.42, 3)).is_none()
+    assert !tracker.is_scrubbing()
+    assert tracker.frame(0.16, empty).is_none()
+}
+
+test "three and four finger modes ignore other counts and four to three drops" {
+    let empty: Vec<(f64, f64)> = []
+    // 3-finger mode ignores 4-finger swipes and 4 -> 3 peel-off.
+    let three = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    assert three.frame(0.0, sample_scrub_fingers_at(0.70, 0.5, 4)).is_none()
+    assert three.frame(0.02, sample_scrub_fingers_at(0.40, 0.5, 4)).is_none()
+    assert three.frame(0.04, sample_scrub_fingers_at(0.20, 0.5, 3)).is_none()
+    assert !three.is_scrubbing()
+    assert three.frame(0.06, empty).is_none()
+
+    // 4-finger mode allows 3 fingers landing before the 4th joins, then tracks 4 fingers.
+    let four = ScrubTracker.new(.Four, Swipe.Threshold.normal())
+    assert four.frame(0.0, sample_scrub_fingers_at(0.70, 0.5, 3)).is_none()
+    assert four.frame(0.01, sample_scrub_fingers_at(0.70, 0.5, 4)).is_none()
+    assert four.frame(0.04, sample_scrub_fingers_at(0.40, 0.5, 4)) is .Some(.Update { target_offset: 1, .. })
+    // Dropping 4 -> 3 on lift commits immediately without jumping to the 3-finger centroid.
+    assert four.frame(0.06, sample_scrub_fingers_at(0.95, 0.5, 3)) == .Some(.Commit(1))
+    // Subsequent peel-off frames while Spent emit nothing.
+    assert four.frame(0.07, sample_scrub_fingers_at(0.95, 0.5, 2)).is_none()
+    assert four.frame(0.08, empty).is_none()
+}
+
+test "peel off commits last full count selection and motionless pause still commits" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    let empty: Vec<(f64, f64)> = []
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.80, 0.5, 3)).is_none()
+    assert tracker.frame(0.05, sample_scrub_fingers_at(0.50, 0.5, 3)) is .Some(.Update { target_offset: 1, .. })
+    // User holds 3 fingers completely still for 1.5s while reading the HUD, then lifts.
+    assert tracker.frame(1.55, empty) == .Some(.Commit(1))
+
+    // Peel-off 3 -> 2 -> 1 -> 0 commits immediately on 3 -> 2 with the 3-finger target.
+    assert tracker.frame(2.0, sample_scrub_fingers_at(0.80, 0.5, 3)).is_none()
+    assert tracker.frame(2.05, sample_scrub_fingers_at(0.20, 0.5, 3)) is .Some(.Update { target_offset: 2, .. })
+    assert tracker.frame(2.07, sample_scrub_fingers_at(0.90, 0.5, 2)) == .Some(.Commit(2))
+    assert tracker.frame(2.09, sample_scrub_fingers_at(0.90, 0.5, 1)).is_none()
+    assert tracker.frame(2.11, empty).is_none()
+}
+
+test "stale timeout and cancel fail open without committing" {
+    let tracker = ScrubTracker.new(.Three, Swipe.Threshold.normal())
+    let empty: Vec<(f64, f64)> = []
+    assert tracker.frame(0.0, sample_scrub_fingers_at(0.80, 0.5, 3)).is_none()
+    assert tracker.frame(0.05, sample_scrub_fingers_at(0.50, 0.5, 3)) is .Some(.Update { target_offset: 1, .. })
+    // Missed lift: 2-finger scroll arrives 0.8s later (> SWIPE_STALE_SECONDS) -> fails safe with Cancel.
+    assert tracker.frame(0.85, sample_scrub_fingers_at(0.50, 0.5, 2)) == .Some(.Cancel)
+    assert !tracker.is_scrubbing()
+
+    // Long gap past SCRUB_HOLD_STALE_SECONDS also cancels safely.
+    assert tracker.frame(2.0, sample_scrub_fingers_at(0.80, 0.5, 3)).is_none()
+    assert tracker.frame(2.05, sample_scrub_fingers_at(0.50, 0.5, 3)).is_some()
+    assert tracker.frame(2.05 + SCRUB_HOLD_STALE_SECONDS + 0.5, empty) == .Some(.Cancel)
+
+    // Explicit cancel (e.g. pointer press / Three Finger Drag) cancels and spends gesture.
+    assert tracker.frame(10.0, sample_scrub_fingers_at(0.80, 0.5, 3)).is_none()
+    assert tracker.frame(10.05, sample_scrub_fingers_at(0.50, 0.5, 3)).is_some()
+    assert tracker.cancel() == .Some(.Cancel)
+    assert tracker.frame(10.08, sample_scrub_fingers_at(0.20, 0.5, 3)).is_none()
+    assert tracker.frame(10.10, empty).is_none()
+}
+
+test "scrub frame is zero alloc and handles explicit lift and nan timestamps" {
+    let tracker = ScrubTracker.default()
+    let start: [(f64, f64); 3] = [(0.78, 0.5), (0.80, 0.5), (0.82, 0.5)]
+    let moved: [(f64, f64); 3] = [(0.48, 0.5), (0.50, 0.5), (0.52, 0.5)]
+    let two: [(f64, f64); 2] = [(0.49, 0.5), (0.51, 0.5)]
+    assert scrub_frame_no_alloc(mut tracker, 0.0, start).is_none()
+    assert scrub_frame_no_alloc(mut tracker, 0.05, moved) is .Some(.Update { target_offset: 1, .. })
+    assert scrub_frame_no_alloc(mut tracker, 0.08, start[0..0]) == .Some(.Commit(1))
+
+    // Explicit lift after a motionless pause > 0.5s (within 4.0s) commits and reports release.
+    assert tracker.frame(1.0, start).is_none()
+    assert tracker.frame(1.05, moved).is_some()
+    assert tracker.frame_outcome(2.0, two, .Lifted) == (.Some(.Commit(1)), true)
+    assert tracker.frame(2.05, start[0..0]).is_none()
+
+    // NaN timestamp is treated as stale (outside 0..=SCRUB_HOLD_STALE_SECONDS) and cancels safely.
+    assert tracker.frame(3.0, start).is_none()
+    assert tracker.frame(3.05, moved).is_some()
+    assert tracker.frame_outcome(std.f64.NAN, moved, .None) == (.Some(.Cancel), false)
+}

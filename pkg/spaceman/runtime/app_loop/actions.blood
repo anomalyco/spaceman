@@ -1,0 +1,451 @@
+/// Main-thread action draining, automatic-tiling startup/resume, exit initiation, and
+/// `Terminate` upgrade. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Starts automatic tiling once the worker, Accessibility, and hotkeys are available.
+///
+/// `origin` distinguishes an explicit user resume (`.Manual`) from internal starts (Accessibility
+/// granted, setup tour finished, failed-update recovery, or auto-resume). An internal start
+/// respects `pause_on_builtin_display` immediately instead of briefly tiling on an undocked
+/// laptop or suppressing auto-pause for the session.
+priv fn agent_start_automatic(
+    mut agent: AppLoop,
+    origin: StartOrigin,
+) needs { LoopHost, spaceman.InputPort } {
+    if worker_dispatch_is_gone(agent.worker) {
+        agent.awaiting_accessibility = false
+        let _ = setup_requests_take_pending_start(mut agent.setup)
+        agent.ui_dirty = true
+        LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+        return
+    }
+    let trusted = agent_refresh_accessibility(mut agent)
+    if !trusted {
+        setup_requests_note_pending_start(mut agent.setup, origin)
+        agent.awaiting_accessibility = true
+        agent.last_error = .Some(LoopHost.permission_required_error())
+        agent.ui_dirty = true
+        LoopHost.set_status_text(LoopHost.permission_paused_status())
+        return
+    }
+    let effective_origin = setup_requests_consume_start(mut agent.setup, origin)
+    agent.awaiting_accessibility = false
+    let topology: Option<DisplayTopology> = if agent.pause_on_builtin_display {
+        LoopHost.display_topology()
+    } else {
+        .None
+    }
+    let pause_state: spaceman.ToggleState = if agent.pause_on_builtin_display { .On } else { .Off }
+    if builtin_display_on_start(
+        mut agent.builtin_display,
+        effective_origin,
+        pause_state,
+        topology,
+    ) is .AutoPause {
+        agent_release_hotkeys(mut agent)
+        setup_requests_clear_arrangement(mut agent.setup)
+        if !status_is_retained_update(agent.last_error)
+            && !status_is_shortcuts_not_applied(agent.last_error)
+        {
+            agent.last_error = .None
+        }
+        agent.ui_dirty = true
+        LoopHost.set_status_automatic(.Off)
+        LoopHost.set_status_text(agent_paused_status(agent))
+        LoopHost.log("auto-paused tiling: built-in display only")
+        LoopHost.publish_toast(UiHudEvent.Toast.paused(TOAST_PAUSED))
+        return
+    }
+    match try agent.input.start() {
+        .Ok(()) => {}
+        .Err(error) => {
+            let message = move error.message
+            let status = message.clone()
+            agent.last_error = .Some(move message)
+            agent.ui_dirty = true
+            worker_dispatch_request_restore(mut agent.worker, .Restore)
+            LoopHost.set_status_text(status)
+            return
+        }
+    }
+    agent.automatic = true
+    agent.session_lock_noted = false
+    agent.pending_session_lock_at = .None
+    let _ = LoopHost.take_session_locked()
+    agent_listen_for_input(mut agent)
+    agent_sync_option_click_guard(mut agent)
+    // Dispatch clears cancellation before each non-stop send; never un-cancel a command still
+    // running (for example after a restart deadline resumes automatic tiling while busy).
+    if !worker_dispatch_is_busy(agent.worker) {
+        LoopHost.set_cancelled(.Off)
+    }
+    LoopHost.invalidate_events()
+    agent.ui_dirty = true
+    LoopHost.set_status_automatic(.On)
+    let status = status_automatic_started(mut agent.last_error, agent.scope.automatic_status())
+    LoopHost.set_status_text(status)
+    agent_queue_arrangement(mut agent)
+}
+
+priv fn agent_resume_ending_pause_retries(
+    mut agent: AppLoop,
+) needs { LoopHost, spaceman.InputPort } {
+    let worker = agent.worker
+    let retry = agent.next_restore_retry
+    let exit_state: ExitState = if agent.exit_intent.is_some() { .Exiting } else { .Running }
+    let saved_retry = app_loop_end_pause_retries(mut worker, mut retry, exit_state)
+    agent.worker = worker
+    agent.next_restore_retry = retry
+    // An explicit start also ends a first-run tour's hold.
+    let _ = tiling_startup_finished(mut agent.startup_tiling)
+    LoopHost.clear_paused_after_skip()
+    agent_start_automatic(mut agent, .Manual)
+    if saved_retry is .Some(previous) && !agent.automatic {
+        let after_worker = agent.worker
+        let after_retry = agent.next_restore_retry
+        app_loop_rearm_pause_retries(mut after_worker, mut after_retry, previous)
+        agent.worker = after_worker
+        agent.next_restore_retry = after_retry
+    }
+}
+
+priv fn agent_begin_exit(
+    mut agent: AppLoop,
+    intent: ExitIntent,
+) needs { LoopHost, spaceman.InputPort } {
+    LoopHost.close_permission_guide()
+    let was_automatic = agent.automatic
+    agent.resume_after_update = (intent is .Update) && was_automatic
+    let now = LoopHost.now()
+    // Restart and update cancel at their deadline; quit and terminate exit.
+    let resume: ResumePolicy = if was_automatic { .Resume } else { .StayPaused }
+    agent.pending_restart = match intent {
+        .Restart | .Update => .Some(pending_restart_new(now, resume))
+        _ => .None
+    }
+    agent.pending_quit = match intent {
+        .Quit | .Terminate => .Some(pending_quit_new(now))
+        _ => .None
+    }
+    agent.exit_intent = .Some(intent)
+    agent_stop_automatic_and_restore(mut agent, .Restore)
+    if worker_dispatch_is_busy(agent.worker) {
+        let status = match intent {
+            .Quit => "Restoring windows..."
+            .Restart => "Restarting \u{00b7} restoring windows..."
+            .Update => "Update ready \u{00b7} restoring windows..."
+            .Terminate => "Terminating \u{00b7} restoring windows..."
+        }
+        LoopHost.set_status_text(status)
+    } else {
+        agent_cancel_unavailable_exit(mut agent)
+    }
+}
+
+priv fn agent_handle_worker_action(
+    mut agent: AppLoop,
+    move action: spaceman.WorkerAction,
+) needs { LoopHost } {
+    if !agent.automatic {
+        return
+    }
+    let allowed = match action {
+        .Swipe { fingers, .. } => {
+            if !agent.trackpad_swipe || fingers != agent.swipe_fingers {
+                false
+            } else {
+                let pointer = SwipePointerState {
+                    mouse_down: LoopHost.mouse_down()
+                    mouse_was_down: agent.mouse_was_down
+                    gesture_active: gesture_tracker_is_active(agent.gesture_tracker)
+                }
+                admits_action(action, agent.swipe_fingers) { pointer }
+            }
+        }
+        _ => true
+    }
+    if allowed {
+        agent_queue_worker_input(mut agent, .Action { action: move action })
+    }
+}
+
+priv fn agent_handle_ui_action(
+    mut agent: AppLoop,
+    move action: UiAction,
+) needs { LoopHost, spaceman.InputPort } {
+    match move action {
+        .ToggleAutomatic => {
+            if agent.automatic {
+                agent.awaiting_accessibility = false
+                builtin_display_on_manual_pause(mut agent.builtin_display)
+                agent_stop_automatic_and_restore(mut agent, .Restore)
+                let status = if worker_dispatch_is_busy(agent.worker) {
+                    "Paused"
+                } else {
+                    "Paused \u{00b7} worker unavailable"
+                }
+                LoopHost.set_status_text(status)
+            } else if worker_dispatch_is_restoring_or_pending(agent.worker)
+                && (tiling_startup_is_paused_after_skip(agent.startup_tiling)
+                    || !worker_dispatch_is_pause_retry_due(agent.worker))
+            {
+                LoopHost.set_status_text("Restoring windows...")
+            } else if tiling_startup_is_paused_after_skip(agent.startup_tiling) {
+                agent_resume_via_arrange_preview(mut agent)
+            } else {
+                agent_resume_ending_pause_retries(mut agent)
+            }
+        }
+        .FinishSetup => {
+            let origin: StartOrigin = if tiling_startup_is_paused_after_skip(agent.startup_tiling) {
+                .Manual
+            } else {
+                .Automatic
+            }
+            let _ = tiling_startup_finished(mut agent.startup_tiling)
+            LoopHost.clear_paused_after_skip()
+            if !agent.automatic {
+                if worker_dispatch_is_restoring_or_pending(agent.worker) {
+                    // The normal gate starts tiling once restoration ends; leave any staged
+                    // arrangement intact when finishing `Try it` mid-restore.
+                    setup_requests_note_pending_start(mut agent.setup, origin)
+                    agent.awaiting_accessibility = true
+                } else {
+                    agent_start_automatic(mut agent, origin)
+                }
+            }
+            agent.ui_dirty = true
+        }
+        .SkipSetup => agent_skip_setup(mut agent)
+        .PlanSetup => agent_want_inventory(mut agent)
+        .Arrange { arrangement } => agent_arrange(mut agent, move arrangement)
+        .UndoArrangement => agent_undo_arrangement(mut agent)
+        .OpenSettings => match try LoopHost.open_settings() {
+            .Ok(()) => {}
+            .Err(error) => LoopHost.set_status_text("Could not open Settings: ${error.message}")
+        }
+        .OpenAccessibility => {
+            if LoopHost.prompt_accessibility_trust() {
+                LoopHost.close_permission_guide()
+                agent.accessibility_requested = false
+                agent.ui_dirty = true
+            } else {
+                agent.accessibility_requested = true
+                agent.last_accessibility_poll = LoopHost.now()
+                LoopHost.show_permission_guide()
+            }
+        }
+        .SetHud { state } => {
+            // As for `ToggleHud`, the probe's next reading applies the whole saved file.
+            agent.hud = state.is_on()
+            LoopHost.set_status_hud(state)
+            agent.ui_dirty = true
+        }
+        .SetSwipeMode { fingers } => {
+            agent.trackpad_swipe = fingers.is_some()
+            if fingers is .Some(count) {
+                agent.swipe_fingers = count
+            }
+            agent_sync_swipe_monitor(mut agent)
+            agent.ui_dirty = true
+        }
+        .SetSwipeThreshold { threshold } => {
+            agent_set_swipe_threshold(mut agent, threshold)
+            agent.ui_dirty = true
+        }
+        .SetPauseOnBuiltinDisplay { state } => {
+            agent_set_pause_on_builtin_display(mut agent, state)
+            agent.ui_dirty = true
+        }
+        .SetFocusLab { feature, state } => {
+            let enabled = state.is_on()
+            match feature {
+                .FocusBorder => agent.focus_border = enabled
+                .DimInactiveDisplays => agent.dim_inactive_displays = enabled
+                _ => {}
+            }
+            if enabled {
+                LoopHost.invalidate_events()
+            }
+            agent_sync_focus_cues(mut agent)
+            agent.ui_dirty = true
+        }
+        .CheckForUpdates => {
+            agent_clear_update_failed_error(mut agent)
+            LoopHost.updater_check_now()
+            agent.ui_dirty = true
+        }
+        .InstallUpdate => {
+            if !LoopHost.updater_ready() {
+                LoopHost.set_status_text("No update is ready to install")
+            } else {
+                agent_begin_exit(mut agent, .Update)
+            }
+        }
+        .ConfirmUpdateSwitch => {
+            agent_clear_update_failed_error(mut agent)
+            LoopHost.updater_confirm_switch()
+            agent.ui_dirty = true
+        }
+        .DownloadUpdate => {
+            LoopHost.updater_open_download()
+            agent_clear_update_failed_error(mut agent)
+        }
+        .ToggleLaunchAtLogin => {
+            if !LoopHost.request_login(.Toggle) {
+                agent_apply_launch_at_login(mut agent, .Err("settings probe unavailable"))
+            }
+        }
+        .SetLaunchAtLogin { state } => {
+            if !LoopHost.request_login(.Set { state }) {
+                agent_apply_launch_at_login(mut agent, .Err("settings probe unavailable"))
+            }
+        }
+        .Quit => agent_begin_exit(mut agent, .Quit)
+        .SwitchWorkspace { workspace } =>
+            agent_handle_worker_action(mut agent, .SelectWorkspace { workspace })
+        .Retile => agent_handle_worker_action(mut agent, .Retile)
+        .MarkWrong => agent_handle_worker_action(mut agent, .MarkWrong { moment: .None })
+        .WindowOverlay { command } =>
+            agent_handle_worker_action(mut agent, .WindowOverlay { command })
+    }
+}
+
+priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    loop {
+        let .Some(action) = LoopHost.try_recv_action() else {
+            break
+        }
+        if agent.exit_intent.is_some() {
+            match move action {
+                // A logout or shutdown during any in-flight exit supersedes it: keep AppKit's
+                // termination gate pending and switch to the bounded `Terminate` path instead of
+                // cancelling the user's logout or reboot.
+                .Terminate => {
+                    let intent = agent.exit_intent
+                    let restart = agent.pending_restart
+                    let quit = agent.pending_quit
+                    let upgraded = app_loop_upgrade_exit_to_terminate(
+                        LoopHost.now(),
+                        mut intent,
+                        mut restart,
+                        mut quit,
+                    )
+                    if upgraded {
+                        agent.exit_intent = intent
+                        agent.pending_restart = restart
+                        agent.pending_quit = quit
+                        agent.resume_after_update = false
+                        LoopHost.set_status_text("Terminating \u{00b7} restoring windows...")
+                    }
+                }
+                .Hotkey { id } => agent.input.refuse_hotkey(id, "Spaceman is quitting")
+                _ => {}
+            }
+            continue
+        }
+        match move action {
+            .Ui { action: ui_action } => agent_handle_ui_action(mut agent, move ui_action)
+            .ResumeAutomatic => {
+                if worker_dispatch_is_restoring_or_pending(agent.worker)
+                    && !worker_dispatch_is_pause_retry_due(agent.worker)
+                {
+                    LoopHost.set_status_text("Restoring windows...")
+                } else if !agent.automatic {
+                    agent_resume_ending_pause_retries(mut agent)
+                }
+            }
+            .OpenTarget { target } => {
+                if target.diagnostic is .Some(note) {
+                    LoopHost.log("deep link: $note")
+                }
+                match try LoopHost.open_target(target) {
+                    .Ok(()) => {}
+                    .Err(error) =>
+                        LoopHost.set_status_text("Could not open Settings: ${error.message}")
+                }
+            }
+            .OpenSetup => match try LoopHost.open_setup() {
+                .Ok(()) => {}
+                .Err(error) => LoopHost.set_status_text("Could not open Setup: ${error.message}")
+            }
+            .ToggleHud => {
+                let next = !agent.hud
+                let next_state: spaceman.ToggleState = if next { .On } else { .Off }
+                match try LoopHost.save_hud(next_state) {
+                    .Ok(()) => {
+                        // Leave `config_stamp` for the probe so any hand edit already on disk is
+                        // applied along with this value on the next probe reading.
+                        agent.hud = next
+                        LoopHost.set_status_hud(next_state)
+                        agent_publish_ui(agent, .Changed)
+                    }
+                    .Err(error) => LoopHost.set_status_text(
+                        "Could not change Workspace HUD: ${error.message}",
+                    )
+                }
+            }
+            .Restart => agent_begin_exit(mut agent, .Restart)
+            .Terminate => agent_begin_exit(mut agent, .Terminate)
+            .Hotkey { id } => agent_hotkey_delivered(mut agent, id)
+            .Key { event } => agent_key_event(mut agent, event)
+            .Worker { action: worker_action } =>
+                agent_handle_worker_action(mut agent, move worker_action)
+        }
+    }
+    if agent.exit_intent.is_none()
+        && agent.pending_automatic_start
+        && !agent.automatic
+        && !worker_dispatch_is_restoring_or_pending(agent.worker)
+    {
+        agent.pending_automatic_start = false
+        agent_start_automatic(mut agent, .Automatic)
+    }
+}
+
+priv fn agent_apply_launch_at_login(
+    mut agent: AppLoop,
+    move result: std.Result<LoginItemStatus, str>,
+) needs { LoopHost } {
+    agent.launch_at_login = UiLaunchAtLogin.from_result(result)
+    agent.ui_dirty = true
+    match move result {
+        .Ok(status) => {
+            LoopHost.set_status_launch_at_login(status)
+            if status is .RequiresApproval {
+                LoopHost.set_status_text("Launch at Login requires approval in System Settings")
+            }
+        }
+        .Err(error) => {
+            LoopHost.set_status_text("Could not change Launch at Login: $error")
+        }
+    }
+}
+
+/// Upgrades an in-flight exit (`Quit`, `Restart`, or `Update`) to `ExitIntent.Terminate` so a
+/// macOS logout or shutdown stays pending instead of being cancelled.
+///
+/// - `Quit` preserves its existing `pending_quit` deadline.
+/// - `Restart` and `Update` drop `pending_restart` and arm a bounded `pending_quit` deadline; the
+///   caller clears `resume_after_update` when this returns `true`.
+/// - An existing `Terminate` stays unchanged without cancelling the pending gate.
+priv fn app_loop_upgrade_exit_to_terminate(
+    now: std.time.Instant,
+    mut exit_intent: Option<ExitIntent>,
+    mut pending_restart: Option<PendingRestart>,
+    mut pending_quit: Option<PendingQuit>,
+) -> bool {
+    let upgradeable = match exit_intent {
+        .Some(.Quit) | .Some(.Restart) | .Some(.Update) => true
+        _ => false
+    }
+    if !upgradeable {
+        return false
+    }
+    exit_intent = .Some(.Terminate)
+    pending_restart = .None
+    if pending_quit.is_none() {
+        pending_quit = .Some(pending_quit_new(now))
+    }
+    true
+}

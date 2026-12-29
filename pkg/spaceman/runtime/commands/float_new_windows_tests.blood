@@ -1,0 +1,1274 @@
+/// Ported frozen-oracle tests for `[settings] float_new_windows = true` (#905) from
+/// `src/app/tests/float_new_windows.rs` (8) and
+/// `src/app/tests/float_new_windows/edge_cases.rs` (11).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct FloatNewWindowsSuite {
+}
+
+priv fn FloatNewWindowsSuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), window_id)
+}
+
+priv fn FloatNewWindowsSuite.float_default_config(extra: str) -> spaceman.config.Config {
+    test_parse_config("version = 1\n[settings]\nfloat_new_windows = true\n$extra")
+}
+
+priv fn FloatNewWindowsSuite.fixed_observed(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: window
+        frame: rect
+        resizable: false
+        title: .None
+        document: .None
+    }
+}
+
+priv fn FloatNewWindowsSuite.complete_app(
+    id: spaceman.AppInstanceId,
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    move windows: Vec<spaceman.ObservedWindow>,
+) -> spaceman.AppObservation {
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id
+            bundle_id: bundle_id.clone()
+        }
+        focused
+        windows: move windows
+    }
+}
+
+priv fn FloatNewWindowsSuite.observation(
+    cycle: u64,
+    move applications: Vec<spaceman.AppObservation>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn FloatNewWindowsSuite.set_observation(
+    cycle: u64,
+    move applications: Vec<spaceman.AppObservation>,
+) needs { Backend.TestControl } {
+    Backend.TestControl.set_observation(.Some(FloatNewWindowsSuite.observation(
+        cycle,
+        move applications,
+    )))
+}
+
+priv fn FloatNewWindowsSuite.set_running_apps(
+    apps: [spaceman.AppInstanceId],
+) needs { Backend.TestControl } {
+    let set = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for app in apps {
+        let _ = set.insert(app)
+    }
+    fake_update_state { mut s =>
+        s.running_apps = .Some(set.clone())
+    }
+}
+
+priv fn FloatNewWindowsSuite.require_ok(
+    move result: std.Result<CycleStatus, Error>,
+) -> CycleStatus {
+    match move result {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn FloatNewWindowsSuite.switch_ok(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    FloatNewWindowsSuite.require_ok(
+        try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct),
+    )
+}
+
+priv fn FloatNewWindowsSuite.tile_app(
+    bundle_id: str,
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.OnboardingPlan.ArrangedApp {
+    spaceman.OnboardingPlan.ArrangedApp {
+        bundle_id: bundle_id.clone()
+        slots: [.Tile { workspace }]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/tests/float_new_windows.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "float_new_windows: new window floats without resizing existing tiles and toggle float tiles into layout" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let existing_a = FloatNewWindowsSuite.app_window(1, 10)
+        let existing_b = FloatNewWindowsSuite.app_window(2, 20)
+        let third = FloatNewWindowsSuite.app_window(3, 30)
+        let third_native = test_rect(180, 120, 480, 360)
+
+        Backend.TestControl.set_frame(existing_a, test_frame(1))
+        Backend.TestControl.set_frame(existing_b, test_frame(2))
+        Backend.TestControl.set_frame(third, third_native)
+        Backend.TestControl.set_focused(.Some(third))
+        Backend.TestControl.set_frontmost(.Some(third.app))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                existing_a.app,
+                "com.example.A",
+                .None,
+                [test_observed(existing_a, test_frame(1))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                existing_b.app,
+                "com.example.B",
+                .None,
+                [test_observed(existing_b, test_frame(2))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                third.app,
+                "com.example.C",
+                .Some(third),
+                [test_observed(third, third_native)],
+            ),
+        ])
+
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("layout = \"columns\"\n")
+        test_bind(mut runtime, one, existing_a)
+        test_bind(mut runtime, one, existing_b)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let frame_a_before = test_frame_of(existing_a)
+        let frame_b_before = test_frame_of(existing_b)
+        assert runtime.workspaces.is_manual_float(third)
+        assert runtime.workspaces.floating_workspace_of(third) == .Some(one)
+        assert test_frame_of(third) == third_native
+        assert runtime.workspaces.workspace_of(existing_a) == .Some(one)
+        assert runtime.workspaces.workspace_of(existing_b) == .Some(one)
+
+        // Second cycle still preserves the two tiles untouched and keeps `third` floating.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert test_frame_of(existing_a) == frame_a_before
+        assert test_frame_of(existing_b) == frame_b_before
+        assert runtime.workspaces.is_manual_float(third)
+
+        // Pressing Option+Shift+Space (`toggle_float`) promotes `third` into the Columns layout.
+        let _ = FloatNewWindowsSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert runtime.workspaces.workspace_of(third) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(third)
+        assert runtime.workspaces.windows(one).len() == 3
+        // All three columns share equal width (~333 pt on 1000 pt Main display).
+        assert test_frame_of(third).width < frame_a_before.width
+        // Subsequent cycle keeps `third` tiled even with `float_new_windows = true`.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(third) == .Some(one)
+    }
+}
+
+test "float_new_windows: turning float new windows off keeps already floated windows floating" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let win = FloatNewWindowsSuite.app_window(1, 10)
+        let native = test_rect(140, 110, 500, 380)
+        Backend.TestControl.set_frame(win, native)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                win.app,
+                "com.example.App",
+                .Some(win),
+                [test_observed(win, native)],
+            ),
+        ])
+
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(win)
+
+        // Turning `float_new_windows` back off must not hijack windows that floated as manual.
+        runtime.config = spaceman.config.Config.default()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(win)
+        assert runtime.workspaces.workspace_of(win) == .None
+    }
+}
+
+test "float_new_windows: explicit tile rule overrides float default and route rule floats on target workspace" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let three = spaceman.WorkspaceId.three()
+        let tiled_win = FloatNewWindowsSuite.app_window(1, 10)
+        let routed_win = FloatNewWindowsSuite.app_window(2, 20)
+        let launch_win = FloatNewWindowsSuite.app_window(3, 30)
+        let native = test_rect(120, 90, 500, 380)
+
+        Backend.TestControl.set_frame(tiled_win, native)
+        Backend.TestControl.set_frame(routed_win, native)
+        Backend.TestControl.set_frame(launch_win, native)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tiled_win.app,
+                "com.example.Tiled",
+                .None,
+                [test_observed(tiled_win, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                routed_win.app,
+                "com.example.Routed",
+                .None,
+                [test_observed(routed_win, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                launch_win.app,
+                "com.example.Launch",
+                .None,
+                [test_observed(launch_win, native)],
+            ),
+        ])
+
+        let runtime = test_runtime()
+        let extra = "\n[[rules]]\nbundle_id = \"com.example.Tiled\"\naction = \"tile\"\n\n[[rules]]\nbundle_id = \"com.example.Routed\"\naction = \"route\"\nworkspace = 2\n\n[[workspaces]]\nworkspace = 3\nlaunch = \"com.example.Launch\"\n"
+        runtime.config = FloatNewWindowsSuite.float_default_config(extra)
+
+        // Switching to Workspace 3 via action launches `com.example.Launch`, then return to
+        // Workspace 1 so the launched window routes across workspaces and clears `pending_launch`.
+        let _ = runtime.execute(.Action {
+            action: .SwitchWorkspace { workspace: three }
+            outputs: test_outputs()
+        })
+        assert pending_launch_workspace(runtime, "com.example.Launch") == .Some(three)
+        let _ = runtime.execute(.Action {
+            action: .SwitchWorkspace { workspace: one }
+            outputs: test_outputs()
+        })
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tiled_win) == .Some(one)
+        assert runtime.workspaces.floating_workspace_of(routed_win) == .Some(two)
+        assert runtime.workspaces.is_manual_float(routed_win)
+        assert runtime.workspaces.floating_workspace_of(launch_win) == .Some(three)
+        // Floating a workspace-launched window under float_new_windows must clear pending launch.
+        assert pending_launch_workspace(runtime, "com.example.Launch").is_none()
+    }
+}
+
+test "float_new_windows: relaunch recalls remembered tile while subsequent new window floats" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let first_run = FloatNewWindowsSuite.app_window(10, 100)
+        let relaunched = test_window_for(test_app_launch(11, 2), 101)
+        let second_window = test_window_for(relaunched.app, 102)
+        let native = test_rect(140, 100, 500, 380)
+
+        Backend.TestControl.set_frame(first_run, test_frame(1))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                first_run.app,
+                "com.example.Browser",
+                .Some(first_run),
+                [test_observed(first_run, test_frame(1))],
+            ),
+        ])
+
+        let runtime = test_runtime()
+        runtime.restore_window_memory(spaceman.WindowMemory.default())
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        FloatNewWindowsSuite.set_running_apps([first_run.app])
+        test_bind(mut runtime, one, first_run)
+        for cycle in [1u64, 2u64] {
+            let current = test_frame_of(first_run)
+            FloatNewWindowsSuite.set_observation(cycle, [
+                FloatNewWindowsSuite.complete_app(
+                    first_run.app,
+                    "com.example.Browser",
+                    .Some(first_run),
+                    [test_observed(first_run, current)],
+                ),
+            ])
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        let settled = test_frame_of(first_run)
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                first_run.app,
+                "com.example.Browser",
+                .Some(first_run),
+                [test_observed(first_run, settled)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.memory.memory.get("com.example.Browser").is_some()
+
+        // Quit browser so `window_memory` keeps its remembered tiled placement.
+        FloatNewWindowsSuite.set_running_apps([])
+        Backend.TestControl.remove_frame(first_run)
+        FloatNewWindowsSuite.set_observation(2, [
+            .Terminated { app: first_run.app },
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Relaunch browser: remembered tiled window restores tiled despite `float_new_windows = true`.
+        FloatNewWindowsSuite.set_running_apps([relaunched.app])
+        Backend.TestControl.set_frame(relaunched, native)
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                relaunched.app,
+                "com.example.Browser",
+                .Some(relaunched),
+                [test_observed(relaunched, native)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(relaunched) == .Some(one)
+
+        // Opening a brand-new Cmd+N window in the same running browser floats at native size.
+        let tiled_frame = test_frame_of(relaunched)
+        Backend.TestControl.set_frame(second_window, native)
+        FloatNewWindowsSuite.set_observation(4, [
+            FloatNewWindowsSuite.complete_app(
+                relaunched.app,
+                "com.example.Browser",
+                .Some(second_window),
+                [
+                    test_observed(relaunched, tiled_frame),
+                    test_observed(second_window, native),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(second_window)
+        assert test_frame_of(second_window) == native
+        assert test_frame_of(relaunched) == tiled_frame
+    }
+}
+
+test "float_new_windows: native tab replacement on tiled window stays tiled under float new windows" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let tab1 = FloatNewWindowsSuite.app_window(20, 200)
+        let tab2 = FloatNewWindowsSuite.app_window(20, 201)
+
+        Backend.TestControl.set_frame(tab1, test_frame(1))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tab1.app,
+                "com.mitchellh.ghostty",
+                .Some(tab1),
+                [test_observed(tab1, test_frame(1))],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tab1)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_rect = test_frame_of(tab1)
+
+        // Switch native tab: `tab1` replaced by `tab2` at the exact tile frame with focus.
+        Backend.TestControl.remove_frame(tab1)
+        Backend.TestControl.set_frame(tab2, tile_rect)
+        Backend.TestControl.set_focused(.Some(tab2))
+        Backend.TestControl.set_frontmost(.Some(tab2.app))
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(
+                tab2.app,
+                "com.mitchellh.ghostty",
+                .Some(tab2),
+                [test_observed(tab2, tile_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tab2) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(tab2)
+    }
+}
+
+test "float_new_windows: cmd n sibling at same frame as onscreen tile floats immediately without 1s hold" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let tile_a = FloatNewWindowsSuite.app_window(30, 300)
+        let sibling_b = FloatNewWindowsSuite.app_window(30, 301)
+
+        Backend.TestControl.set_frame(tile_a, test_frame(1))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tile_a.app,
+                "com.example.App",
+                .Some(tile_a),
+                [test_observed(tile_a, test_frame(1))],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tile_a)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_frame = test_frame_of(tile_a)
+
+        // Brand-new focused Cmd+N sibling spawns at the exact frame of on-screen `tile_a`.
+        // Must float immediately (zero 1s `TAB_HANDOFF_SETTLE` hold) so `toggle_float` and `switch`
+        // work right away.
+        Backend.TestControl.set_frame(sibling_b, tile_frame)
+        Backend.TestControl.set_focused(.Some(sibling_b))
+        Backend.TestControl.set_frontmost(.Some(sibling_b.app))
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(
+                tile_a.app,
+                "com.example.App",
+                .Some(sibling_b),
+                [
+                    test_observed(tile_a, tile_frame),
+                    test_observed(sibling_b, tile_frame),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(sibling_b)
+
+        // Switching workspaces parks `sibling_b` immediately without leaking.
+        let _ = FloatNewWindowsSuite.switch_ok(mut runtime, two, test_outputs())
+        assert park_table_contains(runtime.parked, sibling_b)
+
+        // Returning and pressing Option+Shift+Space tiles `sibling_b` without waiting 1s.
+        let _ = FloatNewWindowsSuite.switch_ok(mut runtime, one, test_outputs())
+        Backend.TestControl.set_focused(.Some(sibling_b))
+        let _ = FloatNewWindowsSuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+        assert runtime.workspaces.workspace_of(sibling_b) == .Some(one)
+    }
+}
+
+test "float_new_windows: explicit tile rule overrides recalled floating memory on relaunch" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let v1 = FloatNewWindowsSuite.app_window(31, 310)
+        let v2 = test_window_for(test_app_launch(32, 2), 311)
+        let native = test_rect(140, 100, 500, 380)
+
+        Backend.TestControl.set_frame(v1, native)
+        FloatNewWindowsSuite.set_running_apps([v1.app])
+        let runtime = test_runtime()
+        runtime.restore_window_memory(spaceman.WindowMemory.default())
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+
+        // First session under `float_new_windows = true`: `v1` floats and commits `floating: true`.
+        for cycle in [1u64, 2u64] {
+            FloatNewWindowsSuite.set_observation(cycle, [
+                FloatNewWindowsSuite.complete_app(
+                    v1.app,
+                    "com.example.Notes",
+                    .Some(v1),
+                    [test_observed(v1, native)],
+                ),
+            ])
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                v1.app,
+                "com.example.Notes",
+                .Some(v1),
+                [test_observed(v1, native)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        match runtime.memory.memory.get("com.example.Notes") {
+            .Some(saved) => {
+                assert saved.windows[0].floating
+            }
+            .None => {
+                assert false
+            }
+        }
+
+        // User quits Notes, adds explicit `action = "tile"` rule, and relaunches Notes.
+        FloatNewWindowsSuite.set_running_apps([])
+        Backend.TestControl.remove_frame(v1)
+        FloatNewWindowsSuite.set_observation(4, [
+            .Terminated { app: v1.app },
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        runtime.config = FloatNewWindowsSuite.float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Notes\"\naction = \"tile\"\n",
+        )
+        FloatNewWindowsSuite.set_running_apps([v2.app])
+        Backend.TestControl.set_frame(v2, native)
+        FloatNewWindowsSuite.set_observation(5, [
+            FloatNewWindowsSuite.complete_app(
+                v2.app,
+                "com.example.Notes",
+                .Some(v2),
+                [test_observed(v2, native)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(v2) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(v2)
+    }
+}
+
+test "float_new_windows: non resizable splash does not consume route or launch for main default float" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let two = spaceman.WorkspaceId.two()
+        let splash = FloatNewWindowsSuite.app_window(33, 330)
+        let main_win = FloatNewWindowsSuite.app_window(33, 331)
+        let splash_rect = test_rect(300, 260, 320, 200)
+        let main_rect = test_rect(120, 90, 700, 500)
+
+        Backend.TestControl.set_frame(splash, splash_rect)
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Ide\"\naction = \"route\"\nworkspace = 2\n",
+        )
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                splash.app,
+                "com.example.Ide",
+                .Some(splash),
+                [FloatNewWindowsSuite.fixed_observed(splash, splash_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(splash) == .Some(two)
+
+        // Main resizable window arrives while the non-resizable splash is still open: routes to 2.
+        Backend.TestControl.set_frame(main_win, main_rect)
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(
+                splash.app,
+                "com.example.Ide",
+                .Some(main_win),
+                [
+                    FloatNewWindowsSuite.fixed_observed(splash, splash_rect),
+                    test_observed(main_win, main_rect),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(main_win) == .Some(two)
+        assert runtime.workspaces.is_manual_float(main_win)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/tests/float_new_windows/edge_cases.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+test "float_new_windows: ambiguous frame mismatched native tab reserves slot then replaces tile" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let tab_a = FloatNewWindowsSuite.app_window(34, 340)
+        let tab_b = FloatNewWindowsSuite.app_window(34, 341)
+        let mismatched = test_rect(220, 180, 620, 420)
+
+        Backend.TestControl.set_frame(tab_a, test_frame(1))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tab_a.app,
+                "com.mitchellh.ghostty",
+                .Some(tab_a),
+                [test_observed(tab_a, test_frame(1))],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tab_a)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_rect = test_frame_of(tab_a)
+
+        // `tab_a` disappears and `tab_b` appears with a temporarily mismatched AX frame.
+        // Must not float `tab_b`; reconciliation reserves `tab_a`'s slot as `Unresolved`.
+        Backend.TestControl.remove_frame(tab_a)
+        Backend.TestControl.set_frame(tab_b, mismatched)
+        Backend.TestControl.set_focused(.Some(tab_b))
+        Backend.TestControl.set_frontmost(.Some(tab_b.app))
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(
+                tab_b.app,
+                "com.mitchellh.ghostty",
+                .Some(tab_b),
+                [test_observed(tab_b, mismatched)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !runtime.workspaces.is_manual_float(tab_b)
+
+        // Next cycle: `tab_b`'s frame settles to match the tile and binds into the tiled slot.
+        Backend.TestControl.set_frame(tab_b, tile_rect)
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                tab_b.app,
+                "com.mitchellh.ghostty",
+                .Some(tab_b),
+                [test_observed(tab_b, tile_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tab_b) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(tab_b)
+    }
+}
+
+test "float_new_windows: minimized tile returns tiled and resumes monocle under float new windows" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let tile = FloatNewWindowsSuite.app_window(35, 350)
+
+        Backend.TestControl.set_frame(tile, test_frame(1))
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.set_deck(one, .Monocle)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tile.app,
+                "com.example.Term",
+                .Some(tile),
+                [test_observed(tile, test_frame(1))],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_rect = test_frame_of(tile)
+
+        // User minimizes `tile` (Cmd+M): slot is released while server frame still lists it.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(tile)
+            let _ = s.ordered_out.insert(tile.window_id)
+        }
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(tile.app, "com.example.Term", .None, []),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tile) == .None
+
+        // User unminimizes `tile`: returns tiled and resumes Monocle instead of floating.
+        fake_update_state { mut s =>
+            let _ = s.set_aside.remove(tile)
+            let _ = s.ordered_out.remove(tile.window_id)
+            s.focused = .Some(tile)
+        }
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                tile.app,
+                "com.example.Term",
+                .Some(tile),
+                [test_observed(tile, tile_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tile) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(tile)
+        assert runtime.workspaces.deck(one).is_monocle()
+    }
+}
+
+test "float_new_windows: setup tour arrange tiles previously default floated windows" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let win = FloatNewWindowsSuite.app_window(36, 360)
+        let native = test_rect(140, 100, 600, 420)
+
+        Backend.TestControl.set_frame(win, native)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                win.app,
+                "com.example.Editor",
+                .Some(win),
+                [test_observed(win, native)],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        // Initial cycle adopts `win` as a manual float under `float_new_windows = true`.
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(win)
+
+        // Setup tour arranges `com.example.Editor` as a tile on Workspace 1.
+        let plan = spaceman.OnboardingPlan.Arrangement {
+            apps: [FloatNewWindowsSuite.tile_app("com.example.Editor", one)]
+        }
+        let _ = FloatNewWindowsSuite.require_ok(
+            try arrange_windows(mut runtime, plan, test_outputs()),
+        )
+        assert runtime.workspaces.workspace_of(win) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(win)
+    }
+}
+
+test "float_new_windows: desktop space round trip restores saved tiles while brand new window floats" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let left = FloatNewWindowsSuite.app_window(40, 400)
+        let right = FloatNewWindowsSuite.app_window(41, 401)
+        let extra = FloatNewWindowsSuite.app_window(42, 402)
+        let extra_native = test_rect(200, 150, 460, 320)
+
+        Backend.TestControl.set_frame(left, test_rect(0, 0, 500, 800))
+        Backend.TestControl.set_frame(right, test_rect(500, 0, 500, 800))
+        Backend.TestControl.set_focused(.Some(left))
+        Backend.TestControl.set_frontmost(.Some(left.app))
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, left)
+        test_bind(mut runtime, one, right)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                left.app,
+                "com.example.Left",
+                .Some(left),
+                [test_observed(left, test_rect(0, 0, 500, 800))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                right.app,
+                "com.example.Right",
+                .None,
+                [test_observed(right, test_rect(500, 0, 500, 800))],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Swipe away to an empty macOS Desktop Space: both tiles stay in `server_frames`
+        // (ordered out) while disappearing from `onscreen_window_frames` and `observation`.
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(left.window_id)
+            let _ = s.ordered_out.insert(right.window_id)
+            s.focused = .None
+            s.frontmost = .None
+            s.space_changed_at = .Some(s.clock)
+        }
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 20)
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(left.app, "com.example.Left", .None, []),
+            FloatNewWindowsSuite.complete_app(right.app, "com.example.Right", .None, []),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert departed_spaces_contains_window(runtime.space_transition.departed_layouts, left)
+        assert departed_spaces_contains_window(runtime.space_transition.departed_layouts, right)
+
+        // Return to original Desktop Space with a brand-new third window arriving alongside them:
+        // `left` and `right` must restore tiled (not float), while `extra` floats.
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(left.window_id)
+            let _ = s.ordered_out.remove(right.window_id)
+            s.frames.insert(extra, extra_native)
+            s.focused = .Some(extra)
+            s.frontmost = .Some(extra.app)
+            s.space_changed_at = .Some(s.clock)
+        }
+        Backend.TestControl.advance_ms(SPACE_TRANSITION_SETTLE_MS + 20)
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                left.app,
+                "com.example.Left",
+                .None,
+                [test_observed(left, test_rect(0, 0, 500, 800))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                right.app,
+                "com.example.Right",
+                .None,
+                [test_observed(right, test_rect(500, 0, 500, 800))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                extra.app,
+                "com.example.Extra",
+                .Some(extra),
+                [test_observed(extra, extra_native)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(left) == .Some(one)
+        assert runtime.workspaces.workspace_of(right) == .Some(one)
+        assert runtime.workspaces.is_manual_float(extra)
+        assert test_frame_of(extra) == extra_native
+    }
+}
+
+test "float_new_windows: unresolved ghostty candidate expiry floats at native frame" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let tab_a = FloatNewWindowsSuite.app_window(43, 430)
+        let other = FloatNewWindowsSuite.app_window(44, 440)
+        let win_b = FloatNewWindowsSuite.app_window(43, 431)
+        let native = test_rect(220, 180, 520, 360)
+
+        Backend.TestControl.set_frame(tab_a, test_rect(0, 0, 500, 800))
+        Backend.TestControl.set_frame(other, test_rect(500, 0, 500, 800))
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tab_a.app,
+                "com.mitchellh.ghostty",
+                .Some(tab_a),
+                [test_observed(tab_a, test_rect(0, 0, 500, 800))],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                other.app,
+                "com.example.Other",
+                .None,
+                [test_observed(other, test_rect(500, 0, 500, 800))],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tab_a)
+        test_bind(mut runtime, one, other)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // `tab_a` disappears while genuinely new `win_b` stays at its mismatched native frame past
+        // `GHOSTTY_REPLACEMENT_SETTLE_CYCLES` (3).
+        Backend.TestControl.remove_frame(tab_a)
+        Backend.TestControl.set_frame(win_b, native)
+        Backend.TestControl.set_focused(.Some(win_b))
+        Backend.TestControl.set_frontmost(.Some(win_b.app))
+        for cycle in [2u64, 3u64, 4u64, 5u64, 6u64] {
+            let other_frame = test_frame_of(other)
+            FloatNewWindowsSuite.set_observation(cycle, [
+                FloatNewWindowsSuite.complete_app(
+                    win_b.app,
+                    "com.mitchellh.ghostty",
+                    .Some(win_b),
+                    [test_observed(win_b, native)],
+                ),
+                FloatNewWindowsSuite.complete_app(
+                    other.app,
+                    "com.example.Other",
+                    .None,
+                    [test_observed(other, other_frame)],
+                ),
+            ])
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+        }
+        assert runtime.workspaces.is_manual_float(win_b)
+        assert runtime.workspaces.workspace_of(win_b) == .None
+        assert test_frame_of(win_b) == native
+        assert runtime.workspaces.workspace_of(other) == .Some(one)
+    }
+}
+
+test "float_new_windows: transient non resizable new window stays floating while former tile retiles" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let fresh = FloatNewWindowsSuite.app_window(45, 450)
+        let tiled = FloatNewWindowsSuite.app_window(46, 460)
+        let native = test_rect(150, 120, 540, 380)
+
+        Backend.TestControl.set_frame(fresh, native)
+        Backend.TestControl.set_frame(tiled, test_frame(1))
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tiled)
+
+        // Cycle 1: `fresh` opens non-resizable (modal sheet), `tiled` is tiled.
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                fresh.app,
+                "com.example.Fresh",
+                .Some(fresh),
+                [FloatNewWindowsSuite.fixed_observed(fresh, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                tiled.app,
+                "com.example.Tiled",
+                .None,
+                [test_observed(tiled, test_frame(1))],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !runtime.workspaces.is_manual_float(fresh)
+        assert runtime.workspaces.floating_workspace_of(fresh) == .Some(one)
+
+        // Cycle 2: `fresh`'s sheet closes -> upgrades to manual float; an explicit float rule
+        // floats both existing tile `tiled` (marking `former_tile`) and brand-new `rule_born`.
+        let rule_born = FloatNewWindowsSuite.app_window(46, 461)
+        Backend.TestControl.set_frame(rule_born, native)
+        runtime.config = FloatNewWindowsSuite.float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Tiled\"\naction = \"float\"\n",
+        )
+        let tiled_frame_2 = test_frame_of(tiled)
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(
+                fresh.app,
+                "com.example.Fresh",
+                .Some(fresh),
+                [test_observed(fresh, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                tiled.app,
+                "com.example.Tiled",
+                .None,
+                [
+                    test_observed(tiled, tiled_frame_2),
+                    test_observed(rule_born, native),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(fresh)
+        assert runtime.workspaces.floating_workspace_of(tiled) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(tiled)
+        assert runtime.workspaces.is_former_tile(tiled)
+        assert runtime.workspaces.floating_workspace_of(rule_born) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(rule_born)
+        assert !runtime.workspaces.is_former_tile(rule_born)
+
+        // Cycle 3: removing the float rule re-tiles former tile `tiled` while upgrading `rule_born`
+        // to a manual float under `float_new_windows = true`.
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        let tiled_frame_3 = test_frame_of(tiled)
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                fresh.app,
+                "com.example.Fresh",
+                .None,
+                [test_observed(fresh, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                tiled.app,
+                "com.example.Tiled",
+                .Some(tiled),
+                [
+                    test_observed(tiled, tiled_frame_3),
+                    test_observed(rule_born, native),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tiled) == .Some(one)
+        assert runtime.workspaces.is_manual_float(rule_born)
+        assert runtime.workspaces.is_manual_float(fresh)
+    }
+}
+
+test "float_new_windows: recalled float keeps splash automatic and updates same snapshot route ownership" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let v1 = FloatNewWindowsSuite.app_window(47, 470)
+        let v2_app = test_app_launch(48, 2)
+        let v2_splash = test_window_for(v2_app, 471)
+        let v2_main = test_window_for(v2_app, 472)
+        let v3_app = test_app_launch(49, 3)
+        let v3_recalled = test_window_for(v3_app, 473)
+        let v3_extra = test_window_for(v3_app, 474)
+        let native = test_rect(140, 100, 500, 380)
+        let splash_rect = test_rect(300, 260, 300, 180)
+        let extra_rect = test_rect(180, 140, 480, 340)
+
+        Backend.TestControl.set_frame(v1, native)
+        FloatNewWindowsSuite.set_running_apps([v1.app])
+        let runtime = test_runtime()
+        runtime.restore_window_memory(spaceman.WindowMemory.default())
+        runtime.config = FloatNewWindowsSuite.float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Ide\"\naction = \"route\"\nworkspace = 2\n",
+        )
+        for cycle in [1u64, 2u64] {
+            FloatNewWindowsSuite.set_observation(cycle, [
+                FloatNewWindowsSuite.complete_app(
+                    v1.app,
+                    "com.example.Ide",
+                    .Some(v1),
+                    [test_observed(v1, native)],
+                ),
+            ])
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(MEMORY_SETTLE_SECS))
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                v1.app,
+                "com.example.Ide",
+                .Some(v1),
+                [test_observed(v1, native)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Quit v1, relaunch v2 with non-resizable splash first -> stays Automatic, does not
+        // consume route.
+        FloatNewWindowsSuite.set_running_apps([v2_splash.app])
+        fake_update_state { mut s =>
+            s.frames.clear()
+            s.frames.insert(v2_splash, splash_rect)
+        }
+        FloatNewWindowsSuite.set_observation(4, [
+            .Terminated { app: v1.app },
+            FloatNewWindowsSuite.complete_app(
+                v2_splash.app,
+                "com.example.Ide",
+                .Some(v2_splash),
+                [FloatNewWindowsSuite.fixed_observed(v2_splash, splash_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !runtime.workspaces.is_manual_float(v2_splash)
+
+        Backend.TestControl.set_frame(v2_main, native)
+        FloatNewWindowsSuite.set_observation(5, [
+            FloatNewWindowsSuite.complete_app(
+                v2_splash.app,
+                "com.example.Ide",
+                .Some(v2_main),
+                [
+                    FloatNewWindowsSuite.fixed_observed(v2_splash, splash_rect),
+                    test_observed(v2_main, native),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(v2_main) == .Some(two)
+
+        // Quit v2, relaunch v3 with recalled resizable float + brand-new sibling in the same
+        // snapshot: sibling stays on active workspace 1 because v3_recalled took manual route
+        // ownership.
+        FloatNewWindowsSuite.set_running_apps([v3_recalled.app])
+        fake_update_state { mut s =>
+            s.frames.clear()
+            s.frames.insert(v3_recalled, native)
+            s.frames.insert(v3_extra, extra_rect)
+        }
+        FloatNewWindowsSuite.set_observation(6, [
+            .Terminated { app: v2_splash.app },
+            FloatNewWindowsSuite.complete_app(
+                v3_recalled.app,
+                "com.example.Ide",
+                .Some(v3_extra),
+                [
+                    test_observed(v3_recalled, native),
+                    test_observed(v3_extra, extra_rect),
+                ],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(v3_recalled) == .Some(two)
+        assert runtime.workspaces.floating_workspace_of(v3_extra) == .Some(one)
+    }
+}
+
+test "float_new_windows: setup tour arrange preserves manual float when off and scratchpad when on" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let manual = FloatNewWindowsSuite.app_window(50, 500)
+        let pad = FloatNewWindowsSuite.app_window(51, 510)
+        let native = test_rect(140, 100, 600, 420)
+
+        Backend.TestControl.set_frame(manual, native)
+        Backend.TestControl.set_frame(pad, native)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                manual.app,
+                "com.example.Manual",
+                .Some(manual),
+                [test_observed(manual, native)],
+            ),
+            FloatNewWindowsSuite.complete_app(
+                pad.app,
+                "com.example.Pad",
+                .None,
+                [test_observed(pad, native)],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.workspaces.float(manual, one, .Manual)
+        let _ = runtime.workspaces.stash(pad, .None)
+        runtime.workspaces.show_scratchpad(pad, one)
+
+        let plan = spaceman.OnboardingPlan.Arrangement {
+            apps: [
+                FloatNewWindowsSuite.tile_app("com.example.Manual", one),
+                FloatNewWindowsSuite.tile_app("com.example.Pad", one),
+            ]
+        }
+        let _ = FloatNewWindowsSuite.require_ok(
+            try arrange_windows(mut runtime, plan, test_outputs()),
+        )
+        assert runtime.workspaces.is_manual_float(manual)
+        assert runtime.workspaces.workspace_of(manual) == .None
+
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        let _ = FloatNewWindowsSuite.require_ok(
+            try arrange_windows(mut runtime, plan, test_outputs()),
+        )
+        assert runtime.workspaces.residency(pad) is .Some(.Scratchpad)
+    }
+}
+
+test "float_new_windows: minimized tile returning briefly non resizable retiles and resumes monocle" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let tile = FloatNewWindowsSuite.app_window(52, 520)
+
+        Backend.TestControl.set_frame(tile, test_frame(1))
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.set_deck(one, .Monocle)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                tile.app,
+                "com.example.Term",
+                .Some(tile),
+                [test_observed(tile, test_frame(1))],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_rect = test_frame_of(tile)
+
+        // Minimize `tile` (Cmd+M).
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(tile)
+            let _ = s.ordered_out.insert(tile.window_id)
+        }
+        FloatNewWindowsSuite.set_observation(2, [
+            FloatNewWindowsSuite.complete_app(tile.app, "com.example.Term", .None, []),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tile) == .None
+
+        // Unminimize with a transient `resizable = false` snapshot (automatic float).
+        fake_update_state { mut s =>
+            let _ = s.set_aside.remove(tile)
+            let _ = s.ordered_out.remove(tile.window_id)
+        }
+        FloatNewWindowsSuite.set_observation(3, [
+            FloatNewWindowsSuite.complete_app(
+                tile.app,
+                "com.example.Term",
+                .Some(tile),
+                [FloatNewWindowsSuite.fixed_observed(tile, tile_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_former_tile(tile)
+        assert !runtime.workspaces.is_manual_float(tile)
+
+        // Next cycle: `resizable` settles back to `true` -> must re-tile and resume Monocle.
+        Backend.TestControl.set_focused(.Some(tile))
+        FloatNewWindowsSuite.set_observation(4, [
+            FloatNewWindowsSuite.complete_app(
+                tile.app,
+                "com.example.Term",
+                .Some(tile),
+                [test_observed(tile, tile_rect)],
+            ),
+        ])
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(tile) == .Some(one)
+        assert !runtime.workspaces.is_manual_float(tile)
+        assert runtime.workspaces.deck(one).is_monocle()
+    }
+}
+
+test "float_new_windows: detached tab floats on target under float new windows and respects tile rule" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let two = spaceman.WorkspaceId.two()
+        let three = spaceman.WorkspaceId.three()
+        let source = FloatNewWindowsSuite.app_window(53, 530)
+        let detached = FloatNewWindowsSuite.app_window(53, 531)
+        let native = test_rect(160, 120, 560, 400)
+
+        fake_update_state { mut s =>
+            s.frames.insert(source, native)
+            s.focused = .Some(source)
+            s.frontmost = .Some(source.app)
+            s.tab_detach = .Some(.NewWindow { window: detached, frame: native })
+        }
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                source.app,
+                "com.example.Browser",
+                .Some(source),
+                [test_observed(source, native)],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_manual_float(source)
+
+        let _ = FloatNewWindowsSuite.require_ok(
+            try move_tab(mut runtime, two, .Stay, test_outputs()),
+        )
+        assert runtime.workspaces.floating_workspace_of(detached) == .Some(two)
+        assert runtime.workspaces.is_manual_float(detached)
+        assert park_table_contains(runtime.parked, detached)
+
+        // With an explicit `action = "tile"` rule, a newly detached tab tiles on the target.
+        let detached2 = FloatNewWindowsSuite.app_window(53, 532)
+        runtime.config = FloatNewWindowsSuite.float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Browser\"\naction = \"tile\"\n",
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(source)
+            s.tab_detach = .Some(.NewWindow { window: detached2, frame: native })
+        }
+        let _ = FloatNewWindowsSuite.require_ok(
+            try move_tab(mut runtime, three, .Stay, test_outputs()),
+        )
+        assert runtime.workspaces.workspace_of(detached2) == .Some(three)
+    }
+}
+
+test "float_new_windows: setup tour arrange keeps off center float owned under float new windows" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let one = spaceman.WorkspaceId.one()
+        let win = FloatNewWindowsSuite.app_window(54, 540)
+        // Center at x = -150 lies outside the managed display [0, 1000).
+        let off_center = test_rect(-400, 100, 500, 360)
+
+        Backend.TestControl.set_frame(win, off_center)
+        FloatNewWindowsSuite.set_observation(1, [
+            FloatNewWindowsSuite.complete_app(
+                win.app,
+                "com.example.OffCenter",
+                .Some(win),
+                [test_observed(win, off_center)],
+            ),
+        ])
+        let runtime = test_runtime()
+        runtime.config = FloatNewWindowsSuite.float_default_config("")
+        runtime.workspaces.float(win, one, .Manual)
+
+        let plan = spaceman.OnboardingPlan.Arrangement {
+            apps: [FloatNewWindowsSuite.tile_app("com.example.OffCenter", one)]
+        }
+        let _ = FloatNewWindowsSuite.require_ok(
+            try arrange_windows(mut runtime, plan, test_outputs()),
+        )
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(one)
+    }
+}

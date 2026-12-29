@@ -1,0 +1,874 @@
+/// Recording and restoring a tiled window's split position and weight relative
+/// to its workspace neighbors.
+namespace spaceman
+
+priv const RECALL_WEIGHT_SCALE_MIN: u64 = 10_000
+priv const RECALL_WEIGHT_SCALE_MAX: u64 = 1_000_000
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RecallChildSide {
+    Before
+    After
+    Unrelated
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RecallPairOrder {
+    NewFirst
+    ExistingFirst
+}
+
+/// Records where `slot` sits relative to its workspace neighbors (by bundle ID)
+/// along each multi-child split from the root down to `slot`. Returns `.None`
+/// when `slot` has no rememberable neighbors on the workspace.
+pub fn LayoutTree.remember_tile(
+    tree: LayoutTree,
+    slot: SlotId,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> Option<RememberedTile> {
+    let splits: Vec<RememberedSplit> = []
+    if !recall_collect_splits(tree.root, slot, slot_bundles, mut splits) {
+        return .None
+    }
+    if splits.len() > MEMORY_MAX_SPLIT_DEPTH {
+        splits.truncate(MEMORY_MAX_SPLIT_DEPTH)
+    }
+    if splits.is_empty() {
+        .None
+    } else {
+        .Some(RememberedTile { splits: move splits })
+    }
+}
+
+/// Inserts `slot` into `tree` at its remembered split position and weight
+/// relative to whichever remembered neighbors are currently in `slot_bundles`.
+/// Returns `false` when `tree` is empty or none of the remembered neighbors
+/// are present, leaving normal insertion to place the tile.
+pub fn LayoutTree.insert_remembered(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    tile: RememberedTile,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    layout_insert_remembered(mut tree, slot, tile, slot_bundles, .Keep, Rect {})
+}
+
+priv fn layout_insert_remembered(
+    mut tree: LayoutTree,
+    slot: SlotId,
+    tile: RememberedTile,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    reorient: LayoutTree.Reorient,
+    output: Rect,
+) -> bool {
+    if layout_node_contains(tree.root, slot) || tile.splits.is_empty() {
+        return false
+    }
+    if !recall_node_matches_steps(tree.root, tile.splits, 0, slot_bundles) {
+        return false
+    }
+    let root = layout_take_root(mut tree, .Horizontal)
+    let (next, inserted) = recall_place_in_node(
+        move root,
+        slot,
+        tile.splits,
+        0,
+        slot_bundles,
+        reorient,
+        output,
+    )
+    layout_set_root(mut tree, move next)
+    if inserted {
+        layout_unwrap_single_split_root(mut tree)
+    }
+    inserted
+}
+
+/// Whether `tile` remembers a neighbor from `bundle`.
+priv fn layout_tile_mentions(tile: RememberedTile, bundle: str) -> bool {
+    recall_steps_mention(tile.splits, 0, bundle)
+}
+
+priv fn recall_collect_splits(
+    node: LayoutNode,
+    slot: SlotId,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    mut out: Vec<RememberedSplit>,
+) -> bool {
+    match node {
+        .Leaf(existing) => existing == slot
+        .Split { axis, auto_axis, children } => {
+            let .Some(idx) = (children.find_index { child => layout_node_contains(child.node, slot) }) else {
+                return false
+            }
+            if children.len() >= 2 {
+                let total: u64 = 0
+                for child in children {
+                    total = std.u64.saturating_add(total, std.num.max(child.weight, 1u32).to_u64())
+                }
+                let before = recall_branches_from(children, 0, idx, total, slot_bundles)
+                let after = recall_branches_from(children, idx + 1, children.len(), total, slot_bundles)
+                if !before.is_empty() || !after.is_empty() {
+                    out.push(RememberedSplit {
+                        axis
+                        share_bps: recall_bps_of(children[idx].weight, total)
+                        before: move before
+                        after: move after
+                        auto_axis
+                    })
+                }
+            }
+            recall_collect_splits(children[idx].node, slot, slot_bundles, mut out)
+        }
+    }
+}
+
+priv fn recall_branches_from(
+    children: [LayoutChild],
+    start: u64,
+    end: u64,
+    total_weight: u64,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> Vec<RememberedBranch> {
+    let out: Vec<RememberedBranch> = []
+    for index in start..end {
+        if out.len() >= MEMORY_MAX_SPLIT_SIBLINGS {
+            break
+        }
+        let bundles = recall_bundles_in_node(children[index].node, slot_bundles)
+        if !bundles.is_empty() {
+            out.push(RememberedBranch {
+                share_bps: recall_bps_of(children[index].weight, total_weight)
+                bundles: move bundles
+            })
+        }
+    }
+    out
+}
+
+priv fn recall_bundles_in_node(
+    node: LayoutNode,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> Vec<str> {
+    let leaves: Vec<SlotId> = []
+    layout_collect_slots(node, mut leaves)
+    let bundles: Vec<str> = []
+    for leaf in leaves {
+        let .Some(bundle) = slot_bundles.get_cloned(leaf) else {
+            continue
+        }
+        if bundle.is_empty() || bundle.len() > MEMORY_MAX_BUNDLE_ID_LEN || bundle == "unknown" {
+            continue
+        }
+        if !bundles.contains(bundle) {
+            bundles.push(move bundle)
+            if bundles.len() >= MEMORY_MAX_BRANCH_BUNDLES {
+                break
+            }
+        }
+    }
+    bundles
+}
+
+priv fn recall_bps_of(weight: u32, total: u64) -> u16 {
+    if total == 0 {
+        return SHARE_BPS_TOTAL / 2
+    }
+    let scaled = layout_mul_div_round(
+        std.num.max(weight, 1u32).to_u64(),
+        SHARE_BPS_TOTAL.to_u64(),
+        total,
+    )
+    std.num.clamp(scaled, 1u64, (SHARE_BPS_TOTAL - 1).to_u64()).to_u16()
+}
+
+priv fn recall_place_in_node(
+    move node: LayoutNode,
+    slot: SlotId,
+    steps: [RememberedSplit],
+    start: u64,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    reorient: LayoutTree.Reorient,
+    frame: Rect,
+) -> (LayoutNode, bool) {
+    let is_single_split_wrapper = match node {
+        .Split { children, .. } => children.len() == 1 && children[0].node is .Split
+        .Leaf(_) => false
+    }
+    if is_single_split_wrapper {
+        match move node {
+            .Split { axis, auto_axis, children } => {
+                let only = layout_take_only_child(move children)
+                let (weight, inner) = layout_child_into_parts(move only)
+                let (next_inner, inserted) = recall_place_in_node(
+                    move inner,
+                    slot,
+                    steps,
+                    start,
+                    slot_bundles,
+                    reorient,
+                    frame,
+                )
+                return (.Split { axis, auto_axis, children: [layout_child(weight, move next_inner)] }, inserted)
+            }
+            .Leaf(existing) => return (.Leaf(existing), false)
+        }
+    }
+
+    let cursor = start
+    while cursor < steps.len() {
+        if recall_node_matches_step(node, steps[cursor], slot_bundles) {
+            break
+        }
+        cursor += 1
+    }
+    if cursor >= steps.len() {
+        return (move node, false)
+    }
+    let rest_start = cursor + 1
+
+    match move node {
+        .Leaf(existing) => {
+            let existing_leaf = LayoutNode.Leaf(existing)
+            let (order, matched_bps) = recall_side_for_subtree(existing_leaf, steps[cursor], slot_bundles)
+            let (w_existing, w_new) = recall_pair_weights(steps[cursor].share_bps, matched_bps)
+            let built = recall_split_two(
+                steps[cursor].axis,
+                steps[cursor].auto_axis,
+                order,
+                slot,
+                w_new,
+                move existing_leaf,
+                w_existing,
+            )
+            (move built, true)
+        }
+        .Split { axis, auto_axis, children } => {
+            if children.len() == 1 {
+                let only = layout_take_only_child(move children)
+                let (_, existing) = layout_child_into_parts(move only)
+                let (order, matched_bps) = recall_side_for_subtree(existing, steps[cursor], slot_bundles)
+                let (w_existing, w_new) = recall_pair_weights(steps[cursor].share_bps, matched_bps)
+                let pair = recall_ordered_pair(order, slot, w_new, move existing, w_existing)
+                return (
+                    .Split {
+                        axis: steps[cursor].axis
+                        auto_axis: steps[cursor].auto_axis
+                        children: move pair
+                    },
+                    true,
+                )
+            }
+
+            let matching_indices: Vec<u64> = []
+            for index in 0..children.len() {
+                if recall_node_matches_steps(children[index].node, steps, cursor, slot_bundles) {
+                    matching_indices.push(index)
+                }
+            }
+            if matching_indices.is_empty() {
+                return (.Split { axis, auto_axis, children: move children }, false)
+            }
+            if matching_indices.len() == 1 {
+                let only_index = matching_indices[0]
+                let child_same_axis = match children[only_index].node {
+                    .Split { axis: child_axis, .. } => child_axis == steps[cursor].axis
+                    .Leaf(_) => false
+                }
+                if axis != steps[cursor].axis || child_same_axis {
+                    let (next_children, inserted) = recall_place_in_child(
+                        move children,
+                        only_index,
+                        axis,
+                        slot,
+                        steps,
+                        cursor,
+                        slot_bundles,
+                        reorient,
+                        frame,
+                    )
+                    return (.Split { axis, auto_axis, children: move next_children }, inserted)
+                }
+            }
+
+            if axis == steps[cursor].axis {
+                if recall_find_inner_child(children, steps[cursor], steps, rest_start, slot_bundles) is .Some(inner_idx) {
+                    let (next_children, inserted) = recall_place_in_child(
+                        move children,
+                        inner_idx,
+                        axis,
+                        slot,
+                        steps,
+                        rest_start,
+                        slot_bundles,
+                        reorient,
+                        frame,
+                    )
+                    return (.Split { axis, auto_axis, children: move next_children }, inserted)
+                }
+                if reorient == .Auto && auto_axis && rest_start >= steps.len() && children.len() >= 2 {
+                    let plan: Option<(RecallPairOrder, u32, u32, Rect)> =
+                        if steps[cursor].before.is_empty() && steps[cursor].after.len() == 1 {
+                            recall_reorient_sibling_plan(
+                                children,
+                                axis,
+                                steps[cursor].share_bps,
+                                .NewFirst,
+                                steps[cursor].after[0],
+                                slot_bundles,
+                                frame,
+                            )
+                        } else if steps[cursor].after.is_empty() && steps[cursor].before.len() == 1 {
+                            recall_reorient_sibling_plan(
+                                children,
+                                axis,
+                                steps[cursor].share_bps,
+                                .ExistingFirst,
+                                steps[cursor].before[0],
+                                slot_bundles,
+                                frame,
+                            )
+                        } else {
+                            .None
+                        }
+                    if plan is .Some((order, w_existing, w_new, sibling_frame)) {
+                        let existing = retain_reorient_dwindle(
+                            .Split { axis, auto_axis, children: move children },
+                            sibling_frame,
+                        )
+                        return (
+                            recall_split_two(
+                                steps[cursor].axis,
+                                steps[cursor].auto_axis,
+                                order,
+                                slot,
+                                w_new,
+                                move existing,
+                                w_existing,
+                            ),
+                            true,
+                        )
+                    }
+                }
+                let normalized = recall_normalize_split_weights(move children)
+                let (insert_at, w_matched, s_matched) =
+                    recall_classify_children(normalized, steps[cursor], slot_bundles)
+                let new_weight = recall_scaled_weight(w_matched, steps[cursor].share_bps, s_matched)
+                let out = Vec.with_capacity<LayoutChild>(normalized.len() + 1)
+                let index: u64 = 0
+                let did_insert = false
+                for child in move normalized {
+                    if index == insert_at {
+                        out.push(layout_child(new_weight, .Leaf(slot)))
+                        did_insert = true
+                    }
+                    out.push(move child)
+                    index += 1
+                }
+                if !did_insert {
+                    out.push(layout_child(new_weight, .Leaf(slot)))
+                }
+                (
+                    .Split {
+                        axis
+                        auto_axis: auto_axis && steps[cursor].auto_axis
+                        children: move out
+                    },
+                    true,
+                )
+            } else {
+                let existing = LayoutNode.Split { axis, auto_axis, children: move children }
+                let (order, matched_bps) = recall_side_for_subtree(existing, steps[cursor], slot_bundles)
+                let (w_existing, w_new) = recall_pair_weights(steps[cursor].share_bps, matched_bps)
+                let built = recall_split_two(
+                    steps[cursor].axis,
+                    steps[cursor].auto_axis,
+                    order,
+                    slot,
+                    w_new,
+                    move existing,
+                    w_existing,
+                )
+                (move built, true)
+            }
+        }
+    }
+}
+
+priv fn recall_reorient_sibling_plan(
+    children: [LayoutChild],
+    axis: Axis,
+    step_share_bps: u16,
+    order: RecallPairOrder,
+    branch: RememberedBranch,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    frame: Rect,
+) -> Option<(RecallPairOrder, u32, u32, Rect)> {
+    for child in children {
+        if !recall_node_matches_branch(child.node, branch, slot_bundles) {
+            return .None
+        }
+    }
+    let (w_existing, w_new) = recall_pair_weights(step_share_bps, branch.share_bps.to_u32())
+    let (pair_frames, sibling_index) = match order {
+        .NewFirst => (frame.partition_weights(axis, [w_new, w_existing]), 1u64)
+        .ExistingFirst => (frame.partition_weights(axis, [w_existing, w_new]), 0u64)
+    }
+    if sibling_index >= pair_frames.len() {
+        return .None
+    }
+    let sibling_frame = pair_frames[sibling_index]
+    if sibling_frame.width > 0 && sibling_frame.height > 0 && layout_longer_axis(sibling_frame) != axis {
+        .Some((order, w_existing, w_new, sibling_frame))
+    } else {
+        .None
+    }
+}
+
+priv fn recall_place_in_child(
+    move children: Vec<LayoutChild>,
+    target_index: u64,
+    axis: Axis,
+    slot: SlotId,
+    steps: [RememberedSplit],
+    start: u64,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    reorient: LayoutTree.Reorient,
+    frame: Rect,
+) -> (Vec<LayoutChild>, bool) {
+    let target_frame = if reorient == .Auto {
+        let child_frames = layout_partition_children(frame, axis, children)
+        if target_index < child_frames.len() {
+            child_frames[target_index]
+        } else {
+            frame
+        }
+    } else {
+        frame
+    }
+    let out = Vec.with_capacity<LayoutChild>(children.len())
+    let inserted = false
+    let index: u64 = 0
+    for child in move children {
+        if index == target_index {
+            let (weight, child_node) = layout_child_into_parts(move child)
+            let (next_node, ok) = recall_place_in_node(
+                move child_node,
+                slot,
+                steps,
+                start,
+                slot_bundles,
+                reorient,
+                target_frame,
+            )
+            inserted = ok
+            out.push(layout_child(weight, move next_node))
+        } else {
+            out.push(move child)
+        }
+        index += 1
+    }
+    (move out, inserted)
+}
+
+priv fn recall_find_inner_child(
+    children: [LayoutChild],
+    step: RememberedSplit,
+    steps: [RememberedSplit],
+    rest_start: u64,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> Option<u64> {
+    if rest_start >= steps.len() {
+        return .None
+    }
+    for index in 0..children.len() {
+        if recall_node_matches_steps(children[index].node, steps, rest_start, slot_bundles)
+            && !recall_node_matches_step(children[index].node, step, slot_bundles)
+        {
+            return .Some(index)
+        }
+    }
+    let step_children: Vec<u64> = []
+    for index in 0..children.len() {
+        if recall_node_matches_step(children[index].node, step, slot_bundles) {
+            step_children.push(index)
+        }
+    }
+    let max_siblings = step.before.len() + step.after.len()
+    if step_children.len() > max_siblings {
+        let pick = std.num.min(step.before.len(), step_children.len() - 1)
+        let candidate = step_children[pick]
+        if recall_node_matches_steps(children[candidate].node, steps, rest_start, slot_bundles) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn recall_classify_children(
+    children: [LayoutChild],
+    step: RememberedSplit,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> (u64, u64, u32) {
+    let sides = Vec.with_capacity<RecallChildSide>(children.len())
+    for _ in 0..children.len() {
+        sides.push(.Unrelated)
+    }
+    let matched_before = Vec.with_capacity<bool>(step.before.len())
+    for _ in 0..step.before.len() {
+        matched_before.push(false)
+    }
+    let matched_after = Vec.with_capacity<bool>(step.after.len())
+    for _ in 0..step.after.len() {
+        matched_after.push(false)
+    }
+    let ambiguous: Vec<u64> = []
+
+    for idx in 0..children.len() {
+        let in_before = recall_node_matches_branches(children[idx].node, step.before, slot_bundles)
+        let in_after = recall_node_matches_branches(children[idx].node, step.after, slot_bundles)
+        if in_before && !in_after {
+            sides[idx] = .Before
+            recall_mark_matching_branches(children[idx].node, step.before, slot_bundles, mut matched_before)
+        } else if !in_before && in_after {
+            sides[idx] = .After
+            recall_mark_matching_branches(children[idx].node, step.after, slot_bundles, mut matched_after)
+        } else if in_before && in_after {
+            ambiguous.push(idx)
+        }
+    }
+
+    for idx in ambiguous {
+        let seen_after = recall_has_after_before(sides, idx)
+        let before_slot: Option<u64> = if !seen_after {
+            recall_first_unmatched_branch(children[idx].node, step.before, matched_before, slot_bundles)
+        } else {
+            .None
+        }
+        if before_slot is .Some(b) {
+            sides[idx] = .Before
+            matched_before[b] = true
+        } else if recall_first_unmatched_branch(children[idx].node, step.after, matched_after, slot_bundles) is .Some(a) {
+            sides[idx] = .After
+            matched_after[a] = true
+        } else {
+            sides[idx] = .After
+        }
+    }
+
+    let first_after = sides.find_index { side => side == .After }
+    let last_before_in_order: Option<u64> = .None
+    let last_before_any: Option<u64> = .None
+    for idx in 0..sides.len() {
+        if sides[idx] == .Before {
+            last_before_any = .Some(idx)
+            let before_first_after = match first_after {
+                .Some(fa) => idx < fa
+                .None => true
+            }
+            if before_first_after {
+                last_before_in_order = .Some(idx)
+            }
+        }
+    }
+    let insert_at = match last_before_in_order {
+        .Some(idx) => idx + 1
+        .None => match first_after {
+            .Some(fa) => fa
+            .None => match last_before_any {
+                .Some(idx) => idx + 1
+                .None => children.len()
+            }
+        }
+    }
+
+    let w_matched: u64 = 0
+    for idx in 0..children.len() {
+        if sides[idx] != .Unrelated {
+            w_matched = std.u64.saturating_add(w_matched, std.num.max(children[idx].weight, 1u32).to_u64())
+        }
+    }
+    let s_before: u32 = 0
+    for idx in 0..step.before.len() {
+        if matched_before[idx] {
+            s_before = std.u32.saturating_add(s_before, step.before[idx].share_bps.to_u32())
+        }
+    }
+    let s_after: u32 = 0
+    for idx in 0..step.after.len() {
+        if matched_after[idx] {
+            s_after = std.u32.saturating_add(s_after, step.after[idx].share_bps.to_u32())
+        }
+    }
+    let s_total = std.u32.saturating_add(s_before, s_after)
+    let s_matched = if s_total > 0 {
+        s_total
+    } else {
+        std.num.max(std.u32.saturating_sub(SHARE_BPS_TOTAL.to_u32(), step.share_bps.to_u32()), 1u32)
+    }
+    (insert_at, std.num.max(w_matched, 1u64), s_matched)
+}
+
+priv fn recall_has_after_before(sides: [RecallChildSide], end: u64) -> bool {
+    for idx in 0..end {
+        if sides[idx] == .After {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recall_first_unmatched_branch(
+    node: LayoutNode,
+    branches: [RememberedBranch],
+    matched: [bool],
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> Option<u64> {
+    let count = std.num.min(branches.len(), matched.len())
+    for idx in 0..count {
+        if !matched[idx] && recall_node_matches_branch(node, branches[idx], slot_bundles) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn recall_matched_side_bps(
+    subtree: LayoutNode,
+    branches: [RememberedBranch],
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> u32 {
+    if subtree is .Leaf(_) {
+        for branch in branches {
+            if recall_node_matches_branch(subtree, branch, slot_bundles) {
+                return branch.share_bps.to_u32()
+            }
+        }
+        return 0
+    }
+    let leaves: Vec<SlotId> = []
+    layout_collect_slots(subtree, mut leaves)
+    let leaf_bundles: Vec<str> = []
+    for leaf in leaves {
+        if slot_bundles.get_cloned(leaf) is .Some(bundle) {
+            leaf_bundles.push(move bundle)
+        }
+    }
+    let used = Vec.filled<bool>(leaf_bundles.len(), false)
+    let total: u32 = 0
+    for branch in branches {
+        for idx in 0..leaf_bundles.len() {
+            if !used[idx] && branch.bundles.contains(leaf_bundles[idx]) {
+                used[idx] = true
+                total = std.u32.saturating_add(total, branch.share_bps.to_u32())
+                break
+            }
+        }
+    }
+    total
+}
+
+priv fn recall_side_for_subtree(
+    subtree: LayoutNode,
+    step: RememberedSplit,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> (RecallPairOrder, u32) {
+    let before_bps = recall_matched_side_bps(subtree, step.before, slot_bundles)
+    let after_bps = recall_matched_side_bps(subtree, step.after, slot_bundles)
+    if after_bps > before_bps {
+        (.NewFirst, after_bps)
+    } else if before_bps > 0 {
+        (.ExistingFirst, before_bps)
+    } else {
+        let fallback = if !step.before.is_empty() {
+            step.before[0].share_bps.to_u32()
+        } else if !step.after.is_empty() {
+            step.after[0].share_bps.to_u32()
+        } else {
+            std.u32.saturating_sub(SHARE_BPS_TOTAL.to_u32(), step.share_bps.to_u32())
+        }
+        (.ExistingFirst, std.num.max(fallback, 1u32))
+    }
+}
+
+priv fn recall_pair_weights(new_bps: u16, existing_bps: u32) -> (u32, u32) {
+    let existing = std.u32.saturating_mul(std.num.max(existing_bps, 1u32), 10)
+    let inserted = std.u32.saturating_mul(std.num.max(new_bps, 1u16).to_u32(), 10)
+    (existing, inserted)
+}
+
+priv fn recall_scaled_weight(existing_weight: u64, new_bps: u16, existing_bps: u32) -> u32 {
+    let denom = std.num.max(existing_bps, 1u32).to_u64()
+    let scaled = layout_mul_div_round(
+        std.num.max(existing_weight, 1u64),
+        std.num.max(new_bps, 1u16).to_u64(),
+        denom,
+    )
+    let cap = (std.u32.MAX / 2).to_u64()
+    std.num.clamp(scaled, 1u64, cap).to_u32()
+}
+
+priv fn recall_normalize_split_weights(move children: Vec<LayoutChild>) -> Vec<LayoutChild> {
+    let sum: u64 = 0
+    for child in children {
+        sum = std.u64.saturating_add(sum, std.num.max(child.weight, 1u32).to_u64())
+    }
+    if sum == 0 || (sum >= RECALL_WEIGHT_SCALE_MIN && sum <= RECALL_WEIGHT_SCALE_MAX) {
+        return children
+    }
+    let out = Vec.with_capacity<LayoutChild>(children.len())
+    if sum < RECALL_WEIGHT_SCALE_MIN {
+        let factor = std.num.max((RECALL_WEIGHT_SCALE_MIN + sum - 1) / sum, 1u64).to_u32()
+        for child in move children {
+            let item = move child
+            let next_weight = std.u32.saturating_mul(std.num.max(item.weight, 1u32), factor)
+            layout_child_set_weight(mut item, next_weight)
+            out.push(move item)
+        }
+    } else {
+        for child in move children {
+            let item = move child
+            let scaled = layout_mul_div_round(std.num.max(item.weight, 1u32).to_u64(), 100_000, sum)
+            let clamped = std.num.clamp(scaled, 1u64, std.u32.MAX.to_u64()).to_u32()
+            layout_child_set_weight(mut item, clamped)
+            out.push(move item)
+        }
+    }
+    out
+}
+
+priv fn recall_split_two(
+    axis: Axis,
+    auto_axis: bool,
+    order: RecallPairOrder,
+    slot: SlotId,
+    w_new: u32,
+    move existing: LayoutNode,
+    w_existing: u32,
+) -> LayoutNode {
+    .Split {
+        axis
+        auto_axis
+        children: recall_ordered_pair(order, slot, w_new, move existing, w_existing)
+    }
+}
+
+priv fn recall_ordered_pair(
+    order: RecallPairOrder,
+    slot: SlotId,
+    w_new: u32,
+    move existing: LayoutNode,
+    w_existing: u32,
+) -> Vec<LayoutChild> {
+    let new_child = layout_child(std.num.max(w_new, 1u32), .Leaf(slot))
+    let existing_child = layout_child(std.num.max(w_existing, 1u32), move existing)
+    match order {
+        .NewFirst => [move new_child, move existing_child]
+        .ExistingFirst => [move existing_child, move new_child]
+    }
+}
+
+priv fn recall_steps_mention(steps: [RememberedSplit], start: u64, bundle: str) -> bool {
+    for index in start..steps.len() {
+        if recall_step_mentions(steps[index], bundle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recall_step_mentions(step: RememberedSplit, bundle: str) -> bool {
+    for branch in step.before {
+        if branch.bundles.contains(bundle) {
+            return true
+        }
+    }
+    for branch in step.after {
+        if branch.bundles.contains(bundle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recall_node_matches_steps(
+    node: LayoutNode,
+    steps: [RememberedSplit],
+    start: u64,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    recall_node_matches_any(node, slot_bundles) { bundle =>
+        recall_steps_mention(steps, start, bundle)
+    }
+}
+
+priv fn recall_node_matches_step(
+    node: LayoutNode,
+    step: RememberedSplit,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    recall_node_matches_any(node, slot_bundles) { bundle =>
+        recall_step_mentions(step, bundle)
+    }
+}
+
+priv fn recall_node_matches_branches(
+    node: LayoutNode,
+    branches: [RememberedBranch],
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    for branch in branches {
+        if recall_node_matches_branch(node, branch, slot_bundles) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recall_mark_matching_branches(
+    node: LayoutNode,
+    branches: [RememberedBranch],
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    mut marked: Vec<bool>,
+) {
+    if node is .Leaf(_) {
+        if recall_first_unmatched_branch(node, branches, marked, slot_bundles) is .Some(idx) {
+            if idx < marked.len() {
+                marked[idx] = true
+            }
+        }
+        return
+    }
+    let count = std.num.min(branches.len(), marked.len())
+    for idx in 0..count {
+        if recall_node_matches_branch(node, branches[idx], slot_bundles) {
+            marked[idx] = true
+        }
+    }
+}
+
+priv fn recall_node_matches_branch(
+    node: LayoutNode,
+    branch: RememberedBranch,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+) -> bool {
+    recall_node_matches_any(node, slot_bundles) { bundle =>
+        branch.bundles.contains(bundle)
+    }
+}
+
+priv fn recall_node_matches_any(
+    node: LayoutNode,
+    slot_bundles: std.BTreeMap<SlotId, str>,
+    predicate: str -> bool,
+) -> bool {
+    match node {
+        .Leaf(slot) => match slot_bundles.get_cloned(slot) {
+            .Some(bundle) => predicate(bundle)
+            .None => false
+        }
+        .Split { children, .. } => children.any { child =>
+            recall_node_matches_any(child.node, slot_bundles, predicate)
+        }
+    }
+}

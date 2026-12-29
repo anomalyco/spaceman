@@ -1,0 +1,273 @@
+namespace spaceman
+
+test "a frame is covered only when every pixel is hidden" {
+    let frame = Rect.new(100, 100, 400, 300)
+    let no_covers: Vec<Rect> = []
+    assert !frame.is_covered_by(no_covers)
+    assert frame.is_covered_by([Rect.new(0, 0, 1000, 1000)])
+    assert frame.is_covered_by([frame])
+    assert frame.is_covered_by([Rect.new(100, 100, 200, 300), Rect.new(300, 100, 200, 300)])
+    assert !frame.is_covered_by([Rect.new(100, 100, 200, 300), Rect.new(301, 100, 199, 300)])
+    assert frame.is_covered_by([Rect.new(50, 50, 300, 400), Rect.new(250, 90, 300, 320)])
+    assert !frame.is_covered_by([Rect.new(500, 100, 300, 300), Rect.new(0, 0, 450, 399)])
+    let empty_frame_covers: Vec<Rect> = []
+    assert Rect.new(0, 0, 0, 300).is_covered_by(empty_frame_covers)
+}
+
+test "a window overflowing the display edge still shows" {
+    let display = Rect.new(0, 0, 1000, 800)
+    let overflowing = Rect.new(700, 20, 700, 300)
+    let parked = Rect { x: 999, ..overflowing }
+    assert !display.contains_center(overflowing)
+    assert overflowing.shows_on([display])
+    assert !parked.shows_on([display])
+}
+
+test "frames on a disconnected display move onto the fallback" {
+    let main = Rect.new(0, 0, 1000, 800)
+    let on_main = Rect.new(50, 20, 400, 300)
+    let on_unplugged = Rect { x: 1050, ..on_main }
+    assert on_main.onto_displays([main], main) == on_main
+    assert on_unplugged.onto_displays([main], main).x == 600
+    assert on_unplugged.onto_displays([main], main).y == 20
+    let two_px_sliver = Rect { x: 998, ..on_main }
+    assert two_px_sliver.shows_on([main])
+    assert !main.contains_center(two_px_sliver)
+    let clamped = two_px_sliver.onto_displays([main], main)
+    assert clamped.x == 600
+    assert clamped.y == 20
+    assert main.contains_center(clamped)
+}
+
+test "parks beyond outer edges without requesting a clamped position" {
+    let left = Rect.new(0, 0, 1000, 800)
+    let right = Rect.new(1000, 0, 1000, 800)
+    let window = Rect.new(0, 0, 400, 300)
+    assert left.parked_frame([left, right], window).x == -399
+    assert right.parked_frame([left, right], window).x == 1999
+    assert left.parked_frame([left, right], window).y == 799
+}
+
+test "parking leaves a single corner pixel on screen" {
+    let display = Rect.new(0, 40, 1920, 1000)
+    let sizes: Vec<(i32, i32)> = [(400, 300), (1920, 1000), (3000, 1500)]
+    for size in sizes {
+        let (width, height) = size
+        let window = Rect.new(0, 0, width, height)
+        let parked = display.parked_frame([display], window)
+        assert parked.overlap(display) == (1, 1)
+    }
+}
+
+test "a window held up by its title bar stays off a shorter neighbor" {
+    let topologies = [
+        (Rect.new(0, 0, 1920, 1080), Rect.new(1920, 0, 1920, 1050)),
+        (Rect.new(0, 25, 1920, 1055), Rect.new(1920, 25, 1920, 985)),
+    ]
+    for topology in topologies {
+        let (left, right) = topology
+        let window = Rect.new(0, 0, 600, 400)
+        let parked = left.parked_frame([left, right], window)
+        assert parked.x == -599
+        for held_offset in [0i32, 65, 399] {
+            let held = Rect { y: parked.y - held_offset, ..parked }
+            assert !held.shows_on([left, right])
+        }
+    }
+}
+
+test "a window held up stays off a neighbors menu bar" {
+    let screens = [
+        Rect.new(0, 0, 1920, 1080),
+        Rect.new(0, 1080, 1920, 1080),
+        Rect.new(1920, 1443, 1920, 1080),
+    ]
+    let displays = [
+        Rect.new(0, 25, 1920, 1055),
+        Rect.new(0, 1105, 1920, 1055),
+        Rect.new(1920, 1480, 1920, 1043),
+    ]
+    let window = Rect.new(0, 0, 600, 400)
+    let parked = displays[0].parked_frame_clear_of(displays, screens, window)
+    for held_offset in [0i32, 31, 65, 399] {
+        let held = Rect { y: parked.y - held_offset, ..parked }
+        assert !held.shows_on(screens)
+    }
+}
+
+test "a side dock moves parking to the other corner" {
+    let screen = Rect.new(0, 0, 1920, 1080)
+    let display = Rect.new(0, 25, 1850, 1055)
+    let window = Rect.new(0, 0, 600, 400)
+    let parked = display.parked_frame_clear_of([display], [screen], window)
+    assert parked.x == -599
+    assert !parked.shows_on([screen])
+}
+
+test "a display below falls back to the edge strip not its corner" {
+    let top = Rect.new(200, 0, 1000, 800)
+    let bottom = Rect.new(0, 800, 1600, 900)
+    let window = Rect.new(0, 0, 400, 300)
+    let parked = top.parked_frame([top, bottom], window)
+    let parked_position = (parked.x, parked.y)
+    assert parked_position == (1199, 500)
+    assert !parked.shows_on([top, bottom])
+    assert bottom.parked_frame([top, bottom], window).y == 1699
+}
+
+test "a window held above its parking corner is still parked" {
+    let target = Rect.new(1919, 1079, 600, 400)
+    assert target.is_parked_at(target, 1)
+    let held_up = Rect { y: 1014, ..target }
+    assert held_up.is_parked_at(target, 1)
+    let lower = Rect { y: 1081, ..target }
+    assert !lower.is_parked_at(target, 1)
+    let shifted = Rect { x: 1900, ..target }
+    assert !shifted.is_parked_at(target, 1)
+}
+
+test "parking avoids neighbors in middle and staggered display topologies" {
+    let offset_sets: [[i32; 3]; 3] = [[0, 0, 0], [-400, 0, 300], [0, 900, 0]]
+    let displays: Vec<Rect> = []
+    for offsets in offset_sets {
+        displays.clear()
+        let display_x: i32 = -1000
+        for y in offsets {
+            displays.push(Rect.new(display_x, y, 1000, 800))
+            display_x += 1000
+        }
+        for output in displays {
+            for width in [100i32, 400, 1200, 3000] {
+                for height in [100i32, 800, 1500] {
+                    let window = Rect.new(0, 0, width, height)
+                    let parked = output.parked_frame(displays, window)
+                    for display in displays {
+                        let overlap_width = std.num.min(parked.x + parked.width, display.x + display.width) - std.num.max(parked.x, display.x)
+                        let overlap_height = std.num.min(parked.y + parked.height, display.y + display.height) - std.num.max(parked.y, display.y)
+                        assert overlap_width <= 1 || overlap_height <= 0
+                        assert !display.contains_center(parked)
+                    }
+                    for held_offset in [65i32, std.num.min(height - 1, 799)] {
+                        let held = Rect { y: parked.y - held_offset, ..parked }
+                        assert !held.shows_on(displays)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "union rect bounds both rectangles including negative coordinates" {
+    let left = Rect.new(-1440, 100, 1440, 900)
+    let right = Rect.new(0, 0, 2560, 1440)
+    assert left.union(right) == Rect.new(-1440, 0, 4000, 1440)
+}
+
+test "display for frame prefers center and honors min overlap width" {
+    let left = Rect.new(0, 0, 1000, 800)
+    let right = Rect.new(1000, 0, 1000, 800)
+    let displays = [left, right]
+    let centered_left = Rect.new(200, 100, 1400, 600)
+    assert centered_left.owning_display(displays, 1) == .Some(left)
+    let parked_sliver = Rect.new(1999, 700, 600, 400)
+    assert parked_sliver.owning_display(displays, 1).is_none()
+    assert parked_sliver.owning_display(displays, 0) == .Some(right)
+    let mostly_right = Rect.new(900, -500, 500, 700)
+    assert mostly_right.owning_display(displays, 1) == .Some(right)
+}
+
+test "center on centers normally on offset displays and clamps oversized frames" {
+    let main = Rect.new(0, 25, 1440, 875)
+    let dialog = Rect.new(2999, 2039, 400, 200)
+    assert dialog.centered_on(main) == Rect.new(520, 362, 400, 200)
+    let left_display = Rect.new(-1440, 0, 1440, 900)
+    assert dialog.centered_on(left_display) == Rect.new(-920, 350, 400, 200)
+    let oversized = Rect.new(4000, 3000, 3000, 2000)
+    assert oversized.centered_on(main) == Rect.new(0, 25, 3000, 2000)
+}
+
+test "rect predicates and parked at handle extreme i32 bounds and negative tolerance" {
+    let min = Rect.new(std.i32.MIN, std.i32.MIN, std.i32.MIN, std.i32.MIN)
+    let max = Rect.new(std.i32.MAX, std.i32.MAX, std.i32.MAX, std.i32.MAX)
+    assert !min.approximately_equals(max, 4)
+    assert !min.position_approximately_equals(max, 4)
+    assert !min.size_approximately_equals(max, 4)
+    assert !max.approximately_equals(max, -1)
+    assert !max.size_approximately_equals(max, -1)
+    assert max.approximately_equals(Rect.new(std.i32.MAX - 2, std.i32.MAX - 2, std.i32.MAX - 2, std.i32.MAX - 2), 2)
+    assert max.contains(std.i32.MAX, std.i32.MAX)
+    assert !min.contains(std.i32.MIN, std.i32.MIN)
+    assert max.contains_within(std.i32.MAX - 10, std.i32.MAX - 10, 10)
+    assert !min.contains_within(std.i32.MIN, std.i32.MIN, 10)
+    assert max.contains_center(max)
+    assert !min.contains_center(min)
+    assert Rect.new(std.i32.MAX - 5, std.i32.MAX - 5, 10, 10).contains_center(Rect.new(std.i32.MAX - 2, std.i32.MAX - 2, 4, 4))
+    assert max.is_parked_at(max, 2)
+    assert !min.is_parked_at(max, 2)
+    assert !max.is_parked_at(max, -1)
+
+    let near_max = Rect.new(std.i32.MAX - 10, std.i32.MAX - 10, 100, 50)
+    let beside_max = Rect.new(std.i32.MAX - 20, std.i32.MAX - 20, 20, 20)
+    assert near_max.union(beside_max) == Rect.new(std.i32.MAX - 20, std.i32.MAX - 20, 110, 60)
+    let span = Rect.new(std.i32.MIN, std.i32.MIN, 10, 10).union(Rect.new(std.i32.MAX - 10, std.i32.MAX - 10, 10, 10))
+    assert span.x == std.i32.MIN
+    assert span.y == std.i32.MIN
+    assert span.width == std.i32.MAX
+    assert span.height == std.i32.MAX
+}
+
+test "centered float takes three quarters capped and never exceeds the tiled frame" {
+    let area = Rect.new(0, 0, 1600, 1000)
+    let tiled = Rect.new(0, 25, 1600, 1000)
+    assert Rect.centered_float(area, tiled) == Rect.new(224, 110, 1152, 780)
+    let ultrawide = Rect.new(0, 0, 3000, 2000)
+    assert Rect.centered_float(ultrawide, ultrawide) == Rect.new(860, 570, 1280, 860)
+    let small_tiled = Rect.new(0, 0, 800, 500)
+    assert Rect.centered_float(area, small_tiled) == Rect.new(400, 250, 800, 500)
+}
+
+test "clamped to fits a frame inside an area and keeps at least one point" {
+    let area = Rect.new(0, 0, 800, 600)
+    let outside = Rect.new(900, 700, 400, 300)
+    assert outside.clamped_to(area) == Rect.new(400, 300, 400, 300)
+    let negative = Rect.new(-50, -20, 100, 100)
+    assert negative.clamped_to(area) == Rect.new(0, 0, 100, 100)
+    let oversized = Rect.new(100, 50, 1000, 2000)
+    assert oversized.clamped_to(area) == Rect.new(0, 0, 800, 600)
+    let collapsed = Rect.new(10, 10, 0, 0)
+    assert collapsed.clamped_to(area) == Rect.new(10, 10, 1, 1)
+}
+
+test "partition weights splits proportionally with exact final edge and zero sum empty" {
+    let frame = Rect.new(10, 20, 400, 300)
+    let columns = frame.partition_weights(.Horizontal, [1, 1, 2])
+    assert columns.len() == 3
+    assert columns[0] == Rect.new(10, 20, 100, 300)
+    assert columns[1] == Rect.new(110, 20, 100, 300)
+    assert columns[2] == Rect.new(210, 20, 200, 300)
+    let rows = frame.partition_weights(.Vertical, [1, 3])
+    assert rows.len() == 2
+    assert rows[0] == Rect.new(10, 20, 400, 75)
+    assert rows[1] == Rect.new(10, 95, 400, 225)
+    let thirds = Rect.new(0, 0, 100, 10).partition_weights(.Horizontal, [1, 1, 1])
+    assert thirds[0].width == 33
+    assert thirds[1].width == 33
+    assert thirds[2].width == 34
+    assert thirds[2].x + thirds[2].width == 100
+    assert frame.partition_weights(.Horizontal, [0, 0]).is_empty()
+}
+
+test "axis round trips string and flip forms" {
+    assert Axis.default() == .Horizontal
+    assert Axis.Horizontal.to_str() == "horizontal"
+    assert Axis.Vertical.to_str() == "vertical"
+    assert Axis.parse("horizontal") == .Some(.Horizontal)
+    assert Axis.parse("vertical") == .Some(.Vertical)
+    assert Axis.parse("diagonal").is_none()
+    assert Axis.Horizontal.flipped() == .Vertical
+    assert Axis.Vertical.flipped() == .Horizontal
+    for axis in [Axis.Horizontal, .Vertical] {
+        assert Axis.parse(axis.to_str()) == .Some(axis)
+        assert axis.flipped().flipped() == axis
+    }
+}

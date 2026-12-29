@@ -1,0 +1,817 @@
+/// `spaceman config` subcommands (`path`, `show`, `get`, `set`, `reset`, `check`) matching the
+/// frozen Spaceman 0.3.11 oracle.
+namespace spaceman_cli
+
+@derive(Eq, Show)
+priv enum JsonScalar {
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Text { value: str }
+}
+
+priv fn JsonScalar.write_field(scalar: JsonScalar, mut w: std.json.Writer, name: str) {
+    match scalar {
+        .Bool(value) => w.field_bool(name, value)
+        .Int(value) => w.field_i64(name, value)
+        .Uint(value) => w.field_u64(name, value)
+        .Text(value) => w.field_str(name, value)
+    }
+}
+
+/// A `[settings]` key the CLI can read and write.
+@derive(Copy, Eq, Show)
+pub enum SettingKey {
+    Hud
+    HudStyle
+    HudPosition
+    Layout
+    UpdateChannel
+    MouseFollowsFocus
+    TrackpadSwipe
+    TrackpadSwipeFingers
+    TrackpadSwipeThreshold
+    TrackpadSwipeSuppressScroll
+    MenuBarIcon
+    PauseOnBuiltinDisplay
+    PerDisplayWorkspaces
+    FloatNewWindows
+    Outer
+    Spacing { key: spaceman.Spacing.Key }
+}
+
+priv fn SettingKey.parse(raw: str) -> SettingKey fails { Error } {
+    let bare = match try std.text.strip_prefix(raw, "settings.") {
+        .Ok(stripped) => stripped
+        .Err(_) => raw.clone()
+    }
+    match bare {
+        "hud" => .Hud
+        "hud_style" => .HudStyle
+        "hud_position" => .HudPosition
+        "layout" => .Layout
+        "update_channel" => .UpdateChannel
+        "mouse_follows_focus" => .MouseFollowsFocus
+        "trackpad_swipe" => .TrackpadSwipe
+        "trackpad_swipe_fingers" => .TrackpadSwipeFingers
+        "trackpad_swipe_threshold" => .TrackpadSwipeThreshold
+        "trackpad_swipe_suppress_scroll" => .TrackpadSwipeSuppressScroll
+        "menu_bar_icon" => .MenuBarIcon
+        "pause_on_builtin_display" => .PauseOnBuiltinDisplay
+        "per_display_workspaces" => .PerDisplayWorkspaces
+        "float_new_windows" => .FloatNewWindows
+        other if other == spaceman.SPACING_OUTER_KEY => .Outer
+        other => match spaceman.Spacing.Key.parse(other) {
+            .Some(key) => .Spacing(key)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw)
+                fail Error {
+                    message: "unknown setting $quoted; valid keys: hud, hud_style, hud_position, layout, update_channel, mouse_follows_focus, trackpad_swipe, trackpad_swipe_fingers, trackpad_swipe_threshold, trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, per_display_workspaces, float_new_windows, gaps.inner, gaps.outer, gaps.top, gaps.bottom, gaps.left, gaps.right, single_window_max_width, single_window_max_height"
+                }
+            }
+        }
+    }
+}
+
+priv fn SettingKey.to_str(key: SettingKey) -> str {
+    match key {
+        .Hud => "hud"
+        .HudStyle => "hud_style"
+        .HudPosition => "hud_position"
+        .Layout => "layout"
+        .UpdateChannel => "update_channel"
+        .MouseFollowsFocus => "mouse_follows_focus"
+        .TrackpadSwipe => "trackpad_swipe"
+        .TrackpadSwipeFingers => "trackpad_swipe_fingers"
+        .TrackpadSwipeThreshold => "trackpad_swipe_threshold"
+        .TrackpadSwipeSuppressScroll => "trackpad_swipe_suppress_scroll"
+        .MenuBarIcon => "menu_bar_icon"
+        .PauseOnBuiltinDisplay => "pause_on_builtin_display"
+        .PerDisplayWorkspaces => "per_display_workspaces"
+        .FloatNewWindows => "float_new_windows"
+        .Outer => spaceman.SPACING_OUTER_KEY
+        .Spacing(spacing_key) => spacing_key.path()
+    }
+}
+
+/// What the file asks for, every unset key at its default, as text and as JSON.
+priv fn SettingKey.read(key: SettingKey, doc: ConfigDocument) -> (str, JsonScalar) {
+    let settings = doc.settings
+    match key {
+        .Hud => {
+            let hud = settings.effective_hud()
+            (if hud { "true" } else { "false" }, .Bool(hud))
+        }
+        .HudStyle => {
+            let style = settings.effective_hud_style().to_str()
+            (style.clone(), .Text(move style))
+        }
+        .HudPosition => {
+            let position = settings.effective_hud_position().to_str()
+            (position.clone(), .Text(move position))
+        }
+        .Layout => {
+            let layout = settings.effective_layout().to_str()
+            (layout.clone(), .Text(move layout))
+        }
+        .UpdateChannel => {
+            let channel = settings.effective_update_channel().to_str()
+            (channel.clone(), .Text(move channel))
+        }
+        .MouseFollowsFocus => {
+            let mode = settings.effective_mouse_follows_focus().to_str()
+            (mode.clone(), .Text(move mode))
+        }
+        .TrackpadSwipe => {
+            let on = settings.effective_trackpad_swipe()
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+        .TrackpadSwipeFingers => {
+            let value = doc.effective_trackpad_swipe_fingers()
+            ("$value", .Uint(value.to_u64()))
+        }
+        .TrackpadSwipeThreshold => {
+            let value = settings.effective_trackpad_swipe_threshold()
+            ("$value", .Uint(value.to_u64()))
+        }
+        .TrackpadSwipeSuppressScroll => {
+            let on = settings.effective_trackpad_swipe_suppress_scroll()
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+        .MenuBarIcon => {
+            let icon = settings.effective_menu_bar_icon().to_str()
+            (icon.clone(), .Text(move icon))
+        }
+        .PauseOnBuiltinDisplay => {
+            let on = settings.effective_pause_on_builtin_display()
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+        .PerDisplayWorkspaces => {
+            let on = settings.effective_per_display_workspaces()
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+        .FloatNewWindows => {
+            let on = settings.effective_float_new_windows()
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+        .Outer => {
+            let value = settings.effective_outer()
+            ("$value", .Int(value.to_i64()))
+        }
+        .Spacing(spacing_key) => {
+            let value = spacing_key.get(settings.effective_spacing())
+            ("$value", .Int(value.to_i64()))
+        }
+    }
+}
+
+/// Whether the file sets this key at all.
+priv fn SettingKey.is_set(key: SettingKey, settings: SettingsDocument) -> bool {
+    match key {
+        .Hud => settings.hud.is_some()
+        .HudStyle => settings.hud_style.is_some()
+        .HudPosition => settings.hud_position.is_some()
+        .Layout => settings.layout.is_some()
+        .UpdateChannel => settings.update_channel.is_some()
+        .MouseFollowsFocus => settings.mouse_follows_focus.is_some()
+        .TrackpadSwipe => settings.trackpad_swipe.is_some()
+        .TrackpadSwipeFingers => settings.trackpad_swipe_fingers.is_some()
+        .TrackpadSwipeThreshold => settings.trackpad_swipe_threshold.is_some()
+        .TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll.is_some()
+        .MenuBarIcon => settings.menu_bar_icon.is_some()
+        .PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some()
+        .PerDisplayWorkspaces => settings.per_display_workspaces.is_some()
+        .FloatNewWindows => settings.float_new_windows.is_some()
+        .Outer => settings.gaps.outer.is_some()
+        .Spacing(spacing_key) => settings.has_spacing(spacing_key)
+    }
+}
+
+/// Removes the key from the file, back to its default.
+priv fn SettingKey.clear(key: SettingKey, mut settings: SettingsDocument) {
+    match key {
+        .Hud => settings.hud = .None
+        .HudStyle => settings.hud_style = .None
+        .HudPosition => settings.hud_position = .None
+        .Layout => settings.layout = .None
+        .UpdateChannel => settings.update_channel = .None
+        .MouseFollowsFocus => settings.mouse_follows_focus = .None
+        .TrackpadSwipe => settings.trackpad_swipe = .None
+        .TrackpadSwipeFingers => settings.trackpad_swipe_fingers = .None
+        .TrackpadSwipeThreshold => settings.trackpad_swipe_threshold = .None
+        .TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll = .None
+        .MenuBarIcon => settings.menu_bar_icon = .None
+        .PauseOnBuiltinDisplay => settings.pause_on_builtin_display = .None
+        .PerDisplayWorkspaces => settings.per_display_workspaces = .None
+        .FloatNewWindows => settings.float_new_windows = .None
+        .Outer => settings.gaps.outer = .None
+        .Spacing(spacing_key) => settings.clear_spacing(spacing_key)
+    }
+}
+
+/// A `config.toml` key the CLI can read and write: a `[settings]` key or a `[labs]` switch.
+@derive(Copy, Eq, Show)
+pub enum ConfigKey {
+    Setting { key: SettingKey }
+    Lab { feature: spaceman.LabFeature }
+}
+
+/// Parses a CLI `config` key name (either `labs.<feature>` or a `[settings]` key).
+pub fn ConfigKey.parse(raw: str) -> ConfigKey fails { Error } {
+    if (try std.text.strip_prefix(raw, "labs.")) is .Ok(lab) {
+        match spaceman.LabFeature.parse(lab) {
+            .Some(feature) => return .Lab(feature)
+            .None => {
+                let names = Vec.with_capacity<str>(spaceman.LAB_FEATURES.len())
+                for feature in spaceman.LAB_FEATURES {
+                    names.push("labs.${feature.key()}")
+                }
+                let valid = std.text.join(names, ", ")
+                let quoted = spaceman.format_debug_str(raw)
+                fail Error { message: "unknown Lab $quoted; valid Labs: $valid" }
+            }
+        }
+    }
+    .Setting(SettingKey.parse(raw)?)
+}
+
+/// Returns the canonical CLI key name for `key`.
+pub fn ConfigKey.to_str(key: ConfigKey) -> str {
+    match key {
+        .Setting(setting) => setting.to_str()
+        .Lab(feature) => "labs.${feature.key()}"
+    }
+}
+
+priv fn ConfigKey.read(key: ConfigKey, doc: ConfigDocument) -> (str, JsonScalar) {
+    match key {
+        .Setting(setting) => setting.read(doc)
+        .Lab(feature) => {
+            let on = match doc.labs {
+                .Some(labs) => labs.is_enabled(feature)
+                .None => false
+            }
+            (if on { "true" } else { "false" }, .Bool(on))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SettingValue {
+    Hud { value: bool }
+    HudStyle { value: spaceman.HudStyle }
+    HudPosition { value: spaceman.HudPosition }
+    Layout { value: spaceman.LayoutMode }
+    UpdateChannel { value: spaceman.UpdateChannel }
+    MouseFollowsFocus { value: spaceman.MouseFollowsFocus }
+    TrackpadSwipe { value: bool }
+    TrackpadSwipeFingers { value: spaceman.Fingers }
+    TrackpadSwipeThreshold { value: spaceman.Swipe.Threshold }
+    TrackpadSwipeSuppressScroll { value: bool }
+    MenuBarIcon { value: spaceman.MenuBarIcon }
+    PauseOnBuiltinDisplay { value: bool }
+    PerDisplayWorkspaces { value: bool }
+    FloatNewWindows { value: bool }
+    Outer { value: i64 }
+    Spacing { key: spaceman.Spacing.Key, value: i64 }
+    Lab { feature: spaceman.LabFeature, on: bool }
+}
+
+priv fn SettingValue.parse(key: SettingKey, raw_value: str) -> SettingValue fails { Error } {
+    match key {
+        .Hud => .Hud(parse_config_switch(.Setting(key), raw_value)?)
+        .HudStyle => match spaceman.HudStyle.parse(raw_value) {
+            .Some(parsed) => .HudStyle(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for hud_style: expected 'icons' or 'layouts', got $quoted"
+                }
+            }
+        }
+        .HudPosition => match spaceman.HudPosition.parse(raw_value) {
+            .Some(parsed) => .HudPosition(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for hud_position: expected 'bottom' or 'top', got $quoted"
+                }
+            }
+        }
+        .Layout => match spaceman.LayoutMode.parse(raw_value) {
+            .Some(parsed) => .Layout(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for layout: expected 'dwindle' or 'columns', got $quoted"
+                }
+            }
+        }
+        .UpdateChannel => match spaceman.UpdateChannel.parse(raw_value) {
+            .Some(parsed) => .UpdateChannel(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for update_channel: expected 'stable' or 'dev', got $quoted"
+                }
+            }
+        }
+        .MouseFollowsFocus => match spaceman.MouseFollowsFocus.parse(raw_value) {
+            .Some(parsed) => .MouseFollowsFocus(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for mouse_follows_focus: expected 'off', 'display', or 'window', got $quoted"
+                }
+            }
+        }
+        .TrackpadSwipe => .TrackpadSwipe(parse_config_switch(.Setting(key), raw_value)?)
+        .TrackpadSwipeFingers => {
+            let .Some(parsed) = spaceman.parse_rust_i64(raw_value) else {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for ${key.to_str()}: expected 3 or 4, got $quoted"
+                }
+            }
+            let fingers = try {
+                spaceman.Fingers.check(parsed)?
+            } catch {
+                error => fail Error { message: error.to_str() }
+            }
+            .TrackpadSwipeFingers(fingers)
+        }
+        .TrackpadSwipeThreshold => {
+            let parsed = parse_config_percent(key, raw_value)?
+            let threshold = try {
+                spaceman.Swipe.Threshold.check(parsed)?
+            } catch {
+                error => fail Error { message: error.to_str() }
+            }
+            .TrackpadSwipeThreshold(threshold)
+        }
+        .TrackpadSwipeSuppressScroll => {
+            .TrackpadSwipeSuppressScroll(parse_config_switch(.Setting(key), raw_value)?)
+        }
+        .MenuBarIcon => match spaceman.MenuBarIcon.parse(raw_value) {
+            .Some(parsed) => .MenuBarIcon(parsed)
+            .None => {
+                let quoted = spaceman.format_debug_str(raw_value)
+                fail Error {
+                    message: "invalid value for menu_bar_icon: expected 'full', 'compact', or 'off', got $quoted"
+                }
+            }
+        }
+        .PauseOnBuiltinDisplay => {
+            .PauseOnBuiltinDisplay(parse_config_switch(.Setting(key), raw_value)?)
+        }
+        .PerDisplayWorkspaces => {
+            .PerDisplayWorkspaces(parse_config_switch(.Setting(key), raw_value)?)
+        }
+        .FloatNewWindows => .FloatNewWindows(parse_config_switch(.Setting(key), raw_value)?)
+        .Outer => {
+            let parsed = parse_config_points(key, raw_value)?
+            try {
+                let _ = spaceman.Spacing.check_outer(parsed)?
+            } catch {
+                error => fail Error { message: "$error" }
+            }
+            .Outer(parsed)
+        }
+        .Spacing(spacing_key) => {
+            let parsed = parse_config_points(key, raw_value)?
+            try {
+                let _ = spacing_key.check(parsed)?
+            } catch {
+                error => fail Error { message: "$error" }
+            }
+            .Spacing { key: spacing_key, value: parsed }
+        }
+    }
+}
+
+priv fn format_setting_json(
+    path: Option<str>,
+    key_name: str,
+    value: JsonScalar,
+) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        if path is .Some(resolved) {
+            w.field_str("path", resolved)
+        }
+        w.field_str("key", key_name)
+        value.write_field(mut w, "value")
+    }
+    to_json_pretty(w.finish())?
+}
+
+/// Runs `spaceman config <subcommand> [args...]`.
+pub fn run_config(
+    executable: str,
+    args: [str],
+    path_override: Option<str>,
+) -> Outcome needs { std.sys.Env, std.sys.Fs } {
+    if args.is_empty() {
+        return Outcome.usage(config_help(executable))
+    }
+    let sub = args[0].clone()
+    let rest = tail_args(args)
+    if is_help_flag(sub) || sub == "help" || has_help_flag(rest.view_of()) {
+        return Outcome.ok(config_help(executable))
+    }
+
+    let result = match sub {
+        "path" => try run_config_path(rest.view_of(), path_override)
+        "show" => try run_config_show(rest.view_of(), path_override)
+        "get" => try run_config_get(rest.view_of(), path_override)
+        "set" => try run_config_set(rest.view_of(), path_override)
+        "reset" => try run_config_reset(rest.view_of(), path_override)
+        "check" => try run_config_check(rest.view_of(), path_override)
+        _ => {
+            return Outcome.usage(
+                "unknown config subcommand: $sub\n\n${config_help(executable)}",
+            )
+        }
+    }
+
+    match result {
+        .Ok(output) => Outcome.ok(output)
+        .Err(error) => Outcome.err(error.to_str())
+    }
+}
+
+priv fn run_config_path(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if !positional.is_empty() {
+        fail Error { message: "unexpected argument: ${positional[0]}" }
+    }
+    let path = resolve_config_path(path_override)?
+    if format == .Json {
+        let exists = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_bool("exists", exists)
+        }
+        to_json_pretty(w.finish())?
+    } else {
+        path
+    }
+}
+
+priv fn run_config_show(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if !positional.is_empty() {
+        fail Error { message: "unexpected argument: ${positional[0]}" }
+    }
+    let path = resolve_config_path(path_override)?
+    let (doc, exists) = ConfigDocument.load_at(path)?
+    if format == .Json {
+        let settings = doc.effective_settings()
+        let rules = doc.rule_views()
+        let active_labs: Option<spaceman.config.LabsDocument> = match doc.labs {
+            .Some(labs) => labs.active()
+            .None => .None
+        }
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_bool("exists", exists)
+            w.field_u64("version", doc.version.to_u64())
+            w.key("settings")
+            settings.write_json(mut w)
+            if active_labs is .Some(labs) {
+                w.key("labs")
+                labs.write_json(mut w)
+            }
+            w.field_array("rules", { w =>
+                for rule in rules {
+                    rule.write_json(mut w)
+                }
+            })
+            w.field_array("workspaces", { w =>
+                for workspace in doc.workspaces {
+                    workspace.write_json(mut w)
+                }
+            })
+            if doc.shortcuts is .Some(shortcuts) {
+                w.key("shortcuts")
+                shortcuts.write_json(mut w)
+            }
+        }
+        to_json_pretty(w.finish())?
+    } else {
+        let rendered = doc.render_effective_toml()?
+        std.text.trim_end(rendered)
+    }
+}
+
+priv fn run_config_get(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if positional.len() != 1 {
+        fail Error { message: "usage: spaceman config get <key> [--json]" }
+    }
+    let key = ConfigKey.parse(positional[0])?
+    let path = resolve_config_path(path_override)?
+    let (doc, _) = ConfigDocument.load_at(path)?
+    let (text, value) = key.read(doc)
+    if format == .Json {
+        format_setting_json(.None, key.to_str(), value)?
+    } else {
+        text
+    }
+}
+
+priv fn apply_setting_value(
+    mut doc: ConfigDocument,
+    key_name: str,
+    parsed_value: SettingValue,
+) -> (str, JsonScalar) fails { Error } {
+    match parsed_value {
+        .Hud(parsed) => {
+            doc.settings.hud = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set hud = $shown", .Bool(parsed))
+        }
+        .HudStyle(parsed) => {
+            doc.settings.hud_style = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set hud_style = $shown", .Text(move shown))
+        }
+        .HudPosition(parsed) => {
+            doc.settings.hud_position = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set hud_position = $shown", .Text(move shown))
+        }
+        .Layout(parsed) => {
+            doc.settings.layout = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set layout = $shown", .Text(move shown))
+        }
+        .UpdateChannel(parsed) => {
+            doc.settings.update_channel = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set update_channel = $shown", .Text(move shown))
+        }
+        .MouseFollowsFocus(parsed) => {
+            doc.settings.mouse_follows_focus = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set mouse_follows_focus = $shown", .Text(move shown))
+        }
+        .TrackpadSwipe(parsed) => {
+            doc.settings.trackpad_swipe = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set trackpad_swipe = $shown", .Bool(parsed))
+        }
+        .TrackpadSwipeFingers(parsed) => {
+            let count = parsed.count()
+            doc.settings.trackpad_swipe_fingers = .Some(count.to_i64())
+            if doc.labs is .Some(labs) {
+                let updated = labs
+                let _ = updated.set_retired("four_finger_swipe", .None)
+                doc.labs = .Some(updated)
+            }
+            doc.prune_labs()
+            ("set trackpad_swipe_fingers = $count", .Uint(count.to_u64()))
+        }
+        .TrackpadSwipeThreshold(parsed) => {
+            let percent = parsed.percent()
+            doc.settings.trackpad_swipe_threshold = .Some(percent.to_i64())
+            ("set trackpad_swipe_threshold = $percent", .Uint(percent.to_u64()))
+        }
+        .TrackpadSwipeSuppressScroll(parsed) => {
+            doc.settings.trackpad_swipe_suppress_scroll = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set trackpad_swipe_suppress_scroll = $shown", .Bool(parsed))
+        }
+        .MenuBarIcon(parsed) => {
+            doc.settings.menu_bar_icon = .Some(parsed)
+            let shown = parsed.to_str()
+            ("set menu_bar_icon = $shown", .Text(move shown))
+        }
+        .PauseOnBuiltinDisplay(parsed) => {
+            doc.settings.pause_on_builtin_display = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set pause_on_builtin_display = $shown", .Bool(parsed))
+        }
+        .PerDisplayWorkspaces(parsed) => {
+            doc.settings.per_display_workspaces = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set per_display_workspaces = $shown", .Bool(parsed))
+        }
+        .FloatNewWindows(parsed) => {
+            doc.settings.float_new_windows = .Some(parsed)
+            let shown = if parsed { "true" } else { "false" }
+            ("set float_new_windows = $shown", .Bool(parsed))
+        }
+        .Outer(parsed) => {
+            let value = doc.settings.set_outer(parsed)?
+            ("set $key_name = $value", .Int(value.to_i64()))
+        }
+        .Spacing { key: spacing_key, value: parsed } => {
+            let value = doc.settings.set_spacing(spacing_key, parsed)?
+            ("set $key_name = $value", .Int(value.to_i64()))
+        }
+        .Lab { feature, on } => {
+            let stored: Option<bool> = if on { .Some(true) } else { .None }
+            doc.set_lab(feature, stored)
+            doc.prune_labs()
+            let shown = if on { "true" } else { "false" }
+            ("set $key_name = $shown", .Bool(on))
+        }
+    }
+}
+
+priv fn parse_config_set_args(
+    args: [str],
+) -> (OutputFormat, str, SettingValue) fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if positional.len() != 2 {
+        fail Error { kind: .Usage, message: "usage: spaceman config set <key> <value> [--json]" }
+    }
+    let key = ConfigKey.parse(positional[0])?
+    let raw_value = positional[1].clone()
+    let parsed_value: SettingValue = match key {
+        .Setting(setting) => SettingValue.parse(setting, raw_value)?
+        .Lab(feature) => .Lab { feature, on: parse_config_switch(key, raw_value)? }
+    }
+    (format, key.to_str(), parsed_value)
+}
+
+priv fn apply_config_set_at(
+    path: str,
+    format: OutputFormat,
+    key_name: str,
+    parsed_value: SettingValue,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let (text, value) = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        let change: EditChange = .Changed
+        match try apply_setting_value(mut doc, key_name, parsed_value) {
+            .Ok(output) => .Ok((output, change))
+            .Err(error) => .Err(error)
+        }
+    })?
+
+    if format == .Json {
+        format_setting_json(.Some(path.clone()), key_name, value)?
+    } else {
+        text
+    }
+}
+
+priv fn run_config_set(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, key_name, parsed_value) = parse_config_set_args(args)?
+    let path = resolve_config_path(path_override)?
+    apply_config_set_at(path, format, key_name, parsed_value)?
+}
+
+priv fn run_config_reset(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if positional.len() != 1 {
+        fail Error { message: "usage: spaceman config reset <key> [--json]" }
+    }
+    let key = ConfigKey.parse(positional[0])?
+    let key_name = key.to_str()
+    let path = resolve_config_path(path_override)?
+
+    let (text, value) = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        let changed = match key {
+            .Setting(setting) if setting == .TrackpadSwipeFingers => {
+                let had_setting = doc.settings.trackpad_swipe_fingers.is_some()
+                doc.settings.trackpad_swipe_fingers = .None
+                let had_legacy = match doc.labs {
+                    .Some(labs) if labs.retired("four_finger_swipe").is_some() => {
+                        let updated = labs
+                        let _ = updated.set_retired("four_finger_swipe", .None)
+                        doc.labs = .Some(updated)
+                        true
+                    }
+                    _ => false
+                }
+                if had_legacy {
+                    doc.prune_labs()
+                }
+                had_setting || had_legacy
+            }
+            .Setting(setting) => {
+                let is_set = setting.is_set(doc.settings)
+                if is_set {
+                    setting.clear(mut doc.settings)
+                }
+                is_set
+            }
+            .Lab(feature) => {
+                let is_set = match doc.labs {
+                    .Some(labs) => labs.is_set(feature)
+                    .None => false
+                }
+                if is_set {
+                    doc.set_lab(feature, .None)
+                    doc.prune_labs()
+                }
+                is_set
+            }
+        }
+        let (effective, scalar) = key.read(doc)
+        let edit_change: EditChange = if changed { .Changed } else { .Unchanged }
+        .Ok((("reset $key_name = $effective", move scalar), edit_change))
+    })?
+
+    if format == .Json {
+        format_setting_json(.Some(path), key_name, value)?
+    } else {
+        text
+    }
+}
+
+/// `true` or `false`, the only values a boolean `[settings]` or `[labs]` switch takes.
+priv fn parse_config_switch(key: ConfigKey, raw: str) -> bool fails { Error } {
+    match raw {
+        "true" => true
+        "false" => false
+        _ => {
+            let quoted = spaceman.format_debug_str(raw)
+            let name = key.to_str()
+            fail Error {
+                message: "invalid value for $name: expected 'true' or 'false', got $quoted"
+            }
+        }
+    }
+}
+
+priv fn parse_config_points(key: SettingKey, raw: str) -> i64 fails { Error } {
+    let .Some(parsed) = spaceman.parse_rust_i64(raw) else {
+        let quoted = spaceman.format_debug_str(raw)
+        fail Error {
+            message: "invalid value for ${key.to_str()}: expected a whole number of points, got $quoted"
+        }
+    }
+    parsed
+}
+
+priv fn parse_config_percent(key: SettingKey, raw: str) -> i64 fails { Error } {
+    let .Some(parsed) = spaceman.parse_rust_i64(raw) else {
+        let quoted = spaceman.format_debug_str(raw)
+        let min_percent = spaceman.Swipe.Threshold.min().percent()
+        let max_percent = spaceman.Swipe.Threshold.max().percent()
+        fail Error {
+            message: "invalid value for ${key.to_str()}: expected a whole number between $min_percent and $max_percent, got $quoted"
+        }
+    }
+    parsed
+}
+
+priv fn run_config_check(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    let (path, explicit) = if positional.is_empty() {
+        (resolve_config_path(path_override)?, false)
+    } else if positional.len() == 1 {
+        (positional[0].clone(), true)
+    } else {
+        fail Error { message: "usage: spaceman config check [path] [--json]" }
+    }
+
+    let exists = if explicit {
+        try {
+            let _ = spaceman.store.load_config_at(path)?
+        } catch {
+            error => fail Error { message: error.to_str() }
+        }
+        true
+    } else {
+        let (_, found) = ConfigDocument.load_at(path)?
+        found
+    }
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_bool("exists", exists)
+            w.field_bool("valid", true)
+        }
+        to_json_pretty(w.finish())?
+    } else if exists {
+        "configuration is valid"
+    } else {
+        "configuration is valid (using defaults; no file at $path)"
+    }
+}

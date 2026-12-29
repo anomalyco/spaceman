@@ -1,0 +1,1273 @@
+/// Remaining frozen-oracle utility-float and float-regression parity tests from
+/// `src/app/tests/utility_floats.rs` (15 of 20; 5 live in `float_drag_tests.blood`) and
+/// `src/app/tests/float_regressions.rs` (14 of 18; 4 live in `float_drag_tests.blood`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct FloatParitySuite {
+}
+
+priv const FLOAT_PARITY_STICKIES: str = "com.apple.Stickies"
+
+priv fn FloatParitySuite.sticky(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app_launch(5, 5), id)
+}
+
+priv fn FloatParitySuite.note(x: i32) -> spaceman.Rect {
+    test_rect(x, 100, 220, 180)
+}
+
+priv fn FloatParitySuite.pool_workspace(pool: u64, number: u8) -> spaceman.WorkspaceId {
+    match spaceman.WorkspaceId.for_pool(pool, number) {
+        .Some(workspace) => workspace
+        .None => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn FloatParitySuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn FloatParitySuite.switch_ok(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    FloatParitySuite.require_ok(
+        try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct),
+    )
+}
+
+priv fn FloatParitySuite.act(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    FloatParitySuite.require_ok(test_run_action(mut runtime, move action, test_outputs()))
+}
+
+priv fn FloatParitySuite.active(runtime: WorkspaceRuntime) -> Option<spaceman.WorkspaceId> {
+    runtime.workspaces.active_for(.Main)
+}
+
+priv fn FloatParitySuite.pin_config() -> spaceman.config.Config {
+    test_parse_config(
+        "version = 1\n[[rules]]\nbundle_id = '${FLOAT_PARITY_STICKIES}'\naction = 'pin'",
+    )
+}
+
+priv fn FloatParitySuite.quiet_then_action_config(action: str) -> spaceman.config.Config {
+    test_parse_config(
+        "version = 1\n[[rules]]\nbundle_id = '${FLOAT_PARITY_STICKIES}'\ntitle_contains = 'qUiEt'\naction = 'float'\n[[rules]]\nbundle_id = '${FLOAT_PARITY_STICKIES}'\naction = '$action'",
+    )
+}
+
+priv fn FloatParitySuite.seed_stickies(
+    notes: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) needs { Backend.TestControl } {
+    for (window, rect) in notes {
+        Backend.TestControl.set_frame(window, rect)
+    }
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        FLOAT_PARITY_STICKIES,
+        notes[0].0,
+        notes,
+    )))
+}
+
+/// As after a restart with every Stickies note minimized: no observation lists the app, so neither
+/// its bundle nor its notes' titles are known, and only the rule probe can read them.
+priv fn FloatParitySuite.forget_stickies_as_after_a_restart(
+    mut runtime: WorkspaceRuntime,
+    move probes: Vec<(u32, WindowRuleProbe)>,
+) needs { Backend.TestControl } {
+    runtime.memory.bundles = std.BTreeMap.new()
+    runtime.memory.identities = std.BTreeMap.new()
+    let probe_map = std.BTreeMap.new<u32, WindowRuleProbe>()
+    for (id, probe) in move probes {
+        probe_map.insert(id, move probe)
+    }
+    let current = Backend.TestControl.snapshot_state()
+    current.observation = .Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: []
+    })
+    current.rule_probes = move probe_map
+    Backend.TestControl.replace_state(move current)
+}
+
+priv fn FloatParitySuite.assert_pin_rule_reload_leaves_parked_note_titled(
+    quiet_title: str,
+) needs { Backend, Backend.TestControl } {
+    let quiet = FloatParitySuite.sticky(1)
+    let public_note = FloatParitySuite.sticky(2)
+    let two = spaceman.WorkspaceId.two()
+    Backend.TestControl.set_frame(quiet, FloatParitySuite.note(600))
+    Backend.TestControl.set_frame(public_note, FloatParitySuite.note(300))
+    let quiet_observed = spaceman.ObservedWindow {
+        id: quiet
+        frame: FloatParitySuite.note(600)
+        resizable: true
+        title: .Some(quiet_title.clone())
+        document: .None
+    }
+    let public_observed = spaceman.ObservedWindow {
+        id: public_note
+        frame: FloatParitySuite.note(300)
+        resizable: true
+        title: .Some("B2 Public")
+        document: .None
+    }
+    Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: quiet.app
+                    bundle_id: FLOAT_PARITY_STICKIES
+                }
+                focused: .Some(quiet)
+                windows: [move quiet_observed, move public_observed]
+            },
+        ]
+    }))
+    let runtime = test_runtime_with_config(FloatParitySuite.quiet_then_action_config("float"))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+    assert park_table_contains(runtime.parked, quiet)
+    assert park_table_contains(runtime.parked, public_note)
+    let parked_at = test_frame_of(quiet)
+
+    Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    runtime.replace_config(FloatParitySuite.quiet_then_action_config("pin"))
+    for _ in 0..4 {
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_pinned(public_note)
+        assert !park_table_contains(runtime.parked, public_note)
+        assert !runtime.workspaces.is_pinned(quiet)
+        assert park_table_contains(runtime.parked, quiet)
+        assert test_frame_of(quiet) == parked_at
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+    }
+    assert FloatParitySuite.active(runtime) == .Some(two)
+    test_assert_privacy(quiet_title, .None)
+    test_assert_privacy("B2 Public", .None)
+}
+
+priv fn FloatParitySuite.app_observation(
+    window: spaceman.PhysicalWindowId,
+    bundle_id: str,
+    rect: Option<spaceman.Rect>,
+    focused: Option<spaceman.PhysicalWindowId>,
+) -> spaceman.AppObservation {
+    let windows: Vec<spaceman.ObservedWindow> = match rect {
+        .Some(frame) => [test_observed(window, frame)]
+        .None => []
+    }
+    let app_focused: Option<spaceman.PhysicalWindowId> = if focused == .Some(window) {
+        .Some(window)
+    } else {
+        .None
+    }
+    .Complete {
+        app: spaceman.ObservedApplication {
+            id: window.app
+            bundle_id: bundle_id.clone()
+        }
+        focused: app_focused
+        windows: move windows
+    }
+}
+
+priv fn FloatParitySuite.two_app_observation(
+    first: (spaceman.PhysicalWindowId, str, Option<spaceman.Rect>),
+    second: (spaceman.PhysicalWindowId, str, Option<spaceman.Rect>),
+    focused: Option<spaceman.PhysicalWindowId>,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            FloatParitySuite.app_observation(first.0, first.1, first.2, focused),
+            FloatParitySuite.app_observation(second.0, second.1, second.2, focused),
+        ]
+    }
+}
+
+priv fn FloatParitySuite.three_app_observation(
+    tile: spaceman.PhysicalWindowId,
+    tile_frame: spaceman.Rect,
+    pin: spaceman.PhysicalWindowId,
+    ignored: spaceman.PhysicalWindowId,
+    on_secondary: spaceman.Rect,
+    focused: spaceman.PhysicalWindowId,
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            FloatParitySuite.app_observation(
+                tile,
+                "com.example.Editor",
+                .Some(tile_frame),
+                .Some(focused),
+            ),
+            FloatParitySuite.app_observation(
+                pin,
+                FLOAT_PARITY_STICKIES,
+                .Some(on_secondary),
+                .Some(focused),
+            ),
+            FloatParitySuite.app_observation(
+                ignored,
+                "com.example.Ignored",
+                .Some(on_secondary),
+                .Some(focused),
+            ),
+        ]
+    }
+}
+
+priv fn FloatParitySuite.seed_two_windows(focused_id: u32) needs { Backend.TestControl } {
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let focused = test_window(focused_id)
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_focused(.Some(focused))
+    Backend.TestControl.set_frontmost(.Some(focused.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        focused,
+        [(w10, test_frame(50)), (w20, test_frame(500))],
+    )))
+}
+
+priv fn FloatParitySuite.tiles_and_focused_float() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let one = spaceman.WorkspaceId.one()
+    Backend.TestControl.set_frame(w10, test_frame(50))
+    Backend.TestControl.set_frame(w20, test_frame(500))
+    Backend.TestControl.set_frame(w30, test_frame(750))
+    Backend.TestControl.set_focused(.Some(w30))
+    Backend.TestControl.set_frontmost(.Some(w30.app))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        w30,
+        [(w10, test_frame(50)), (w20, test_frame(500)), (w30, test_frame(750))],
+    )))
+    let runtime = test_runtime()
+    let _ = FloatParitySuite.act(mut runtime, .Retile)
+    let _ = FloatParitySuite.act(mut runtime, .ToggleFloat)
+    assert runtime.workspaces.floating_workspace_of(w30) == .Some(one)
+    assert runtime.workspaces.engine(one).bound_windows() == [w10, w20]
+    runtime
+}
+
+priv fn FloatParitySuite.floated_second_window() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    FloatParitySuite.seed_two_windows(10)
+    let runtime = test_runtime()
+    let _ = FloatParitySuite.act(mut runtime, .Retile)
+    Backend.TestControl.set_focused(.Some(w20))
+    let _ = FloatParitySuite.act(mut runtime, .ToggleFloat)
+    Backend.TestControl.set_focused(.Some(w10))
+    runtime
+}
+
+priv fn FloatParitySuite.omit_float(
+    mut runtime: WorkspaceRuntime,
+) needs { Backend, Backend.TestControl } {
+    let w10 = test_window(10)
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        "com.example.Test",
+        w10,
+        [(w10, test_frame(50))],
+    )))
+    let _ = FloatParitySuite.act(mut runtime, .Retile)
+}
+
+priv fn FloatParitySuite.is_single_complete(observation: spaceman.NativeObservation) -> bool {
+    observation.applications.len() == 1 && observation.applications[0] is .Complete
+}
+
+// ---------------------------------------------------------------------------
+// utility_floats.rs (remaining 15 of 20)
+// ---------------------------------------------------------------------------
+
+test "utility_floats: activating an app whose only window is pinned never switches to its owner" {
+    provide { Backend.Memory } {
+        let window = FloatParitySuite.sticky(1)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        FloatParitySuite.seed_stickies([(window, FloatParitySuite.note(600))])
+        let runtime = test_runtime_with_config(FloatParitySuite.pin_config())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.floating_workspace_of(window) == .Some(one)
+        assert runtime.workspaces.is_pinned(window)
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Clicking the app in the Dock (or unminimizing it) makes it frontmost before Accessibility
+        // reports its window as focused (#465).
+        Backend.TestControl.set_focused(.None)
+        Backend.TestControl.set_frontmost(.Some(window.app))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert FloatParitySuite.active(runtime) == .Some(two)
+        assert !park_table_contains(runtime.parked, window)
+    }
+}
+
+test "utility_floats: a pin rule added while a note is parked brings it back" {
+    provide { Backend.Memory } {
+        let window = FloatParitySuite.sticky(1)
+        let two = spaceman.WorkspaceId.two()
+        FloatParitySuite.seed_stickies([(window, FloatParitySuite.note(600))])
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        assert park_table_contains(runtime.parked, window)
+
+        // Some time later (past the restore retry throttle) the user adds a pin rule.
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        runtime.replace_config(FloatParitySuite.pin_config())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.is_pinned(window)
+        assert !park_table_contains(runtime.parked, window)
+        assert test_frame_of(window) == FloatParitySuite.note(600)
+        assert FloatParitySuite.active(runtime) == .Some(two)
+    }
+}
+
+test "utility_floats: a pin rule matches a parked window whose app was never observed" {
+    provide { Backend.Memory } {
+        // After a restart, an app whose every window is minimized is in no observation, so its
+        // bundle is not known yet; the pin rule still finds the window by asking its app (#697).
+        let window = FloatParitySuite.sticky(1)
+        let two = spaceman.WorkspaceId.two()
+        FloatParitySuite.seed_stickies([(window, FloatParitySuite.note(600))])
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        assert park_table_contains(runtime.parked, window)
+
+        FloatParitySuite.forget_stickies_as_after_a_restart(mut runtime, [
+            (1u32, WindowRuleProbe {
+                bundle_id: FLOAT_PARITY_STICKIES
+                title: .None
+                resolved: true
+            }),
+        ])
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        runtime.replace_config(FloatParitySuite.pin_config())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.is_pinned(window)
+        assert !park_table_contains(runtime.parked, window)
+        // Read once; the answer is remembered.
+        let calls = fake_inspect_state { s => s.rule_probe_calls.clone() }
+        assert calls == [1u32]
+    }
+}
+
+test "utility_floats: a never observed parked note keeps an earlier title rule over a pin rule" {
+    provide { Backend.Memory } {
+        // The title read from the running app decides as an observed one would (#549, #697); a
+        // title it could not read yet waits rather than let the bundle-wide pin win.
+        let quiet = FloatParitySuite.sticky(1)
+        let public_note = FloatParitySuite.sticky(2)
+        let unread = FloatParitySuite.sticky(3)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let notes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (quiet, FloatParitySuite.note(600)),
+            (public_note, FloatParitySuite.note(300)),
+            // Keep the center on main, whose right edge is x=1000.
+            (unread, FloatParitySuite.note(750)),
+        ]
+        FloatParitySuite.seed_stickies(notes.view_of())
+        let runtime = test_runtime_with_config(FloatParitySuite.quiet_then_action_config("float"))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        for (window, _) in notes {
+            assert runtime.workspaces.floating_workspace_of(window) == .Some(one)
+        }
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        for (window, _) in notes {
+            assert park_table_contains(runtime.parked, window)
+        }
+
+        FloatParitySuite.forget_stickies_as_after_a_restart(mut runtime, [
+            (1u32, WindowRuleProbe {
+                bundle_id: FLOAT_PARITY_STICKIES
+                title: .Some("C1 Quiet")
+                resolved: true
+            }),
+            (2u32, WindowRuleProbe {
+                bundle_id: FLOAT_PARITY_STICKIES
+                title: .Some("C2 Public")
+                resolved: true
+            }),
+            (3u32, WindowRuleProbe {
+                bundle_id: FLOAT_PARITY_STICKIES
+                title: .None
+                resolved: false
+            }),
+        ])
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        runtime.replace_config(FloatParitySuite.quiet_then_action_config("pin"))
+        for _ in 0..3 {
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.is_pinned(public_note)
+            assert !park_table_contains(runtime.parked, public_note)
+            for window in [quiet, unread] {
+                assert !runtime.workspaces.is_pinned(window)
+                assert park_table_contains(runtime.parked, window)
+            }
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        }
+        assert FloatParitySuite.active(runtime) == .Some(two)
+        test_assert_privacy("C1 Quiet", .None)
+        test_assert_privacy("C2 Public", .None)
+    }
+}
+
+test "utility_floats: a pin rule added while a tile is parked floats and brings it back" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_frame(editor, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation(editor, test_frame(50))))
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(editor) == .Some(one)
+        let tiled_at = test_frame_of(editor)
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        assert park_table_contains(runtime.parked, editor)
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'pin'",
+        ))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        assert runtime.workspaces.workspace_of(editor) == .None
+        assert runtime.workspaces.floating_workspace_of(editor) == .Some(one)
+        assert runtime.workspaces.is_pinned(editor)
+        assert !park_table_contains(runtime.parked, editor)
+        assert test_frame_of(editor) == tiled_at
+        // It came from a tile, so its app's first-window route stays used (#664).
+        assert runtime.workspaces.app_holds_route(editor.app)
+        assert FloatParitySuite.active(runtime) == .Some(two)
+    }
+}
+
+test "utility_floats: a pin rule reload leaves a parked note an earlier title rule floats" {
+    provide { Backend.Memory } {
+        FloatParitySuite.assert_pin_rule_reload_leaves_parked_note_titled("B1 Quiet")
+    }
+}
+
+test "utility_floats: a pin rule reload leaves a parked note matched past the remembered title length" {
+    provide { Backend.Memory } {
+        let prefix = std.text.repeat("a", spaceman.MEMORY_MAX_TITLE_LEN + 8)
+        let long_title = "$prefix Quiet"
+        FloatParitySuite.assert_pin_rule_reload_leaves_parked_note_titled(long_title)
+    }
+}
+
+test "utility_floats: toggle float on focused pinned float tiles it onto shown workspace" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        Backend.TestControl.set_frame(editor, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation(editor, test_frame(50))))
+        Backend.TestControl.set_focused(.Some(editor))
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(editor) == .Some(one)
+
+        let _ = FloatParitySuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+        assert runtime.workspaces.is_pinned_by_hand(editor)
+        assert runtime.workspaces.floating_workspace_of(editor) == .Some(one)
+
+        Backend.TestControl.set_focused(.None)
+        let _ = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        assert FloatParitySuite.active(runtime) == .Some(two)
+        assert !park_table_contains(runtime.parked, editor)
+
+        Backend.TestControl.set_focused(.Some(editor))
+        let editor_frame = test_frame_of(editor)
+        Backend.TestControl.set_observation(.Some(test_observation(editor, editor_frame)))
+        let _ = FloatParitySuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+
+        assert !runtime.workspaces.is_pinned(editor)
+        assert runtime.workspaces.floating_workspace_of(editor) == .None
+        assert runtime.workspaces.workspace_of(editor) == .Some(two)
+        assert !park_table_contains(runtime.parked, editor)
+
+        let tiled_frame = test_frame_of(editor)
+        Backend.TestControl.set_observation(.Some(test_observation(editor, tiled_frame)))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.workspace_of(editor) == .Some(two)
+        assert !park_table_contains(runtime.parked, editor)
+    }
+}
+
+test "utility_floats: toggle float on rule pinned float away from home reports stays floating" {
+    provide { Backend.Memory } {
+        let note_window = FloatParitySuite.sticky(10)
+        FloatParitySuite.seed_stickies([(note_window, FloatParitySuite.note(40))])
+        let runtime = test_runtime_with_config(FloatParitySuite.pin_config())
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = FloatParitySuite.switch_ok(mut runtime, spaceman.WorkspaceId.two(), test_outputs())
+        Backend.TestControl.set_focused(.Some(note_window))
+        let .Err(error) = (try toggle_float(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("stays floating")
+        assert runtime.workspaces.is_pinned(note_window)
+    }
+}
+
+test "utility_floats: toggle float refuses to tile pinned float dragged onto unmanaged display" {
+    provide { Backend.Memory } {
+        let editor = test_window(10)
+        Backend.TestControl.set_frame(editor, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation(editor, test_frame(50))))
+        Backend.TestControl.set_focused(.Some(editor))
+        let runtime = test_runtime()
+        runtime.scope = .Main
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let _ = FloatParitySuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+        assert runtime.workspaces.is_pinned_by_hand(editor)
+
+        let on_secondary = test_frame(1150)
+        Backend.TestControl.set_frame(editor, on_secondary)
+        Backend.TestControl.set_observation(.Some(test_observation(editor, on_secondary)))
+        Backend.TestControl.set_focused(.Some(editor))
+        let .Err(error) = (try toggle_float(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("outside the managed display scope")
+        assert runtime.workspaces.is_pinned_by_hand(editor)
+        assert runtime.workspaces.workspace_of(editor) == .None
+    }
+}
+
+test "utility_floats: per display status menu tracks pinned and ignored focus on secondary" {
+    provide { Backend.Memory } {
+        let tile = test_window(10)
+        let pin = FloatParitySuite.sticky(11)
+        let ignored = test_window_for(test_app_launch(9, 9), 12)
+        let on_secondary = FloatParitySuite.note(1150)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'\n[[rules]]\nbundle_id = 'com.example.Ignored'\naction = 'ignore'\n",
+        )
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        Backend.TestControl.set_frame(pin, on_secondary)
+        Backend.TestControl.set_frame(ignored, on_secondary)
+        Backend.TestControl.set_focused(.Some(tile))
+        Backend.TestControl.set_frontmost(.Some(tile.app))
+        Backend.TestControl.set_observation(.Some(FloatParitySuite.three_app_observation(
+            tile,
+            test_frame(50),
+            pin,
+            ignored,
+            on_secondary,
+            tile,
+        )))
+        let runtime = test_runtime_with_config(move config)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let tile_frame = test_frame_of(tile)
+        Backend.TestControl.set_observation(.Some(FloatParitySuite.three_app_observation(
+            tile,
+            tile_frame,
+            pin,
+            ignored,
+            on_secondary,
+            tile,
+        )))
+        let status = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_pinned(pin)
+        assert runtime.workspaces.workspace_of_any(ignored) == .None
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+        assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+
+        // Focus pinned window on Secondary: history.current stays on Main, but menu shortcuts move.
+        Backend.TestControl.set_focused(.Some(pin))
+        Backend.TestControl.set_frontmost(.Some(pin.app))
+        Backend.TestControl.set_observation(.Some(FloatParitySuite.three_app_observation(
+            tile,
+            tile_frame,
+            pin,
+            ignored,
+            on_secondary,
+            pin,
+        )))
+        let pin_status = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+        assert !pin_status.menu[0].bind_number_shortcuts && pin_status.menu[1].bind_number_shortcuts
+
+        // Switching Main to an empty workspace guards the pin and returns shortcuts to Main.
+        let empty_status = FloatParitySuite.switch_ok(mut runtime, two, test_outputs())
+        assert empty_status.menu[0].bind_number_shortcuts && !empty_status.menu[1].bind_number_shortcuts
+
+        // Focusing an ignored window on Secondary moves shortcuts to Secondary too.
+        Backend.TestControl.set_focused(.Some(ignored))
+        Backend.TestControl.set_frontmost(.Some(ignored.app))
+        Backend.TestControl.set_observation(.Some(FloatParitySuite.three_app_observation(
+            tile,
+            tile_frame,
+            pin,
+            ignored,
+            on_secondary,
+            ignored,
+        )))
+        let ignored_status = test_cycle_ok(mut runtime, test_outputs())
+        assert !ignored_status.menu[0].bind_number_shortcuts && ignored_status.menu[1].bind_number_shortcuts
+
+        // Switching Main back to its occupied workspace immediately records shown_focus on Main.
+        let back_status = FloatParitySuite.switch_ok(mut runtime, one, test_outputs())
+        assert back_status.menu[0].bind_number_shortcuts && !back_status.menu[1].bind_number_shortcuts
+    }
+}
+
+test "utility_floats: per display status menu falls back to main when secondary pin or ignored closes" {
+    let one = spaceman.WorkspaceId.one()
+    let secondary_ws = FloatParitySuite.pool_workspace(1, 1)
+    for action in ["pin", "ignore"] {
+        provide { Backend.Memory } {
+            let tile = test_window(10)
+            let auxiliary = FloatParitySuite.sticky(11)
+            let on_secondary = FloatParitySuite.note(1150)
+            let config = test_parse_config(
+                "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '${FLOAT_PARITY_STICKIES}'\naction = '$action'\n",
+            )
+            Backend.TestControl.set_frame(tile, test_frame(50))
+            Backend.TestControl.set_frame(auxiliary, on_secondary)
+            Backend.TestControl.set_focused(.Some(tile))
+            Backend.TestControl.set_frontmost(.Some(tile.app))
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (tile, "com.example.Editor", .Some(test_frame(50))),
+                (auxiliary, FLOAT_PARITY_STICKIES, .Some(on_secondary)),
+                .Some(tile),
+            )))
+            let runtime = test_runtime_with_config(move config)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            let tile_frame = test_frame_of(tile)
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (tile, "com.example.Editor", .Some(tile_frame)),
+                (auxiliary, FLOAT_PARITY_STICKIES, .Some(on_secondary)),
+                .Some(tile),
+            )))
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+
+            Backend.TestControl.set_focused(.Some(auxiliary))
+            Backend.TestControl.set_frontmost(.Some(auxiliary.app))
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (tile, "com.example.Editor", .Some(tile_frame)),
+                (auxiliary, FLOAT_PARITY_STICKIES, .Some(on_secondary)),
+                .Some(auxiliary),
+            )))
+            let status = test_cycle_ok(mut runtime, test_outputs())
+            assert focus_tracker_history(runtime.focus).current == .Some(one)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+
+            // Close auxiliary while its app stays frontmost (focused = None): shown_focus is
+            // retained for the sibling-focus guard, but live_shown_focus clears and shortcuts fall
+            // back to Main.
+            fake_update_state { mut s =>
+                let _ = s.frames.remove(auxiliary)
+                let _ = s.server_frames.remove(auxiliary)
+                s.focused = .None
+                s.frontmost = .Some(auxiliary.app)
+                s.observation = .Some(FloatParitySuite.two_app_observation(
+                    (tile, "com.example.Editor", .Some(tile_frame)),
+                    (auxiliary, FLOAT_PARITY_STICKIES, .None),
+                    .None,
+                ))
+            }
+            let closed_status = test_cycle_ok(mut runtime, test_outputs())
+            assert focus_tracker_shown_focus(runtime.focus) == .Some((auxiliary, secondary_ws))
+            assert focus_tracker_live_shown_focus(runtime.focus) == .None
+            assert closed_status.menu[0].bind_number_shortcuts
+                && !closed_status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+test "utility_floats: per display unpin and toggle float on secondary keep menu shortcuts on secondary" {
+    let one = spaceman.WorkspaceId.one()
+    let secondary_ws = FloatParitySuite.pool_workspace(1, 1)
+    for tile_it in [false, true] {
+        provide { Backend.Memory } {
+            let main_tile = test_window(10)
+            let pin = test_window_for(test_app_launch(2, 2), 11)
+            let on_secondary = test_frame(1150)
+            let config = test_parse_config(
+                "version = 1\n[settings]\nper_display_workspaces = true\n",
+            )
+            Backend.TestControl.set_frame(main_tile, test_frame(50))
+            Backend.TestControl.set_frame(pin, on_secondary)
+            Backend.TestControl.set_focused(.Some(pin))
+            Backend.TestControl.set_frontmost(.Some(pin.app))
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (main_tile, "com.example.Editor", .Some(test_frame(50))),
+                (pin, "com.example.Notes", .Some(on_secondary)),
+                .Some(pin),
+            )))
+            let runtime = test_runtime_with_config(move config)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            let main_frame = test_frame_of(main_tile)
+
+            let _ = FloatParitySuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+            assert runtime.workspaces.is_pinned_by_hand(pin)
+            let pin_frame = test_frame_of(pin)
+
+            Backend.TestControl.set_focused(.Some(main_tile))
+            Backend.TestControl.set_frontmost(.Some(main_tile.app))
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (main_tile, "com.example.Editor", .Some(main_frame)),
+                (pin, "com.example.Notes", .Some(pin_frame)),
+                .Some(main_tile),
+            )))
+            let main_status = test_cycle_ok(mut runtime, test_outputs())
+            assert focus_tracker_history(runtime.focus).current == .Some(one)
+            assert main_status.menu[0].bind_number_shortcuts
+                && !main_status.menu[1].bind_number_shortcuts
+
+            Backend.TestControl.set_focused(.Some(pin))
+            Backend.TestControl.set_frontmost(.Some(pin.app))
+            Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+                (main_tile, "com.example.Editor", .Some(main_frame)),
+                (pin, "com.example.Notes", .Some(pin_frame)),
+                .Some(pin),
+            )))
+            let pin_status = test_cycle_ok(mut runtime, test_outputs())
+            assert focus_tracker_history(runtime.focus).current == .Some(one)
+            assert !pin_status.menu[0].bind_number_shortcuts
+                && pin_status.menu[1].bind_number_shortcuts
+
+            let status = if tile_it {
+                FloatParitySuite.require_ok(try toggle_float(mut runtime, test_outputs()))
+            } else {
+                FloatParitySuite.require_ok(try toggle_pin(mut runtime, test_outputs()))
+            }
+            assert !runtime.workspaces.is_pinned(pin)
+            assert focus_tracker_history(runtime.focus).current == .Some(secondary_ws)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+test "utility_floats: request focus and cycle focus on dragged pin record live display workspace" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let secondary_ws = FloatParitySuite.pool_workspace(1, 1)
+        let main_tile = test_window(10)
+        let pin = FloatParitySuite.sticky(11)
+        let on_main = FloatParitySuite.note(60)
+        let on_secondary = FloatParitySuite.note(1150)
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '${FLOAT_PARITY_STICKIES}'\naction = 'pin'\n",
+        )
+        Backend.TestControl.set_frame(main_tile, test_frame(50))
+        Backend.TestControl.set_frame(pin, on_main)
+        Backend.TestControl.set_focused(.Some(main_tile))
+        Backend.TestControl.set_frontmost(.Some(main_tile.app))
+        Backend.TestControl.set_observation(.Some(FloatParitySuite.two_app_observation(
+            (main_tile, "com.example.Editor", .Some(test_frame(50))),
+            (pin, FLOAT_PARITY_STICKIES, .Some(on_main)),
+            .Some(main_tile),
+        )))
+        let runtime = test_runtime_with_config(move config)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.is_pinned(pin)
+        assert runtime.workspaces.floating_workspace_of(pin) == .Some(one)
+
+        // Drag the pinned float onto Secondary while its home stays workspace 1.
+        Backend.TestControl.set_frame(pin, on_secondary)
+        Backend.TestControl.set_server_frame(pin, on_secondary)
+
+        // Raw request_focus must not blindly record the pin's home workspace on Main.
+        focus_tracker_forget_shown_focus(mut runtime.focus)
+        assert request_focus(mut runtime, pin, [.Some(main_tile)])
+        assert focus_tracker_shown_focus(runtime.focus) == .None
+
+        // Cycling focus from main_tile onto the dragged pin records Secondary's visible workspace.
+        Backend.TestControl.set_focused(.Some(main_tile))
+        Backend.TestControl.set_frontmost(.Some(main_tile.app))
+        focus_tracker_end_request(mut runtime.focus)
+        let cycle_status = FloatParitySuite.require_ok(try cycle_focus(mut runtime, test_outputs()))
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, secondary_ws))
+        assert !cycle_status.menu[0].bind_number_shortcuts
+            && cycle_status.menu[1].bind_number_shortcuts
+
+        // Explicit switch_target to the dragged pin on its home workspace also records Secondary.
+        Backend.TestControl.set_focused(.Some(main_tile))
+        Backend.TestControl.set_frontmost(.Some(main_tile.app))
+        focus_tracker_end_request(mut runtime.focus)
+        let switch_status = FloatParitySuite.require_ok(try switch_target(
+            mut runtime,
+            one,
+            .Some(.Window { window_id: pin.window_id }),
+            test_outputs(),
+            .Explicit,
+        ))
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, secondary_ws))
+        assert !switch_status.menu[0].bind_number_shortcuts
+            && switch_status.menu[1].bind_number_shortcuts
+    }
+}
+
+test "utility_floats: shortcut section resolves hidden home pin to its visible display" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        let secondary_shown = FloatParitySuite.pool_workspace(1, 1)
+        let secondary_hidden_home = FloatParitySuite.pool_workspace(1, 3)
+        let pin = FloatParitySuite.sticky(99)
+        let outputs = test_outputs()
+        Backend.TestControl.set_frame(pin, test_rect(1100, 120, 320, 220))
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+        runtime.workspaces.own_floating(pin, secondary_hidden_home)
+        assert runtime.workspaces.pin(pin)
+        runtime.workspaces.show_on("secondary-id", secondary_shown)
+        // Simulate a pin focused under its hidden home workspace when no live_shown_focus is
+        // recorded.
+        focus_tracker_forget_shown_focus(mut runtime.focus)
+        record_focused_workspace(mut runtime, secondary_hidden_home)
+        let visible = visible_workspaces(runtime, outputs)
+        let menu = workspace_menu(runtime, visible.view_of(), outputs)
+        assert !menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts
+    }
+}
+
+// ---------------------------------------------------------------------------
+// float_regressions.rs (remaining 14 of 18)
+// ---------------------------------------------------------------------------
+
+test "float_regressions: focus next from an owned float focuses a tile" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.tiles_and_focused_float()
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(10))
+        assert runtime.workspaces.floating_workspace_of(test_window(30))
+            == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "float_regressions: focus next from a tile still cycles the tiles" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.tiles_and_focused_float()
+        Backend.TestControl.set_focused(.Some(test_window(10)))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(20))
+    }
+}
+
+test "float_regressions: focus next cycles tiles then floats" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.tiles_and_focused_float()
+        Backend.TestControl.set_focused(.Some(test_window(20)))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(30))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "float_regressions: focus next reaches a float beside a single tile" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.floated_second_window()
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(20))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "float_regressions: focus next cycles a floats only workspace" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.floated_second_window()
+        let _ = FloatParitySuite.act(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().is_empty()
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(20))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "float_regressions: focus prev walks the ring backward" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.tiles_and_focused_float()
+        Backend.TestControl.set_focused(.Some(test_window(10)))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocusPrevious)
+        assert test_focused() == .Some(test_window(30))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocusPrevious)
+        assert test_focused() == .Some(test_window(20))
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocusPrevious)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "float_regressions: focus next then prev returns to the start" {
+    provide { Backend.Memory } {
+        let runtime = FloatParitySuite.tiles_and_focused_float()
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocus)
+        let _ = FloatParitySuite.act(mut runtime, .CycleFocusPrevious)
+        assert test_focused() == .Some(test_window(30))
+    }
+}
+
+test "float_regressions: an omitted float off screen or past the settle is forgotten" {
+    provide { Backend.Memory } {
+        let w20 = test_window(20)
+        let runtime = FloatParitySuite.floated_second_window()
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.insert(20u32)
+        }
+        FloatParitySuite.omit_float(mut runtime)
+        assert runtime.workspaces.floating_workspace_of(w20) == .None
+    }
+
+    provide { Backend.Memory } {
+        let w20 = test_window(20)
+        let runtime = FloatParitySuite.floated_second_window()
+        FloatParitySuite.omit_float(mut runtime)
+        let stale = spaceman.instant_sub(
+            Backend.now(),
+            spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2),
+        )
+        runtime.omitted_windows.insert(w20, omission_new(stale))
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .None
+    }
+}
+
+test "float_regressions: a float left on another desktop keeps floating" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let runtime = FloatParitySuite.floated_second_window()
+        let original = test_frame_of(w20)
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(spaceman.instant_sub(
+                s.clock,
+                spaceman.duration_from_secs(1),
+            ))
+            let _ = s.ordered_out.insert(20u32)
+        }
+        FloatParitySuite.omit_float(mut runtime)
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 5))
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+
+        // Back on screen, but left out of the first snapshot after the return (#179): it gets a
+        // fresh settle instead of the omission the slide began.
+        fake_update_state { mut s =>
+            s.ordered_out = std.BTreeSet.new()
+        }
+        FloatParitySuite.omit_float(mut runtime)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w10,
+            [(w10, test_frame(50)), (w20, original)],
+        )))
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+        assert runtime.workspaces.engine(one).bound_windows() == [w10]
+        assert test_frame_of(w20) == original
+
+        // Off the shown desktop again, then closed there.
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(spaceman.instant_sub(
+                s.clock,
+                spaceman.duration_from_secs(1),
+            ))
+            let _ = s.ordered_out.insert(20u32)
+        }
+        FloatParitySuite.omit_float(mut runtime)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(w20)
+            let _ = s.server_frames.remove(w20)
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 5))
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .None
+    }
+}
+
+test "float_regressions: a minimized float floats again when restored" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let runtime = FloatParitySuite.floated_second_window()
+        let original = test_frame_of(w20)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(w20)
+            let _ = s.ordered_out.insert(20u32)
+        }
+        FloatParitySuite.omit_float(mut runtime)
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS * 2))
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+
+        fake_update_state { mut s =>
+            s.set_aside = std.BTreeSet.new()
+            s.ordered_out = std.BTreeSet.new()
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                w10,
+                [(w10, test_frame(50)), (w20, original)],
+            ))
+        }
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+        assert runtime.workspaces.engine(one).bound_windows() == [w10]
+        assert test_frame_of(w20) == original
+
+        Backend.TestControl.set_focused(.Some(w20))
+        let _ = FloatParitySuite.act(mut runtime, .ToggleFloat)
+        assert runtime.workspaces.floating_workspace_of(w20) == .None
+    }
+}
+
+test "float_regressions: a float restoring from the dock is not moved as stranded" {
+    provide { Backend.Memory } {
+        let w20 = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        let runtime = FloatParitySuite.floated_second_window()
+        let original = test_frame_of(w20)
+        let dock = test_rect(900, 820, 61, 48)
+        fake_update_state { mut s =>
+            s.server_frames.insert(w20, dock)
+            s.calls.clear()
+        }
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        let calls = Backend.TestControl.recorded_calls()
+        for call in calls {
+            if call is .SetPosition { window, .. } {
+                assert window != w20
+            }
+        }
+        assert test_frame_of(w20) == original
+        assert runtime.workspaces.floating_workspace_of(w20) == .Some(one)
+
+        let stranded = test_rect(900, 820, original.width, original.height)
+        fake_update_state { mut s =>
+            s.server_frames.clear()
+            s.frames.insert(w20, stranded)
+        }
+        let _ = FloatParitySuite.act(mut runtime, .Retile)
+        assert test_frame_of(w20) != stranded
+    }
+}
+
+test "float_regressions: guarded omitted tile schedules prompt close recheck until window leaves screen" {
+    provide { Backend.Memory } {
+        let kept = test_window(10)
+        let closing = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        FloatParitySuite.seed_two_windows(10)
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.engine(one).model().workspace.slots.len() == 2
+
+        // Closing window disappears from AX immediately while WindowServer still animates it on
+        // screen.
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            kept,
+            [(kept, test_frame(50))],
+        )))
+        let before = Backend.now()
+        let status = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.engine(one).model().workspace.slots.len() == 2
+        let .Some(recheck) = status.close_recheck else {
+            assert false
+            return
+        }
+        assert spaceman.instant_le(
+            recheck,
+            spaceman.instant_add(before, spaceman.duration_from_ms(200)),
+        )
+
+        // Once the close animation finishes and WindowServer drops the window, the next cycle
+        // retires the slot and clears close_recheck.
+        Backend.TestControl.remove_frame(closing)
+        let settled = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.engine(one).model().workspace.slots.len() == 1
+        assert settled.close_recheck.is_none()
+    }
+}
+
+test "float_regressions: guard omitted windows fails open when onscreen snapshot is none" {
+    provide { Backend.Memory } {
+        let kept = test_window(10)
+        let missing = test_window(20)
+        let one = spaceman.WorkspaceId.one()
+        FloatParitySuite.seed_two_windows(10)
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.engine(one).bound_windows() == [kept, missing]
+
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                kept,
+                [(kept, test_frame(50))],
+            ))
+            s.server_snapshot_unavailable = true
+        }
+        let status = test_cycle_ok(mut runtime, test_outputs())
+
+        assert status.close_recheck.is_some()
+        assert runtime.workspaces.workspace_of(kept) == .Some(one)
+        assert runtime.workspaces.workspace_of(missing) == .Some(one)
+
+        // When server_frames IS available and already dropped missing, onscreen=None must not fail
+        // open.
+        let obs = test_observation_for_windows("com.example.Test", kept, [(kept, test_frame(50))])
+        let server_without_missing = std.BTreeMap.new<u32, spaceman.Rect>()
+        server_without_missing.insert(kept.window_id, test_frame(50))
+        let server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>> =
+            .Some(server_without_missing)
+        let recheck: Option<std.time.Instant> = .None
+        guard_omitted_windows(mut runtime, one, mut obs, server_snapshot, .None, mut recheck)
+        assert FloatParitySuite.is_single_complete(obs)
+        assert recheck.is_none()
+
+        // A permanently failing window-server snapshot expires after OMISSION_SETTLE_SECS instead
+        // of looping every 75 ms forever.
+        Backend.TestControl.advance(spaceman.duration_from_secs(OMISSION_SETTLE_SECS))
+        let expired_obs = test_observation_for_windows(
+            "com.example.Test",
+            kept,
+            [(kept, test_frame(50))],
+        )
+        let expired_recheck: Option<std.time.Instant> = .None
+        guard_omitted_windows(
+            mut runtime,
+            one,
+            mut expired_obs,
+            .None,
+            .None,
+            mut expired_recheck,
+        )
+        assert FloatParitySuite.is_single_complete(expired_obs)
+        assert expired_recheck.is_none()
+    }
+}
+
+test "float_regressions: guard omitted windows drops settle timer on park and keeps restoring tile" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let six = spaceman.WorkspaceId.six()
+        Backend.TestControl.set_frame(win, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation(win, test_frame(50))))
+        Backend.TestControl.set_focused(.Some(win))
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Omit win once so it acquires a settle entry, then switch away so it parks.
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            win,
+            [],
+        )))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.omitted_windows.contains(win)
+
+        let _ = FloatParitySuite.require_ok(
+            try switch_workspace(mut runtime, two, test_outputs(), .Explicit),
+        )
+        assert park_table_contains(runtime.parked, win)
+        assert !runtime.omitted_windows.contains(win)
+
+        // A restoring tile on the active workspace keeps its omission timer across cycles so it
+        // does not loop re-inserting and logging "observation omitted" every cycle.
+        let now = Backend.now()
+        park_table_restore_written(mut runtime.parked, win, now)
+        assert park_table_is_restoring(runtime.parked, win)
+        let started = spaceman.instant_sub(now, spaceman.duration_from_ms(500))
+        runtime.omitted_windows.insert(win, omission_new(started))
+
+        // Guarding another display's workspace must not wipe `win`'s restoring settle entry.
+        let other_obs = test_observation_for_windows("com.example.Test", win, [])
+        let onscreen = std.BTreeMap.new<u32, spaceman.Rect>()
+        onscreen.insert(win.window_id, test_frame(50))
+        let recheck: Option<std.time.Instant> = .None
+        let other_server: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        let other_onscreen: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        guard_omitted_windows(
+            mut runtime,
+            six,
+            mut other_obs,
+            other_server,
+            other_onscreen,
+            mut recheck,
+        )
+        assert runtime.omitted_windows.contains(win)
+
+        let obs = test_observation_for_windows("com.example.Test", win, [])
+        let first_server: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        let first_onscreen: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        guard_omitted_windows(
+            mut runtime,
+            one,
+            mut obs,
+            first_server,
+            first_onscreen,
+            mut recheck,
+        )
+        assert runtime.omitted_windows.contains(win)
+
+        // Advancing past OMISSION_SETTLE_SECS from `started` (1600ms + 500ms > 2000ms) retires it,
+        // proving the entry was preserved rather than evicted and reset to `now`.
+        Backend.TestControl.advance(spaceman.duration_from_ms(1600))
+        let expired_obs = test_observation_for_windows("com.example.Test", win, [])
+        let second_server: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        let second_onscreen: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(onscreen)
+        guard_omitted_windows(
+            mut runtime,
+            one,
+            mut expired_obs,
+            second_server,
+            second_onscreen,
+            mut recheck,
+        )
+        assert FloatParitySuite.is_single_complete(expired_obs)
+    }
+}

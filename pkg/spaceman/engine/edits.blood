@@ -1,0 +1,225 @@
+/// Structural and weight edits on an `Engine`'s layout tree.
+namespace spaceman
+
+pub fn Engine.toggle_axis(mut engine: Engine) {
+    let staged = engine_to_staged_layout(engine)
+    if staged.take() is .Some(layout) {
+        layout.toggle_root_axis()
+        engine_commit_ghost_stage_layout(mut engine, move layout)
+        return
+    }
+    engine.layout.toggle_root_axis()
+    engine_commit_layout(mut engine)
+}
+
+pub fn Engine.swap_windows(
+    mut engine: Engine,
+    first: PhysicalWindowId,
+    second: PhysicalWindowId,
+) -> bool {
+    let .Some(second_slot) = engine.slot_for_window(second) else {
+        return false
+    }
+    engine_edit_requested(mut engine, first) { mut layout: LayoutTree, first_slot: SlotId =>
+        layout.swap(first_slot, second_slot)
+    }
+}
+
+/// Reads a window the user resized to `current` as the split boundaries it moved.
+pub fn Engine.resize_window(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    current: Rect,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+) -> bool {
+    let canvas = settings.canvas()
+    let untiled = settings.spacing.untile(current)
+    engine_edit_weights(mut engine, window, settings, minimums) { mut layout: LayoutTree, slot: SlotId, floors: Minimums =>
+        layout.resize_within(slot, untiled, canvas, floors)
+    }
+}
+
+pub fn Engine.resize_focused_tile(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    direction: ResizeDirection,
+    amount: i32,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+) -> bool {
+    let canvas = settings.canvas()
+    engine_edit_weights(mut engine, window, settings, minimums) { mut layout: LayoutTree, slot: SlotId, floors: Minimums =>
+        layout.resize_by_within(slot, direction, amount, canvas, floors)
+    }
+}
+
+pub fn Engine.balance_focused_parent(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+) -> bool {
+    let canvas = settings.canvas()
+    engine_edit_weights(mut engine, window, settings, minimums) { mut layout: LayoutTree, slot: SlotId, floors: Minimums =>
+        layout.balance_within(slot, canvas, floors)
+    }
+}
+
+/// Resize the focused window so its frame is `points` along `axis`: the tile's cell is the
+/// window plus the inner gap.
+pub fn Engine.resize_focused_tile_to(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    axis: Axis,
+    points: i32,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+) -> bool {
+    let canvas = settings.canvas()
+    let cell = settings.spacing.untile(Rect {
+        x: 0
+        y: 0
+        width: points
+        height: points
+    })
+    let target = match axis {
+        .Horizontal => cell.width
+        .Vertical => cell.height
+    }
+    engine_edit_weights(mut engine, window, settings, minimums) { mut layout: LayoutTree, slot: SlotId, floors: Minimums =>
+        layout.resize_to_within(slot, axis, target, canvas, floors)
+    }
+}
+
+/// Splits or re-orients the requested layout along `direction` only when
+/// doing so changes its split structure. A temporary minimum-width fit can
+/// make an outward directional move look perpendicular while recreating the
+/// same saved shape; returning `false` lets `reorder_focused` cross displays.
+pub fn Engine.create_implicit_split(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    direction: Direction,
+) -> bool {
+    let .Some(slot) = engine.slot_for_window(window) else {
+        return false
+    }
+    let staged = engine_to_staged_layout(engine)
+    if staged.take() is .Some(base) {
+        let layout = base.clone()
+        if !layout.create_implicit_split(slot, direction) || !layout.regroups(base) {
+            return false
+        }
+        engine_commit_ghost_stage_layout(mut engine, move layout)
+        return true
+    }
+    let layout = engine.layout.clone()
+    if !layout.create_implicit_split(slot, direction) || !layout.regroups(engine.layout) {
+        return false
+    }
+    engine.layout = move layout
+    engine_commit_layout(mut engine)
+    true
+}
+
+/// Docks `window` into a full-span half-size column or row along `direction`.
+pub fn Engine.dock_window_at_edge(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    direction: Direction,
+) -> bool {
+    engine_edit_requested(mut engine, window) { mut layout: LayoutTree, slot: SlotId =>
+        layout.create_implicit_split(slot, direction)
+    }
+}
+
+pub fn Engine.move_window_relative(
+    mut engine: Engine,
+    moved: PhysicalWindowId,
+    target: PhysicalWindowId,
+    direction: Direction,
+) -> bool {
+    let .Some(target_slot) = engine.slot_for_window(target) else {
+        return false
+    }
+    engine_edit_requested(mut engine, moved) { mut layout: LayoutTree, moved_slot: SlotId =>
+        layout.move_relative(moved_slot, target_slot, direction)
+    }
+}
+
+/// Edits the requested layout, never the temporary fit on display, so a
+/// structural edit made while a fit stacks tiles does not save the stack.
+priv fn engine_edit_requested(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    op: (mut LayoutTree, SlotId) -> bool,
+) -> bool {
+    let .Some(slot) = engine.slot_for_window(window) else {
+        return false
+    }
+    let staged = engine_to_staged_layout(engine)
+    if staged.take() is .Some(layout) {
+        if !op(mut layout, slot) {
+            return false
+        }
+        engine_commit_ghost_stage_layout(mut engine, move layout)
+        return true
+    }
+    let layout = engine.layout.clone()
+    if !op(mut layout, slot) {
+        return false
+    }
+    engine.layout = move layout
+    engine_commit_layout(mut engine)
+    true
+}
+
+/// Edits tile sizes. While the display shows an automatic grouping the
+/// requested layout lacks, the edit changes only that temporary fit:
+/// saving it would make the grouping permanent.
+///
+/// Every tile keeps its window's known minimum size and, past the inner
+/// gap, at least `MIN_TILE_EXTENT` of its own frame (#407, #408, #409).
+priv fn engine_edit_weights(
+    mut engine: Engine,
+    window: PhysicalWindowId,
+    settings: Settings,
+    minimums: std.BTreeMap<PhysicalWindowId, (i32, i32)>,
+    op: (mut LayoutTree, SlotId, Minimums) -> bool,
+) -> bool {
+    let .Some(slot) = engine.slot_for_window(window) else {
+        return false
+    }
+    let known = engine_slot_minimums(engine, settings, minimums)
+    let floor = std.i32.saturating_add(MIN_TILE_EXTENT, std.num.max(settings.spacing.inner, 0))
+    let floors = Minimums.with_known(move known, floor)
+    let has_ghost = engine.ghost_stage.is_some()
+    let regrouped = match engine.ghost_stage {
+        .Some(stage) => engine_display_fit_regrouped_tree(stage.fit, stage.layout)
+        .None => engine_display_fit_regrouped_tree(engine.fit, engine.layout)
+    }
+    if regrouped.take() is .Some(edited) {
+        if !op(mut edited, slot, floors) {
+            return false
+        }
+        if has_ghost {
+            engine_ghost_stage_set_fit_tree(mut engine, move edited)
+        } else {
+            engine_display_fit_set_tree(mut engine.fit, move edited)
+        }
+        engine.invalidate()
+        return true
+    }
+    // Edit the layout on display (a fit that keeps the requested grouping included) and save it.
+    let layout = engine_to_display_layout(engine)
+    if !op(mut layout, slot, floors) {
+        return false
+    }
+    if has_ghost {
+        engine_commit_ghost_stage_layout(mut engine, move layout)
+        return true
+    }
+    engine.layout = move layout
+    engine_commit_layout(mut engine)
+    true
+}

@@ -1,0 +1,208 @@
+/// Title-free on-demand debug snapshot for `spaceman ctl debug` and the live gauntlet.
+///
+/// Privacy invariant: never includes window titles or `AXDocument` values.
+namespace spaceman.runtime
+
+/// One floating window entry in `DebugSnapshot`.
+@derive(Copy, Eq, Show)
+pub struct DebugSnapshot.FloatingWindow {
+    pub window: spaceman.PhysicalWindowId
+    /// Present exactly when the window is parked off-screen.
+    pub parked_original_frame: Option<spaceman.Rect>
+    pub workspace: spaceman.WorkspaceId
+}
+
+/// One visible display entry in `DebugSnapshot`.
+@derive(Eq, Show)
+pub struct DebugSnapshot.Display {
+    pub id: str
+    pub name: str
+    pub frame: spaceman.Rect
+    pub workspace: spaceman.WorkspaceId
+    pub axis: spaceman.Axis
+    pub fullscreen_layout: bool
+    pub layout: Vec<spaceman.Rect>
+}
+
+/// Directional focus targets resolved from the current effective focus (affine, > 64 bytes).
+@derive(Eq, Show)
+pub struct DebugSnapshot.Targets {
+    pub left: Option<spaceman.PhysicalWindowId>
+    pub down: Option<spaceman.PhysicalWindowId>
+    pub up: Option<spaceman.PhysicalWindowId>
+    pub right: Option<spaceman.PhysicalWindowId>
+}
+
+/// Title-free live runtime snapshot returned by `WorkerCommand.Debug` (`spaceman ctl debug`).
+@derive(Eq, Show)
+pub struct DebugSnapshot {
+    pub frontmost: Option<spaceman.AppInstanceId>
+    pub focused: Option<spaceman.PhysicalWindowId>
+    pub active_workspaces: Vec<spaceman.WorkspaceId>
+    pub displays: Vec<DebugSnapshot.Display>
+    pub tiles: Vec<spaceman.NavigationTile>
+    pub floating: Vec<DebugSnapshot.FloatingWindow>
+    /// Managed windows left visible across workspace switches because they repeatedly reject
+    /// parking positions.
+    pub parking_exempt: Vec<spaceman.PhysicalWindowId>
+    pub targets: DebugSnapshot.Targets
+}
+
+priv fn DebugSnapshot.write_optional_window(
+    mut w: std.json.Writer,
+    key: str,
+    window: Option<spaceman.PhysicalWindowId>,
+) {
+    match window {
+        .Some(id) => {
+            w.key(key)
+            id.write_json(mut w)
+        }
+        .None => w.field_null(key)
+    }
+}
+
+/// Encodes `snapshot` in exact oracle serde field order for `spaceman ctl debug`.
+pub fn DebugSnapshot.to_json_str(snapshot: DebugSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        match snapshot.frontmost {
+            .Some(app) => {
+                w.key("frontmost")
+                app.write_json(mut w)
+            }
+            .None => w.field_null("frontmost")
+        }
+        DebugSnapshot.write_optional_window(mut w, "focused", snapshot.focused)
+        w.field_array("active_workspaces") { w =>
+            for workspace in snapshot.active_workspaces {
+                workspace.write_json(mut w)
+            }
+        }
+        w.field_array("displays") { w =>
+            for display in snapshot.displays {
+                w.object { w =>
+                    w.field_str("id", display.id)
+                    w.field_str("name", display.name)
+                    w.key("frame")
+                    display.frame.write_json(mut w)
+                    w.key("workspace")
+                    display.workspace.write_json(mut w)
+                    w.key("axis")
+                    display.axis.write_json(mut w)
+                    w.field_bool("fullscreen_layout", display.fullscreen_layout)
+                    w.field_array("layout") { w =>
+                        for rect in display.layout {
+                            rect.write_json(mut w)
+                        }
+                    }
+                }
+            }
+        }
+        w.field_array("tiles") { w =>
+            for tile in snapshot.tiles {
+                tile.write_json(mut w)
+            }
+        }
+        w.field_array("floating") { w =>
+            for entry in snapshot.floating {
+                w.object { w =>
+                    w.key("window")
+                    entry.window.write_json(mut w)
+                    w.key("workspace")
+                    entry.workspace.write_json(mut w)
+                    match entry.parked_original_frame {
+                        .Some(frame) => {
+                            w.key("parked_original_frame")
+                            frame.write_json(mut w)
+                        }
+                        .None => w.field_null("parked_original_frame")
+                    }
+                }
+            }
+        }
+        w.field_array("parking_exempt") { w =>
+            for window in snapshot.parking_exempt {
+                window.write_json(mut w)
+            }
+        }
+        w.field_object("targets") { w =>
+            DebugSnapshot.write_optional_window(mut w, "left", snapshot.targets.left)
+            DebugSnapshot.write_optional_window(mut w, "down", snapshot.targets.down)
+            DebugSnapshot.write_optional_window(mut w, "up", snapshot.targets.up)
+            DebugSnapshot.write_optional_window(mut w, "right", snapshot.targets.right)
+        }
+    }
+    w.finish()
+}
+
+/// The result of a restore; `spaceman ctl debug` requests live state on demand.
+priv fn runtime_restored(failed: u64) -> WorkerResult {
+    .Restored { failed }
+}
+
+priv fn runtime_debug_state(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> DebugSnapshot needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    let tiles = navigation_tiles_for(runtime, visible.view_of())
+    let focused = Backend.focused_window()
+    // The same resolver the focus command runs, from the same effective focus, so these never
+    // drift from what the keys do (#382).
+    let effective = effective_focus(runtime, focused)
+    let origin: Option<spaceman.PhysicalWindowId> = if empty_choice_stands(runtime, focused) {
+        .None
+    } else {
+        effective
+    }
+    let targets = DebugSnapshot.Targets {
+        left: focus_target(mut runtime, origin, .Left, outputs)
+        down: focus_target(mut runtime, origin, .Down, outputs)
+        up: focus_target(mut runtime, origin, .Up, outputs)
+        right: focus_target(mut runtime, origin, .Right, outputs)
+    }
+    let floating: Vec<DebugSnapshot.FloatingWindow> = []
+    for (window, workspace) in runtime.workspaces.floating_entries() {
+        floating.push(DebugSnapshot.FloatingWindow {
+            window
+            parked_original_frame: park_table_get(runtime.parked, window)
+            workspace
+        })
+    }
+    let active_workspaces: Vec<spaceman.WorkspaceId> = []
+    let displays: Vec<DebugSnapshot.Display> = []
+    let all_displays = outputs.displays()
+    for resolved in visible {
+        active_workspaces.push(resolved.workspace)
+        for display in all_displays {
+            if display.id == resolved.display_id {
+                displays.push(DebugSnapshot.Display {
+                    id: display.id.clone()
+                    name: display.name.clone()
+                    frame: display.frame
+                    workspace: resolved.workspace
+                    axis: runtime.workspaces.engine(resolved.workspace).root_axis()
+                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace).is_monocle()
+                    layout: preview_layout(runtime, resolved.workspace, HUD_PREVIEW_RECT)
+                })
+                break
+            }
+        }
+    }
+    let parking_exempt = park_table_exempt_windows(runtime.parked)
+    parking_exempt.sort_by { left, right =>
+        std.Ord.cmp(left.app.pid, right.app.pid)
+            .then(std.Ord.cmp(left.window_id, right.window_id))
+    }
+    DebugSnapshot {
+        frontmost: Backend.frontmost_application()
+        focused
+        active_workspaces: move active_workspaces
+        displays: move displays
+        tiles: move tiles
+        floating: move floating
+        parking_exempt: move parking_exempt
+        targets: move targets
+    }
+}

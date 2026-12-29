@@ -1,0 +1,360 @@
+/// Local control-socket (`spaceman ctl`) request handling and batched on-demand `ctl debug`
+/// dispatch. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Inputs deciding whether a queued `ctl debug` batch may be dispatched to the worker.
+@derive(Copy, Eq, Show)
+priv struct DebugRequestsGate {
+    priv worker_busy: bool = false
+    priv restoring_or_pending: bool = false
+    priv has_pending_inputs: bool = false
+}
+
+/// Tracks `spaceman ctl debug` request IDs separately from the batch currently executing on the
+/// worker so requests arriving after an intervening input or pause never receive an earlier
+/// in-flight snapshot (#548).
+@derive(Eq, Show)
+priv struct DebugRequests {
+    priv pending: Vec<u64>
+    priv in_flight: Vec<u64>
+}
+
+priv fn debug_requests_default() -> DebugRequests {
+    DebugRequests {
+        pending: []
+        in_flight: []
+    }
+}
+
+priv fn debug_requests_push(mut requests: DebugRequests, id: u64) {
+    requests.pending.push(id)
+}
+
+priv fn debug_requests_should_dispatch(requests: DebugRequests, gate: DebugRequestsGate) -> bool {
+    !requests.pending.is_empty()
+        && requests.in_flight.is_empty()
+        && !gate.worker_busy
+        && !gate.restoring_or_pending
+        && !gate.has_pending_inputs
+}
+
+priv fn debug_requests_mark_dispatched(mut requests: DebugRequests) {
+    let pending = std.mem.replace(mut requests.pending, [])
+    requests.in_flight = move pending
+}
+
+priv fn debug_requests_respond_in_flight(
+    mut requests: DebugRequests,
+    response: std.Result<str, str>,
+) needs { LoopHost } {
+    let ids = std.mem.replace(mut requests.in_flight, [])
+    for id in move ids {
+        LoopHost.respond_control(id, response)
+    }
+}
+
+priv fn debug_requests_fail_all(mut requests: DebugRequests, reason: str) needs { LoopHost } {
+    let in_flight = std.mem.replace(mut requests.in_flight, [])
+    let pending = std.mem.replace(mut requests.pending, [])
+    for id in move in_flight {
+        LoopHost.respond_control(id, .Err(reason.clone()))
+    }
+    for id in move pending {
+        LoopHost.respond_control(id, .Err(reason.clone()))
+    }
+}
+
+priv fn debug_requests_is_empty(requests: DebugRequests) -> bool {
+    requests.pending.is_empty() && requests.in_flight.is_empty()
+}
+
+priv fn app_loop_app_action_to_action(action: spaceman.AppAction) -> Action {
+    match action {
+        .OpenSettings => .Ui { action: .OpenSettings }
+        .OpenAccessibility => .Ui { action: .OpenAccessibility }
+        .CheckForUpdates => .Ui { action: .CheckForUpdates }
+        .ToggleLaunchAtLogin => .Ui { action: .ToggleLaunchAtLogin }
+    }
+}
+
+/// Encodes the `spaceman ctl status` JSON object in `serde_json::json!` (sorted-key) order.
+priv fn agent_status_json(agent: AppLoop) -> str {
+    let mode = match agent.exit_intent {
+        .Some(intent) => intent.mode_label()
+        .None => {
+            if worker_dispatch_is_restoring_or_pending(agent.worker) {
+                "restoring"
+            } else if agent.automatic {
+                "automatic"
+            } else {
+                "paused"
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("active_workspaces") { w =>
+            for workspace in agent.active_workspaces {
+                workspace.write_json(mut w)
+            }
+        }
+        w.field_bool("busy", worker_dispatch_is_busy(agent.worker))
+        match agent.last_error {
+            .Some(error) => w.field_str("last_error", error)
+            .None => w.field_null("last_error")
+        }
+        w.field_str("mode", mode)
+    }
+    w.finish()
+}
+
+priv fn agent_drain_controls(
+    mut agent: AppLoop,
+) -> Option<TickOutcome> needs { LoopHost, spaceman.InputPort } {
+    loop {
+        let .Some(request) = LoopHost.try_recv_control() else {
+            break
+        }
+        let id = request.id
+        let command = move request.command
+        let response: std.Result<str, str> = match move command {
+            .Status => .Ok(agent_status_json(agent))
+            .Settings => {
+                let _ = agent_refresh_accessibility(mut agent)
+                .Ok(agent_snapshot(agent).to_settings_json(agent.build_version))
+            }
+            .App { action } =>
+                app_loop_queue_action(app_loop_app_action_to_action(action), "queued")
+            .Open { link } => {
+                let ack = "opened ${link.canonical_url()}"
+                app_loop_queue_action(.OpenTarget { target: link.resolve() }, ack)
+            }
+            .Debug => {
+                if agent.exit_intent.is_some() {
+                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                } else {
+                    debug_requests_push(mut agent.debug_requests, id)
+                }
+                continue
+            }
+            .Queue { action } => agent_queue_control_input(mut agent, move action)
+            .Restart => {
+                if worker_dispatch_is_busy(agent.worker) {
+                    .Err("Spaceman is busy; retry restart")
+                } else {
+                    app_loop_queue_action(.Restart, "restart queued")
+                }
+            }
+            .RestartKeepParked => {
+                match agent_restart_keep_parked(mut agent) {
+                    .Ok(ack) => {
+                        LoopHost.respond_control(id, .Ok(move ack))
+                        loop {
+                            let .Some(trailing) = LoopHost.try_recv_control() else {
+                                break
+                            }
+                            LoopHost.respond_control(
+                                trailing.id,
+                                .Err("Spaceman agent is stopping"),
+                            )
+                        }
+                        return .Some(.Quit)
+                    }
+                    .Err(error) => .Err(move error)
+                }
+            }
+            .Pause => {
+                if agent.automatic {
+                    app_loop_queue_action(.Ui { action: .ToggleAutomatic }, "pause queued")
+                } else {
+                    let worker = agent.worker
+                    let retry = agent.next_restore_retry
+                    let exit_state: ExitState =
+                        if agent.exit_intent.is_some() { .Exiting } else { .Running }
+                    let reply = app_loop_retry_paused_restore(mut worker, mut retry, exit_state)
+                    agent.worker = worker
+                    agent.next_restore_retry = retry
+                    reply
+                }
+            }
+            .Resume => {
+                if agent.exit_intent.is_some() {
+                    .Err("Spaceman agent is stopping")
+                } else if worker_dispatch_is_restoring_or_pending(agent.worker)
+                    && !worker_dispatch_is_pause_retry_due(agent.worker)
+                {
+                    .Err("windows are still being restored")
+                } else if agent.automatic {
+                    .Ok("already automatic")
+                } else {
+                    app_loop_queue_action(.ResumeAutomatic, "resume queued")
+                }
+            }
+            .Quit => app_loop_queue_action(.Ui { action: .Quit }, "quit queued")
+            .RestoreCommandTab => match try LoopHost.restore_command_tab() {
+                .Ok(message) => .Ok(move message)
+                .Err(error) => .Err(move error.message)
+            }
+        }
+        LoopHost.respond_control(id, response)
+    }
+    .None
+}
+
+/// Stops automatic tiling and exits immediately without restoring parked windows so an immediate
+/// bundle swap can adopt the durable `parked-windows.json` and flushed `workspace-state.json`
+/// with zero window flicker. Refuses while stopping, busy, restoring, or holding queued input.
+priv fn agent_restart_keep_parked(
+    mut agent: AppLoop,
+) -> std.Result<str, str> needs { LoopHost, spaceman.InputPort } {
+    // Let earlier shortcuts, quits, or AppKit terminations run before committing to handoff.
+    agent_drain_actions(mut agent)
+    if agent.exit_intent.is_some() {
+        return .Err("Spaceman agent is stopping")
+    }
+    if worker_dispatch_is_busy(agent.worker)
+        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || !input_queue_is_empty(agent.pending_inputs)
+        || gesture_tracker_is_dragging(agent.gesture_tracker)
+    {
+        return .Err("Spaceman is busy; retry restart")
+    }
+    let open_pane = LoopHost.open_settings_pane()
+    LoopHost.close_permission_guide()
+    agent.exit_intent = .Some(.Restart)
+    agent.pending_restart = .None
+    agent.pending_quit = .None
+    agent.next_restore_retry = .None
+    agent_stop_automatic(mut agent)
+    LoopHost.log("restarting with parked windows kept in place")
+    if !worker_dispatch_is_gone(agent.worker) {
+        worker_dispatch_stop()
+    }
+    LoopHost.allow_next_termination()
+    let ack = match open_pane {
+        .Some(pane) => "restart queued (keep-parked, settings=${pane.to_str()})"
+        .None => "restart queued (keep-parked)"
+    }
+    .Ok(move ack)
+}
+
+/// Admits a `spaceman ctl` worker command straight into the input queue, so its reply says
+/// `queued` only when the command really was (#712).
+priv fn agent_queue_control_input(
+    mut agent: AppLoop,
+    move action: spaceman.WorkerAction,
+) -> std.Result<str, str> needs { LoopHost, spaceman.InputPort } {
+    // Input that arrived earlier (shortcuts, the menu) keeps its place ahead.
+    agent_drain_actions(mut agent)
+    if agent.exit_intent.is_some() {
+        return .Err("Spaceman agent is stopping")
+    }
+    if !agent.automatic {
+        return .Err("automatic tiling is paused")
+    }
+    let ack = action.queued_acknowledgement()
+    match agent_admit_worker_input(mut agent, .Action { action: move action }) {
+        .Ok(()) => .Ok(move ack)
+        .Err(error) => .Err(move error)
+    }
+}
+
+priv fn app_loop_queue_action(
+    move action: Action,
+    ack: str,
+) -> std.Result<str, str> needs { LoopHost } {
+    if LoopHost.enqueue_action(move action) {
+        .Ok(ack.clone())
+    } else {
+        .Err("Spaceman agent is stopping")
+    }
+}
+
+priv fn agent_dispatch_pending_debug(mut agent: AppLoop) needs { LoopHost } {
+    if debug_requests_is_empty(agent.debug_requests) {
+        return
+    }
+    if agent.exit_intent.is_some() {
+        agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
+        return
+    }
+    let gate = DebugRequestsGate {
+        worker_busy: worker_dispatch_is_busy(agent.worker)
+        restoring_or_pending: worker_dispatch_has_pending_initial_restore(agent.worker)
+        has_pending_inputs: !input_queue_is_empty(agent.pending_inputs)
+    }
+    if !debug_requests_should_dispatch(agent.debug_requests, gate) {
+        return
+    }
+    let outputs = app_loop_outputs_if_available()
+    if worker_dispatch_send(mut agent.worker, .Debug { outputs: move outputs }) {
+        debug_requests_mark_dispatched(mut agent.debug_requests)
+    } else {
+        agent_fail_pending_debug(mut agent, "Spaceman worker is unavailable")
+    }
+}
+
+priv fn agent_respond_pending_debug(
+    mut agent: AppLoop,
+    snapshot: Option<DebugSnapshot>,
+) needs { LoopHost } {
+    let response: std.Result<str, str> = match snapshot {
+        .Some(debug) => .Ok(debug.to_json_str())
+        .None => .Err("runtime debug state is not ready")
+    }
+    debug_requests_respond_in_flight(mut agent.debug_requests, response)
+}
+
+priv fn agent_fail_pending_debug(mut agent: AppLoop, reason: str) needs { LoopHost } {
+    debug_requests_fail_all(mut agent.debug_requests, reason)
+}
+
+priv fn app_loop_retry_paused_restore(
+    mut worker: WorkerDispatch,
+    mut next_restore_retry: Option<std.time.Instant>,
+    exit_state: ExitState,
+) -> std.Result<str, str> needs { LoopHost } {
+    if exit_state is .Exiting {
+        return .Err("Spaceman agent is stopping")
+    }
+    next_restore_retry = .None
+    worker_dispatch_request_restore(mut worker, .Restore)
+    if worker_dispatch_is_restoring_or_pending(worker) {
+        .Ok("already paused; restore queued")
+    } else {
+        .Err("Spaceman worker is unavailable")
+    }
+}
+
+/// Ends a pause's pending restore retries so tiling can resume (unless an exit is in progress).
+/// Returns the prior retry deadline when retries were cancelled, so the caller can re-arm them via
+/// `app_loop_rearm_pause_retries` if resuming does not actually start automatic tiling (#1015).
+priv fn app_loop_end_pause_retries(
+    mut worker: WorkerDispatch,
+    mut next_restore_retry: Option<std.time.Instant>,
+    exit_state: ExitState,
+) -> Option<Option<std.time.Instant>> {
+    if (exit_state is .Exiting) || !worker_dispatch_is_pause_retry_due(worker) {
+        return .None
+    }
+    let previous = next_restore_retry.take()
+    worker_dispatch_cancel_restore(mut worker)
+    .Some(previous)
+}
+
+priv fn app_loop_rearm_pause_retries(
+    mut worker: WorkerDispatch,
+    mut next_restore_retry: Option<std.time.Instant>,
+    previous: Option<std.time.Instant>,
+) needs { LoopHost } {
+    if !worker_dispatch_is_restoring_or_pending(worker) {
+        worker_dispatch_defer_restore_retry(mut worker)
+        next_restore_retry = match previous {
+            .Some(at) => .Some(at)
+            .None => .Some(spaceman.instant_add(
+                LoopHost.now(),
+                spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS),
+            ))
+        }
+    }
+}

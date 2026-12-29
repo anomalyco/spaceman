@@ -1,0 +1,247 @@
+/// Holding the hotkeys off while Settings > Shortcuts records a chord or the setup tour's Try it
+/// step practices, and applying a `[shortcuts]` table saved while Spaceman runs (rolling back to
+/// the previous table when the new one cannot register). Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// The longest Settings may hold the hotkeys off for one recording, in milliseconds. A recorder
+/// left listening (a window that never reported losing focus) must not cost every shortcut.
+priv const RECORDING_LIMIT_MS: i64 = 60_000
+
+/// The longest Settings may hold the hotkeys off for one recording.
+pub fn recording_limit() -> std.time.Duration {
+    std.time.millis(RECORDING_LIMIT_MS)
+}
+
+/// Why the hotkeys are held off.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InputSupervisor.HoldReason {
+    /// Settings > Shortcuts records a chord, which must reach the recorder instead of firing.
+    Recording
+    /// The setup tour's Try it step has the keyboard: its shortcuts drive the tour's miniature
+    /// desktop instead of the real windows.
+    Practicing
+}
+
+/// Human-readable reason used in the pause log line.
+pub fn InputSupervisor.HoldReason.describe(reason: InputSupervisor.HoldReason) -> str {
+    match reason {
+        .Recording => "Settings records a shortcut"
+        .Practicing => "the setup tour tries its shortcuts"
+    }
+}
+
+/// Which callers currently ask to hold global hotkeys off on this tick.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct InputSupervisor.HoldRequest {
+    /// Settings > Shortcuts is recording a chord (capped at `recording_limit()`).
+    pub recording: bool = false
+    /// The setup tour's Try it step owns the keyboard.
+    pub practicing: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum PracticeMode {
+    Idle
+    Practicing
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RegistrationPresence {
+    Off
+    Live
+    Held
+}
+
+/// What a `[shortcuts]` change asks of the registered hotkeys.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ShortcutChange {
+    /// The same hotkeys, perhaps spelled differently: nothing to do.
+    Same
+    /// Keep the table for the next registration; none is registered or held now.
+    Store
+    /// The hotkeys are held; try this table when the hold ends.
+    Defer
+    /// Register the new table in place of the registered hotkeys.
+    Reinstall
+}
+
+/// Why the hotkeys are held off, if they are: a recording within its limit, or the tour's
+/// practice, which the host reports only while the setup window is key and so needs no limit.
+priv fn supervisor_hold_reason(
+    recording_for: Option<std.time.Duration>,
+    practice: PracticeMode,
+) -> Option<InputSupervisor.HoldReason> {
+    if recording_for is .Some(elapsed) {
+        if elapsed < recording_limit() {
+            return .Some(.Recording)
+        }
+    }
+    if practice is .Practicing {
+        .Some(.Practicing)
+    } else {
+        .None
+    }
+}
+
+priv fn supervisor_shortcut_change(
+    active: Shortcuts,
+    next: Shortcuts,
+    presence: RegistrationPresence,
+) -> ShortcutChange {
+    match presence {
+        .Held => .Defer
+        .Live => if active.differs_from(next) { .Reinstall } else { .Same }
+        .Off => if active.differs_from(next) { .Store } else { .Same }
+    }
+}
+
+/// Holds the hotkeys off for this tick, or lets them back. The hotkeys register again, with any
+/// table saved meanwhile, the moment neither `recording` (within `recording_limit()`) nor
+/// `practicing` holds.
+pub fn InputSupervisor.hold(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+    request: InputSupervisor.HoldRequest,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    let recording_for: Option<std.time.Duration> = if request.recording {
+        let since = match supervisor.recording_since {
+            .Some(started) => started
+            .None => {
+                supervisor.recording_since = .Some(now)
+                now
+            }
+        }
+        .Some(elapsed_since(since, now))
+    } else {
+        supervisor.recording_since = .None
+        .None
+    }
+    let practice: PracticeMode = if request.practicing { .Practicing } else { .Idle }
+    if supervisor_hold_reason(recording_for, practice) is .Some(reason) {
+        let previous = std.mem.replace(mut supervisor.keys, .Off)
+        match move previous {
+            .Live { id, .. } => {
+                InputPort.log("hotkeys: paused while ${reason.describe()}")
+                delivery_watch_clear(mut supervisor.delivery)
+                InputPort.unregister(id)
+                supervisor.keys = .Held { reason, pending: .None }
+            }
+            .Held { pending, .. } => {
+                supervisor.keys = .Held { reason, pending: move pending }
+            }
+            .Off => {
+                supervisor.keys = .Off
+            }
+        }
+        return .Kept
+    }
+    if !(supervisor.keys is .Held) {
+        return .Kept
+    }
+    let previous = std.mem.replace(mut supervisor.keys, .Off)
+    let pending: Option<Shortcuts> = match move previous {
+        .Held { pending, .. } => move pending
+        .Live { id, table } => {
+            supervisor.keys = .Live { id, table: move table }
+            return .Kept
+        }
+        .Off => return .Kept
+    }
+    InputPort.log("hotkeys: resumed")
+    match move pending {
+        .Some(next) => return InputSupervisor.replace_table(mut supervisor, move next)
+        .None => ()
+    }
+    match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+        .Ok(plan) => supervisor_reregister(mut supervisor, move plan)
+        .Err(error) => {
+            let message = "Hotkeys unavailable: ${error.message}"
+            InputPort.log(message)
+            .Lost { message: move message }
+        }
+    }
+}
+
+/// Applies a `[shortcuts]` table read from `config.toml`, on a Settings save or a hand edit.
+/// A table that cannot be registered leaves the previous hotkeys working and says why.
+pub fn InputSupervisor.set_shortcuts(
+    mut supervisor: InputSupervisor,
+    move next: Shortcuts,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    // Option-click is a separate event tap, not a hotkey: it applies whatever happens here.
+    supervisor.shortcuts.option_click_keep_visible = next.option_click_keep_visible
+    let presence: RegistrationPresence = match supervisor.keys {
+        .Live => .Live
+        .Held => .Held
+        .Off => .Off
+    }
+    match supervisor_shortcut_change(supervisor.shortcuts, next, presence) {
+        .Same => .Applied
+        .Store => {
+            InputPort.log("hotkeys: shortcuts changed; they register when tiling starts")
+            supervisor.shortcuts = move next
+            .Applied
+        }
+        .Defer => {
+            let differs = supervisor.shortcuts.differs_from(next)
+            let previous = std.mem.replace(mut supervisor.keys, .Off)
+            match move previous {
+                .Held { reason, .. } => {
+                    let stored: Option<Shortcuts> = if differs { .Some(move next) } else { .None }
+                    supervisor.keys = .Held { reason, pending: move stored }
+                }
+                other => {
+                    supervisor.keys = move other
+                }
+            }
+            if differs { .Kept } else { .Applied }
+        }
+        .Reinstall => InputSupervisor.replace_table(mut supervisor, move next)
+    }
+}
+
+/// Registers `next` in place of the active table, rolling back to the active one when `next`
+/// fails to plan or register. Runs on a live reload (shortcuts registered) or as a hold ends
+/// (none registered, so a planning failure must also register the active table again).
+priv fn InputSupervisor.replace_table(
+    mut supervisor: InputSupervisor,
+    move next: Shortcuts,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    let planned = match (try InputPort.plan(supervisor.workspaces.view_of(), next)) {
+        .Ok(plan) => move plan
+        .Err(error) => {
+            if supervisor.keys is .Live {
+                return .Rejected { reason: move error.message }
+            }
+            return InputSupervisor.restore_table(mut supervisor, move error.message)
+        }
+    }
+    match (try supervisor_register(mut supervisor, move planned, "reloaded")) {
+        .Ok(_) => {
+            supervisor.shortcuts = move next
+            .Applied
+        }
+        .Err(error) => InputSupervisor.restore_table(mut supervisor, move error.message)
+    }
+}
+
+priv fn InputSupervisor.restore_table(
+    mut supervisor: InputSupervisor,
+    move rejected: str,
+) -> InputSupervisor.Upkeep needs { InputPort } {
+    let plan = match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+        .Ok(planned) => move planned
+        .Err(error) => {
+            InputPort.log("hotkeys: could not restore the previous shortcuts: ${error.message}")
+            return .RejectedLost { error: move error.message, rejected: move rejected }
+        }
+    }
+    match (try supervisor_register(mut supervisor, move plan, "reloaded")) {
+        .Ok(_) => .Rejected { reason: move rejected }
+        .Err(error) => {
+            InputPort.log("hotkeys: could not restore the previous shortcuts: ${error.message}")
+            .RejectedLost { error: move error.message, rejected: move rejected }
+        }
+    }
+}
+

@@ -1,0 +1,511 @@
+/// Pure keyboard-layout snapshot and logical-to-physical key resolution.
+///
+/// Live macOS Carbon `TIS`/`UCKeyTranslate` capture lives in `spaceman.macos` and constructs a
+/// `KeyboardLayout` with `KeyboardLayout.new`. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// ASCII punctuation a European layout often types only through Option (`@` and `[ ] | { }` on
+/// German QWERTZ's L and number row, `|` on French AZERTY's Option+Shift+L). Built-in shortcuts
+/// on plain Option leave those chords for typing (#783), and a brand-new install on such a
+/// layout defaults `[shortcuts] modifier` to `ctrl+alt`.
+pub const OPTION_LAYER_PUNCTUATION: [std.text.Char; 8] = [
+    std.text.Char('@'),
+    std.text.Char('['),
+    std.text.Char(']'),
+    std.text.Char('{'),
+    std.text.Char('}'),
+    std.text.Char('|'),
+    std.text.Char('\\'),
+    std.text.Char('~'),
+]
+
+/// Public Carbon `Events.h` keypad identities; intervening codes include non-keypad keys.
+priv const KEYPAD_KEY_CODES: [u16; 19] = [
+    0x41, // kVK_ANSI_KeypadDecimal
+    0x43, // kVK_ANSI_KeypadMultiply
+    0x45, // kVK_ANSI_KeypadPlus
+    0x47, // kVK_ANSI_KeypadClear
+    0x4b, // kVK_ANSI_KeypadDivide
+    0x4c, // kVK_ANSI_KeypadEnter
+    0x4e, // kVK_ANSI_KeypadMinus
+    0x51, // kVK_ANSI_KeypadEquals
+    0x52, // kVK_ANSI_Keypad0
+    0x53, // kVK_ANSI_Keypad1
+    0x54, // kVK_ANSI_Keypad2
+    0x55, // kVK_ANSI_Keypad3
+    0x56, // kVK_ANSI_Keypad4
+    0x57, // kVK_ANSI_Keypad5
+    0x58, // kVK_ANSI_Keypad6
+    0x59, // kVK_ANSI_Keypad7
+    0x5b, // kVK_ANSI_Keypad8
+    0x5c, // kVK_ANSI_Keypad9
+    0x5f, // kVK_JIS_KeypadComma
+]
+
+/// Physical ANSI number-row virtual key codes for workspaces 1 through 10 (`0` key).
+priv const WORKSPACE_NUMBER_ROW: [u32; 10] = [
+    0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d,
+]
+
+/// Physical ANSI positions of the punctuation shortcuts, used only when the active layout
+/// cannot type the character with any key at all. Global hotkeys match the key code, so an
+/// Italian Pro keyboard still fires Option plus the key above Tab even though that key
+/// types a backslash there.
+priv const PHYSICAL_PUNCTUATION_KEY_CODES: [(std.text.Char, u16); 11] = [
+    (std.text.Char('`'), 0x32),  // kVK_ANSI_Grave
+    (std.text.Char('/'), 0x2c),  // kVK_ANSI_Slash
+    (std.text.Char('-'), 0x1b),  // kVK_ANSI_Minus
+    (std.text.Char('='), 0x18),  // kVK_ANSI_Equal
+    (std.text.Char('['), 0x21),  // kVK_ANSI_LeftBracket
+    (std.text.Char(']'), 0x1e),  // kVK_ANSI_RightBracket
+    (std.text.Char(';'), 0x29),  // kVK_ANSI_Semicolon
+    (std.text.Char('\''), 0x27), // kVK_ANSI_Quote
+    (std.text.Char(','), 0x2b),  // kVK_ANSI_Comma
+    (std.text.Char('.'), 0x2f),  // kVK_ANSI_Period
+    (std.text.Char('\\'), 0x2a), // kVK_ANSI_Backslash
+]
+
+/// macOS `kVK_ANSI_*` virtual key codes for ASCII letters `a` through `z`.
+priv const US_ANSI_LETTER_CODES: [(u16, u8); 26] = [
+    (0x00, 'a'), (0x0b, 'b'), (0x08, 'c'), (0x02, 'd'), (0x0e, 'e'), (0x03, 'f'),
+    (0x05, 'g'), (0x04, 'h'), (0x22, 'i'), (0x26, 'j'), (0x28, 'k'), (0x25, 'l'),
+    (0x2e, 'm'), (0x2d, 'n'), (0x1f, 'o'), (0x23, 'p'), (0x0c, 'q'), (0x0f, 'r'),
+    (0x01, 's'), (0x11, 't'), (0x20, 'u'), (0x09, 'v'), (0x0d, 'w'), (0x07, 'x'),
+    (0x10, 'y'), (0x06, 'z'),
+]
+
+/// A key identified by physical role rather than the character it types.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SemanticKey {
+    Tab
+    Space
+    Workspace { number: u8 }
+    /// A key that types no character (an arrow, Return, an F-key), by virtual key code.
+    KeyCode { key_code: u16 }
+}
+
+/// A shortcut key before resolution against a `KeyboardLayout`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LogicalKey {
+    Character { character: std.text.Char }
+    Semantic { key: SemanticKey }
+}
+
+/// A resolved physical virtual key code and whether Shift is required to produce the character.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ResolvedKey {
+    pub key_code: u32
+    pub shift: bool
+}
+
+/// Snapshot of the active keyboard layout's translated key outputs and identity.
+@derive(Eq, Show)
+pub struct KeyboardLayout {
+    priv fingerprint: KeyboardLayout.Fingerprint
+    priv primary: Vec<KeyboardLayout.KeyOutput>
+    priv ascii_fallback: Vec<KeyboardLayout.KeyOutput>
+    /// What the primary layout types with Option held (`shift` meaning Option+Shift): `@` on
+    /// German QWERTZ's L. Never used to resolve a shortcut's key, only to tell which Option
+    /// chords a built-in shortcut must leave for typing.
+    priv option: Vec<KeyboardLayout.KeyOutput>
+}
+
+/// Identity and layout-data hashes of the active input source and its ASCII-capable fallback.
+@derive(Eq, Ord, Hash, Show)
+pub struct KeyboardLayout.Fingerprint {
+    pub selected_source: str
+    pub layout_source: str
+    pub ascii_source: str
+    pub primary_layout_hash: u64
+    pub ascii_layout_hash: u64
+}
+
+/// One translated single-scalar output of a virtual key code.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct KeyboardLayout.KeyOutput {
+    pub key_code: u16
+    pub character: std.text.Char
+    pub shift: bool = false
+    pub dead: bool = false
+}
+
+/// Why a keyboard layout snapshot or key resolution failed.
+@derive(Eq)
+pub enum KeyboardLayout.Error {
+    InvalidSemanticKey { key: SemanticKey }
+    MissingCharacter { character: std.text.Char }
+    System { message: str }
+}
+
+pub fn KeyboardLayout.Error.to_str(error: KeyboardLayout.Error) -> str {
+    match error {
+        .InvalidSemanticKey(key) => {
+            let label = match key {
+                .Tab => "Tab"
+                .Space => "Space"
+                .Workspace(number) => "Workspace($number)"
+                .KeyCode(key_code) => "KeyCode($key_code)"
+            }
+            "invalid semantic key $label"
+        }
+        .MissingCharacter(character) => {
+            let quoted = format_debug_char(character)
+            "current keyboard layout does not produce $quoted"
+        }
+        .System(message) => message.clone()
+    }
+}
+
+impl std.Show for KeyboardLayout.Error {
+    fn show(error: KeyboardLayout.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum KeyDeadness {
+    Live
+    Dead
+}
+
+/// Builds a snapshot from captured input-source identity and translated key outputs.
+pub fn KeyboardLayout.new(
+    move fingerprint: KeyboardLayout.Fingerprint,
+    move primary: Vec<KeyboardLayout.KeyOutput>,
+    move ascii_fallback: Vec<KeyboardLayout.KeyOutput>,
+    move option: Vec<KeyboardLayout.KeyOutput>,
+) -> KeyboardLayout {
+    KeyboardLayout {
+        fingerprint: move fingerprint
+        primary: move primary
+        ascii_fallback: move ascii_fallback
+        option: move option
+    }
+}
+
+
+/// The same keys, typing `option` with Option held (`shift` meaning Option+Shift), as a German
+/// or French layout fixture needs.
+pub fn KeyboardLayout.with_option_layer(
+    move layout: KeyboardLayout,
+    option: [KeyboardLayout.KeyOutput],
+) -> KeyboardLayout {
+    let updated = move layout
+    updated.option = std.slice.to_vec(option)
+    updated
+}
+
+/// The same keys under another selected input source, as when the user switches layouts.
+pub fn KeyboardLayout.with_source(move layout: KeyboardLayout, source: str) -> KeyboardLayout {
+    let updated = move layout
+    updated.fingerprint.selected_source = source.clone()
+    updated
+}
+
+/// The input-source identity and layout hashes of this snapshot.
+pub fn KeyboardLayout.fingerprint(layout: KeyboardLayout) -> view KeyboardLayout.Fingerprint {
+    layout.fingerprint
+}
+
+/// The single best key for `key`. Shortcut planning walks `candidates` instead so a taken chord
+/// can fall through to another key; tests use this to pin one resolution.
+pub fn KeyboardLayout.resolve(
+    layout: KeyboardLayout,
+    key: LogicalKey,
+) -> ResolvedKey fails { KeyboardLayout.Error } {
+    match key {
+        .Semantic(semantic) => ResolvedKey {
+            key_code: KeyboardLayout.semantic_key_code(semantic)?
+            shift: false
+        }
+        .Character(character) => {
+            let found = KeyboardLayout.character_candidates(layout, character)
+            if found.is_empty() {
+                fail .MissingCharacter(character)
+            }
+            found[0]
+        }
+    }
+}
+
+/// Every physical key that could serve `key`, most preferred first. Shortcut planning walks this
+/// list so one taken chord costs only an alternative key, not the shortcut.
+pub fn KeyboardLayout.candidates(
+    layout: KeyboardLayout,
+    key: LogicalKey,
+) -> Vec<ResolvedKey> fails { KeyboardLayout.Error } {
+    match key {
+        .Semantic(semantic) => {
+            let key_code = KeyboardLayout.semantic_key_code(semantic)?
+            [ResolvedKey { key_code, shift: false }]
+        }
+        .Character(character) => {
+            let found = KeyboardLayout.character_candidates(layout, character)
+            if found.is_empty() {
+                fail .MissingCharacter(character)
+            }
+            found
+        }
+    }
+}
+
+/// What the key serving `key` types with Shift held, on the primary layout: `+` for `=` on a US
+/// layout. A shifted binding written with that character (`alt++`) lands on the same physical
+/// chord as `alt+shift+=`, so Settings must treat the two as one.
+pub fn KeyboardLayout.shifted(layout: KeyboardLayout, key: LogicalKey) -> Option<std.text.Char> {
+    let .Ok(found) = (try layout.candidates(key)) else {
+        return .None
+    }
+    let chosen: Option<u32> = .None
+    for candidate in found {
+        if !candidate.shift {
+            chosen = .Some(candidate.key_code)
+            break
+        }
+    }
+    let .Some(raw_code) = chosen else {
+        return .None
+    }
+    if raw_code > std.u16.MAX.to_u32() {
+        return .None
+    }
+    let key_code = raw_code.to_u16()
+    for output in layout.primary {
+        if output.key_code == key_code && output.shift && !output.dead {
+            return .Some(output.character)
+        }
+    }
+    .None
+}
+
+/// What `key_code` types with no modifier held, a dead key included: its keycap.
+pub fn KeyboardLayout.base_character(layout: KeyboardLayout, key_code: u32) -> Option<std.text.Char> {
+    if key_code > std.u16.MAX.to_u32() {
+        return .None
+    }
+    let narrow = key_code.to_u16()
+    for output in layout.primary {
+        if output.key_code == narrow && !output.shift {
+            return .Some(output.character)
+        }
+    }
+    .None
+}
+
+/// What `key_code` types with Option (and Shift, when `shift` is `.Shifted`) held, when the
+/// primary layout types that character no other way: no key makes it without Option. `@` for
+/// German QWERTZ's L, where Option+L is the only `@`; `.None` for a character a plain or
+/// shifted key also types.
+pub fn KeyboardLayout.option_only_character(
+    layout: KeyboardLayout,
+    key_code: u32,
+    shift: ShiftLayer,
+) -> Option<std.text.Char> {
+    if key_code > std.u16.MAX.to_u32() {
+        return .None
+    }
+    let narrow = key_code.to_u16()
+    let want_shift = shift.is_shifted()
+    let found: Option<std.text.Char> = .None
+    for output in layout.option {
+        if output.key_code == narrow && output.shift == want_shift {
+            found = .Some(output.character)
+            break
+        }
+    }
+    let .Some(character) = found else {
+        return .None
+    }
+    if KeyboardLayout.produced_without_option(layout, character) {
+        .None
+    } else {
+        .Some(character)
+    }
+}
+
+/// Whether the primary layout relies on Option (or Option+Shift) to type any ASCII punctuation
+/// in `OPTION_LAYER_PUNCTUATION` that no plain or shifted key produces.
+pub fn KeyboardLayout.option_types_ascii_punctuation(layout: KeyboardLayout) -> bool {
+    for output in layout.option {
+        if KeyboardLayout.is_option_layer_punctuation(output.character)
+            && !KeyboardLayout.produced_without_option(layout, output.character)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `key_code` is a Carbon numeric-keypad virtual key code.
+pub fn KeyboardLayout.is_keypad_key_code(key_code: u16) -> bool {
+    for code in KEYPAD_KEY_CODES {
+        if code == key_code {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `character` is in `OPTION_LAYER_PUNCTUATION`.
+pub fn KeyboardLayout.is_option_layer_punctuation(character: std.text.Char) -> bool {
+    for punctuation in OPTION_LAYER_PUNCTUATION {
+        if punctuation == character {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the sole Unicode scalar in `text`, or `.None` when `text` is empty or has two or more
+/// scalars. Used when translating `UCKeyTranslate` output buffers.
+pub fn KeyboardLayout.one_scalar(text: str) -> Option<std.text.Char> {
+    if text.is_empty() {
+        return .None
+    }
+    let decoded = std.text.decode_char(text, 0)
+    if decoded.len == text.len() {
+        .Some(decoded.c)
+    } else {
+        .None
+    }
+}
+
+priv fn KeyboardLayout.produced_without_option(
+    layout: KeyboardLayout,
+    character: std.text.Char,
+) -> bool {
+    for output in layout.primary {
+        if output.character == character && !output.dead {
+            return true
+        }
+    }
+    false
+}
+
+priv fn KeyboardLayout.push_unique(mut out: Vec<ResolvedKey>, candidate: ResolvedKey) {
+    if !out.contains(candidate) {
+        out.push(candidate)
+    }
+}
+
+/// A character's keys in preference order: a live key on the primary layout, a live key on the
+/// ASCII-capable fallback, a dead key, then the physical ANSI punctuation key.
+///
+/// A dead key is usable because `RegisterEventHotKey` matches a key code and modifiers rather
+/// than composed text, and the physical fallback covers layouts (Italian Pro, for one) that
+/// cannot type the character at all: the shortcut still fires from the standard ANSI position,
+/// whatever that key types in the active layout.
+priv fn KeyboardLayout.character_candidates(
+    layout: KeyboardLayout,
+    character: std.text.Char,
+) -> Vec<ResolvedKey> {
+    let found = Vec.with_capacity<ResolvedKey>(4)
+    let is_ascii = character < 128
+    if (try reverse_lookup_live_key(layout.primary, character)) is .Ok(output) {
+        KeyboardLayout.push_unique(
+            mut found,
+            ResolvedKey { key_code: output.key_code.to_u32(), shift: output.shift },
+        )
+    }
+    if is_ascii {
+        if (try reverse_lookup_live_key(layout.ascii_fallback, character)) is .Ok(output) {
+            KeyboardLayout.push_unique(
+                mut found,
+                ResolvedKey { key_code: output.key_code.to_u32(), shift: output.shift },
+            )
+        }
+    }
+    if (try reverse_lookup_dead_key(layout.primary, character)) is .Ok(output) {
+        KeyboardLayout.push_unique(
+            mut found,
+            ResolvedKey { key_code: output.key_code.to_u32(), shift: output.shift },
+        )
+    }
+    if is_ascii {
+        if (try reverse_lookup_dead_key(layout.ascii_fallback, character)) is .Ok(output) {
+            KeyboardLayout.push_unique(
+                mut found,
+                ResolvedKey { key_code: output.key_code.to_u32(), shift: output.shift },
+            )
+        }
+    }
+    if KeyboardLayout.physical_punctuation_key_code(character) is .Some(key_code) {
+        KeyboardLayout.push_unique(mut found, ResolvedKey { key_code, shift: false })
+    }
+    found
+}
+
+priv fn KeyboardLayout.semantic_key_code(key: SemanticKey) -> u32 fails { KeyboardLayout.Error } {
+    match key {
+        .Tab => 0x30
+        .Space => 0x31
+        // Workspace shortcuts intentionally identify physical number-row keys. Their
+        // Option+Shift variants therefore remain usable on layouts where digits need Shift.
+        .Workspace(number) => {
+            if number >= 1 && number <= 10 {
+                WORKSPACE_NUMBER_ROW[(number - 1).to_u64()]
+            } else {
+                fail .InvalidSemanticKey(key)
+            }
+        }
+        .KeyCode(key_code) => key_code.to_u32()
+    }
+}
+
+priv fn KeyboardLayout.physical_punctuation_key_code(character: std.text.Char) -> Option<u32> {
+    for (punctuation, key_code) in PHYSICAL_PUNCTUATION_KEY_CODES {
+        if punctuation == character {
+            return .Some(key_code.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn KeyboardLayout.find_output(
+    outputs: [KeyboardLayout.KeyOutput],
+    character: std.text.Char,
+    deadness: KeyDeadness,
+) -> KeyboardLayout.KeyOutput fails { KeyboardLayout.Error } {
+    let want_dead = deadness is .Dead
+    let alphabetic = std.text.is_alphabetic(character)
+    let best: Option<KeyboardLayout.KeyOutput> = .None
+    let best_rank: u8 = 255
+    for output in outputs {
+        if output.dead != want_dead || output.character != character {
+            continue
+        }
+        if alphabetic && output.shift {
+            continue
+        }
+        // Keep character shortcuts reachable on keyboards without a numeric keypad.
+        let keypad_rank: u8 = if KeyboardLayout.is_keypad_key_code(output.key_code) { 2 } else { 0 }
+        let shift_rank: u8 = if output.shift { 1 } else { 0 }
+        let rank = keypad_rank + shift_rank
+        if rank < best_rank {
+            best = .Some(output)
+            best_rank = rank
+        }
+    }
+    match best {
+        .Some(output) => output
+        .None => fail .MissingCharacter(character)
+    }
+}
+
+/// Finds the preferred live (non-dead) key producing `character`.
+priv fn reverse_lookup_live_key(
+    outputs: [KeyboardLayout.KeyOutput],
+    character: std.text.Char,
+) -> KeyboardLayout.KeyOutput fails { KeyboardLayout.Error } {
+    KeyboardLayout.find_output(outputs, character, .Live)?
+}
+
+/// A dead key still names a real physical key, and Carbon hotkeys match the key code, so a
+/// layout whose only grave (German QWERTZ) is a dead key can still offer the shortcut.
+priv fn reverse_lookup_dead_key(
+    outputs: [KeyboardLayout.KeyOutput],
+    character: std.text.Char,
+) -> KeyboardLayout.KeyOutput fails { KeyboardLayout.Error } {
+    KeyboardLayout.find_output(outputs, character, .Dead)?
+}
+

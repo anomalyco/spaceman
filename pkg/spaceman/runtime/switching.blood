@@ -1,0 +1,782 @@
+/// Workspace switching, back-and-forth, trackpad swipe, and entry focus.
+namespace spaceman.runtime
+
+priv fn switching_contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    windows.any { window => window == target }
+}
+
+priv fn switch_with(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+    repeat: RepeatSwitch,
+    origin: CommandOrigin,
+) -> CycleStatus needs { Backend } fails { Error } {
+    switch_impl(mut runtime, workspace, move outputs, repeat, origin, .None)?
+}
+
+priv fn switch_impl(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+    repeat: RepeatSwitch,
+    origin: CommandOrigin,
+    offscreen_modal: Option<spaceman.PhysicalWindowId>,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let selector = ensure_managed_workspace(runtime, workspace)?
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    let display_id = outputs.resolve(selector).id.clone()
+    let previous = for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == display_id {
+            break resolved.workspace
+        }
+    } else {
+        workspace
+    }
+    // Focus leaving for another display's workspace: the one it leaves stays on screen. `previous`
+    // is hidden by this switch and keeps its own departure memory below.
+    let reported = Backend.focused_window()
+    let departing_focus = effective_focus(runtime, reported)
+    remember_departing_visible_focus(mut runtime, departing_focus, workspace, previous, outputs)
+    if previous == workspace {
+        // A repeat press steps from the window the previous press focused, which Accessibility may
+        // not report yet. Every other request trusts the reported focus exactly as before.
+        let focused: Option<spaceman.PhysicalWindowId> = if repeat == .CycleFocus {
+            if holds_empty_choice(mut runtime, reported) {
+                .None
+            } else {
+                resolve_focus(mut runtime, reported)
+            }
+        } else {
+            reported
+        }
+        // A repeat press of the shortcut for the workspace already up and focused walks its tiles.
+        // With focus somewhere else (another display's workspace, an unmanaged window) the press
+        // keeps its old job of bringing focus back to this workspace, and only the press after
+        // that cycles.
+        if repeat == .CycleFocus
+            && focused is .Some(focused_window)
+            && runtime.workspaces.workspace_of_any(focused_window) == .Some(workspace)
+            && cycle_focus_on_repeat(mut runtime, workspace, focused_window, outputs, origin)?
+        {
+            let status = runtime_status(runtime, 0, outputs)
+            status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+            return status
+        }
+        let windows = shown_focus_candidates(mut runtime, workspace)
+        if runtime.workspaces.deck(workspace).is_monocle()
+            && focused is .Some(focused_window)
+            && runtime.workspaces.workspace_of(focused_window) == .Some(workspace)
+        {
+            runtime.workspaces.remember_focus(workspace, focused_window)
+            focus_tracker_note_shown_focus(mut runtime.focus, focused_window, workspace)
+            record_focused_workspace(mut runtime, workspace)
+            focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
+            let frame = focus_window_frame(mut runtime, focused_window, workspace, output)
+            follow_pointer_to(mut runtime, origin, display_id, output, frame, outputs)
+            persist_workspace_state_if_changed(mut runtime)?
+            let status = runtime_status(runtime, 0, outputs)
+            status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+            return status
+        }
+        let frontmost = Backend.frontmost_application()
+        // A tile of this workspace that already has focus keeps it; only focus elsewhere moves to
+        // the remembered tile. Pass the raw report so a repeat press while focus is still in flight
+        // keeps the departure guard on the stale window Accessibility reports.
+        let outcome = focus_workspace_entry(
+            mut runtime,
+            workspace,
+            windows.view_of(),
+            reported,
+            frontmost,
+            .Keep,
+            outputs,
+        )
+        follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
+        // Selecting a workspace that is already up still moves focus there when it lives on another
+        // display, so it belongs in the history.
+        record_focused_workspace(mut runtime, workspace)
+        persist_workspace_state_if_changed(mut runtime)?
+        let status = runtime_status(runtime, 0, outputs)
+        status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+        return status
+    }
+    // The focus before the switch. A keyboard switch trusts an in-flight focus command over a
+    // stale Accessibility report; a selection (menu, HUD, swipe, back-and-forth) remembers the
+    // tile focus is reported on. Keep the raw report separately so `focus_workspace_entry` still
+    // guards the stale window AX reports.
+    let reported_focused_before = reported
+    let focused_before = if repeat == .CycleFocus {
+        resolve_focus(mut runtime, reported_focused_before)
+    } else {
+        reported_focused_before
+    }
+    let switch_started = Backend.now()
+    let outgoing = runtime.workspaces.windows(previous)
+    order_back_to_front(mut runtime, mut outgoing) { window => window.window_id }
+    let incoming = runtime.workspaces.windows(workspace)
+    Backend.log(
+        "switch: workspace ${previous.to_str()} -> ${workspace.to_str()} (outgoing ${outgoing.len()}, incoming ${incoming.len()})",
+    )
+    let frontmost_before = Backend.frontmost_application()
+    if focused_before is .Some(focused_window) && outgoing.contains(focused_window) {
+        runtime.workspaces.remember_focus(previous, focused_window)
+    }
+    // Reveal incoming windows first: position writes do not raise, so they arrive and get laid out
+    // beneath the outgoing windows. Hiding the outgoing workspace afterwards exposes a fully
+    // formed workspace and the bare desktop never shows. Failures before parking leave the screen
+    // untouched.
+    let incoming_originals = std.BTreeMap.new<spaceman.PhysicalWindowId, ParkRecord>()
+    for window in incoming {
+        if park_table_record(runtime.parked, window) is .Some(record) {
+            incoming_originals.insert(window, record.to_owned())
+        }
+    }
+    // Capture departing child dialogs before revealing incoming windows so a failed switch
+    // rollback keeps incoming `parked_app_dialogs` intact and newly revealed incoming dialogs are
+    // never attributed to outgoing siblings.
+    let departing_dialogs = capture_departing_app_dialogs(
+        mut runtime,
+        outgoing.view_of(),
+        output,
+        .Some(previous),
+        outputs,
+    )
+    // One window-server read and one persist for every restore (#628).
+    let reveal = restore_incoming(mut runtime, incoming.view_of(), outputs)
+    let SwitchBatch {
+        done: restored,
+        gone: reveal_gone,
+        unreachable: reveal_unreachable,
+        stopped: reveal_stopped,
+    } = move reveal
+    for window in reveal_gone {
+        if !park_table_contains(runtime.parked, window) {
+            forget_window(mut runtime, workspace, window)
+        }
+    }
+    incoming.retain { window =>
+        !reveal_unreachable.contains(window) && !reveal_gone.contains(window)
+    }
+    match reveal_stopped {
+        .None => {}
+        .Some(.Cancelled) => {
+            Backend.log("switch cancelled while revealing incoming windows")
+            rollback_switch(
+                mut runtime,
+                [],
+                restored.view_of(),
+                incoming_originals,
+                output,
+                outputs,
+            )
+            fail .Cancelled
+        }
+        .Some(.Window { window, outcome }) => {
+            Backend.log("switch rollback: could not restore $window ($outcome)")
+            rollback_switch(
+                mut runtime,
+                [],
+                restored.view_of(),
+                incoming_originals,
+                output,
+                outputs,
+            )
+            let blockers: Vec<spaceman.PhysicalWindowId> = if outcome == .Unavailable {
+                [window]
+            } else {
+                []
+            }
+            let empty: Vec<spaceman.PhysicalWindowId> = []
+            rescue_blocking_modals(
+                mut runtime,
+                blockers.view_of(),
+                .None,
+                empty.view_of(),
+                offscreen_modal,
+                output,
+                outputs,
+            )
+            fail .Message("Workspace ${workspace.to_str()} could not restore all of its windows")
+        }
+    }
+    // Floats whose app is too slow to answer go ahead without blocking the switch (#1023); they
+    // keep their recovery frames, the cycles retry them while this workspace shows, and a rollback
+    // parks them.
+    let late_floats: Vec<spaceman.PhysicalWindowId> = []
+    for window in reveal_unreachable {
+        if restored.contains(window) {
+            late_floats.push(window)
+        }
+    }
+    let reveal_failed = !wait_for_reveal(mut runtime, incoming.view_of(), outputs)
+        && !let_late_floats_arrive(mut runtime, mut incoming, mut late_floats)
+    if reveal_failed {
+        let pending: Vec<spaceman.PhysicalWindowId> = []
+        for window in incoming {
+            if park_table_contains(runtime.parked, window) {
+                pending.push(window)
+            }
+        }
+        Backend.log(
+            "reveal aborted: ${pending.len()} window(s) still arriving ($pending); keeping outgoing workspace",
+        )
+        rollback_switch(
+            mut runtime,
+            [],
+            restored.view_of(),
+            incoming_originals,
+            output,
+            outputs,
+        )
+        if runtime_is_cancelled(runtime) {
+            fail .Cancelled
+        }
+        rescue_blocking_modals(
+            mut runtime,
+            pending.view_of(),
+            .None,
+            reveal_gone.view_of(),
+            offscreen_modal,
+            output,
+            outputs,
+        )
+        fail .Message(
+            "Workspace ${workspace.to_str()} stayed inactive because its windows did not finish restoring",
+        )
+    }
+    let set_aside_floats = release_set_aside(mut runtime, workspace, mut incoming)
+    let revealed = incoming.clone()
+    for window in late_floats {
+        revealed.push(window)
+    }
+    let layout = layout_workspace(mut runtime, workspace, output)
+    if runtime_is_cancelled(runtime) {
+        Backend.log("switch cancelled while laying out incoming windows")
+        rollback_switch(
+            mut runtime,
+            [],
+            revealed.view_of(),
+            incoming_originals,
+            output,
+            outputs,
+        )
+        fail .Cancelled
+    }
+    // A tile the restore skipped because Accessibility cannot reach it while the window server
+    // still lists it (#844) no longer locks its workspace once another of its tiles came back
+    // (#1025). A tile can also restore and then drop out of Accessibility before layout, when a
+    // window opening beside it takes it as a background native tab (#1031) or it closes. It keeps
+    // its slot until a later refresh rebinds it to the replacing tab or retires it, so what lets
+    // the switch go ahead is a tile that was laid out. Alone, it still rolls the switch back.
+    let a_tile_was_laid_out = !layout.cut_short
+        && layout.unavailable.is_empty()
+        && (incoming.any { window =>
+            runtime.workspaces.workspace_of(window) == .Some(workspace)
+                && !layout.gone.contains(window)
+        })
+    if layout.blocked && a_tile_was_laid_out {
+        Backend.log("switch: workspace ${workspace.to_str()} goes ahead without missing tiles")
+    } else if layout.blocked {
+        Backend.log(
+            "switch rollback: workspace ${workspace.to_str()} layout blocked (cut_short=${layout.cut_short}, gone=${layout.gone}, unavailable=${layout.unavailable})",
+        )
+        let exclude = reveal_gone.clone()
+        for window in set_aside_floats {
+            exclude.push(window)
+        }
+        rollback_switch(
+            mut runtime,
+            [],
+            revealed.view_of(),
+            incoming_originals,
+            output,
+            outputs,
+        )
+        rescue_blocking_modals(
+            mut runtime,
+            layout.unavailable.view_of(),
+            .Some(incoming.view_of()),
+            exclude.view_of(),
+            offscreen_modal,
+            output,
+            outputs,
+        )
+        fail .Message(
+            "Workspace ${workspace.to_str()} stayed inactive because its windows could not be laid out",
+        )
+    }
+    // Every outgoing recovery frame is durable, in one persist, before the first window moves off
+    // screen (#628).
+    let parks = park_outgoing(mut runtime, outgoing.view_of(), output, outputs)
+    let SwitchBatch {
+        done: parked_done,
+        gone: parked_gone,
+        stopped: parked_stopped,
+        ..
+    } = move parks
+    for window in parked_gone {
+        let _ = retire_gone_window(mut runtime, previous, window)
+    }
+    match parked_stopped {
+        .None => {}
+        .Some(.Cancelled) => {
+            Backend.log("switch cancelled while parking outgoing windows")
+            rollback_switch(
+                mut runtime,
+                move parked_done,
+                revealed.view_of(),
+                incoming_originals,
+                output,
+                outputs,
+            )
+            fail .Cancelled
+        }
+        .Some(.Window { window, outcome }) => {
+            Backend.log("switch rollback: could not park $window ($outcome)")
+            rollback_switch(
+                mut runtime,
+                move parked_done,
+                revealed.view_of(),
+                incoming_originals,
+                output,
+                outputs,
+            )
+            let empty: Vec<spaceman.PhysicalWindowId> = []
+            rescue_blocking_modals(
+                mut runtime,
+                empty.view_of(),
+                .None,
+                empty.view_of(),
+                offscreen_modal,
+                output,
+                outputs,
+            )
+            fail .Message(
+                "Workspace ${previous.to_str()} stayed active because a window could not be parked",
+            )
+        }
+    }
+    let focus_already_in_workspace = (match reported_focused_before {
+        .Some(window) => runtime.workspaces.workspace_of_any(window) == .Some(workspace)
+        .None => false
+    }) || (match frontmost_before {
+        .Some(app) => runtime.workspaces.workspace_for_app(app) == .Some(workspace)
+        .None => false
+    })
+    runtime.workspaces.switch_on(display_id, workspace, .Some(previous))
+    record_focused_workspace(mut runtime, workspace)
+    // Re-read incoming windows after reveal/layout so a tile retired as Gone during restore is
+    // never chosen over a surviving tile (#308).
+    let live_incoming = runtime.workspaces.windows(workspace)
+    live_incoming.retain { window =>
+        !set_aside_floats.contains(window)
+            && !reveal_unreachable.contains(window)
+            && !layout.gone.contains(window)
+            && !late_floats.contains(window)
+    }
+    record_parked_app_dialogs(mut runtime, move departing_dialogs, parked_done.view_of())
+    let (rescued_dialogs, rescue_failed) = rescue_switch_modals(
+        mut runtime,
+        parked_done.view_of(),
+        restored.view_of(),
+        live_incoming.view_of(),
+        offscreen_modal,
+        output,
+        outputs,
+    )
+    let outcome = focus_after_switch_modals(
+        mut runtime,
+        workspace,
+        live_incoming.view_of(),
+        restored.view_of(),
+        parked_done.view_of(),
+        offscreen_modal,
+        rescued_dialogs,
+        reported_focused_before,
+        frontmost_before,
+        outputs,
+    )
+    if origin == .Explicit || (origin == .Direct && !focus_already_in_workspace) {
+        follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(switch_started, Backend.now()))
+    Backend.log("switch complete: workspace ${workspace.to_str()} in ${elapsed_ms}ms")
+    let status = runtime_status(runtime, layout.failed + rescue_failed, outputs)
+    status.hud = .Some(hud_for(runtime, workspace, .Workspace, .Some(previous), outputs))
+    status
+}
+
+/// Focus the workspace's entry window and suppress focus follow for the focus left behind. That
+/// focus stays put when the workspace is empty, and macOS activates the entry window
+/// asynchronously, so for a few cycles Accessibility can still report the old window or app;
+/// following it would snap the display straight back. Suppression keeps the earlier stale focus
+/// when Accessibility reports none, so switching on through empty workspaces keeps it too.
+///
+/// With `.Keep`, a window of the workspace that already has focus is the entry window: a hidden
+/// workspace revealed because one of its windows took focus (a notification click, the Dock,
+/// Cmd+Tab) must not hand focus to its remembered tile instead.
+priv fn focus_workspace_entry(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    windows: [spaceman.PhysicalWindowId],
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    reported_policy: ReportedFocusPolicy,
+    outputs: DisplayOutputs,
+) -> WorkspaceFocusOutcome needs { Backend } {
+    let reported_window = focused.filter { window => switching_contains_window(windows, window) }
+    let reported_inside = reported_window.is_some()
+    let workspace_focus: Option<spaceman.PhysicalWindowId> =
+        if reported_policy is .Keep && reported_window is .Some(window) {
+            .Some(window)
+        } else {
+            let preferred_float = runtime.workspaces.preferred_float_focus(workspace).filter { window =>
+                switching_contains_window(windows, window)
+            }
+            match preferred_float {
+                .Some(window) => .Some(window)
+                .None => {
+                    let preferred_tile = runtime.workspaces.preferred_focus(workspace).filter { window =>
+                        switching_contains_window(windows, window)
+                    }
+                    match preferred_tile {
+                        .Some(window) => .Some(window)
+                        .None => if windows.is_empty() { .None } else { .Some(windows[0]) }
+                    }
+                }
+            }
+        }
+    let (guard_window, guard_app): (
+        Option<spaceman.PhysicalWindowId>,
+        Option<spaceman.AppInstanceId>,
+    ) = match focus_tracker_guard(runtime.focus) {
+        .Some(guard) => (guard.window, guard.app)
+        .None => (.None, .None)
+    }
+    let stale_window: Option<spaceman.PhysicalWindowId> = match focused {
+        .Some(window) => if !is_own_process(window.app.pid) { .Some(window) } else { guard_window }
+        .None => guard_window
+    }
+    let stale_app: Option<spaceman.AppInstanceId> = match frontmost {
+        .Some(app) => if !is_own_process(app.pid) { .Some(app) } else { guard_app }
+        .None => guard_app
+    }
+    let outcome: WorkspaceFocusOutcome = match workspace_focus {
+        .Some(window) => {
+            let accepted = if reported_window == .Some(window) {
+                // Focus is already here; nothing lags behind a request.
+                let ok = Backend.focus_window(window)
+                focus_tracker_end_request(mut runtime.focus)
+                if ok {
+                    note_mru_focus(mut runtime, window)
+                }
+                ok
+            } else {
+                let left: Vec<Option<spaceman.PhysicalWindowId>> = [stale_window]
+                request_focus(mut runtime, window, left.view_of())
+            }
+            if accepted {
+                let _ = note_requested_shown_focus(mut runtime, window, workspace, outputs)
+                focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
+                .Focused { window }
+            } else {
+                // Keys may still be in the app focus left; the pending restore stays so the next
+                // cycle tries again.
+                Backend.log(
+                    "switch focus failed: workspace ${workspace.to_str()} window $window",
+                )
+                .Failed
+            }
+        }
+        .None => {
+            focus_tracker_end_request(mut runtime.focus)
+            focus_tracker_clear_live_shown_focus(mut runtime.focus)
+            .Empty
+        }
+    }
+    // Focus already inside the workspace (focus follow switched to it) is where the display is
+    // going, not focus left behind. Only the focus Accessibility reports now proves that: an
+    // earlier suppressed window that lives here must not drop the guard on the frontmost app.
+    if reported_inside {
+        clear_suppressed_focus(mut runtime)
+    } else {
+        guard_departure(
+            mut runtime,
+            stale_window.filter { window => !switching_contains_window(windows, window) },
+            stale_app,
+        )
+    }
+    outcome
+}
+
+/// Incoming windows the user minimized (Cmd+M) or hid (Cmd+H) while their workspace was away.
+/// Laying them out or focusing one as the entry window would bring a minimized window back out of
+/// the Dock (#496). Their recovery frames are already restored, so a tile is released and rejoins
+/// as a new tile when it comes back, like a set-aside tile on a visible workspace; a float keeps
+/// its place but is not focused. Only windows the window server does not show on screen are asked,
+/// so an ordinary switch makes no extra Accessibility reads. Returns the set-aside floats. Move
+/// Workspace runs it on the workspace it reveals on the source display, too (#682).
+priv fn release_set_aside(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    mut incoming: Vec<spaceman.PhysicalWindowId>,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
+    let .Some(onscreen) = Backend.onscreen_window_frames() else {
+        return []
+    }
+    let candidates: Vec<spaceman.PhysicalWindowId> = []
+    for window in incoming {
+        if !onscreen.contains(window.window_id) && !park_table_contains(runtime.parked, window) {
+            candidates.push(window)
+        }
+    }
+    let fullscreen = runtime.workspaces.deck(workspace).is_monocle()
+    let released: Vec<spaceman.PhysicalWindowId> = []
+    let floats: Vec<spaceman.PhysicalWindowId> = []
+    for window in candidates {
+        if !Backend.confirms_set_aside(window) {
+            continue
+        }
+        note_set_aside_app(mut runtime, window.app)
+        if runtime.workspaces.workspace_of(window) != .Some(workspace) {
+            floats.push(window)
+            continue
+        }
+        Backend.log(
+            "releasing $window, minimized or hidden while workspace ${workspace.to_str()} was away",
+        )
+        forget_window(mut runtime, workspace, window)
+        let _ = runtime.released_set_aside_tiles.insert(window)
+        incoming.retain { other => other != window }
+        released.push(window)
+    }
+    if fullscreen && !released.is_empty() {
+        note_set_aside_tiles(mut runtime, workspace, move released)
+    }
+    floats
+}
+
+/// Park the window furthest back first. Hiding the front window first uncovers the windows stacked
+/// beneath it (every Fullscreen Layout tile shares one frame) until they are parked too, which
+/// reads as a flash.
+priv fn order_back_to_front<T>(
+    mut _runtime: WorkspaceRuntime,
+    mut items: Vec<T>,
+    window_id: T -> u32,
+) needs { Backend } {
+    if items.len() < 2 {
+        return
+    }
+    let .Some(order) = Backend.onscreen_window_order() else {
+        return
+    }
+    // Off-screen windows uncover nothing; they sort first.
+    sort_back_to_front(mut items, order.view_of(), window_id)
+}
+
+/// Global back-and-forth: move focus to the workspace focused before this one, wherever it lives.
+/// A workspace already on screen is focused in place, so the display the focus came from keeps
+/// showing its workspace (pressing it again bounces straight back). Only a hidden target switches
+/// its own display to it.
+priv fn workspace_back_and_forth(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // Accessibility can still report the window a switch or a cross-display focus just left behind:
+    // the effective focus is the one requested, and history names the workspace that took focus
+    // (#399).
+    let focused = current_focus(mut runtime)
+    let visible = visible_workspaces(runtime, outputs)
+    let reported: Option<spaceman.WorkspaceId> = match focused {
+        .Some(window) if focus_tracker_guarded_window(runtime.focus) != .Some(window) => {
+            match shown_workspace_for(mut runtime, window, visible.view_of(), outputs) {
+                .Some(resolved) => .Some(resolved.workspace)
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    if reported is .Some(reported_workspace) {
+        // A click on another display is a genuine focus change even before the next observation
+        // cycle records it.
+        record_focused_workspace(mut runtime, reported_workspace)
+    }
+    let history = focus_tracker_history(runtime.focus)
+    let current: Option<spaceman.WorkspaceId> = match reported {
+        .Some(workspace) => .Some(workspace)
+        .None => history.current
+    }
+    let target = match history.previous {
+        .Some(candidate) if current != .Some(candidate)
+            && runtime.workspaces.is_enabled(candidate) => candidate
+        _ => fail .Message("No previous workspace")
+    }
+    if is_workspace_visible(runtime, target, outputs) {
+        remember_departing_visible_focus(mut runtime, focused, target, target, outputs)
+        return switching_focus_visible_workspace(mut runtime, target, current, outputs)?
+    }
+    switch_with(mut runtime, target, move outputs, .KeepFocus, .Explicit)?
+}
+
+/// The visible workspace `window` is seen on, as Option-Tab, back-and-forth and departing focus
+/// count it. Parked windows are off screen (`.None`). Unpinned managed windows (floats included)
+/// resolve to their owning workspace when visible. Pinned floats show on every workspace of the
+/// display they sit on (and can be dragged across displays without changing home,
+/// #526/#556/#561), so pinned and unmanaged windows resolve by their live frame center first,
+/// falling back for pinned windows without a readable frame to their home display's shown
+/// workspace. The focused display for Scratchpad Toggle and Workspace Steps resolves every focused
+/// float by its frame first (`focused_visible_workspace`, #652).
+priv fn shown_workspace_for(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> Option<ResolvedWorkspace> needs { Backend } {
+    if park_table_contains(runtime.parked, window) {
+        return .None
+    }
+    let owner = runtime.workspaces.workspace_of_any(window)
+    let pinned = owner.is_some() && runtime.workspaces.is_pinned(window)
+    if owner is .Some(workspace) && !pinned {
+        for resolved in visible {
+            if resolved.workspace == workspace {
+                return .Some(resolved.clone())
+            }
+        }
+        return .None
+    }
+    match visible_workspace_under(mut runtime, window, visible) {
+        .Some(resolved) => return .Some(move resolved)
+        .None => {}
+    }
+    if pinned && owner is .Some(home) {
+        let display_id = outputs.resolve(runtime.workspaces.assignment(home)).id.clone()
+        for resolved in visible {
+            if resolved.display_id == display_id {
+                return .Some(resolved.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Focus moving to `target` leaves the focused window's workspace. When that workspace stays on
+/// screen (the target is on another display) it is never parked, so no switch departure remembers
+/// its focus. Remember its focused window (tile or float) here so coming back refocuses it (#527).
+/// `hidden` is the workspace the move hides, if any (`target` when it hides none); its switch
+/// departure remembers it instead. The window a departure guard holds back is stale focus Spaceman
+/// already left, not the user's. Directional focus into another display's workspace leaves the
+/// same way (#639).
+priv fn remember_departing_visible_focus(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    target: spaceman.WorkspaceId,
+    hidden: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let .Some(window) = focused else {
+        return
+    }
+    if focus_tracker_guarded_window(runtime.focus) == .Some(window) {
+        return
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    if shown_workspace_for(mut runtime, window, visible.view_of(), outputs) is .Some(resolved) {
+        let departing = resolved.workspace
+        if departing != target && departing != hidden {
+            runtime.workspaces.remember_shown_focus(departing, window)
+        }
+    }
+}
+
+/// Focus a workspace that is already on screen instead of switching any display. An empty one has
+/// nothing to focus, so it only shows its HUD and leaves the history pointing where it was.
+priv fn switching_focus_visible_workspace(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    from: Option<spaceman.WorkspaceId>,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let windows = shown_focus_candidates(mut runtime, workspace)
+    // A pin focus left here (its home hidden or elsewhere) is refocused while it still shows on
+    // this workspace's display (#676).
+    let visible = visible_workspaces(runtime, outputs)
+    if runtime.workspaces.preferred_float_focus(workspace) is .Some(pin)
+        && !windows.contains(pin)
+    {
+        let shown_here = match shown_workspace_for(mut runtime, pin, visible.view_of(), outputs) {
+            .Some(resolved) => resolved.workspace == workspace
+            .None => false
+        }
+        if shown_here && !Backend.confirms_set_aside(pin) {
+            windows.push(pin)
+        }
+    }
+    let output = output_for(runtime.workspaces, workspace, outputs)
+    if !windows.is_empty() {
+        let focused = Backend.focused_window()
+        let frontmost = Backend.frontmost_application()
+        let outcome = focus_workspace_entry(
+            mut runtime,
+            workspace,
+            windows.view_of(),
+            focused,
+            frontmost,
+            .Replace,
+            outputs,
+        )
+        follow_pointer_for_workspace(mut runtime, .Explicit, workspace, output, outcome, outputs)
+        record_focused_workspace(mut runtime, workspace)
+        Backend.log(
+            "back-and-forth: focused visible workspace ${workspace.to_str()} without switching",
+        )
+    } else {
+        let target_display_id = outputs.resolve(runtime.workspaces.assignment(workspace)).id.clone()
+        follow_pointer_to(mut runtime, .Explicit, target_display_id, output, .None, outputs)
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    let status = runtime_status(runtime, 0, outputs)
+    status.hud = .Some(hud_for(runtime, workspace, .Workspace, from, outputs))
+    status
+}
+
+/// Left goes to the next workspace in the display's menu section, right to the previous one.
+/// Nothing happens past either end, while `settings.trackpad_swipe` is off, or for a finger count
+/// other than `Config.swipe_fingers` (that one stays with macOS).
+priv fn swipe_workspace(
+    mut runtime: WorkspaceRuntime,
+    swipe: spaceman.Swipe,
+    fingers: spaceman.Fingers,
+    point: (i32, i32),
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    if !runtime.config.trackpad_swipe() || fingers != runtime.config.swipe_fingers() {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let display_id = outputs.display_for_point(point).id.clone()
+    let current: Option<spaceman.WorkspaceId> = for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == display_id {
+            break .Some(resolved.workspace)
+        }
+    } else {
+        .None
+    }
+    let listed = listed_workspaces(runtime, display_id, current, outputs)
+    let target: Option<spaceman.WorkspaceId> =
+        match (listed.find_index { workspace => current == .Some(workspace) }) {
+            .Some(index) => match swipe {
+                .Left => if index + 1 < listed.len() { .Some(listed[index + 1]) } else { .None }
+                .Right => if index > 0 { .Some(listed[index - 1]) } else { .None }
+            }
+            .None => .None
+        }
+    match target {
+        .Some(next) => switch_with(mut runtime, next, move outputs, .KeepFocus, .Passive)?
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}

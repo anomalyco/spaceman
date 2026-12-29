@@ -1,0 +1,53 @@
+/// Shared CLI flag parsing and output-format helpers for `spaceman_cli` subcommands.
+namespace spaceman_cli
+
+/// Output encoding selected by `--json`.
+@derive(Copy, Eq, Show)
+priv enum OutputFormat {
+    Text
+    Json
+}
+
+/// Returns `true` when any element of `args` is `-h` or `--help`.
+priv fn has_help_flag(args: [str]) -> bool {
+    for arg in args {
+        if is_help_flag(arg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Copies `args[1..]` into an owned vector (empty when `args.len() <= 1`).
+priv fn tail_args(args: [str]) -> Vec<str> {
+    if args.len() <= 1 {
+        return []
+    }
+    let out = Vec.with_capacity<str>(args.len() - 1)
+    for i in 1..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+/// Parses an optional `--json` flag and `--` terminator, rejecting any other `-*` option.
+priv fn split_json_flag(args: [str]) -> (OutputFormat, Vec<str>) fails { Error } {
+    let format: OutputFormat = .Text
+    let positional: Vec<str> = []
+    let after_double_dash = false
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true
+            continue
+        }
+        if !after_double_dash && arg == "--json" {
+            format = .Json
+            continue
+        }
+        if !after_double_dash && arg.starts_with("-") {
+            fail Error { kind: .Usage, message: "unknown option: $arg" }
+        }
+        positional.push(arg.clone())
+    }
+    (format, move positional)
+}

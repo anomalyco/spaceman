@@ -1,0 +1,104 @@
+/// Window disposition as an associative, left-biased patch: `rule.over(default).over(traits)`.
+namespace spaceman
+
+/// How a window is managed when a source decides it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Management {
+    /// Tiled even when it looks like a dialog or non-resizable panel.
+    Tile
+    /// Native size, owned by one workspace: parks and restores with it.
+    Float
+    /// Floating, and shown on every workspace of its display.
+    Pin
+    /// Never tiled, owned, moved, or parked.
+    Ignore
+}
+
+/// Resolved action of a single `[[rules]]` entry.
+@derive(Copy, Eq, Show)
+pub enum WindowDisposition {
+    Managed
+    Floating
+    Pinned
+    Tiled
+    Route { workspace: WorkspaceId }
+    Ignored
+}
+
+/// Window-shape facts that contribute a fallback disposition.
+@derive(Copy, Eq, Show)
+pub struct WindowTraits {
+    pub resizable: bool = true
+    pub tiled: bool = false
+}
+
+/// What one source says about a window. `over` is associative with `DispositionPatch.none()` as
+/// its identity.
+@derive(Copy, Eq, Show)
+pub struct DispositionPatch {
+    pub management: Option<Management> = .None
+    pub home: Option<WorkspaceId> = .None
+}
+
+impl std.Default for DispositionPatch {
+    fn default() -> DispositionPatch { DispositionPatch {} }
+}
+
+pub fn DispositionPatch.none() -> DispositionPatch { DispositionPatch {} }
+
+pub fn DispositionPatch.managed(management: Management) -> DispositionPatch {
+    DispositionPatch { management: .Some(management), home: .None }
+}
+
+pub fn DispositionPatch.from_disposition(disposition: WindowDisposition) -> DispositionPatch {
+    match disposition {
+        .Managed => DispositionPatch.none()
+        .Floating => DispositionPatch.managed(.Float)
+        .Pinned => DispositionPatch.managed(.Pin)
+        .Tiled => DispositionPatch.managed(.Tile)
+        .Ignored => DispositionPatch.managed(.Ignore)
+        .Route(workspace) => DispositionPatch { management: .None, home: .Some(workspace) }
+    }
+}
+
+/// A fixed-size window that holds no tile floats. An already-tiled window keeps its tile while it
+/// briefly looks fixed-size (such as with an attached sheet).
+pub fn DispositionPatch.from_traits(traits: WindowTraits) -> DispositionPatch {
+    if traits.resizable || traits.tiled {
+        DispositionPatch.none()
+    } else {
+        DispositionPatch.managed(.Float)
+    }
+}
+
+/// `patch` wherever it decides, else `fallback`.
+pub fn DispositionPatch.over(patch: DispositionPatch, fallback: DispositionPatch) -> DispositionPatch {
+    DispositionPatch {
+        management: match patch.management {
+            .Some(value) => .Some(value)
+            .None => fallback.management
+        }
+        home: match patch.home {
+            .Some(value) => .Some(value)
+            .None => fallback.home
+        }
+    }
+}
+
+pub fn DispositionPatch.is_ignored(patch: DispositionPatch) -> bool {
+    patch.management is .Some(.Ignore)
+}
+
+/// Floats, pinned or not.
+pub fn DispositionPatch.floats(patch: DispositionPatch) -> bool {
+    patch.management is .Some(.Float | .Pin)
+}
+
+pub fn DispositionPatch.pins(patch: DispositionPatch) -> bool {
+    patch.management is .Some(.Pin)
+}
+
+/// Case-insensitive ASCII comparison, matching Launch Services bundle identifiers.
+pub fn same_bundle_id(left: str, right: str) -> bool {
+    std.text.eq_ignore_ascii_case(left, right)
+}

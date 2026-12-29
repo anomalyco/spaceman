@@ -1,0 +1,195 @@
+/// Background worker `fork` loop owning `spaceman.runtime.WorkspaceRuntime`.
+///
+/// Clears cooperative cancellation before every command, reloads `config.toml` when its mtime
+/// changes, logs commands taking `>= 2_000 ms`, forwards `undo_kept` toasts, and wakes the main
+/// AppKit loop after each result. `WorkspaceRuntime.execute(.Stop)` already journals `Stop` and
+/// flushes state, so this loop never double-journals `Stop`.
+namespace spaceman_agent
+
+/// Initial state moved into `run_worker`.
+pub struct WorkerInit {
+    pub paths: AgentPaths
+    pub scope: spaceman.runtime.ManagementScope
+    pub parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    pub config: spaceman.config.Config
+    pub config_stamp: Option<std.time.Timestamp>
+    pub workspace_state: Option<spaceman.WorkspaceState>
+    pub window_memory: spaceman.WindowMemory
+    pub initial_outputs: Option<spaceman.runtime.DisplayOutputs>
+    pub build_version: str
+    pub pid: u32
+}
+
+priv fn run_worker_loop(
+    move init: WorkerInit,
+    commands: std.sync.Channel<spaceman.runtime.WorkerCommand>,
+    results: std.sync.Sink<spaceman.runtime.WorkerResult>,
+    toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    spaceman.runtime.Backend,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let WorkerInit {
+        paths,
+        scope,
+        parked,
+        config,
+        config_stamp: initial_stamp,
+        workspace_state,
+        window_memory,
+        initial_outputs,
+        build_version,
+        pid,
+    } = move init
+
+    let config_path = paths.config.clone()
+    let log_path = paths.agent_log.clone()
+    let config_stamp = initial_stamp
+    let restore_on_start = workspace_state.is_none()
+
+    let runtime = spaceman.runtime.WorkspaceRuntime.new(
+        scope,
+        move parked,
+        move config,
+        move workspace_state,
+    )
+    runtime.restore_window_memory(move window_memory)
+    let startup_state: spaceman.runtime.StartupState = if restore_on_start {
+        .Fresh
+    } else {
+        .Restored
+    }
+    runtime.journal_start(startup_state, build_version, pid)
+    if move initial_outputs is .Some(outputs) {
+        runtime.note_outputs(outputs)
+    }
+    if restore_on_start {
+        let requested = runtime.parked_len()
+        let failed = runtime.restore_all()
+        if requested > 0 {
+            runtime.journal_restore("startup without saved workspaces", requested, failed)
+        }
+    }
+
+    let stopped_cleanly = false
+    loop {
+        let received = try commands.recv()
+        let command = match move received {
+            .Ok(item) => item
+            .Err(_) => break
+        }
+        // Cancellation is cleared on the main thread inside `WorkerDispatch` strictly before
+        // `LoopHost.send_worker` (for non-`.Stop` commands), so a preemption or pause raised
+        // between dispatch and `recv()` returning is never wiped out here.
+
+        if !(command is .NoteSessionLocked) {
+            let stamp = config_modified_at(config_path)
+            if stamp != config_stamp {
+                config_stamp = stamp
+                match try load_config_or_default_at(config_path) {
+                    .Ok(loaded) => {
+                        runtime.replace_config(move loaded)
+                        append_agent_log_line(log_path, "reloaded config")
+                    }
+                    .Err(error) => {
+                        append_agent_log_line(
+                            log_path,
+                            "kept the previous config: ${error.to_str()}",
+                        )
+                    }
+                }
+            }
+        }
+
+        let label = command.label()
+        let started = monotonic_now()
+        let executed = runtime.execute(move command)
+        let .Some(result) = move executed else {
+            // `WorkspaceRuntime.execute(.Stop)` already journaled `Stop` and flushed state.
+            stopped_cleanly = true
+            break
+        }
+
+        if runtime.take_undo_kept() is .Some(kept) {
+            if spaceman.runtime.undo_partial_restore_message(kept) is .Some(message) {
+                match toasts.send(spaceman.runtime.UiHudEvent.Toast.paused(message)) {
+                    .Ok(()) => spaceman.macos.Platform.wake_main()
+                    .Err(_) => {}
+                }
+            }
+        }
+
+        let elapsed = spaceman.elapsed_since(started, monotonic_now())
+        if spaceman.duration_ge(elapsed, spaceman.runtime.slow_worker_command()) {
+            let elapsed_ms = spaceman.duration_to_ms(elapsed)
+            append_agent_log_line(log_path, "slow worker command: $label took ${elapsed_ms}ms")
+        }
+
+        match results.send(move result) {
+            .Ok(()) => {
+                ready.with { flag => flag.store(true, .Release) }
+                spaceman.macos.Platform.wake_main()
+            }
+            .Err(_) => break
+        }
+    }
+
+    if !stopped_cleanly {
+        let _ = runtime.execute(.Stop)
+    }
+}
+
+priv fn finish_worker(
+    results: std.sync.Sink<spaceman.runtime.WorkerResult>,
+    toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { spaceman.macos.Platform } {
+    results.close()
+    toasts.close()
+    done.with { flag =>
+        flag.store(true, .Release)
+    }
+    ready.with { flag =>
+        flag.store(true, .Release)
+    }
+    spaceman.macos.Platform.wake_main()
+}
+
+/// Entry point for the worker `fork` task.
+/// All arguments are borrowed so the function can be called directly inside `fork { ... }`;
+/// owned `WorkerInit` and linear `StateWriter` arrive through one-shot handoff channels.
+pub fn run_worker(
+    init_handoff: std.sync.Channel<WorkerInit>,
+    writer_handoff: std.sync.Channel<StateWriter>,
+    commands: std.sync.Channel<spaceman.runtime.WorkerCommand>,
+    results: std.sync.Sink<spaceman.runtime.WorkerResult>,
+    toasts: std.sync.Sink<spaceman.runtime.UiHudEvent.Toast>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.Log,
+} {
+    defer finish_worker(results, toasts, ready, done)
+    let received_init: std.Result<WorkerInit, std.sync.ChannelClosed> = try init_handoff.recv()
+    let received_writer: std.Result<StateWriter, std.sync.ChannelClosed> = try writer_handoff.recv()
+    match move received_writer {
+        .Ok(writer) => match move received_init {
+            .Ok(init) => {
+                let backend_paths = init.paths.clone()
+                provide { Backend.Live(move backend_paths, move writer) } {
+                    run_worker_loop(move init, commands, results, toasts, ready)
+                }
+            }
+            .Err(_) => StateWriter.release(move writer)
+        }
+        .Err(_) => {}
+    }
+}

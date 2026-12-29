@@ -1,0 +1,613 @@
+/// Directional keyboard navigation across tiled windows, workspaces, and displays.
+namespace spaceman
+
+/// Cardinal direction for keyboard focus and tile navigation.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Direction {
+    Left
+    Down
+    Up
+    Right
+}
+
+/// Why `Direction.parse` rejected a direction name.
+@derive(Eq)
+pub struct Direction.Error {
+    pub got: str
+}
+
+pub fn Direction.Error.to_str(error: Direction.Error) -> str {
+    "invalid direction ${format_debug_str(error.got)}"
+}
+
+impl std.Show for Direction.Error {
+    fn show(error: Direction.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+pub fn Direction.to_str(direction: Direction) -> str {
+    match direction {
+        .Left => "left"
+        .Down => "down"
+        .Up => "up"
+        .Right => "right"
+    }
+}
+
+impl std.Show for Direction {
+    fn show(direction: Direction, mut out: str) {
+        out.push(direction.to_str())
+    }
+}
+
+pub fn Direction.parse(value: str) -> Direction fails { Direction.Error } {
+    if value == "left" { .Left }
+    else if value == "down" { .Down }
+    else if value == "up" { .Up }
+    else if value == "right" { .Right }
+    else { fail Direction.Error { got: value.clone() } }
+}
+
+pub fn Direction.write_json(direction: Direction, mut w: std.json.Writer) {
+    w.str(direction.to_str())
+}
+
+/// One tiled window considered during directional navigation.
+///
+/// Fields are ordered by descending alignment (24 + 16 + 20 + 1 + 3 padding = 64 bytes)
+/// so the struct fits within the 64-byte `Copy` budget.
+@derive(Copy, Eq, Show)
+pub struct NavigationTile {
+    pub window: PhysicalWindowId
+    pub frame: Rect
+    /// The tiling area of the display showing the tile's workspace. Picking a
+    /// workspace across displays compares these, not where its tiles happen
+    /// to sit, so a width cap cannot hide an adjacent display (#396).
+    pub display: Option<Rect> = .None
+    pub workspace: WorkspaceId
+}
+
+/// Encodes `tile` in serde field order, omitting `display` (matches `#[serde(skip)]`).
+pub fn NavigationTile.write_json(tile: NavigationTile, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("workspace")
+        tile.workspace.write_json(mut w)
+        w.key("window")
+        tile.window.write_json(mut w)
+        w.key("frame")
+        tile.frame.write_json(mut w)
+    }
+}
+
+/// Tiles this close past the current tile's edge still count as lying beyond
+/// it, absorbing rounding in computed splits.
+priv const NAVIGATION_EDGE_TOLERANCE: i64 = 8
+
+/// Tiles sharing no more than this much of a row or column only touch at a
+/// corner (rounding in computed splits), so they don't border for recency;
+/// a short real shared edge still does (#525).
+priv const NAVIGATION_CORNER_TOLERANCE: i64 = 2
+
+@derive(Copy)
+priv struct NavigationWorkspaceBounds {
+    priv bounds: Rect
+    priv workspace: WorkspaceId
+}
+
+/// Where a candidate lies relative to the current frame, measured as if
+/// travelling right/down along the requested direction. Centers are doubled
+/// to stay in integers.
+@derive(Copy)
+priv struct NavigationReach {
+    /// From the current frame's far edge to the candidate's near edge.
+    priv gap: i64
+    /// From the current center to the candidate center along the direction.
+    priv travel: i64
+    /// How much the two frames share across the direction; negative is a gap.
+    priv overlap: i64
+    /// Distance between the two centers across the direction.
+    priv offset: i64
+}
+
+/// A frame's span along the direction (mirrored for left and up, so travel is
+/// always toward larger values) and across it.
+priv fn NavigationReach.spans(rect: Rect, direction: Direction) -> ((i64, i64), (i64, i64)) {
+    let x0 = rect.x.to_i64()
+    let x1 = x0 + rect.width.to_i64()
+    let y0 = rect.y.to_i64()
+    let y1 = y0 + rect.height.to_i64()
+    match direction {
+        .Right => ((x0, x1), (y0, y1))
+        .Left => ((-x1, -x0), (y0, y1))
+        .Down => ((y0, y1), (x0, x1))
+        .Up => ((-y1, -y0), (x0, x1))
+    }
+}
+
+priv fn NavigationReach.new(
+    origin: Rect,
+    destination: Rect,
+    direction: Direction,
+) -> NavigationReach {
+    let (origin_along, origin_across) = NavigationReach.spans(origin, direction)
+    let (dest_along, dest_across) = NavigationReach.spans(destination, direction)
+    let (origin_along_lo, origin_along_hi) = origin_along
+    let (origin_across_lo, origin_across_hi) = origin_across
+    let (dest_along_lo, dest_along_hi) = dest_along
+    let (dest_across_lo, dest_across_hi) = dest_across
+    let raw_offset = (dest_across_lo + dest_across_hi) - (origin_across_lo + origin_across_hi)
+    let offset = if raw_offset < 0 { -raw_offset } else { raw_offset }
+    let overlap = std.num.min(dest_across_hi, origin_across_hi) - std.num.max(dest_across_lo, origin_across_lo)
+    NavigationReach {
+        gap: dest_along_lo - origin_along_hi
+        travel: (dest_along_lo + dest_along_hi) - (origin_along_lo + origin_along_hi)
+        overlap
+        offset
+    }
+}
+
+priv fn NavigationReach.band_gap(reach: NavigationReach) -> i64 {
+    std.num.max(-reach.overlap, 0)
+}
+
+/// The area that stands for this tile's workspace across displays.
+priv fn NavigationTile.workspace_area(tile: NavigationTile) -> Rect {
+    tile.display ?? tile.frame
+}
+
+/// The area two frames share, if any.
+priv fn navigation_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let (width, height) = a.overlap(b)
+    if width > 0 && height > 0 {
+        .Some(Rect {
+            x
+            y
+            width: std.num.min(width, std.i32.MAX.to_i64()).to_i32()
+            height: std.num.min(height, std.i32.MAX.to_i64()).to_i32()
+        })
+    } else {
+        .None
+    }
+}
+
+/// `planned` with its span across `direction` taken from `covered` and its
+/// span along it kept.
+priv fn NavigationTile.across(planned: Rect, covered: Rect, direction: Direction) -> Rect {
+    match direction {
+        .Left | .Right => Rect {
+            y: covered.y
+            height: covered.height
+            ..planned
+        }
+        .Up | .Down => Rect {
+            x: covered.x
+            width: covered.width
+            ..planned
+        }
+    }
+}
+
+priv fn NavigationTile.clipped_across(
+    tile: NavigationTile,
+    accepted_frame: Option<Rect>,
+    direction: Direction,
+) -> NavigationTile {
+    let frame = match accepted_frame {
+        .Some(actual) => match navigation_intersection(tile.frame, actual) {
+            .Some(covered) => NavigationTile.across(tile.frame, covered, direction)
+            .None => tile.frame
+        }
+        .None => tile.frame
+    }
+    NavigationTile { frame, ..tile }
+}
+
+priv fn NavigationTile.find_window(
+    tiles: [NavigationTile],
+    window: PhysicalWindowId,
+) -> Option<NavigationTile> {
+    for tile in tiles {
+        if tile.window == window {
+            return .Some(tile)
+        }
+    }
+    .None
+}
+
+priv fn NavigationTile.tiles_in_workspace(
+    tiles: [NavigationTile],
+    workspace: WorkspaceId,
+) -> Vec<NavigationTile> {
+    let out: Vec<NavigationTile> = []
+    for tile in tiles {
+        if tile.workspace == workspace {
+            out.push(tile)
+        }
+    }
+    out
+}
+
+priv fn NavigationTile.triple_less(a: (i64, i64, i64), b: (i64, i64, i64)) -> bool {
+    let (a0, a1, a2) = a
+    let (b0, b1, b2) = b
+    if a0 != b0 { a0 < b0 }
+    else if a1 != b1 { a1 < b1 }
+    else { a2 < b2 }
+}
+
+priv fn NavigationTile.center_distance(a: Rect, b: Rect) -> i64 {
+    let dx = (a.x.to_i64() * 2 + a.width.to_i64()) - (b.x.to_i64() * 2 + b.width.to_i64())
+    let dy = (a.y.to_i64() * 2 + a.height.to_i64()) - (b.y.to_i64() * 2 + b.height.to_i64())
+    dx * dx + dy * dy
+}
+
+priv fn NavigationTile.nearest_by_center(
+    tiles: [NavigationTile],
+    origin: Rect,
+) -> Option<NavigationTile> {
+    let best: Option<NavigationTile> = .None
+    let best_distance: i64 = 0
+    for tile in tiles {
+        let distance = NavigationTile.center_distance(origin, tile.frame)
+        if best.is_none() || distance < best_distance {
+            best = .Some(tile)
+            best_distance = distance
+        }
+    }
+    best
+}
+
+priv fn NavigationTile.pick_best_rect_index(
+    rects: [Rect],
+    origin: Rect,
+    direction: Direction,
+) -> Option<u64> {
+    let best_overlap: Option<u64> = .None
+    let best_overlap_key: (i64, i64, i64) = (0, 0, 0)
+    let best_any: Option<u64> = .None
+    let best_any_key: (i64, i64, i64) = (0, 0, 0)
+    for index in 0..rects.len() {
+        let reach = NavigationReach.new(origin, rects[index], direction)
+        if reach.gap < -NAVIGATION_EDGE_TOLERANCE || reach.travel <= 0 {
+            continue
+        }
+        let gap = std.num.max(reach.gap, 0)
+        if reach.overlap > NAVIGATION_EDGE_TOLERANCE {
+            let key = (gap, reach.offset, reach.travel)
+            if best_overlap.is_none() || NavigationTile.triple_less(key, best_overlap_key) {
+                best_overlap = .Some(index)
+                best_overlap_key = key
+            }
+        }
+        let any_key = (reach.band_gap(), gap, reach.offset)
+        if best_any.is_none() || NavigationTile.triple_less(any_key, best_any_key) {
+            best_any = .Some(index)
+            best_any_key = any_key
+        }
+    }
+    match best_overlap {
+        .Some(index) => .Some(index)
+        .None => best_any
+    }
+}
+
+priv fn NavigationTile.neighbor(
+    candidates: [NavigationTile],
+    origin: Rect,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    let rects = Vec.with_capacity<Rect>(candidates.len())
+    for tile in candidates {
+        rects.push(tile.frame)
+    }
+    let index = NavigationTile.pick_best_rect_index(rects, origin, direction)?
+    .Some(candidates[index])
+}
+
+/// The tiles sharing part of `origin`'s band with the nearest edge: the first
+/// rank `pick_best_rect_index` ties on before its center offset decides, plus
+/// those sharing only a short stretch of it.
+priv fn NavigationTile.bordering(
+    candidates: [NavigationTile],
+    origin: Rect,
+    direction: Direction,
+) -> Vec<NavigationTile> {
+    let ahead: Vec<(NavigationReach, NavigationTile)> = []
+    let nearest: Option<i64> = .None
+    for tile in candidates {
+        let reach = NavigationReach.new(origin, tile.frame, direction)
+        if reach.gap >= -NAVIGATION_EDGE_TOLERANCE
+            && reach.travel > 0
+            && reach.overlap > NAVIGATION_CORNER_TOLERANCE
+        {
+            let gap = std.num.max(reach.gap, 0)
+            nearest = match nearest {
+                .None => .Some(gap)
+                .Some(current) => .Some(std.num.min(current, gap))
+            }
+            ahead.push((reach, tile))
+        }
+    }
+    let .Some(min_gap) = nearest else {
+        return []
+    }
+    let out: Vec<NavigationTile> = []
+    for item in ahead {
+        let (reach, tile) = item
+        if std.num.max(reach.gap, 0) == min_gap {
+            out.push(tile)
+        }
+    }
+    out
+}
+
+priv fn NavigationWorkspaceBounds.collect(
+    tiles: [NavigationTile],
+    exclude_workspace: Option<WorkspaceId>,
+) -> Vec<NavigationWorkspaceBounds> {
+    let workspaces: Vec<NavigationWorkspaceBounds> = []
+    for tile in tiles {
+        if exclude_workspace == .Some(tile.workspace) {
+            continue
+        }
+        let area = tile.workspace_area()
+        let found = workspaces.find_index { entry => entry.workspace == tile.workspace }
+        match found {
+            .Some(index) => {
+                let merged = workspaces[index].bounds.union(area)
+                workspaces[index].bounds = merged
+            }
+            .None => {
+                workspaces.push(NavigationWorkspaceBounds {
+                    bounds: area
+                    workspace: tile.workspace
+                })
+            }
+        }
+    }
+    workspaces
+}
+
+priv fn NavigationTile.workspace_bounds(
+    tiles: [NavigationTile],
+    workspace: WorkspaceId,
+) -> Option<Rect> {
+    let bounds: Option<Rect> = .None
+    for tile in tiles {
+        if tile.workspace == workspace {
+            let area = tile.workspace_area()
+            bounds = match bounds {
+                .None => .Some(area)
+                .Some(current) => .Some(current.union(area))
+            }
+        }
+    }
+    bounds
+}
+
+priv fn NavigationTile.workspace_containing_center(
+    tiles: [NavigationTile],
+    frame: Rect,
+) -> Option<WorkspaceId> {
+    let workspaces = NavigationWorkspaceBounds.collect(tiles, .None)
+    for entry in workspaces {
+        if entry.bounds.contains_center(frame) {
+            return .Some(entry.workspace)
+        }
+    }
+    .None
+}
+
+priv fn NavigationTile.cross_workspace_neighbor(
+    tiles: [NavigationTile],
+    origin_tile: Rect,
+    origin_bounds: Rect,
+    exclude_workspace: Option<WorkspaceId>,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    let workspaces = NavigationWorkspaceBounds.collect(tiles, exclude_workspace)
+    let rects = Vec.with_capacity<Rect>(workspaces.len())
+    for entry in workspaces {
+        rects.push(entry.bounds)
+    }
+    let target_index = NavigationTile.pick_best_rect_index(rects, origin_bounds, direction)?
+    let target_workspace = workspaces[target_index].workspace
+    let target_tiles = NavigationTile.tiles_in_workspace(tiles, target_workspace)
+    if NavigationTile.neighbor(target_tiles, origin_tile, direction) is .Some(chosen) {
+        return .Some(chosen)
+    }
+    NavigationTile.nearest_by_center(target_tiles, origin_tile)
+}
+
+/// The tile a directional key moves to from the focused tile.
+///
+/// Within the focused tile's workspace, neighbors whose perpendicular band
+/// overlaps the current tile win, nearest edge first, the way i3 and AeroSpace
+/// pick them: from either tile of a stacked column, left always reaches the
+/// column beside it, however narrow or wide either is. When no tile lies ahead
+/// on the same workspace, navigation picks the nearest display's workspace in
+/// that direction first and then the closest tile on it, so a tall side display
+/// never skips over a shorter middle display (#356).
+pub fn NavigationTile.target(
+    tiles: [NavigationTile],
+    focused: PhysicalWindowId,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    NavigationTile.target_by_recency(tiles, focused, direction) { _ => .None }
+}
+
+/// Like `NavigationTile.target`, but when several tiles on the focused tile's
+/// workspace border it on the side pressed (they share part of its row or
+/// column and none has a nearer edge), the one `recency` ranks lowest wins:
+/// 0 is the most recently focused, `.None` never focused. A further tile never
+/// wins for being more recent, and with no ranked bordering tile the choice is
+/// `NavigationTile.target`'s. Crossing to another workspace is unchanged.
+pub fn NavigationTile.target_by_recency(
+    tiles: [NavigationTile],
+    focused: PhysicalWindowId,
+    direction: Direction,
+    recency: PhysicalWindowId -> Option<u64>,
+) -> Option<NavigationTile> {
+    let current = NavigationTile.find_window(tiles, focused)?
+    let local: Vec<NavigationTile> = []
+    for tile in tiles {
+        if tile.workspace == current.workspace && tile.window != focused {
+            local.push(tile)
+        }
+    }
+    let bordering = NavigationTile.bordering(local, current.frame, direction)
+    let best_recent: Option<NavigationTile> = .None
+    let best_rank: u64 = 0
+    for tile in bordering {
+        if recency(tile.window) is .Some(rank) {
+            if best_recent.is_none() || rank < best_rank {
+                best_recent = .Some(tile)
+                best_rank = rank
+            }
+        }
+    }
+    if best_recent is .Some(chosen) {
+        return .Some(chosen)
+    }
+    if NavigationTile.neighbor(local, current.frame, direction) is .Some(chosen) {
+        return .Some(chosen)
+    }
+    let current_bounds = NavigationTile.workspace_bounds(tiles, current.workspace)?
+    NavigationTile.cross_workspace_neighbor(
+        tiles,
+        current.frame,
+        current_bounds,
+        .Some(current.workspace),
+        direction,
+    )
+}
+
+/// The windows of `tiles` that border `focused`'s on the side pressed, the
+/// way `NavigationTile.target_by_recency` picks its candidates, judged by the
+/// part of the shared edge the windows really cover: each tile, the focused one
+/// too, is trimmed to its window's `accepted` frame across the direction only,
+/// so a window macOS kept shorter (or narrower) than its tile (a size cap) does
+/// not border across the gap it leaves (#648), while one capped along the
+/// direction keeps its tile's place. A tile keeps its planned frame when its
+/// accepted one is unknown or lies outside it.
+pub fn NavigationTile.bordering_accepted(
+    tiles: [NavigationTile],
+    focused: PhysicalWindowId,
+    direction: Direction,
+    accepted: PhysicalWindowId -> Option<Rect>,
+) -> Vec<PhysicalWindowId> {
+    let .Some(found) = NavigationTile.find_window(tiles, focused) else {
+        return []
+    }
+    let current = found.clipped_across(accepted(found.window), direction)
+    let local: Vec<NavigationTile> = []
+    for tile in tiles {
+        if tile.workspace == current.workspace && tile.window != focused {
+            local.push(tile.clipped_across(accepted(tile.window), direction))
+        }
+    }
+    let candidates = NavigationTile.bordering(local, current.frame, direction)
+    let out = Vec.with_capacity<PhysicalWindowId>(candidates.len())
+    for tile in candidates {
+        out.push(tile.window)
+    }
+    out
+}
+
+/// The tile a directional key moves to when focus is on a window that isn't a
+/// tile (a floating window, dialog or popup) at `origin`: its neighbor in that
+/// direction, else the nearest tile whose center lies that way, else the
+/// nearest tile, so the key always brings focus back onto the tiles.
+pub fn NavigationTile.rescue(
+    tiles: [NavigationTile],
+    origin: Rect,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    NavigationTile.rescue_from_display(tiles, origin, .None, direction)
+}
+
+/// Like `NavigationTile.rescue`, when the caller knows the visible frame of the
+/// display `origin` lives on (such as an empty workspace or a floating window
+/// near the edge of a tall side display, #355/#356).
+pub fn NavigationTile.rescue_from_display(
+    tiles: [NavigationTile],
+    origin: Rect,
+    origin_display: Option<Rect>,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    let home_workspace = NavigationTile.workspace_containing_center(tiles, origin)
+    if home_workspace is .Some(workspace) {
+        let local = NavigationTile.tiles_in_workspace(tiles, workspace)
+        if NavigationTile.neighbor(local, origin, direction) is .Some(chosen) {
+            return .Some(chosen)
+        }
+    }
+    let origin_bounds = match origin_display {
+        .Some(display) => display
+        .None => match home_workspace {
+            .Some(workspace) => NavigationTile.workspace_bounds(tiles, workspace) ?? origin
+            .None => origin
+        }
+    }
+    if NavigationTile.cross_workspace_neighbor(
+        tiles,
+        origin,
+        origin_bounds,
+        home_workspace,
+        direction,
+    ) is .Some(chosen) {
+        return .Some(chosen)
+    }
+    let best_ahead: Option<NavigationTile> = .None
+    let best_key: (i64, i64, i64) = (0, 0, 0)
+    for tile in tiles {
+        let reach = NavigationReach.new(origin, tile.frame, direction)
+        if reach.travel > 0 {
+            let key = (reach.band_gap(), reach.travel, reach.offset)
+            if best_ahead.is_none() || NavigationTile.triple_less(key, best_key) {
+                best_ahead = .Some(tile)
+                best_key = key
+            }
+        }
+    }
+    if best_ahead is .Some(chosen) {
+        return .Some(chosen)
+    }
+    NavigationTile.nearest_by_center(tiles, origin)
+}
+
+/// Like `NavigationTile.rescue_from_display`, but strictly in `direction`
+/// without wrapping or rescuing backward when nothing lies ahead (used so
+/// empty-display candidates can be reached directionally without hijacking
+/// rescue fallbacks).
+pub fn NavigationTile.directional_from_display(
+    tiles: [NavigationTile],
+    origin: Rect,
+    origin_display: Option<Rect>,
+    exclude_workspace: Option<WorkspaceId>,
+    direction: Direction,
+) -> Option<NavigationTile> {
+    let home_workspace: Option<WorkspaceId> = match exclude_workspace {
+        .Some(workspace) => .Some(workspace)
+        .None => NavigationTile.workspace_containing_center(tiles, origin)
+    }
+    if exclude_workspace.is_none() {
+        if home_workspace is .Some(workspace) {
+            let local = NavigationTile.tiles_in_workspace(tiles, workspace)
+            if NavigationTile.neighbor(local, origin, direction) is .Some(chosen) {
+                return .Some(chosen)
+            }
+        }
+    }
+    let origin_bounds = match origin_display {
+        .Some(display) => display
+        .None => match home_workspace {
+            .Some(workspace) => NavigationTile.workspace_bounds(tiles, workspace) ?? origin
+            .None => origin
+        }
+    }
+    NavigationTile.cross_workspace_neighbor(tiles, origin, origin_bounds, home_workspace, direction)
+}

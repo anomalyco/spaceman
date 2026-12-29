@@ -1,0 +1,557 @@
+/// Every parked window's recovery record and parking phase, plus the parking policy of windows
+/// that keep un-parking themselves. Time is passed in; nothing here reads a clock.
+namespace spaceman.runtime
+
+/// How long a park or restore write may still be applying inside the app (seconds).
+priv const PARK_SETTLE_GRACE_SECS: u64 = 2
+/// Two confirmed self-un-parks within this window exempt the window from parking (seconds).
+priv const PARKING_EXEMPT_WINDOW_SECS: u64 = 300
+/// How long after an app was observed hidden/set-aside its unhiding siblings re-park cleanly
+/// without counting toward a parking exemption (#787, seconds).
+priv const SET_ASIDE_UNHIDE_GRACE_SECS: u64 = 5
+
+priv fn park_settle_grace() -> std.time.Duration {
+    spaceman.duration_from_secs(PARK_SETTLE_GRACE_SECS)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParkPhase {
+    /// Recorded and off-screen (or not yet moved). `reparks` counts consecutive undone re-parks.
+    Resting { reparks: u8 }
+    /// A park write applied at `issued_at` may still be landing. `from` is where the window was
+    /// on screen when a first park was issued (in memory only).
+    Settling {
+        issued_at: std.time.Instant
+        reparks: u8
+        from: Option<spaceman.Rect>
+    }
+    /// A restore write applied at `last_write_at` awaits window-server confirmation.
+    Restoring {
+        last_write_at: std.time.Instant
+        destination: Option<spaceman.Rect>
+    }
+}
+
+@derive(Eq, Show)
+priv struct ParkRecord {
+    /// Where the window returns to. The only part persisted to `parked-windows.json`.
+    priv original: spaceman.Rect
+    /// The display `original` was recorded on (in memory only).
+    priv original_display: Option<str>
+    /// The display arrangement the window was last parked against.
+    priv topology: u64
+    priv phase: ParkPhase
+}
+
+priv fn ParkRecord.new(
+    original: spaceman.Rect,
+    move original_display: Option<str>,
+    topology: u64,
+) -> ParkRecord {
+    ParkRecord {
+        original
+        original_display: move original_display
+        topology
+        phase: .Resting { reparks: 0u8 }
+    }
+}
+
+priv fn ParkRecord.reparks(record: ParkRecord) -> u8 {
+    match record.phase {
+        .Resting { reparks } | .Settling { reparks, .. } => reparks
+        .Restoring => 0u8
+    }
+}
+
+priv fn ParkRecord.last_write(record: ParkRecord) -> Option<std.time.Instant> {
+    match record.phase {
+        .Resting => .None
+        .Settling { issued_at, .. } => .Some(issued_at)
+        .Restoring { last_write_at, .. } => .Some(last_write_at)
+    }
+}
+
+/// The record as recovery data alone, with no write in flight.
+priv fn park_record_resting(move record: ParkRecord) -> ParkRecord {
+    ParkRecord {
+        original: record.original
+        original_display: move record.original_display
+        topology: record.topology
+        phase: .Resting { reparks: 0u8 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParkOnScreenPolicy {
+    /// The window un-parked itself at this time.
+    Healed { at: std.time.Instant }
+    /// It keeps un-parking itself; it stays visible across switches for the session.
+    Exempt
+}
+
+@derive(Eq, Show)
+priv struct ParkTable {
+    priv records: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>
+    priv policies: std.BTreeMap<spaceman.PhysicalWindowId, ParkOnScreenPolicy>
+    /// Apps recently observed hidden/set-aside so unhiding siblings re-park cleanly (#787).
+    priv recently_set_aside: std.BTreeMap<spaceman.AppInstanceId, std.time.Instant>
+    /// Bumped on every display change; a record parked against an older one awaits re-park.
+    priv topology: u64
+}
+
+priv fn park_table_default() -> ParkTable {
+    ParkTable {
+        records: std.BTreeMap.new()
+        policies: std.BTreeMap.new()
+        recently_set_aside: std.BTreeMap.new()
+        topology: 0
+    }
+}
+
+priv fn park_table_from_frames(
+    move frames: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+) -> ParkTable {
+    let table = park_table_default()
+    let remaining = move frames
+    while remaining.pop_first() is .Some((window, original)) {
+        table.records.insert(window, ParkRecord.new(original, .None, 0))
+    }
+    table
+}
+
+priv fn park_table_is_empty(table: ParkTable) -> bool {
+    table.records.is_empty()
+}
+
+priv fn park_table_len(table: ParkTable) -> u64 {
+    table.records.len()
+}
+
+priv fn park_table_contains(table: ParkTable, window: spaceman.PhysicalWindowId) -> bool {
+    table.records.contains(window)
+}
+
+/// The window's recovery frame.
+priv fn park_table_get(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> {
+    match table.records.get_view(window) {
+        .Some(record) => .Some(record.original)
+        .None => .None
+    }
+}
+
+priv fn park_table_record(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<view ParkRecord> from { table } {
+    table.records.get_view(window)
+}
+
+priv fn park_table_is_restoring(table: ParkTable, window: spaceman.PhysicalWindowId) -> bool {
+    match table.records.get_view(window) {
+        .Some(record) => record.phase is .Restoring
+        .None => false
+    }
+}
+
+priv fn park_table_keys(table: ParkTable) -> Vec<spaceman.PhysicalWindowId> {
+    table.records.keys_cloned()
+}
+
+priv fn park_table_entries(table: ParkTable) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+    let out: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    table.records.for_each { window, record =>
+        out.push((window, record.original))
+    }
+    out
+}
+
+/// The recovery frames, as `parked-windows.json` stores them.
+priv fn park_table_recovery_frames(
+    table: ParkTable,
+) -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> {
+    let out = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    table.records.for_each { window, record =>
+        out.insert(window, record.original)
+    }
+    out
+}
+
+/// Records `original` as the window's recovery frame, keeping the phase and topology of an
+/// existing record. Returns the record it replaced.
+priv fn park_table_insert(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    original: spaceman.Rect,
+    move original_display: Option<str>,
+) -> Option<ParkRecord> {
+    let record = match table.records.get_view(window) {
+        .Some(previous) => ParkRecord {
+            original
+            original_display: move original_display
+            topology: previous.topology
+            phase: previous.phase
+        }
+        .None => ParkRecord.new(original, move original_display, table.topology)
+    }
+    table.records.replace(window, move record)
+}
+
+/// Puts back a record exactly as it was, after a failed persist.
+priv fn park_table_put(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    move record: ParkRecord,
+) {
+    table.records.insert(window, move record)
+}
+
+priv fn park_table_remove(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<ParkRecord> {
+    table.records.remove(window)
+}
+
+priv fn ParkTable.settle(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    issued_at: std.time.Instant,
+    more_reparks: u8,
+    from: Option<spaceman.Rect>,
+) {
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    let reparks = std.u8.saturating_add(ParkRecord.reparks(record), more_reparks)
+    record.phase = .Settling { issued_at, reparks, from }
+    table.records.insert(window, move record)
+}
+
+/// A park write landed: the window settles against the current displays.
+priv fn park_table_park_applied(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) {
+    park_table_park_issued(mut table, window, now)
+    park_table_display_settled(mut table, window)
+}
+
+/// A park write landed for a window that was on screen at `from`.
+priv fn park_table_park_applied_from(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+    from: spaceman.Rect,
+) {
+    ParkTable.settle(mut table, window, now, 0u8, .Some(from))
+    park_table_display_settled(mut table, window)
+}
+
+/// A park was issued but may not have landed (mid Space slide); the window settles, still due
+/// any re-park for the current displays.
+priv fn park_table_park_issued(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) {
+    ParkTable.settle(mut table, window, now, 0u8, .None)
+}
+
+/// A re-park of a window the app moved back on screen landed.
+priv fn park_table_repark_applied(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) {
+    ParkTable.settle(mut table, window, now, 1u8, .None)
+    park_table_display_settled(mut table, window)
+}
+
+priv fn ParkTable.restoring(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    last_write_at: std.time.Instant,
+    destination: Option<spaceman.Rect>,
+) {
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    record.phase = .Restoring { last_write_at, destination }
+    table.records.insert(window, move record)
+}
+
+/// A restore write landed; a pending summon keeps its destination.
+priv fn park_table_restore_written(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) {
+    let destination = park_table_summon_destination(table, window)
+    ParkTable.restoring(mut table, window, now, destination)
+}
+
+/// A scratchpad summon wrote `destination`; it stays pending until confirmed there.
+priv fn park_table_summon_written(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    destination: spaceman.Rect,
+    now: std.time.Instant,
+) {
+    ParkTable.restoring(mut table, window, now, .Some(destination))
+}
+
+/// Moves a pending summon's destination (its workspace moved to another display).
+priv fn park_table_move_summon(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    destination: spaceman.Rect,
+) {
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    if record.phase is .Restoring { last_write_at, destination: .Some(_) } {
+        record.phase = .Restoring { last_write_at, destination: .Some(destination) }
+    }
+    table.records.insert(window, move record)
+}
+
+/// The window left the scratchpad: a summon still landing is an ordinary restore now.
+priv fn park_table_cancel_summon(mut table: ParkTable, window: spaceman.PhysicalWindowId) {
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    if record.phase is .Restoring { last_write_at, .. } {
+        record.phase = .Restoring { last_write_at, destination: .None }
+    }
+    table.records.insert(window, move record)
+}
+
+/// The centered frame a scratchpad summon is still waiting to reach.
+priv fn park_table_summon_destination(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<spaceman.Rect> {
+    let .Some(record) = table.records.get_view(window) else {
+        return .None
+    }
+    match record.phase {
+        .Restoring { destination, .. } => destination
+        _ => .None
+    }
+}
+
+/// When the latest park or restore write for the window landed.
+priv fn park_table_last_write(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<std.time.Instant> {
+    match table.records.get_view(window) {
+        .Some(record) => ParkRecord.last_write(record)
+        .None => .None
+    }
+}
+
+/// When the latest restore or summon write for the window was attempted.
+/// Park writes (`.Settling`) are excluded so a newly visible workspace is not
+/// held off screen by the restore retry throttle right after being parked.
+priv fn park_table_last_restore_write(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+) -> Option<std.time.Instant> {
+    let .Some(record) = table.records.get_view(window) else {
+        return .None
+    }
+    match record.phase {
+        .Restoring { last_write_at, .. } => .Some(last_write_at)
+        .Resting | .Settling => .None
+    }
+}
+
+/// Whether the latest write may still be landing inside the app.
+priv fn park_table_is_settling(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) -> bool {
+    match park_table_last_write(table, window) {
+        .Some(at) => spaceman.duration_lt(spaceman.elapsed_since(at, now), park_settle_grace())
+        .None => false
+    }
+}
+
+/// Where the window was on screen when its first park was issued, while that park is still
+/// settling.
+priv fn park_table_settling_from(
+    table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) -> Option<spaceman.Rect> {
+    if !park_table_is_settling(table, window, now) {
+        return .None
+    }
+    let .Some(record) = table.records.get_view(window) else {
+        return .None
+    }
+    match record.phase {
+        .Settling { reparks, from: .Some(from), .. } if reparks == 0u8 => .Some(from)
+        _ => .None
+    }
+}
+
+/// The window is off-screen; once it has stayed there past the settle grace, the app has stopped
+/// undoing its parks.
+priv fn park_table_stayed_parked(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) {
+    if park_table_is_settling(table, window, now) {
+        return
+    }
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    match record.phase {
+        .Settling | .Resting => {
+            record.phase = .Resting { reparks: 0u8 }
+        }
+        .Restoring => ()
+    }
+    table.records.insert(window, move record)
+}
+
+/// Re-parks the app undid in a row.
+priv fn park_table_reparks(table: ParkTable, window: spaceman.PhysicalWindowId) -> u8 {
+    match table.records.get_view(window) {
+        .Some(record) => ParkRecord.reparks(record)
+        .None => 0u8
+    }
+}
+
+/// The displays changed: every parked window is due a re-park against them, and earlier undone
+/// re-parks no longer count. Returns whether one was already due.
+priv fn park_table_displays_changed(mut table: ParkTable) -> bool {
+    let already_due = !park_table_awaiting_display(table).is_empty()
+    table.topology = table.topology + 1
+    let keys = table.records.keys_cloned()
+    for window in keys {
+        match table.records.remove(window) {
+            .Some(record) => {
+                match record.phase {
+                    .Resting => record.phase = .Resting { reparks: 0u8 }
+                    .Settling { issued_at, from, .. } => {
+                        record.phase = .Settling { issued_at, reparks: 0u8, from }
+                    }
+                    .Restoring => {}
+                }
+                table.records.insert(window, move record)
+            }
+            .None => {}
+        }
+    }
+    already_due
+}
+
+/// Windows parked against displays that have since changed.
+priv fn park_table_awaiting_display(table: ParkTable) -> Vec<spaceman.PhysicalWindowId> {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    let current = table.topology
+    table.records.for_each { window, record =>
+        if record.topology != current {
+            out.push(window)
+        }
+    }
+    out
+}
+
+priv fn park_table_awaits_display(table: ParkTable, window: spaceman.PhysicalWindowId) -> bool {
+    match table.records.get_view(window) {
+        .Some(record) => record.topology != table.topology
+        .None => false
+    }
+}
+
+/// The window needs no re-park for the current displays.
+priv fn park_table_display_settled(mut table: ParkTable, window: spaceman.PhysicalWindowId) {
+    let topology = table.topology
+    let .Some(record) = table.records.remove(window) else {
+        return
+    }
+    record.topology = topology
+    table.records.insert(window, move record)
+}
+
+/// The window un-parked itself and was re-homed. Returns true when it did so twice within
+/// `PARKING_EXEMPT_WINDOW_SECS`, exempting it from parking for the session.
+priv fn park_table_note_heal(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    now: std.time.Instant,
+) -> bool {
+    let limit = spaceman.duration_from_secs(PARKING_EXEMPT_WINDOW_SECS)
+    let expired: Vec<spaceman.PhysicalWindowId> = []
+    table.policies.for_each { key, policy =>
+        if policy is .Healed(at) && !spaceman.duration_lt(spaceman.elapsed_since(at, now), limit) {
+            expired.push(key)
+        }
+    }
+    for key in expired {
+        let _ = table.policies.remove(key)
+    }
+    let repeated = table.policies.contains(window)
+    let policy: ParkOnScreenPolicy = if repeated { .Exempt } else { .Healed(now) }
+    table.policies.insert(window, policy)
+    repeated
+}
+
+priv fn park_table_is_exempt(table: ParkTable, window: spaceman.PhysicalWindowId) -> bool {
+    table.policies.get_cloned(window) == .Some(.Exempt)
+}
+
+priv fn park_table_exempt_windows(table: ParkTable) -> Vec<spaceman.PhysicalWindowId> {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    table.policies.for_each { window, policy =>
+        if policy is .Exempt {
+            out.push(window)
+        }
+    }
+    out
+}
+
+/// The window left management; a later heal starts its history afresh. An exemption lasts the
+/// session.
+priv fn park_table_forget_heals(mut table: ParkTable, window: spaceman.PhysicalWindowId) {
+    if table.policies.get_cloned(window) is .Some(.Healed(_)) {
+        let _ = table.policies.remove(window)
+    }
+}
+
+priv fn park_table_note_set_aside_app(
+    mut table: ParkTable,
+    app: spaceman.AppInstanceId,
+    now: std.time.Instant,
+) {
+    table.recently_set_aside.insert(app, now)
+}
+
+priv fn park_table_app_recently_set_aside(
+    mut table: ParkTable,
+    app: spaceman.AppInstanceId,
+    now: std.time.Instant,
+) -> bool {
+    let limit = spaceman.duration_from_secs(SET_ASIDE_UNHIDE_GRACE_SECS)
+    let expired: Vec<spaceman.AppInstanceId> = []
+    table.recently_set_aside.for_each { key, at =>
+        if !spaceman.duration_lt(spaceman.elapsed_since(at, now), limit) {
+            expired.push(key)
+        }
+    }
+    for key in expired {
+        let _ = table.recently_set_aside.remove(key)
+    }
+    table.recently_set_aside.contains(app)
+}

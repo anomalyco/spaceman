@@ -1,0 +1,517 @@
+/// Per-tick automatic-tiling loop: hotkey health, frontmost-app and Space-transition tracking,
+/// pointer drag/resize gestures, hover, Space-slide-held input dispatch, sleep-aware background
+/// retile scheduling, and `NSTimer` tolerance selection. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Small leeway during active tiling outside live gestures or overlays (20% of `TICK_INTERVAL_MS`).
+pub const ACTIVE_TIMER_TOLERANCE_MS: u64 = 5
+/// Maximum leeway CoreFoundation applies to a repeating `NSTimer` (`interval / 2`, 12.5 ms for a
+/// 25 ms tick), in nanoseconds.
+priv const APP_LOOP_IDLE_TIMER_TOLERANCE_NS: u64 = 12_500_000
+
+@derive(Copy, Eq, Show)
+priv struct TimerToleranceInput {
+    priv automatic: bool = false
+    priv restore_or_exit: bool = false
+    priv automatic_interactive: bool = false
+    priv recent_activity: bool = false
+    priv focus_follows_mouse: bool = false
+}
+
+priv fn app_loop_select_timer_tolerance(input: TimerToleranceInput) -> std.time.Duration {
+    if input.restore_or_exit || (input.automatic && input.automatic_interactive) {
+        spaceman.duration_from_ms(0)
+    } else if input.automatic && (input.recent_activity || input.focus_follows_mouse) {
+        spaceman.duration_from_ms(ACTIVE_TIMER_TOLERANCE_MS)
+    } else {
+        std.time.nanos(APP_LOOP_IDLE_TIMER_TOLERANCE_NS)
+    }
+}
+
+priv fn agent_timer_tolerance_input(agent: AppLoop) -> TimerToleranceInput {
+    let now = agent.last_tick_now
+    let restore_or_exit = worker_dispatch_is_busy(agent.worker)
+        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || agent.exit_intent.is_some()
+        || agent.pending_restart.is_some()
+        || agent.pending_quit.is_some()
+        || agent.next_restore_retry.is_some()
+    let automatic_interactive = if agent.automatic {
+        let overlay = agent.input.overlay_hold()
+        let opening_active = match agent.opening_until {
+            .Some(until) => spaceman.instant_lt(now, until)
+            .None => false
+        }
+        let retry_active = match agent.cancelled_retry_until {
+            .Some(until) => spaceman.instant_lt(now, until)
+            .None => false
+        }
+        !input_queue_is_empty(agent.pending_inputs)
+            || agent.retile_before_input
+            || agent.mouse_was_down
+            || gesture_tracker_is_active(agent.gesture_tracker)
+            || agent.worker_gesture_in_flight
+            || overlay.is_armed()
+            || overlay.is_shown()
+            || agent.activation_refresh_at.is_some()
+            || agent.observation_recheck.is_some()
+            || opening_active
+            || retry_active
+    } else {
+        false
+    }
+    let recent_activity = spaceman.duration_lt(
+        spaceman.elapsed_since(agent.last_activity, now),
+        spaceman.duration_from_secs(RECENT_ACTIVITY_SECS),
+    )
+    TimerToleranceInput {
+        automatic: agent.automatic
+        restore_or_exit
+        automatic_interactive
+        recent_activity
+        focus_follows_mouse: agent.focus_follows_mouse
+    }
+}
+
+priv fn agent_timer_tolerance(agent: AppLoop) -> std.time.Duration {
+    app_loop_select_timer_tolerance(agent_timer_tolerance_input(agent))
+}
+
+priv fn agent_can_pace_for_sleep(agent: AppLoop) -> bool {
+    let input = agent_timer_tolerance_input(agent)
+    !input.restore_or_exit
+        && !(input.automatic && (input.automatic_interactive || input.recent_activity))
+}
+
+priv fn app_loop_take_or_fetch_outputs(
+    mut tick_outputs: Option<DisplayOutputs>,
+) -> Option<DisplayOutputs> needs { LoopHost } {
+    match tick_outputs.take() {
+        .Some(outputs) => .Some(move outputs)
+        .None => app_loop_outputs_for_send()
+    }
+}
+
+priv fn app_loop_mission_control_hold_until(
+    space_hold_until: Option<std.time.Instant>,
+) -> Option<std.time.Instant> needs { LoopHost } {
+    let mc_until: Option<std.time.Instant> = match LoopHost.last_mission_control() {
+        .Some(at) => .Some(spaceman.instant_add(
+            at,
+            spaceman.duration_from_ms(MISSION_CONTROL_SETTLE_MS),
+        ))
+        .None => .None
+    }
+    spaceman.instant_optional_max(mc_until, space_hold_until)
+}
+
+priv fn agent_record_session_locked(mut agent: AppLoop, at: std.time.Instant) {
+    agent.session_lock_noted = true
+    agent.input.clear_pending_delivery()
+    agent.pending_session_lock_at =
+        spaceman.instant_optional_min(agent.pending_session_lock_at, .Some(at))
+}
+
+priv fn agent_clear_session_locked(mut agent: AppLoop) {
+    if agent.session_lock_noted {
+        agent.input.clear_pending_delivery()
+    }
+    agent.session_lock_noted = false
+}
+
+priv fn agent_dispatch_pending_session_lock(mut agent: AppLoop) needs { LoopHost } {
+    if LoopHost.take_session_locked() {
+        agent_record_session_locked(mut agent, LoopHost.now())
+    }
+    let .Some(at) = agent.pending_session_lock_at else {
+        return
+    }
+    if worker_dispatch_is_busy(agent.worker)
+        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || agent.exit_intent.is_some()
+    {
+        return
+    }
+    if worker_dispatch_send(mut agent.worker, .NoteSessionLocked { at }) {
+        agent.pending_session_lock_at = .None
+    }
+}
+
+priv fn agent_tick_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    if LoopHost.take_session_locked() {
+        agent_record_session_locked(mut agent, LoopHost.now())
+    }
+    agent_tick_hotkey_health(mut agent)
+    if !agent.automatic {
+        // Hotkey failure may have paused inside this iteration.
+        return
+    }
+    agent_tick_swipe_health(mut agent, LoopHost.now())
+    agent_dispatch_pending_session_lock(mut agent)
+    // `NSWorkspace` flags activations; avoid querying LaunchServices on every 25 ms tick.
+    let frontmost_due = LoopHost.take_frontmost_changed()
+        || spaceman.duration_ge(
+            spaceman.elapsed_since(agent.last_frontmost_check, LoopHost.now()),
+            spaceman.duration_from_secs(FRONTMOST_FALLBACK_INTERVAL_SECS),
+        )
+    let frontmost_changed = if frontmost_due {
+        agent.last_frontmost_check = LoopHost.now()
+        let current = LoopHost.frontmost_application()
+        let previous = std.mem.replace(mut agent.frontmost_application, current)
+        previous != agent.frontmost_application
+    } else {
+        false
+    }
+    if frontmost_changed {
+        let now = LoopHost.now()
+        agent.last_activity = now
+        agent.opening_until = .Some(spaceman.instant_add(
+            now,
+            spaceman.duration_from_ms(WINDOW_OPENING_SETTLE_MS),
+        ))
+        agent.activation_refresh_at = .Some(spaceman.instant_add(
+            now,
+            spaceman.duration_from_ms(APPLICATION_ACTIVATION_SETTLE_MS),
+        ))
+        // Background cycles and previews yield to activation changes. Explicit user commands
+        // change the frontmost app themselves; cancelling them here would abort our own work.
+        if worker_dispatch_is_interruptible_busy(agent.worker) {
+            LoopHost.set_cancelled(.On)
+        }
+    }
+    if LoopHost.take_active_space_changed() {
+        let now = LoopHost.now()
+        agent.last_activity = now
+        agent_set_drag_outline(mut agent, .None)
+        agent_clear_ghost_displays(mut agent)
+        agent_clear_focus_cues(mut agent)
+        if worker_dispatch_is_interruptible_busy(agent.worker) {
+            LoopHost.set_cancelled(.On)
+        }
+        let settled = spaceman.instant_add(
+            now,
+            spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS),
+        )
+        agent.observation_recheck =
+            spaceman.instant_optional_min(agent.observation_recheck, .Some(settled))
+    }
+    let activation_ready = match agent.activation_refresh_at {
+        .Some(refresh_at) => spaceman.instant_ge(LoopHost.now(), refresh_at)
+        .None => true
+    }
+    if activation_ready && agent.activation_refresh_at.take().is_some() {
+        LoopHost.invalidate_events()
+    }
+    let mouse_down = LoopHost.mouse_down()
+    if mouse_down {
+        agent.last_activity = LoopHost.now()
+    }
+    let tick_outputs: Option<DisplayOutputs> = .None
+    let pointer: Option<(i32, i32)> = if mouse_down || agent.mouse_was_down {
+        LoopHost.mouse_position()
+    } else {
+        .None
+    }
+    // Probe Mission Control on press/release edges and every `MISSION_CONTROL_RECHECK_MS` while
+    // held rather than 40 times a second.
+    let expose_active = if mouse_down || agent.mouse_was_down {
+        let edge = mouse_down != agent.mouse_was_down
+        let now = LoopHost.now()
+        let probe_due = edge || match agent.last_mc_probe {
+            .Some(at) => spaceman.duration_ge(
+                spaceman.elapsed_since(at, now),
+                spaceman.duration_from_ms(MISSION_CONTROL_RECHECK_MS),
+            )
+            .None => true
+        }
+        if probe_due {
+            agent.last_mc_probe = .Some(now)
+            if tick_outputs.is_none() {
+                tick_outputs = app_loop_outputs_if_available()
+            }
+            agent.last_expose_active = match tick_outputs {
+                .Some(outputs) => LoopHost.mission_control_active(outputs)
+                .None => false
+            }
+        }
+        agent.last_expose_active
+    } else {
+        agent.last_expose_active = false
+        false
+    }
+    if expose_active {
+        gesture_tracker_clear(mut agent.gesture_tracker)
+        agent.worker_gesture_in_flight = false
+        agent_set_drag_outline(mut agent, .None)
+        agent_clear_ghost_displays(mut agent)
+        agent_clear_focus_cues(mut agent)
+        if worker_dispatch_is_interruptible_busy(agent.worker) {
+            LoopHost.set_cancelled(.On)
+        }
+        let recheck = spaceman.instant_add(
+            LoopHost.now(),
+            spaceman.duration_from_ms(MISSION_CONTROL_RECHECK_MS),
+        )
+        agent.observation_recheck =
+            spaceman.instant_optional_min(agent.observation_recheck, .Some(recheck))
+    } else if !agent.mouse_was_down && mouse_down {
+        let candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = match pointer {
+            .Some(point) => LoopHost.windows_at_point(point)
+            .None => []
+        }
+        gesture_tracker_begin_pressed(
+            mut agent.gesture_tracker,
+            move candidates,
+            pointer,
+            .Some(LoopHost.now()),
+        )
+    } else if mouse_down && gesture_tracker_is_active(agent.gesture_tracker) {
+        if pointer is .Some(point) {
+            gesture_tracker_observe_point_at(mut agent.gesture_tracker, point, LoopHost.now())
+        }
+    }
+    if !expose_active && agent.mouse_was_down && !mouse_down {
+        let frames: Option<std.BTreeMap<u32, spaceman.Rect>> =
+            if gesture_tracker_is_active(agent.gesture_tracker) {
+                LoopHost.window_server_frames()
+            } else {
+                .None
+            }
+        let finished = gesture_tracker_finish(
+            mut agent.gesture_tracker,
+            { window =>
+                match frames {
+                    .Some(map) => map.get_cloned(window.window_id)
+                    .None => .None
+                }
+            },
+            pointer,
+        )
+        if finished is .Some(gesture) {
+            agent_queue_worker_input(mut agent, .Gesture { gesture })
+        }
+        LoopHost.invalidate_events()
+        agent_sync_focus_cues(mut agent)
+    } else if !expose_active
+        && mouse_down
+        && !worker_dispatch_is_busy(agent.worker)
+        && input_queue_is_empty(agent.pending_inputs)
+        && gesture_tracker_is_active(agent.gesture_tracker)
+        && gesture_tracker_should_sample_frames(agent.gesture_tracker, pointer, LoopHost.now())
+    {
+        if LoopHost.onscreen_window_frames() is .Some(frames) {
+            gesture_tracker_note_frames_sampled(mut agent.gesture_tracker, pointer)
+            let preview = gesture_tracker_preview(
+                mut agent.gesture_tracker,
+                { window => frames.get_cloned(window.window_id) },
+                pointer,
+            )
+            if preview is .Some(gesture) {
+                if app_loop_take_or_fetch_outputs(mut tick_outputs) is .Some(outputs) {
+                    let sent = worker_dispatch_send(
+                        mut agent.worker,
+                        .Gesture { gesture, phase: .Preview, outputs: move outputs },
+                    )
+                    if sent {
+                        agent.worker_gesture_in_flight = true
+                    }
+                }
+                agent_sync_focus_cues(mut agent)
+            }
+        }
+    }
+    let hover_mouse: spaceman.MouseButton =
+        if mouse_down || agent.mouse_was_down { .Down } else { .Up }
+    agent_tick_hover(mut agent, hover_mouse, mut tick_outputs)
+    agent.mouse_was_down = mouse_down
+    agent_dispatch_pending_input_with(mut agent, mut tick_outputs)
+    if !mouse_down || !gesture_tracker_has_drop_preview(agent.gesture_tracker) {
+        agent_set_drag_outline(mut agent, .None)
+    }
+    if !mouse_down
+        && !worker_dispatch_is_busy(agent.worker)
+        && agent.pending_session_lock_at.is_none()
+        && input_queue_is_empty(agent.pending_inputs)
+    {
+        let now = LoopHost.now()
+        let window_created = LoopHost.take_window_created()
+        if window_created {
+            agent.opening_until = .Some(spaceman.instant_add(
+                now,
+                spaceman.duration_from_ms(WINDOW_OPENING_SETTLE_MS),
+            ))
+        }
+        let event_dirty = (window_created || activation_ready) && LoopHost.take_events_dirty()
+        if window_created || event_dirty {
+            agent.last_activity = now
+        }
+        let recheck_due = match agent.observation_recheck {
+            .Some(at) => spaceman.instant_ge(now, at)
+            .None => false
+        }
+        let interval = fallback_refresh_interval(spaceman.elapsed_since(agent.last_activity, now))
+        let gate = RefreshGate {
+            window_created
+            event_dirty
+            fallback_due: recheck_due
+            activation_ready
+        }
+        let due = agent_refresh_due_awake(mut agent, now, interval, gate)
+        if due {
+            if app_loop_take_or_fetch_outputs(mut tick_outputs) is .Some(outputs) {
+                if worker_dispatch_send(
+                    mut agent.worker,
+                    .Action { action: .Retile, outputs: move outputs },
+                ) {
+                    agent.retile_in_flight = .Regular
+                    let refreshed = LoopHost.now()
+                    agent.last_refresh = refreshed
+                    if agent.observation_recheck is .Some(at)
+                        && spaceman.instant_ge(refreshed, at)
+                    {
+                        agent.observation_recheck = .None
+                    }
+                }
+            }
+        } else {
+            agent_dispatch_pending_session_lock(mut agent)
+        }
+    }
+}
+
+/// Decides whether the automatic loop should dispatch a background retile on this tick, skipping
+/// periodic fallback Accessibility snapshots while every display is asleep or the screen is
+/// locked. When asleep, `last_refresh` advances to `now` so sleep is probed at most once per
+/// fallback interval.
+priv fn agent_refresh_due_awake(
+    mut agent: AppLoop,
+    now: std.time.Instant,
+    fallback_interval: std.time.Duration,
+    gate: RefreshGate,
+) -> bool needs { LoopHost } {
+    if refresh_due(gate) {
+        return true
+    }
+    let fallback_elapsed = spaceman.duration_ge(
+        spaceman.elapsed_since(agent.last_refresh, now),
+        fallback_interval,
+    )
+    if !(gate.activation_ready && fallback_elapsed) {
+        return false
+    }
+    if LoopHost.displays_asleep() || LoopHost.screen_locked() {
+        if !agent.session_lock_noted {
+            agent_record_session_locked(mut agent, now)
+        }
+        agent.last_refresh = now
+        agent_clear_ghost_displays(mut agent)
+        return false
+    }
+    agent_clear_session_locked(mut agent)
+    true
+}
+
+/// Dispatches the front pending user input to the worker if it is idle and not held by a Space
+/// slide. Called by both the 25 ms timer tick and the fast-path hotkey wake.
+priv fn agent_dispatch_pending_input(mut agent: AppLoop) needs { LoopHost } {
+    let outputs: Option<DisplayOutputs> = .None
+    agent_dispatch_pending_input_with(mut agent, mut outputs)
+}
+
+priv fn agent_dispatch_pending_input_with(
+    mut agent: AppLoop,
+    mut tick_outputs: Option<DisplayOutputs>,
+) needs { LoopHost } {
+    agent_dispatch_pending_session_lock(mut agent)
+    if worker_dispatch_is_busy(agent.worker)
+        || agent.pending_session_lock_at.is_some()
+        || (input_queue_is_empty(agent.pending_inputs) && !agent.retile_before_input)
+    {
+        return
+    }
+    let now = LoopHost.now()
+    let hold_until = app_loop_mission_control_hold_until(agent.space_hold_until)
+    let space_changed = LoopHost.last_active_space_change()
+    let space_gesture = LoopHost.last_space_gesture()
+    let front: Option<QueuedInput> = match input_queue_front(agent.pending_inputs) {
+        .Some(item) => .Some(item.to_owned())
+        .None => .None
+    }
+    let held: Option<std.time.Instant> = match front {
+        .Some(item) => held_by_space_change(item, space_changed, space_gesture, hold_until, now)
+        .None => .None
+    }
+    let front_is_focused = match front {
+        .Some(item) => is_focused_command(item)
+        .None => false
+    }
+    let hold_expired = match hold_until {
+        .Some(until) => spaceman.instant_ge(now, until)
+        .None => true
+    }
+    // Focused-window commands have no Mission Control check on the worker; probe live right before
+    // dispatching one whenever no existing hold already blocks it (#869).
+    if held.is_none() && front_is_focused && hold_expired {
+        if tick_outputs.is_none() {
+            tick_outputs = app_loop_outputs_if_available()
+        }
+        let mc_active = match tick_outputs {
+            .Some(outputs) => LoopHost.mission_control_active(outputs)
+            .None => false
+        }
+        if mc_active {
+            hold_until = app_loop_mission_control_hold_until(agent.space_hold_until)
+            held = match front {
+                .Some(item) =>
+                    held_by_space_change(item, space_changed, space_gesture, hold_until, now)
+                .None => .None
+            }
+        }
+    }
+    if held.is_some() {
+        // A command on the focused window waits out the Space slide's layout hold, or a desktop
+        // swipe's before macOS reports it, then runs after a retile binds the arriving desktop's
+        // windows (#770, #777).
+        agent.retile_before_input = true
+    } else if agent.retile_before_input {
+        if app_loop_take_or_fetch_outputs(mut tick_outputs) is .Some(outputs) {
+            if worker_dispatch_send(
+                mut agent.worker,
+                .Action { action: .Retile, outputs: move outputs },
+            ) {
+                agent.retile_before_input = false
+                agent.retile_in_flight = .BeforeInput
+                agent.last_refresh = LoopHost.now()
+            }
+        }
+    } else if move front is .Some(input) {
+        let is_gesture = input is .Gesture
+        let is_retile = input is .Action { action: .Retile }
+        let is_overlay = input is .Action { action: .WindowOverlay }
+        let switch = queued_switch_target(input)
+        let hover: Option<(i32, i32)> = match input {
+            .Action { action: .FocusHovered { point, .. } } => .Some(point)
+            _ => .None
+        }
+        if app_loop_take_or_fetch_outputs(mut tick_outputs) is .Some(outputs) {
+            let command: WorkerCommand = match move input {
+                .Action { action } => .Action { action: move action, outputs: move outputs }
+                .Gesture { gesture } =>
+                    .Gesture { gesture, phase: .Commit, outputs: move outputs }
+            }
+            if worker_dispatch_send(mut agent.worker, move command) {
+                agent.worker_gesture_in_flight = is_gesture
+                agent.retile_in_flight = if is_retile { .Regular } else { .None }
+                if is_overlay {
+                    agent.window_overlay.in_flight_generation =
+                        .Some(agent.window_overlay.generation)
+                }
+                agent.switch_in_flight = switch
+                if hover is .Some(point) {
+                    hover_tracker_dispatched(mut agent.hover, point)
+                }
+                let _ = input_queue_pop(mut agent.pending_inputs)
+            }
+        }
+    }
+}

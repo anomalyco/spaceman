@@ -1,0 +1,45 @@
+/// Built-in window dispositions: small utility, note, and password apps that float by default.
+namespace spaceman
+
+/// Bundle identifiers whose windows float at their native size unless a user rule decides otherwise.
+pub const FLOATING_BUNDLES: [str; 20] = [
+    "com.apple.Stickies",
+    "com.apple.calculator",
+    "com.apple.Dictionary",
+    "com.apple.clock",
+    "com.apple.weather",
+    "com.apple.systempreferences",
+    "com.apple.Passwords",
+    "com.apple.PhotoBooth",
+    "com.apple.VoiceMemos",
+    "com.apple.DigitalColorMeter",
+    "com.apple.archiveutility",
+    "com.apple.keychainaccess",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "com.raycast.macos",
+    "com.runningwithcrayons.Alfred",
+    "pl.maketheweb.cleanshotx",
+    "anomaly.hex",
+    "com.kitlangton.hex2",
+]
+
+/// Whether `bundle_id` floats by default (ASCII case-insensitive).
+pub fn floats_by_default(bundle_id: str) -> bool {
+    for candidate in FLOATING_BUNDLES {
+        if same_bundle_id(candidate, bundle_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Built-in default disposition patch placed under the user's `[[rules]]`.
+pub fn DispositionPatch.for_bundle(bundle_id: str) -> DispositionPatch {
+    if floats_by_default(bundle_id) {
+        DispositionPatch.managed(.Float)
+    } else {
+        DispositionPatch.none()
+    }
+}

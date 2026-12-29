@@ -1,0 +1,543 @@
+/// Pure `spaceman doctor` summary aggregation and byte-for-byte report formatting.
+namespace spaceman
+
+/// Owner type for `spaceman doctor` summaries and report rendering.
+@derive(Copy, Eq, Show)
+pub struct Doctor {
+}
+
+/// One anomaly kind's begin count, time spent, and the apps it touched.
+@derive(Eq, Show)
+pub struct Doctor.KindSummary {
+    pub count: u64
+    pub total_ms: u64
+    pub longest_ms: u64
+    pub open: u64
+    pub bundles: std.BTreeMap<str, u64>
+}
+
+pub fn Doctor.KindSummary.default() -> Doctor.KindSummary {
+    Doctor.KindSummary {
+        count: 0
+        total_ms: 0
+        longest_ms: 0
+        open: 0
+        bundles: std.BTreeMap.new()
+    }
+}
+
+impl std.Default for Doctor.KindSummary {
+    fn default() -> Doctor.KindSummary { Doctor.KindSummary.default() }
+}
+
+/// Counts over the journal lines in one period, shared by `spaceman doctor` and the Activity pane.
+@derive(Eq, Show)
+pub struct Doctor.Summary {
+    /// Every line in the period, oldest first.
+    pub lines: Vec<JournalLine>
+    /// `Start` lines.
+    pub starts: Vec<JournalLine>
+    pub stops: u64
+    /// `Restore` lines.
+    pub restores: Vec<JournalLine>
+    pub restore_failures: u64
+    pub recalls: std.BTreeMap<str, u64>
+    pub unclaimed: std.BTreeMap<str, u64>
+    pub wrong: std.BTreeMap<PlacementSource, std.BTreeMap<str, u64>>
+    /// When the arrangement was marked wrong (a snapshot was saved by hand).
+    pub marked: Vec<u64>
+    pub anomalies: std.BTreeMap<Anomaly.Kind, Doctor.KindSummary>
+    /// ⌥ presses Secure Input swallowed (once per episode), by the app macOS named.
+    pub secure_input_blocked: std.BTreeMap<str, u64>
+    /// Secure Input episodes held for `SECURE_INPUT_LONG_MS` or longer, by app.
+    pub secure_input_held: Doctor.KindSummary
+    /// Times macOS turned the keyboard tap off.
+    pub tap_disabled: std.BTreeMap<TapDisabledReason, u64>
+    /// The arrangement rebuilt from the last snapshot and the diffs after it.
+    pub arrangement: Option<Arrangement>
+}
+
+pub fn Doctor.Summary.default() -> Doctor.Summary {
+    Doctor.Summary {
+        lines: []
+        starts: []
+        stops: 0
+        restores: []
+        restore_failures: 0
+        recalls: std.BTreeMap.new()
+        unclaimed: std.BTreeMap.new()
+        wrong: std.BTreeMap.new()
+        marked: []
+        anomalies: std.BTreeMap.new()
+        secure_input_blocked: std.BTreeMap.new()
+        secure_input_held: Doctor.KindSummary.default()
+        tap_disabled: std.BTreeMap.new()
+        arrangement: .None
+    }
+}
+
+impl std.Default for Doctor.Summary {
+    fn default() -> Doctor.Summary { Doctor.Summary.default() }
+}
+
+pub fn Doctor.Summary.new(lines: [JournalLine], since_ms: u64, now_ms: u64) -> Doctor.Summary {
+    let summary = Doctor.Summary.default()
+    let open = std.BTreeMap.new<(Anomaly.Kind, u32), u64>()
+    let secure_input_since: Option<u64> = .None
+    for line in lines {
+        if line.t < since_ms {
+            doctor_apply_arrangement(mut summary.arrangement, line.event)
+            continue
+        }
+        summary.lines.push(line.clone())
+        match line.event {
+            .Start => {
+                open.clear()
+                secure_input_since = .None
+                summary.starts.push(line.clone())
+            }
+            .Stop => {
+                open.clear()
+                secure_input_since = .None
+                summary.stops += 1
+            }
+            .SecureInput { state, app, duration_ms, .. } => {
+                doctor_count_secure_input(
+                    mut summary,
+                    mut secure_input_since,
+                    line.t,
+                    state,
+                    app,
+                    duration_ms,
+                )
+            }
+            .EventTapDisabled(reason) => {
+                let count = summary.tap_disabled.get_cloned(reason) ?? 0
+                summary.tap_disabled.insert(reason, count + 1)
+            }
+            .Restore { failed, .. } => {
+                summary.restores.push(line.clone())
+                summary.restore_failures = std.u64.saturating_add(summary.restore_failures, failed)
+            }
+            .Recall { bundle_id, .. } => {
+                doctor_add_count(mut summary.recalls, bundle_id, 1)
+            }
+            .WrongPlacement { bundle_id, source, .. } => {
+                let bundles = summary.wrong.remove(source) ?? std.BTreeMap.new()
+                doctor_add_count(mut bundles, bundle_id, 1)
+                summary.wrong.insert(source, move bundles)
+            }
+            .RecallExpired { bundle_id, unclaimed } => {
+                doctor_add_count(mut summary.unclaimed, bundle_id, unclaimed)
+            }
+            .Anomaly { state, anomaly, duration_ms } => {
+                let key = (anomaly.kind, anomaly.window)
+                match state {
+                    .Begin => {
+                        let totals = summary.anomalies.remove(anomaly.kind) ?? Doctor.KindSummary.default()
+                        totals.count += 1
+                        doctor_add_count(mut totals.bundles, anomaly.bundle_id, 1)
+                        summary.anomalies.insert(anomaly.kind, move totals)
+                        // A begin is journaled only after the settle window, and records how
+                        // long the disagreement had already persisted. Older journals wrote
+                        // no value: assume the minimum settle window.
+                        let settled = duration_ms ?? ANOMALY_SETTLE_MS
+                        open.insert(key, std.u64.saturating_sub(line.t, settled))
+                    }
+                    .End => {
+                        if open.remove(key).is_some() {
+                            let totals = summary.anomalies.remove(anomaly.kind) ?? Doctor.KindSummary.default()
+                            let duration = duration_ms ?? 0
+                            totals.total_ms = std.u64.saturating_add(totals.total_ms, duration)
+                            totals.longest_ms = std.num.max(totals.longest_ms, duration)
+                            summary.anomalies.insert(anomaly.kind, move totals)
+                        }
+                    }
+                }
+            }
+            .Snapshot(_) | .Diff => {
+                doctor_apply_arrangement(mut summary.arrangement, line.event)
+            }
+            .MarkedWrong => summary.marked.push(line.t)
+            .Remembered => {}
+        }
+    }
+    open.for_each { key, began =>
+        let (kind, _) = key
+        let totals = summary.anomalies.remove(kind) ?? Doctor.KindSummary.default()
+        totals.open += 1
+        totals.longest_ms = std.num.max(totals.longest_ms, std.u64.saturating_sub(now_ms, began))
+        summary.anomalies.insert(kind, move totals)
+    }
+    if secure_input_since is .Some(began) {
+        summary.secure_input_held.open += 1
+        summary.secure_input_held.longest_ms = std.num.max(
+            summary.secure_input_held.longest_ms,
+            std.u64.saturating_sub(now_ms, began),
+        )
+    }
+    summary
+}
+
+pub fn Doctor.Summary.recalled(summary: Doctor.Summary) -> u64 {
+    doctor_sum_counts(summary.recalls)
+}
+
+pub fn Doctor.Summary.wrong_placements(summary: Doctor.Summary) -> u64 {
+    let total: u64 = 0
+    summary.wrong.for_each { _, bundles =>
+        total = std.u64.saturating_add(total, doctor_sum_counts(bundles))
+    }
+    total
+}
+
+/// Anomalies that began in the period.
+pub fn Doctor.Summary.anomaly_count(summary: Doctor.Summary) -> u64 {
+    let total: u64 = 0
+    summary.anomalies.for_each { _, totals =>
+        total = std.u64.saturating_add(total, totals.count)
+    }
+    total
+}
+
+/// Anomalies that have not ended yet.
+pub fn Doctor.Summary.open_anomalies(summary: Doctor.Summary) -> u64 {
+    let total: u64 = 0
+    summary.anomalies.for_each { _, totals =>
+        total = std.u64.saturating_add(total, totals.open)
+    }
+    total
+}
+
+/// The kind that began most often; ties go to the earlier kind.
+pub fn Doctor.Summary.top_anomaly(summary: Doctor.Summary) -> Option<(Anomaly.Kind, u64)> {
+    let best: Option<(Anomaly.Kind, u64)> = .None
+    // `BTreeMap` visits keys in ascending `Anomaly.Kind` order, so strict `>` keeps the earlier kind.
+    summary.anomalies.for_each { kind, totals =>
+        if totals.count > 0 {
+            let replace = match best {
+                .Some((_, best_count)) => totals.count > best_count
+                .None => true
+            }
+            if replace {
+                best = .Some((kind, totals.count))
+            }
+        }
+    }
+    best
+}
+
+/// Human-readable summary of journal lines at or after `since_ms`.
+pub fn Doctor.summarize(lines: [JournalLine], since_ms: u64, now_ms: u64, skipped: u64) -> str {
+    Doctor.summarize_inner(lines, since_ms, now_ms, skipped, .None)
+}
+
+/// `Doctor.summarize`, with the live Secure Input and shortcut state read where `doctor` runs.
+pub fn Doctor.summarize_with_input(
+    lines: [JournalLine],
+    since_ms: u64,
+    now_ms: u64,
+    skipped: u64,
+    live: LiveInput,
+) -> str {
+    Doctor.summarize_inner(lines, since_ms, now_ms, skipped, .Some(live.clone()))
+}
+
+priv fn Doctor.summarize_inner(
+    lines: [JournalLine],
+    since_ms: u64,
+    now_ms: u64,
+    skipped: u64,
+    live: Option<LiveInput>,
+) -> str {
+    let summary = Doctor.Summary.new(lines, since_ms, now_ms)
+    if summary.lines.is_empty() {
+        let out = "No journal events in this period."
+        if skipped > 0 {
+            out.push(" ($skipped unreadable lines skipped)")
+        }
+        doctor_append_input_section(mut out, summary, live)
+        if summary.arrangement is .Some(arrangement) {
+            out.push_byte('\n')
+            Doctor.append_arrangement(mut out, arrangement)
+        }
+        return Doctor.trim_end_unicode(out)
+    }
+
+    let first_t = summary.lines[0].t
+    let last_t = summary.lines[summary.lines.len() - 1].t
+    let first_age = human_age(now_ms, first_t)
+    let last_age = human_age(now_ms, last_t)
+    let out = "${summary.lines.len()} events from $first_age to $last_age"
+    if skipped > 0 {
+        out.push(" ($skipped unreadable lines skipped)")
+    }
+    out.push_byte('\n')
+
+    out.push("\nAgent starts: ${summary.starts.len()}, clean stops: ${summary.stops}\n")
+    let start_limit = std.num.min(summary.starts.len(), 5)
+    for step in 0..start_limit {
+        let idx = summary.starts.len() - 1 - step
+        let line_t = summary.starts[idx].t
+        if summary.starts[idx].event is .Start { version, restored_state, slots, parked, remembered_apps, .. } {
+            let age = human_age(now_ms, line_t)
+            let state_text = if restored_state { "resumed saved state" } else { "no saved state" }
+            out.push("  $age: v$version, $state_text, $slots saved slots, $parked parked, memory for $remembered_apps apps\n")
+        }
+    }
+
+    if !summary.restores.is_empty() {
+        out.push("Window restorations:\n")
+        let restore_limit = std.num.min(summary.restores.len(), 5)
+        for step in 0..restore_limit {
+            let idx = summary.restores.len() - 1 - step
+            let line_t = summary.restores[idx].t
+            if summary.restores[idx].event is .Restore { reason, requested, failed } {
+                let age = human_age(now_ms, line_t)
+                out.push("  $age: $reason, $requested parked, $failed failed\n")
+            }
+        }
+    }
+
+    if !summary.recalls.is_empty() || !summary.unclaimed.is_empty() {
+        out.push("Remembered placements: ${summary.recalled()} windows recalled")
+        let unclaimed = doctor_sum_counts(summary.unclaimed)
+        if unclaimed > 0 {
+            out.push(", $unclaimed left unclaimed")
+        }
+        out.push_byte('\n')
+        summary.recalls.for_each { bundle, count =>
+            out.push("  $bundle: $count recalled\n")
+        }
+        summary.unclaimed.for_each { bundle, count =>
+            out.push("  $bundle: $count unclaimed\n")
+        }
+    }
+
+    let correction_secs = CORRECTION_WINDOW_MS / 1_000
+    out.push("\nWrong placements (moved by hand within ${correction_secs}s of being placed): ${summary.wrong_placements()}\n")
+    summary.wrong.for_each { source, bundles =>
+        let count_raw = "${doctor_sum_counts(bundles)}"
+        let count_pad = Doctor.pad_start(count_raw, 3)
+        let top = doctor_top_bundles(bundles)
+        out.push("  ${count_pad}x ${source.label()}: $top\n")
+    }
+
+    if !summary.marked.is_empty() {
+        let mark_limit = std.num.min(summary.marked.len(), 5)
+        let ages: Vec<str> = []
+        for step in 0..mark_limit {
+            let idx = summary.marked.len() - 1 - step
+            ages.push(human_age(now_ms, summary.marked[idx]))
+        }
+        let joined = std.text.join(ages, ", ")
+        out.push("Marked wrong by hand (spaceman ctl wrong): $joined\n")
+    }
+
+    out.push("\nAnomalies (lasting at least 3s):\n")
+    if summary.anomalies.is_empty() {
+        out.push("  none\n")
+    }
+    summary.anomalies.for_each { kind, totals =>
+        let label = Doctor.pad_end(kind.label(), 15)
+        let count = Doctor.pad_start("${totals.count}", 3)
+        let total = Doctor.pad_start(human_duration(totals.total_ms), 7)
+        let longest = Doctor.pad_start(human_duration(totals.longest_ms), 7)
+        let open_text = if totals.open > 0 { ", ${totals.open} still open" } else { "" }
+        let top = doctor_top_bundles(totals.bundles)
+        out.push("  $label ${count}x  total $total  longest $longest$open_text  (${kind.meaning()})\n")
+        out.push("                  $top\n")
+    }
+
+    doctor_append_input_section(mut out, summary, live)
+
+    if summary.arrangement is .Some(arrangement) {
+        Doctor.append_arrangement(mut out, arrangement)
+    }
+    Doctor.trim_end_unicode(out)
+}
+
+priv fn Doctor.append_arrangement(mut out: str, arrangement: Arrangement) {
+    let active_labels = [workspace.to_str() for workspace in arrangement.active]
+    let active_joined = std.text.join(active_labels, ", ")
+    out.push("\nLast known arrangement: active $active_joined\n")
+    let workspaces = std.BTreeMap.new<WorkspaceId, std.BTreeMap<str, u64>>()
+    let loose = std.BTreeMap.new<str, u64>()
+    for window in arrangement.windows {
+        match window.owner {
+            .Some(owner) => {
+                let counts = workspaces.remove(owner) ?? std.BTreeMap.new()
+                doctor_add_count(mut counts, short_bundle_name(window.bundle_id), 1)
+                workspaces.insert(owner, move counts)
+            }
+            .None => {
+                if window.role == .Unowned {
+                    doctor_add_count(mut loose, short_bundle_name(window.bundle_id), 1)
+                }
+            }
+        }
+    }
+    workspaces.for_each { workspace, counts =>
+        let desc = Doctor.describe_counts(counts)
+        out.push("  $workspace: $desc\n")
+    }
+    if !loose.is_empty() {
+        let desc = Doctor.describe_counts(loose)
+        out.push("  unowned: $desc\n")
+    }
+}
+
+priv fn Doctor.describe_counts(bundles: std.BTreeMap<str, u64>) -> str {
+    let parts: Vec<str> = []
+    bundles.for_each { name, count =>
+        if count == 1 {
+            parts.push(name.clone())
+        } else {
+            parts.push("$name x$count")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn Doctor.pad_start(text: str, width: u64) -> str {
+    let len = std.text.char_count(text)
+    if len >= width {
+        return text.clone()
+    }
+    let out = std.text.repeat(" ", width - len)
+    out.push(text)
+    out
+}
+
+priv fn Doctor.pad_end(text: str, width: u64) -> str {
+    let len = std.text.char_count(text)
+    if len >= width {
+        return text.clone()
+    }
+    let out = text.clone()
+    out.push(std.text.repeat(" ", width - len))
+    out
+}
+
+priv fn Doctor.trim_end_unicode(raw: str) -> str {
+    let end: u64 = raw.len()
+    while end > 0 {
+        let prev = std.text.char_start_before(raw, end)
+        let decoded = std.text.decode_char(raw, prev)
+        if !std.text.is_whitespace(decoded.c) {
+            break
+        }
+        end = prev
+    }
+    let trimmed: view str = raw[0..end]
+    trimmed.to_owned()
+}
+
+@derive(Eq, Show)
+priv struct Doctor.BundleCount {
+    priv name: str
+    priv count: u64
+}
+
+priv fn doctor_add_count(mut map: std.BTreeMap<str, u64>, key: str, delta: u64) {
+    let current = map.get_cloned(key) ?? 0
+    map.insert(key.clone(), std.u64.saturating_add(current, delta))
+}
+
+priv fn doctor_sum_counts(map: std.BTreeMap<str, u64>) -> u64 {
+    let total: u64 = 0
+    map.for_each { _, count =>
+        total = std.u64.saturating_add(total, count)
+    }
+    total
+}
+
+/// The four most frequent bundles, most frequent first: `a (3), b (1)`.
+priv fn doctor_top_bundles(bundles: std.BTreeMap<str, u64>) -> str {
+    let items: Vec<Doctor.BundleCount> = []
+    bundles.for_each { name, count =>
+        items.push(Doctor.BundleCount { name: name.clone(), count })
+    }
+    items.sort_by { a, b =>
+        if b.count < a.count { .Less }
+        else if b.count > a.count { .Greater }
+        else { std.text.cmp(a.name, b.name) }
+    }
+    let limit = std.num.min(items.len(), 4)
+    let parts: Vec<str> = []
+    for i in 0..limit {
+        parts.push("${items[i].name} (${items[i].count})")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn doctor_apply_arrangement(mut arrangement: Option<Arrangement>, event: JournalEvent) {
+    match event {
+        .Snapshot(snapshot) => {
+            arrangement = .Some(snapshot.clone())
+        }
+        .Diff { active, displays, changes } => {
+            if arrangement.take() is .Some(current) {
+                doctor_apply_diff(mut current, active, displays, changes)
+                arrangement = .Some(move current)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn doctor_apply_diff(
+    mut arrangement: Arrangement,
+    active: Option<Vec<WorkspaceId>>,
+    displays: Option<Vec<Rect>>,
+    changes: [WindowChange],
+) {
+    if active is .Some(next_active) {
+        arrangement.active = next_active.clone()
+    }
+    if displays is .Some(next_displays) {
+        arrangement.displays = next_displays.clone()
+    }
+    for change in changes {
+        let target = change.window
+        arrangement.windows.retain { window => window.window != target }
+        if change.after is .Some(after) {
+            arrangement.windows.push(after.clone())
+        }
+    }
+    arrangement.windows.sort_by_key { window => window.window }
+}
+
+/// The last segment of a bundle ID: `com.apple.Safari` -> `Safari`.
+pub fn short_bundle_name(bundle_id: str) -> str {
+    try {
+        let pair = std.text.rsplit_once(bundle_id, ".")?
+        if pair.after.is_empty() { bundle_id.clone() } else { pair.after }
+    } catch {
+        std.NotFound { .. } => bundle_id.clone()
+    }
+}
+
+/// How long ago `at_ms` was: `just now`, `45s ago`, `3m ago`.
+pub fn human_age(now_ms: u64, at_ms: u64) -> str {
+    let elapsed = std.u64.saturating_sub(now_ms, at_ms)
+    if elapsed < 2_000 {
+        "just now"
+    } else {
+        "${human_duration(elapsed)} ago"
+    }
+}
+
+/// A coarse duration: `45s`, `3m`, `2h 5m`, `4d 3h`.
+pub fn human_duration(ms: u64) -> str {
+    let secs = ms / 1_000
+    if secs < 60 {
+        "${secs}s"
+    } else if secs < 3_600 {
+        "${secs / 60}m"
+    } else if secs < 86_400 {
+        "${secs / 3_600}h ${secs % 3_600 / 60}m"
+    } else {
+        "${secs / 86_400}d ${secs % 86_400 / 3_600}h"
+    }
+}

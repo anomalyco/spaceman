@@ -1,0 +1,405 @@
+/// Shortcut inspection and comment-preserving `[shortcuts]` edits for `spaceman.config`.
+namespace spaceman.config
+
+@derive(Copy)
+priv struct ShortcutEdit {
+}
+
+/// Whether `[shortcuts]` contains any key other than `option_click_keep_visible`.
+pub fn has_custom_shortcuts(source: str) -> bool {
+    let .Ok(root) = (try parse_toml(source)) else {
+        return false
+    }
+    let .Some(.Table(entries)) = root.get("shortcuts") else {
+        return false
+    }
+    for entry in entries {
+        if entry.key != "option_click_keep_visible" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_set_shortcut(
+    source: str,
+    parsed: Config,
+    command: str,
+    chord: Option<spaceman.Chord>,
+    active_named: [spaceman.WorkspaceId],
+) -> str fails { Error } {
+    let parsed_command = try {
+        spaceman.Shortcuts.Command.parse(command)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+    let .Some(target) = move parsed_command else {
+        fail Error { kind: .Invalid, message: "shortcut command cannot be none" }
+    }
+    let shortcuts = parsed.shortcuts()
+    // Match oracle `recorder::record_with` + `Doc::set_shortcut`: active named workspaces suppress
+    // the command's built-in `default_chord`, while `is_implicit_shortcut` consults only named
+    // workspaces configured in `config.toml`.
+    let named = parsed.named_workspaces()
+    let configured = spaceman.ShortcutRecorder.enabled_named_workspaces(named.view_of(), active_named)
+    let default_chord =
+        ShortcutEdit.command_default_chord(shortcuts, configured.view_of(), command, target)
+
+    let initial = ShortcutEdit.read_binding_entries(source)?
+    let current = source.clone()
+    let detached: Option<str> = .None
+    for (key, raw_command) in initial {
+        let .Ok(.Some(bound)) = (try spaceman.Shortcuts.Command.parse(raw_command)) else {
+            continue
+        }
+        if bound != target {
+            continue
+        }
+        if (try spaceman.Chord.parse(key)) is .Ok(old) {
+            let keep_as_none = chord != .Some(old)
+                && (default_chord == .Some(old)
+                    || ShortcutEdit.is_implicit_shortcut(old, shortcuts, named.view_of()))
+            if keep_as_none {
+                current = set_toml_string(current, ShortcutEdit.binding_path(key), "none")?
+                continue
+            }
+            if chord == .Some(old) && default_chord != .Some(old) {
+                continue
+            }
+        }
+        let (next, removed) = ShortcutEdit.remove_binding(current, key)?
+        current = next
+        detached = merge_detached_comments(detached, removed)
+    }
+
+    if chord is .Some(new_chord) {
+        let entries = ShortcutEdit.read_binding_entries(current)?
+        let existing = ShortcutEdit.find_chord_key(entries.view_of(), new_chord)
+        if default_chord == .Some(new_chord) {
+            if existing is .Some(key) {
+                let (next, removed) = ShortcutEdit.remove_binding(current, key)?
+                current = next
+                detached = merge_detached_comments(detached, removed)
+            }
+        } else if existing is .Some(key) {
+            current = set_toml_string(current, ShortcutEdit.binding_path(key), command)?
+        } else {
+            let new_key = new_chord.source()
+            current = set_toml_string(current, ShortcutEdit.binding_path(new_key), command)?
+            if detached is .Some(comment) {
+                current = ShortcutEdit.prepend_binding_comment(current, new_key, comment)?
+            }
+            detached = .None
+        }
+    }
+
+    if default_chord is .Some(built_in_chord) && chord != .Some(built_in_chord) {
+        let entries = ShortcutEdit.read_binding_entries(current)?
+        if ShortcutEdit.find_chord_key(entries.view_of(), built_in_chord).is_none() {
+            let default_key = built_in_chord.source()
+            current = set_toml_string(current, ShortcutEdit.binding_path(default_key), "none")?
+            if detached is .Some(comment) {
+                current = ShortcutEdit.prepend_binding_comment(current, default_key, comment)?
+            }
+            detached = .None
+        }
+    }
+
+    if detached is .Some(comment) {
+        current = ShortcutEdit.splice_detached_after_bindings(current, comment)?
+    }
+
+    ShortcutEdit.tidy_shortcuts(current)?
+}
+
+priv fn apply_shortcut_modifier(
+    source: str,
+    parsed: Config,
+    modifier: spaceman.Modifiers,
+) -> str fails { Error } {
+    let modifier_source = modifier.source()
+    try {
+        let _ = spaceman.Modifiers.parse(modifier_source)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+    let shortcuts = parsed.shortcuts()
+    let old = shortcuts.modifier
+    if old == modifier {
+        return source.clone()
+    }
+    let current = source.clone()
+    if shortcuts.defaults {
+        let named = parsed.named_workspaces()
+        let initial = ShortcutEdit.read_binding_entries(current)?
+        let suppress_moved: Vec<spaceman.Chord> = []
+        let detached: Option<str> = .None
+        for (key, raw_command) in initial {
+            let .Ok(bound) = (try spaceman.Shortcuts.Command.parse(raw_command)) else {
+                continue
+            }
+            let .Ok(chord) = (try spaceman.Chord.parse(key)) else {
+                continue
+            }
+            if !spaceman.is_built_in_chord(chord, old, named.view_of()) {
+                continue
+            }
+            if bound.is_none() {
+                let (next, removed) = ShortcutEdit.remove_binding(current, key)?
+                current = next
+                detached = merge_detached_comments(detached, removed)
+            }
+            suppress_moved.push(chord)
+        }
+        for chord in suppress_moved {
+            let modifiers = if chord.modifiers.shift { modifier.with_shift() } else { modifier }
+            let moved = spaceman.Chord { modifiers, key: chord.key }
+            let entries = ShortcutEdit.read_binding_entries(current)?
+            if ShortcutEdit.find_chord_key(entries.view_of(), moved).is_none() {
+                let moved_key = moved.source()
+                current = set_toml_string(current, ShortcutEdit.binding_path(moved_key), "none")?
+                if detached is .Some(comment) {
+                    current = ShortcutEdit.prepend_binding_comment(current, moved_key, comment)?
+                }
+                detached = .None
+            }
+        }
+        if detached is .Some(comment) {
+            current = ShortcutEdit.splice_detached_after_bindings(current, comment)?
+        }
+    }
+    if modifier == spaceman.Modifiers.OPTION {
+        current = remove_path(current, "shortcuts.modifier", TOML_SPEC)?
+    } else {
+        current = set_toml_string(current, "shortcuts.modifier", modifier_source)?
+    }
+    ShortcutEdit.tidy_shortcuts(current)?
+}
+
+priv fn apply_reset_shortcuts(source: str) -> str fails { Error } {
+    let current = remove_path(source, "shortcuts.defaults", TOML_SPEC)?
+    current = remove_path(current, "shortcuts.modifier", TOML_SPEC)?
+    current = remove_path(current, "shortcuts.bindings", TOML_SPEC)?
+    ShortcutEdit.tidy_shortcuts(current)?
+}
+
+priv fn ShortcutEdit.binding_path(key: str) -> str {
+    "shortcuts.bindings.${format_toml_key(key)}"
+}
+
+priv fn ShortcutEdit.find_binding_entry(
+    document: toml.CstDoc,
+    key: str,
+) -> Option<(u64, u64)> fails { Error } {
+    let path = ShortcutEdit.binding_path(key)
+    let segs: Vec<toml.PathSeg> = try {
+        toml.parse_segments_with(path, TOML_SPEC)?
+    } catch {
+        error => fail from_toml_error(error)
+    }
+    let segments = segs.view_of()
+    for si in 0..document.sections.len() {
+        let .Some(consumed) = match_section_addr(document, document.sections[si].addr.view_of(), segments) else {
+            continue
+        }
+        if consumed >= segments.len() {
+            continue
+        }
+        let rem = segments[consumed..segments.len()]
+        let items = document.sections[si].items.view_of()
+        for ii in 0..items.len() {
+            let .Entry(entry) = items[ii] else { continue }
+            let ek = entry.keys.view_of()
+            if ek.len() == rem.len() && keys_match_segs(ek, rem) {
+                return .Some((si, ii))
+            }
+        }
+    }
+    .None
+}
+
+/// Removes binding `key`, leaving any detached comment above a following entry in the same section
+/// in place. When `key` is the section's last entry, extracts and returns its detached comment
+/// block so the caller can prepend it onto a replacement binding or splice it after the table.
+priv fn ShortcutEdit.remove_binding(source: str, key: str) -> (str, Option<str>) fails { Error } {
+    let document = parse_cst(source, TOML_SPEC)?
+    if ShortcutEdit.find_binding_entry(document, key)? is .Some((si, ii)) {
+        let items = document.sections[si].items.view_of()
+        let has_following = for later in (ii + 1)..items.len() {
+            if items[later] is .Entry(_) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_following {
+            if items[ii] is .Entry(entry) {
+                let prefix_start: u64 = if si > 0 {
+                    document.sections[si].header_line_span.end
+                } else {
+                    0
+                }
+                let prev = ii
+                while prev > 0 {
+                    prev -= 1
+                    if items[prev] is .Entry(prev_entry) {
+                        prefix_start = prev_entry.line_span.end
+                        break
+                    }
+                }
+                let prefix = copy_comment_slice(source, prefix_start, entry.line_span.start)
+                if detached_comments(prefix) is .Some(comment) {
+                    let spans: Vec<ByteSpan> = [ByteSpan { start: prefix_start, end: entry.line_span.end }]
+                    let rendered = delete_line_spans(source, move spans)
+                    check_toml(rendered, TOML_SPEC)?
+                    return (rendered, .Some(comment))
+                }
+            }
+        }
+    }
+    let rendered = remove_path(source, ShortcutEdit.binding_path(key), TOML_SPEC)?
+    (rendered, .None)
+}
+
+priv fn ShortcutEdit.prepend_binding_comment(
+    source: str,
+    key: str,
+    comment: str,
+) -> str fails { Error } {
+    let document = parse_cst(source, TOML_SPEC)?
+    let .Some((si, ii)) = ShortcutEdit.find_binding_entry(document, key)? else {
+        return ShortcutEdit.splice_detached_after_bindings(source, comment)?
+    }
+    let items = document.sections[si].items.view_of()
+    let .Entry(entry) = items[ii] else {
+        return source.clone()
+    }
+    let eol = document_line_ending(document)
+    let prefix = "$comment$eol"
+    let rendered = splice_bytes(source, entry.line_span.start, entry.line_span.start, prefix)
+    check_toml(rendered, TOML_SPEC)?
+    rendered
+}
+
+priv fn ShortcutEdit.section_entries_end(section: toml.CstSection, section_index: u64) -> u64 {
+    let items = section.items.view_of()
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i] is .Entry(entry) {
+            return entry.line_span.end
+        }
+    }
+    if section_index > 0 { section.header_line_span.end } else { 0 }
+}
+
+priv fn ShortcutEdit.splice_detached_after_bindings(
+    source: str,
+    comment: str,
+) -> str fails { Error } {
+    let document = parse_cst(source, TOML_SPEC)?
+    let bindings_si: Option<u64> = .None
+    let shortcuts_si: Option<u64> = .None
+    for si in 1..document.sections.len() {
+        if document.sections[si].kind != .Table {
+            continue
+        }
+        let addr = document.sections[si].addr.view_of()
+        if addr.len() == 2
+            && addr[0].key == "shortcuts"
+            && addr[0].aot_index.is_none()
+            && addr[1].key == "bindings"
+            && addr[1].aot_index.is_none()
+        {
+            bindings_si = .Some(si)
+            break
+        }
+        if addr.len() == 1 && addr[0].key == "shortcuts" && addr[0].aot_index.is_none() {
+            shortcuts_si = .Some(si)
+        }
+    }
+    let target_si: u64 = match bindings_si {
+        .Some(si) => si
+        .None => match shortcuts_si {
+            .Some(si) => si
+            .None => 0
+        }
+    }
+    let insert_at = ShortcutEdit.section_entries_end(document.sections[target_si], target_si)
+    let bytes: [u8] = source
+    let eol = document_line_ending(document)
+    let tail = copy_comment_slice(source, insert_at, bytes.len())
+    let joined = join_comment_trailing(comment, tail)
+    let replacement = if insert_at > 0 && bytes[insert_at - 1] != '\n' {
+        "$eol$joined"
+    } else {
+        joined
+    }
+    let rendered = splice_bytes(source, insert_at, bytes.len(), replacement)
+    check_toml(rendered, TOML_SPEC)?
+    rendered
+}
+
+priv fn ShortcutEdit.read_binding_entries(source: str) -> Vec<(str, str)> fails { Error } {
+    let root = parse_toml(source)?
+    let .Some(shortcuts) = root.get("shortcuts") else { return [] }
+    let .Some(.Table(entries)) = shortcuts.get("bindings") else { return [] }
+    let out = Vec.with_capacity<(str, str)>(entries.len())
+    for entry in entries {
+        if entry.value is .Str(value) {
+            out.push((entry.key.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+priv fn ShortcutEdit.find_chord_key(entries: [(str, str)], chord: spaceman.Chord) -> Option<str> {
+    for (key, _) in entries {
+        if (try spaceman.Chord.parse(key)) is .Ok(parsed) && parsed == chord {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}
+
+priv fn ShortcutEdit.is_implicit_shortcut(
+    chord: spaceman.Chord,
+    shortcuts: spaceman.Shortcuts,
+    named: [spaceman.WorkspaceId],
+) -> bool {
+    (shortcuts.defaults && spaceman.is_built_in_chord(chord, shortcuts.modifier, named))
+        || (shortcuts.scratchpad && chord.is_scratchpad())
+}
+
+priv fn ShortcutEdit.command_default_chord(
+    shortcuts: spaceman.Shortcuts,
+    named: [spaceman.WorkspaceId],
+    command: str,
+    target: spaceman.Shortcuts.Command,
+) -> Option<spaceman.Chord> {
+    if !shortcuts.defaults {
+        return .None
+    }
+    if spaceman.Shortcuts.action_default_chord(shortcuts, named, command) is .Some(chord) {
+        return .Some(chord)
+    }
+    let (workspace, shift): (spaceman.WorkspaceId, spaceman.ShiftLayer) = match target {
+        .Switch(target_workspace) => (target_workspace, .Base)
+        .Move(target_workspace) => (target_workspace, .Shifted)
+        _ => return .None
+    }
+    if workspace.letter() is .Some(letter) {
+        for enabled in named {
+            if enabled.letter() == .Some(letter) {
+                return spaceman.Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace)
+            }
+        }
+        return .None
+    }
+    spaceman.Shortcuts.workspace_default_chord(shortcuts.modifier, shift, workspace)
+}
+
+priv fn ShortcutEdit.tidy_shortcuts(source: str) -> str fails { Error } {
+    let without_bindings = remove_table_if_empty(source, "shortcuts.bindings", TOML_SPEC)?
+    remove_table_if_empty(without_bindings, "shortcuts", TOML_SPEC)?
+}

@@ -1,0 +1,132 @@
+/// Main-thread `spaceman.InputPort` layer (`InputPort.Live`) backed by `spaceman.macos.Host`,
+/// `spaceman.macos.Platform`, `spaceman.store.append_journal`, and shared `MainHostState`.
+namespace spaceman_agent
+
+priv fn input_port_error(
+    kind: spaceman.InputPort.Error.Kind,
+    message: str,
+) -> spaceman.InputPort.Error {
+    spaceman.InputPort.Error {
+        kind
+        message: message.clone()
+    }
+}
+
+/// Live main-thread `InputPort` implementation driving `spaceman.InputSupervisor`.
+pub layer InputPort.Live(
+    move paths: AgentPaths,
+    move state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+): spaceman.InputPort needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let journal_failed: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    defer release_atomic_bool(move journal_failed)
+
+    fn plan(
+        workspaces: [spaceman.WorkspaceId],
+        shortcuts: spaceman.Shortcuts,
+    ) -> spaceman.HotkeyPlan fails { spaceman.InputPort.Error } {
+        let current = try {
+            spaceman.macos.Host.keyboard_layout()?
+        } catch {
+            error => fail input_port_error(.Plan, error.to_str())
+        }
+        try {
+            spaceman.HotkeyPlan.build(current, workspaces, shortcuts)?
+        } catch {
+            error => fail input_port_error(.Plan, error.to_str())
+        }
+    }
+
+    fn register(
+        move plan: spaceman.HotkeyPlan,
+    ) -> (spaceman.HotkeyRegistrationId, spaceman.HotkeyTable) fails { spaceman.InputPort.Error } {
+        try {
+            spaceman.macos.Host.register_hotkeys(move plan)?
+        } catch {
+            error => fail input_port_error(.Register, error.to_str())
+        }
+    }
+
+    fn unregister(id: spaceman.HotkeyRegistrationId) {
+        spaceman.macos.Host.unregister_hotkeys(id)
+    }
+
+    fn layout() -> spaceman.KeyboardLayout.Fingerprint fails { spaceman.InputPort.Error } {
+        try {
+            spaceman.macos.Host.keyboard_layout_fingerprint()?
+        } catch {
+            error => fail input_port_error(.Layout, error.to_str())
+        }
+    }
+
+    fn listen() {
+        let already = state.with_mutex { s => s.key_tap_installed }
+        if already {
+            return
+        }
+        match try spaceman.macos.Host.set_key_tap(.On) {
+            .Ok(()) => {
+                state.with_mutex { mut s =>
+                    s.key_tap_installed = true
+                }
+            }
+            .Err(error) => {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "hotkey delivery check unavailable: ${error.to_str()}",
+                )
+            }
+        }
+    }
+
+    fn secure_input() -> bool {
+        spaceman.macos.Platform.secure_input_enabled()
+    }
+
+    fn secure_input_holder() -> Option<spaceman.SecureInputHolder> {
+        match try spaceman.macos.Platform.secure_input() {
+            .Ok(info) => info.holder
+            .Err(_) => .None
+        }
+    }
+
+    fn modifiers() -> spaceman.InputPort.PointerModifiers {
+        spaceman.macos.Platform.pointer_modifiers()
+    }
+
+    fn log(line: str) {
+        append_agent_log_line(paths.agent_log, line)
+    }
+
+    fn journal(move event: spaceman.JournalEvent) {
+        let line = spaceman.JournalLine {
+            t: spaceman.store.unix_millis()
+            event: move event
+        }
+        append_journal_logged(paths, move line, journal_failed)
+    }
+
+    fn toast(message: str) {
+        trigger_hud_toast(state, spaceman.runtime.UiHudEvent.Toast.paused(message))
+    }
+
+    fn menu_line(line: Option<str>) {
+        let next_line = line.clone()
+        let updated: Option<spaceman.macos.StatusItem.Snapshot> = state.with_mutex { mut s =>
+            if s.status.secure_input_line == next_line {
+                .None
+            } else {
+                s.status.secure_input_line = next_line.clone()
+                .Some(s.status.clone())
+            }
+        }
+        if updated is .Some(snapshot) {
+            apply_status_item_quiet(snapshot)
+        }
+    }
+}

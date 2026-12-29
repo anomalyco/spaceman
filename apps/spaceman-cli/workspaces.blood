@@ -1,0 +1,436 @@
+/// `spaceman workspaces` subcommands (`list`, `assign`, `launch`, `clear`) matching the frozen
+/// Spaceman 0.3.11 oracle.
+namespace spaceman_cli
+
+@derive(Eq, Show)
+priv struct WorkspaceEntry {
+    priv workspace: spaceman.WorkspaceId
+    priv monitor: str
+    priv default_monitor: str
+    priv configured: bool
+    priv launch: Option<spaceman.config.WorkspaceLaunch>
+}
+
+priv fn WorkspaceEntry.write_json(entry: WorkspaceEntry, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("workspace")
+        entry.workspace.write_json(mut w)
+        w.field_str("monitor", entry.monitor)
+        w.field_str("default_monitor", entry.default_monitor)
+        w.field_bool("configured", entry.configured)
+        if entry.launch is .Some(launch) {
+            w.key("launch")
+            launch.write_json(mut w)
+        }
+    }
+}
+
+priv fn parse_workspace_arg(raw: str) -> spaceman.WorkspaceId fails { Error } {
+    try {
+        spaceman.WorkspaceId.parse(raw)?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+}
+
+priv fn pad_right_chars(text: str, width: u64) -> str {
+    let count = std.text.char_count(text)
+    if count >= width {
+        return text.clone()
+    }
+    let out = text.clone()
+    let remaining = width - count
+    for _ in 0..remaining {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn find_workspace_index(
+    workspaces: [WorkspaceDocument],
+    target: spaceman.WorkspaceId,
+) -> Option<u64> {
+    for i in 0..workspaces.len() {
+        if workspaces[i].workspace == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_workspace_referenced_by_rule(
+    rules: [RuleDocument],
+    target: spaceman.WorkspaceId,
+) -> bool {
+    for rule in rules {
+        if rule.workspace == .Some(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `spaceman workspaces <subcommand> [args...]`.
+pub fn run_workspaces(
+    executable: str,
+    args: [str],
+    path_override: Option<str>,
+) -> Outcome needs { std.sys.Env, std.sys.Fs } {
+    if args.is_empty() {
+        return Outcome.usage(workspaces_help(executable))
+    }
+    let sub = args[0].clone()
+    let rest = tail_args(args)
+    if is_help_flag(sub) || sub == "help" || has_help_flag(rest.view_of()) {
+        return Outcome.ok(workspaces_help(executable))
+    }
+
+    let result = match sub {
+        "list" => try run_workspaces_list(rest.view_of(), path_override)
+        "assign" => try run_workspaces_assign(rest.view_of(), path_override)
+        "launch" => try run_workspaces_launch(rest.view_of(), path_override)
+        "clear" => try run_workspaces_clear(rest.view_of(), path_override)
+        _ => {
+            return Outcome.usage(
+                "unknown workspaces subcommand: $sub\n\n${workspaces_help(executable)}",
+            )
+        }
+    }
+
+    match result {
+        .Ok(output) => Outcome.ok(output)
+        .Err(error) => Outcome.err(error.to_str())
+    }
+}
+
+priv fn run_workspaces_list(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if !positional.is_empty() {
+        fail Error { message: "unexpected argument: ${positional[0]}" }
+    }
+    let path = resolve_config_path(path_override)?
+    let (doc, _) = ConfigDocument.load_at(path)?
+
+    let active = doc.active_workspaces()
+    let entries = Vec.with_capacity<WorkspaceEntry>(active.len())
+    for workspace in active {
+        let default_monitor = default_monitor_for(workspace)
+        let configured_monitor = doc.workspace_monitor(workspace)
+        let launch = doc.workspace_launch_spec(workspace)
+        let is_configured = configured_monitor.is_some() || launch.is_some()
+        let monitor = match move configured_monitor {
+            .Some(value) => value
+            .None => default_monitor.clone()
+        }
+        entries.push(WorkspaceEntry {
+            workspace
+            monitor: move monitor
+            default_monitor: move default_monitor
+            configured: is_configured
+            launch: move launch
+        })
+    }
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.field_array("workspaces", { w =>
+                for entry in entries {
+                    entry.write_json(mut w)
+                }
+            })
+        }
+        return to_json_pretty(w.finish())?
+    }
+
+    let lines = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        let workspace_col = pad_right_chars(entry.workspace.to_str(), 3)
+        let monitor_col = pad_right_chars(entry.monitor, 12)
+        let note = if doc.workspace_monitor(entry.workspace).is_some() {
+            "(configured; default: ${entry.default_monitor})"
+        } else {
+            "(default)"
+        }
+        let line = match entry.launch {
+            .Some(launch) => {
+                let items = launch.to_vec()
+                if items.len() == 1 {
+                    "$workspace_col $monitor_col $note  launch=${items[0]}"
+                } else {
+                    let joined = std.text.join(items, ", ")
+                    "$workspace_col $monitor_col $note  launch=[$joined]"
+                }
+            }
+            .None => "$workspace_col $monitor_col $note"
+        }
+        lines.push(move line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn parse_workspaces_assign_args(
+    args: [str],
+) -> (OutputFormat, spaceman.WorkspaceId, str) fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if positional.len() != 2 {
+        fail Error {
+            kind: .Usage
+            message: "usage: spaceman workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]"
+        }
+    }
+    let workspace = parse_workspace_arg(positional[0])?
+    let monitor = positional[1].clone()
+    if spaceman.trimmed_unicode(monitor).is_empty() {
+        fail Error { message: "workspace $workspace monitor cannot be empty" }
+    }
+    (format, workspace, move monitor)
+}
+
+priv fn run_workspaces_assign(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, workspace, monitor) = parse_workspaces_assign_args(args)?
+    let path = resolve_config_path(path_override)?
+    apply_workspaces_assign_at(path, format, workspace, monitor)?
+}
+
+priv fn apply_workspaces_assign_at(
+    path: str,
+    format: OutputFormat,
+    workspace: spaceman.WorkspaceId,
+    monitor: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let _ = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        match find_workspace_index(doc.workspaces.view_of(), workspace) {
+            .Some(index) => {
+                doc.workspaces[index].monitor = .Some(monitor.clone())
+            }
+            .None => {
+                doc.workspaces.push(WorkspaceDocument {
+                    workspace
+                    monitor: .Some(monitor.clone())
+                    launch: .None
+                })
+            }
+        }
+        let change: EditChange = .Changed
+        .Ok(((), change))
+    })?
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.key("workspace")
+            workspace.write_json(mut w)
+            w.field_str("monitor", monitor)
+        }
+        to_json_pretty(w.finish())?
+    } else {
+        "assigned workspace $workspace -> $monitor"
+    }
+}
+
+priv fn run_workspaces_launch(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let format: OutputFormat = .Text
+    let clear = false
+    let positional: Vec<str> = []
+    let after_double_dash = false
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true
+            continue
+        }
+        if !after_double_dash && arg == "--json" {
+            format = .Json
+            continue
+        }
+        if !after_double_dash && arg == "--clear" {
+            clear = true
+            continue
+        }
+        if !after_double_dash && arg.starts_with("-") {
+            fail Error { message: "unknown option: $arg" }
+        }
+        positional.push(arg.clone())
+    }
+
+    let usage = "usage: spaceman workspaces launch <ws> (<bundle-id>... | --clear) [--json]"
+    let launch_target: (spaceman.WorkspaceId, Option<spaceman.config.WorkspaceLaunch>) =
+        if clear && positional.len() == 1 {
+            (parse_workspace_arg(positional[0])?, .None)
+        } else if !clear && positional.len() >= 2 {
+            let parsed_workspace = parse_workspace_arg(positional[0])?
+            let bundles = Vec.with_capacity<str>(positional.len() - 1)
+            for i in 1..positional.len() {
+                bundles.push(positional[i].clone())
+            }
+            let spec = try {
+                spaceman.config.WorkspaceLaunch.new(parsed_workspace, move bundles)?
+            } catch {
+                error => fail Error { message: error.to_str() }
+            }
+            let some_spec: Option<spaceman.config.WorkspaceLaunch> = .Some(move spec)
+            (parsed_workspace, move some_spec)
+        } else {
+            fail Error { message: usage }
+        }
+    let (workspace, launch) = move launch_target
+
+    let path = resolve_config_path(path_override)?
+    let changed = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        let index = find_workspace_index(doc.workspaces.view_of(), workspace)
+        let did_change = match index {
+            .Some(i) => match launch {
+                .Some(desired) => {
+                    let same = match doc.workspaces[i].launch {
+                        .Some(existing) => existing == desired
+                        .None => false
+                    }
+                    if same {
+                        false
+                    } else {
+                        doc.workspaces[i].launch = .Some(desired.clone())
+                        true
+                    }
+                }
+                .None => {
+                    let referenced_by_rule = is_workspace_referenced_by_rule(
+                        doc.rules.view_of(),
+                        workspace,
+                    )
+                    if doc.workspaces[i].launch.is_none() {
+                        false
+                    } else if doc.workspaces[i].monitor.is_some() {
+                        doc.workspaces[i].launch = .None
+                        true
+                    } else if workspace.letter().is_some() && !referenced_by_rule {
+                        doc.workspaces[i].launch = .None
+                        doc.workspaces[i].monitor = .Some(default_monitor_for(workspace))
+                        true
+                    } else {
+                        match try doc.workspaces.remove(i) {
+                            .Ok(_) => true
+                            .Err(_) => return .Err(Error {
+                                message: "workspace index out of range"
+                            })
+                        }
+                    }
+                }
+            }
+            .None => match launch {
+                .Some(desired) => {
+                    doc.workspaces.push(WorkspaceDocument {
+                        workspace
+                        monitor: .None
+                        launch: .Some(desired.clone())
+                    })
+                    true
+                }
+                .None => false
+            }
+        }
+        let edit_change: EditChange = if did_change { .Changed } else { .Unchanged }
+        .Ok((did_change, edit_change))
+    })?
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.key("workspace")
+            workspace.write_json(mut w)
+            match launch {
+                .Some(spec) => {
+                    w.key("launch")
+                    spec.write_json(mut w)
+                }
+                .None => w.field_null("launch")
+            }
+            if clear {
+                w.field_bool("cleared", changed)
+            }
+        }
+        to_json_pretty(w.finish())?
+    } else if launch is .Some(spec) {
+        let joined = std.text.join(spec.to_vec(), ", ")
+        "set workspace $workspace launch -> $joined"
+    } else if changed {
+        "cleared workspace $workspace launch"
+    } else {
+        "workspace $workspace has no launch app configured"
+    }
+}
+
+priv fn run_workspaces_clear(
+    args: [str],
+    path_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (format, positional) = split_json_flag(args)?
+    if positional.len() != 1 {
+        fail Error { message: "usage: spaceman workspaces clear <ws> [--json]" }
+    }
+    let workspace = parse_workspace_arg(positional[0])?
+    let default_monitor = default_monitor_for(workspace)
+
+    let path = resolve_config_path(path_override)?
+    let cleared = ConfigDocument.edit_locked(path, { mut doc: ConfigDocument =>
+        let referenced_by_rule = is_workspace_referenced_by_rule(doc.rules.view_of(), workspace)
+        let index = find_workspace_index(doc.workspaces.view_of(), workspace)
+        let did_clear = match index {
+            .Some(i) if doc.workspaces[i].launch.is_some() => {
+                let had_monitor = doc.workspaces[i].monitor.is_some()
+                doc.workspaces[i].monitor = .None
+                had_monitor
+            }
+            .Some(i) if workspace.number().is_some() || referenced_by_rule => {
+                match try doc.workspaces.remove(i) {
+                    .Ok(_) => true
+                    .Err(_) => return .Err(Error {
+                        message: "workspace index out of range"
+                    })
+                }
+            }
+            .Some(i) => {
+                let already_default = match doc.workspaces[i].monitor {
+                    .Some(existing) => existing == default_monitor
+                    .None => false
+                }
+                if already_default {
+                    false
+                } else {
+                    doc.workspaces[i].monitor = .Some(default_monitor.clone())
+                    true
+                }
+            }
+            .None => false
+        }
+        let edit_change: EditChange = if did_clear { .Changed } else { .Unchanged }
+        .Ok((did_clear, edit_change))
+    })?
+
+    if format == .Json {
+        let w = std.json.Writer.new()
+        w.object { w =>
+            w.field_str("path", path)
+            w.key("workspace")
+            workspace.write_json(mut w)
+            w.field_bool("cleared", cleared)
+            w.field_str("monitor", default_monitor)
+        }
+        to_json_pretty(w.finish())?
+    } else if cleared {
+        "cleared workspace $workspace (default: $default_monitor)"
+    } else {
+        "workspace $workspace already uses default ($default_monitor)"
+    }
+}

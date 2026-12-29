@@ -1,0 +1,1180 @@
+/// Thread-safe (`shareable`) macOS platform service (`Platform`) and its `Platform.Live` layer.
+///
+/// Safe to call from both the main thread and `fork` tasks (`worker`, `control`, login probe).
+/// Every `Platform.Live` operation and `WorkerNative` helper guards directly with
+/// `if !(std.os.target() is .MacOs)` so Linux builds strip all `spaceman_mac_*` symbols.
+///
+/// Privacy invariant: `observe_snapshot` and `window_rule_probe` decode directly from
+/// arena-allocated `[u8]` slices wiped with `std.mem.volatile_zero` via `defer`.
+namespace spaceman.macos
+
+priv const PLATFORM_OBSERVE_BUFFER_BYTES: u64 = 65_536u64
+priv const PLATFORM_DEFAULT_BUFFER_BYTES: u64 = 8_192u64
+priv const PLATFORM_SMALL_BUFFER_BYTES: u64 = 1_024u64
+priv const PLATFORM_ORDER_INITIAL_COUNT: u64 = 512u64
+
+/// Outcome of `Platform.restore_command_tab` once `CGSSetSymbolicHotKeyEnabled(..., true)` succeeds.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommandTabRestore {
+    Enabled
+    ReadbackOff
+}
+
+/// Oracle message when native Command-Tab and Command-Shift-Tab are confirmed enabled.
+pub const COMMAND_TAB_ENABLED_MESSAGE: str = "native \u{2318}Tab and \u{2318}\u{21e7}Tab are on"
+
+/// Oracle message when `CGSSetSymbolicHotKeyEnabled` succeeded but readback still reports off.
+pub const COMMAND_TAB_READBACK_OFF_MESSAGE: str = "asked macOS to turn \u{2318}Tab back on, but it still reads as off"
+
+/// Requested `SMAppService` Launch at Login mutation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoginItemOperation {
+    Toggle
+    Enable
+    Disable
+    OpenSettings
+}
+
+/// Monotonic Space, gesture, Mission Control, and app-unhide timestamps sampled together with
+/// `now_ns` in the same native clock domain (`0` means never observed).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpaceTimes {
+    pub now_ns: u64 = 0
+    pub changed_ns: u64 = 0
+    pub gesture_ns: u64 = 0
+    pub mission_control_ns: u64 = 0
+    pub unhidden_ns: u64 = 0
+}
+
+/// Converts a single native `CLOCK_UPTIME_RAW` timestamp (`0` = never observed) directly into an
+/// `Instant`. On macOS `std.sys.Clock.Live.now()` reads the exact same `CLOCK_UPTIME_RAW` counter,
+/// so no second clock read or re-anchoring offset is needed (avoiding preemption skew).
+pub fn SpaceTimes.to_instant(event_ns: u64) -> Option<std.time.Instant> {
+    if event_ns == 0 {
+        .None
+    } else {
+        .Some(std.time.Instant { ns: event_ns })
+    }
+}
+
+pub fn SpaceTimes.changed_at(times: SpaceTimes) -> Option<std.time.Instant> {
+    SpaceTimes.to_instant(times.changed_ns)
+}
+
+pub fn SpaceTimes.gesture_at(times: SpaceTimes) -> Option<std.time.Instant> {
+    SpaceTimes.to_instant(times.gesture_ns)
+}
+
+pub fn SpaceTimes.mission_control_at(times: SpaceTimes) -> Option<std.time.Instant> {
+    SpaceTimes.to_instant(times.mission_control_ns)
+}
+
+pub fn SpaceTimes.unhidden_at(times: SpaceTimes) -> Option<std.time.Instant> {
+    SpaceTimes.to_instant(times.unhidden_ns)
+}
+
+/// Converts Carbon modifier bits into `spaceman.Modifiers`.
+pub fn modifiers_from_carbon(bits: u32) -> spaceman.Modifiers {
+    spaceman.Modifiers {
+        command: (bits & spaceman.COMMAND_KEY) != 0
+        control: (bits & spaceman.CONTROL_KEY) != 0
+        option: (bits & spaceman.OPTION_KEY) != 0
+        shift: (bits & spaceman.SHIFT_KEY) != 0
+    }
+}
+
+/// Thread-safe macOS observation, window-write, focus, tab, session, and wakeup service.
+pub shareable service Platform {
+    // Runtime, wakeup, cancellation, and system info
+    fn wake_main()
+    fn cancel_open_menus()
+    fn log_write(formatted: str) -> bool
+    fn now_ns() -> u64
+    fn sleep_ms(ms: u64)
+    fn set_cancelled(state: spaceman.ToggleState)
+    fn is_cancelled() -> bool
+    fn accessibility_trusted() -> bool
+    fn permission_list_name() -> str
+    fn permission_drag_support() -> PermissionGuide.DragSupport
+    fn displays_asleep() -> bool
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology>
+    fn screen_locked() -> bool
+    fn space_times() -> SpaceTimes
+    fn secure_input_enabled() -> bool
+    fn secure_input() -> SecureInputState fails { Error }
+    fn command_tab_enabled() -> Option<bool>
+    fn restore_command_tab() -> CommandTabRestore fails { Error }
+    fn process_alive(pid: u32) -> bool
+    fn launch_application(bundle_id: str) -> bool
+    fn login_item_status() -> spaceman.runtime.LoginItemStatus fails { Error }
+    fn login_item_set(
+        operation: LoginItemOperation,
+    ) -> spaceman.runtime.LoginItemStatus fails { Error }
+
+    // Observation and WindowServer
+    fn snapshot(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { Error }
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { Error }
+    /// Scoped snapshot within an explicit `output` rectangle (used by `spaceman watch-window`).
+    fn snapshot_in_output(
+        cycle: u64,
+        output: spaceman.Rect,
+    ) -> spaceman.NativeObservation fails { Error }
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool
+    fn app_bundle_id(app: spaceman.AppInstanceId) -> Option<str>
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool
+    fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool
+    fn frame(
+        window: spaceman.PhysicalWindowId,
+    ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError }
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect>
+    fn modal_window_frame(window: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)>
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    fn onscreen_window_order() -> Option<Vec<u32>>
+    fn window_owners(
+        window_ids: std.BTreeSet<u32>,
+    ) -> Option<spaceman.runtime.WindowOwners>
+    fn modal_window_candidates() -> Option<Vec<spaceman.runtime.ModalWindowCandidate>>
+    fn windows_at_point(point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    fn is_rescuable_offscreen_window(
+        window: spaceman.PhysicalWindowId,
+    ) -> bool fails { spaceman.runtime.WindowAccessError }
+    fn window_rule_probe(
+        window: spaceman.PhysicalWindowId,
+    ) -> Option<spaceman.runtime.WindowRuleProbe>
+    fn focused_window() -> Option<spaceman.PhysicalWindowId>
+    fn frontmost_application() -> Option<spaceman.AppInstanceId>
+    fn frontmost_focus_is_desktop() -> bool
+    fn mission_control_active(outputs: spaceman.runtime.DisplayOutputs) -> bool
+    fn pointer_location() -> Option<(i32, i32)>
+    fn hover_window_at(
+        point: (i32, i32),
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32>
+    fn mouse_down() -> bool
+    fn any_mouse_button_down() -> bool
+    fn pointer_modifiers() -> spaceman.InputPort.PointerModifiers
+    fn recent_input() -> Option<spaceman.runtime.RecentInput>
+
+    // Window writes, focus, and tabs
+    fn set_position(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome
+    fn set_restore_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome
+    fn set_float_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome
+    fn set_parked_position(
+        move permit: spaceman.runtime.ParkPermit,
+    ) -> spaceman.runtime.ApplyOutcome
+    fn apply_observed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult>
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult>
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult>
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool
+    fn warp_pointer(point: (i32, i32)) -> bool
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult
+}
+
+/// Copies a non-sensitive overflowed reply from the calling thread's TLS pending slot, discarding
+/// the pending slot on any oversized, empty, or failed copy.
+priv fn platform_copy_pending_plain(
+    needed: u64,
+    operation: str,
+) -> Vec<u8> needs { WorkerNative } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+    if needed > WIRE_MAX_REPLY_BYTES {
+        WorkerNative.discard_pending()
+        fail Error.wire("$operation reply length $needed exceeds maximum")
+    }
+    if needed == 0 {
+        WorkerNative.discard_pending()
+        return []
+    }
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(needed, 0u8)
+        let rc = WorkerNative.copy_pending(mut buf)
+        if rc != SM_OK {
+            WorkerNative.discard_pending()
+            fail error_from_status(rc, operation)
+        }
+        let out = Vec.with_capacity_u8(needed)
+        out.push_bytes(buf)
+        out
+    }
+}
+
+priv fn platform_app_bundle_id(
+    app: spaceman.AppInstanceId,
+) -> Option<str> needs { WorkerNative } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if app.pid <= 0 { return .None }
+    let raw_app = abi_app_from(app)
+    let initial_capacity: u64 = 256u64
+    let max_capacity: u64 = 4096u64
+    provide { std.mem.Arena } {
+        let buffer: [u8] = std.slice.new<u8>(initial_capacity, 0u8)
+        let out_len: u64 = 0
+        let rc = WorkerNative.app_bundle_id(raw_app, mut buffer, mut out_len)
+        if rc == SM_OK && out_len > 0 && out_len <= initial_capacity {
+            return match try std.bytes.to_str(buffer[0u64..out_len]) {
+                .Ok(bundle_id) => .Some(move bundle_id)
+                .Err(_) => .None
+            }
+        }
+        if rc == SM_ERR_BUFFER_TOO_SMALL && out_len > 0 && out_len <= max_capacity {
+            let grown: [u8] = std.slice.new<u8>(out_len, 0u8)
+            let retry_len: u64 = 0
+            let retry_rc = WorkerNative.app_bundle_id(raw_app, mut grown, mut retry_len)
+            if retry_rc == SM_OK && retry_len > 0 && retry_len <= out_len {
+                return match try std.bytes.to_str(grown[0u64..retry_len]) {
+                    .Ok(bundle_id) => .Some(move bundle_id)
+                    .Err(_) => .None
+                }
+            }
+        }
+        .None
+    }
+}
+
+priv fn platform_permission_list_name() -> str needs { WorkerNative } {
+    if !(std.os.target() is .MacOs) { return PERMISSION_LIST_LEGACY.clone() }
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(256u64, 0u8)
+        let out_len: u64 = 0
+        let rc = WorkerNative.permission_guide_list_name(mut buf, mut out_len)
+        if rc == SM_OK && out_len > 0 && out_len <= 256u64 {
+            match try std.bytes.to_str(buf[0u64..out_len]) {
+                .Ok(name) => return name
+                .Err(_) => {}
+            }
+        } else if rc == SM_ERR_BUFFER_TOO_SMALL {
+            WorkerNative.discard_pending()
+        }
+        PERMISSION_LIST_LEGACY.clone()
+    }
+}
+
+priv fn platform_observe_raw(
+    cycle: u64,
+    output: spaceman.Rect,
+    cancel: spaceman.runtime.CancelPolicy,
+) -> spaceman.NativeObservation needs { WorkerNative } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+    let interruptible: u8 = match cancel {
+        .Interruptible => 1u8
+        .Uninterruptible => 0u8
+    }
+    let raw_output = abi_rect_from(output)
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(PLATFORM_OBSERVE_BUFFER_BYTES, 0u8)
+        defer wire_wipe_slice(mut buf)
+        let out_len: u64 = 0
+        let rc = WorkerNative.observe_snapshot(
+            cycle,
+            raw_output,
+            interruptible,
+            mut buf,
+            mut out_len,
+        )
+        if rc == SM_OK {
+            if out_len > PLATFORM_OBSERVE_BUFFER_BYTES {
+                fail Error.wire("observe_snapshot exceeded buffer capacity")
+            }
+            return observe_decode_observation(buf[0u64..out_len])?
+        }
+        if rc == SM_ERR_BUFFER_TOO_SMALL {
+            if out_len > WIRE_MAX_REPLY_BYTES {
+                WorkerNative.discard_pending()
+                fail Error.wire("observe_snapshot reply length $out_len exceeds maximum")
+            }
+            let big: [u8] = std.slice.new<u8>(out_len, 0u8)
+            defer wire_wipe_slice(mut big)
+            let copy_rc = WorkerNative.copy_pending(mut big)
+            if copy_rc != SM_OK {
+                WorkerNative.discard_pending()
+                fail error_from_status(copy_rc, "observe_snapshot")
+            }
+            return observe_decode_observation(big)?
+        }
+        if rc == SM_ERR_PERMISSION {
+            let list_name = platform_permission_list_name()
+            let message = spaceman.runtime.SnapshotError.format_with_list_name(
+                .AccessibilityPermissionRequired,
+                list_name,
+            )
+            fail Error.new(.PermissionRequired, message)
+        }
+        if rc == SM_ERR_UNAVAILABLE {
+            fail Error.new(
+                .Unavailable,
+                spaceman.runtime.SnapshotError.WindowListUnavailable.to_str(),
+            )
+        }
+        if rc == SM_ERR_CANCELLED {
+            fail Error.new(.Cancelled, spaceman.runtime.SnapshotError.Cancelled.to_str())
+        }
+        fail error_from_status(rc, "observe_snapshot")
+    }
+}
+
+priv fn platform_read_window_frames(
+    onscreen_only: u8,
+) -> Option<std.BTreeMap<u32, spaceman.Rect>> needs { WorkerNative } {
+    if !(std.os.target() is .MacOs) { return .None }
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
+        let out_len: u64 = 0
+        let rc = WorkerNative.window_server_frames(onscreen_only, mut buf, mut out_len)
+        if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
+            return match try observe_decode_window_frames(buf[0u64..out_len]) {
+                .Ok(frames) => .Some(move frames)
+                .Err(_) => .None
+            }
+        }
+        if rc == SM_ERR_BUFFER_TOO_SMALL {
+            return match try platform_copy_pending_plain(out_len, "window_server_frames") {
+                .Ok(raw) => match try observe_decode_window_frames(raw) {
+                    .Ok(frames) => .Some(move frames)
+                    .Err(_) => .None
+                }
+                .Err(_) => .None
+            }
+        }
+        .None
+    }
+}
+
+priv fn platform_screens_from_outputs(
+    outputs: spaceman.runtime.DisplayOutputs,
+) -> Vec<SmRect> {
+    let screens = outputs.screens()
+    let out = Vec.with_capacity<SmRect>(screens.len())
+    for rect in screens {
+        out.push(abi_rect_from(rect))
+    }
+    out
+}
+
+priv fn platform_apply_batch(
+    placements: [spaceman.Placement],
+    settings: spaceman.Settings,
+    dragged: Option<spaceman.PhysicalWindowId>,
+    first_app: Option<spaceman.AppInstanceId>,
+    observed_only: u8,
+    cancel: spaceman.runtime.CancelPolicy,
+) -> Vec<spaceman.runtime.ApplyResult> needs { WorkerNative } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let raw_placements = Vec.with_capacity<SmPlacement>(placements.len())
+    for placement in placements {
+        if placement.window is .Some(window) {
+            raw_placements.push(SmPlacement {
+                window: abi_window_from(window)
+                frame: abi_rect_from(placement.frame)
+                slot_id: placement.slot.raw
+                flags: 0
+                reserved: 0
+            })
+        }
+    }
+    if raw_placements.is_empty() {
+        return []
+    }
+    let (raw_dragged, has_dragged) = match dragged {
+        .Some(window) => (abi_window_from(window), 1u8)
+        .None => (abi_window_zero(), 0u8)
+    }
+    let (raw_first, has_first) = match first_app {
+        .Some(app) => (abi_app_from(app), 1u8)
+        .None => (abi_app_zero(), 0u8)
+    }
+    let interruptible: u8 = match cancel {
+        .Interruptible => 1u8
+        .Uninterruptible => 0u8
+    }
+    let options = SmApplyOptions {
+        output: abi_rect_from(settings.output)
+        dragged: raw_dragged
+        first_app: raw_first
+        frame_tolerance: settings.frame_tolerance
+        has_dragged
+        has_first_app: has_first
+        observed_only
+        cancel_interruptible: interruptible
+    }
+    let zero_result = SmApplyResult {
+        window: abi_window_zero()
+        target: abi_rect_zero()
+        actual: abi_rect_zero()
+        outcome: SM_OUTCOME_UNAVAILABLE
+        has_actual: 0
+    }
+    let count = raw_placements.len()
+    provide { std.mem.Arena } {
+        let raw_results: [SmApplyResult] = std.slice.new<SmApplyResult>(count, zero_result)
+        let out_count: u64 = 0
+        let rc = WorkerNative.apply_managed(raw_placements, options, mut raw_results, mut out_count)
+        if rc != SM_OK && rc != SM_ERR_CANCELLED {
+            let fallback = Vec.with_capacity<spaceman.runtime.ApplyResult>(count)
+            for item in raw_placements {
+                fallback.push(spaceman.runtime.ApplyResult {
+                    window: abi_window_to(item.window)
+                    target: abi_rect_to(item.frame)
+                    actual: .None
+                    outcome: .Unavailable
+                })
+            }
+            return fallback
+        }
+        let n = std.num.min(out_count, count)
+        let out = Vec.with_capacity<spaceman.runtime.ApplyResult>(n)
+        for i in 0..n {
+            let item = raw_results[i]
+            let actual: Option<spaceman.Rect> = if item.has_actual != 0 {
+                .Some(abi_rect_to(item.actual))
+            } else {
+                .None
+            }
+            out.push(spaceman.runtime.ApplyResult {
+                window: abi_window_to(item.window)
+                target: abi_rect_to(item.target)
+                actual
+                outcome: abi_apply_outcome_from_raw(item.outcome)
+            })
+        }
+        out
+    }
+}
+
+/// Live macOS provider for `Platform` (stateless, `shareable`).
+pub layer Platform.Live: Platform needs { WorkerNative } {
+    fn wake_main() {
+        if !(std.os.target() is .MacOs) { return }
+        WorkerNative.wake_main()
+    }
+
+    fn cancel_open_menus() {
+        if !(std.os.target() is .MacOs) { return }
+        WorkerNative.cancel_open_menus()
+    }
+
+    fn log_write(formatted: str) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.log_write(formatted) != 0u8
+    }
+
+    fn now_ns() -> u64 {
+        if !(std.os.target() is .MacOs) { return 0 }
+        WorkerNative.now_ns()
+    }
+
+    fn sleep_ms(ms: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WorkerNative.sleep_ms(ms)
+    }
+
+    fn set_cancelled(state: spaceman.ToggleState) {
+        if !(std.os.target() is .MacOs) { return }
+        WorkerNative.cancel_set(if state.is_on() { 1u8 } else { 0u8 })
+    }
+
+    fn is_cancelled() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.cancel_get() != 0u8
+    }
+
+    fn accessibility_trusted() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.accessibility_trusted() != 0u8
+    }
+
+    fn permission_list_name() -> str {
+        if !(std.os.target() is .MacOs) { return PERMISSION_LIST_LEGACY.clone() }
+        platform_permission_list_name()
+    }
+
+    fn permission_drag_support() -> PermissionGuide.DragSupport {
+        if !(std.os.target() is .MacOs) { return .Supported }
+        if WorkerNative.permission_guide_drag_supported() != 0u8 {
+            .Supported
+        } else {
+            .Protected
+        }
+    }
+
+    fn displays_asleep() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.displays_asleep() != 0u8
+    }
+
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let raw = SmTopology { builtin: 0, external: 0 }
+        let rc = WorkerNative.display_topology(mut raw)
+        if rc != SM_OK {
+            return .None
+        }
+        .Some(spaceman.runtime.DisplayTopology {
+            builtin: raw.builtin.to_u64()
+            external: raw.external.to_u64()
+        })
+    }
+
+    fn screen_locked() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.screen_locked() != 0u8
+    }
+
+    fn space_times() -> SpaceTimes {
+        if !(std.os.target() is .MacOs) { return SpaceTimes {} }
+        let raw = SmSpaceTimes {
+            now_ns: 0
+            changed_ns: 0
+            gesture_ns: 0
+            mission_control_ns: 0
+            unhidden_ns: 0
+        }
+        WorkerNative.space_times(mut raw)
+        SpaceTimes {
+            now_ns: raw.now_ns
+            changed_ns: raw.changed_ns
+            gesture_ns: raw.gesture_ns
+            mission_control_ns: raw.mission_control_ns
+            unhidden_ns: raw.unhidden_ns
+        }
+    }
+
+    fn secure_input_enabled() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.secure_input_enabled() != 0u8
+    }
+
+    fn secure_input() -> SecureInputState fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(PLATFORM_SMALL_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = WorkerNative.secure_input(mut buf, mut out_len)
+            if rc == SM_OK {
+                if out_len > PLATFORM_SMALL_BUFFER_BYTES {
+                    fail Error.wire("secure_input exceeded buffer capacity")
+                }
+                return observe_decode_secure_input(buf[0u64..out_len])?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "secure_input")?
+                return observe_decode_secure_input(raw)?
+            }
+            fail error_from_status(rc, "secure_input")
+        }
+    }
+
+    fn command_tab_enabled() -> Option<bool> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let rc = WorkerNative.command_tab_enabled()
+        if rc < 0i32 {
+            .None
+        } else if rc == 0i32 {
+            .Some(false)
+        } else {
+            .Some(true)
+        }
+    }
+
+    fn restore_command_tab() -> CommandTabRestore fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let hotkey: u32 = 0u32
+        let cg_error: i32 = 0i32
+        let rc: i32 = WorkerNative.restore_command_tab(mut hotkey, mut cg_error)
+        if rc == SM_OK {
+            .Enabled
+        } else if rc == SM_RESTORE_READBACK_OFF {
+            .ReadbackOff
+        } else if rc == SM_ERR_UNAVAILABLE {
+            fail Error.new(.Unavailable, "SkyLight's symbolic hotkey functions are unavailable")
+        } else if rc == SM_ERR_FAILED {
+            fail Error.new(.Failed, "CGSSetSymbolicHotKeyEnabled($hotkey, true) failed ($cg_error)")
+        } else {
+            fail error_from_status(rc, "restore_command_tab")
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.process_alive(pid) != 0u8
+    }
+
+    fn launch_application(bundle_id: str) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.launch_application(bundle_id) != 0u8
+    }
+
+    fn login_item_status() -> spaceman.runtime.LoginItemStatus fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        abi_login_status_from_raw(WorkerNative.login_item_status())?
+    }
+
+    fn login_item_set(
+        operation: LoginItemOperation,
+    ) -> spaceman.runtime.LoginItemStatus fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let op: u8 = match operation {
+            .Toggle => SM_LOGIN_OP_TOGGLE
+            .Enable => SM_LOGIN_OP_ENABLE
+            .Disable => SM_LOGIN_OP_DISABLE
+            .OpenSettings => SM_LOGIN_OP_OPEN_SETTINGS
+        }
+        provide { std.mem.Arena } {
+            let err_buf: [u8] = std.slice.new<u8>(PLATFORM_SMALL_BUFFER_BYTES, 0u8)
+            let err_len: u64 = 0
+            let rc = WorkerNative.login_item_set(op, mut err_buf, mut err_len)
+            if rc >= 0i32 {
+                return abi_login_status_from_raw(rc)?
+            }
+            if err_len > 0 && err_len <= PLATFORM_SMALL_BUFFER_BYTES {
+                match try std.bytes.to_str(err_buf[0u64..err_len]) {
+                    .Ok(message) => fail Error.new(error_kind_from_status(rc), message)
+                    .Err(_) => {}
+                }
+            }
+            fail error_from_status(rc, "login_item_set")
+        }
+    }
+
+    fn snapshot(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        platform_observe_raw(cycle, outputs.screen_union(), .Uninterruptible)?
+    }
+
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: spaceman.runtime.DisplayOutputs,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        match try platform_observe_raw(cycle, outputs.screen_union(), cancel) {
+            .Ok(observation) => .Some(move observation)
+            .Err(err) => {
+                if err.kind is .Cancelled {
+                    .None
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+
+    fn snapshot_in_output(
+        cycle: u64,
+        output: spaceman.Rect,
+    ) -> spaceman.NativeObservation fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        platform_observe_raw(cycle, output, .Uninterruptible)?
+    }
+
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.is_process_running(abi_app_from(app)) != 0u8
+    }
+
+    fn app_bundle_id(app: spaceman.AppInstanceId) -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        platform_app_bundle_id(app)
+    }
+
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.confirms_no_windows(abi_app_from(app)) != 0u8
+    }
+
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.confirms_set_aside(abi_window_from(window)) != 0u8
+    }
+
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.confirms_native_fullscreen(abi_window_from(window)) != 0u8
+    }
+
+    fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.confirms_app_native_fullscreen(abi_app_from(app)) != 0u8
+    }
+
+    fn frame(
+        window: spaceman.PhysicalWindowId,
+    ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {
+        if !(std.os.target() is .MacOs) { fail .Unavailable }
+        let out = abi_rect_zero()
+        let rc = WorkerNative.window_frame(abi_window_from(window), mut out)
+        if rc == SM_OK {
+            abi_rect_to(out)
+        } else if rc == SM_ERR_GONE {
+            fail .Gone
+        } else {
+            fail .Unavailable
+        }
+    }
+
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = abi_rect_zero()
+        let layer: i64 = 0
+        let rc = WorkerNative.window_server_frame(abi_window_from(window), mut out, mut layer)
+        if rc == SM_OK { .Some(abi_rect_to(out)) } else { .None }
+    }
+
+    fn modal_window_frame(window: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = abi_rect_zero()
+        let layer: i64 = 0
+        let rc = WorkerNative.modal_window_frame(abi_window_from(window), mut out, mut layer)
+        if rc == SM_OK { .Some((abi_rect_to(out), layer)) } else { .None }
+    }
+
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        if !(std.os.target() is .MacOs) { return .None }
+        platform_read_window_frames(0u8)
+    }
+
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        if !(std.os.target() is .MacOs) { return .None }
+        platform_read_window_frames(1u8)
+    }
+
+    fn onscreen_window_order() -> Option<Vec<u32>> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let capacity = PLATFORM_ORDER_INITIAL_COUNT
+        for _ in 0..3 {
+            let needed: u64 = 0
+            let done: Option<Option<Vec<u32>>> = provide { std.mem.Arena } {
+                let buf: [u32] = std.slice.new<u32>(capacity, 0u32)
+                let out_len: u64 = 0
+                let rc = WorkerNative.onscreen_window_order(mut buf, mut out_len)
+                if rc == SM_OK && out_len <= capacity {
+                    let out = Vec.with_capacity<u32>(out_len)
+                    for i in 0..out_len {
+                        out.push(buf[i])
+                    }
+                    .Some(.Some(move out))
+                } else if rc == SM_ERR_BUFFER_TOO_SMALL && out_len <= 1_048_576u64 {
+                    needed = out_len + 64u64
+                    .None
+                } else {
+                    .Some(.None)
+                }
+            }
+            if done is .Some(result) {
+                return result
+            }
+            capacity = needed
+        }
+        .None
+    }
+
+    fn window_owners(
+        window_ids: std.BTreeSet<u32>,
+    ) -> Option<spaceman.runtime.WindowOwners> {
+        if !(std.os.target() is .MacOs) { return .None }
+        if window_ids.is_empty() {
+            return .Some(spaceman.runtime.WindowOwners.empty())
+        }
+        let ids = window_ids.to_vec_cloned()
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = WorkerNative.window_owners(ids, mut buf, mut out_len)
+            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
+                return match try observe_decode_window_owners(buf[0u64..out_len]) {
+                    .Ok(owners) => .Some(move owners)
+                    .Err(_) => .None
+                }
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                return match try platform_copy_pending_plain(out_len, "window_owners") {
+                    .Ok(raw) => match try observe_decode_window_owners(raw) {
+                        .Ok(owners) => .Some(move owners)
+                        .Err(_) => .None
+                    }
+                    .Err(_) => .None
+                }
+            }
+            .None
+        }
+    }
+
+    fn modal_window_candidates() -> Option<Vec<spaceman.runtime.ModalWindowCandidate>> {
+        if !(std.os.target() is .MacOs) { return .None }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = WorkerNative.modal_window_candidates(mut buf, mut out_len)
+            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
+                return match try observe_decode_modal_candidates(buf[0u64..out_len]) {
+                    .Ok(items) => .Some(move items)
+                    .Err(_) => .None
+                }
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                return match try platform_copy_pending_plain(out_len, "modal_window_candidates") {
+                    .Ok(raw) => match try observe_decode_modal_candidates(raw) {
+                        .Ok(items) => .Some(move items)
+                        .Err(_) => .None
+                    }
+                    .Err(_) => .None
+                }
+            }
+            .None
+        }
+    }
+
+    fn windows_at_point(point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+        if !(std.os.target() is .MacOs) { return [] }
+        let raw_point = SmPoint { x: point.0, y: point.1 }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = WorkerNative.windows_at_point(raw_point, mut buf, mut out_len)
+            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
+                return match try observe_decode_windows_at_point(buf[0u64..out_len]) {
+                    .Ok(items) => items
+                    .Err(_) => []
+                }
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                return match try platform_copy_pending_plain(out_len, "windows_at_point") {
+                    .Ok(raw) => match try observe_decode_windows_at_point(raw) {
+                        .Ok(items) => items
+                        .Err(_) => []
+                    }
+                    .Err(_) => []
+                }
+            }
+            []
+        }
+    }
+
+    fn is_rescuable_offscreen_window(
+        window: spaceman.PhysicalWindowId,
+    ) -> bool fails { spaceman.runtime.WindowAccessError } {
+        if !(std.os.target() is .MacOs) { fail .Unavailable }
+        let rescuable: u8 = 0
+        let rc = WorkerNative.is_rescuable_offscreen(abi_window_from(window), mut rescuable)
+        if rc == SM_OK {
+            rescuable != 0u8
+        } else if rc == SM_ERR_GONE {
+            fail .Gone
+        } else {
+            fail .Unavailable
+        }
+    }
+
+    fn window_rule_probe(
+        window: spaceman.PhysicalWindowId,
+    ) -> Option<spaceman.runtime.WindowRuleProbe> {
+        if !(std.os.target() is .MacOs) { return .None }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
+            defer wire_wipe_slice(mut buf)
+            let out_len: u64 = 0
+            let rc = WorkerNative.window_rule_probe(abi_window_from(window), mut buf, mut out_len)
+            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
+                return match try observe_decode_window_rule_probe(buf[0u64..out_len]) {
+                    .Ok(probe) => .Some(move probe)
+                    .Err(_) => .None
+                }
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                if out_len > WIRE_MAX_REPLY_BYTES {
+                    WorkerNative.discard_pending()
+                    return .None
+                }
+                let big: [u8] = std.slice.new<u8>(out_len, 0u8)
+                defer wire_wipe_slice(mut big)
+                if WorkerNative.copy_pending(mut big) != SM_OK {
+                    WorkerNative.discard_pending()
+                    return .None
+                }
+                return match try observe_decode_window_rule_probe(big) {
+                    .Ok(probe) => .Some(move probe)
+                    .Err(_) => .None
+                }
+            }
+            .None
+        }
+    }
+
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = abi_window_zero()
+        if WorkerNative.focused_window(mut out) == SM_OK {
+            .Some(abi_window_to(out))
+        } else {
+            .None
+        }
+    }
+
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = abi_app_zero()
+        if WorkerNative.frontmost_app(mut out) == SM_OK {
+            .Some(abi_app_to(out))
+        } else {
+            .None
+        }
+    }
+
+    fn frontmost_focus_is_desktop() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.frontmost_is_desktop() != 0u8
+    }
+
+    fn mission_control_active(outputs: spaceman.runtime.DisplayOutputs) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        let screens = platform_screens_from_outputs(outputs)
+        WorkerNative.mission_control_active(screens) != 0u8
+    }
+
+    fn pointer_location() -> Option<(i32, i32)> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let out = SmPoint { x: 0, y: 0 }
+        if WorkerNative.pointer_location(mut out) == SM_OK {
+            .Some((out.x, out.y))
+        } else {
+            .None
+        }
+    }
+
+    fn hover_window_at(
+        point: (i32, i32),
+        outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let screens = platform_screens_from_outputs(outputs)
+        let raw_point = SmPoint { x: point.0, y: point.1 }
+        let window_id: u32 = 0
+        if WorkerNative.hover_window_at(raw_point, screens, mut window_id) == SM_OK {
+            .Some(window_id)
+        } else {
+            .None
+        }
+    }
+
+    fn mouse_down() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.left_mouse_down() != 0u8
+    }
+
+    fn any_mouse_button_down() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.mouse_buttons() != 0
+    }
+
+    fn pointer_modifiers() -> spaceman.InputPort.PointerModifiers {
+        if !(std.os.target() is .MacOs) {
+            return spaceman.InputPort.PointerModifiers {
+                modifiers: spaceman.Modifiers {}
+                mouse: .Up
+            }
+        }
+        let mods = modifiers_from_carbon(WorkerNative.held_modifiers())
+        let mouse: spaceman.MouseButton = if WorkerNative.mouse_buttons() != 0 {
+            .Down
+        } else {
+            .Up
+        }
+        spaceman.InputPort.PointerModifiers { modifiers: mods, mouse }
+    }
+
+    fn recent_input() -> Option<spaceman.runtime.RecentInput> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let raw = SmRecentInput {
+            key_down: 0.0
+            mouse_down: 0.0
+            modifiers_changed: 0.0
+            flags: 0
+        }
+        if WorkerNative.recent_input(mut raw) != SM_OK {
+            return .None
+        }
+        .Some(spaceman.runtime.RecentInput {
+            key_down: raw.key_down
+            mouse_down: raw.mouse_down
+            modifiers_changed: raw.modifiers_changed
+            command_held: (raw.flags & SM_RECENT_INPUT_COMMAND_HELD) != 0
+        })
+    }
+
+    fn set_position(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        if !(std.os.target() is .MacOs) { return .Unavailable }
+        abi_apply_outcome_from_raw(WorkerNative.set_window_frame(
+            abi_window_from(window),
+            abi_rect_from(target),
+            SM_FRAME_MODE_POSITION,
+        ))
+    }
+
+    fn set_restore_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        if !(std.os.target() is .MacOs) { return .Unavailable }
+        abi_apply_outcome_from_raw(WorkerNative.set_window_frame(
+            abi_window_from(window),
+            abi_rect_from(target),
+            SM_FRAME_MODE_RESTORE,
+        ))
+    }
+
+    fn set_float_frame(
+        window: spaceman.PhysicalWindowId,
+        target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        if !(std.os.target() is .MacOs) { return .Unavailable }
+        abi_apply_outcome_from_raw(WorkerNative.set_window_frame(
+            abi_window_from(window),
+            abi_rect_from(target),
+            SM_FRAME_MODE_FLOAT,
+        ))
+    }
+
+    fn set_parked_position(
+        move permit: spaceman.runtime.ParkPermit,
+    ) -> spaceman.runtime.ApplyOutcome {
+        let write = permit.into_write()
+        if !(std.os.target() is .MacOs) { return .Unavailable }
+        abi_apply_outcome_from_raw(WorkerNative.set_window_frame(
+            abi_window_from(write.window),
+            abi_rect_from(write.target),
+            SM_FRAME_MODE_PARKED,
+        ))
+    }
+
+    fn apply_observed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        if !(std.os.target() is .MacOs) { return [] }
+        let front = abi_app_zero()
+        let first_app: Option<spaceman.AppInstanceId> =
+            if WorkerNative.frontmost_app(mut front) == SM_OK {
+                .Some(abi_app_to(front))
+            } else {
+                .None
+            }
+        platform_apply_batch(placements, settings, .None, first_app, 1u8, cancel)
+    }
+
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        if !(std.os.target() is .MacOs) { return [] }
+        let front = abi_app_zero()
+        let first_app: Option<spaceman.AppInstanceId> =
+            if WorkerNative.frontmost_app(mut front) == SM_OK {
+                .Some(abi_app_to(front))
+            } else {
+                .None
+            }
+        platform_apply_batch(placements, settings, .None, first_app, 0u8, cancel)
+    }
+
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        if !(std.os.target() is .MacOs) { return [] }
+        platform_apply_batch(
+            placements,
+            settings,
+            .Some(dragged),
+            .Some(dragged.app),
+            0u8,
+            cancel,
+        )
+    }
+
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.raise_window(abi_window_from(window)) != 0u8
+    }
+
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.focus_window(abi_window_from(window)) != 0u8
+    }
+
+    fn warp_pointer(point: (i32, i32)) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.warp_pointer(SmPoint { x: point.0, y: point.1 }) != 0u8
+    }
+
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.window_has_multiple_tabs(abi_window_from(window)) != 0u8
+    }
+
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
+        if !(std.os.target() is .MacOs) { return .SingleTabOrUnsupported }
+        provide { std.mem.Arena } {
+            let err_buf: [u8] = std.slice.new<u8>(PLATFORM_SMALL_BUFFER_BYTES, 0u8)
+            let err_len: u64 = 0
+            let rc = WorkerNative.detach_tab(abi_window_from(window), mut err_buf, mut err_len)
+            if rc == SM_TAB_DETACHED {
+                return .Detached
+            }
+            if rc == SM_TAB_SINGLE_OR_UNSUPPORTED {
+                return .SingleTabOrUnsupported
+            }
+            let message = if err_len > 0 && err_len <= PLATFORM_SMALL_BUFFER_BYTES {
+                match try std.bytes.to_str(err_buf[0u64..err_len]) {
+                    .Ok(text) => text
+                    .Err(_) => "failed to detach tab (status $rc)"
+                }
+            } else {
+                "failed to detach tab (status $rc)"
+            }
+            .Error { message }
+        }
+    }
+}

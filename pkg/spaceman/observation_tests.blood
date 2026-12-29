@@ -1,0 +1,121 @@
+namespace spaceman
+
+priv const PRIVATE_TITLE: str = "Private document"
+priv const PRIVATE_DOCUMENT: str = "file:///Users/example/private/secret.rs"
+
+priv fn sample_observations(
+    move title: Option<str>,
+    move document: Option<str>,
+) -> (ObservedWindow, AppObservation, NativeObservation) {
+    let app_id = AppInstanceId.new(1, 1)
+    let win_id = PhysicalWindowId.new(app_id, 1)
+    let window = ObservedWindow {
+        id: win_id
+        frame: Rect.new(10, 20, 800, 600)
+        resizable: false
+        title: move title
+        document: move document
+    }
+    let app = AppObservation.Complete {
+        app: ObservedApplication {
+            id: app_id
+            bundle_id: "org.example.observation-test"
+        }
+        focused: .Some(win_id)
+        windows: [window.clone()]
+    }
+    let native = NativeObservation {
+        cycle: 1
+        mouse_down: false
+        applications: [app.clone()]
+    }
+    (move window, move app, move native)
+}
+
+test "diagnostics do not show window titles or documents" {
+    let cases: Vec<(Option<str>, Option<str>)> = [
+        (.None, .None),
+        (.Some(PRIVATE_TITLE.clone()), .Some(PRIVATE_DOCUMENT.clone())),
+    ]
+    for pair in move cases {
+        let (title, document) = move pair
+        let (window, app, native) = sample_observations(move title, move document)
+        let rendered: Vec<str> = [
+            std.text.show(window),
+            std.text.show(app),
+            std.text.show(native),
+        ]
+        for text in rendered {
+            assert !text.contains(PRIVATE_TITLE)
+            assert !text.contains("title:")
+            assert !text.contains(PRIVATE_DOCUMENT)
+            assert !text.contains("document:")
+            assert text.contains("ObservedWindow")
+            assert text.contains("pid: 1")
+            assert text.contains("launched_at: 1")
+            assert text.contains("window_id: 1")
+            assert text.contains("x: 10")
+            assert text.contains("y: 20")
+            assert text.contains("width: 800")
+            assert text.contains("height: 600")
+            assert text.contains("resizable: false")
+        }
+    }
+}
+
+test "diagnostics do not serialize or deserialize window titles or documents" {
+    let (window, app, native) = sample_observations(
+        .Some(PRIVATE_TITLE.clone()),
+        .Some(PRIVATE_DOCUMENT.clone()),
+    )
+    let win_json = window.to_json_str()
+    let app_json = app.to_json_str()
+    let native_json = native.to_json_str()
+    let encoded: Vec<str> = [
+        win_json.clone(),
+        format_json_pretty(win_json)?,
+        app_json.clone(),
+        format_json_pretty(app_json)?,
+        native_json.clone(),
+        format_json_pretty(native_json)?,
+    ]
+    for json in encoded {
+        assert !json.contains(PRIVATE_TITLE)
+        assert !json.contains("\"title\"")
+        assert !json.contains(PRIVATE_DOCUMENT)
+        assert !json.contains("\"document\"")
+    }
+    let restored = ObservedWindow.from_json_str(win_json)?
+    assert restored.title.is_none()
+    assert restored.document.is_none()
+    assert restored.id == window.id
+    assert restored.frame == window.frame
+    assert restored.resizable == window.resizable
+
+    // Even if an input JSON includes title/document, decoding drops both.
+    let injected = "{\"id\":{\"app\":{\"pid\":1,\"launched_at\":1},\"window_id\":1},\"frame\":{\"x\":10,\"y\":20,\"width\":800,\"height\":600},\"title\":\"Private document\",\"document\":\"file:///secret\"}"
+    let stripped = ObservedWindow.from_json_str(injected)?
+    assert stripped.title.is_none()
+    assert stripped.document.is_none()
+    assert stripped.resizable
+}
+
+test "diagnostics preserve window titles and documents in memory" {
+    let (window, app, native) = sample_observations(
+        .Some(PRIVATE_TITLE.clone()),
+        .Some(PRIVATE_DOCUMENT.clone()),
+    )
+    assert !std.text.show(window).is_empty()
+    assert !std.text.show(app).is_empty()
+    assert !std.text.show(native).is_empty()
+    assert !native.to_json_str().is_empty()
+    assert window.title == .Some(PRIVATE_TITLE.clone())
+    assert window.document == .Some(PRIVATE_DOCUMENT.clone())
+    assert app.app_id() == AppInstanceId.new(1, 1)
+    if app is .Complete { windows, .. } {
+        assert windows[0].title == .Some(PRIVATE_TITLE.clone())
+        assert windows[0].document == .Some(PRIVATE_DOCUMENT.clone())
+    } else {
+        assert false
+    }
+}

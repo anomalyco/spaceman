@@ -1,0 +1,628 @@
+namespace spaceman
+
+priv fn sample_memory_frame(x: i32) -> Rect {
+    Rect { x, y: 0, width: 400, height: 300 }
+}
+
+priv fn sample_memory_placed(workspace: u8, x: i32) -> RememberedWindow fails { WorkspaceId.Error } {
+    RememberedWindow {
+        workspace: WorkspaceId.new(workspace)?
+        frame: sample_memory_frame(x)
+    }
+}
+
+priv fn sample_memory_placed_with(
+    workspace: u8,
+    x: i32,
+    move document: Option<str>,
+    move title: Option<str>,
+) -> RememberedWindow fails { WorkspaceId.Error } {
+    RememberedWindow {
+        workspace: WorkspaceId.new(workspace)?
+        frame: sample_memory_frame(x)
+        document: move document
+        title: move title
+    }
+}
+
+priv fn sample_memory_cand(
+    id: u32,
+    frame: Rect,
+    move document: Option<str>,
+    move title: Option<str>,
+) -> WindowCandidate<u32> {
+    WindowCandidate {
+        id
+        frame
+        document: move document
+        title: move title
+    }
+}
+
+priv fn sample_memory_float_entry(
+    workspace: u8,
+    frame: Rect,
+    title: str,
+) -> RememberedWindow fails { WorkspaceId.Error } {
+    RememberedWindow {
+        workspace: WorkspaceId.new(workspace)?
+        frame
+        floating: true
+        title: .Some(title.clone())
+    }
+}
+
+priv fn sample_memory_note(
+    workspace: u8,
+    width: i32,
+    height: i32,
+) -> RememberedWindow fails { WorkspaceId.Error } {
+    RememberedWindow {
+        workspace: WorkspaceId.new(workspace)?
+        frame: Rect { x: 40 * workspace.to_i32(), y: 60, width, height }
+        floating: true
+    }
+}
+
+priv fn sample_memory_padded_bundle(index: u64) -> str {
+    if index < 10 {
+        "com.example.app00$index"
+    } else if index < 100 {
+        "com.example.app0$index"
+    } else {
+        "com.example.app$index"
+    }
+}
+
+test "generic tokens table is sorted" {
+    for i in 0..(FUZZY_GENERIC_TOKENS.len() - 1) {
+        assert FUZZY_GENERIC_TOKENS[i] < FUZZY_GENERIC_TOKENS[i + 1]
+    }
+}
+
+test "exact document wins over same size windows in reverse order" {
+    let same = sample_memory_frame(0)
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(
+            1,
+            0,
+            .Some("file:///Users/example/code/spaceman"),
+            .Some("spaceman \u{2014} Cargo.toml"),
+        )?,
+        sample_memory_placed_with(
+            3,
+            0,
+            .Some("file:///Users/example/code/opencode"),
+            .Some("opencode \u{2014} package.json"),
+        )?,
+    ]
+    // Reopened in reverse creation order with different active file tabs (titles changed),
+    // identical frames, and matching AXDocument URLs.
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(
+            10,
+            same,
+            .Some("file:///Users/example/code/opencode"),
+            .Some("opencode \u{2014} README.md"),
+        ),
+        sample_memory_cand(
+            20,
+            same,
+            .Some("file:///Users/example/code/spaceman"),
+            .Some("spaceman \u{2014} src/main.rs"),
+        ),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 1), (20, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "exact normalized title wins over same size windows in reverse order" {
+    let same = sample_memory_frame(0)
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some("Spaceman Docs"))?,
+        sample_memory_placed_with(4, 0, .None, .Some("Linear \u{2014} Roadmap"))?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, same, .None, .Some("  linear \u{2014} roadmap  ")),
+        sample_memory_cand(20, same, .None, .Some("SPACEMAN DOCS")),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 1), (20, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "fuzzy title matches unread counters and project segments without false positives" {
+    assert fuzzy_title_score("Inbox (4) - Gmail", "Inbox (3) - Gmail") == .Some(1000)
+    assert fuzzy_title_score("spaceman \u{2014} Cargo.toml", "spaceman \u{2014} main.rs").is_some()
+    assert fuzzy_title_score("Cargo.toml \u{2014} spaceman", "main.rs \u{2014} spaceman").is_some()
+
+    // Unrelated titles and generic placeholders must not match.
+    assert fuzzy_title_score("Slack \u{2014} #general", "Figma \u{2014} Dashboard") == .None
+    assert fuzzy_title_score("Untitled (1)", "Untitled (2)") == .None
+    assert fuzzy_title_score("Untitled 1", "Untitled 2") == .None
+    assert fuzzy_title_score("Settings - Linear", "Settings - Figma") == .None
+    assert fuzzy_title_score("Window 1", "Window 2") == .None
+    // 4-digit years are not unread counters and must not collapse distinct windows.
+    assert fuzzy_title_score("Report (2024)", "Report (2023)") == .None
+    assert fuzzy_title_score("Notes 2024", "Draft 2024") == .None
+    // Unread counters up to 3 digits (plus optional '+') still match.
+    assert fuzzy_title_score("Inbox (999+) - Gmail", "Inbox (12) - Gmail") == .Some(1000)
+    // Sharing only 1 of 2 tokens (e.g. a shared org prefix) must not pair unrelated windows.
+    assert fuzzy_title_score("anomalyco/spaceman", "anomalyco/other") == .None
+
+    // End-to-end assign with identical frames reopened in reverse order.
+    let same = sample_memory_frame(0)
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(2, 0, .None, .Some("Inbox (3) - Gmail"))?,
+        sample_memory_placed_with(5, 0, .None, .Some("spaceman \u{2014} Cargo.toml"))?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, same, .None, .Some("spaceman \u{2014} main.rs")),
+        sample_memory_cand(20, same, .None, .Some("Inbox (4) - Gmail")),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 1), (20, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "common browser suffix does not cause false fuzzy match" {
+    // Chrome windows whose titles share only "- Google Chrome".
+    // Distinct frames should decide the unmatched ones instead of a bogus fuzzy hit.
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some("Inbox (3) - Gmail - Google Chrome"))?,
+        sample_memory_placed_with(2, 600, .None, .Some("Dashboard - Figma - Google Chrome"))?,
+        sample_memory_placed_with(3, 1200, .None, .Some("PRs - GitHub - Google Chrome"))?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        // Window 10 navigated to an unrelated site, but kept workspace 3's frame.
+        sample_memory_cand(10, sample_memory_frame(1200), .None, .Some("Notes - Notion - Google Chrome")),
+        // Window 20 is still on Gmail with a different unread count.
+        sample_memory_cand(20, sample_memory_frame(0), .None, .Some("Inbox (9) - Gmail - Google Chrome")),
+        // Window 30 kept workspace 2's frame with a new site.
+        sample_memory_cand(30, sample_memory_frame(600), .None, .Some("Tasks - Linear - Google Chrome")),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 2), (20, 0), (30, 1)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "single segment utility title does not keep shared suffix as identity" {
+    // #623: a bare "Workspace Help" kept " \u{2014} Project Browser" from being
+    // stripped, so the suffix alone paired Tasks with Ledger and swapped two
+    // windows that each reopened at their exact saved frame.
+    let suffixes: [str; 2] = ["", " \u{2014} Project Browser"]
+    let expected: Vec<(u32, u64)> = [(1, 2), (2, 0), (3, 1)]
+    for suffix in suffixes {
+        let workspace_help = "Workspace Help$suffix"
+        let quick_help = "Quick Help$suffix"
+        let remembered: Vec<RememberedWindow> = [
+            sample_memory_float_entry(2, Rect.new(300, 320, 560, 400), "Ledger \u{2014} Project Browser")?,
+            sample_memory_float_entry(6, Rect.new(-1150, 100, 560, 400), workspace_help)?,
+            sample_memory_float_entry(8, Rect.new(2820, 100, 560, 400), "Issue Roadmap \u{2014} GitHub \u{2014} Project Browser")?,
+        ]
+        let candidates: Vec<WindowCandidate<u32>> = [
+            sample_memory_cand(1, Rect.new(2820, 100, 560, 400), .None, .Some("Tasks \u{2014} Project Browser")),
+            sample_memory_cand(2, Rect.new(300, 320, 560, 400), .None, .Some("Calendar \u{2014} Local Office \u{2014} Project Browser")),
+            sample_memory_cand(3, Rect.new(-1150, 100, 560, 400), .None, .Some(move quick_help)),
+        ]
+        assert WindowMemory.assign(remembered, candidates) == expected
+    }
+}
+
+test "frame matches win before creation order" {
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed(1, 0)?,
+        sample_memory_placed(3, 500)?,
+        sample_memory_placed(5, 900)?,
+    ]
+    // Windows were recreated in a different order: 20 at the second
+    // frame, 30 at the first, 10 somewhere new.
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(20, sample_memory_frame(502), .None, .None),
+        sample_memory_cand(30, sample_memory_frame(0), .None, .None),
+        sample_memory_cand(10, sample_memory_frame(1500), .None, .None),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 2), (20, 1), (30, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "sizes match before creation order" {
+    // Three notes of different sizes on workspaces 1, 2 and 3, reopened at one rescued
+    // position, in a different creation order.
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_note(1, 220, 180)?,
+        sample_memory_note(2, 300, 240)?,
+        sample_memory_note(3, 180, 400)?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(7, Rect.new(0, 0, 180, 400), .None, .None),
+        sample_memory_cand(8, Rect.new(0, 0, 222, 178), .None, .None),
+        sample_memory_cand(9, Rect.new(0, 0, 300, 240), .None, .None),
+    ]
+    let expected: Vec<(u32, u64)> = [(7, 2), (8, 0), (9, 1)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "identical frames fall back to creation order" {
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed(1, 0)?,
+        sample_memory_placed(2, 0)?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(9, sample_memory_frame(0), .None, .None),
+        sample_memory_cand(4, sample_memory_frame(0), .None, .None),
+    ]
+    let expected: Vec<(u32, u64)> = [(4, 0), (9, 1)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "surplus windows are left unassigned" {
+    let remembered: Vec<RememberedWindow> = [sample_memory_placed(4, 0)?]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(1, sample_memory_frame(700), .None, .None),
+        sample_memory_cand(2, sample_memory_frame(0), .None, .None),
+    ]
+    let expected: Vec<(u32, u64)> = [(2, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}
+
+test "recording ignores empty and unchanged placements" {
+    let memory = WindowMemory.default()
+    assert memory.is_empty()
+    assert !memory.record("com.example.App", [], 1)
+    assert memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Alpha"))?],
+        1,
+    )
+    assert !memory.is_empty()
+    // Case, outer whitespace, and unread-counter differences on title do not mark dirty.
+    assert !memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("  alpha (12)  "))?],
+        2,
+    )
+    assert !memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Alpha (99+)"))?],
+        2,
+    )
+    assert memory.get("com.example.App").get()?.updated_at == 1
+    // Changing the title or document marks dirty.
+    assert memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Beta"))?],
+        3,
+    )
+    assert memory.get("com.example.App").get()?.updated_at == 3
+    // 4-digit years are preserved as distinct titles, not unread counters.
+    assert memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Report (2024)"))?],
+        4,
+    )
+    assert memory.record(
+        "com.example.App",
+        [sample_memory_placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Report (2023)"))?],
+        5,
+    )
+    assert memory.get("com.example.App").get()?.updated_at == 5
+    assert !memory.record("com.example.App", [], 4)
+    assert memory.get("com.example.App").get()?.windows.len() == 1
+}
+
+test "recording evicts the least recently changed application" {
+    let memory = WindowMemory.default()
+    for index in 0..MEMORY_MAX_APPS {
+        let _ = memory.record("com.example.$index", [sample_memory_placed(1, 0)?], index + 10)
+    }
+    let _ = memory.record("com.example.0", [sample_memory_placed(2, 0)?], 1_000)
+    let _ = memory.record("com.example.new", [sample_memory_placed(3, 0)?], 1_001)
+    assert memory.len() == MEMORY_MAX_APPS
+    assert memory.get("com.example.0").is_some()
+    assert memory.get("com.example.1").is_none()
+    assert memory.get("com.example.new").is_some()
+    memory.validate()?
+}
+
+test "returning marks persist and older files still load" {
+    let memory = WindowMemory.default()
+    let _ = memory.record("com.example.App", [sample_memory_placed(3, 0)?], 1)
+    assert !memory.returns("com.example.App")
+    assert memory.mark_returning("com.example.App")
+    assert !memory.mark_returning("com.example.App")
+    assert !memory.mark_returning("")
+    let json = memory.to_json_str()
+    assert json.ends_with(r#""returning":["com.example.App"]}"#)
+    let restored = WindowMemory.from_json_str(json)?
+    restored.validate()?
+    assert restored.returns("com.example.App")
+
+    // Files written before returning marks, tile layouts, titles, or documents existed load unchanged.
+    let older = WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[{"workspace":3,"frame":{"x":0,"y":0,"width":400,"height":300}}]}}}"#,
+    )?
+    older.validate()?
+    assert !older.returns("com.example.App")
+    let older_app = older.get("com.example.App").get()?
+    assert older_app.windows[0].tile.is_none()
+    assert older_app.windows[0].document.is_none()
+    assert older_app.windows[0].title.is_none()
+}
+
+test "tile placement round trips, validates, and legacy files without tile migrate cleanly" {
+    let legacy_json = r#"{"apps":{"com.example.Main":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":1792,"height":1440}},{"workspace":2,"frame":{"x":100,"y":100,"width":600,"height":420},"floating":true,"title":"Scratchpad Note"}]},"com.example.Sidebar":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":1792,"y":0,"width":768,"height":1440}}]}}}"#
+    let legacy = WindowMemory.from_json_str(legacy_json)?
+    legacy.validate()?
+    let legacy_main = legacy.get("com.example.Main").get()?
+    assert legacy_main.windows[0].tile.is_none()
+    assert legacy_main.windows[1].floating
+
+    let tile = RememberedTile {
+        splits: [
+            RememberedSplit {
+                axis: .Horizontal
+                share_bps: 7_000
+                before: []
+                after: [
+                    RememberedBranch {
+                        share_bps: 3_000
+                        bundles: ["com.example.Sidebar"]
+                    },
+                ]
+                auto_axis: false
+            },
+        ]
+    }
+    let memory = WindowMemory.default()
+    assert memory.record(
+        "com.example.Main",
+        [
+            RememberedWindow {
+                workspace: WorkspaceId.one()
+                frame: sample_memory_frame(0)
+                floating: false
+                tile: .Some(tile.clone())
+            },
+        ],
+        99,
+    )
+    let json = memory.to_json_str()
+    let restored = WindowMemory.from_json_str(json)?
+    restored.validate()?
+    assert restored == memory
+    let .Some(restored_main) = restored.get("com.example.Main") else { fail std.NotFound {} }
+    let expected_tile: Option<RememberedTile> = .Some(move tile)
+    assert restored_main.windows[0].tile == expected_tile
+
+    // Out-of-range share_bps or tile metadata on a floating window is rejected by validate().
+    let bad_bps = WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"tile":{"splits":[{"axis":"horizontal","share_bps":10000,"after":[{"share_bps":3000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#,
+    )?
+    assert (try bad_bps.validate()).is_err()
+
+    let float_with_tile = WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"floating":true,"tile":{"splits":[{"axis":"horizontal","share_bps":5000,"after":[{"share_bps":5000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#,
+    )?
+    assert (try float_with_tile.validate()).is_err()
+}
+
+test "persisted form round trips, validates, and never shows title or document" {
+    let memory = WindowMemory.default()
+    let secret_doc = "file:///Users/example/private/secret.rs"
+    let secret_title = "Quarterly Secret Plan"
+    let secret_window = RememberedWindow {
+        workspace: WorkspaceId.named('K')?
+        frame: sample_memory_frame(10)
+        floating: true
+        document: .Some("  $secret_doc  ")
+        title: .Some("  $secret_title  ")
+    }
+    let _ = memory.record(
+        "com.example.App",
+        [sample_memory_placed(1, 0)?, secret_window.clone()],
+        7,
+    )
+    let json = memory.to_json_str()
+    assert json == r#"{"apps":{"com.example.App":{"updated_at":7,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300}},{"workspace":"K","frame":{"x":10,"y":0,"width":400,"height":300},"floating":true,"document":"file:///Users/example/private/secret.rs","title":"Quarterly Secret Plan"}]}}}"#
+    let restored = WindowMemory.from_json_str(json)?
+    restored.validate()?
+    assert restored == memory
+
+    // Show formatting must never leak title or document strings.
+    let candidate = sample_memory_cand(
+        1,
+        sample_memory_frame(0),
+        .Some(secret_doc.clone()),
+        .Some(secret_title.clone()),
+    )
+    let rendered: Vec<str> = [
+        "$secret_window",
+        "$memory",
+        "$candidate",
+        std.text.show(memory),
+        std.text.show(candidate),
+    ]
+    for text in rendered {
+        assert !text.contains(secret_doc)
+        assert !text.contains(secret_title)
+        assert !text.contains("document:")
+        assert !text.contains("title:")
+    }
+
+    // Validation rejects empty windows, empty/blank title or document, and over-long strings.
+    let invalid = WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[]}}}"#,
+    )?
+    assert (try invalid.validate()).is_err()
+
+    let too_long_doc = std.text.repeat("x", MEMORY_MAX_DOCUMENT_LEN + 1)
+    let overlong_doc = WindowMemory.from_json_str(
+        "{\"apps\":{\"com.example.App\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300},\"document\":\"$too_long_doc\"}]}}}",
+    )?
+    assert (try overlong_doc.validate()).is_err()
+
+    let too_long_title = std.text.repeat("y", MEMORY_MAX_TITLE_LEN + 1)
+    let overlong_title = WindowMemory.from_json_str(
+        "{\"apps\":{\"com.example.App\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300},\"title\":\"$too_long_title\"}]}}}",
+    )?
+    assert (try overlong_title.validate()).is_err()
+
+    let blank_title = WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"title":"   "}]}}}"#,
+    )?
+    assert (try blank_title.validate()).is_err()
+
+    // Normalization truncates safely on UTF-8 char boundaries.
+    let emoji = std.text.repeat("\u{1F600}", MEMORY_MAX_TITLE_LEN + 10)
+    let normalized = normalize_title(emoji).get()?
+    assert std.text.char_count(normalized) == MEMORY_MAX_TITLE_LEN
+}
+
+test "size only matching handles extreme dimensions without overflow" {
+    let remembered: Vec<RememberedWindow> = [
+        RememberedWindow {
+            workspace: WorkspaceId.new(1)?
+            frame: Rect { x: 0, y: 0, width: std.i32.MAX, height: std.i32.MAX }
+        },
+        RememberedWindow {
+            workspace: WorkspaceId.new(2)?
+            frame: Rect { x: 0, y: 0, width: std.i32.MIN, height: std.i32.MIN }
+        },
+    ]
+    // Distinct x avoids Tier 4 (Rect.approximately_equals) and exercises Tier 5 directly.
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, Rect { x: 100, y: 0, width: std.i32.MIN + 4, height: std.i32.MIN + 4 }, .None, .None),
+        sample_memory_cand(20, Rect { x: 100, y: 0, width: std.i32.MAX - 4, height: std.i32.MAX - 4 }, .None, .None),
+    ]
+    let expected_first: Vec<(u32, u64)> = [(10, 1), (20, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected_first
+
+    // Identical (x, y) exercises Tier 4 (Rect.approximately_equals) against i32.MAX vs i32.MIN widths.
+    let same_origin: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(30, Rect { x: 0, y: 0, width: std.i32.MIN + 4, height: std.i32.MIN + 4 }, .None, .None),
+        sample_memory_cand(40, Rect { x: 0, y: 0, width: std.i32.MAX - 4, height: std.i32.MAX - 4 }, .None, .None),
+    ]
+    let expected_second: Vec<(u32, u64)> = [(30, 1), (40, 0)]
+    assert WindowMemory.assign(remembered, same_origin) == expected_second
+}
+
+test "mark returning evicts oldest updated_at when full and all recorded" {
+    let memory = WindowMemory.default()
+    let placement = RememberedWindow {
+        workspace: WorkspaceId.one()
+        frame: Rect { x: 10, y: 20, width: 400, height: 300 }
+    }
+    for i in 0..MEMORY_MAX_APPS {
+        let bundle = sample_memory_padded_bundle(i)
+        // Give app007 the smallest timestamp so eviction proves updated_at order, not lexical.
+        let ts: u64 = if i == 7 { 1 } else { i + 100 }
+        assert memory.record(bundle, [placement.clone()], ts)
+        assert memory.mark_returning(bundle)
+    }
+    assert memory.returns("com.example.app007")
+    assert memory.mark_returning("com.example.fresh")
+    assert memory.returns("com.example.fresh")
+    assert !memory.returns("com.example.app007")
+    assert memory.returning.len() == MEMORY_MAX_APPS
+    memory.validate()?
+}
+
+test "pretty JSON round trips, empty object defaults, and duplicate keys fail" {
+    let empty = WindowMemory.from_json_str("{}")?
+    empty.validate()?
+    assert empty == WindowMemory.default()
+    assert empty.to_json_str() == r#"{"apps":{}}"#
+
+    let memory = WindowMemory.default()
+    assert memory.record(
+        "com.example.Alpha",
+        [sample_memory_placed_with(2, 50, .Some("file:///tmp/a"), .Some("Doc (2)"))?],
+        12,
+    )
+    assert memory.mark_returning("com.example.Alpha")
+    let pretty = memory.to_json_pretty()?
+    assert pretty.contains("\n")
+    let restored = WindowMemory.from_json_str(pretty)?
+    restored.validate()?
+    assert restored == memory
+
+    let dup = try WindowMemory.from_json_str(
+        r#"{"apps":{"com.example.A":{"updated_at":1,"windows":[]},"com.example.A":{"updated_at":2,"windows":[]}}}"#,
+    )
+    assert dup.is_err()
+}
+
+test "assign_with restricts candidates and matches_borrowed ignores unread counters" {
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some("Inbox (3) - Gmail"))?,
+        sample_memory_placed_with(2, 0, .None, .Some("Other"))?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, sample_memory_frame(0), .None, .Some("Inbox (3) - Gmail")),
+    ]
+    let filtered = WindowMemory.assign_with(remembered, candidates) { _, entry =>
+        entry.workspace == WorkspaceId.two()
+    }
+    let expected: Vec<(u32, u64)> = [(10, 1)]
+    assert filtered == expected
+
+    let other_title: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some("Renamed"))?,
+        sample_memory_placed_with(2, 0, .None, .Some("Different"))?,
+    ]
+    assert same_placement_list(remembered, other_title)
+    assert !same_window_list(remembered, other_title)
+    assert remembered[0].matches_borrowed(
+        WorkspaceId.one(),
+        sample_memory_frame(0),
+        false,
+        .None,
+        .None,
+        .Some("  inbox (99+) - gmail "),
+    )
+    assert !remembered[0].matches_borrowed(
+        WorkspaceId.one(),
+        sample_memory_frame(0),
+        true,
+        .None,
+        .None,
+        .Some("Inbox (3) - Gmail"),
+    )
+}
+
+test "fuzzy and exact title lowercasing handle Greek final sigma and dotted I" {
+    assert normalized_exact_title(.Some("\u{039B}\u{039F}\u{0393}\u{039F}\u{03A3}"))
+        == .Some("\u{03BB}\u{03BF}\u{03B3}\u{03BF}\u{03C2}")
+    assert normalized_exact_title(.Some("\u{0130}stanbul")) == .Some("i\u{0307}stanbul")
+    assert fuzzy_title_score(
+        "\u{039B}\u{039F}\u{0393}\u{039F}\u{03A3} - Project",
+        "\u{03BB}\u{03BF}\u{03B3}\u{03BF}\u{03C2} - Project",
+    ) == .Some(1000)
+    assert fuzzy_title_score("\u{0130}stanbul - Project", "i\u{0307}stanbul - Project")
+        == .Some(1000)
+}
+
+test "exact title matching truncates overlong candidates to saved title limit" {
+    let stem_a = std.text.repeat("A", MEMORY_MAX_TITLE_LEN - 2)
+    let raw_a = "  ${stem_a}XYEXTRA_TOKEN  "
+    let cand_a = "  ${stem_a}xyEXTRA_TOKEN  "
+    let stem_b = std.text.repeat("\u{00C9}", MEMORY_MAX_TITLE_LEN - 2)
+    let raw_b = "\t${stem_b}\u{039B}\u{1F600}\u{1F601}tail  "
+    let cand_b = "\t${stem_b}\u{03BB}\u{1F600}\u{1F601}tail  "
+    let saved_a = normalize_title(raw_a).get()?
+    let saved_b = normalize_title(raw_b).get()?
+    assert std.text.char_count(saved_a) == MEMORY_MAX_TITLE_LEN
+    assert std.text.char_count(saved_b) == MEMORY_MAX_TITLE_LEN
+    assert normalized_exact_title(.Some(cand_a.clone())) == normalized_exact_title(.Some(saved_a.clone()))
+    assert normalized_exact_title(.Some(cand_b.clone())) == normalized_exact_title(.Some(saved_b.clone()))
+
+    let same = sample_memory_frame(0)
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some(move saved_a))?,
+        sample_memory_placed_with(2, 0, .None, .Some(move saved_b))?,
+    ]
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, same, .None, .Some(move cand_b)),
+        sample_memory_cand(20, same, .None, .Some(move cand_a)),
+    ]
+    let expected: Vec<(u32, u64)> = [(10, 1), (20, 0)]
+    assert WindowMemory.assign(remembered, candidates) == expected
+}

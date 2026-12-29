@@ -1,0 +1,563 @@
+/// Pure input state: previews may be skipped, while completed gestures and key commands retain
+/// their arrival order until dispatched or explicitly cleared.
+namespace spaceman.runtime
+
+/// How long after the last pointer movement a held gesture keeps sampling WindowServer frames
+/// while unclassified or resizing, so apps that commit `CGWindowBounds` asynchronously 1-3 ticks
+/// behind the cursor still classify drags and settle sibling resize previews (ms).
+priv const INPUT_FRAME_SETTLE_WINDOW_MS: u64 = 200
+
+/// Maximum queued actions and completed gestures waiting for the worker.
+priv const INPUT_MAX_PENDING: u64 = 64
+
+priv fn input_max_i32(left: i32, right: i32) -> i32 {
+    if left >= right { left } else { right }
+}
+
+priv fn input_signum_i32(value: i32) -> i32 {
+    if value > 0 { 1 } else if value < 0 { -1 } else { 0 }
+}
+
+priv fn is_window_drag(start: spaceman.Rect, current: spaceman.Rect) -> bool {
+    let moved = input_max_i32(
+        std.i32.abs(start.x - current.x),
+        std.i32.abs(start.y - current.y),
+    ) >= 6
+    let resized = input_max_i32(
+        std.i32.abs(start.width - current.width),
+        std.i32.abs(start.height - current.height),
+    ) > 2
+    moved && !resized
+}
+
+priv fn is_window_resize(start: spaceman.Rect, current: spaceman.Rect) -> bool {
+    input_max_i32(
+        std.i32.abs(start.width - current.width),
+        std.i32.abs(start.height - current.height),
+    ) >= 6
+}
+
+priv fn input_carried_along(leading: i32, trailing: i32, pointer: i32) -> bool {
+    let sign = input_signum_i32(pointer)
+    std.i32.abs(leading) >= 6
+        && std.i32.abs(trailing) >= 6
+        && std.i32.abs(pointer) >= 6
+        && input_signum_i32(leading) == sign
+        && input_signum_i32(trailing) == sign
+}
+
+/// The pointer carried the window: on one axis both of its edges moved the way the pointer went,
+/// even if the app changed its size as it landed (#429).
+priv fn input_window_carried(
+    start: spaceman.Rect,
+    current: spaceman.Rect,
+    travel: (i32, i32),
+) -> bool {
+    let (tx, ty) = travel
+    input_carried_along(
+        current.x - start.x,
+        current.x + current.width - (start.x + start.width),
+        tx,
+    ) || input_carried_along(
+        current.y - start.y,
+        current.y + current.height - (start.y + start.height),
+        ty,
+    )
+}
+
+/// Whether a workspace swipe must be ignored because a pointer button is down or a window
+/// drag/resize gesture is in progress (such as macOS Accessibility "Three Finger Drag").
+priv fn should_ignore_swipe(pointer: SwipePointerState) -> bool {
+    pointer.mouse_down || pointer.mouse_was_down || pointer.gesture_active
+}
+
+/// Whether a worker action from the main thread enters the input queue. `pointer` runs only for a
+/// swipe matching `swipe_fingers`.
+priv fn admits_action(
+    action: spaceman.WorkerAction,
+    swipe_fingers: spaceman.Fingers,
+    pointer: () -> SwipePointerState,
+) -> bool {
+    let .Swipe { fingers, .. } = action else {
+        return true
+    }
+    if fingers != swipe_fingers {
+        return false
+    }
+    !should_ignore_swipe(pointer())
+}
+
+/// One queued worker input waiting on the main thread.
+@derive(Eq, Show)
+priv enum QueuedInput {
+    Action { action: spaceman.WorkerAction }
+    Gesture { gesture: FinalGesture }
+}
+
+/// Whether `input` operates on the focused window or its workspace and therefore waits for an
+/// active macOS Space transition to settle (#770).
+priv fn is_focused_command(input: QueuedInput) -> bool {
+    let .Action(action) = input else {
+        return false
+    }
+    match action {
+        .MoveFocused(_)
+        | .MoveFocusedFollow(_)
+        | .MoveFocusedStep
+        | .MoveTab
+        | .CycleFocus
+        | .CycleFocusPrevious
+        | .FocusRecent
+        | .Focus(_)
+        | .Reorder(_)
+        | .ToggleLayout
+        | .Resize(_)
+        | .ResizeTo
+        | .Balance
+        | .ToggleFullscreenLayout
+        | .ToggleFloat
+        | .TogglePin => true
+        _ => false
+    }
+}
+
+/// Until when `input` waits after a macOS Space change or multi-finger trackpad touch, if it
+/// still waits at `now`.
+priv fn held_by_space_change(
+    input: QueuedInput,
+    changed: Option<std.time.Instant>,
+    gesture: Option<std.time.Instant>,
+    activation_until: Option<std.time.Instant>,
+    now: std.time.Instant,
+) -> Option<std.time.Instant> {
+    if !is_focused_command(input) {
+        return .None
+    }
+    let changed_until: Option<std.time.Instant> = match changed {
+        .Some(at) => .Some(spaceman.instant_add(at, spaceman.duration_from_ms(SPACE_TRANSITION_SETTLE_MS)))
+        .None => .None
+    }
+    let gesture_until: Option<std.time.Instant> = match gesture {
+        .Some(at) => .Some(spaceman.instant_add(at, spaceman.duration_from_ms(SPACE_GESTURE_SETTLE_MS)))
+        .None => .None
+    }
+    let combined = spaceman.instant_optional_max(
+        spaceman.instant_optional_max(changed_until, gesture_until),
+        activation_until,
+    )
+    let .Some(until) = combined else {
+        return .None
+    }
+    if spaceman.instant_lt(now, until) {
+        .Some(until)
+    } else {
+        .None
+    }
+}
+
+/// The workspace `input` switches to, if it is a plain workspace switch.
+priv fn queued_switch_target(input: QueuedInput) -> Option<spaceman.WorkspaceId> {
+    let .Action(action) = input else {
+        return .None
+    }
+    match action {
+        .SwitchWorkspace(workspace) | .SelectWorkspace(workspace) => .Some(workspace)
+        _ => .None
+    }
+}
+
+priv fn input_is_hover(input: QueuedInput) -> bool {
+    match input {
+        .Action(.FocusHovered) => true
+        _ => false
+    }
+}
+
+/// Bounded FIFO queue of pending worker actions and completed gestures (capped at 64).
+@derive(Eq, Show)
+priv struct InputQueue {
+    priv items: Vec<QueuedInput>
+}
+
+priv fn input_queue_default() -> InputQueue {
+    InputQueue { items: [] }
+}
+
+priv fn input_queue_push(
+    mut queue: InputQueue,
+    move input: QueuedInput,
+) -> std.Result<(), str> {
+    // Only the newest hover counts: an older one still waiting behind a slow command rests where
+    // the pointer no longer is (#1005).
+    if input_is_hover(input) {
+        queue.items.retain { queued => !input_is_hover(queued) }
+    }
+    if queue.items.len() >= INPUT_MAX_PENDING {
+        return .Err("Input queue full; command was not queued")
+    }
+    queue.items.push(move input)
+    .Ok(())
+}
+
+priv fn input_queue_pop(mut queue: InputQueue) -> Option<QueuedInput> {
+    queue.items.try_remove(0)
+}
+
+priv fn input_queue_front(queue: InputQueue) -> Option<view QueuedInput> {
+    if queue.items.is_empty() {
+        .None
+    } else {
+        .Some(queue.items[0])
+    }
+}
+
+priv fn input_queue_is_empty(queue: InputQueue) -> bool {
+    queue.items.is_empty()
+}
+
+priv fn input_queue_has_gesture(queue: InputQueue) -> bool {
+    for input in queue.items {
+        if input is .Gesture(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn input_queue_has_window_overlay_snapshot(queue: InputQueue) -> bool {
+    for input in queue.items {
+        if input is .Action(.WindowOverlay(.Snapshot)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn input_queue_drop_window_overlay_snapshots(mut queue: InputQueue) {
+    queue.items.retain { input => !(input is .Action(.WindowOverlay(.Snapshot))) }
+}
+
+priv fn input_queue_clear(mut queue: InputQueue) {
+    queue.items.clear()
+}
+
+/// Drops every queued switch to `target` after a switch there failed (#899). Returns how many
+/// were dropped.
+priv fn input_queue_drop_switches_to(
+    mut queue: InputQueue,
+    target: spaceman.WorkspaceId,
+) -> u64 {
+    let before = queue.items.len()
+    queue.items.retain { input => queued_switch_target(input) != .Some(target) }
+    before - queue.items.len()
+}
+
+priv fn input_queue_has_select_workspace(
+    queue: InputQueue,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    for input in queue.items {
+        if input is .Action(.SelectWorkspace(workspace)) && workspace == target {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct GestureCandidate {
+    priv window: spaceman.PhysicalWindowId
+    priv start: spaceman.Rect
+    priv dragged: bool
+    priv resized: bool
+}
+
+priv fn GestureCandidate.classify(
+    mut candidate: GestureCandidate,
+    frame: spaceman.Rect,
+    point: Option<(i32, i32)>,
+    bounds: Option<PointerBounds>,
+    travel: Option<(i32, i32)>,
+    pressed_at: Option<std.time.Instant>,
+) -> Option<FinalGesture> {
+    // A window carried by its title bar stays a drag: an app that changes its own size as it lands
+    // is not a border resize (#429).
+    let carried_along = match travel {
+        .Some(delta) => input_window_carried(candidate.start, frame, delta)
+        .None => false
+    }
+    if !candidate.dragged && !carried_along && is_window_resize(candidate.start, frame) {
+        candidate.resized = true
+    }
+    if carried_along || is_window_drag(candidate.start, frame) {
+        candidate.dragged = true
+    }
+    if candidate.resized {
+        .Some(.Resize { window: candidate.window, frame })
+    } else if candidate.dragged {
+        match point {
+            .Some(at) => .Some(.Drop { window: candidate.window, point: at, bounds, pressed_at })
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// One active pointer gesture; the first candidate window to move or resize owns it.
+@derive(Eq, Show)
+priv struct ActiveGesture {
+    priv candidates: Vec<GestureCandidate>
+    priv chosen: Option<u64>
+    priv last_preview: Option<FinalGesture>
+    priv bounds: Option<PointerBounds>
+    priv start_point: Option<(i32, i32)>
+    priv last_point: Option<(i32, i32)>
+    priv last_moved_at: Option<std.time.Instant>
+    priv last_sampled_point: Option<(i32, i32)>
+    priv pressed_at: Option<std.time.Instant>
+}
+
+priv fn ActiveGesture.classify(
+    mut gesture: ActiveGesture,
+    frame_of: spaceman.PhysicalWindowId -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>,
+) -> Option<FinalGesture> {
+    if point is .Some(at) {
+        if gesture.bounds is .Some(existing) {
+            let updated = existing
+            updated.extend(at)
+            gesture.bounds = .Some(updated)
+        }
+    }
+    let bounds = gesture.bounds
+    let pressed_at = gesture.pressed_at
+    let travel: Option<(i32, i32)> = match (gesture.start_point, point) {
+        (.Some((sx, sy)), .Some((px, py))) => .Some((px - sx, py - sy))
+        _ => .None
+    }
+    if gesture.chosen is .Some(index) {
+        let candidate = gesture.candidates[index]
+        let .Some(frame) = frame_of(candidate.window) else {
+            return .None
+        }
+        let classified = GestureCandidate.classify(
+            mut candidate,
+            frame,
+            point,
+            bounds,
+            travel,
+            pressed_at,
+        )
+        gesture.candidates[index] = candidate
+        return classified
+    }
+    for index in 0..gesture.candidates.len() {
+        let candidate = gesture.candidates[index]
+        let .Some(frame) = frame_of(candidate.window) else {
+            continue
+        }
+        let classified = GestureCandidate.classify(
+            mut candidate,
+            frame,
+            point,
+            bounds,
+            travel,
+            pressed_at,
+        )
+        gesture.candidates[index] = candidate
+        if classified is .Some(found) {
+            gesture.chosen = .Some(index)
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Tracks the currently held pointer drag or resize gesture on the main thread.
+@derive(Eq, Show)
+priv struct GestureTracker {
+    priv active: Option<ActiveGesture>
+}
+
+priv fn gesture_tracker_default() -> GestureTracker {
+    GestureTracker { active: .None }
+}
+
+priv fn gesture_tracker_begin(
+    mut tracker: GestureTracker,
+    move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>,
+) {
+    gesture_tracker_begin_pressed(mut tracker, move candidates, .None, .None)
+}
+
+priv fn gesture_tracker_begin_at(
+    mut tracker: GestureTracker,
+    move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>,
+    start_point: Option<(i32, i32)>,
+) {
+    gesture_tracker_begin_pressed(mut tracker, move candidates, start_point, .None)
+}
+
+/// `candidates` are front to back, each with its frame at mouse-down.
+priv fn gesture_tracker_begin_pressed(
+    mut tracker: GestureTracker,
+    move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>,
+    start_point: Option<(i32, i32)>,
+    pressed_at: Option<std.time.Instant>,
+) {
+    if candidates.is_empty() {
+        tracker.active = .None
+        return
+    }
+    let built: Vec<GestureCandidate> = []
+    for (window, start) in move candidates {
+        built.push(GestureCandidate { window, start, dragged: false, resized: false })
+    }
+    let bounds: Option<PointerBounds> = match start_point {
+        .Some(point) => .Some(PointerBounds.point(point))
+        .None => .None
+    }
+    tracker.active = .Some(ActiveGesture {
+        candidates: move built
+        chosen: .None
+        last_preview: .None
+        bounds
+        start_point
+        last_point: start_point
+        last_moved_at: .None
+        last_sampled_point: start_point
+        pressed_at
+    })
+}
+
+priv fn gesture_tracker_observe_point_at(
+    mut tracker: GestureTracker,
+    point: (i32, i32),
+    now: std.time.Instant,
+) {
+    let .Some(gesture) = tracker.active.take() else {
+        return
+    }
+    match gesture.bounds {
+        .Some(existing) => {
+            let updated = existing
+            updated.extend(point)
+            gesture.bounds = .Some(updated)
+        }
+        .None => gesture.bounds = .Some(PointerBounds.point(point))
+    }
+    if gesture.last_point != .Some(point) {
+        gesture.last_point = .Some(point)
+        gesture.last_moved_at = .Some(now)
+    }
+    tracker.active = .Some(move gesture)
+}
+
+priv fn gesture_tracker_is_active(tracker: GestureTracker) -> bool {
+    tracker.active.is_some()
+}
+
+/// Whether a held-button preview tick should pay for a full WindowServer frame snapshot.
+priv fn gesture_tracker_should_sample_frames(
+    tracker: GestureTracker,
+    point: Option<(i32, i32)>,
+    now: std.time.Instant,
+) -> bool {
+    let .Some(gesture) = tracker.active else {
+        return false
+    }
+    let .Some((px, py)) = point else {
+        return true
+    }
+    if gesture.chosen.is_none() {
+        if gesture.start_point is .Some((sx, sy)) {
+            if input_max_i32(std.i32.abs(px - sx), std.i32.abs(py - sy)) < 2 {
+                return false
+            }
+        }
+    }
+    if gesture.last_sampled_point != .Some((px, py)) {
+        return true
+    }
+    if gesture.chosen is .Some(index) {
+        let candidate = gesture.candidates[index]
+        if candidate.dragged && !candidate.resized {
+            return false
+        }
+    }
+    match gesture.last_moved_at {
+        .Some(moved) => spaceman.duration_le(
+            spaceman.elapsed_since(moved, now),
+            spaceman.duration_from_ms(INPUT_FRAME_SETTLE_WINDOW_MS),
+        )
+        .None => false
+    }
+}
+
+/// Marks `point` as sampled after `window_server_frames()` actually succeeded.
+priv fn gesture_tracker_note_frames_sampled(
+    mut tracker: GestureTracker,
+    point: Option<(i32, i32)>,
+) {
+    let .Some(gesture) = tracker.active.take() else {
+        return
+    }
+    gesture.last_sampled_point = point
+    tracker.active = .Some(move gesture)
+}
+
+/// Whether the pointer has actually started moving or resizing a window.
+priv fn gesture_tracker_is_dragging(tracker: GestureTracker) -> bool {
+    match tracker.active {
+        .Some(gesture) => gesture.chosen.is_some()
+        .None => false
+    }
+}
+
+priv fn gesture_tracker_has_drop_preview(tracker: GestureTracker) -> bool {
+    match tracker.active {
+        .Some(gesture) => gesture.last_preview is .Some(.Drop)
+        .None => false
+    }
+}
+
+priv fn gesture_tracker_clear(mut tracker: GestureTracker) {
+    tracker.active = .None
+}
+
+priv fn gesture_tracker_preview(
+    mut tracker: GestureTracker,
+    frame_of: spaceman.PhysicalWindowId -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>,
+) -> Option<FinalGesture> {
+    let .Some(gesture) = tracker.active.take() else {
+        return .None
+    }
+    let next = ActiveGesture.classify(mut gesture, frame_of, point)
+    let result: Option<FinalGesture> = match next {
+        .None => .None
+        .Some(classified) => {
+            if gesture.last_preview == .Some(classified) {
+                .None
+            } else {
+                gesture.last_preview = .Some(classified)
+                .Some(classified)
+            }
+        }
+    }
+    tracker.active = .Some(move gesture)
+    result
+}
+
+priv fn gesture_tracker_finish(
+    mut tracker: GestureTracker,
+    frame_of: spaceman.PhysicalWindowId -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>,
+) -> Option<FinalGesture> {
+    let .Some(gesture) = tracker.active.take() else {
+        return .None
+    }
+    // The final sample, not the existence of a preview tick, establishes intent.
+    ActiveGesture.classify(mut gesture, frame_of, point)
+}

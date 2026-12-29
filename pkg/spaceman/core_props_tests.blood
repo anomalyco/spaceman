@@ -1,0 +1,657 @@
+/// Property-based (`pkg/verify`) and zero-allocation (`@budget`) checks for the Phase 1A core.
+namespace spaceman
+
+priv fn props_rect_inside(inner: Rect, outer: Rect) -> bool {
+    inner.x.to_i64() >= outer.x.to_i64()
+        && inner.y.to_i64() >= outer.y.to_i64()
+        && inner.x.to_i64() + inner.width.to_i64() <= outer.x.to_i64() + outer.width.to_i64()
+        && inner.y.to_i64() + inner.height.to_i64() <= outer.y.to_i64() + outer.height.to_i64()
+}
+
+priv fn props_draw_axis(mut t: std.Tape) -> Axis {
+    if t.bool() { .Horizontal } else { .Vertical }
+}
+
+priv fn props_draw_spacing(mut t: std.Tape) -> Spacing {
+    let inner = t.int_span(0, SPACING_INNER_MAX.to_i64()).to_i32()
+    let top = t.int_span(0, SPACING_EDGE_MAX.to_i64()).to_i32()
+    let bottom = t.int_span(0, SPACING_EDGE_MAX.to_i64()).to_i32()
+    let left = t.int_span(0, SPACING_EDGE_MAX.to_i64()).to_i32()
+    let right = t.int_span(0, SPACING_EDGE_MAX.to_i64()).to_i32()
+    let max_w = if t.bool() {
+        0
+    } else {
+        t.int_span(SPACING_MIN_SINGLE.to_i64(), SPACING_MAX_WIDTH_LIMIT.to_i64()).to_i32()
+    }
+    let max_h = if t.bool() {
+        0
+    } else {
+        t.int_span(SPACING_MIN_SINGLE.to_i64(), SPACING_MAX_WIDTH_LIMIT.to_i64()).to_i32()
+    }
+    Spacing {
+        inner
+        top
+        bottom
+        left
+        right
+        single_window_max_width: max_w
+        single_window_max_height: max_h
+    }
+}
+
+priv fn props_check_partition_axis(frame: Rect, axis: Axis, weights: [u32], total: u64) -> bool {
+    let cells = frame.partition_weights(axis, weights)
+    if total == 0 {
+        return cells.is_empty()
+    }
+    if cells.len() != weights.len() {
+        return false
+    }
+    let cross = axis.flipped()
+    let cursor = frame.leading(axis)
+    let sum: i64 = 0
+    for cell in cells {
+        if cell.leading(axis) != cursor { return false }
+        if cell.extent(axis) < 0 { return false }
+        if cell.leading(cross) != frame.leading(cross) { return false }
+        if cell.extent(cross) != frame.extent(cross) { return false }
+        cursor = cell.trailing(axis)
+        sum += cell.extent(axis).to_i64()
+    }
+    cursor == frame.trailing(axis) && sum == frame.extent(axis).to_i64()
+}
+
+priv fn props_check_partition_weights(mut t: std.Tape) -> bool {
+    let frame = Rect.new(
+        t.int_span(-8000, 8000).to_i32(),
+        t.int_span(-8000, 8000).to_i32(),
+        t.int_span(0, 16_384).to_i32(),
+        t.int_span(0, 16_384).to_i32(),
+    )
+    let count = t.uint_span(0, 12)
+    let weights = Vec.with_capacity<u32>(count)
+    let total: u64 = 0
+    for _ in 0..count {
+        let weight: u32 = match t.pick(4) {
+            0 => 0
+            1 => t.uint_span(1, 100).to_u32()
+            2 => t.uint_span(0, std.u32.MAX.to_u64()).to_u32()
+            _ => std.u32.MAX
+        }
+        weights.push(weight)
+        total += weight.to_u64()
+    }
+    props_check_partition_axis(frame, .Horizontal, weights, total)
+        && props_check_partition_axis(frame, .Vertical, weights, total)
+}
+
+priv fn props_check_spacing_placement(
+    spacing: Spacing,
+    usable: Rect,
+    single: Rect,
+    axis: Axis,
+    weights: [u32],
+) -> bool {
+    let canvas = spacing.canvas(usable)
+    let raw_cells = canvas.partition_weights(axis, weights)
+    let cells = Vec.with_capacity<(u64, Rect)>(raw_cells.len())
+    for i in 0..raw_cells.len() {
+        cells.push((i, raw_cells[i]))
+    }
+    let placed = spacing.place(usable, cells)
+    if placed.len() != cells.len() { return false }
+    if placed.len() == 1 {
+        return placed[0].1 == single
+    }
+    let all_roomy = raw_cells.all { cell =>
+        cell.width > spacing.inner && cell.height > spacing.inner
+    }
+    if !all_roomy {
+        return true
+    }
+    for i in 0..placed.len() {
+        let frame = placed[i].1
+        if !props_rect_inside(frame, usable) { return false }
+        if spacing.untile(frame) != raw_cells[i] { return false }
+        if i > 0 {
+            let prev = placed[i - 1].1
+            if frame.leading(axis) - prev.trailing(axis) != spacing.inner {
+                return false
+            }
+            let (ow, oh) = prev.overlap(frame)
+            if ow > 0 && oh > 0 { return false }
+        }
+    }
+    placed[0].1.leading(axis) == usable.leading(axis)
+        && placed[placed.len() - 1].1.trailing(axis) == usable.trailing(axis)
+}
+
+priv fn props_check_spacing(mut t: std.Tape) -> bool {
+    let spacing = props_draw_spacing(mut t)
+    let output = Rect.new(
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(1, 6000).to_i32(),
+        t.int_span(1, 4000).to_i32(),
+    )
+    let usable = spacing.usable(output)
+    if !props_rect_inside(usable, output) { return false }
+    if usable.width <= 0 || usable.height <= 0 { return false }
+    if output.width >= SPACING_MIN_USABLE_WIDTH && usable.width < SPACING_MIN_USABLE_WIDTH {
+        return false
+    }
+    if output.height >= SPACING_MIN_USABLE_HEIGHT && usable.height < SPACING_MIN_USABLE_HEIGHT {
+        return false
+    }
+
+    let single = spacing.single(usable)
+    if !props_rect_inside(single, usable) { return false }
+    if spacing.single_window_max_width >= SPACING_MIN_SINGLE
+        && single.width > spacing.single_window_max_width
+    {
+        return false
+    }
+    if spacing.single_window_max_height >= SPACING_MIN_SINGLE
+        && single.height > spacing.single_window_max_height
+    {
+        return false
+    }
+
+    let min_cell = (spacing.inner + 1).to_i64()
+    let cell = Rect.new(
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(min_cell, 4000).to_i32(),
+        t.int_span(min_cell, 4000).to_i32(),
+    )
+    if spacing.untile(spacing.tile(cell)) != cell { return false }
+
+    let axis = props_draw_axis(mut t)
+    let count = t.uint_span(1, 5)
+    let weights = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        weights.push(t.uint_span(1, 5).to_u32())
+    }
+    if !props_check_spacing_placement(spacing, usable, single, axis, weights) {
+        return false
+    }
+
+    // Also exercise a roomy desktop output so gap-separation assertions always fire.
+    let roomy_output = Rect.new(
+        t.int_span(-2000, 2000).to_i32(),
+        t.int_span(-2000, 2000).to_i32(),
+        t.int_span(1600, 5120).to_i32(),
+        t.int_span(1200, 2880).to_i32(),
+    )
+    let roomy_usable = spacing.usable(roomy_output)
+    let roomy_single = spacing.single(roomy_usable)
+    props_check_spacing_placement(spacing, roomy_usable, roomy_single, axis, weights)
+}
+
+priv fn props_check_workspace_id(mut t: std.Tape) -> bool {
+    let raw_index = t.uint_span(0, WORKSPACE_TOTAL_SLOTS + 40)
+    let id = WorkspaceId.from_index(raw_index)
+    let expected_index = std.num.min(raw_index, WORKSPACE_TOTAL_SLOTS - 1)
+    if id.index() != expected_index { return false }
+    if id.unique_key().to_u64() != expected_index + 1 { return false }
+
+    let parsed = try WorkspaceId.parse(id.to_str())
+    if parsed.ok() != .Some(id.canonical()) { return false }
+
+    let pool = t.uint_span(0, WORKSPACE_EXTRA_DISPLAY_POOLS + 3)
+    let number = t.uint_span(0, 14).to_u8()
+    match WorkspaceId.for_pool(pool, number) {
+        .Some(pooled) => {
+            if pool > WORKSPACE_EXTRA_DISPLAY_POOLS || number < 1 || number > 10 {
+                return false
+            }
+            if pooled.pool() != .Some(pool) { return false }
+            if pooled.number() != .Some(number) { return false }
+            if pooled.letter().is_some() { return false }
+            let canonical = try WorkspaceId.new(number)
+            if canonical.ok() != .Some(pooled.canonical()) { return false }
+        }
+        .None => {
+            if pool <= WORKSPACE_EXTRA_DISPLAY_POOLS && number >= 1 && number <= 10 {
+                return false
+            }
+        }
+    }
+    id.with_number(number) == WorkspaceId.for_pool(id.pool() ?? 0, number)
+}
+
+priv fn props_check_parked_clear(parked: Rect, window: Rect, screens: [Rect]) -> bool {
+    if parked.width != window.width || parked.height != window.height { return false }
+    if !Rect.is_parked_at(parked, parked, 0) { return false }
+    if parked.shows_on(screens) { return false }
+    !(screens.any { screen => screen.contains_center(parked) })
+}
+
+priv fn props_check_parking_and_scratchpad(mut t: std.Tape) -> bool {
+    let display_count = t.uint_span(1, 4)
+    let displays = Vec.with_capacity<Rect>(display_count)
+    let screens = Vec.with_capacity<Rect>(display_count)
+    for _ in 0..display_count {
+        let visible = Rect.new(
+            t.int_span(-6000, 6000).to_i32(),
+            t.int_span(-4000, 4000).to_i32(),
+            t.int_span(400, 3840).to_i32(),
+            t.int_span(300, 2160).to_i32(),
+        )
+        let pad_left = t.int_span(0, 80).to_i32()
+        let pad_right = t.int_span(0, 80).to_i32()
+        let pad_top = t.int_span(0, 40).to_i32()
+        let pad_bottom = t.int_span(0, 80).to_i32()
+        let full = Rect.new(
+            visible.x - pad_left,
+            visible.y - pad_top,
+            visible.width + pad_left + pad_right,
+            visible.height + pad_top + pad_bottom,
+        )
+        displays.push(visible)
+        screens.push(full)
+    }
+    let output = displays[t.pick(display_count)]
+    let window = Rect.new(
+        t.int_span(-2000, 2000).to_i32(),
+        t.int_span(-2000, 2000).to_i32(),
+        t.int_span(1, 2000).to_i32(),
+        t.int_span(1, 1500).to_i32(),
+    )
+    let parked = Rect.parked_frame(output, displays, window)
+    if parked != Rect.parked_frame_clear_of(output, displays, displays, window) {
+        return false
+    }
+    if !props_check_parked_clear(parked, window, displays) { return false }
+
+    let parked_clear = Rect.parked_frame_clear_of(output, displays, screens, window)
+    if !props_check_parked_clear(parked_clear, window, screens) { return false }
+
+    let area = Rect.new(
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(-4000, 4000).to_i32(),
+        t.int_span(1, 6000).to_i32(),
+        t.int_span(1, 4000).to_i32(),
+    )
+    let size: Option<(i32, i32)> = if t.bool() {
+        .None
+    } else {
+        .Some((
+            t.int_span(-100, 8000).to_i32(),
+            t.int_span(-100, 8000).to_i32(),
+        ))
+    }
+    let summoned = Scratchpad.summon_frame(area, size)
+    if !props_rect_inside(summoned, area) { return false }
+    if summoned.width <= 0 || summoned.height <= 0 { return false }
+    if area.width >= SCRATCHPAD_MIN_WIDTH && summoned.width < SCRATCHPAD_MIN_WIDTH {
+        return false
+    }
+    if area.height >= SCRATCHPAD_MIN_HEIGHT && summoned.height < SCRATCHPAD_MIN_HEIGHT {
+        return false
+    }
+    true
+}
+
+priv fn props_draw_window_frame(mut t: std.Tape, output: Rect, known: [Rect]) -> Rect {
+    if !known.is_empty() && t.bool() {
+        let base = known[t.pick(known.len())]
+        let dx = t.int_span(-2, 2).to_i32()
+        let dy = t.int_span(-2, 2).to_i32()
+        return Rect { x: base.x + dx, y: base.y + dy, ..base }
+    }
+    if t.bool() {
+        return output
+    }
+    Rect.new(
+        t.int_span(0, 800).to_i32(),
+        t.int_span(0, 500).to_i32(),
+        t.int_span(200, 1440).to_i32(),
+        t.int_span(200, 900).to_i32(),
+    )
+}
+
+priv fn props_check_reconcile(mut t: std.Tape) -> bool {
+    let apps: [(AppInstanceId, str); 3] = [
+        (AppInstanceId.new(100, 1), "com.mitchellh.ghostty"),
+        (AppInstanceId.new(200, 1), "com.example.Editor"),
+        (AppInstanceId.new(300, 2), "com.example.Browser"),
+    ]
+    let output = Rect.new(0, 0, 1440, 900)
+    let layout: LayoutMode = if t.bool() { .Dwindle } else { .Columns }
+    let settings = Settings {
+        output
+        frame_tolerance: t.int_span(0, 6).to_i32()
+        spacing: Spacing { inner: t.int_span(0, 16).to_i32() }
+        layout
+    }
+    let model = Model.default()
+    let evidence = Reconciliation.Evidence.default()
+    let cycles = t.uint_span(4, 10)
+    for cycle in 1u64..(cycles + 1) {
+        let known_frames: Vec<Rect> = []
+        evidence.previous_placements.for_each { _, frame => known_frames.push(frame) }
+        evidence.previous_frames.for_each { _, frame => known_frames.push(frame) }
+
+        evidence.non_tab_windows.clear()
+        let mouse_down = t.pick(5) == 0
+        let observations: Vec<AppObservation> = []
+        let unavailable: Vec<AppInstanceId> = []
+        for entry in apps {
+            let (app_id, bundle_id) = entry
+            match t.pick(7) {
+                0 => {}
+                1 => {
+                    unavailable.push(app_id)
+                    observations.push(.Unavailable { app: app_id, error: "busy" })
+                }
+                2 => {
+                    observations.push(.Terminated(app_id))
+                }
+                _ => {
+                    let windows: Vec<ObservedWindow> = []
+                    for wid in 1u64..6u64 {
+                        if t.bool() {
+                            let id = PhysicalWindowId.new(app_id, wid.to_u32())
+                            if t.pick(8) == 0 {
+                                let _ = evidence.non_tab_windows.insert(id)
+                            }
+                            windows.push(ObservedWindow {
+                                id
+                                frame: props_draw_window_frame(mut t, output, known_frames)
+                            })
+                        }
+                    }
+                    let focused: Option<PhysicalWindowId> = if windows.is_empty() || t.pick(3) == 0 {
+                        .None
+                    } else {
+                        .Some(windows[t.pick(windows.len())].id)
+                    }
+                    observations.push(.Complete {
+                        app: ObservedApplication { id: app_id, bundle_id: bundle_id.clone() }
+                        focused
+                        windows: move windows
+                    })
+                }
+            }
+        }
+        let observation = NativeObservation {
+            cycle
+            mouse_down
+            applications: move observations
+        }
+        let first = reconcile(model, observation, evidence, settings)
+        let second = reconcile(model, observation, evidence, settings)
+        if first != second { return false }
+        if (try first.model.validate()).is_err() { return false }
+        if first.placements.len() != first.model.workspace.slots.len() { return false }
+
+        if mouse_down {
+            if first.decisions != [.MouseDownDeferred] { return false }
+            if first.model.workspace.slots.len() != model.workspace.slots.len() { return false }
+            for i in 0..model.workspace.slots.len() {
+                if first.model.workspace.slots[i].id != model.workspace.slots[i].id {
+                    return false
+                }
+            }
+        }
+        for app_id in unavailable {
+            for before in model.workspace.slots {
+                if before.belongs_to(app_id) {
+                    let still_there = first.model.workspace.slots.any { after =>
+                        after.id == before.id && after.belongs_to(app_id)
+                    }
+                    if !still_there { return false }
+                }
+            }
+        }
+
+        evidence.record(observation, first)
+        model = move first.model
+    }
+    true
+}
+
+priv fn props_draw_bundle_id(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => "com.mitchellh.ghostty"
+        1 => "com.example.Editor"
+        2 => "com.apple.Safari"
+        _ => {
+            let suffix = t.ascii(12)
+            "com.example.$suffix"
+        }
+    }
+}
+
+priv fn props_draw_remembered_branch(mut t: std.Tape) -> RememberedBranch {
+    let share_bps = t.uint_span(1, (SHARE_BPS_TOTAL - 1).to_u64()).to_u16()
+    let count = t.uint_span(1, 3)
+    let bundles = Vec.with_capacity<str>(count)
+    for _ in 0..count {
+        bundles.push(props_draw_bundle_id(mut t))
+    }
+    RememberedBranch { share_bps, bundles: move bundles }
+}
+
+priv fn props_roundtrip_selector(selector: DisplaySelector) -> DisplaySelector fails { JsonError } {
+    let w = std.json.Writer.new()
+    selector.write_json(mut w)
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    DisplaySelector.from_json_cursor(root)?
+}
+
+priv fn props_roundtrip_tile(tile: RememberedTile) -> RememberedTile fails { JsonError } {
+    let w = std.json.Writer.new()
+    tile.write_json(mut w)
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    RememberedTile.from_json_cursor(root)?
+}
+
+priv fn props_check_json_and_step(mut t: std.Tape) -> bool {
+    let selector: DisplaySelector = match t.pick(3) {
+        0 => .Main
+        1 => .Secondary
+        _ => .Preferred(t.ascii(24))
+    }
+    let .Ok(decoded_selector) = try props_roundtrip_selector(selector) else {
+        return false
+    }
+    if decoded_selector != selector { return false }
+
+    let depth = t.uint_span(1, 4)
+    let splits = Vec.with_capacity<RememberedSplit>(depth)
+    for _ in 0..depth {
+        let axis = props_draw_axis(mut t)
+        let share_bps = t.uint_span(1, (SHARE_BPS_TOTAL - 1).to_u64()).to_u16()
+        let before_count = t.uint_span(0, 3)
+        let after_min: u64 = if before_count == 0 { 1 } else { 0 }
+        let after_count = t.uint_span(after_min, 3)
+        let before = Vec.with_capacity<RememberedBranch>(before_count)
+        for _ in 0..before_count {
+            before.push(props_draw_remembered_branch(mut t))
+        }
+        let after = Vec.with_capacity<RememberedBranch>(after_count)
+        for _ in 0..after_count {
+            after.push(props_draw_remembered_branch(mut t))
+        }
+        splits.push(RememberedSplit {
+            axis
+            share_bps
+            before: move before
+            after: move after
+            auto_axis: t.bool()
+        })
+    }
+    let tile = RememberedTile { splits: move splits }
+    if (try tile.validate("com.example.App")).is_err() { return false }
+    let .Ok(decoded_tile) = try props_roundtrip_tile(tile) else { return false }
+    if decoded_tile != tile { return false }
+
+    let draws = t.uint_span(0, 16)
+    let seen = std.BTreeSet.new<WorkspaceId>()
+    let ordered: Vec<WorkspaceId> = []
+    for _ in 0..draws {
+        let candidate = WorkspaceId.from_index(t.pick(WORKSPACE_TOTAL_SLOTS))
+        if seen.insert(candidate) {
+            ordered.push(candidate)
+        }
+    }
+    for i in 0..ordered.len() {
+        let current = ordered[i]
+        let next = WorkspaceStep.Next.target(ordered, current)
+        let prev = WorkspaceStep.Prev.target(ordered, current)
+        if i == 0 && prev.is_some() { return false }
+        if i + 1 == ordered.len() && next.is_some() { return false }
+        if next is .Some(target) {
+            if WorkspaceStep.Prev.target(ordered, target) != .Some(current) { return false }
+        }
+        if prev is .Some(target) {
+            if WorkspaceStep.Next.target(ordered, target) != .Some(current) { return false }
+        }
+    }
+    let probe = WorkspaceId.from_index(t.pick(WORKSPACE_TOTAL_SLOTS))
+    if !seen.contains(probe) {
+        if WorkspaceStep.Next.target(ordered, probe).is_some() { return false }
+        if WorkspaceStep.Prev.target(ordered, probe).is_some() { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn props_zero_alloc_rect(area: Rect, frame: Rect, other: Rect) -> bool {
+    let near = frame.approximately_equals(other, 4)
+    let clamped = frame.clamped_to(area)
+    let floated = area.centered_float(frame)
+    let (ow, oh) = clamped.overlap(floated)
+    near && clamped.width > 0 && floated.height > 0 && ow > 0 && oh > 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn props_zero_alloc_spacing(spacing: Spacing, output: Rect) -> bool {
+    let usable = spacing.usable(output)
+    let canvas = spacing.canvas(usable)
+    let single = spacing.single(usable)
+    let tiled = spacing.tile(canvas)
+    let roundtrip = spacing.untile(tiled)
+    roundtrip == canvas && tiled == usable && single.width <= usable.width
+}
+
+@budget(max_heap_allocs: 0)
+priv fn props_zero_alloc_scratchpad(area: Rect) -> bool {
+    let auto_frame = Scratchpad.summon_frame(area, .None)
+    let sized_frame = Scratchpad.summon_frame(area, .Some((900, 600)))
+    auto_frame.width <= area.width && sized_frame.width == 900 && sized_frame.height == 600
+}
+
+@budget(max_heap_allocs: 0)
+priv fn props_zero_alloc_workspace_id(pool: u64, number: u8) -> bool {
+    match WorkspaceId.for_pool(pool, number) {
+        .Some(id) => id.canonical().number() == .Some(number) && id.canonical().pool() == .Some(0)
+        .None => false
+    }
+}
+
+test "property: Rect.partition_weights tiles frames exactly without overflow" {
+    verify.property(verify.TrialOptions {
+        name: "Rect.partition_weights"
+        seed: 20261223u64
+        trials: 250u64
+    }) { t => props_check_partition_weights(mut t) }
+}
+
+test "property: Spacing keeps usable, single, and placed tiles bounded with exact gaps" {
+    verify.property(verify.TrialOptions {
+        name: "Spacing.invariants"
+        seed: 20261224u64
+        trials: 250u64
+    }) { t => props_check_spacing(mut t) }
+}
+
+test "property: WorkspaceId bijection, canonical round-trips, and pool laws" {
+    let seen = std.BTreeSet.new<WorkspaceId>()
+    for i in 0..WORKSPACE_TOTAL_SLOTS {
+        let id = WorkspaceId.from_index(i)
+        assert id.index() == i
+        assert seen.insert(id)
+    }
+    assert seen.len() == WORKSPACE_TOTAL_SLOTS
+
+    for id in WorkspaceId.all() {
+        assert id.canonical() == id
+        assert WorkspaceId.parse(id.to_str())? == id
+        assert WorkspaceId.from_json_str(id.to_json_str())? == id
+    }
+    for i in WORKSPACE_NUMBERED_COUNT..WORKSPACE_COUNT {
+        let named = WorkspaceId.from_index(i)
+        assert named.pool().is_none()
+        assert named.number().is_none()
+        assert named.letter().is_some()
+    }
+    for pool in 0..(WORKSPACE_EXTRA_DISPLAY_POOLS + 1) {
+        for number_raw in 1u64..11u64 {
+            let number = number_raw.to_u8()
+            let .Some(id) = WorkspaceId.for_pool(pool, number) else {
+                assert false
+                return
+            }
+            assert id.pool() == .Some(pool)
+            assert id.number() == .Some(number)
+            assert id.canonical() == WorkspaceId.new(number)?
+        }
+    }
+
+    verify.property(verify.TrialOptions {
+        name: "WorkspaceId.laws"
+        seed: 20261225u64
+        trials: 200u64
+    }) { t => props_check_workspace_id(mut t) }
+}
+
+test "property: parked frames stay clear of screens and scratchpad stays inside area" {
+    verify.property(verify.TrialOptions {
+        name: "Rect.parked_frame and Scratchpad.summon_frame"
+        seed: 20261226u64
+        trials: 250u64
+    }) { t => props_check_parking_and_scratchpad(mut t) }
+}
+
+test "property: reconcile stays valid, deterministic, and conservative across cycles" {
+    verify.property(verify.TrialOptions {
+        name: "reconcile.invariants"
+        seed: 20261227u64
+        trials: 150u64
+    }) { t => props_check_reconcile(mut t) }
+}
+
+test "property: DisplaySelector and RememberedTile JSON round-trip and WorkspaceStep symmetry" {
+    verify.property(verify.TrialOptions {
+        name: "json_roundtrip_and_workspace_step"
+        seed: 20261228u64
+        trials: 200u64
+    }) { t => props_check_json_and_step(mut t) }
+}
+
+test "budget: hot Phase 1A geometry, spacing, scratchpad, and workspace ID paths do not allocate" {
+    let area = Rect.new(0, 0, 1920, 1080)
+    let frame = Rect.new(100, 80, 1200, 800)
+    let other = Rect.new(102, 78, 1201, 799)
+    assert props_zero_alloc_rect(area, frame, other)
+
+    let spacing = Spacing {
+        inner: 12
+        top: 16
+        bottom: 16
+        left: 20
+        right: 20
+        single_window_max_width: 1400
+        single_window_max_height: 900
+    }
+    assert props_zero_alloc_spacing(spacing, area)
+    assert props_zero_alloc_scratchpad(area)
+    assert props_zero_alloc_workspace_id(3, 7)
+}

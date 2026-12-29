@@ -1,0 +1,484 @@
+/// Ported remaining frozen oracle tests for `move-tab` tab detachment and follow hand-off.
+///
+/// Oracle source: `src/app/tests/move_tab.rs` (11 remaining of 23 tests; the first 12 core tests
+/// live in `pkg/spaceman/runtime/window_overlay_tests.blood`).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct MoveTabParitySuite {
+}
+
+priv fn MoveTabParitySuite.offset_frame(x: i32, y: i32) -> spaceman.Rect {
+    test_rect(x, y, 400, 300)
+}
+
+/// One tiled window of `com.example.Test` on workspace 1, focused.
+priv fn MoveTabParitySuite.tabbed_runtime(
+    detach: Option<FakeTabDetach>,
+    move config: spaceman.config.Config,
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let source = test_window(1)
+    fake_update_state { mut s =>
+        s.focused = .Some(source)
+        s.frontmost = .Some(source.app)
+        s.observation = .Some(test_observation_for(
+            "com.example.Test",
+            source,
+            test_frame(0),
+        ))
+        s.tab_detach = detach
+        s.frames.insert(source, test_frame(0))
+    }
+    let runtime = test_runtime_with_config(move config)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), source)
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let _ = Backend.TestControl.take_calls()
+    (move runtime, source)
+}
+
+/// `source` was just focused by a Spaceman command from `left` on workspace 6, but Accessibility
+/// still reports `left`.
+priv fn MoveTabParitySuite.lagging_focus_runtime(
+    detach: Option<FakeTabDetach>,
+) -> (WorkspaceRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { Backend, Backend.TestControl } {
+    let left = test_window(5)
+    let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+        detach,
+        spaceman.config.Config.default(),
+    )
+    Backend.TestControl.open_window(left, MoveTabParitySuite.offset_frame(1100, 100))
+    test_bind(mut runtime, spaceman.WorkspaceId.six(), left)
+    Backend.TestControl.set_focused(.Some(left))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    let left_windows: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(left)]
+    assert request_focus(mut runtime, source, left_windows.view_of())
+    Backend.TestControl.set_focused(.Some(left))
+    let _ = Backend.TestControl.take_calls()
+    (move runtime, source, left)
+}
+
+priv fn MoveTabParitySuite.run_move_tab_ok(
+    mut runtime: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    follow: spaceman.FollowMode,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, .MoveTab { target, follow }, test_outputs()) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn MoveTabParitySuite.detach_calls() -> Vec<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .DetachTab { window } {
+            out.push(window)
+        }
+    }
+    out
+}
+
+priv fn MoveTabParitySuite.has_focus_call(
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            if window == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "move_tab: second move_tab lets pending detach reach its own target" {
+    provide { Backend.Memory } {
+        let first = test_window(2)
+        let second = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+        assert runtime.tab_detach.is_some()
+
+        // The first tab's window is on screen but not yet observed when the second command arrives.
+        Backend.TestControl.open_window(first, MoveTabParitySuite.offset_frame(100, 100))
+        Backend.TestControl.set_focused(.Some(source))
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.NewWindow {
+                window: second
+                frame: MoveTabParitySuite.offset_frame(200, 200)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.three(), .Stay)
+
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "move_tab: second move_tab waits out a pending detach that never opens" {
+    provide { Backend.Memory } {
+        let second = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.NewWindow {
+                window: second
+                frame: MoveTabParitySuite.offset_frame(200, 200)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.three(), .Stay)
+
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.two()).is_empty()
+        assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "move_tab: rapid double move_tab follow detaches two tabs from the source" {
+    provide { Backend.Memory } {
+        let first = test_window(2)
+        let second = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.two(),
+            .Follow,
+        )
+        assert runtime.tab_detach.is_some()
+
+        // The first tab's window appeared on screen, not yet observed; the user still has the
+        // source window focused and immediately presses move-tab 3 --follow.
+        Backend.TestControl.open_window(first, MoveTabParitySuite.offset_frame(100, 100))
+        Backend.TestControl.set_focused(.Some(source))
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.NewWindow {
+                window: second
+                frame: MoveTabParitySuite.offset_frame(200, 200)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.three(),
+            .Follow,
+        )
+
+        assert runtime.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert MoveTabParitySuite.detach_calls() == [source, source]
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "move_tab: rapid double move_tab follow appkit tab group follows remaining" {
+    provide { Backend.Memory } {
+        let remaining = test_window(2)
+        let third = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        // Send first tab to visible workspace 6 on secondary with --follow so workspace 1 stays on
+        // screen while focus jumps to the detached tab.
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.six(),
+            .Follow,
+        )
+        assert runtime.tab_detach.is_some()
+
+        // AppKit tab group: source moves out to a new position, and `remaining` takes over
+        // source's frame on workspace 1.
+        let source_frame = test_frame_of(source)
+        Backend.TestControl.set_frame(source, MoveTabParitySuite.offset_frame(120, 120))
+        Backend.TestControl.open_window(remaining, source_frame)
+        Backend.TestControl.set_focused(.Some(source))
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.TabGroup {
+                next: third
+                moved_to: MoveTabParitySuite.offset_frame(240, 240)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.three(),
+            .Follow,
+        )
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.six())
+        assert runtime.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.one())
+        assert MoveTabParitySuite.detach_calls() == [source, remaining]
+    }
+}
+
+test "move_tab: queued move_tab follow detaches next tab after the first settled" {
+    provide { Backend.Memory } {
+        // Both commands were queued before the first claim, but the first detach settled in an
+        // ordinary cycle before the second command ran.
+        let remaining = test_window(2)
+        let third = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.six(),
+            .Follow,
+        )
+        let source_frame = test_frame_of(source)
+        Backend.TestControl.set_frame(source, MoveTabParitySuite.offset_frame(120, 120))
+        Backend.TestControl.open_window(remaining, source_frame)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.tab_detach.is_none()
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.six())
+        assert test_focused() == .Some(source)
+
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.TabGroup {
+                next: third
+                moved_to: MoveTabParitySuite.offset_frame(240, 240)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.three(),
+            .Follow,
+        )
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.six())
+        assert runtime.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.tab_detach.is_none()
+    }
+}
+
+test "move_tab: second move_tab detaches from the group its follow switched away from" {
+    provide { Backend.Memory } {
+        // `move-tab 2 --follow` hides workspace 1 on the same display, so the group's next tab is
+        // parked when the second command presses on it.
+        for should_follow in [false, true] {
+            let follow: spaceman.FollowMode = if should_follow { .Follow } else { .Stay }
+            let remaining = test_window(2)
+            let third = test_window(3)
+            let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+                .Some(.Silent),
+                spaceman.config.Config.default(),
+            )
+
+            let _ = MoveTabParitySuite.run_move_tab_ok(
+                mut runtime,
+                spaceman.WorkspaceId.two(),
+                .Follow,
+            )
+            let source_frame = test_frame_of(source)
+            Backend.TestControl.set_frame(source, MoveTabParitySuite.offset_frame(120, 120))
+            Backend.TestControl.open_window(remaining, source_frame)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.two())
+            assert runtime.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.one())
+            assert park_table_contains(runtime.parked, remaining)
+            assert test_focused() == .Some(source)
+
+            fake_update_state { mut s =>
+                s.tab_detach = .Some(.TabGroup {
+                    next: third
+                    moved_to: MoveTabParitySuite.offset_frame(240, 240)
+                })
+            }
+            let _ = MoveTabParitySuite.run_move_tab_ok(
+                mut runtime,
+                spaceman.WorkspaceId.three(),
+                follow,
+            )
+
+            assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+            assert runtime.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.three())
+            assert runtime.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.one())
+            let (shown, expected_focused) = if should_follow {
+                (spaceman.WorkspaceId.three(), remaining)
+            } else {
+                (spaceman.WorkspaceId.two(), source)
+            }
+            assert runtime.workspaces.active_for(.Main) == .Some(shown)
+            assert test_focused() == .Some(expected_focused)
+            assert runtime.tab_detach.is_none()
+
+            // Focus follow does not chase the parked group back to workspace 1.
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.active_for(.Main) == .Some(shown)
+        }
+    }
+}
+
+test "move_tab: second move_tab without follow leaves focus on the followed tab" {
+    provide { Backend.Memory } {
+        let remaining = test_window(2)
+        let third = test_window(3)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.six(),
+            .Follow,
+        )
+        let source_frame = test_frame_of(source)
+        Backend.TestControl.set_frame(source, MoveTabParitySuite.offset_frame(120, 120))
+        Backend.TestControl.open_window(remaining, source_frame)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert test_focused() == .Some(source)
+
+        fake_update_state { mut s =>
+            s.tab_detach = .Some(.TabGroup {
+                next: third
+                moved_to: MoveTabParitySuite.offset_frame(240, 240)
+            })
+        }
+        let _ = MoveTabParitySuite.run_move_tab_ok(
+            mut runtime,
+            spaceman.WorkspaceId.three(),
+            .Stay,
+        )
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.six())
+        assert runtime.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.three())
+        assert runtime.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.one())
+        assert test_focused() == .Some(source)
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "move_tab: lagging focus report keeps focus on the remaining tabs" {
+    provide { Backend.Memory } {
+        let tab = test_window(2)
+        let (runtime, source, left) = MoveTabParitySuite.lagging_focus_runtime(
+            .Some(.NewWindow {
+                window: tab
+                frame: MoveTabParitySuite.offset_frame(100, 100)
+            }),
+        )
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+
+        assert runtime.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.two())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert test_focused() == .Some(source)
+        assert !MoveTabParitySuite.has_focus_call(left)
+    }
+}
+
+test "move_tab: single-tab with lagging focus report moves like move" {
+    provide { Backend.Memory } {
+        let (runtime, source, left) = MoveTabParitySuite.lagging_focus_runtime(.None)
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, source)
+        assert !MoveTabParitySuite.has_focus_call(left)
+        // `move` of the focused window guards it as it leaves its emptied workspace.
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(source)
+    }
+}
+
+test "move_tab: does not claim unowned window when cg snapshot fails" {
+    provide { Backend.Memory } {
+        let stray = test_window(2)
+        let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+            .Some(.Silent),
+            spaceman.config.Config.default(),
+        )
+        fake_update_state { mut s => s.server_snapshot_unavailable = true }
+
+        let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, spaceman.WorkspaceId.two(), .Stay)
+        fake_update_state { mut s => s.server_snapshot_unavailable = false }
+        Backend.TestControl.open_window(stray, MoveTabParitySuite.offset_frame(100, 100))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        // Without pre-press CG evidence, `stray` must not be routed to workspace 2.
+        assert runtime.workspaces.workspace_of(stray) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.windows(spaceman.WorkspaceId.two()).is_empty()
+    }
+}
+
+test "move_tab: hand-back restores pinned shown focus on secondary" {
+    provide { Backend.Memory } {
+        let .Some(sec_ws) = spaceman.WorkspaceId.for_pool(1, 1u8) else {
+            assert false
+            return
+        }
+        let config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        for detached in [false, true] {
+            let remaining = test_window(2)
+            let third = test_window(3)
+            let (runtime, source) = MoveTabParitySuite.tabbed_runtime(
+                .Some(.Silent),
+                config.clone(),
+            )
+
+            let _ = MoveTabParitySuite.run_move_tab_ok(mut runtime, sec_ws, .Follow)
+            let source_frame = test_frame_of(source)
+            Backend.TestControl.set_frame(source, MoveTabParitySuite.offset_frame(1150, 100))
+            Backend.TestControl.open_window(remaining, source_frame)
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert test_focused() == .Some(source)
+
+            // Pin the followed window on Secondary while moving history back to Main.
+            match (try toggle_pin(mut runtime, test_outputs())) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    assert false
+                }
+            }
+            record_focused_workspace(mut runtime, spaceman.WorkspaceId.one())
+            focus_tracker_note_shown_focus(mut runtime.focus, source, sec_ws)
+            assert runtime.workspaces.is_pinned(source)
+
+            let next_detach: Option<FakeTabDetach> = if detached {
+                .Some(.TabGroup {
+                    next: third
+                    moved_to: MoveTabParitySuite.offset_frame(240, 240)
+                })
+            } else {
+                .None
+            }
+            fake_update_state { mut s => s.tab_detach = next_detach }
+            let status = MoveTabParitySuite.run_move_tab_ok(
+                mut runtime,
+                spaceman.WorkspaceId.three(),
+                .Stay,
+            )
+            assert test_focused() == .Some(source)
+            assert focus_tracker_live_shown_focus(runtime.focus) == .Some((source, sec_ws))
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}

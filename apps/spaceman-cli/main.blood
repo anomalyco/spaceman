@@ -1,0 +1,612 @@
+/// Spaceman CLI entry point and top-level command dispatch matching the frozen Spaceman 0.3.11
+/// oracle (`config`, `rules`, `workspaces`, `config-check`, `doctor`, `replay`, help, version, and
+/// the 9 macOS-only live control and diagnostic commands).
+namespace spaceman_cli
+
+/// CLI package version matching the frozen Spaceman 0.3.11 oracle.
+pub const VERSION: str = "0.3.11"
+
+priv const MILLIS_PER_HOUR: u64 = 3_600_000
+
+priv const COMMON_KNOWN_COMMANDS: [str; 3] = [
+    "replay",
+    "config-check",
+    "doctor",
+]
+
+priv const MACOS_KNOWN_COMMANDS: [str; 9] = [
+    "snapshot",
+    "displays",
+    "ctl",
+    "open",
+    "hud",
+    "retile",
+    "watch",
+    "watch-window",
+    "run",
+]
+
+priv enum PreparedInvocation {
+    Handled { exit_code: u8 }
+    Command { command: str, rest: Vec<str> }
+}
+
+priv fn is_known_command(command: str) -> bool {
+    for known in COMMON_KNOWN_COMMANDS {
+        if known == command {
+            return true
+        }
+    }
+    if std.os.target() is .MacOs {
+        for known in MACOS_KNOWN_COMMANDS {
+            if known == command {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn print_usage(executable: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(root_usage(executable))
+}
+
+/// Writes `text` followed by a newline to stdout, treating `EPIPE` as exit code `0`.
+pub fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
+    let line = "$text\n"
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+        0
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("failed to write output: ${spaceman.store.format_os_error(error)}")
+            1
+        }
+    }
+}
+
+/// Writes `outcome`'s stdout/stderr lines and returns the resulting process exit code.
+pub fn emit_outcome(outcome: Outcome) -> u8 needs { std.sys.Stdio } {
+    let exit_code = outcome.exit_code
+    if outcome.stdout is .Some(stdout) {
+        if write_stdout_line(stdout) != 0 {
+            exit_code = 1
+        }
+    }
+    if outcome.stderr is .Some(stderr) {
+        std.sys.Stdio.eprintln(stderr)
+    }
+    exit_code
+}
+
+/// Dispatches CLI-owned commands (`help`, `-h`/`--help`, `-V`/`--version`, `config`, `rules`,
+/// `workspaces`, and subcommand help flags) with an optional explicit `config.toml` path override
+/// and display `version`.
+pub fn dispatch_at(
+    executable: str,
+    command: str,
+    rest: [str],
+    config_path: Option<str>,
+    version: str,
+) -> Option<Outcome> needs { std.sys.Env, std.sys.Fs } {
+    match command {
+        "-h" | "--help" => return .Some(Outcome.ok(root_help(executable, version)))
+        "-V" | "--version" => return .Some(Outcome.ok(version_text(version)))
+        "help" => {
+            if rest.is_empty() {
+                return .Some(Outcome.ok(root_help(executable, version)))
+            }
+            let sub = rest[0]
+            return .Some(match subcommand_help(executable, sub) {
+                .Some(text) => Outcome.ok(text)
+                .None => Outcome.usage(
+                    "unknown command: $sub\n\n${root_usage(executable)}",
+                )
+            })
+        }
+        "config" => return .Some(run_config(executable, rest, config_path))
+        "rules" => return .Some(run_rules(executable, rest, config_path))
+        "workspaces" => return .Some(run_workspaces(executable, rest, config_path))
+        _ => {}
+    }
+
+    let asks_help = (rest.len() == 1 && is_help_flag(rest[0]))
+        || (command == "ctl"
+            && ((rest.len() == 1 && rest[0] == "help") || has_help_flag(rest)))
+    if asks_help {
+        if subcommand_help(executable, command) is .Some(text) {
+            return .Some(Outcome.ok(text))
+        }
+    }
+
+    .None
+}
+
+/// Computes the lower-bound journal timestamp for `spaceman doctor [hours]` with saturating
+/// arithmetic so extreme hour counts never overflow.
+pub fn doctor_since(now_ms: u64, hours: Option<u64>) -> u64 {
+    let .Some(count) = hours else { return 0 }
+    std.u64.saturating_sub(now_ms, std.u64.saturating_mul(count, MILLIS_PER_HOUR))
+}
+
+/// Formats a live Secure Event Input reading for `spaceman doctor`. Names the holding app only,
+/// never a window.
+priv fn format_secure_input(state: spaceman.macos.SecureInputState) -> str {
+    if !state.enabled {
+        return "off"
+    }
+    match state.holder {
+        .Some(holder) => {
+            let name = match holder.name {
+                .Some(app_name) => app_name.clone()
+                .None => "unknown app"
+            }
+            "active (pid ${holder.pid}, $name)"
+        }
+        .None => "active (macOS reports no holder)"
+    }
+}
+
+/// Secure Event Input, configured shortcut immunity, and Spaceman's native Command-Tab override
+/// status as this process reads them now.
+priv fn read_live_input() -> spaceman.LiveInput needs {
+    std.sys.Env,
+    std.sys.Fs,
+    spaceman.macos.Platform,
+} {
+    let secure_input = match try spaceman.macos.Platform.secure_input() {
+        .Ok(state) => format_secure_input(state)
+        .Err(_) => "off"
+    }
+    let (modifier_immune, paused_bindings): (Option<bool>, u64) =
+        match try spaceman.store.load_config() {
+            .Ok(config) => {
+                let shortcuts = config.shortcuts()
+                (
+                    .Some(shortcuts.modifier.works_during_secure_input()),
+                    shortcuts.bindings_paused_by_secure_input(),
+                )
+            }
+            .Err(_) => (.None, 0)
+        }
+    let command_tab_enabled = spaceman.macos.Platform.command_tab_enabled()
+    let marker = spaceman.store.read_command_tab_marker()
+    let watchdog: spaceman.ProcessLiveness = match marker {
+        .Some(record) => if spaceman.macos.Platform.process_alive(record.watchdog_pid) {
+            .Alive
+        } else {
+            .Gone
+        }
+        .None => .Gone
+    }
+    let command_tab = spaceman.describe_command_tab_override(command_tab_enabled, marker, watchdog)
+    spaceman.LiveInput {
+        secure_input
+        modifier_immune
+        paused_bindings
+        command_tab
+    }
+}
+
+priv fn format_doctor_report(
+    live_path: str,
+    lines: [spaceman.JournalLine],
+    skipped: u64,
+    since: u64,
+    now: u64,
+    live_input: Option<spaceman.LiveInput>,
+) -> str {
+    let report = match live_input {
+        .Some(input) => spaceman.Doctor.summarize_with_input(lines, since, now, skipped, input)
+        .None => spaceman.Doctor.summarize(lines, since, now, skipped)
+    }
+    if lines.is_empty() && skipped == 0 {
+        // The live Input & Shortcuts state still helps before the agent ever ran.
+        let rest = match try std.text.strip_prefix(report, "No journal events in this period.") {
+            .Ok(tail) => tail
+            .Err(_) => ""
+        }
+        return "No arrangement journal at $live_path yet. It is written by a running Spaceman agent.$rest"
+    }
+    report
+}
+
+priv fn run_doctor(
+    hours: Option<u64>,
+    live_input: Option<spaceman.LiveInput>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let journal_paths = try {
+        spaceman.store.default_journal_paths()?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+    let .Some((live, rotated)) = journal_paths else {
+        fail Error { message: "HOME is unavailable" }
+    }
+    let read = try {
+        spaceman.store.read_journal([rotated, live.clone()])?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+    let now = spaceman.store.unix_millis()
+    let since = doctor_since(now, hours)
+    format_doctor_report(live, read.lines.view_of(), read.skipped, since, now, live_input)
+}
+
+priv fn parse_doctor_hours(raw_hours: str) -> Option<u64> needs { std.sys.Stdio } {
+    match spaceman.parse_rust_u64(raw_hours) {
+        .Some(value) if value > 0 => .Some(value)
+        _ => {
+            let quoted = spaceman.format_debug_str(raw_hours)
+            std.sys.Stdio.eprintln("hours must be a positive integer, got $quoted")
+            .None
+        }
+    }
+}
+
+priv fn run_replay_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_bytes(raw_path.view_of())
+    let shown = path.to_str_lossy()
+    let bytes = try {
+        std.sys.Fs.read_os(path)?
+    } catch {
+        error => fail Error { kind: .Io, message: "failed to read $shown: ${spaceman.store.format_os_error(error)}" }
+    }
+    let input = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error {
+            message: "failed to read $shown: stream did not contain valid UTF-8"
+        }
+    }
+    let rendered = match try spaceman.Replay.run_json(input) {
+        .Ok(text) => text
+        .Err(.InvalidJson(message)) => fail Error {
+            message: "invalid fixture $shown: $message"
+        }
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    if rendered.ends_with("\n") {
+        let trimmed_view: view str = rendered[0..(rendered.len() - 1)]
+        trimmed_view.to_owned()
+    } else {
+        rendered
+    }
+}
+
+priv fn run_config_check_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_bytes(raw_path.view_of())
+    try {
+        let _ = spaceman.store.load_config_os_at(path)?
+    } catch {
+        error => fail Error { message: error.to_str() }
+    }
+    "configuration is valid"
+}
+
+priv fn is_raw_help_flag(raw: std.bytes.Bytes) -> bool {
+    match try raw.to_str() {
+        .Ok(text) => is_help_flag(text)
+        .Err(_) => false
+    }
+}
+
+priv fn emit_command_result(result: std.Result<str, Error>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(output) => write_stdout_line(output)
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error.to_str())
+            1
+        }
+    }
+}
+
+priv fn prepare_invocation(
+    executable: str,
+    args: [std.bytes.Bytes],
+) -> PreparedInvocation needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    prepare_invocation_with_version(executable, args, VERSION)
+}
+
+priv fn prepare_invocation_with_version(
+    executable: str,
+    args: [std.bytes.Bytes],
+    version: str,
+) -> PreparedInvocation needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        print_usage(executable)
+        return .Handled { exit_code: 2 }
+    }
+    let command = try {
+        args[0].to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            print_usage(executable)
+            return .Handled { exit_code: 2 }
+        }
+    }
+
+    // Preserve lossless raw OS paths for `replay <path>` and `config-check <path>`.
+    if args.len() == 2 && !is_raw_help_flag(args[1]) {
+        if command == "replay" {
+            return .Handled { exit_code: emit_command_result(try run_replay_path(args[1])) }
+        }
+        if command == "config-check" {
+            return .Handled { exit_code: emit_command_result(try run_config_check_path(args[1])) }
+        }
+    }
+
+    let rest = Vec.with_capacity<str>(args.len() - 1)
+    for i in 1..args.len() {
+        let decoded = try {
+            args[i].to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid UTF-8 argument")
+                return .Handled { exit_code: 2 }
+            }
+        }
+        rest.push(move decoded)
+    }
+
+    if dispatch_at(executable, command, rest.view_of(), .None, version) is .Some(outcome) {
+        return .Handled { exit_code: emit_outcome(outcome) }
+    }
+
+    .Command { command: move command, rest: move rest }
+}
+
+priv fn finish_unmatched_command(executable: str, command: str) -> u8 needs { std.sys.Stdio } {
+    if is_known_command(command) {
+        print_usage(executable)
+        return 2
+    }
+    std.sys.Stdio.eprintln("unknown command: $command")
+    print_usage(executable)
+    2
+}
+
+/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) using `"spaceman"` as executable.
+pub fn run_raw(
+    args: [std.bytes.Bytes],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    run_raw_as("spaceman", args)
+}
+
+/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) with an explicit `executable` name.
+pub fn run_raw_as(
+    executable: str,
+    args: [std.bytes.Bytes],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (command, rest) = match prepare_invocation(executable, args) {
+        .Handled { exit_code } => return exit_code
+        .Command { command, rest } => (move command, move rest)
+    }
+
+    if command == "doctor" && rest.is_empty() {
+        return emit_command_result(try run_doctor(.None, .None))
+    }
+    if command == "doctor" && rest.len() == 1 {
+        let .Some(hours) = parse_doctor_hours(rest[0]) else {
+            return 1
+        }
+        return emit_command_result(try run_doctor(.Some(hours), .None))
+    }
+
+    finish_unmatched_command(executable, command)
+}
+
+priv fn resolve_cli_version(stamped: Option<str>) -> str {
+    match stamped {
+        .Some(candidate) if release.is_version(candidate) => candidate.clone()
+        _ => VERSION
+    }
+}
+
+priv fn is_version_or_root_help_invocation(args: [std.bytes.Bytes]) -> bool {
+    if args.is_empty() {
+        return false
+    }
+    let .Ok(first) = try args[0].to_str() else {
+        return false
+    }
+    match first {
+        "-h" | "--help" | "-V" | "--version" | "help" => true
+        _ => false
+    }
+}
+
+priv fn is_stateless_cli_invocation(args: [std.bytes.Bytes]) -> bool {
+    if args.is_empty() {
+        return true
+    }
+    let .Ok(first) = try args[0].to_str() else {
+        return false
+    }
+    match first {
+        "-h" | "--help" | "-V" | "--version" | "help" | "replay" => true
+        "config-check" => args.len() == 2
+        _ => false
+    }
+}
+
+priv fn read_cli_env_strict(name: str) -> std.Result<Option<str>, str> needs { std.sys.Env } {
+    match try std.sys.Env.var_strict(name) {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err("$name must be valid UTF-8")
+    }
+}
+
+/// Checks dev-bundle Application Support isolation for `spaceman-cli` via
+/// `spaceman.store.resolve_dev_paths`. Returns `.Ok(.Some(dir))` when
+/// `SPACEMAN_APPLICATION_SUPPORT` is unset and should default to the isolated dev directory,
+/// `.Ok(.None)` when an explicit override is already isolated, or `.Err(message)` when the
+/// invocation must be refused with exit code `2` (including missing/empty `HOME` or symlinked
+/// default destinations).
+priv fn resolve_dev_cli_support(
+) -> std.Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let support_override = match read_cli_env_strict("SPACEMAN_APPLICATION_SUPPORT") {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let config_override = match read_cli_env_strict("SPACEMAN_CONFIG") {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let home = match read_cli_env_strict("HOME") {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let label = "${spaceman.store.DEV_BUNDLE_ID} CLI"
+    match try spaceman.store.resolve_dev_paths(label, home, support_override, config_override) {
+        .Ok(resolved) => {
+            if resolved.support_overridden {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(resolved.support_dir.clone()))
+            }
+        }
+        .Err(error) => .Err(error.message.clone())
+    }
+}
+
+priv fn prepare_dev_cli_env_patch(
+) -> std.Result<Option<std.sys.EnvPatch>, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match resolve_dev_cli_support() {
+        .Err(message) => {
+            std.sys.Stdio.eprintln(message)
+            .Err(2u8)
+        }
+        .Ok(.None) => .Ok(.None)
+        .Ok(.Some(default_support)) => {
+            match try std.sys.EnvPatch.new().set(
+                "SPACEMAN_APPLICATION_SUPPORT",
+                default_support,
+            ) {
+                .Ok(patch) => .Ok(.Some(move patch))
+                .Err(_) => {
+                    std.sys.Stdio.eprintln(
+                        "SPACEMAN_APPLICATION_SUPPORT must not contain NUL bytes",
+                    )
+                    .Err(2u8)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_live_macos_with_version(
+    executable: str,
+    args: [std.bytes.Bytes],
+    version: str,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} {
+    let (command, rest) = match prepare_invocation_with_version(executable, args, version) {
+        .Handled { exit_code } => return exit_code
+        .Command { command, rest } => (move command, move rest)
+    }
+
+    if command == "doctor" && rest.is_empty() {
+        let input = read_live_input()
+        return emit_command_result(try run_doctor(.None, .Some(move input)))
+    }
+    if command == "doctor" && rest.len() == 1 {
+        let .Some(hours) = parse_doctor_hours(rest[0]) else {
+            return 1
+        }
+        let input = read_live_input()
+        return emit_command_result(try run_doctor(.Some(hours), .Some(move input)))
+    }
+
+    match try parse_live_command(command, rest.view_of()) {
+        .Ok(.Some(live_command)) => emit_command_result(try execute_live_command(move live_command))
+        .Ok(.None) => finish_unmatched_command(executable, command)
+        .Err(error) => emit_command_result(.Err(move error))
+    }
+}
+
+/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) with live control-socket and macOS
+/// platform services. On non-macOS targets, delegates directly to `run_raw_as` so all 9 macOS-only
+/// commands remain absent and exit `2`.
+pub fn run_live_as(
+    executable: str,
+    args: [std.bytes.Bytes],
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+} {
+    if !(std.os.target() is .MacOs) {
+        if executable == "spaceman" {
+            return run_raw(args)
+        }
+        return run_raw_as(executable, args)
+    }
+
+    let version = if is_version_or_root_help_invocation(args) {
+        resolve_cli_version(spaceman.macos.stamped_bundle_version())
+    } else {
+        VERSION
+    }
+
+    if !is_stateless_cli_invocation(args) {
+        let is_dev_bundle = match try spaceman.macos.Host.bundle_id() {
+            .Ok(id) => id == spaceman.store.DEV_BUNDLE_ID
+            .Err(_) => false
+        }
+        if is_dev_bundle {
+            match prepare_dev_cli_env_patch() {
+                .Err(exit_code) => return exit_code
+                .Ok(.Some(patch)) => {
+                    let code = provide { std.sys.Env.Overlay(move patch) } {
+                        run_live_macos_with_version(executable, args, version)
+                    }
+                    return code
+                }
+                .Ok(.None) => {}
+            }
+        }
+    }
+
+    run_live_macos_with_version(executable, args, version)
+}
+
+/// Process entry point for the `spaceman` CLI binary.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args_bytes()
+    let executable = if std.os.argv0_bytes() is .Some(raw) {
+        match try raw.to_str() {
+            .Ok(name) => name
+            .Err(_) => "spaceman"
+        }
+    } else {
+        "spaceman"
+    }
+    provide {
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        run_live_as(executable, args.view_of())
+    }
+}

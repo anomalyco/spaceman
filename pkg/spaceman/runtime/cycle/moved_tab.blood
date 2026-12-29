@@ -1,0 +1,131 @@
+/// A native tab selected while Move App (or any move) takes its tile to another workspace (#759).
+///
+/// A move rebinds nothing: the tile goes to its new workspace still bound to the tab the group
+/// showed when the move was asked for. When another tab of that AppKit group is selected just as
+/// the move runs, the moved tab is ordered out before it reaches its new display, and the group
+/// shows the incoming tab where the tile was on the source workspace. That workspace's
+/// reconciliation adopted it as a new window, and the destination dropped the ordered-out tab's
+/// tile, so the group stayed behind. The incoming tab takes the moved tile instead, so the group
+/// follows it.
+///
+/// Only a tile moved within the last `MOVED_TAB_SETTLE_SECS` qualifies, only while its tab is
+/// listed by the window server but not on screen (ordered out, not minimized or hidden), and only
+/// when the incoming tab is the one window of the app nothing owns at the tile's old frame.
+namespace spaceman.runtime
+
+/// How long after a move the group a moved tile came from may hand it its incoming tab (seconds).
+priv const MOVED_TAB_SETTLE_SECS: u64 = 2
+
+/// Where a tile moved to another workspace was on the workspace it left, and when it left.
+@derive(Eq, Show)
+priv struct DepartedTile {
+    priv frames: Vec<spaceman.Rect>
+    priv at: std.time.Instant
+}
+
+/// Drops departed-tile records older than `MOVED_TAB_SETTLE_SECS`.
+priv fn DepartedTile.prune(
+    mut departed_tiles: std.BTreeMap<spaceman.PhysicalWindowId, DepartedTile>,
+    now: std.time.Instant,
+) {
+    let settle = spaceman.duration_from_secs(MOVED_TAB_SETTLE_SECS)
+    for window in departed_tiles.keys_cloned() {
+        let expired = match departed_tiles.get_view(window) {
+            .Some(departed) => !spaceman.duration_lt(spaceman.elapsed_since(departed.at, now), settle)
+            .None => false
+        }
+        if expired {
+            let _ = departed_tiles.remove(window)
+        }
+    }
+}
+
+/// Before `window`'s tile leaves `source`: remember where it was there.
+priv fn note_departed_tile(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+) needs { Backend } {
+    let frames = runtime.workspaces.engine(source).known_frames(window)
+    if frames.is_empty() {
+        return
+    }
+    let at = Backend.now()
+    DepartedTile.prune(mut runtime.departed_tiles, at)
+    runtime.departed_tiles.insert(window, DepartedTile { frames: move frames, at })
+}
+
+/// When `incoming`, a window of its app's Complete snapshot `windows` that nothing owns, is the tab
+/// its group showed in place of a tile just moved away: hands it that tile and returns the tile's
+/// workspace. `onscreen` caches the window-server read for the rest of the affinity pass.
+priv fn claim_moved_tab_tile(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    incoming: spaceman.ObservedWindow,
+    windows: [spaceman.ObservedWindow],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    mut onscreen: CachedServerFrames,
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    let incoming_id = incoming.id
+    if runtime.departed_tiles.is_empty()
+        || !has_positive_tab_evidence(mut runtime, incoming_id, .None)
+    {
+        return .None
+    }
+    let now = Backend.now()
+    DepartedTile.prune(mut runtime.departed_tiles, now)
+    let candidate: Option<(spaceman.WorkspaceId, spaceman.PhysicalWindowId, Vec<spaceman.Rect>)> =
+        .None
+    for outgoing in runtime.departed_tiles.keys_cloned() {
+        if outgoing.app != incoming_id.app
+            || (windows.any { observed => observed.id == outgoing })
+            || !server_frames.contains(outgoing.window_id)
+            || park_table_contains(runtime.parked, outgoing)
+        {
+            continue
+        }
+        let departed_frames: Vec<spaceman.Rect> = match runtime.departed_tiles.get_view(outgoing) {
+            .Some(departed) => [frame for frame in departed.frames]
+            .None => continue
+        }
+        let matches_incoming = departed_frames.any { frame =>
+            is_unowned_tab_at(runtime, bundle_id, incoming, frame)
+        }
+        if !matches_incoming {
+            continue
+        }
+        let .Some(workspace) = runtime.workspaces.workspace_of(outgoing) else {
+            continue
+        }
+        if candidate.is_some() {
+            return .None
+        }
+        candidate = .Some((workspace, outgoing, move departed_frames))
+    }
+    let .Some((workspace, outgoing, frames)) = move candidate else {
+        return .None
+    }
+    // Only one window of the app nothing owns may sit where the tile was: the incoming tab.
+    for other in windows {
+        if other.id != incoming_id
+            && (frames.any { frame => is_unowned_tab_at(runtime, bundle_id, other, frame) })
+        {
+            return .None
+        }
+    }
+    // An inactive tab is ordered out; a minimized window or one of a hidden app is set aside, and
+    // keeps its tile.
+    let outgoing_on_screen = omission_cached_onscreen_contains(mut onscreen, outgoing.window_id)
+    if outgoing_on_screen != .Some(false) || Backend.confirms_set_aside(outgoing) {
+        return .None
+    }
+    if !hand_slot_to(mut runtime, outgoing, incoming_id) {
+        return .None
+    }
+    let _ = runtime.departed_tiles.remove(outgoing)
+    let _ = runtime.tab_handoffs.remove(incoming_id)
+    Backend.log(
+        "native tab $incoming_id takes the tile of $outgoing, just moved to workspace $workspace",
+    )
+    .Some(workspace)
+}

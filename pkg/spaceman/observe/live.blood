@@ -1,0 +1,103 @@
+/// Pure live-cycle observation helpers: absent-application synthesis and placement filtering.
+///
+/// The macOS-backed `add_absent_applications` wrapper belongs in `spaceman.macos` because it
+/// queries live process incarnations; callers here supply an explicit `AppLiveness` probe.
+namespace spaceman
+
+/// Liveness and window-server evidence for a known application absent from a snapshot.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AppLiveness {
+    /// The process incarnation is no longer running; forget it and emit `Terminated`.
+    Terminated
+    /// Still running with window-server evidence; emit `Unavailable` so slots stay intact.
+    AbsentWithEvidence
+    /// Still running with no window-server evidence; emit an empty `Complete` observation.
+    AbsentEmpty
+}
+
+/// Records every `Complete` application in `known_apps`, then appends deterministic synthetic
+/// observations (in `AppInstanceId` order) for each previously known application absent from
+/// `observation`.
+pub fn append_absent_applications_with(
+    mut observation: NativeObservation,
+    mut known_apps: std.BTreeMap<AppInstanceId, str>,
+    probe: AppInstanceId -> AppLiveness,
+) {
+    let present = std.BTreeSet.new<AppInstanceId>()
+    for app_obs in observation.applications {
+        let _ = present.insert(app_obs.app_id())
+        if app_obs is .Complete { app, .. } {
+            known_apps.insert(app.id, app.bundle_id.clone())
+        }
+    }
+    let missing: Vec<(AppInstanceId, str)> = []
+    known_apps.for_each { app, bundle_id =>
+        if !present.contains(app) {
+            missing.push((app, bundle_id.clone()))
+        }
+    }
+    for entry in move missing {
+        let (app, bundle_id) = move entry
+        match probe(app) {
+            .Terminated => {
+                let _ = known_apps.remove(app)
+                observation.applications.push(.Terminated(app))
+            }
+            .AbsentWithEvidence => {
+                observation.applications.push(.Unavailable {
+                    app
+                    error: "application was absent from the Core Graphics snapshot"
+                })
+            }
+            .AbsentEmpty => {
+                observation.applications.push(.Complete {
+                    app: ObservedApplication { id: app, bundle_id: move bundle_id }
+                    focused: .None
+                    windows: []
+                })
+            }
+        }
+    }
+}
+
+/// Placements in `reconciliation` whose bound window is observed and differs from its target frame
+/// beyond `settings.frame_tolerance`.
+pub fn applicable_placements(
+    observation: NativeObservation,
+    reconciliation: Reconciliation,
+    settings: Settings,
+) -> Vec<Placement> {
+    let frames = observed_frames(observation)
+    [
+        placement
+        for placement in reconciliation.placements
+        if needs_application(placement, frames, settings.frame_tolerance)
+    ]
+}
+
+/// Observed frame for every window reported by a `Complete` application in `observation`.
+pub fn observed_frames(
+    observation: NativeObservation,
+) -> std.BTreeMap<PhysicalWindowId, Rect> {
+    let frames = std.BTreeMap.new<PhysicalWindowId, Rect>()
+    for app_obs in observation.applications {
+        if app_obs is .Complete { windows, .. } {
+            for window in windows {
+                frames.insert(window.id, window.frame)
+            }
+        }
+    }
+    frames
+}
+
+/// Whether `placement` binds an observed window whose frame lies outside `tolerance` of
+/// `placement.frame`.
+pub fn needs_application(
+    placement: Placement,
+    frames: std.BTreeMap<PhysicalWindowId, Rect>,
+    tolerance: i32,
+) -> bool {
+    let .Some(window) = placement.window else { return false }
+    let .Some(frame) = frames.get_cloned(window) else { return false }
+    !frame.approximately_equals(placement.frame, tolerance)
+}

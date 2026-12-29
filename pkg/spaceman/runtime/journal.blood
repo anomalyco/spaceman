@@ -1,0 +1,441 @@
+/// Title-free arrangement journal emission and anomaly checking.
+namespace spaceman.runtime
+
+/// Arrangement checks run at most this often; each costs one window-server list copy and reuses
+/// the latest cycle's Accessibility observation.
+priv const JOURNAL_CHECK_INTERVAL_SECS: u64 = 1
+/// A full snapshot is rewritten this often so diffs never need a long replay.
+priv const JOURNAL_SNAPSHOT_INTERVAL_SECS: u64 = 30 * 60
+/// Tiles may sit this far from their target (title bars, rounding, apps that size in character
+/// cells) before they count as misplaced.
+priv const JOURNAL_MISPLACED_TOLERANCE: i32 = 16
+
+priv struct JournalState {
+    priv last_written: Option<spaceman.Arrangement>
+    priv last_snapshot: Option<std.time.Instant>
+    priv last_check: Option<std.time.Instant>
+    /// Bypasses the 1-second check throttle once without clearing `last_check`, preserving the
+    /// unchecked-gap `clear_pending()` guard.
+    priv force_check: bool
+    priv observation: Option<spaceman.NativeObservation>
+    priv tracker: spaceman.Anomaly.Tracker
+}
+
+priv fn journal_state_default() -> JournalState {
+    JournalState {
+        last_written: .None
+        last_snapshot: .None
+        last_check: .None
+        force_check: false
+        observation: .None
+        tracker: spaceman.Anomaly.Tracker.default()
+    }
+}
+
+priv fn journal_event(
+    mut _runtime: WorkspaceRuntime,
+    move event: spaceman.JournalEvent,
+) needs { Backend } {
+    Backend.journal(spaceman.JournalLine { t: Backend.unix_millis(), event: move event })
+}
+
+priv fn runtime_journal_start(
+    mut runtime: WorkspaceRuntime,
+    state: StartupState,
+    version: str,
+    pid: u32,
+) needs { Backend } {
+    let slots: u64 = 0
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        slots += runtime.workspaces.engine(workspace).model().workspace.slots.len()
+    }
+    let restored_state = state == .Restored
+    let state_label = if restored_state {
+        "resumed workspaces"
+    } else {
+        "no saved workspaces"
+    }
+    let parked = park_table_len(runtime.parked)
+    let remembered_apps = runtime.memory.memory.len()
+    Backend.log(
+        "loaded state: $state_label, $slots saved slot(s), $parked parked window(s), memory for $remembered_apps app(s)",
+    )
+    journal_event(
+        mut runtime,
+        .Start {
+            version: version.clone()
+            pid
+            restored_state
+            slots
+            parked
+            remembered_apps
+        },
+    )
+}
+
+priv fn runtime_journal_restore(
+    mut runtime: WorkspaceRuntime,
+    reason: str,
+    requested: u64,
+    failed: u64,
+) needs { Backend } {
+    Backend.log("restore ($reason): $requested parked window(s), $failed failed")
+    journal_event(
+        mut runtime,
+        .Restore {
+            reason: reason.clone()
+            requested
+            failed
+        },
+    )
+}
+
+/// The user noticed something wrong. Mark the moment with a full snapshot of what the screen held
+/// when the mark was accepted, even if a busy switch settled since (#715); the arrangement check
+/// that follows every action then journals what changed after it. Without a captured moment, force
+/// a full snapshot on that check instead.
+priv fn mark_wrong(
+    mut runtime: WorkspaceRuntime,
+    move moment: Option<spaceman.WrongMoment>,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    Backend.log("marked arrangement wrong")
+    runtime.journal.force_check = true
+    let .Some(captured) = move moment else {
+        journal_event(mut runtime, .MarkedWrong)
+        runtime.journal.last_snapshot = .None
+        return
+    }
+    let t = captured.timestamp_ms
+    Backend.journal(spaceman.JournalLine { t, event: .MarkedWrong })
+    let arranged = arranged_windows(runtime, captured.frames)
+    let arrangement = spaceman.Arrangement {
+        displays: outputs.frames()
+        active: move captured.active
+        windows: JournalState.into_arranged(move arranged)
+    }
+    Backend.journal(spaceman.JournalLine {
+        t
+        event: .Snapshot { arrangement: arrangement.clone() }
+    })
+    runtime.journal.last_snapshot = .Some(Backend.now())
+    runtime.journal.last_written = .Some(move arrangement)
+}
+
+/// Compare the model with the window server and journal what changed.
+priv fn check_arrangement(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    // Behind the lock screen, while displays sleep, or while Mission Control, App Expose, or a
+    // macOS Space slide is active, WindowServer reports scaled thumbnails or transition frames
+    // that Spaceman intentionally holds off on.
+    if Backend.displays_asleep()
+        || Backend.screen_locked()
+        || space_transition_until(mut runtime).is_some()
+    {
+        runtime.journal.tracker.clear_pending()
+        return
+    }
+    let check_interval = spaceman.duration_from_secs(JOURNAL_CHECK_INTERVAL_SECS)
+    if !runtime.journal.force_check
+        && runtime.journal.last_check is .Some(checked)
+        && spaceman.duration_lt(spaceman.elapsed_since(checked, Backend.now()), check_interval)
+    {
+        return
+    }
+    let mission_control_clear = match runtime.cycle_cues_cache {
+        .Some(cache) => cache.mission_control_clear
+        .None => false
+    }
+    if !mission_control_clear && Backend.mission_control_active(outputs) {
+        runtime.journal.tracker.clear_pending()
+        return
+    }
+    let .Some(server_frames) = Backend.window_server_frames() else {
+        return
+    }
+    let now = Backend.now()
+    if runtime.journal.last_check is .Some(checked)
+        && spaceman.duration_lt(
+            spaceman.anomaly_settle(),
+            spaceman.elapsed_since(checked, now),
+        )
+    {
+        // An unchecked gap (such as sleep or a locked screen with no cycles) must not let a
+        // pre-gap transient fire immediately on the first wake check.
+        runtime.journal.tracker.clear_pending()
+    }
+    runtime.journal.last_check = .Some(now)
+    runtime.journal.force_check = false
+    let visible = visible_workspaces(runtime, outputs)
+    let windows = arranged_windows(runtime, server_frames)
+    let anomalies = journal_anomalies(
+        runtime,
+        outputs,
+        visible.view_of(),
+        windows.view_of(),
+        server_frames,
+    )
+    let active: Vec<spaceman.WorkspaceId> = []
+    for resolved in visible {
+        active.push(resolved.workspace)
+    }
+    let arrangement = spaceman.Arrangement {
+        displays: outputs.frames()
+        active: move active
+        windows: JournalState.into_arranged(move windows)
+    }
+    let snapshot_interval = spaceman.duration_from_secs(JOURNAL_SNAPSHOT_INTERVAL_SECS)
+    let snapshot_due = match runtime.journal.last_snapshot {
+        .Some(written) => spaceman.duration_ge(
+            spaceman.elapsed_since(written, now),
+            snapshot_interval,
+        )
+        .None => true
+    }
+    let write_snapshot = snapshot_due || runtime.journal.last_written.is_none()
+    let event: Option<spaceman.JournalEvent> = if write_snapshot {
+        runtime.journal.last_snapshot = .Some(now)
+        .Some(.Snapshot { arrangement: arrangement.clone() })
+    } else {
+        match runtime.journal.last_written {
+            .Some(previous) => spaceman.Arrangement.diff(previous, arrangement)
+            .None => .None
+        }
+    }
+    if move event is .Some(line_event) {
+        journal_event(mut runtime, move line_event)
+        runtime.journal.last_written = .Some(move arrangement)
+    }
+    let tracker_events = runtime.journal.tracker.update(now, move anomalies)
+    for tracker_event in move tracker_events {
+        journal_event(mut runtime, move tracker_event)
+    }
+}
+
+priv fn arranged_windows(
+    runtime: WorkspaceRuntime,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> Vec<(spaceman.PhysicalWindowId, spaceman.ArrangedWindow)> {
+    let windows = std.BTreeMap.new<u32, (spaceman.PhysicalWindowId, spaceman.ArrangedWindow)>()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.engine(workspace).bound_windows() {
+            JournalState.insert_window(
+                mut windows,
+                runtime,
+                server_frames,
+                window,
+                .Some(workspace),
+                .Tiled,
+            )
+        }
+    }
+    for (window, workspace) in runtime.workspaces.floating_entries() {
+        JournalState.insert_window(
+            mut windows,
+            runtime,
+            server_frames,
+            window,
+            .Some(workspace),
+            .Floating,
+        )
+    }
+    if runtime.journal.observation is .Some(observation) {
+        for application in observation.applications {
+            let .Complete { app, windows: observed, .. } = application else {
+                continue
+            }
+            for window in observed {
+                if !server_frames.contains(window.id.window_id) {
+                    continue
+                }
+                let role: spaceman.WindowRole = if runtime.config.patch(app.bundle_id, window).is_ignored() {
+                    .Ignored
+                } else {
+                    .Unowned
+                }
+                JournalState.insert_window(
+                    mut windows,
+                    runtime,
+                    server_frames,
+                    window.id,
+                    .None,
+                    role,
+                )
+            }
+        }
+    }
+    let out: Vec<(spaceman.PhysicalWindowId, spaceman.ArrangedWindow)> = []
+    while windows.pop_first() is .Some((_, entry)) {
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn journal_anomalies(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    visible: [ResolvedWorkspace],
+    windows: [(spaceman.PhysicalWindowId, spaceman.ArrangedWindow)],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> Vec<spaceman.Anomaly> {
+    let displays = outputs.frames()
+    let visible_set = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for resolved in visible {
+        let _ = visible_set.insert(resolved.workspace)
+    }
+    let anomalies: Vec<spaceman.Anomaly> = []
+    for (id, arranged) in windows {
+        let exempt = park_table_is_exempt(runtime.parked, id)
+        if exempt {
+            JournalState.push_anomaly(mut anomalies, .ParkingExempt, arranged, .None)
+        }
+        let .Some(frame) = arranged.frame else {
+            if arranged.owner.is_some() {
+                JournalState.push_anomaly(mut anomalies, .Missing, arranged, .None)
+            }
+            continue
+        }
+        let shown = frame.shows_on(displays.view_of())
+        match arranged.owner {
+            .Some(owner) if !visible_set.contains(owner) => {
+                if shown && !arranged.parked && !exempt {
+                    JournalState.push_anomaly(mut anomalies, .Leaked, arranged, .None)
+                }
+            }
+            .Some(_) => {
+                if !shown && !arranged.parked {
+                    JournalState.push_anomaly(mut anomalies, .Stranded, arranged, .None)
+                }
+            }
+            .None => {
+                if shown && arranged.role == .Unowned {
+                    JournalState.push_anomaly(mut anomalies, .Unadopted, arranged, .None)
+                }
+            }
+        }
+        if arranged.parked && shown && !exempt {
+            JournalState.push_anomaly(mut anomalies, .ParkedVisible, arranged, .None)
+        }
+    }
+    for tile in navigation_tiles_for(runtime, visible) {
+        if park_table_contains(runtime.parked, tile.window) {
+            continue
+        }
+        let .Some(frame) = server_frames.get_cloned(tile.window.window_id) else {
+            continue
+        }
+        if runtime.frame_state[tile.workspace.index()].constrained.contains(tile.window) {
+            if !runtime.workspaces.deck(tile.workspace).is_monocle() {
+                if JournalState.find_window_index(windows, tile.window) is .Some(index) {
+                    let overlaps_sibling = for (other, entry) in windows {
+                        if other != tile.window
+                            && entry.owner == .Some(tile.workspace)
+                            && entry.role == .Tiled
+                            && !entry.parked
+                            && entry.frame is .Some(rect)
+                            && JournalState.overlaps(frame, rect)
+                        {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if overlaps_sibling {
+                        JournalState.push_anomaly(
+                            mut anomalies,
+                            .ConstrainedOverlap,
+                            windows[index].1,
+                            .Some(tile.frame),
+                        )
+                    }
+                }
+            }
+            continue
+        }
+        if !frame.approximately_equals(tile.frame, JOURNAL_MISPLACED_TOLERANCE)
+            && JournalState.find_window_index(windows, tile.window) is .Some(index)
+        {
+            JournalState.push_anomaly(
+                mut anomalies,
+                .Misplaced,
+                windows[index].1,
+                .Some(tile.frame),
+            )
+        }
+    }
+    anomalies
+}
+
+priv fn JournalState.insert_window(
+    mut windows: std.BTreeMap<u32, (spaceman.PhysicalWindowId, spaceman.ArrangedWindow)>,
+    runtime: WorkspaceRuntime,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    id: spaceman.PhysicalWindowId,
+    owner: Option<spaceman.WorkspaceId>,
+    role: spaceman.WindowRole,
+) {
+    if windows.contains(id.window_id) {
+        return
+    }
+    windows.insert(
+        id.window_id,
+        (
+            id,
+            spaceman.ArrangedWindow {
+                window: id.window_id
+                pid: id.app.pid
+                bundle_id: runtime_bundle_id(runtime, id.app).unwrap_or("")
+                frame: server_frames.get_cloned(id.window_id)
+                owner
+                role
+                parked: park_table_contains(runtime.parked, id)
+            },
+        ),
+    )
+}
+
+priv fn JournalState.into_arranged(
+    move entries: Vec<(spaceman.PhysicalWindowId, spaceman.ArrangedWindow)>,
+) -> Vec<spaceman.ArrangedWindow> {
+    let out: Vec<spaceman.ArrangedWindow> = []
+    for (_, window) in move entries {
+        out.push(move window)
+    }
+    out
+}
+
+priv fn JournalState.push_anomaly(
+    mut out: Vec<spaceman.Anomaly>,
+    kind: spaceman.Anomaly.Kind,
+    arranged: spaceman.ArrangedWindow,
+    expected: Option<spaceman.Rect>,
+) {
+    out.push(spaceman.Anomaly {
+        kind
+        window: arranged.window
+        bundle_id: arranged.bundle_id.clone()
+        workspace: arranged.owner
+        frame: arranged.frame
+        expected
+    })
+}
+
+priv fn JournalState.find_window_index(
+    windows: [(spaceman.PhysicalWindowId, spaceman.ArrangedWindow)],
+    target: spaceman.PhysicalWindowId,
+) -> Option<u64> {
+    for i in 0..windows.len() {
+        if windows[i].0 == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ignore tiny edge differences from rounding and native readback.
+priv fn JournalState.overlaps(a: spaceman.Rect, b: spaceman.Rect) -> bool {
+    let (width, height) = a.overlap(b)
+    width > 2 && height > 2
+}

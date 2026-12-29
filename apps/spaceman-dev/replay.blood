@@ -1,0 +1,1330 @@
+/// Pure-Blood differential replay harness comparing the frozen Rust 611e2519 oracle to Blood
+/// `spaceman` (120 cases on Linux: version, official fixture + red-witness, 15 curated cases,
+/// trailing-JSON error, 100-seed randomized campaign, non-UTF-8 `OsPath`, and closed-pipe `EPIPE`).
+namespace spaceman_dev
+
+priv const REPLAY_TIMEOUT_NS: u64 = 10_000_000_000
+priv const REPLAY_FUZZ_SEED: u64 = 20261223
+priv const REPLAY_FUZZ_COUNT: u64 = 100
+priv const REPLAY_PREVIEW_BYTES: u64 = 800
+priv const REPLAY_GHOSTTY_BUNDLE: str = "com.mitchellh.ghostty"
+priv const REPLAY_SAFARI_BUNDLE: str = "com.apple.Safari"
+
+priv const REPLAY_BUNDLES: [str; 3] = [
+    "com.mitchellh.ghostty",
+    "com.apple.Safari",
+    "com.apple.finder",
+]
+
+priv const REPLAY_OX_CHOICES: [i64; 4] = [-1920, -1440, 0, 1440]
+priv const REPLAY_OY_CHOICES: [i64; 4] = [-200, 0, 25, 37]
+priv const REPLAY_OW_CHOICES: [i64; 5] = [200, 360, 800, 1440, 2560]
+priv const REPLAY_OH_CHOICES: [i64; 5] = [180, 260, 600, 900, 1440]
+priv const REPLAY_TOL_CHOICES: [i64; 4] = [0, 1, 2, 5]
+priv const REPLAY_MAX_W_CHOICES: [i64; 4] = [0, 320, 900, 1600]
+priv const REPLAY_MAX_H_CHOICES: [i64; 4] = [0, 320, 700, 1200]
+priv const REPLAY_LAUNCHED_CHOICES: [u64; 2] = [100, 500]
+priv const REPLAY_LAYOUT_CHOICES: [str; 2] = ["dwindle", "columns"]
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct ReplayAppKey {
+    priv pid: i64
+    priv launched_at: u64
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct ReplayWindowKey {
+    priv pid: i64
+    priv launched_at: u64
+    priv window_id: u64
+}
+
+@derive(Copy)
+priv enum CandidateOrder {
+    Exact
+    SortInitialUnresolved
+}
+
+@derive(Copy)
+priv enum ExpectedOutcome {
+    Succeed
+    Fail
+}
+
+@derive(Copy)
+priv enum MouseButton {
+    Up
+    Down
+}
+
+priv struct ReplayCase {
+    priv name: str
+    priv order: CandidateOrder
+    priv payload: std.json.Value
+    priv expected: ExpectedOutcome
+}
+
+priv struct ReplayFixture {
+    priv name: str
+    priv order: CandidateOrder
+    priv path: str
+    priv expected: ExpectedOutcome
+}
+
+priv struct ReplayAppSpec {
+    priv pid: i64
+    priv launched_at: u64
+    priv bundle_id: str
+}
+
+priv struct ReplayRunner {
+    priv passed: u64
+    priv exact_bytes: u64
+    priv failures: Vec<str>
+}
+
+priv fn ReplayRunner.new() -> ReplayRunner {
+    ReplayRunner {
+        passed: 0,
+        exact_bytes: 0,
+        failures: Vec.new<str>(),
+    }
+}
+
+priv fn ReplayRunner.build_env(env_root: str) -> Vec<str> {
+    let support = std.path.join(env_root, "support")
+    let config = std.path.join(env_root, "config.toml")
+    let env_entries = Vec.with_capacity<str>(5)
+    env_entries.push("PATH=/usr/bin:/bin")
+    env_entries.push("HOME=$env_root")
+    env_entries.push("LC_ALL=C")
+    env_entries.push("SPACEMAN_APPLICATION_SUPPORT=$support")
+    env_entries.push("SPACEMAN_CONFIG=$config")
+    env_entries
+}
+
+priv fn ReplayRunner.run_command(
+    binary: str,
+    args: [str],
+    env_root: str,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(binary)
+    for item in args {
+        std.sys.arg(mut command, item)
+    }
+    command.env = .Some(ReplayRunner.build_env(env_root))
+    std.sys.timeout(mut command, REPLAY_TIMEOUT_NS)
+    let output = std.sys.run_bytes(command, 0)?
+    if output.truncated {
+        fail std.sys.io(.Invalid, binary)
+    }
+    output
+}
+
+priv fn ReplayRunner.list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    .List { items: move out }
+}
+
+priv fn ReplayRunner.empty_list() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn ReplayRunner.str_value(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn ReplayRunner.app(pid: i64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("pid", std.json.Value.from_i64(pid))
+    builder.push("launched_at", std.json.Value.from_u64(launched_at))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.window_id(pid: i64, wid: u64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("app", ReplayRunner.app(pid, launched_at))
+    builder.push("window_id", std.json.Value.from_u64(wid))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.rect(x: i64, y: i64, width: i64, height: i64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("x", std.json.Value.from_i64(x))
+    builder.push("y", std.json.Value.from_i64(y))
+    builder.push("width", std.json.Value.from_i64(width))
+    builder.push("height", std.json.Value.from_i64(height))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.observed_window(
+    pid: i64,
+    wid: u64,
+    launched_at: u64,
+    frame: std.json.Value,
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("id", ReplayRunner.window_id(pid, wid, launched_at))
+    builder.push("frame", frame)
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.complete_app(
+    pid: i64,
+    bundle: str,
+    focused: std.json.Value,
+    windows: [std.json.Value],
+    launched_at: u64,
+) -> std.json.Value {
+    let app_meta = std.json.object()
+    app_meta.push("id", ReplayRunner.app(pid, launched_at))
+    app_meta.push("bundle_id", ReplayRunner.str_value(bundle))
+    let builder = std.json.object()
+    builder.push("status", ReplayRunner.str_value("complete"))
+    builder.push("app", std.json.ObjectBuilder.finish(move app_meta))
+    builder.push("focused", focused)
+    builder.push("windows", ReplayRunner.list(windows))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.unavailable_app(pid: i64, launched_at: u64, error: str) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("status", ReplayRunner.str_value("unavailable"))
+    builder.push("app", ReplayRunner.app(pid, launched_at))
+    builder.push("error", ReplayRunner.str_value(error))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.terminated_app(pid: i64, launched_at: u64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("status", ReplayRunner.str_value("terminated"))
+    builder.push("app", ReplayRunner.app(pid, launched_at))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.observation(
+    cycle: u64,
+    mouse: MouseButton,
+    applications: [std.json.Value],
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("cycle", std.json.Value.from_u64(cycle))
+    builder.push("mouse_down", .Bool { value: mouse is .Down })
+    builder.push("applications", ReplayRunner.list(applications))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.settings_with_output(output: std.json.Value) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("output", output)
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.settings_with_tolerance(output: std.json.Value, tolerance: i64) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("output", output)
+    builder.push("frame_tolerance", std.json.Value.from_i64(tolerance))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.fixture_payload(
+    settings: std.json.Value,
+    observations: [std.json.Value],
+) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("settings", settings)
+    builder.push("observations", ReplayRunner.list(observations))
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+priv fn ReplayRunner.bound_slot(slot_id: u64, pid: i64, wid: u64) -> std.json.Value {
+    let binding = std.json.object()
+    binding.push("state", ReplayRunner.str_value("bound"))
+    binding.push("app", ReplayRunner.app(pid, 1000))
+    binding.push("window_id", std.json.Value.from_u64(wid))
+    let slot = std.json.object()
+    slot.push("id", std.json.Value.from_u64(slot_id))
+    slot.push("binding", std.json.ObjectBuilder.finish(move binding))
+    std.json.ObjectBuilder.finish(move slot)
+}
+
+priv fn ReplayRunner.continuity_entry(pid: i64, previous_focused: std.json.Value) -> std.json.Value {
+    let state = std.json.object()
+    state.push("previous_focused", previous_focused)
+    ReplayRunner.list([ReplayRunner.app(pid, 1000), std.json.ObjectBuilder.finish(move state)])
+}
+
+priv fn ReplayRunner.object_set(
+    object: std.json.Value,
+    target_key: str,
+    replacement: std.json.Value,
+) -> std.json.Value {
+    match object {
+        .Object { keys, values } => {
+            let builder = std.json.object()
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i]
+                if key == target_key {
+                    builder.push(key, replacement)
+                } else {
+                    builder.push(key, values[i])
+                }
+            }
+            std.json.ObjectBuilder.finish(move builder)
+        }
+        _ => object.clone()
+    }
+}
+
+priv fn ReplayRunner.app_key(value: std.json.Value) -> Option<ReplayAppKey> {
+    let .Ok(pid_val) = try value.get("pid") else { return .None }
+    let .Ok(lat_val) = try value.get("launched_at") else { return .None }
+    let .Some(pid) = pid_val.as_i64() else { return .None }
+    let .Some(launched_at) = lat_val.as_u64() else { return .None }
+    .Some(ReplayAppKey { pid, launched_at })
+}
+
+priv fn ReplayRunner.window_sort_key(value: std.json.Value) -> ReplayWindowKey {
+    let app_key = match try value.get("app") {
+        .Ok(app_val) => match ReplayRunner.app_key(app_val) {
+            .Some(key) => key
+            .None => ReplayAppKey { pid: 0, launched_at: 0 }
+        }
+        .Err(_) => ReplayAppKey { pid: 0, launched_at: 0 }
+    }
+    let window_id = match try value.get("window_id") {
+        .Ok(wid_val) => match wid_val.as_u64() {
+            .Some(wid) => wid
+            .None => 0u64
+        }
+        .Err(_) => 0u64
+    }
+    ReplayWindowKey {
+        pid: app_key.pid,
+        launched_at: app_key.launched_at,
+        window_id,
+    }
+}
+
+priv fn ReplayRunner.complete_apps_in(observation: std.json.Value) -> std.BTreeSet<ReplayAppKey> {
+    let out = std.BTreeSet.new<ReplayAppKey>()
+    let mouse_down = match try observation.get("mouse_down") {
+        .Ok(flag) => match flag.as_bool() {
+            .Some(value) => value
+            .None => false
+        }
+        .Err(_) => false
+    }
+    if mouse_down {
+        return out
+    }
+    let .Ok(.List { items: apps }) = try observation.get("applications") else {
+        return out
+    }
+    for i in 0..apps.len() {
+        let entry = apps[i]
+        let is_complete = match try entry.get("status") {
+            .Ok(.Str { value }) => value == "complete"
+            _ => false
+        }
+        if !is_complete {
+            continue
+        }
+        let .Ok(app_meta) = try entry.get("app") else { continue }
+        let .Ok(app_id) = try app_meta.get("id") else { continue }
+        if ReplayRunner.app_key(app_id) is .Some(key) {
+            let _ = out.insert(key)
+        }
+    }
+    out
+}
+
+/// Rust's `HashSet::difference` yields `Unresolved.candidates` in random hash order only when a
+/// slot first enters `Unresolved` (and while carried unchanged through `mouse_down`/unavailable).
+/// Once a subsequent `Complete` observation runs `reconcile_unresolved`, Rust preserves exact
+/// `observation.windows` order, so those steps are compared unsorted.
+priv fn ReplayRunner.normalize_initial_unresolved(
+    document: std.json.Value,
+    observations: [std.json.Value],
+) -> std.json.Value {
+    let .Ok(.List { items: steps }) = try document.get("steps") else {
+        return document.clone()
+    }
+    let prev_unresolved = std.BTreeSet.new<u64>()
+    let hashset_ordered = std.BTreeSet.new<u64>()
+    let new_steps = Vec.with_capacity<std.json.Value>(steps.len())
+
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if i >= observations.len() {
+            new_steps.push(step.clone())
+            continue
+        }
+        let complete_apps = ReplayRunner.complete_apps_in(observations[i])
+        let cur_unresolved = std.BTreeSet.new<u64>()
+        let updated_step = ReplayRunner.normalize_step(
+            step,
+            complete_apps,
+            prev_unresolved,
+            mut cur_unresolved,
+            mut hashset_ordered,
+        )
+        new_steps.push(move updated_step)
+        let kept = std.BTreeSet.new<u64>()
+        for sid in hashset_ordered.to_vec_cloned() {
+            if cur_unresolved.contains(sid) {
+                let _ = kept.insert(sid)
+            }
+        }
+        prev_unresolved = move cur_unresolved
+        hashset_ordered = move kept
+    }
+    ReplayRunner.object_set(document, "steps", ReplayRunner.list(new_steps.view_of()))
+}
+
+priv fn ReplayRunner.normalize_step(
+    step: std.json.Value,
+    complete_apps: std.BTreeSet<ReplayAppKey>,
+    prev_unresolved: std.BTreeSet<u64>,
+    mut cur_unresolved: std.BTreeSet<u64>,
+    mut hashset_ordered: std.BTreeSet<u64>,
+) -> std.json.Value {
+    let .Ok(model) = try step.get("model") else { return step.clone() }
+    let .Ok(workspace) = try model.get("workspace") else { return step.clone() }
+    let .Ok(.List { items: slots }) = try workspace.get("slots") else { return step.clone() }
+
+    let new_slots = Vec.with_capacity<std.json.Value>(slots.len())
+    let changed = false
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let .Ok(id_val) = try slot.get("id") else {
+            new_slots.push(slot.clone())
+            continue
+        }
+        let .Some(sid) = id_val.as_u64() else {
+            new_slots.push(slot.clone())
+            continue
+        }
+        let .Ok(binding) = try slot.get("binding") else {
+            let _ = hashset_ordered.remove(sid)
+            new_slots.push(slot.clone())
+            continue
+        }
+        let is_unresolved = match try binding.get("state") {
+            .Ok(.Str { value }) => value == "unresolved"
+            _ => false
+        }
+        if !is_unresolved {
+            let _ = hashset_ordered.remove(sid)
+            new_slots.push(slot.clone())
+            continue
+        }
+        let _ = cur_unresolved.insert(sid)
+        let prev_app: Option<ReplayAppKey> = match try binding.get("previous") {
+            .Ok(prev_val) => {
+                let inner: Option<ReplayAppKey> = match try prev_val.get("app") {
+                    .Ok(app_val) => ReplayRunner.app_key(app_val)
+                    .Err(_) => .None
+                }
+                inner
+            }
+            .Err(_) => .None
+        }
+        if !prev_unresolved.contains(sid) {
+            let _ = hashset_ordered.insert(sid)
+        } else if prev_app is .Some(key) {
+            if complete_apps.contains(key) {
+                let _ = hashset_ordered.remove(sid)
+            }
+        }
+        if hashset_ordered.contains(sid) {
+            if (try binding.get("candidates")) is .Ok(.List { items: candidates }) {
+                let sorted = Vec.with_capacity<std.json.Value>(candidates.len())
+                for k in 0..candidates.len() {
+                    sorted.push(candidates[k].clone())
+                }
+                sorted.sort_by_key { item => ReplayRunner.window_sort_key(item) }
+                let new_binding = ReplayRunner.object_set(binding, "candidates", ReplayRunner.list(sorted.view_of()))
+                new_slots.push(ReplayRunner.object_set(slot, "binding", new_binding))
+                changed = true
+                continue
+            }
+        }
+        new_slots.push(slot.clone())
+    }
+    if !changed {
+        return step.clone()
+    }
+    let new_workspace = ReplayRunner.object_set(workspace, "slots", ReplayRunner.list(new_slots.view_of()))
+    let new_model = ReplayRunner.object_set(model, "workspace", new_workspace)
+    ReplayRunner.object_set(step, "model", new_model)
+}
+
+priv fn ReplayRunner.preview(text: str) -> str {
+    if text.len() <= REPLAY_PREVIEW_BYTES {
+        return text.clone()
+    }
+    let end = std.text.floor_char_boundary(text, REPLAY_PREVIEW_BYTES)
+    let part: view str = text[0..end]
+    part.to_owned()
+}
+
+priv fn ReplayRunner.replace_first(text: str, from: str, to: str) -> str {
+    let .Ok(at) = try std.text.find(text, from) else {
+        return text.clone()
+    }
+    let head: view str = text[0..at]
+    let tail: view str = text[(at + from.len())..text.len()]
+    std.text.concat(std.text.concat(head.to_owned(), to), tail.to_owned())
+}
+
+priv fn ReplayRunner.compare_outputs(
+    name: str,
+    oracle_out: [u8],
+    candidate_out: [u8],
+    order: CandidateOrder,
+    observations: [std.json.Value],
+) -> Option<str> {
+    if order is .Exact {
+        if !std.bytes.eq(oracle_out, candidate_out) {
+            let op = ReplayRunner.preview(std.text.from_utf8_lossy(oracle_out))
+            let bp = ReplayRunner.preview(std.text.from_utf8_lossy(candidate_out))
+            return .Some("$name: byte mismatch\n--- oracle ---\n$op\n--- blood ---\n$bp")
+        }
+        return .None
+    }
+    let oracle_text = match try std.text.from_utf8_slice(oracle_out) {
+        .Ok(text) => text
+        .Err(bad) => return .Some("$name: oracle stdout is invalid UTF-8: $bad")
+    }
+    let candidate_text = match try std.text.from_utf8_slice(candidate_out) {
+        .Ok(text) => text
+        .Err(bad) => return .Some("$name: blood stdout is invalid UTF-8: $bad")
+    }
+    let oracle_raw = match try std.json.Value.parse(oracle_text) {
+        .Ok(value) => value
+        .Err(bad) => return .Some("$name: failed to parse oracle JSON: $bad")
+    }
+    let candidate_doc = match try std.json.Value.parse(candidate_text) {
+        .Ok(value) => value
+        .Err(bad) => return .Some("$name: failed to parse blood JSON: $bad")
+    }
+    let oracle_doc = ReplayRunner.normalize_initial_unresolved(oracle_raw, observations)
+    let candidate_normalized = ReplayRunner.normalize_initial_unresolved(candidate_doc, observations)
+    if !json_equal(candidate_doc, candidate_normalized) {
+        return .Some("$name: blood initial unresolved candidates are not deterministically sorted")
+    }
+    if !json_equal(oracle_doc, candidate_doc) {
+        let op = ReplayRunner.preview(oracle_doc.encode())
+        let bp = ReplayRunner.preview(candidate_doc.encode())
+        return .Some("$name: structural mismatch\n--- oracle ---\n$op\n--- blood ---\n$bp")
+    }
+    .None
+}
+
+priv fn ReplayRunner.observations_from_file(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return Vec.new<std.json.Value>() }
+    let .Ok(parsed) = try std.json.Value.parse_bytes(bytes.view_of()) else { return Vec.new<std.json.Value>() }
+    let .Ok(.List { items }) = try parsed.get("observations") else { return Vec.new<std.json.Value>() }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn ReplayRunner.build_cases() -> Vec<ReplayCase> {
+    let full = ReplayRunner.rect(0, 0, 1440, 900)
+    let ghostty = REPLAY_GHOSTTY_BUNDLE
+    let safari = REPLAY_SAFARI_BUNDLE
+    let cases = Vec.with_capacity<ReplayCase>(15)
+
+    // 1. Empty observations
+    cases.push(ReplayCase {
+        name: "empty",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_output(full), []),
+        expected: .Succeed,
+    })
+
+    // 2. Multi-window out-of-order insertion + odd inner gap + asymmetric outer padding
+    let spacing_odd = std.json.object()
+    spacing_odd.push("inner", std.json.Value.from_i64(11))
+    spacing_odd.push("top", std.json.Value.from_i64(10))
+    spacing_odd.push("bottom", std.json.Value.from_i64(20))
+    spacing_odd.push("left", std.json.Value.from_i64(15))
+    spacing_odd.push("right", std.json.Value.from_i64(25))
+    spacing_odd.push("single_window_max_width", std.json.Value.from_i64(900))
+    spacing_odd.push("single_window_max_height", std.json.Value.from_i64(600))
+    let settings_odd = std.json.object()
+    settings_odd.push("output", ReplayRunner.rect(-1440, 25, 1440, 875))
+    settings_odd.push("spacing", std.json.ObjectBuilder.finish(move spacing_odd))
+    cases.push(ReplayCase {
+        name: "spacing_odd_gap_and_order",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(std.json.ObjectBuilder.finish(move settings_odd), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(10, safari, ReplayRunner.window_id(10, 30, 1000), [
+                    ReplayRunner.observed_window(10, 30, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(2, .Up, [
+                ReplayRunner.complete_app(10, safari, ReplayRunner.window_id(10, 10, 1000), [
+                    ReplayRunner.observed_window(10, 30, 1000, full),
+                    ReplayRunner.observed_window(10, 50, 1000, full),
+                    ReplayRunner.observed_window(10, 10, 1000, full),
+                    ReplayRunner.observed_window(10, 20, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 3. Outer padding proportional shrink on small display
+    let spacing_shrink = std.json.object()
+    spacing_shrink.push("inner", std.json.Value.from_i64(8))
+    spacing_shrink.push("top", std.json.Value.from_i64(60))
+    spacing_shrink.push("bottom", std.json.Value.from_i64(120))
+    spacing_shrink.push("left", std.json.Value.from_i64(100))
+    spacing_shrink.push("right", std.json.Value.from_i64(100))
+    let settings_shrink = std.json.object()
+    settings_shrink.push("output", ReplayRunner.rect(0, 0, 360, 260))
+    settings_shrink.push("spacing", std.json.ObjectBuilder.finish(move spacing_shrink))
+    cases.push(ReplayCase {
+        name: "spacing_proportional_shrink",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(std.json.ObjectBuilder.finish(move settings_shrink), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(1, safari, .Null, [
+                    ReplayRunner.observed_window(1, 1, 1000, ReplayRunner.rect(0, 0, 100, 100)),
+                    ReplayRunner.observed_window(1, 2, 1000, ReplayRunner.rect(100, 0, 100, 100)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 4. Multi-app continuity sorting, unavailable, and terminated
+    cases.push(ReplayCase {
+        name: "multi_app_unavailable_terminated",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_tolerance(full, 2), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(99, safari, ReplayRunner.window_id(99, 1, 1000), [
+                    ReplayRunner.observed_window(99, 1, 1000, full),
+                ], 1000),
+                ReplayRunner.complete_app(5, ghostty, ReplayRunner.window_id(5, 2, 1000), [
+                    ReplayRunner.observed_window(5, 2, 1000, full),
+                ], 1000),
+                ReplayRunner.complete_app(5, ghostty, ReplayRunner.window_id(5, 3, 500), [
+                    ReplayRunner.observed_window(5, 3, 500, full),
+                ], 500),
+            ]),
+            ReplayRunner.observation(2, .Up, [
+                ReplayRunner.unavailable_app(5, 1000, "timeout"),
+                ReplayRunner.terminated_app(99, 1000),
+            ]),
+            ReplayRunner.observation(3, .Up, [
+                ReplayRunner.complete_app(5, ghostty, .Null, [
+                    ReplayRunner.observed_window(5, 2, 1000, ReplayRunner.rect(0, 0, 720, 900)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 5. Mouse-down deferral resets settling, then Ghostty ambiguous resolves & expires
+    cases.push(ReplayCase {
+        name: "ghostty_ambiguous_settle_reset_and_expire",
+        order: .SortInitialUnresolved,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_tolerance(full, 2), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(42, ghostty, ReplayRunner.window_id(42, 1, 1000), [
+                    ReplayRunner.observed_window(42, 1, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(2, .Up, [
+                ReplayRunner.complete_app(42, ghostty, ReplayRunner.window_id(42, 2, 1000), [
+                    ReplayRunner.observed_window(42, 3, 1000, ReplayRunner.rect(100, 100, 500, 500)),
+                    ReplayRunner.observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(4, .Down, [
+                ReplayRunner.complete_app(42, ghostty, ReplayRunner.window_id(42, 2, 1000), [
+                    ReplayRunner.observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(6, .Up, [
+                ReplayRunner.unavailable_app(42, 1000, "busy"),
+            ]),
+            ReplayRunner.observation(8, .Up, [
+                ReplayRunner.complete_app(42, ghostty, .Null, [
+                    ReplayRunner.observed_window(42, 3, 1000, ReplayRunner.rect(100, 100, 500, 500)),
+                    ReplayRunner.observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(9, .Up, [
+                ReplayRunner.complete_app(42, ghostty, .Null, [
+                    ReplayRunner.observed_window(42, 3, 1000, ReplayRunner.rect(100, 100, 500, 500)),
+                    ReplayRunner.observed_window(42, 2, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 6. Ghostty ambiguous resolves to single focused matching candidate
+    cases.push(ReplayCase {
+        name: "ghostty_ambiguous_resolves",
+        order: .SortInitialUnresolved,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_tolerance(full, 2), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(42, ghostty, ReplayRunner.window_id(42, 1, 1000), [
+                    ReplayRunner.observed_window(42, 1, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(2, .Up, [
+                ReplayRunner.complete_app(42, ghostty, .Null, [
+                    ReplayRunner.observed_window(42, 2, 1000, full),
+                    ReplayRunner.observed_window(42, 3, 1000, ReplayRunner.rect(50, 50, 400, 400)),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(3, .Up, [
+                ReplayRunner.complete_app(42, ghostty, ReplayRunner.window_id(42, 2, 1000), [
+                    ReplayRunner.observed_window(42, 2, 1000, ReplayRunner.rect(1, -1, 1441, 899)),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 7. Non-Ghostty native tab replaces cleanly when unambiguous, does NOT settle when ambiguous
+    cases.push(ReplayCase {
+        name: "safari_tab_replace_and_no_settle",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_tolerance(full, 2), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(7, safari, ReplayRunner.window_id(7, 10, 1000), [
+                    ReplayRunner.observed_window(7, 10, 1000, ReplayRunner.rect(0, 0, 1000, 700)),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(2, .Up, [
+                ReplayRunner.complete_app(7, safari, .Null, [
+                    ReplayRunner.observed_window(7, 11, 1000, ReplayRunner.rect(2, 0, 998, 702)),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(3, .Up, [
+                ReplayRunner.complete_app(7, safari, ReplayRunner.window_id(7, 11, 1000), [
+                    ReplayRunner.observed_window(7, 12, 1000, full),
+                ], 1000),
+            ]),
+            ReplayRunner.observation(4, .Up, [
+                ReplayRunner.complete_app(7, safari, ReplayRunner.window_id(7, 20, 1000), [
+                    ReplayRunner.observed_window(7, 21, 1000, full),
+                    ReplayRunner.observed_window(7, 20, 1000, full),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 8. Seeded initial model + evidence (including unresolved slot & previous_frames)
+    let unresolved_binding = std.json.object()
+    unresolved_binding.push("state", ReplayRunner.str_value("unresolved"))
+    unresolved_binding.push("previous", ReplayRunner.window_id(9, 1, 1000))
+    unresolved_binding.push("candidates", ReplayRunner.list([ReplayRunner.window_id(9, 2, 1000)]))
+    unresolved_binding.push("since", std.json.Value.from_u64(1))
+    let slot8 = std.json.object()
+    slot8.push("id", std.json.Value.from_u64(8))
+    slot8.push("binding", std.json.ObjectBuilder.finish(move unresolved_binding))
+
+    let seeded_workspace = std.json.object()
+    seeded_workspace.push("slots", ReplayRunner.list([
+        ReplayRunner.bound_slot(5, 3, 10),
+        std.json.ObjectBuilder.finish(move slot8),
+    ]))
+    let seeded_model = std.json.object()
+    seeded_model.push("workspace", std.json.ObjectBuilder.finish(move seeded_workspace))
+    seeded_model.push("continuity", ReplayRunner.list([
+        ReplayRunner.continuity_entry(3, ReplayRunner.window_id(3, 10, 1000)),
+        ReplayRunner.continuity_entry(9, .Null),
+    ]))
+    seeded_model.push("next_slot_id", std.json.Value.from_u64(9))
+
+    let seeded_evidence = std.json.object()
+    seeded_evidence.push("previous_placements", ReplayRunner.list([
+        ReplayRunner.list([std.json.Value.from_u64(5), ReplayRunner.rect(0, 0, 720, 900)]),
+        ReplayRunner.list([std.json.Value.from_u64(8), ReplayRunner.rect(720, 0, 720, 900)]),
+    ]))
+    seeded_evidence.push("previous_frames", ReplayRunner.list([
+        ReplayRunner.list([std.json.Value.from_u64(5), ReplayRunner.rect(0, 0, 600, 800)]),
+    ]))
+
+    let seeded_settings = std.json.object()
+    seeded_settings.push("output", full)
+    seeded_settings.push("frame_tolerance", std.json.Value.from_i64(0))
+    seeded_settings.push("layout", ReplayRunner.str_value("columns"))
+
+    let seeded_payload = std.json.object()
+    seeded_payload.push("model", std.json.ObjectBuilder.finish(move seeded_model))
+    seeded_payload.push("evidence", std.json.ObjectBuilder.finish(move seeded_evidence))
+    seeded_payload.push("settings", std.json.ObjectBuilder.finish(move seeded_settings))
+    seeded_payload.push("observations", ReplayRunner.list([
+        ReplayRunner.observation(2, .Up, [
+            ReplayRunner.complete_app(3, safari, ReplayRunner.window_id(3, 11, 1000), [
+                ReplayRunner.observed_window(3, 11, 1000, ReplayRunner.rect(0, 0, 600, 800)),
+            ], 1000),
+            ReplayRunner.terminated_app(9, 1000),
+        ]),
+    ]))
+    cases.push(ReplayCase {
+        name: "seeded_model_and_evidence",
+        order: .Exact,
+        payload: std.json.ObjectBuilder.finish(move seeded_payload),
+        expected: .Succeed,
+    })
+
+    // 9. Privacy: title/document present in fixture input must never appear in output
+    let secret_win = std.json.object()
+    secret_win.push("id", ReplayRunner.window_id(1, 1, 1000))
+    secret_win.push("frame", full)
+    secret_win.push("title", ReplayRunner.str_value("TOP_SECRET_TITLE"))
+    secret_win.push("document", ReplayRunner.str_value("file:///secret/doc.txt"))
+    cases.push(ReplayCase {
+        name: "privacy_strips_title_and_document",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_output(full), [
+            ReplayRunner.observation(1, .Up, [
+                ReplayRunner.complete_app(1, safari, ReplayRunner.window_id(1, 1, 1000), [
+                    std.json.ObjectBuilder.finish(move secret_win),
+                ], 1000),
+            ]),
+        ]),
+        expected: .Succeed,
+    })
+
+    // 10-15. Error cases (both must exit non-zero with matching exit code)
+    cases.push(ReplayCase {
+        name: "err_zero_width",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(
+            ReplayRunner.settings_with_output(ReplayRunner.rect(0, 0, 0, 900)),
+            [],
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_negative_tolerance",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(ReplayRunner.settings_with_tolerance(full, -1), []),
+        expected: .Fail,
+    })
+    let spacing_unknown = std.json.object()
+    spacing_unknown.push("outer", std.json.Value.from_i64(8))
+    let settings_unknown = std.json.object()
+    settings_unknown.push("output", full)
+    settings_unknown.push("spacing", std.json.ObjectBuilder.finish(move spacing_unknown))
+    cases.push(ReplayCase {
+        name: "err_unknown_spacing_field",
+        order: .Exact,
+        payload: ReplayRunner.fixture_payload(std.json.ObjectBuilder.finish(move settings_unknown), []),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_duplicate_slot",
+        order: .Exact,
+        payload: ReplayRunner.model_error_payload(
+            full,
+            [ReplayRunner.bound_slot(1, 1, 1), ReplayRunner.bound_slot(1, 1, 2)],
+            [],
+            2,
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_duplicate_map_key",
+        order: .Exact,
+        payload: ReplayRunner.model_error_payload(
+            full,
+            [],
+            [ReplayRunner.continuity_entry(1, .Null), ReplayRunner.continuity_entry(1, .Null)],
+            1,
+        ),
+        expected: .Fail,
+    })
+    cases.push(ReplayCase {
+        name: "err_next_slot_id",
+        order: .Exact,
+        payload: ReplayRunner.model_error_payload(
+            full,
+            [ReplayRunner.bound_slot(4, 1, 1)],
+            [],
+            4,
+        ),
+        expected: .Fail,
+    })
+
+    cases
+}
+
+priv fn ReplayRunner.model_error_payload(
+    output: std.json.Value,
+    slots: [std.json.Value],
+    continuity: [std.json.Value],
+    next_slot_id: u64,
+) -> std.json.Value {
+    let workspace = std.json.object()
+    workspace.push("slots", ReplayRunner.list(slots))
+    let model = std.json.object()
+    model.push("workspace", std.json.ObjectBuilder.finish(move workspace))
+    model.push("continuity", ReplayRunner.list(continuity))
+    model.push("next_slot_id", std.json.Value.from_u64(next_slot_id))
+    let payload = std.json.object()
+    payload.push("model", std.json.ObjectBuilder.finish(move model))
+    payload.push("settings", ReplayRunner.settings_with_output(output))
+    payload.push("observations", ReplayRunner.empty_list())
+    std.json.ObjectBuilder.finish(move payload)
+}
+
+priv fn ReplayRunner.choose_i64(mut rng: std.rand.Rng, choices: [i64]) -> i64 {
+    choices[rng.below(choices.len())]
+}
+
+priv fn ReplayRunner.choose_u64(mut rng: std.rand.Rng, choices: [u64]) -> u64 {
+    choices[rng.below(choices.len())]
+}
+
+priv fn ReplayRunner.choose_str(mut rng: std.rand.Rng, choices: [str]) -> str {
+    choices[rng.below(choices.len())].clone()
+}
+
+priv fn ReplayRunner.sample_window_ids(mut rng: std.rand.Rng, count: u64) -> Vec<u64> {
+    let pool: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let pick = rng.range_u64(i, pool.len())
+        let chosen = pool[pick]
+        pool[pick] = pool[i]
+        pool[i] = chosen
+        out.push(chosen)
+    }
+    out
+}
+
+priv fn ReplayRunner.run_fuzz_campaign(
+    mut runner: ReplayRunner,
+    oracle: str,
+    blood: str,
+    tmp: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(REPLAY_FUZZ_SEED)
+    let ro = std.path.join(tmp, "fuzz-o")
+    let rb = std.path.join(tmp, "fuzz-b")
+    std.sys.Fs.make_dir_all(ro)?
+    std.sys.Fs.make_dir_all(rb)?
+
+    let fuzz_passed: u64 = 0
+    let fuzz_exact: u64 = 0
+    for seed in 0..REPLAY_FUZZ_COUNT {
+        let ox = ReplayRunner.choose_i64(mut rng, REPLAY_OX_CHOICES)
+        let oy = ReplayRunner.choose_i64(mut rng, REPLAY_OY_CHOICES)
+        let ow = ReplayRunner.choose_i64(mut rng, REPLAY_OW_CHOICES)
+        let oh = ReplayRunner.choose_i64(mut rng, REPLAY_OH_CHOICES)
+        let tol = ReplayRunner.choose_i64(mut rng, REPLAY_TOL_CHOICES)
+
+        let settings = std.json.object()
+        settings.push("output", ReplayRunner.rect(ox, oy, ow, oh))
+        settings.push("frame_tolerance", std.json.Value.from_i64(tol))
+        if rng.unit() < 0.6 {
+            let spacing = std.json.object()
+            spacing.push("inner", std.json.Value.from_i64(rng.range_i64(0, 49)))
+            spacing.push("top", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("bottom", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("left", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("right", std.json.Value.from_i64(rng.range_i64(0, 129)))
+            spacing.push("single_window_max_width", std.json.Value.from_i64(ReplayRunner.choose_i64(mut rng, REPLAY_MAX_W_CHOICES)))
+            spacing.push("single_window_max_height", std.json.Value.from_i64(ReplayRunner.choose_i64(mut rng, REPLAY_MAX_H_CHOICES)))
+            settings.push("spacing", std.json.ObjectBuilder.finish(move spacing))
+        }
+        if rng.unit() < 0.3 {
+            settings.push("layout", ReplayRunner.str_value(ReplayRunner.choose_str(mut rng, REPLAY_LAYOUT_CHOICES)))
+        }
+
+        let app_count = rng.range_u64(1, 4)
+        let app_specs = Vec.with_capacity<ReplayAppSpec>(app_count)
+        let has_ghostty = false
+        for i in 0..app_count {
+            let pid = 10 + i.to_i64() * 7
+            let launched_at = ReplayRunner.choose_u64(mut rng, REPLAY_LAUNCHED_CHOICES)
+            let bundle_id = ReplayRunner.choose_str(mut rng, REPLAY_BUNDLES)
+            if bundle_id == REPLAY_GHOSTTY_BUNDLE {
+                has_ghostty = true
+            }
+            app_specs.push(ReplayAppSpec { pid, launched_at, bundle_id: move bundle_id })
+        }
+
+        let half_w = if ow / 2 > 1 { ow / 2 } else { 1 }
+        let frames_pool: Vec<std.json.Value> = [
+            ReplayRunner.rect(ox, oy, ow, oh),
+            ReplayRunner.rect(ox + 1, oy - 1, ow, oh),
+            ReplayRunner.rect(ox, oy, half_w, oh),
+            ReplayRunner.rect(ox + half_w, oy, half_w, oh),
+            ReplayRunner.rect(ox + 50, oy + 50, 400, 300),
+        ]
+
+        let step_count = rng.range_u64(1, 9)
+        let observations = Vec.with_capacity<std.json.Value>(step_count)
+        let cycle: u64 = 0
+        for _ in 0..step_count {
+            cycle += rng.range_u64(1, 4)
+            let mouse: MouseButton = if rng.unit() < 0.15 { .Down } else { .Up }
+            let apps_obs = Vec.new<std.json.Value>()
+            for spec in app_specs {
+                let roll = rng.unit()
+                if roll < 0.15 {
+                    continue
+                } else if roll < 0.25 {
+                    apps_obs.push(ReplayRunner.unavailable_app(spec.pid, spec.launched_at, "timeout"))
+                } else if roll < 0.33 {
+                    apps_obs.push(ReplayRunner.terminated_app(spec.pid, spec.launched_at))
+                } else {
+                    let win_count = rng.range_u64(0, 5)
+                    let wids = ReplayRunner.sample_window_ids(mut rng, win_count)
+                    let wins = Vec.with_capacity<std.json.Value>(wids.len())
+                    for wid in wids {
+                        let frame = frames_pool[rng.below(frames_pool.len())].clone()
+                        wins.push(ReplayRunner.observed_window(spec.pid, wid, spec.launched_at, frame))
+                    }
+                    let foc_roll = rng.unit()
+                    let focused: std.json.Value = if foc_roll < 0.3 || wids.is_empty() {
+                        .Null
+                    } else if foc_roll < 0.85 {
+                        let chosen_wid = wids[rng.below(wids.len())]
+                        ReplayRunner.window_id(spec.pid, chosen_wid, spec.launched_at)
+                    } else {
+                        ReplayRunner.window_id(spec.pid, rng.range_u64(1, 7), spec.launched_at)
+                    }
+                    apps_obs.push(ReplayRunner.complete_app(
+                        spec.pid,
+                        spec.bundle_id,
+                        focused,
+                        wins.view_of(),
+                        spec.launched_at,
+                    ))
+                }
+            }
+            observations.push(ReplayRunner.observation(cycle, mouse, apps_obs.view_of()))
+        }
+
+        let payload = ReplayRunner.fixture_payload(std.json.ObjectBuilder.finish(move settings), observations.view_of())
+        let fpath = std.path.join(tmp, "fuzz-$seed.json")
+        std.sys.Fs.write_atomic(fpath, payload.encode())?
+
+        let o = ReplayRunner.run_command(oracle, ["replay", fpath.clone()], ro)?
+        let b = ReplayRunner.run_command(blood, ["replay", fpath.clone()], rb)?
+        let orc = exit_to_code(o.status)
+        let brc = exit_to_code(b.status)
+        if orc != 0 || brc != 0 {
+            let oerr = std.text.trim(std.text.from_utf8_lossy(o.stderr.view_of()))
+            let berr = std.text.trim(std.text.from_utf8_lossy(b.stderr.view_of()))
+            runner.failures.push("fuzz-$seed: rc oracle=$orc ($oerr) blood=$brc ($berr)")
+            break
+        }
+        let order: CandidateOrder = if has_ghostty { .SortInitialUnresolved } else { .Exact }
+        if ReplayRunner.compare_outputs("fuzz-$seed", o.stdout.view_of(), b.stdout.view_of(), order, observations.view_of()) is .Some(diff) {
+            runner.failures.push(move diff)
+            break
+        }
+        if std.bytes.eq(o.stdout.view_of(), b.stdout.view_of()) {
+            fuzz_exact += 1
+        }
+        fuzz_passed += 1
+    }
+    runner.passed += fuzz_passed
+    runner.exact_bytes += fuzz_exact
+}
+
+priv fn ReplayRunner.check_non_utf8_path(
+    mut runner: ReplayRunner,
+    blood: str,
+    tmp: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    let bad_bytes = std.bytes.Bytes.new()
+    bad_bytes.push_str(tmp)
+    bad_bytes.push_byte('/')
+    bad_bytes.push_str("fix-")
+    bad_bytes.push_byte(0xFFu8)
+    bad_bytes.push_str(".json")
+
+    let fffd_bytes = std.bytes.Bytes.new()
+    fffd_bytes.push_str(tmp)
+    fffd_bytes.push_byte('/')
+    fffd_bytes.push_str("fix-\u{FFFD}.json")
+
+    let bad_path = std.path.OsPath.from_bytes(bad_bytes.view_of())
+    let fffd_path = std.path.OsPath.from_bytes(fffd_bytes.view_of())
+    defer remove_os_best_effort(std.path.OsPath.from_bytes(bad_bytes.view_of()))
+    defer remove_os_best_effort(std.path.OsPath.from_bytes(fffd_bytes.view_of()))
+
+    let valid_json = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]}"
+    let invalid_json = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":0,\"height\":100}},\"observations\":[]}"
+    std.sys.Fs.write_os(bad_path, std.bytes.of_str(valid_json))?
+    std.sys.Fs.write_os(fffd_path, std.bytes.of_str(invalid_json))?
+
+    let env_root = std.path.join(tmp, "env-non-utf8")
+    std.sys.Fs.make_dir_all(env_root)?
+    let bad_out = match try run_raw_arg_timed(
+        blood,
+        "replay",
+        bad_bytes.view_of(),
+        ReplayRunner.build_env(env_root),
+        REPLAY_TIMEOUT_NS,
+    ) {
+        .Ok(output) => output
+        .Err(err) => {
+            runner.failures.push("non_utf8_path: bad-path run failed: $err")
+            return
+        }
+    }
+    let fffd_out = match try run_raw_arg_timed(
+        blood,
+        "replay",
+        fffd_bytes.view_of(),
+        ReplayRunner.build_env(env_root),
+        REPLAY_TIMEOUT_NS,
+    ) {
+        .Ok(output) => output
+        .Err(err) => {
+            runner.failures.push("non_utf8_path: fffd-path run failed: $err")
+            return
+        }
+    }
+    let bad_rc = exit_to_code(bad_out.status)
+    let fffd_rc = exit_to_code(fffd_out.status)
+    if bad_rc != 0 || fffd_rc != 1 {
+        runner.failures.push("non_utf8_path: expected (0, 1), got ($bad_rc, $fffd_rc)")
+    } else {
+        runner.passed += 1
+    }
+}
+
+priv fn ReplayRunner.check_epipe(
+    mut runner: ReplayRunner,
+    blood: str,
+    tmp: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let big_path = std.path.join(tmp, "big.json")
+    let big_obs = Vec.with_capacity<std.json.Value>(60)
+    let small = ReplayRunner.rect(0, 0, 100, 100)
+    for i in 0u64..60u64 {
+        let wins = Vec.with_capacity<std.json.Value>(11)
+        for j in 1u64..12u64 {
+            wins.push(ReplayRunner.observed_window(1, j, 1000, small))
+        }
+        big_obs.push(ReplayRunner.observation(i + 1, .Up, [
+            ReplayRunner.complete_app(1, REPLAY_SAFARI_BUNDLE, ReplayRunner.window_id(1, 1, 1000), wins.view_of(), 1000),
+        ]))
+    }
+    let payload = ReplayRunner.fixture_payload(
+        ReplayRunner.settings_with_output(ReplayRunner.rect(0, 0, 1440, 900)),
+        big_obs.view_of(),
+    )
+    std.sys.Fs.write_atomic(big_path, payload.encode())?
+
+    let env_root = std.path.join(tmp, "env-epipe")
+    std.sys.Fs.make_dir_all(env_root)?
+    let spec = EpipeSpec {
+        binary: blood.clone(),
+        argv0: "spaceman",
+        mode: .AfterFirstByte,
+        scratch_dir: env_root.clone(),
+        tag: "replay",
+        timeout_ns: REPLAY_TIMEOUT_NS,
+    }
+    let result = match try run_epipe_timed(spec, ["replay", big_path.clone()], ReplayRunner.build_env(env_root)) {
+        .Ok(value) => value
+        .Err(error) => {
+            runner.failures.push("epipe: run failed: $error")
+            return
+        }
+    }
+    if !result.saw_first_byte || result.returncode != 0 || !result.stderr.is_empty() {
+        let err_text = std.text.from_utf8_lossy(result.stderr.view_of())
+        let quoted = std.text.fmt_quoted(err_text)
+        runner.failures.push("epipe: first=${result.saw_first_byte} rc=${result.returncode} stderr=$quoted")
+    } else {
+        runner.passed += 1
+    }
+}
+
+priv fn ReplayRunner.execute_all(oracle: str, blood: str) -> ReplayRunner needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { std.sys.IoError } {
+    let runner = ReplayRunner.new()
+    let tmp_dir_guard = std.r#test.TempDir.with_prefix("spaceman-parity")?
+    defer std.r#test.TempDir.close_quiet(move tmp_dir_guard)
+    let tmp = tmp_dir_guard.path()
+
+    // 1. Version parity
+    let ov = ReplayRunner.run_command(oracle, ["--version"], std.path.join(tmp, "ov"))?
+    let bv = ReplayRunner.run_command(blood, ["--version"], std.path.join(tmp, "bv"))?
+    let ov_rc = exit_to_code(ov.status)
+    let bv_rc = exit_to_code(bv.status)
+    if ov_rc != 0 || bv_rc != 0 || !std.bytes.eq(ov.stdout.view_of(), bv.stdout.view_of()) {
+        let oq = std.text.fmt_quoted(std.text.from_utf8_lossy(ov.stdout.view_of()))
+        let bq = std.text.fmt_quoted(std.text.from_utf8_lossy(bv.stdout.view_of()))
+        runner.failures.push("version: oracle=($ov_rc, $oq) blood=($bv_rc, $bq)")
+    } else {
+        runner.passed += 1
+        runner.exact_bytes += 1
+    }
+
+    // 2. Official fixture + 15 curated cases + trailing malformed JSON
+    let fixtures = Vec.with_capacity<ReplayFixture>(17)
+    fixtures.push(ReplayFixture {
+        name: "fixture:ghostty-tab-replacement",
+        order: .Exact,
+        path: "fixtures/ghostty-tab-replacement.json",
+        expected: .Succeed,
+    })
+    let built_cases = ReplayRunner.build_cases()
+    for item in move built_cases {
+        let path = std.path.join(tmp, "${item.name}.json")
+        std.sys.Fs.write_atomic(path, item.payload.encode())?
+        fixtures.push(ReplayFixture {
+            name: item.name.clone(),
+            order: item.order,
+            path: move path,
+            expected: item.expected,
+        })
+    }
+    let trailing_path = std.path.join(tmp, "err_trailing.json")
+    std.sys.Fs.write_atomic(
+        trailing_path,
+        "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"observations\":[]} {}",
+    )?
+    fixtures.push(ReplayFixture {
+        name: "err_trailing_json",
+        order: .Exact,
+        path: move trailing_path,
+        expected: .Fail,
+    })
+
+    for fixture in fixtures {
+        let safe_name = std.text.replace(fixture.name, ":", "_")
+        let ro = std.path.join(tmp, "env-o-$safe_name")
+        let rb = std.path.join(tmp, "env-b-$safe_name")
+        std.sys.Fs.make_dir_all(ro)?
+        std.sys.Fs.make_dir_all(rb)?
+        let o = ReplayRunner.run_command(oracle, ["replay", fixture.path.clone()], ro)?
+        let b = ReplayRunner.run_command(blood, ["replay", fixture.path.clone()], rb)?
+        let orc = exit_to_code(o.status)
+        let brc = exit_to_code(b.status)
+        if fixture.expected is .Succeed {
+            if orc != 0 || brc != 0 {
+                let oerr = std.text.trim(std.text.from_utf8_lossy(o.stderr.view_of()))
+                let berr = std.text.trim(std.text.from_utf8_lossy(b.stderr.view_of()))
+                runner.failures.push("${fixture.name}: rc oracle=$orc ($oerr) blood=$brc ($berr)")
+                continue
+            }
+            let b_out = b.stdout.view_of()
+            let b_len = b_out.len()
+            if std.bytes.find(b_out, 0, b_len, "TOP_SECRET_TITLE") < b_len
+                || std.bytes.find(b_out, 0, b_len, "file:///secret") < b_len
+            {
+                runner.failures.push("${fixture.name}: privacy leak in blood output")
+                continue
+            }
+            let obs_list = if fixture.order is .SortInitialUnresolved {
+                ReplayRunner.observations_from_file(fixture.path)
+            } else {
+                Vec.new<std.json.Value>()
+            }
+            if ReplayRunner.compare_outputs(fixture.name, o.stdout.view_of(), b_out, fixture.order, obs_list.view_of()) is .Some(diff) {
+                runner.failures.push(move diff)
+                continue
+            }
+            let b2 = ReplayRunner.run_command(blood, ["replay", fixture.path.clone()], rb)?
+            if !std.bytes.eq(b2.stdout.view_of(), b.stdout.view_of()) {
+                runner.failures.push("${fixture.name}: blood output was not deterministic across two runs")
+                continue
+            }
+            if fixture.order is .Exact {
+                runner.exact_bytes += 1
+            }
+            runner.passed += 1
+            if fixture.name == "fixture:ghostty-tab-replacement" {
+                match try std.text.from_utf8_slice(b.stdout.view_of()) {
+                    .Err(bad) => runner.failures.push("red-witness: blood output is invalid UTF-8: $bad")
+                    .Ok(b_text) => {
+                        let mutated = ReplayRunner.replace_first(b_text, "102", "103")
+                        if mutated == b_text {
+                            runner.failures.push("red-witness: fixture output did not contain expected token 102")
+                        } else {
+                            let empty_obs = Vec.new<std.json.Value>()
+                            if ReplayRunner.compare_outputs("red-witness", o.stdout.view_of(), mutated, .Exact, empty_obs.view_of()) is .None {
+                                runner.failures.push("red-witness: comparator failed to catch 1-field mutation")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if orc == 0 || brc == 0 || orc != brc {
+                runner.failures.push("${fixture.name}: expected both non-zero matching rc, got oracle=$orc blood=$brc")
+                continue
+            }
+            runner.passed += 1
+        }
+    }
+
+    // 3. Seeded randomized differential replay campaign (100 multi-cycle fixtures)
+    ReplayRunner.run_fuzz_campaign(mut runner, oracle, blood, tmp)?
+
+    // 4. Non-UTF-8 path beside U+FFFD path (Linux raw OsPath contract)
+    ReplayRunner.check_non_utf8_path(mut runner, blood, tmp)?
+
+    // 5. Closed-pipe EPIPE check on large replay output (>100 KiB)
+    ReplayRunner.check_epipe(mut runner, blood, tmp)?
+
+    runner
+}
+
+priv fn run_parity_replay(args: [str]) -> i32 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+} {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: spaceman-dev parity-replay <oracle-bin> <blood-bin>")
+        return 2
+    }
+    let runner = try {
+        ReplayRunner.execute_all(args[0], args[1])?
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("parity-replay: FAILED (io error: $error)")
+            return 1
+        }
+    }
+    if !runner.failures.is_empty() {
+        std.sys.Stdio.eprintln("parity-replay: FAILED (${runner.passed} passed, ${runner.failures.len()} failed)")
+        for item in runner.failures {
+            std.sys.Stdio.eprintln(item)
+        }
+        return 1
+    }
+    write_dev_stdout_line(
+        "parity-replay: ${runner.passed}/${runner.passed} passed (${runner.exact_bytes} byte-identical, red-witness verified)",
+    )
+}

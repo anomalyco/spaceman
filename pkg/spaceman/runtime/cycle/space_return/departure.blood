@@ -1,0 +1,523 @@
+/// Capturing and committing the tiled layout of a macOS Space as it leaves the
+/// screen (#826, #845, #848, #850, #851, #857).
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum MovedOutPolicy {
+    Disallow
+    Allow
+}
+
+/// Snapshot `resolved`'s settled tiles right before a macOS Space slide
+/// releases them onto the desktop just left.
+priv fn capture_departing_space(
+    mut runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    scoped_observation: spaceman.NativeObservation,
+    settings: spaceman.Settings,
+    server_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<PendingSpaceDeparture> needs { Backend } {
+    let slide_settled = space_slide_just_settled(mut runtime)
+    let active_return = has_active_space_return(
+        runtime,
+        resolved.workspace,
+        .Some(resolved.display_id.clone()),
+    )
+    if scoped_observation.mouse_down || (!slide_settled && !active_return) {
+        return .None
+    }
+    let .Some(server) = server_frames else {
+        return .None
+    }
+    let .Some(onscreen) = onscreen_frames else {
+        return .None
+    }
+    let key = (resolved.workspace, resolved.display_id.clone())
+    let provisional = runtime.space_transition.departed_layouts.provisional.remove(key)
+    let observed_here = space_return_complete_windows(scoped_observation)
+    if slide_settled {
+        let moved_out_policy: MovedOutPolicy =
+            if provisional.is_none() { .Allow } else { .Disallow }
+        let settled = space_departure_capture_settled(
+            runtime,
+            resolved,
+            scoped_observation,
+            settings,
+            observed_here,
+            server,
+            onscreen,
+            moved_out_policy,
+        )
+        if move settled is .Some(departure) {
+            return .Some(move departure)
+        }
+    }
+    // A mid-swipe cycle tiled the returning windows beside these tiles
+    // (or retired them early) before the hold started, so the engine no
+    // longer holds the departing layout alone; commit the one saved right
+    // before that cycle (#845).
+    let .Some(snapshot) = provisional else {
+        return .None
+    }
+    let now = Backend.now()
+    let fresh = spaceman.duration_from_secs(SPACE_RETURN_PROVISIONAL_FRESH_SECS)
+    if spaceman.instant_ge(now, spaceman.instant_add(snapshot.saved_at, fresh)) {
+        return .None
+    }
+    let saved_windows = snapshot.windows.to_vec_cloned()
+    let all_eligible = for window in saved_windows {
+        if !space_return_eligible_for_workspace(runtime.workspaces, window, resolved.workspace)
+            || park_table_contains(runtime.parked, window)
+        {
+            break false
+        }
+    } else {
+        true
+    }
+    if !all_eligible {
+        return .None
+    }
+    let all_departed = for window in saved_windows {
+        if !space_departure_off_screen(
+            runtime,
+            window,
+            scoped_observation,
+            observed_here,
+            server,
+            onscreen,
+        ) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_departed {
+        Backend.log(
+            "space slide: workspace ${resolved.workspace} on ${resolved.display_id} saved departing layout from before a mid-swipe cycle",
+        )
+        return .Some(PendingSpaceDeparture {
+            workspace: resolved.workspace
+            display_id: resolved.display_id.clone()
+            snapshot: move snapshot
+            from_provisional: true
+        })
+    }
+    // Another mid-swipe cycle still sees the departing tiles; the engine
+    // is already mixed, so this save cannot be redone. Keep it while those
+    // tiles stay bound (or already departed off screen) and fresh for the
+    // pass that sees them leave (#848).
+    let bound = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in runtime.workspaces.engine(resolved.workspace).bound_windows() {
+        let _ = bound.insert(window)
+    }
+    if !space_return_windows_is_disjoint(snapshot.windows, bound) {
+        let all_bound_or_departed = for window in saved_windows {
+            if !bound.contains(window)
+                && !space_departure_off_screen(
+                    runtime,
+                    window,
+                    scoped_observation,
+                    observed_here,
+                    server,
+                    onscreen,
+                )
+            {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_bound_or_departed {
+            runtime.space_transition.departed_layouts.provisional.insert(move key, move snapshot)
+        }
+    }
+    .None
+}
+
+/// Whether `window`, a tile of the desktop just left, is now off screen on
+/// it: alive, unobserved, known to the window server but not on screen,
+/// and neither parked, set aside, nor in native fullscreen.
+priv fn space_departure_off_screen(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    scoped_observation: spaceman.NativeObservation,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    onscreen_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> bool needs { Backend } {
+    let app_unavailable = scoped_observation.applications.any { app_observation =>
+        app_observation is .Unavailable { app, .. } && app == window.app
+    }
+    !(app_unavailable
+        || observed_here.contains(window)
+        || !server_frames.contains(window.window_id)
+        || onscreen_frames.contains(window.window_id)
+        || park_table_contains(runtime.parked, window)
+        || Backend.confirms_set_aside(window)
+        || Backend.confirms_native_fullscreen(window)
+        || !Backend.is_process_running(window.app))
+}
+
+/// Whether `(workspace, display_id)` still holds a live, non-expired
+/// un-restored deferred Space-return snapshot whose windows intersect
+/// `slots`, so an aborted return must not overwrite the full saved layout
+/// with a partial or scrambled one.
+priv fn space_departure_has_active_deferred_return(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    display_id: str,
+    slots: [(spaceman.SlotId, spaceman.PhysicalWindowId)],
+) -> bool needs { Backend } {
+    let now = Backend.now()
+    let key = (workspace, display_id.clone())
+    let .Some(snapshots) = runtime.space_transition.departed_layouts.by_target.get_view(key) else {
+        return false
+    }
+    snapshots.any { existing =>
+        let active = departed_snapshot_is_deferred_return_active(existing, now)
+            || existing.preserve_against_departure
+        if !active {
+            false
+        } else {
+            for (_, window) in slots {
+                if departed_snapshot_claims_bound(existing, window) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Snapshot the settled tiles when every one of them left with the
+/// departing desktop. With `MovedOutPolicy.Allow`, tiles already shown on the
+/// arriving desktop (moved there in Mission Control before the departing
+/// desktop retiled) are left out of the save as if they had closed, so the
+/// rest keep their order on return (#887).
+priv fn space_departure_capture_settled(
+    runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    scoped_observation: spaceman.NativeObservation,
+    settings: spaceman.Settings,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    onscreen_frames: std.BTreeMap<u32, spaceman.Rect>,
+    moved_out_policy: MovedOutPolicy,
+) -> Option<PendingSpaceDeparture> needs { Backend } {
+    let workspace = resolved.workspace
+    let .Some(engine) = runtime.workspaces.engine(workspace).space_snapshot() else {
+        return .None
+    }
+    if space_departure_has_active_deferred_return(
+        runtime,
+        workspace,
+        resolved.display_id,
+        engine.slots.view_of(),
+    ) {
+        return .None
+    }
+    let kept = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let moved_out: u64 = 0
+    for (_, window) in engine.slots {
+        if space_departure_off_screen(
+            runtime,
+            window,
+            scoped_observation,
+            observed_here,
+            server_frames,
+            onscreen_frames,
+        ) {
+            let _ = kept.insert(window)
+        } else if moved_out_policy is .Allow
+            && space_departure_moved_to_arriving_space(
+                runtime,
+                resolved,
+                window,
+                observed_here,
+                onscreen_frames,
+            )
+        {
+            moved_out = moved_out + 1
+        } else {
+            return .None
+        }
+    }
+    let final_engine = if moved_out == 0 {
+        move engine
+    } else {
+        if kept.is_empty() {
+            return .None
+        }
+        Backend.log(
+            "space slide: workspace $workspace on ${resolved.display_id} saved departing layout without $moved_out tile(s) moved to the arriving desktop",
+        )
+        let .Some(trimmed) =
+            spaceman.Engine.SpaceSnapshot.retain_windows(move engine, kept, settings) else {
+            return .None
+        }
+        trimmed
+    }
+    .Some(PendingSpaceDeparture {
+        workspace
+        display_id: resolved.display_id.clone()
+        snapshot: space_departure_build_snapshot(runtime, workspace, move final_engine, settings)
+        from_provisional: false
+    })
+}
+
+/// Whether `window`, a settled tile of the desktop just left, is instead
+/// on screen on the arriving desktop, and is not one of that desktop's own
+/// saved windows returning (#887).
+priv fn space_departure_moved_to_arriving_space(
+    runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    window: spaceman.PhysicalWindowId,
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    onscreen_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> bool needs { Backend } {
+    let key = (resolved.workspace, resolved.display_id.clone())
+    let returning = match runtime.space_transition.departed_layouts.by_target.get_view(key) {
+        .Some(snapshots) => {
+            snapshots.any { snapshot => departed_snapshot_claims_bound(snapshot, window) }
+        }
+        .None => false
+    }
+    observed_here.contains(window)
+        && onscreen_frames.contains(window.window_id)
+        && !returning
+        && !park_table_contains(runtime.parked, window)
+        && !Backend.confirms_set_aside(window)
+        && !Backend.confirms_native_fullscreen(window)
+}
+
+priv fn space_departure_build_snapshot(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move engine: spaceman.Engine.SpaceSnapshot,
+    settings: spaceman.Settings,
+) -> DepartedSpaceSnapshot needs { Backend } {
+    let windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for (_, window) in engine.slots {
+        let _ = windows.insert(window)
+    }
+    let minimum_sizes = std.BTreeMap.new<spaceman.PhysicalWindowId, (i32, i32)>()
+    let constrained = std.BTreeMap.new<spaceman.PhysicalWindowId, (spaceman.Rect, spaceman.Rect)>()
+    let workspace_index = workspace.index()
+    for window in windows.to_vec_cloned() {
+        if runtime.minimum_sizes.get_cloned(window) is .Some(min_size) {
+            minimum_sizes.insert(window, min_size)
+        }
+        if runtime.frame_state[workspace_index].constrained.get_cloned(window) is .Some(pair) {
+            constrained.insert(window, pair)
+        }
+    }
+    DepartedSpaceSnapshot {
+        windows: move windows
+        snapshot: move engine
+        deck: runtime.workspaces.deck(workspace)
+        last_focused: runtime.workspaces.last_focused_tile(workspace)
+        spacing: settings.spacing
+        minimum_sizes: move minimum_sizes
+        constrained: move constrained
+        saved_at: Backend.now()
+        awaiting_report_since: .None
+        return_seen_at: .None
+        pre_settled_extras: std.BTreeSet.new()
+        preserve_against_departure: false
+    }
+}
+
+/// Save the departing tiles' layout before this mid-swipe cycle tiles the
+/// returning windows beside them, if the engine still holds only those
+/// tiles; a later mid-swipe cycle sees them already mixed and keeps the
+/// first save (#845).
+priv fn space_departure_save_provisional(
+    mut runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    returning: [DepartedSpaceSnapshot],
+    settings: spaceman.Settings,
+) needs { Backend } {
+    let workspace = resolved.workspace
+    let .Some(engine) = runtime.workspaces.engine(workspace).space_snapshot() else {
+        return
+    }
+    if space_departure_has_active_deferred_return(
+        runtime,
+        workspace,
+        resolved.display_id,
+        engine.slots.view_of(),
+    ) {
+        return
+    }
+    let departing_only = for (_, window) in engine.slots {
+        let claimed = for snapshot in returning {
+            if departed_snapshot_claims_bound(snapshot, window) {
+                break true
+            }
+        } else {
+            false
+        }
+        if park_table_contains(runtime.parked, window) || claimed {
+            break false
+        }
+    } else {
+        true
+    }
+    if !departing_only {
+        return
+    }
+    let snapshot = space_departure_build_snapshot(runtime, workspace, move engine, settings)
+    runtime.space_transition.departed_layouts.provisional.insert(
+        (workspace, resolved.display_id.clone()),
+        move snapshot,
+    )
+}
+
+/// Save the departing tiles' layout before this cycle tiles windows beside
+/// them that a Space slide is bringing on screen, when the arriving
+/// desktop has no saved layout of its own to trigger the save in
+/// `restore_departed_space` (#857). Arrivals must be untracked windows
+/// the window server last saw off screen; a save from a few moments ago
+/// that the engine has only grown past since is kept, as #848 requires.
+priv fn space_departure_save_before_arrivals(
+    mut runtime: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    scoped_observation: spaceman.NativeObservation,
+    settings: spaceman.Settings,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) needs { Backend } {
+    let .Some(onscreen) = onscreen_frames else {
+        return
+    }
+    if scoped_observation.mouse_down {
+        return
+    }
+    let workspace = resolved.workspace
+    let bound = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in runtime.workspaces.engine(workspace).bound_windows() {
+        let _ = bound.insert(window)
+    }
+    if bound.is_empty() {
+        return
+    }
+    let scratchpad = runtime.workspaces.scratchpad()
+    let arrivals: Vec<spaceman.PhysicalWindowId> = []
+    for window in space_return_complete_windows(scoped_observation).to_vec_cloned() {
+        if !bound.contains(window) {
+            arrivals.push(window)
+        }
+    }
+    if arrivals.is_empty() {
+        return
+    }
+    let from_other_space = arrivals.all { window =>
+        settled_offscreen(runtime, window.window_id)
+            && onscreen.contains(window.window_id)
+            && !park_table_contains(runtime.parked, window)
+            && !scratchpad.contains(window)
+            && runtime.workspaces.workspace_of_any(window).is_none()
+    }
+    if !from_other_space {
+        return
+    }
+    let key = (workspace, resolved.display_id.clone())
+    let now = Backend.now()
+    let fresh = spaceman.duration_from_secs(SPACE_RETURN_PROVISIONAL_FRESH_SECS)
+    let keep_existing = match runtime.space_transition.departed_layouts.provisional.get_view(key) {
+        .Some(saved) => {
+            spaceman.instant_lt(now, spaceman.instant_add(saved.saved_at, fresh))
+                && space_return_windows_is_subset(saved.windows, bound)
+        }
+        .None => false
+    }
+    if keep_existing {
+        return
+    }
+    let empty: Vec<DepartedSpaceSnapshot> = []
+    space_departure_save_provisional(mut runtime, resolved, empty.view_of(), settings)
+}
+
+/// Whether every tile of `workspace` outside the `returning` layouts is
+/// neither observed nor on screen.
+priv fn space_departure_tiles_left(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    returning: [DepartedSpaceSnapshot],
+    observed_here: std.BTreeSet<spaceman.PhysicalWindowId>,
+    onscreen_frames: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool {
+    let .Some(onscreen) = onscreen_frames else {
+        return false
+    }
+    for window in runtime.workspaces.engine(workspace).bound_windows() {
+        let claimed = for snapshot in returning {
+            if departed_snapshot_claims_bound(snapshot, window) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !claimed && (observed_here.contains(window) || onscreen.contains(window.window_id)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn commit_departing_space(
+    mut runtime: WorkspaceRuntime,
+    move departing: Option<PendingSpaceDeparture>,
+) needs { Backend } {
+    let .Some(PendingSpaceDeparture {
+        workspace,
+        display_id,
+        snapshot,
+        from_provisional,
+    }) = move departing else {
+        return
+    }
+    let bound_now = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in runtime.workspaces.engine(workspace).bound_windows() {
+        let _ = bound_now.insert(window)
+    }
+    if !space_return_windows_is_disjoint(snapshot.windows, bound_now) {
+        let fresh = spaceman.duration_from_secs(SPACE_RETURN_PROVISIONAL_FRESH_SECS)
+        if from_provisional
+            && spaceman.instant_lt(Backend.now(), spaceman.instant_add(snapshot.saved_at, fresh))
+        {
+            let key = (workspace, move display_id)
+            if !runtime.space_transition.departed_layouts.provisional.contains(key) {
+                runtime.space_transition.departed_layouts.provisional.insert(
+                    move key,
+                    move snapshot,
+                )
+            }
+        }
+        return
+    }
+    if space_departure_has_active_deferred_return(
+        runtime,
+        workspace,
+        display_id,
+        snapshot.snapshot.slots.view_of(),
+    ) {
+        return
+    }
+    departed_spaces_remove_intersecting(
+        mut runtime.space_transition.departed_layouts,
+        .None,
+        snapshot.windows,
+    )
+    let key = (workspace, move display_id)
+    let snapshots = match runtime.space_transition.departed_layouts.by_target.remove(key) {
+        .Some(existing) => existing
+        .None => []
+    }
+    snapshots.push(move snapshot)
+    if snapshots.len() > SPACE_RETURN_MAX_DEPARTED_PER_KEY {
+        snapshots.drop_front(1)
+    }
+    runtime.space_transition.departed_layouts.by_target.insert(move key, move snapshots)
+}

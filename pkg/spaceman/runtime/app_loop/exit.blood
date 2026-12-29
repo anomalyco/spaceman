@@ -1,0 +1,157 @@
+/// Bounded restoration before a quit or an AppKit termination.
+///
+/// Quitting and AppKit termination (logout, restart, shutdown) restore every parked window first.
+/// After `QUIT_RESTORE_DEADLINE_SECS` (plus `QUIT_IN_FLIGHT_GRACE_SECS` if a restore is already in
+/// flight), Spaceman stops retrying and exits anyway, leaving `parked-windows.json` intact for the
+/// next launch. A gone worker exits at once on the same terms. `Restart` and `Update` stay running
+/// instead (see `restart.blood`). Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// How long a quit or AppKit termination retries restoring parked windows before exiting with the
+/// rest left in `parked-windows.json` (seconds).
+priv const QUIT_RESTORE_DEADLINE_SECS: u64 = 15
+/// How much longer a restoration already in flight at the deadline may finish (seconds).
+priv const QUIT_IN_FLIGHT_GRACE_SECS: u64 = 5
+
+@derive(Copy, Eq, Show)
+priv struct PendingQuit {
+    priv deadline: std.time.Instant
+}
+
+priv fn pending_quit_new(now: std.time.Instant) -> PendingQuit {
+    PendingQuit {
+        deadline: spaceman.instant_add(now, spaceman.duration_from_secs(QUIT_RESTORE_DEADLINE_SECS))
+    }
+}
+
+/// Why a quit goes ahead with windows still parked.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum QuitExpiry {
+    /// The deadline passed with no restoration in flight.
+    GaveUp
+    /// A restoration still in flight outlived the grace after the deadline.
+    Abandoned
+    /// The worker is gone, so nothing can restore.
+    WorkerGone
+}
+
+/// A quit or termination still exits when the worker cannot restore: blocking it would leave
+/// Spaceman unquittable short of `kill -9`, and `parked-windows.json` is already on disk.
+priv fn app_loop_exits_without_worker(
+    exit_intent: Option<ExitIntent>,
+    worker: WorkerDispatch,
+) -> bool {
+    let is_quit = match exit_intent {
+        .Some(.Quit) | .Some(.Terminate) => true
+        _ => false
+    }
+    is_quit && worker_dispatch_is_gone(worker)
+}
+
+/// Ends `pending` and says why once a `Quit` or `Terminate` must exit without every window
+/// restored. Any other intent (or none) clears `pending`: it belongs to quits only.
+priv fn app_loop_expire_pending_quit(
+    now: std.time.Instant,
+    mut pending: Option<PendingQuit>,
+    exit_intent: Option<ExitIntent>,
+    worker: WorkerDispatch,
+) -> Option<QuitExpiry> {
+    let .Some(active) = pending else {
+        return .None
+    }
+    let is_quit = match exit_intent {
+        .Some(.Quit) | .Some(.Terminate) => true
+        _ => false
+    }
+    if !is_quit {
+        pending = .None
+        return .None
+    }
+    let expiry: QuitExpiry = if worker_dispatch_is_gone(worker) {
+        .WorkerGone
+    } else if spaceman.instant_lt(now, active.deadline) {
+        return .None
+    } else if !worker_dispatch_is_busy(worker) {
+        .GaveUp
+    } else if spaceman.instant_ge(
+        now,
+        spaceman.instant_add(
+            active.deadline,
+            spaceman.duration_from_secs(QUIT_IN_FLIGHT_GRACE_SECS),
+        ),
+    ) {
+        .Abandoned
+    } else {
+        return .None
+    }
+    pending = .None
+    .Some(expiry)
+}
+
+/// Exits a quit or termination whose restoration cannot finish.
+priv fn agent_check_quit_deadline(
+    mut agent: AppLoop,
+    now: std.time.Instant,
+) -> Option<TickOutcome> needs { LoopHost } {
+    let pending = agent.pending_quit
+    let expiry = app_loop_expire_pending_quit(now, mut pending, agent.exit_intent, agent.worker)
+    agent.pending_quit = pending
+    let .Some(reason) = expiry else {
+        return .None
+    }
+    match reason {
+        .GaveUp | .Abandoned => {
+            let detail = if reason is .Abandoned { " (a restore was still running)" } else { "" }
+            LoopHost.log(
+                "quitting with windows still parked: restoration did not finish within ${QUIT_RESTORE_DEADLINE_SECS}s${detail}; parked-windows.json keeps them for the next launch",
+            )
+        }
+        .WorkerGone => {
+            LoopHost.log(
+                "quitting without restoring: the worker is gone; parked-windows.json is kept on disk and restores at the next launch",
+            )
+        }
+    }
+    agent.next_restore_retry = .None
+    if !worker_dispatch_is_gone(agent.worker) {
+        // Its state flush follows whatever restore is in flight.
+        worker_dispatch_stop()
+    }
+    if agent.exit_intent == .Some(.Terminate) {
+        .Some(.TerminateAppKit)
+    } else {
+        LoopHost.allow_next_termination()
+        .Some(.Quit)
+    }
+}
+
+/// The worker cannot take the restoration an exit waits on. A quit or termination still exits (on
+/// the next tick, through `agent_check_quit_deadline`) with `parked-windows.json` untouched; a
+/// restart or update stays running.
+priv fn agent_cancel_unavailable_exit(mut agent: AppLoop) needs { LoopHost } {
+    if app_loop_exits_without_worker(agent.exit_intent, agent.worker) {
+        if agent.pending_quit.is_none() {
+            agent.pending_quit = .Some(pending_quit_new(LoopHost.now()))
+        }
+        agent.ui_dirty = true
+        LoopHost.set_status_text("Quitting \u{00b7} parked windows restore at next launch")
+        return
+    }
+    agent.pending_quit = .None
+    agent.pending_restart = .None
+    agent.resume_after_update = false
+    let previous_intent = agent.exit_intent.take()
+    if previous_intent == .Some(.Terminate) {
+        LoopHost.cancel_pending_termination()
+    }
+    agent.last_error = .Some("Exit blocked because window restoration is unavailable")
+    agent.ui_dirty = true
+    LoopHost.set_status_text("Exit blocked \u{00b7} restoration unavailable")
+}
+
+/// The update could not be installed after windows were restored: stay running and resume tiling
+/// as it was.
+priv fn agent_update_failed(mut agent: AppLoop, error: str) needs { LoopHost } {
+    LoopHost.log("update install failed: $error")
+    agent_finish_update_without_exit(mut agent, "${UPDATE_FAILED_PREFIX}${error}", .Resume)
+}

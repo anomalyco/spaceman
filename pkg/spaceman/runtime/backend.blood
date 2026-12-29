@@ -1,0 +1,173 @@
+/// Abstract platform and persistence service consumed by `WorkspaceRuntime`, plus the pure
+/// `sort_back_to_front` stacking helper. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Sorts `items` back to front by `order`, the on-screen window IDs front-most first
+/// (`Backend.onscreen_window_order`). Items `order` leaves out go to the very back; the sort is
+/// stable, so items of one rank keep their order.
+priv fn sort_back_to_front<T>(mut items: Vec<T>, order: [u32], window_id: T -> u32) {
+    let ranks = std.BTreeMap.new<u32, u64>()
+    for i in 0..order.len() {
+        ranks.insert(order[i], i)
+    }
+    items.sort_by_key { item =>
+        let rank = match ranks.get_cloned(window_id(item)) {
+            .Some(value) => value
+            .None => std.u64.MAX
+        }
+        std.u64.MAX - rank
+    }
+}
+
+/// Result of querying the window server for the running application instances owning a set of
+/// window IDs.
+///
+/// Windows in neither `owners` nor `unresolved` are confirmed excluded (non-normal layer,
+/// `Prohibited` activation policy, Spaceman's own process, or already gone).
+@derive(Eq, Show)
+pub struct WindowOwners {
+    pub owners: std.BTreeMap<u32, spaceman.AppInstanceId>
+    /// Normal-layer windows owned by a live, non-zombie, same-user non-self PID whose
+    /// `NSRunningApplication` lookup transiently returned `nil`.
+    pub unresolved: std.BTreeSet<u32>
+}
+
+pub fn WindowOwners.empty() -> WindowOwners {
+    WindowOwners {
+        owners: std.BTreeMap.new()
+        unresolved: std.BTreeSet.new()
+    }
+}
+
+/// Everything `WorkspaceRuntime` reads from or writes to the host OS and durable storage.
+///
+/// All 59 operations are abstract so `Backend.Memory` drives the entire runtime deterministically
+/// on Linux while `Backend.Live` in `apps/spaceman-agent` wires `spaceman.macos` and
+/// `spaceman.store`.
+pub service Backend {
+    // Clock, cancellation, diagnostics
+    fn now() -> std.time.Instant
+    fn unix_millis() -> u64
+    /// Current agent process ID, used to exclude Spaceman's own windows from management and cues.
+    fn process_id() -> u32
+    fn pause(duration: std.time.Duration)
+    fn is_cancelled() -> bool
+    fn log(line: str)
+
+    // Observation and liveness
+    fn snapshot(
+        cycle: u64,
+        outputs: DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { Backend.Error }
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: DisplayOutputs,
+        cancel: CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { Backend.Error }
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool
+    /// Returns the running application's bundle identifier if the process is alive with a matching
+    /// incarnation, without calling Accessibility (works while locked, hidden, off-Space, or
+    /// `APIDisabled`).
+    fn app_bundle_id(app: spaceman.AppInstanceId) -> Option<str>
+    /// True only when a visible app successfully reports an empty `AXWindows` list.
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool
+    /// True only when the window's app is hidden or the window is minimized.
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool
+    /// True only when the window is in macOS native fullscreen.
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool
+    /// True only when any window of `app` is in macOS native fullscreen (#1000).
+    fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool
+    fn frame(window: spaceman.PhysicalWindowId) -> spaceman.Rect fails { WindowAccessError }
+    /// Visible-alpha window-server entries on layers 0, 3, and 8 for off-screen modal rescue.
+    fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>>
+    /// Frame and layer of `window` if it is visible-alpha on a modal-rescue layer (0, 3, 8).
+    fn modal_window_frame(window: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)>
+    /// Whether an off-screen unmanaged window is a genuine visible, movable, non-minimized,
+    /// non-ignored `AXWindow` (#894).
+    fn is_rescuable_offscreen_window(
+        window: spaceman.PhysicalWindowId,
+    ) -> bool fails { WindowAccessError }
+    /// Authoritative window-server frame, immune to stale Accessibility reads.
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect>
+    /// Authoritative window-server frames for all windows in one snapshot.
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    /// Window-server frames for windows currently on screen.
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
+    /// On-screen window-server IDs, front-most first.
+    fn onscreen_window_order() -> Option<Vec<u32>>
+    /// The running application instance owning each of `window_ids`, per the window server.
+    /// Returns `.None` when the window-server query itself failed or was unavailable.
+    fn window_owners(window_ids: std.BTreeSet<u32>) -> Option<WindowOwners>
+    /// Bundle ID and optional title for local rule matching on an unobserved window.
+    fn window_rule_probe(window: spaceman.PhysicalWindowId) -> Option<WindowRuleProbe>
+
+    // Window writes
+    fn set_position(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome
+    fn set_restore_frame(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome
+    fn set_float_frame(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome
+    /// Moves a window off-screen, consuming a linear `ParkPermit` proving its recovery frame is
+    /// already durably persisted in `parked-windows.json`.
+    fn set_parked_position(move permit: ParkPermit) -> ApplyOutcome
+    fn apply_observed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult>
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult>
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult>
+
+    // Focus, Spaces, display and session state
+    fn focused_window() -> Option<spaceman.PhysicalWindowId>
+    fn frontmost_application() -> Option<spaceman.AppInstanceId>
+    fn frontmost_focus_is_desktop() -> bool
+    fn recent_input() -> Option<RecentInput>
+    fn active_space_changed_at() -> Option<std.time.Instant>
+    fn application_unhidden_at() -> Option<std.time.Instant>
+    fn tracks_all_window_ids() -> bool
+    fn displays_asleep() -> bool
+    fn screen_locked() -> bool
+    fn space_gesture_at() -> Option<std.time.Instant>
+    fn mission_control_active(outputs: DisplayOutputs) -> bool
+    fn mission_control_at() -> Option<std.time.Instant>
+
+    // Focus, tab, app, and pointer actions
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> TabDetachResult
+    fn launch_application(bundle_id: str) -> bool
+    fn pointer_location() -> Option<(i32, i32)>
+    fn hover_window_at(point: (i32, i32), outputs: DisplayOutputs) -> Option<u32>
+    fn mouse_down() -> bool
+    fn any_mouse_button_down() -> bool
+    fn warp_pointer(point: (i32, i32)) -> bool
+
+    // Persistence and journal (startup loading stays in `apps/spaceman-agent`)
+    fn persist_parked(
+        parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+    ) fails { Backend.Error }
+    fn persist_workspace_state(state: spaceman.WorkspaceState) fails { Backend.Error }
+    fn persist_window_memory(memory: spaceman.WindowMemory) fails { Backend.Error }
+    fn persist_workspace_monitor(
+        workspace: spaceman.WorkspaceId,
+        selector: spaceman.DisplaySelector,
+    ) fails { Backend.Error }
+    /// Best-effort diagnostics; a journal failure never affects management.
+    fn journal(move line: spaceman.JournalLine)
+    /// Waits briefly for state written in the background to reach the disk.
+    fn flush_state()
+}
+
+/// Returns `true` when `pid` belongs to this running Spaceman agent process.
+priv fn is_own_process(pid: i32) -> bool needs { Backend } {
+    pid >= 0 && pid.to_u32() == Backend.process_id()
+}

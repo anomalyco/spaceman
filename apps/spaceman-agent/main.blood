@@ -1,0 +1,1083 @@
+/// Entry point for `spaceman-agent`: thin host wiring layer connecting `spaceman.runtime.AppLoop`
+/// and `WorkspaceRuntime` to `spaceman.macos`, `spaceman.store`, and `spaceman.control`.
+///
+/// Zero `ffi:`, zero `extern service`, zero `std.Unsafe`.
+namespace spaceman_agent
+
+/// Agent version matching the frozen Spaceman 0.3.11 oracle.
+pub const VERSION: str = "0.3.11"
+
+priv const CONTROL_SHUTDOWN_WAIT_MS: u64 = 2_000
+priv const PROBE_SHUTDOWN_WAIT_MS: u64 = 2_000
+priv const WORKER_SHUTDOWN_WAIT_MS: u64 = 6_000
+priv const SHUTDOWN_POLL_MS: u64 = 10
+priv const DISPLAY_SLEEP_TICK_MS: u64 = 250u64
+priv const DISPLAY_SLEEP_TOLERANCE_MS: u64 = 100u64
+priv const DISPLAY_SLEEP_PROBE_MS: u64 = 1_000u64
+
+priv enum LaunchMode {
+    Help
+    Version
+    Preview { options: PreviewOptions }
+    InternalUpdateCheck { options: Updater.CheckOptions }
+    InternalUpdateStage
+    Run { urls: Vec<str> }
+    Invalid { message: str }
+}
+
+priv fn agent_usage() -> str {
+    "Usage: spaceman-agent [OPTIONS] [spaceman://...]\n\nOptions:\n  --render-preview <scene|all>  Render offscreen PNG preview(s) and exit\n  --out <path|dir>              Output PNG file or directory for --render-preview\n  --scale <1..4>                Retina scale factor for --render-preview (default: 2)\n  -V, --version                 Print version and exit\n  -h, --help                    Print this help and exit"
+}
+
+priv fn write_agent_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    let line = "$text\n"
+    match try std.sys.Stdio.write_out_or_broken_pipe(line) {
+        .Ok(_) => 0u8
+        .Err(error) => {
+            std.sys.Stdio.eprintln(
+                "failed to write output: ${spaceman.store.format_os_error(error)}",
+            )
+            1u8
+        }
+    }
+}
+
+priv fn parse_launch_args(args: [std.bytes.Bytes]) -> LaunchMode {
+    let decoded: Vec<str> = []
+    for raw in args {
+        match try raw.to_str() {
+            .Ok(text) => decoded.push(move text)
+            .Err(_) => return .Invalid { message: "invalid UTF-8 argument" }
+        }
+    }
+
+    if !decoded.is_empty() {
+        if decoded[0u64] == "--internal-update-check" {
+            return match parse_internal_check_args(decoded.view_of()) {
+                .Ok(options) => .InternalUpdateCheck { options: move options }
+                .Err(message) => .Invalid { message }
+            }
+        }
+        if decoded[0u64] == "--internal-update-stage" {
+            if decoded.len() != 1u64 {
+                return .Invalid { message: "--internal-update-stage accepts no arguments" }
+            }
+            return .InternalUpdateStage
+        }
+    }
+
+    let preview_scene: Option<str> = .None
+    let preview_out: Option<str> = .None
+    let preview_scale: u32 = 2u32
+    let urls: Vec<str> = []
+    let i: u64 = 0u64
+    while i < decoded.len() {
+        let arg = decoded[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "-V" || arg == "--version" {
+            return .Version
+        } else if arg == "--render-preview" {
+            if i + 1 >= decoded.len() {
+                return .Invalid { message: "--render-preview requires a scene name or `all`" }
+            }
+            preview_scene = .Some(decoded[i + 1].clone())
+            i = i + 2
+        } else if arg == "--out" {
+            if i + 1 >= decoded.len() {
+                return .Invalid { message: "--out requires a path" }
+            }
+            preview_out = .Some(decoded[i + 1].clone())
+            i = i + 2
+        } else if arg == "--scale" {
+            if i + 1 >= decoded.len() {
+                return .Invalid { message: "--scale requires an integer" }
+            }
+            let raw_scale = decoded[i + 1]
+            let parsed = match spaceman.parse_rust_u64(raw_scale) {
+                .Some(value) if value >= 1 && value <= 4 => value.to_u32()
+                _ => return .Invalid { message: "--scale must be between 1 and 4" }
+            }
+            preview_scale = parsed
+            i = i + 2
+        } else if std.text.contains(arg, "://") {
+            urls.push(arg.clone())
+            i = i + 1
+        } else {
+            // Ignore unknown LaunchServices / AppKit launch arguments (e.g. `-psn_*`, `-NS*`),
+            // matching oracle `agent/src/host.rs`.
+            i = i + 1
+        }
+    }
+
+    if move preview_scene is .Some(scene) {
+        let .Some(out) = move preview_out else {
+            return .Invalid { message: "--render-preview requires --out <path|dir>" }
+        }
+        return .Preview {
+            options: PreviewOptions {
+                scene: move scene
+                out: move out
+                scale: preview_scale
+            }
+        }
+    }
+    if preview_out.is_some() {
+        return .Invalid { message: "--out is only valid with --render-preview" }
+    }
+    .Run { urls: move urls }
+}
+
+priv fn parse_launch_links(urls: [str]) -> Vec<spaceman.DeepLink> needs { std.sys.Stdio } {
+    let links: Vec<spaceman.DeepLink> = []
+    for raw in urls {
+        match try parse_agent_deep_link(raw) {
+            .Ok(link) => links.push(move link)
+            .Err(failure) => std.sys.Stdio.eprintln(
+                "spaceman: ignored launch deep link (${failure.to_str()})",
+            )
+        }
+    }
+    links
+}
+
+priv fn forward_launch_urls(
+    socket_path: str,
+    links: [spaceman.DeepLink],
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let forwarded = false
+    for link in links {
+        let args: Vec<str> = ["open", link.canonical_url()]
+        match try spaceman.control.send_with_timeout_at(
+            socket_path,
+            args.view_of(),
+            spaceman.control.CLIENT_TIMEOUT_MS,
+        ) {
+            .Ok(_) => forwarded = true
+            .Err(_) => {}
+        }
+    }
+    forwarded
+}
+
+priv fn compute_hotkey_workspaces(
+    scope: spaceman.runtime.ManagementScope,
+    config: spaceman.config.Config,
+    workspace_state: Option<spaceman.WorkspaceState>,
+) -> Vec<spaceman.WorkspaceId> {
+    let configured = spaceman.Workspaces.default()
+    config.configure_workspaces(mut configured)
+    let set = std.BTreeSet.new<spaceman.WorkspaceId>()
+    for ws in spaceman.WorkspaceId.numbered() {
+        if scope.manages_selector(configured.assignment(ws)) {
+            let _ = set.insert(ws)
+        }
+    }
+    for ws in config.named_workspaces() {
+        if scope.manages_selector(configured.assignment(ws)) {
+            let _ = set.insert(ws)
+        }
+    }
+    if workspace_state is .Some(saved) {
+        let in_use = saved.named_workspaces_in_use().to_vec_cloned()
+        for ws in in_use {
+            if scope.manages_selector(configured.assignment(ws)) {
+                let _ = set.insert(ws)
+            }
+        }
+    }
+    set.to_vec_cloned()
+}
+
+priv fn wait_for_atomic_flag(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = spaceman.instant_add(monotonic_now(), spaceman.duration_from_ms(timeout_ms))
+    loop {
+        if (flag.with { cell => cell.load(.Acquire) }) {
+            return true
+        }
+        if spaceman.instant_ge(monotonic_now(), deadline) {
+            return false
+        }
+        std.sys.Clock.sleep(spaceman.duration_from_ms(SHUTDOWN_POLL_MS))
+    }
+}
+
+priv fn pump_main_loop(
+    move init: spaceman.runtime.AppLoopInit,
+    paths: AgentPaths,
+    main_state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    toast_rx: std.sync.Channel<spaceman.runtime.UiHudEvent.Toast>,
+    probe_rx: std.sync.Channel<ProbeOutput>,
+    worker_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    control_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move initial_target: Option<spaceman.DeepLink.Target>,
+) -> spaceman.runtime.TickOutcome needs {
+    spaceman.runtime.LoopHost,
+    spaceman.InputPort,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    Updater,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let trusted = init.trusted
+    let agent = spaceman.runtime.AppLoop.new(move init)
+    if !trusted {
+        let paused = spaceman.runtime.LoopHost.permission_paused_status()
+        spaceman.runtime.LoopHost.set_status_text(paused)
+        match try spaceman.runtime.LoopHost.open_settings() {
+            .Ok(()) => {}
+            .Err(error) => spaceman.runtime.LoopHost.set_status_text(
+                "Could not open Settings: ${error.message}",
+            )
+        }
+    }
+    if move initial_target is .Some(target) {
+        push_host_action(main_state, .OpenTarget { target: move target })
+    }
+
+    let interval = spaceman.runtime.tick_interval()
+    let last_tick = monotonic_now()
+    let first_tick = true
+    let event_poll_failure_logged = false
+    let displays_asleep_cached = false
+    let last_sleep_probe: Option<std.time.Instant> = .None
+
+    loop {
+        let summary = match try spaceman.macos.Host.poll_events() {
+            .Ok(batch) => {
+                event_poll_failure_logged = false
+                ingest_host_events(main_state, paths, move batch)
+            }
+            .Err(failure) => {
+                if !event_poll_failure_logged {
+                    event_poll_failure_logged = true
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "event poll unavailable: ${failure.to_str()}",
+                    )
+                }
+                IngestSummary {}
+            }
+        }
+
+        let stop_queued = if spaceman.macos.Host.stop_requested() {
+            let queue_quit = main_state.with_mutex { mut s =>
+                if s.stop_signal_queued {
+                    false
+                } else {
+                    s.stop_signal_queued = true
+                    true
+                }
+            }
+            if queue_quit {
+                push_host_action(main_state, .Ui { action: .Quit })
+            }
+            queue_quit
+        } else {
+            false
+        }
+
+        loop {
+            let .Some(toast) = toast_rx.try_recv().ok() else {
+                break
+            }
+            trigger_hud_toast(main_state, move toast)
+        }
+
+        drain_host_probes(main_state, paths, probe_rx)
+
+        let worker_woke = worker_ready.with { flag => flag.swap(false, .AcqRel) }
+        let control_woke = control_ready.with { flag => flag.swap(false, .AcqRel) }
+
+        // Engage the hotkey hold before draining fast actions, and release it only after
+        // AppLoop.tick() consumes any queued HostProbe so a newly saved shortcut table is deferred
+        // and installed in a single Carbon swap on release.
+        let input_sync = take_settings_input_sync(main_state)
+        // Only drop cached sleep/lock pacing when waking out of it; while awake, keep the 1 s probe
+        // cadence so normal events never poll CoreGraphics. On a host event with displays already
+        // awake (e.g. screenIsUnlocked or ScreensDidWake), keep one probe interval of grace at
+        // normal cadence so loginwindow can finish handoff without re-entering 250 ms pacing.
+        if displays_asleep_cached
+            && (summary.has_events
+                || summary.has_fast_action
+                || summary.needs_tick
+                || stop_queued
+                || worker_woke
+                || control_woke
+                || input_sync.recording_dirty
+                || input_sync.recording_active)
+        {
+            displays_asleep_cached = false
+            last_sleep_probe = if summary.has_events && !spaceman.macos.Platform.displays_asleep() {
+                .Some(monotonic_now())
+            } else {
+                .None
+            }
+        }
+        if input_sync.recording_active {
+            agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
+                recording: true
+                practicing: false
+            })
+        }
+
+        if summary.has_fast_action
+            || stop_queued
+            || worker_woke
+            || has_pending_host_actions(main_state)
+        {
+            let fast_outcome = agent.drain_fast_actions()
+            if !(fast_outcome is .Continue) {
+                return fast_outcome
+            }
+        }
+
+        let now = monotonic_now()
+        let updater_changed = Updater.step(now)
+        if updater_changed {
+            sync_update_rejection(main_state)
+        }
+        let elapsed = spaceman.elapsed_since(last_tick, now)
+        if first_tick
+            || summary.needs_tick
+            || stop_queued
+            || has_pending_host_probes(main_state)
+            || input_sync.recording_dirty
+            || control_woke
+            || updater_changed
+            || spaceman.duration_ge(elapsed, interval)
+        {
+            first_tick = false
+            last_tick = now
+            let outcome = agent.tick()
+            if !(outcome is .Continue) {
+                return outcome
+            }
+        }
+
+        if input_sync.recording_dirty && !input_sync.recording_active {
+            agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
+                recording: false
+                practicing: false
+            })
+        }
+
+        tick_settings_if_open(main_state, paths, now)
+
+        let hud_wait_ms = tick_hud_flows(main_state)
+        let wake_pending = has_pending_host_actions(main_state)
+            || (worker_ready.with { flag => flag.load(.Acquire) })
+            || (control_ready.with { flag => flag.load(.Acquire) })
+        let (timeout_ms, tolerance_ms): (u64, u64) = if wake_pending {
+            (0u64, 0u64)
+        } else {
+            let after = monotonic_now()
+            let since_tick = spaceman.duration_to_ms(spaceman.elapsed_since(last_tick, after))
+            let base = if since_tick >= spaceman.runtime.TICK_INTERVAL_MS {
+                0u64
+            } else {
+                spaceman.runtime.TICK_INTERVAL_MS - since_tick
+            }
+            let (chosen, hud_capped) = match hud_wait_ms {
+                .Some(hud_ms) if hud_ms < base => (hud_ms, true)
+                .Some(_) | .None => (base, false)
+            }
+            let tolerance = if chosen == 0u64 || hud_capped {
+                0u64
+            } else {
+                std.num.min(
+                    spaceman.duration_to_ms(agent.timer_tolerance()),
+                    std.u32.MAX.to_u64(),
+                )
+            }
+            let (paced_ms, paced_tolerance) =
+                if !hud_capped && chosen > 0u64 && agent.can_pace_for_sleep() {
+                    let probe_interval_ms = if displays_asleep_cached {
+                        DISPLAY_SLEEP_TICK_MS
+                    } else {
+                        DISPLAY_SLEEP_PROBE_MS
+                    }
+                    let probe_due = match last_sleep_probe {
+                        .Some(probed_at) => spaceman.duration_ge(
+                            spaceman.elapsed_since(probed_at, after),
+                            spaceman.duration_from_ms(probe_interval_ms),
+                        )
+                        .None => true
+                    }
+                    if probe_due {
+                        displays_asleep_cached = spaceman.macos.Platform.displays_asleep()
+                            || (agent.is_session_lock_noted()
+                                && spaceman.macos.Platform.screen_locked())
+                        last_sleep_probe = .Some(after)
+                    }
+                    if displays_asleep_cached {
+                        match hud_wait_ms {
+                            .Some(hud_ms) if hud_ms < DISPLAY_SLEEP_TICK_MS => (hud_ms, 0u64)
+                            .Some(_) | .None => (
+                                DISPLAY_SLEEP_TICK_MS,
+                                DISPLAY_SLEEP_TOLERANCE_MS,
+                            )
+                        }
+                    } else {
+                        (chosen, tolerance)
+                    }
+                } else {
+                    (chosen, tolerance)
+                }
+            (std.num.min(paced_ms, std.u32.MAX.to_u64()), paced_tolerance)
+        }
+
+        match try spaceman.macos.Host.pump(timeout_ms.to_u32(), tolerance_ms.to_u32()) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}
+
+/// Turns native Command-Tab back on if a `command-tab.json` marker (readable or not) shows an
+/// earlier Spaceman agent left it off. Leaves another app's setting alone when no marker exists.
+priv fn recover_command_tab_at_startup(
+    paths: AgentPaths,
+) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let marker = std.path.join(paths.support_dir, spaceman.store.COMMAND_TAB_MARKER_FILE)
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(marker))).is_err() {
+        return
+    }
+    let source = match spaceman.store.read_command_tab_marker_at(marker) {
+        .Some(record) => "agent pid ${record.agent_pid}"
+        .None => "an unreadable record"
+    }
+    match try spaceman.macos.Platform.restore_command_tab() {
+        .Ok(.Enabled) | .Ok(.ReadbackOff) => {
+            spaceman.store.remove_command_tab_marker_at(marker)
+            append_agent_log_line(
+                paths.agent_log,
+                "command tab: turned native \u{2318}Tab back on, left off by $source",
+            )
+        }
+        .Err(failure) => append_agent_log_line(
+            paths.agent_log,
+            "command tab: could not turn native \u{2318}Tab back on: ${failure.to_str()}",
+        )
+    }
+}
+
+priv fn run_agent_with_log(
+    move paths: AgentPaths,
+    management_scope: spaceman.runtime.ManagementScope,
+    move server: spaceman.control.Server,
+    move initial_target: Option<spaceman.DeepLink.Target>,
+) -> u8 needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    std.Log,
+} {
+    let pid = std.sys.Process.pid()
+    let build_version = resolve_build_version()
+    append_agent_log_line(paths.agent_log, "agent started (pid $pid, version $build_version)")
+    spaceman.macos.Host.install_stop_signals()
+
+    let config_missing = match try std.sys.Fs.lstat(paths.config) {
+        .Err(error) => error.kind is .NotFound
+        .Ok(_) => false
+    }
+    if !paths.config_overridden && config_missing {
+        let option_punct = match try spaceman.macos.Host.keyboard_layout() {
+            .Ok(layout) => layout.option_types_ascii_punctuation()
+            .Err(_) => false
+        }
+        match try spaceman.store.seed_first_run_config_at(
+            paths.support_dir,
+            paths.config,
+            { => option_punct },
+        ) {
+            .Ok(true) => append_agent_log_line(
+                paths.agent_log,
+                "shortcuts: defaulted base modifier to ctrl+alt on first run (keyboard layout types ASCII punctuation with Option)",
+            )
+            .Ok(false) => {}
+            .Err(error) => append_agent_log_line(
+                paths.agent_log,
+                "shortcuts: could not write first-run config: ${error.to_str()}",
+            )
+        }
+    }
+
+    let parked = match try spaceman.store.load_parked_at(paths.parked_windows) {
+        .Ok(entries) => entries
+        .Err(error) => {
+            append_agent_log_line(
+                paths.agent_log,
+                "could not load parked windows: ${error.to_str()}",
+            )
+            spaceman.control.Server.shutdown(move server)
+            return 1u8
+        }
+    }
+
+    let config_stamp = config_modified_at(paths.config)
+    let raw_config = try load_config_or_default_at(paths.config)
+    let raw_workspace_state = try spaceman.store.load_workspace_state_at(paths.workspace_state)
+    let metadata = spaceman.store.recover_startup_metadata(
+        move raw_config,
+        move raw_workspace_state,
+    )
+    let spaceman.store.StartupMetadata { config, workspace_state } = move metadata
+    let window_memory = spaceman.store.load_window_memory_at(paths.window_memory)
+
+    let settings = spaceman.runtime.SettingsSnapshot.from_config(config)
+    let hud_config = hud_config_from(config)
+    let hotkey_workspaces = compute_hotkey_workspaces(management_scope, config, workspace_state)
+    // Only the single agent holding the control lock runs recovery, restoring native Command-Tab
+    // if an earlier agent left a marker behind.
+    recover_command_tab_at_startup(paths)
+    let initial_outputs: Option<spaceman.runtime.DisplayOutputs> =
+        if workspace_state.is_none() && !parked.is_empty() {
+            (try spaceman.macos.Host.outputs()).ok()
+        } else {
+            .None
+        }
+
+    let trusted = spaceman.macos.Platform.accessibility_trusted()
+    let launch_status = read_login_status()
+    let paused_after_skip = spaceman.store.is_paused_after_skip_at(paths.support_dir)
+
+    let initial_status = spaceman.macos.StatusItem.Snapshot.default()
+    initial_status.hud_enabled = settings.hud
+    initial_status.visible = !(settings.menu_bar_icon is .Off)
+    initial_status.trusted = trusted
+    match launch_status {
+        .Ok(status) => initial_status.login_status = status
+        .Err(message) => initial_status.status_line = .Some("Launch at Login unavailable: $message")
+    }
+    let initial_numbers: Vec<str> = []
+    for ws in management_scope.initial_workspaces() {
+        if ws.number() is .Some(number) {
+            initial_numbers.push("$number")
+        }
+    }
+    initial_status.set_numbers(initial_numbers.view_of())
+    if (try spaceman.macos.Host.apply_status_item(initial_status)) is .Err(error) {
+        append_agent_log_line(
+            paths.agent_log,
+            "failed to install Spaceman status item: ${error.to_str()}",
+        )
+        spaceman.macos.Host.terminate_allow_next()
+        spaceman.control.Server.shutdown(move server)
+        return 1u8
+    }
+    apply_hud_quiet(.SetConfig { config: hud_config })
+
+    match try spaceman.macos.Host.events_start() {
+        .Ok(()) => {}
+        .Err(error) => append_agent_log_line(
+            paths.agent_log,
+            "window event monitor unavailable: ${error.to_str()}",
+        )
+    }
+
+    let control_waker = match try server.waker() {
+        .Ok(waker) => waker
+        .Err(error) => {
+            append_agent_log_line(
+                paths.agent_log,
+                "could not create control socket waker: ${error.to_str()}",
+            )
+            spaceman.macos.Host.events_stop()
+            spaceman.control.Server.shutdown(move server)
+            return 1u8
+        }
+    }
+
+    let hud_toggle: spaceman.ToggleState = if settings.hud { .On } else { .Off }
+    let now = monotonic_now()
+    let updater_init = probe_updater(paths, now)
+    let update_status = updater_init.eligibility.initial_status()
+    let update_channel = updater_init.eligibility.settings_channel()
+    let initial_main_state = main_host_state_new(
+        move initial_status,
+        hud_config,
+        hud_toggle,
+        settings.swipe_fingers,
+        settings.swipe_threshold,
+        config_stamp,
+        launch_status,
+        move update_status,
+        build_version,
+        now,
+    )
+    initial_main_state.settings.update_channel = update_channel
+    let main_state = std.sync.Shared.new_mutex<MainHostState>(move initial_main_state)
+
+    let (writer, writer_runner) = StateWriter.new(paths.agent_log)
+    let writer_closer = writer.closer()
+
+    let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+    let worker_cmd_tx = worker_cmd_rx.sink()
+    let worker_cmd_tx_loop = worker_cmd_tx.share()
+
+    let worker_res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+    let worker_res_tx = worker_res_rx.sink()
+
+    let toast_rx = std.sync.Channel.unbounded<spaceman.runtime.UiHudEvent.Toast>()
+    let toast_tx = toast_rx.sink()
+
+    let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+    let control_req_tx = control_req_rx.sink()
+
+    let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+    let control_reply_tx = control_reply_rx.sink()
+    let control_reply_tx_loop = control_reply_tx.share()
+    let control_waker_loop = control_waker.share()
+
+    let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+    let probe_req_tx = probe_req_rx.sink()
+    let probe_req_tx_loop = probe_req_tx.share()
+
+    let probe_res_rx = std.sync.Channel.unbounded<ProbeOutput>()
+    let probe_res_tx = probe_res_rx.sink()
+
+    let control_ready = std.sync.Shared.new_atomic<bool>(false)
+    let control_stop = std.sync.Shared.new_atomic<bool>(false)
+    let control_done = std.sync.Shared.new_atomic<bool>(false)
+    let probe_stop = std.sync.Shared.new_atomic<bool>(false)
+    let probe_done = std.sync.Shared.new_atomic<bool>(false)
+    let worker_ready = std.sync.Shared.new_atomic<bool>(false)
+    let worker_done = std.sync.Shared.new_atomic<bool>(false)
+    let writer_done = std.sync.Shared.new_atomic<bool>(false)
+
+    let probe_init = ProbeInit {
+        config_path: paths.config.clone()
+        config_stamp
+        settings: settings.clone()
+        launch_status: launch_status.clone()
+        started_at: now
+    }
+    let probe_init_handoff = std.sync.Channel.new<ProbeInit>(1u64)
+    match probe_init_handoff.try_send(move probe_init) {
+        .Ok(()) | .Err(_) => {}
+    }
+    probe_init_handoff.close()
+
+    let worker_init = WorkerInit {
+        paths: paths.clone()
+        scope: management_scope
+        parked: move parked
+        config: move config
+        config_stamp
+        workspace_state: move workspace_state
+        window_memory: move window_memory
+        initial_outputs: move initial_outputs
+        build_version: build_version.clone()
+        pid
+    }
+    let loop_init = spaceman.runtime.AppLoopInit {
+        scope: management_scope
+        hotkey_workspaces: move hotkey_workspaces
+        settings: move settings
+        config_stamp
+        trusted
+        // Setup Tour GUI is deferred; trusted fresh runs (including gauntlet) enter automatic
+        // tiling immediately.
+        setup_tour_open: false
+        paused_after_skip
+        launch_status: move launch_status
+        build_version: build_version.clone()
+    }
+
+    let server_handoff = std.sync.Channel.new<spaceman.control.Server>(1u64)
+    let sent_server = server_handoff.try_send(move server)
+    match move sent_server {
+        .Ok(()) => {}
+        .Err(send_err) => match move send_err {
+            .Full { item } => spaceman.control.Server.shutdown(move item)
+            .Closed { item } => spaceman.control.Server.shutdown(move item)
+        }
+    }
+    server_handoff.close()
+    let lock_handoff = std.sync.Channel.new<spaceman.control.Server.Lock>(1u64)
+
+    let init_handoff = std.sync.Channel.new<WorkerInit>(1u64)
+    match init_handoff.try_send(move worker_init) {
+        .Ok(()) | .Err(_) => {}
+    }
+    init_handoff.close()
+
+    let writer_handoff = std.sync.Channel.new<StateWriter>(1u64)
+    let sent_writer = writer_handoff.try_send(move writer)
+    match move sent_writer {
+        .Ok(()) => {}
+        .Err(send_err) => match move send_err {
+            .Full { item } => StateWriter.release(move item)
+            .Closed { item } => StateWriter.release(move item)
+        }
+    }
+    writer_handoff.close()
+
+    let control_log_path = paths.agent_log.clone()
+    let loop_paths = paths.clone()
+    let input_paths = paths.clone()
+    let loop_state = main_state.share()
+    let input_state = main_state.share()
+
+    scope {
+        let writer_task = fork {
+            run_state_writer(writer_runner)
+            writer_done.with { flag => flag.store(true, .Release) }
+        }
+        let control_task = fork {
+            run_control_task(
+                server_handoff,
+                lock_handoff,
+                control_req_tx,
+                control_reply_rx,
+                control_ready,
+                control_stop,
+                control_done,
+                control_log_path,
+            )
+        }
+        let probe_task = fork {
+            run_probe_task(
+                probe_init_handoff,
+                probe_req_rx,
+                probe_res_tx,
+                probe_stop,
+                probe_done,
+            )
+        }
+        let worker_task = fork {
+            run_worker(
+                init_handoff,
+                writer_handoff,
+                worker_cmd_rx,
+                worker_res_tx,
+                toast_tx,
+                worker_ready,
+                worker_done,
+            )
+        }
+
+        provide {
+            Updater.Live(move updater_init),
+        } {
+            let _ = provide {
+                LoopHost.Live(
+                    move loop_paths,
+                    move loop_state,
+                    move worker_cmd_tx_loop,
+                    move worker_res_rx,
+                    move control_req_rx,
+                    move control_reply_tx_loop,
+                    move control_waker_loop,
+                    move probe_req_tx_loop,
+                ),
+                InputPort.Live(move input_paths, move input_state),
+            } {
+                pump_main_loop(
+                    move loop_init,
+                    paths,
+                    main_state,
+                    toast_rx,
+                    probe_res_rx,
+                    worker_ready,
+                    control_ready,
+                    move initial_target,
+                )
+            }
+            Updater.shutdown()
+        }
+
+        spaceman.macos.Host.events_stop()
+        spaceman.macos.Host.clear_hotkeys()
+        match try spaceman.macos.Host.set_key_tap(.Off) {
+            .Ok(()) | .Err(_) => {}
+        }
+        match try spaceman.macos.Host.set_option_click_guard(.Off) {
+            .Ok(()) | .Err(_) => {}
+        }
+        match try spaceman.macos.Host.sync_swipe_monitor(spaceman.runtime.SwipeMonitorConfig {
+            mode: .Off
+            fingers: spaceman.Fingers.default()
+            threshold: spaceman.Swipe.Threshold.default()
+        }) {
+            .Ok(()) | .Err(_) => {}
+        }
+
+        // Close the control socket and probe task first so no new client requests arrive and
+        // pending replies flush out; `control.lock` stays held in `lock_handoff` until the worker
+        // and state writer have both stopped and joined below.
+        control_stop.with { cell => cell.store(true, .Release) }
+        control_waker.wake()
+        control_reply_tx.close()
+        probe_stop.with { cell => cell.store(true, .Release) }
+        probe_req_tx.close()
+        let control_exited = wait_for_atomic_flag(control_done, CONTROL_SHUTDOWN_WAIT_MS)
+        let probe_exited = wait_for_atomic_flag(probe_done, PROBE_SHUTDOWN_WAIT_MS)
+
+        // Ensure the worker receives `.Stop` (idempotent: it exits after the first `.Stop`).
+        match worker_cmd_tx.send(.Stop) {
+            .Ok(()) | .Err(_) => {}
+        }
+        worker_cmd_tx.close()
+        let worker_exited = wait_for_atomic_flag(worker_done, WORKER_SHUTDOWN_WAIT_MS)
+
+        if !worker_exited {
+            let _ = StateWriter.Closer.flush_and_close(
+                move writer_closer,
+                spaceman.duration_from_ms(STATE_WRITER_FLUSH_TIMEOUT_MS),
+            )
+            append_agent_log_line(
+                paths.agent_log,
+                "worker did not stop before deadline; exiting with parked recovery state intact",
+            )
+            spaceman.macos.Host.terminate_reply(.Proceed)
+            spaceman.macos.Host.force_exit(0i32)
+        } else {
+            StateWriter.Closer.close(move writer_closer)
+            let writer_exited = wait_for_atomic_flag(writer_done, STATE_WRITER_FLUSH_TIMEOUT_MS)
+            if !control_exited || !probe_exited || !writer_exited {
+                let stalled: Vec<str> = []
+                if !control_exited { stalled.push("control task") }
+                if !probe_exited { stalled.push("probe task") }
+                if !writer_exited { stalled.push("state writer") }
+                let label = std.text.join(stalled, ", ")
+                append_agent_log_line(
+                    paths.agent_log,
+                    "$label did not stop before deadline; exiting",
+                )
+                spaceman.macos.Host.terminate_reply(.Proceed)
+                spaceman.macos.Host.force_exit(0i32)
+            }
+        }
+
+        std.tasks.Task.join_ok(move control_task)
+        std.tasks.Task.join_ok(move probe_task)
+        std.tasks.Task.join_ok(move worker_task)
+        std.tasks.Task.join_ok(move writer_task)
+    }
+
+    // Release `control.lock` only after worker and state writer have completely finished.
+    let held_locks = std.sync.Channel.into_vec(move lock_handoff)
+    for lock in move held_locks {
+        spaceman.control.Server.Lock.release(move lock)
+    }
+    let leftover_servers = std.sync.Channel.into_vec(move server_handoff)
+    for leftover in move leftover_servers {
+        spaceman.control.Server.shutdown(move leftover)
+    }
+    let leftover_writers = std.sync.Channel.into_vec(move writer_handoff)
+    for leftover in move leftover_writers {
+        StateWriter.release(move leftover)
+    }
+    std.sync.Channel.release(move init_handoff)
+    std.sync.Channel.release(move probe_init_handoff)
+    StateWriter.release_runner(move writer_runner)
+    std.sync.Sink.release(move worker_cmd_tx)
+    std.sync.Channel.release(move worker_cmd_rx)
+    std.sync.Sink.release(move worker_res_tx)
+    std.sync.Sink.release(move toast_tx)
+    std.sync.Channel.release(move toast_rx)
+    std.sync.Sink.release(move probe_req_tx)
+    std.sync.Channel.release(move probe_req_rx)
+    std.sync.Sink.release(move probe_res_tx)
+    std.sync.Channel.release(move probe_res_rx)
+    std.sync.Sink.release(move control_req_tx)
+    std.sync.Sink.release(move control_reply_tx)
+    std.sync.Channel.release(move control_reply_rx)
+    std.sys.Waker.release(move control_waker)
+    std.sync.Shared.release_atomic(move control_ready)
+    std.sync.Shared.release_atomic(move control_stop)
+    std.sync.Shared.release_atomic(move control_done)
+    std.sync.Shared.release_atomic(move probe_stop)
+    std.sync.Shared.release_atomic(move probe_done)
+    std.sync.Shared.release_atomic(move worker_ready)
+    std.sync.Shared.release_atomic(move worker_done)
+    std.sync.Shared.release_atomic(move writer_done)
+    std.sync.Shared.release_mutex(move main_state)
+
+    spaceman.macos.Host.terminate_reply(.Proceed)
+    0u8
+}
+
+priv fn run_agent(
+    launch_urls: [str],
+) -> u8 needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let links = parse_launch_links(launch_urls)
+    let bundle_id = match try spaceman.macos.Host.bundle_id() {
+        .Ok(id) => id
+        .Err(_) => ""
+    }
+    let paths = match try AgentPaths.resolve(bundle_id) {
+        .Ok(resolved) => resolved
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error.to_str())
+            return error.exit_code()
+        }
+    }
+    let scope: spaceman.runtime.ManagementScope = match paths.managed_display {
+        .Some(raw) => match try spaceman.runtime.ManagementScope.parse(raw) {
+            .Ok(parsed) => parsed
+            .Err(error) => {
+                std.sys.Stdio.eprintln(error.to_str())
+                return 2u8
+            }
+        }
+        .None => .Both
+    }
+
+    if (try std.sys.Fs.make_dir_all(paths.support_dir)) is .Err(error) {
+        std.sys.Stdio.eprintln(
+            "failed to create ${paths.support_dir}: ${spaceman.store.format_os_error(error)}",
+        )
+        return 1u8
+    }
+
+    let server = match try spaceman.control.Server.listen_at(paths.control_socket) {
+        .Ok(bound) => bound
+        .Err(error) => {
+            if !links.is_empty() && forward_launch_urls(paths.control_socket, links.view_of()) {
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("Spaceman failed: ${error.to_str()}")
+            return 1u8
+        }
+    }
+
+    if (try spaceman.macos.Host.app_init()) is .Err(error) {
+        std.sys.Stdio.eprintln("Spaceman failed to initialize AppKit: ${error.to_str()}")
+        spaceman.control.Server.shutdown(move server)
+        return 1u8
+    }
+
+    // `redirect_stderr` creates the parent dir, rotates if needed, opens `0600`, and skips on a TTY.
+    match try spaceman.macos.Host.redirect_stderr(paths.agent_log) {
+        .Ok(()) | .Err(_) => {}
+    }
+
+    let initial_target: Option<spaceman.DeepLink.Target> = if links.is_empty() {
+        .None
+    } else {
+        .Some(links[links.len() - 1u64].resolve())
+    }
+
+    let log_path = paths.agent_log.clone()
+    provide { Log.AgentFile(move log_path) } {
+        run_agent_with_log(move paths, scope, move server, move initial_target)
+    }
+}
+
+/// Process entry point for `spaceman-agent`.
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let raw_args = std.os.args_bytes()
+    let mode = parse_launch_args(raw_args.view_of())
+    match move mode {
+        .Help => return write_agent_stdout(agent_usage())
+        .Version => {
+            let build_version = if std.os.target() is .MacOs {
+                provide {
+                    spaceman.macos.MainNative,
+                    spaceman.macos.WorkerNative,
+                    spaceman.macos.Host.Live,
+                } {
+                    resolve_build_version()
+                }
+            } else {
+                VERSION
+            }
+            return write_agent_stdout("spaceman-agent $build_version")
+        }
+        .InternalUpdateCheck { options } => {
+            provide {
+                std.sys.SystemFs,
+                std.sys.SystemStdio,
+                std.sys.Random.Live,
+                Process.SameGroup,
+                spaceman.macos.MainNative,
+                spaceman.macos.WorkerNative,
+                spaceman.macos.Host.Live,
+            } {
+                run_internal_update_check(options)
+            }
+        }
+        .InternalUpdateStage => {
+            provide {
+                std.sys.SystemFs,
+                std.sys.SystemStdio,
+                std.sys.Random.Live,
+                Process.SameGroup,
+                release.SystemDarwin,
+                spaceman.macos.MainNative,
+                spaceman.macos.WorkerNative,
+                spaceman.macos.Host.Live,
+            } {
+                run_internal_update_stage()
+            }
+        }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln(message)
+            std.sys.Stdio.eprintln(agent_usage())
+            return 2u8
+        }
+        .Preview { options } => {
+            if !(std.os.target() is .MacOs) {
+                std.sys.Stdio.eprintln("spaceman-agent --render-preview requires macOS")
+                return 0u8
+            }
+            provide {
+                spaceman.macos.MainNative,
+                spaceman.macos.WorkerNative,
+                spaceman.macos.Host.Live,
+            } {
+                run_render_preview(options)
+            }
+        }
+        .Run { urls } => {
+            if !(std.os.target() is .MacOs) {
+                std.sys.Stdio.eprintln("spaceman-agent requires macOS")
+                return 0u8
+            }
+            provide {
+                spaceman.macos.MainNative,
+                spaceman.macos.WorkerNative,
+                spaceman.macos.Host.Live,
+                spaceman.macos.Platform.Live,
+                std.sys.Unix.Live,
+                std.sys.Net.Live,
+                std.sys.Poll.Live,
+                std.tasks.PoolTasks,
+            } {
+                run_agent(urls.view_of())
+            }
+        }
+    }
+}

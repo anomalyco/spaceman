@@ -1,0 +1,112 @@
+/// Pure Scratchpad Lab (`[labs] scratchpad`) ordering and summon-frame geometry.
+namespace spaceman
+
+priv const SCRATCHPAD_SHARE_NUM: i32 = 3
+priv const SCRATCHPAD_SHARE_DEN: i32 = 4
+
+pub const SCRATCHPAD_MIN_WIDTH: i32 = 320
+pub const SCRATCHPAD_MIN_HEIGHT: i32 = 240
+
+/// Scratchpad windows in toggle order.
+@derive(Eq, Show)
+pub struct Scratchpad {
+    priv entries: Vec<Scratchpad.Entry>
+}
+
+/// What a Scratchpad shortcut or `spaceman ctl scratchpad` asks for.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Scratchpad.Command {
+    Toggle
+    Mark
+}
+
+pub fn Scratchpad.Command.to_str(command: Scratchpad.Command) -> str {
+    match command {
+        .Toggle => "toggle"
+        .Mark => "mark"
+    }
+}
+
+pub fn Scratchpad.Command.parse(value: str) -> Option<Scratchpad.Command> {
+    if value == "toggle" { .Some(.Toggle) }
+    else if value == "mark" { .Some(.Mark) }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Scratchpad.Entry {
+    pub window: PhysicalWindowId
+    /// Last floated `(width, height)`, or `.None` until it has floated.
+    pub size: Option<(i32, i32)> = .None
+    /// Workspace it floats on while shown, or `.None` while hidden (parked off-screen).
+    pub shown_on: Option<WorkspaceId> = .None
+}
+
+impl std.Default for Scratchpad {
+    fn default() -> Scratchpad { Scratchpad { entries: [] } }
+}
+
+pub fn Scratchpad.new(move entries: Vec<Scratchpad.Entry>) -> Scratchpad {
+    Scratchpad { entries: move entries }
+}
+
+pub fn Scratchpad.is_empty(pad: Scratchpad) -> bool { pad.entries.is_empty() }
+
+pub fn Scratchpad.len(pad: Scratchpad) -> u64 { pad.entries.len() }
+
+pub fn Scratchpad.entry(pad: Scratchpad, window: PhysicalWindowId) -> Option<Scratchpad.Entry> {
+    for item in pad.entries {
+        if item.window == window {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+pub fn Scratchpad.contains(pad: Scratchpad, window: PhysicalWindowId) -> bool {
+    pad.entry(window).is_some()
+}
+
+pub fn Scratchpad.entries(pad: Scratchpad) -> [Scratchpad.Entry] {
+    pad.entries.view_of()
+}
+
+/// Windows shown on `workspace`, in toggle order.
+pub fn Scratchpad.shown_on(pad: Scratchpad, workspace: WorkspaceId) -> Vec<PhysicalWindowId> {
+    [item.window for item in pad.entries if item.shown_on == .Some(workspace)]
+}
+
+/// Hidden (parked) windows, in toggle order.
+pub fn Scratchpad.hidden(pad: Scratchpad) -> Vec<PhysicalWindowId> {
+    [item.window for item in pad.entries if item.shown_on.is_none()]
+}
+
+/// First window not already shown on `workspace`.
+pub fn Scratchpad.next_for(pad: Scratchpad, workspace: WorkspaceId) -> Option<PhysicalWindowId> {
+    for item in pad.entries {
+        if item.shown_on != .Some(workspace) {
+            return .Some(item.window)
+        }
+    }
+    .None
+}
+
+/// Where a summoned window lands on `area`: centered, at its remembered size or three quarters of
+/// the display, at least `320x240` when the display permits, and never larger than `area`.
+pub fn Scratchpad.summon_frame(area: Rect, size: Option<(i32, i32)>) -> Rect {
+    let (raw_width, raw_height) = match size {
+        .Some(pair) => pair
+        .None => (
+            (area.width.to_i64() * SCRATCHPAD_SHARE_NUM.to_i64() / SCRATCHPAD_SHARE_DEN.to_i64()).to_i32(),
+            (area.height.to_i64() * SCRATCHPAD_SHARE_NUM.to_i64() / SCRATCHPAD_SHARE_DEN.to_i64()).to_i32(),
+        )
+    }
+    let width = std.num.min(std.num.max(raw_width, SCRATCHPAD_MIN_WIDTH), area.width)
+    let height = std.num.min(std.num.max(raw_height, SCRATCHPAD_MIN_HEIGHT), area.height)
+    Rect {
+        x: area.x + (area.width - width) / 2
+        y: area.y + (area.height - height) / 2
+        width
+        height
+    }
+}

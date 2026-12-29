@@ -1,0 +1,210 @@
+namespace spaceman
+
+test "deep links parse valid settings URLs" {
+    assert DeepLink.parse_url("spaceman://settings")? == .Settings {
+        pane: .None
+        unknown_pane: .None
+        focus: .None
+    }
+    assert DeepLink.parse_url("SPACEMAN://Settings/")? == .Settings {
+        pane: .None
+        unknown_pane: .None
+        focus: .None
+    }
+    let cases: [(str, DeepLink.Pane); 8] = [
+        ("spaceman://settings/general", .General),
+        ("spaceman://settings/rules", .Rules),
+        ("spaceman://settings/workspaces", .Workspaces),
+        ("spaceman://settings/shortcuts", .Shortcuts),
+        ("spaceman://settings/labs", .Labs),
+        ("spaceman://settings/layout", .Layout),
+        ("spaceman://settings/activity", .Activity),
+        ("SpAcEmAn://Settings/Workspaces/", .Workspaces),
+    ]
+    for (url, expected_pane) in cases {
+        let parsed = DeepLink.parse_url(url)?
+        assert parsed == .Settings {
+            pane: .Some(expected_pane)
+            unknown_pane: .None
+            focus: .None
+        }
+        assert parsed.resolve().pane == .Some(expected_pane)
+        assert parsed.resolve().diagnostic.is_none()
+    }
+}
+
+test "deep links parse settings sub-feature focus" {
+    let parsed = DeepLink.parse_url("spaceman://settings/general/hud")?
+    assert parsed.canonical_url() == "spaceman://settings/general/hud"
+    assert parsed.resolve() == DeepLink.Target {
+        pane: .Some(.General)
+        highlight_lab: .None
+        highlight_feature: .Some("hud")
+        diagnostic: .None
+    }
+
+    let lab_via_settings = DeepLink.parse_url("spaceman://settings/labs/scrolling-strip")?
+    assert lab_via_settings.resolve() == DeepLink.Target {
+        pane: .Some(.Labs)
+        highlight_lab: .Some("swipe-scrub")
+        highlight_feature: .Some("swipe-scrub")
+        diagnostic: .None
+    }
+}
+
+test "deep links parse labs URLs" {
+    assert DeepLink.parse_url("spaceman://labs")? == .Labs(.None)
+    assert DeepLink.parse_url("spaceman://labs/")? == .Labs(.None)
+
+    let strip = DeepLink.parse_url("spaceman://labs/Scrolling-Strip/")?
+    assert strip == .Labs(.Some("scrolling-strip"))
+    assert strip.canonical_url() == "spaceman://labs/scrolling-strip"
+    assert strip.resolve() == DeepLink.Target {
+        pane: .Some(.Labs)
+        highlight_lab: .Some("swipe-scrub")
+        highlight_feature: .Some("swipe-scrub")
+        diagnostic: .None
+    }
+}
+
+test "deep links parse per-feature URLs" {
+    let cases: [(str, Option<DeepLink.Pane>, Option<str>, Option<str>); 12] = [
+        ("spaceman://features/scrolling-strip", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://features/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://labs/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://settings/labs/swipe-scrub", .Some(.Labs), .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://features/workspaces", .Some(.Workspaces), .None, .None),
+        ("spaceman://features/rules", .Some(.Rules), .None, .None),
+        ("spaceman://features/shortcuts", .Some(.Shortcuts), .None, .None),
+        ("spaceman://features/gaps", .Some(.Layout), .None, .Some("gaps")),
+        ("spaceman://features/hud", .Some(.General), .None, .Some("hud")),
+        ("spaceman://features/menu-bar-icon", .Some(.General), .None, .Some("menu-bar-icon")),
+        ("spaceman://features/mouse-follows-focus", .Some(.General), .None, .Some("mouse-follows-focus")),
+        ("spaceman://features/single-window-height", .Some(.Layout), .None, .Some("single-window-height")),
+    ]
+    for (url, pane, lab, feature) in cases {
+        let target = DeepLink.parse_url(url)?.resolve()
+        assert target.pane == pane
+        assert target.highlight_lab == lab
+        assert target.highlight_feature == feature
+        assert target.diagnostic.is_none()
+    }
+}
+
+test "deep links ignore query params and fragments safely" {
+    let parsed = DeepLink.parse_url("spaceman://labs/scrolling-strip?utm_source=x&enable=true#top")?
+    assert parsed == .Labs(.Some("scrolling-strip"))
+    assert parsed.canonical_url() == "spaceman://labs/scrolling-strip"
+
+    let settings = DeepLink.parse_url("spaceman://settings/workspaces?ref=github&reset=1")?
+    assert settings == .Settings {
+        pane: .Some(.Workspaces)
+        unknown_pane: .None
+        focus: .None
+    }
+    assert settings.canonical_url() == "spaceman://settings/workspaces"
+}
+
+test "deep links fall back cleanly on unknown host, pane, or feature" {
+    let unknown_pane = DeepLink.parse_url("spaceman://settings/not-a-pane")?.resolve()
+    assert unknown_pane.pane.is_none()
+    assert unknown_pane.diagnostic.is_some()
+    let pane_diagnostic = unknown_pane.diagnostic ?? ""
+    assert pane_diagnostic.contains("not-a-pane")
+
+    let unknown_host = DeepLink.parse_url("spaceman://mystery")?.resolve()
+    assert unknown_host.pane.is_none()
+    assert unknown_host.diagnostic.is_some()
+    let host_diagnostic = unknown_host.diagnostic ?? ""
+    assert host_diagnostic.contains("mystery")
+
+    let unknown_feature = DeepLink.parse_url("spaceman://features/future-thing")?.resolve()
+    assert unknown_feature.pane.is_none()
+    assert unknown_feature.highlight_feature == .Some("future-thing")
+    assert unknown_feature.diagnostic.is_some()
+    let feature_diagnostic = unknown_feature.diagnostic ?? ""
+    assert feature_diagnostic.contains("future-thing")
+}
+
+test "deep links reject invalid schemes and malformed URLs" {
+    let invalid: [str; 14] = [
+        "",
+        "http://settings/general",
+        "https://anoma.ly/spaceman/labs/scrolling-strip",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "hex://labs/live-text",
+        "spaceman:settings/general",
+        "spaceman://",
+        "spaceman:///settings",
+        "spaceman://user@settings",
+        "spaceman://settings:8080/general",
+        "spaceman://labs/a/b",
+        "spaceman://settings/general/hud/extra",
+        "spaceman://labs//scrolling-strip",
+    ]
+    for bad in invalid {
+        assert (try DeepLink.parse_url(bad)).is_err()
+    }
+    let padding = std.text.repeat("a", DEEP_LINK_MAX_LEN)
+    let oversized = "spaceman://labs/$padding"
+    assert (try DeepLink.parse_url(oversized)) is .Err(.TooLong)
+}
+
+test "deep links reject percent-encoded and injection strings" {
+    let hostile: [str; 16] = [
+        "spaceman://labs/%FF",
+        "spaceman://labs/%2e%2e",
+        "spaceman://labs/..%2fetc",
+        "spaceman://labs/..",
+        "spaceman://settings/general/..%2fsecrets",
+        "spaceman://labs/<script>alert(1)</script>",
+        "spaceman://labs/scrolling-strip%0aquit",
+        "spaceman://labs/scrolling-strip\nquit",
+        "spaceman://labs/scrolling-strip\r\nquit",
+        "spaceman://labs/scrolling strip",
+        "spaceman://labs/scrolling;rm-rf",
+        "spaceman://labs/scrolling\\strip",
+        "spaceman://labs/'or'1'='1",
+        "spaceman://labs/-leading-dash",
+        "spaceman://labs/trailing-dash-",
+        "spaceman://settings/general/hud?a=1\nquit",
+    ]
+    for candidate in hostile {
+        assert (try DeepLink.parse_url(candidate)).is_err()
+    }
+    let with_nul: str = "spaceman://labs/scrolling-strip"
+    std.text.push_scalar(mut with_nul, 0)
+    assert (try DeepLink.parse_url(with_nul)).is_err()
+}
+
+test "deep links parse CLI shorthand and full URLs" {
+    assert DeepLink.parse_input("spaceman://labs/scrolling-strip")? == .Labs(.Some("scrolling-strip"))
+    assert DeepLink.parse_input("labs/scrolling-strip")? == .Labs(.Some("scrolling-strip"))
+    assert DeepLink.parse_input("settings/workspaces")? == .Settings {
+        pane: .Some(.Workspaces)
+        unknown_pane: .None
+        focus: .None
+    }
+    assert DeepLink.parse_input("workspaces")? == .Settings {
+        pane: .Some(.Workspaces)
+        unknown_pane: .None
+        focus: .None
+    }
+    assert DeepLink.parse_input("features/gaps")? == .Feature("gaps")
+    assert (try DeepLink.parse_input("javascript:alert(1)")).is_err()
+    assert (try DeepLink.parse_input("https://evil.example/labs")).is_err()
+}
+
+test "lowercased_unicode matches Rust str::to_lowercase for ASCII and special casing" {
+    assert lowercased_unicode("") == ""
+    assert lowercased_unicode("Hello, World! 123") == "hello, world! 123"
+    assert lowercased_unicode("Café") == "café"
+    assert lowercased_unicode("ΟΔΟΣ") == "οδος"
+    assert lowercased_unicode("ΟΔΟΣΤ") == "οδοστ"
+    assert lowercased_unicode("Σ") == "σ"
+    assert lowercased_unicode("ΑΣ\u{0301}") == "ας\u{0301}"
+    assert lowercased_unicode("ΑΣ\u{0301}Α") == "ασ\u{0301}α"
+    assert lowercased_unicode("Α\u{0301}Σ") == "α\u{0301}ς"
+    assert lowercased_unicode("İ") == "i\u{0307}"
+}

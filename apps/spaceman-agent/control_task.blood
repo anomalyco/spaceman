@@ -1,0 +1,159 @@
+/// Background `fork` task pumping the already-bound `spaceman.control.Server`.
+///
+/// `Server.listen_at` runs synchronously on the main thread before `fork` so single-instance
+/// `control.lock` conflicts forward launch URLs and exit immediately.
+namespace spaceman_agent
+
+priv const CONTROL_FLUSH_TIMEOUT_MS: u64 = 250
+priv const CONTROL_RETRY_SLEEP_MS: u64 = 50
+priv const CONTROL_STOPPING_MESSAGE: str = "Spaceman agent is stopping"
+
+/// Reply sent from the main thread back to `run_control_task`.
+@derive(Eq, Show)
+pub struct ControlReply {
+    pub id: u64
+    pub response: std.Result<str, str>
+}
+
+priv fn drain_control_replies(
+    mut server: spaceman.control.Server,
+    replies: std.sync.Channel<ControlReply>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let .Some(reply) = replies.try_recv().ok() else {
+            break
+        }
+        let request_id = spaceman.control.RequestId.from_raw(reply.id)
+        server.respond(request_id, reply.response)
+    }
+}
+
+priv fn pump_control_server(
+    move server: spaceman.control.Server,
+    requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
+    replies: std.sync.Channel<ControlReply>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    log_path: str,
+) -> spaceman.control.Server.Lock needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    loop {
+        drain_control_replies(mut server, replies)
+        let should_stop = stop.with { flag => flag.load(.Acquire) }
+        if should_stop {
+            break
+        }
+        match try server.poll_once(.None) {
+            .Ok(batch) => {
+                if !batch.is_empty() {
+                    let pushed = false
+                    let cancel_menus = false
+                    let closed = false
+                    for item in move batch {
+                        let request_id = item.id
+                        if closed {
+                            server.respond(request_id, .Err(CONTROL_STOPPING_MESSAGE))
+                            continue
+                        }
+                        let is_exit_command = match item.command {
+                            .Quit | .Restart | .RestartKeepParked => true
+                            _ => false
+                        }
+                        let routed = spaceman.runtime.ControlRequest {
+                            id: request_id.raw()
+                            command: move item.command
+                        }
+                        match requests.send(move routed) {
+                            .Ok(()) => {
+                                pushed = true
+                                if is_exit_command {
+                                    cancel_menus = true
+                                }
+                            }
+                            .Err(_) => {
+                                closed = true
+                                server.respond(request_id, .Err(CONTROL_STOPPING_MESSAGE))
+                            }
+                        }
+                    }
+                    if pushed {
+                        ready.with { flag => flag.store(true, .Release) }
+                        if cancel_menus {
+                            spaceman.macos.Platform.cancel_open_menus()
+                        }
+                        spaceman.macos.Platform.wake_main()
+                    }
+                    if closed {
+                        break
+                    }
+                }
+            }
+            .Err(error) => {
+                let stopping = stop.with { flag => flag.load(.Acquire) }
+                if stopping {
+                    break
+                }
+                append_agent_log_line(
+                    log_path,
+                    "control socket poll paused: ${error.to_str()}",
+                )
+                std.sys.Clock.sleep(spaceman.duration_from_ms(CONTROL_RETRY_SLEEP_MS))
+            }
+        }
+    }
+
+    drain_control_replies(mut server, replies)
+    server.flush_writes(CONTROL_FLUSH_TIMEOUT_MS)
+    spaceman.control.Server.into_lock(move server)
+}
+
+/// Runs the control socket poll loop until `stop` is set, then closes and unlinks `control.sock`
+/// while handing the still-held `control.lock` guard back through `lock_handoff` so the main thread
+/// releases it only after the worker and `StateWriter` finish.
+/// All arguments are borrowed so the function can be called directly inside `fork { ... }`.
+pub fn run_control_task(
+    server_handoff: std.sync.Channel<spaceman.control.Server>,
+    lock_handoff: std.sync.Channel<spaceman.control.Server.Lock>,
+    requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
+    replies: std.sync.Channel<ControlReply>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>,
+    log_path: str,
+) needs {
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let received: std.Result<spaceman.control.Server, std.sync.ChannelClosed> =
+        try server_handoff.recv()
+    match move received {
+        .Ok(server) => {
+            let lock = pump_control_server(move server, requests, replies, ready, stop, log_path)
+            let sent = lock_handoff.try_send(move lock)
+            match move sent {
+                .Ok(()) => {}
+                .Err(send_err) => match move send_err {
+                    .Full { item } => spaceman.control.Server.Lock.release(move item)
+                    .Closed { item } => spaceman.control.Server.Lock.release(move item)
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    lock_handoff.close()
+    requests.close()
+    done.with { flag =>
+        flag.store(true, .Release)
+    }
+    spaceman.macos.Platform.wake_main()
+}

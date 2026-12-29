@@ -1,0 +1,42 @@
+namespace release
+
+/// Read one bounded, non-symlink regular file. Keep those exact bytes through
+/// verification and unpacking rather than reopening the download by name.
+priv fn read_bounded(path: str, cap: u64, expected: Option<u64>) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Fault } {
+    if path.len() == 0 || path.contains("\0") { fail .Path }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Io
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Io
+    if !(stat.kind is .File) { fail .Path }
+    let size = stat.len
+    if size > cap { fail .Size }
+    if expected is .Some(n) && n != size { fail .Size }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    while bytes.len() < size {
+        let remaining = size - bytes.len()
+        let got = std.sys.Fs.read_some_max(fd, mut bytes, remaining) ?? fail .Io
+        if got == 0 { fail .Size }
+    }
+    let after = std.sys.Fs.stat_fd(fd) ?? fail .Io
+    if after.len != size { fail .Size }
+    bytes
+}
+
+/// Verify that `path` is a non-symlink regular file matching `target.size` (bounded by `cap`)
+/// and `target.sha256`, returning the verified bytes for subsequent auditing and unpacking.
+pub fn verify_archive_with(path: str, target: Target, cap: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Fault } {
+    if target.size > cap || cap > MAX_ARTIFACT_SIZE { fail .Size }
+    if !is_sha256(target.sha256) { fail .Digest }
+    let bytes = read_bounded(path, cap, .Some(target.size))?
+    let actual = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if !std.crypto.ct_eq(actual, target.sha256) { fail .Digest }
+    bytes
+}
+
+/// Verify `path` against `target` using the default `MAX_ARCHIVE_BYTES` limit.
+pub fn verify_archive(path: str, target: Target) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Fault } {
+    verify_archive_with(path, target, MAX_ARCHIVE_BYTES)?
+}

@@ -1,0 +1,907 @@
+/// Fixture builders and the 196 differential CLI cases ported 1:1 from `scripts/parity-cli.py`.
+namespace spaceman_dev
+
+priv const CLI_MILLIS_PER_MINUTE: i64 = 60_000
+priv const CLI_MILLIS_PER_HOUR: i64 = 3_600_000
+
+priv fn CliCase.join_lines(lines: [str]) -> str {
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Populated `config.toml` fixture shared across differential and EPIPE cases.
+priv fn cli_populated_config() -> str {
+    let lines: [str; 61] = [
+        "# Top-level config comment.",
+        "version = 1",
+        "",
+        "[settings]",
+        "hud = false",
+        "hud_style = \"layouts\"",
+        "hud_position = \"top\"",
+        "layout = \"columns\"",
+        "update_channel = \"dev\"",
+        "mouse_follows_focus = \"display\"",
+        "trackpad_swipe = false",
+        "trackpad_swipe_fingers = 4",
+        "trackpad_swipe_threshold = 20",
+        "trackpad_swipe_suppress_scroll = false",
+        "menu_bar_icon = \"compact\"",
+        "pause_on_builtin_display = true",
+        "per_display_workspaces = true",
+        "float_new_windows = true",
+        "single_window_max_width = 1440",
+        "single_window_max_height = 900",
+        "workspace_order = [1, \"D\", 2]",
+        "",
+        "[settings.gaps]",
+        "inner = 8",
+        "outer = 12",
+        "top = 4",
+        "left = 16",
+        "",
+        "[labs]",
+        "scratchpad = true",
+        "focus_border = true",
+        "",
+        "[shortcuts]",
+        "defaults = false",
+        "modifier = \"ctrl+alt\"",
+        "",
+        "[shortcuts.bindings]",
+        "\"alt+left\" = \"move-direction left\"",
+        "",
+        "# First rule comment.",
+        "[[rules]]",
+        "bundle_id = \"com.apple.Safari\"",
+        "title_contains = \"Work \u{2014}\"",
+        "action = \"route\"",
+        "workspace = 3",
+        "windows = \"all\"",
+        "",
+        "# Second rule comment.",
+        "[[rules]]",
+        "bundle_id = \"com.example.App\"",
+        "title = \"Preferences\"",
+        "action = \"float\"",
+        "",
+        "[[workspaces]]",
+        "workspace = 2",
+        "monitor = \"secondary\"",
+        "launch = \"com.tinyspeck.slackmacgap\"",
+        "",
+        "[[workspaces]]",
+        "workspace = 9",
+        "monitor = \"main\"",
+    ]
+    let tail: [str; 5] = [
+        "",
+        "[[workspaces]]",
+        "workspace = \"D\"",
+        "monitor = \"Studio Display\"",
+        "launch = [\"ai.opencode.desktop\", \"com.mitchellh.ghostty\"]",
+    ]
+    let out = CliCase.join_lines(lines)
+    out.push(CliCase.join_lines(tail))
+    out
+}
+
+priv fn CliCase.dup_rules_config() -> str {
+    let lines: [str; 16] = [
+        "version = 1",
+        "",
+        "# Keep this first rule comment.",
+        "[[rules]]",
+        "bundle_id = \"com.example.Dup\"",
+        "action = \"float\"",
+        "",
+        "# Keep this middle rule comment.",
+        "[[rules]]",
+        "bundle_id = \"com.example.Keep\"",
+        "action = \"tile\"",
+        "",
+        "# Keep this second dup comment.",
+        "[[rules]]",
+        "bundle_id = \"com.example.Dup\"",
+        "action = \"float\"",
+    ]
+    CliCase.join_lines(lines)
+}
+
+priv fn CliCase.detached_comments_config() -> str {
+    let lines: [str; 20] = [
+        "# File header comment.",
+        "",
+        "version = 1",
+        "",
+        "# Detached section note.",
+        "",
+        "[settings]",
+        "# Attached to layout.",
+        "layout = \"columns\"",
+        "",
+        "[shortcuts]",
+        "modifier = \"ctrl+alt\"",
+        "",
+        "[shortcuts.bindings]",
+        "\"ctrl+alt+r\" = \"retile\"",
+        "",
+        "# Disabled rule block:",
+        "# [[rules]]",
+        "# bundle_id = \"com.apple.Safari\"",
+        "# action = \"float\"",
+    ]
+    CliCase.join_lines(lines)
+}
+
+priv fn CliCase.crlf_config() -> Vec<u8> {
+    std.bytes.of_str(
+        "# CRLF header.\r\nversion = 1\r\n\r\n[settings]\r\n# Keep layout note.\r\nlayout = \"dwindle\"\r\n",
+    )
+}
+
+priv fn CliCase.inline_workspaces_config() -> str {
+    "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\" }, { workspace = \"D\", monitor = \"main\" }]\n"
+}
+
+priv fn CliCase.commented_launch_config() -> str {
+    let lines: [str; 14] = [
+        "version = 1",
+        "",
+        "[[workspaces]]",
+        "workspace = 2",
+        "launch = [",
+        "    # Detached launch note.",
+        "",
+        "    # First app.",
+        "    \"com.example.One\",",
+        "    # Second app.",
+        "    \"com.example.Two\",",
+        "    # Third app.",
+        "    \"com.example.Three\",",
+        "]",
+    ]
+    CliCase.join_lines(lines)
+}
+
+/// Writes `support/journal.jsonl.1` and `support/journal.jsonl` matching `parity-cli.py`'s
+/// `_write_journal_fixture(now_ms)`.
+priv fn cli_write_journal_fixture(
+    env_root: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t_rot_1 = now_ms - 36 * CLI_MILLIS_PER_HOUR
+    let t_rot_2 = now_ms - 35 * CLI_MILLIS_PER_HOUR
+    let t_rot_3 = now_ms - 3 * CLI_MILLIS_PER_HOUR - 300_000
+    let rotated_lines: Vec<str> = [
+        "{\"t\": $t_rot_1, \"kind\": \"start\", \"version\": \"0.3.11\", \"pid\": 100, \"restored_state\": false, \"slots\": 0, \"parked\": 0, \"remembered_apps\": 0}",
+        "{\"t\": $t_rot_2, \"kind\": \"stop\"}",
+        "{\"t\": $t_rot_3, \"kind\": \"start\", \"version\": \"0.3.11\", \"pid\": 200, \"restored_state\": true, \"slots\": 4, \"parked\": 1, \"remembered_apps\": 2}",
+        "{not valid json",
+    ]
+
+    let t_live_1 = now_ms - 2 * CLI_MILLIS_PER_HOUR - 180_000
+    let t_live_2 = now_ms - 2 * CLI_MILLIS_PER_HOUR - 120_000
+    let t_live_3 = now_ms - 90 * CLI_MILLIS_PER_MINUTE
+    let t_live_4 = now_ms - 45 * CLI_MILLIS_PER_MINUTE
+    let t_live_5 = now_ms - 44 * CLI_MILLIS_PER_MINUTE
+    let t_live_6 = now_ms - 20 * CLI_MILLIS_PER_MINUTE
+    let t_live_7 = now_ms - 15 * CLI_MILLIS_PER_MINUTE
+    let t_live_8 = now_ms - 30_000
+    let live_lines: Vec<str> = [
+        "{\"t\": $t_live_1, \"kind\": \"recall\", \"bundle_id\": \"com.apple.Safari\", \"window\": 42, \"workspace\": 2, \"floating\": false}",
+        "{\"t\": $t_live_2, \"kind\": \"recall_expired\", \"bundle_id\": \"com.tinyspeck.slackmacgap\", \"unclaimed\": 1}",
+        "{\"t\": $t_live_3, \"kind\": \"restore\", \"reason\": \"pause\", \"requested\": 3, \"failed\": 1}",
+        "{\"t\": $t_live_4, \"kind\": \"anomaly\", \"state\": \"begin\", \"anomaly\": {\"kind\": \"misplaced\", \"window\": 77, \"bundle_id\": \"com.apple.Safari\", \"workspace\": 1, \"frame\": {\"x\": 0, \"y\": 0, \"width\": 500, \"height\": 500}, \"expected\": {\"x\": 0, \"y\": 0, \"width\": 720, \"height\": 900}}}",
+        "{\"t\": $t_live_5, \"kind\": \"anomaly\", \"state\": \"end\", \"anomaly\": {\"kind\": \"misplaced\", \"window\": 77, \"bundle_id\": \"com.apple.Safari\", \"workspace\": 1}, \"duration_ms\": 60000}",
+        "{\"t\": $t_live_6, \"kind\": \"wrong_placement\", \"bundle_id\": \"com.mitchellh.ghostty\", \"window\": 88, \"source\": \"recall\", \"placed\": 1, \"moved_to\": 3, \"after_ms\": 12000}",
+        "{\"t\": $t_live_7, \"kind\": \"event_tap_disabled\", \"reason\": \"timeout\"}",
+        "{\"t\": $t_live_8, \"kind\": \"marked_wrong\"}",
+        "trailing garbage line",
+    ]
+
+    let support = std.path.join(env_root, "support")
+    let rotated_text = CliCase.join_lines(rotated_lines.view_of())
+    let live_text = CliCase.join_lines(live_lines.view_of())
+    std.sys.write_text(std.path.join(support, "journal.jsonl.1"), rotated_text)?
+    std.sys.write_text(std.path.join(support, "journal.jsonl"), live_text)?
+}
+
+priv fn CliCase.text_config(text: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(text))
+}
+
+priv fn CliCase.extra_text(path: str, text: str) -> CliExtraFile {
+    CliExtraFile {
+        path: path.clone(),
+        content: std.bytes.of_str(text),
+    }
+}
+
+priv fn CliCase.example_anchor_comments() -> Vec<str> {
+    [
+        "# Spaceman configuration schema version. Only version 1 is accepted.",
+        "# Optional UI preferences. The non-activating Workspace HUD capsule is on by default.",
+        "# mouse_follows_focus = \"off\"",
+    ]
+}
+
+priv fn CliCase.push_root_cases(mut cases: Vec<CliCase>) {
+    cases.push(CliCase { name: "root_no_args", args: [] })
+    cases.push(CliCase { name: "root_version_short", args: ["-V"] })
+    cases.push(CliCase { name: "root_version_long", args: ["--version"] })
+    cases.push(CliCase { name: "root_help_short", args: ["-h"] })
+    cases.push(CliCase { name: "root_help_long", args: ["--help"] })
+    cases.push(CliCase {
+        name: "root_help_custom_argv0",
+        args: ["--help"],
+        argv0: "/opt/custom/bin/my-spaceman",
+    })
+    cases.push(CliCase { name: "root_help_cmd", args: ["help"] })
+    cases.push(CliCase { name: "root_help_config", args: ["help", "config"] })
+    cases.push(CliCase { name: "root_help_rules", args: ["help", "rules"] })
+    cases.push(CliCase { name: "root_help_workspaces", args: ["help", "workspaces"] })
+    cases.push(CliCase { name: "root_help_config_check", args: ["help", "config-check"] })
+    cases.push(CliCase { name: "root_help_doctor", args: ["help", "doctor"] })
+    cases.push(CliCase { name: "root_help_replay", args: ["help", "replay"] })
+    cases.push(CliCase { name: "root_help_bogus", args: ["help", "bogus"] })
+    cases.push(CliCase { name: "root_unknown_cmd", args: ["unknown"] })
+    cases.push(CliCase { name: "config_help_long", args: ["config", "--help"] })
+    cases.push(CliCase { name: "config_no_sub", args: ["config"] })
+    cases.push(CliCase { name: "config_unknown_sub", args: ["config", "bogus"] })
+    cases.push(CliCase { name: "rules_help_short", args: ["rules", "-h"] })
+    cases.push(CliCase { name: "rules_no_sub", args: ["rules"] })
+    cases.push(CliCase { name: "workspaces_help_long", args: ["workspaces", "--help"] })
+    cases.push(CliCase { name: "workspaces_no_sub", args: ["workspaces"] })
+    cases.push(CliCase { name: "doctor_help_long", args: ["doctor", "--help"] })
+    cases.push(CliCase { name: "replay_help_long", args: ["replay", "--help"] })
+    cases.push(CliCase { name: "config_check_help_long", args: ["config-check", "--help"] })
+    cases.push(CliCase { name: "replay_wrong_arity_zero", args: ["replay"] })
+    cases.push(CliCase { name: "replay_wrong_arity_two", args: ["replay", "a.json", "b.json"] })
+    cases.push(CliCase { name: "config_check_wrong_arity_zero", args: ["config-check"] })
+    cases.push(CliCase { name: "config_check_wrong_arity_two", args: ["config-check", "a.toml", "b.toml"] })
+    cases.push(CliCase { name: "doctor_wrong_arity_two", args: ["doctor", "1", "2"] })
+}
+
+priv fn CliCase.push_config_cases(mut cases: Vec<CliCase>, populated: str) {
+    // config path & show
+    cases.push(CliCase { name: "config_path_missing", args: ["config", "path"] })
+    cases.push(CliCase { name: "config_path_missing_json", args: ["config", "path", "--json"], is_json: true })
+    cases.push(CliCase {
+        name: "config_path_exists_json",
+        args: ["config", "path", "--json"],
+        initial_config: CliCase.text_config("version = 1\n"),
+        is_json: true,
+    })
+    cases.push(CliCase { name: "config_show_missing", args: ["config", "show"] })
+    cases.push(CliCase { name: "config_show_missing_json", args: ["config", "show", "--json"], is_json: true })
+    cases.push(CliCase {
+        name: "config_show_populated",
+        args: ["config", "show"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "config_show_populated_json",
+        args: ["config", "show", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase { name: "config_show_unknown_effective_flag", args: ["config", "show", "--effective"] })
+    cases.push(CliCase { name: "config_show_unknown_effective_json", args: ["config", "show", "--effective", "--json"] })
+
+    // config get (all settings, settings.gaps.*, labs.*, errors)
+    let get_keys: [str; 30] = [
+        "hud",
+        "hud_style",
+        "hud_position",
+        "layout",
+        "update_channel",
+        "mouse_follows_focus",
+        "trackpad_swipe",
+        "trackpad_swipe_fingers",
+        "trackpad_swipe_threshold",
+        "trackpad_swipe_suppress_scroll",
+        "menu_bar_icon",
+        "pause_on_builtin_display",
+        "per_display_workspaces",
+        "float_new_windows",
+        "settings.gaps.inner",
+        "settings.gaps.outer",
+        "settings.gaps.top",
+        "settings.gaps.bottom",
+        "settings.gaps.left",
+        "settings.gaps.right",
+        "single_window_max_width",
+        "single_window_max_height",
+        "labs.scratchpad",
+        "labs.activity",
+        "labs.focus_follows_mouse",
+        "labs.window_overlay",
+        "labs.command_tab",
+        "labs.swipe_scrub",
+        "labs.focus_border",
+        "labs.dim_inactive_displays",
+    ]
+    for key in get_keys {
+        let slug = std.text.replace(key, ".", "_")
+        cases.push(CliCase {
+            name: "config_get_$slug",
+            args: ["config", "get", key.clone()],
+            initial_config: CliCase.text_config(populated),
+        })
+    }
+    cases.push(CliCase {
+        name: "config_get_json_bool",
+        args: ["config", "get", "hud", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "config_get_json_int",
+        args: ["config", "get", "gaps.outer", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "config_get_json_lab",
+        args: ["config", "get", "labs.scratchpad", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase { name: "config_get_default_missing", args: ["config", "get", "gaps.outer"] })
+    cases.push(CliCase { name: "config_get_unknown_key", args: ["config", "get", "nope"] })
+    cases.push(CliCase { name: "config_get_retired_lab", args: ["config", "get", "labs.four_finger_swipe"] })
+    cases.push(CliCase { name: "config_get_workspace_order_rejected", args: ["config", "get", "workspace_order"] })
+
+    // config set (every setting type, --json, invalid, out-of-range)
+    let set_cases: [(str, str); 21] = [
+        ("hud", "false"),
+        ("hud_style", "layouts"),
+        ("hud_position", "top"),
+        ("layout", "columns"),
+        ("update_channel", "dev"),
+        ("mouse_follows_focus", "window"),
+        ("menu_bar_icon", "off"),
+        ("pause_on_builtin_display", "true"),
+        ("per_display_workspaces", "true"),
+        ("float_new_windows", "true"),
+        ("trackpad_swipe", "false"),
+        ("trackpad_swipe_fingers", "4"),
+        ("trackpad_swipe_threshold", "6"),
+        ("trackpad_swipe_suppress_scroll", "false"),
+        ("gaps.inner", "10"),
+        ("settings.gaps.outer", "16"),
+        ("gaps.top", "4"),
+        ("single_window_max_width", "1440"),
+        ("single_window_max_height", "900"),
+        ("labs.scratchpad", "true"),
+        ("labs.dim_inactive_displays", "true"),
+    ]
+    for pair in set_cases {
+        let (key, value) = pair
+        let slug = std.text.replace(key, ".", "_")
+        cases.push(CliCase {
+            name: "config_set_$slug",
+            args: ["config", "set", key.clone(), value.clone()],
+            expect_write: true,
+        })
+    }
+    cases.push(CliCase {
+        name: "config_set_json",
+        args: ["config", "set", "layout", "columns", "--json"],
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "config_set_fingers_clears_legacy_lab",
+        args: ["config", "set", "trackpad_swipe_fingers", "4"],
+        initial_config: CliCase.text_config("version = 1\n[labs]\nfour_finger_swipe = true\n"),
+        expect_write: true,
+    })
+    cases.push(CliCase { name: "config_set_invalid_bool", args: ["config", "set", "hud", "maybe"] })
+    cases.push(CliCase { name: "config_set_invalid_enum", args: ["config", "set", "layout", "grid"] })
+    cases.push(CliCase { name: "config_set_invalid_fingers", args: ["config", "set", "trackpad_swipe_fingers", "5"] })
+    cases.push(CliCase { name: "config_set_threshold_low", args: ["config", "set", "trackpad_swipe_threshold", "2"] })
+    cases.push(CliCase { name: "config_set_threshold_high", args: ["config", "set", "trackpad_swipe_threshold", "41"] })
+    cases.push(CliCase { name: "config_set_gap_out_of_range", args: ["config", "set", "gaps.inner", "49"] })
+    cases.push(CliCase { name: "config_set_outer_out_of_range", args: ["config", "set", "gaps.outer", "129"] })
+    cases.push(CliCase { name: "config_set_max_width_too_small", args: ["config", "set", "single_window_max_width", "100"] })
+    cases.push(CliCase { name: "config_set_max_height_too_large", args: ["config", "set", "single_window_max_height", "20000"] })
+    cases.push(CliCase { name: "config_set_workspace_order_rejected", args: ["config", "set", "workspace_order", "[1,2]"] })
+
+    // config reset
+    cases.push(CliCase {
+        name: "config_reset_single_key",
+        args: ["config", "reset", "layout"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "config_reset_empties_table",
+        args: ["config", "reset", "layout"],
+        initial_config: CliCase.text_config("version = 1\n[settings]\nlayout = \"columns\"\n"),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "config_reset_lab",
+        args: ["config", "reset", "labs.scratchpad"],
+        initial_config: CliCase.text_config("version = 1\n[labs]\nscratchpad = true\n"),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "config_reset_json",
+        args: ["config", "reset", "gaps.outer", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase { name: "config_reset_noop_missing", args: ["config", "reset", "layout"] })
+    cases.push(CliCase {
+        name: "config_reset_noop_unset",
+        args: ["config", "reset", "layout"],
+        initial_config: CliCase.text_config("version = 1\n"),
+    })
+    cases.push(CliCase { name: "config_reset_unknown_all_flag", args: ["config", "reset", "--all"] })
+
+    // config check
+    cases.push(CliCase { name: "config_check_sub_missing", args: ["config", "check"] })
+    cases.push(CliCase { name: "config_check_sub_missing_json", args: ["config", "check", "--json"], is_json: true })
+    cases.push(CliCase {
+        name: "config_check_sub_valid",
+        args: ["config", "check"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "config_check_sub_valid_json",
+        args: ["config", "check", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "config_check_sub_invalid",
+        args: ["config", "check"],
+        initial_config: CliCase.text_config("version = [\n"),
+        stderr_mode: .NonEmpty,
+        invalid_config: true,
+    })
+    cases.push(CliCase {
+        name: "config_check_sub_explicit_path",
+        args: ["config", "check", "{ROOT}/extra.toml", "--json"],
+        extra_files: [CliCase.extra_text("extra.toml", "version = 1\n")],
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "config_check_sub_explicit_missing",
+        args: ["config", "check", "{ROOT}/nope.toml"],
+    })
+}
+
+priv fn CliCase.push_rules_cases(mut cases: Vec<CliCase>, populated: str) {
+    let dup_rules = CliCase.dup_rules_config()
+
+    cases.push(CliCase { name: "rules_list_empty", args: ["rules", "list"] })
+    cases.push(CliCase { name: "rules_list_empty_json", args: ["rules", "list", "--json"], is_json: true })
+    cases.push(CliCase {
+        name: "rules_list_populated",
+        args: ["rules", "list"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "rules_list_populated_json",
+        args: ["rules", "list", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+
+    cases.push(CliCase {
+        name: "rules_add_float",
+        args: ["rules", "add", "--app", "com.example.Float", "--float"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_pin",
+        args: ["rules", "add", "--bundle-id", "com.example.Pin", "--pin"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_tile",
+        args: ["rules", "add", "--app", "com.example.Tile", "--tile"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_ignore",
+        args: ["rules", "add", "--app", "com.example.Ignore", "--ignore"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_route_first",
+        args: ["rules", "add", "--app", "com.example.Mail", "--workspace", "4", "--windows", "first"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_route_all_named",
+        args: ["rules", "add", "--app", "com.example.Code", "--workspace", "D", "--windows", "all"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_title",
+        args: ["rules", "add", "--app", "com.example.App", "--title", "Settings", "--float"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_title_quote",
+        args: ["rules", "add", "--app", "com.example.App", "--title", "Say \"Hello\"", "--float"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_title_backslash",
+        args: ["rules", "add", "--app", "com.example.App", "--title", "C:\\Work\\Notes", "--float"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_title_contains_emdash",
+        args: ["rules", "add", "--app", "com.apple.Safari", "--title-contains", "Work \u{2014}", "--workspace", "3"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_pos_first",
+        args: ["rules", "add", "--app", "com.example.New", "--float", "--position", "1"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_pos_middle",
+        args: ["rules", "add", "--app", "com.example.New", "--tile", "--position", "2"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_pos_end_json",
+        args: ["rules", "add", "--app", "com.example.New", "--pin", "--position", "3", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_add_pos_out_of_range",
+        args: ["rules", "add", "--app", "com.example.New", "--float", "--position", "9"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "rules_add_two_actions",
+        args: ["rules", "add", "--app", "com.example.Bad", "--float", "--tile"],
+    })
+    cases.push(CliCase {
+        name: "rules_add_windows_without_route",
+        args: ["rules", "add", "--app", "com.example.Bad", "--float", "--windows", "all"],
+    })
+    cases.push(CliCase {
+        name: "rules_add_title_and_contains",
+        args: ["rules", "add", "--app", "com.example.Bad", "--title", "A", "--title-contains", "B", "--float"],
+    })
+    cases.push(CliCase {
+        name: "rules_add_missing_action",
+        args: ["rules", "add", "--app", "com.example.Bad"],
+    })
+
+    cases.push(CliCase {
+        name: "rules_remove_by_index",
+        args: ["rules", "remove", "1"],
+        initial_config: CliCase.text_config(populated),
+        expected_comments: ["# Second rule comment."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_remove_by_bundle_id_flag",
+        args: ["rules", "remove", "--bundle-id", "com.example.App", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+        expected_comments: ["# First rule comment."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_remove_duplicate_keeps_other_comment",
+        args: ["rules", "remove", "1"],
+        initial_config: CliCase.text_config(dup_rules),
+        expected_comments: ["# Keep this middle rule comment.", "# Keep this second dup comment."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_remove_all_matching_bundle",
+        args: ["rules", "remove", "--app", "com.example.Dup"],
+        initial_config: CliCase.text_config(dup_rules),
+        expected_comments: ["# Keep this middle rule comment."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "rules_remove_out_of_range",
+        args: ["rules", "remove", "99"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "rules_remove_missing_bundle",
+        args: ["rules", "remove", "com.example.Missing"],
+        initial_config: CliCase.text_config(populated),
+    })
+}
+
+priv fn CliCase.push_workspaces_cases(mut cases: Vec<CliCase>, populated: str) {
+    let inline_workspaces = CliCase.inline_workspaces_config()
+    let commented_launch = CliCase.commented_launch_config()
+
+    cases.push(CliCase { name: "workspaces_list_default", args: ["workspaces", "list"] })
+    cases.push(CliCase {
+        name: "workspaces_list_populated",
+        args: ["workspaces", "list"],
+        initial_config: CliCase.text_config(populated),
+    })
+    cases.push(CliCase {
+        name: "workspaces_list_populated_json",
+        args: ["workspaces", "list", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_numbered_secondary",
+        args: ["workspaces", "assign", "2", "secondary"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_numbered_main",
+        args: ["workspaces", "assign", "9", "main"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_named_custom",
+        args: ["workspaces", "assign", "Q", "Studio Display"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_monitor_quote",
+        args: ["workspaces", "assign", "2", "Dell 27\" 4K"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_monitor_backslash",
+        args: ["workspaces", "assign", "2", "Desk\\Left"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_monitor_quote_existing",
+        args: ["workspaces", "assign", "2", "Dell 27\" 4K"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_uuid_json",
+        args: ["workspaces", "assign", "3", "37D8832A-2D66-02CA-B9F7-8F30A301B230", "--json"],
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_assign_invalid_ws",
+        args: ["workspaces", "assign", "11", "main"],
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_single",
+        args: ["workspaces", "launch", "2", "com.tinyspeck.slackmacgap"],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_multi_json",
+        args: ["workspaces", "launch", "D", "ai.opencode.desktop", "com.mitchellh.ghostty", "--json"],
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_duplicate_rejected",
+        args: ["workspaces", "launch", "2", "com.apple.Safari", "com.apple.Safari"],
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_invalid_bundle",
+        args: ["workspaces", "launch", "2", "not a bundle"],
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_clear",
+        args: ["workspaces", "launch", "2", "--clear"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_clear_noop_json",
+        args: ["workspaces", "launch", "5", "--clear", "--json"],
+        is_json: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_clear_monitor_keeps_launch",
+        args: ["workspaces", "clear", "2"],
+        initial_config: CliCase.text_config(populated),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_clear_numbered_json",
+        args: ["workspaces", "clear", "9", "--json"],
+        initial_config: CliCase.text_config(populated),
+        is_json: true,
+        expect_write: true,
+    })
+    cases.push(CliCase { name: "workspaces_clear_noop", args: ["workspaces", "clear", "1"] })
+    cases.push(CliCase {
+        name: "workspaces_inline_array_assign",
+        args: ["workspaces", "assign", "2", "main"],
+        initial_config: CliCase.text_config(inline_workspaces),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_inline_array_clear",
+        args: ["workspaces", "clear", "2"],
+        initial_config: CliCase.text_config(inline_workspaces),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_multiline_grow",
+        args: ["workspaces", "launch", "2", "com.example.One", "com.example.Two", "com.example.Three", "com.example.Four"],
+        initial_config: CliCase.text_config(commented_launch),
+        expected_comments: ["# Detached launch note.", "# First app.", "# Second app.", "# Third app."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "workspaces_launch_multiline_shrink",
+        args: ["workspaces", "launch", "2", "com.example.Two", "com.example.Three"],
+        initial_config: CliCase.text_config(commented_launch),
+        expected_comments: ["# Detached launch note.", "# Second app.", "# Third app."],
+        expect_write: true,
+    })
+}
+
+priv fn CliCase.push_preservation_and_top_cases(
+    mut cases: Vec<CliCase>,
+    example_config: str,
+    now_ms: i64,
+) {
+    // Comment & formatting preservation + CRLF + shortcuts + symlink
+    cases.push(CliCase {
+        name: "preserve_example_set",
+        args: ["config", "set", "layout", "columns"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_example_reset",
+        args: ["config", "reset", "hud_position"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_example_rules_add",
+        args: ["rules", "add", "--app", "com.example.Extra", "--float"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_example_rules_remove",
+        args: ["rules", "remove", "1"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_example_ws_assign",
+        args: ["workspaces", "assign", "4", "secondary"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_example_ws_clear",
+        args: ["workspaces", "clear", "9"],
+        initial_config: CliCase.text_config(example_config),
+        expected_comments: CliCase.example_anchor_comments(),
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_crlf_set",
+        args: ["config", "set", "hud", "false"],
+        initial_config: .Some(CliCase.crlf_config()),
+        expected_comments: ["# CRLF header.", "# Keep layout note."],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_detached_and_shortcuts",
+        args: ["config", "set", "hud_position", "top"],
+        initial_config: CliCase.text_config(CliCase.detached_comments_config()),
+        expected_comments: [
+            "# File header comment.",
+            "# Detached section note.",
+            "# Attached to layout.",
+            "# Disabled rule block:",
+        ],
+        expect_write: true,
+    })
+    cases.push(CliCase {
+        name: "preserve_symlink_config_set",
+        args: ["config", "set", "layout", "columns"],
+        initial_config: CliCase.text_config("# Symlinked dotfiles config.\nversion = 1\n"),
+        symlink_config: true,
+        expected_comments: ["# Symlinked dotfiles config."],
+        expect_write: true,
+    })
+
+    // Top-level config-check and replay
+    cases.push(CliCase {
+        name: "config_check_example",
+        args: ["config-check", "{ROOT}/example.toml"],
+        extra_files: [CliCase.extra_text("example.toml", example_config)],
+    })
+    cases.push(CliCase {
+        name: "config_check_invalid_toml",
+        args: ["config-check", "{ROOT}/bad.toml"],
+        extra_files: [CliCase.extra_text("bad.toml", "version = [\n")],
+        stderr_mode: .NonEmpty,
+    })
+    cases.push(CliCase {
+        name: "config_check_unknown_field",
+        args: ["config-check", "{ROOT}/unknown.toml"],
+        extra_files: [CliCase.extra_text("unknown.toml", "version = 1\n[settings]\nbogus_key = true\n")],
+        stderr_mode: .Contains,
+        stderr_contains: [
+            "<ROOT>/unknown.toml: unknown field `bogus_key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`",
+        ],
+    })
+    cases.push(CliCase {
+        name: "config_check_missing_file",
+        args: ["config-check", "{ROOT}/missing.toml"],
+    })
+    cases.push(CliCase {
+        name: "replay_missing_file",
+        args: ["replay", "{ROOT}/missing.json"],
+    })
+
+    // doctor
+    let journal = CliCaseSetup.Journal { now_ms }
+    cases.push(CliCase { name: "doctor_missing_journal", args: ["doctor"] })
+    cases.push(CliCase {
+        name: "doctor_empty_journal",
+        args: ["doctor"],
+        extra_files: [CliCase.extra_text("support/journal.jsonl", "")],
+    })
+    cases.push(CliCase {
+        name: "doctor_live_and_rotated",
+        args: ["doctor"],
+        setup: journal,
+        allow_second_tick: true,
+    })
+    cases.push(CliCase {
+        name: "doctor_24h",
+        args: ["doctor", "24"],
+        setup: journal,
+        allow_second_tick: true,
+    })
+    cases.push(CliCase { name: "doctor_zero", args: ["doctor", "0"] })
+    cases.push(CliCase { name: "doctor_abc", args: ["doctor", "abc"] })
+    cases.push(CliCase {
+        name: "doctor_u64_max",
+        args: ["doctor", "18446744073709551615"],
+        setup: journal,
+        allow_second_tick: true,
+    })
+}
+
+/// Builds all 196 differential CLI parity cases in exact `scripts/parity-cli.py` order.
+priv fn cli_build_cases(example_config: str, now_ms: i64) -> Vec<CliCase> {
+    let populated = cli_populated_config()
+    let cases = Vec.with_capacity<CliCase>(196)
+    CliCase.push_root_cases(mut cases)
+    CliCase.push_config_cases(mut cases, populated)
+    CliCase.push_rules_cases(mut cases, populated)
+    CliCase.push_workspaces_cases(mut cases, populated)
+    CliCase.push_preservation_and_top_cases(mut cases, example_config, now_ms)
+    cases
+}

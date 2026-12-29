@@ -1,0 +1,862 @@
+/// Ported frozen-oracle focus-tracker, focus-follows-mouse, empty-monitor-focus, and
+/// empty-workspace-choice parity tests from:
+/// - `src/app/focus/tests.rs` (8 of 8)
+/// - `src/app/tests/focus_follows_mouse.rs` (11 of 11)
+/// - `src/app/tests/empty_monitor_focus.rs` (5 remaining of 9; 4 live in `focus_tests.blood`)
+/// - `src/app/tests/empty_workspace_choice.rs` (6 remaining/standalone of 10; 4 live in
+///   `focus_tests.blood`)
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct FocusParitySuite {
+}
+
+priv const FOCUS_PARITY_LAB: str = "version = 1\n[settings]\nmouse_follows_focus = 'display'\n[labs]\nfocus_follows_mouse = true\n"
+priv const FOCUS_PARITY_MAIN_WINDOW: u32 = 10
+priv const FOCUS_PARITY_OTHER_MAIN_WINDOW: u32 = 11
+
+priv fn FocusParitySuite.win(id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(id.to_i32()), id)
+}
+
+priv fn FocusParitySuite.new_tracker() -> FocusTracker {
+    focus_tracker_with_fullscreen_restore(std.BTreeSet.new(), .Done)
+}
+
+priv fn FocusParitySuite.require_ok(move result: std.Result<CycleStatus, Error>) -> CycleStatus {
+    match move result {
+        .Ok(status) => move status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn FocusParitySuite.must_frame(
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    match Backend.TestControl.frame_of(window) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+    }
+}
+
+priv fn FocusParitySuite.warp_calls() -> Vec<(i32, i32)> needs { Backend.TestControl } {
+    let out: Vec<(i32, i32)> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .WarpPointer { point } {
+            out.push(point)
+        }
+    }
+    out
+}
+
+priv fn FocusParitySuite.focus_calls() -> Vec<u32> needs { Backend.TestControl } {
+    let out: Vec<u32> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            out.push(window.window_id)
+        }
+    }
+    out
+}
+
+priv fn FocusParitySuite.act(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    FocusParitySuite.require_ok(test_run_action(mut runtime, move action, move outputs))
+}
+
+priv fn FocusParitySuite.hover_result(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    test_run_action(
+        mut runtime,
+        .FocusHovered { window_id: window.window_id, point },
+        test_outputs(),
+    )
+}
+
+priv fn FocusParitySuite.hover(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+) needs { Backend } {
+    let _ = FocusParitySuite.require_ok(FocusParitySuite.hover_result(mut runtime, window, point))
+}
+
+priv fn FocusParitySuite.two_displays(
+    config: str,
+    pointer: (i32, i32),
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let main_tile = test_window(10)
+    let side_tile = test_window(60)
+    fake_update_state { mut s =>
+        s.frames.insert(main_tile, test_frame(50))
+        s.frames.insert(side_tile, test_frame(1050))
+        s.focused = .Some(main_tile)
+        s.frontmost = .Some(main_tile.app)
+        s.pointer = .Some(pointer)
+    }
+    let runtime = test_runtime_with_config(test_parse_config(config))
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), main_tile)
+    test_bind(mut runtime, spaceman.WorkspaceId.six(), side_tile)
+    move runtime
+}
+
+priv fn FocusParitySuite.chosen() -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    FocusParitySuite.chosen_with(.SwitchWorkspace { workspace: test_ws(7) })
+}
+
+priv fn FocusParitySuite.chosen_with(
+    move choose: spaceman.WorkerAction,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let focused = test_window(FOCUS_PARITY_MAIN_WINDOW)
+    let other = test_window(FOCUS_PARITY_OTHER_MAIN_WINDOW)
+    let secondary = test_window(60)
+    fake_update_state { mut s =>
+        s.focused = .Some(focused)
+        s.frontmost = .Some(focused.app)
+        s.frames.insert(focused, test_frame(50))
+        s.frames.insert(other, test_frame(500))
+        s.frames.insert(secondary, test_frame(1050))
+    }
+    let runtime = test_runtime()
+    test_bind(mut runtime, test_ws(1), focused)
+    test_bind(mut runtime, test_ws(1), other)
+    test_bind(mut runtime, test_ws(6), secondary)
+    let _ = runtime.workspaces.switch(test_ws(6))
+    let _ = runtime.workspaces.switch(test_ws(1))
+    let _ = FocusParitySuite.act(mut runtime, test_outputs(), move choose)
+    assert focus_tracker_history(runtime.focus).current == .Some(test_ws(7))
+    // Showing an empty workspace focuses nothing: Main's window keeps focus.
+    assert test_focused() == .Some(focused)
+    move runtime
+}
+
+priv fn FocusParitySuite.moved(
+    mut runtime: WorkspaceRuntime,
+) -> Option<spaceman.WorkspaceId> needs { Backend, Backend.TestControl } {
+    let _ = FocusParitySuite.act(
+        mut runtime,
+        test_outputs(),
+        .MoveWorkspaceToDisplay { target: .Next },
+    )
+    let persisted = Backend.TestControl.persisted_workspace_monitors()
+    if persisted.is_empty() {
+        .None
+    } else {
+        .Some(persisted[0].0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/focus/tests.rs (8 tests)
+// ---------------------------------------------------------------------------
+
+test "focus_tracker: a request stands in for lagging and missing reports until it settles" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let w3 = FocusParitySuite.win(3)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_request(mut tracker, now, w2, [.Some(w1)])
+        assert focus_tracker_effective(tracker, now, .Some(w1)) == .Some(w2)
+        // No report at all is no evidence against the request (#398).
+        assert focus_tracker_effective(tracker, now, .None) == .Some(w2)
+        // A window the request never left is a real focus change.
+        assert focus_tracker_effective(tracker, now, .Some(w3)) == .Some(w3)
+        // Past the settle window the report wins.
+        let later = spaceman.instant_add(now, spaceman.duration_from_ms(FOCUS_SETTLE_MS))
+        assert focus_tracker_effective(tracker, later, .Some(w1)) == .Some(w1)
+    }
+}
+
+test "focus_tracker: resolving ends the request on its target or an unexplained report" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_request(mut tracker, now, w2, [.Some(w1)])
+        assert focus_tracker_resolve(mut tracker, now, .Some(w1)) == .Some(w2)
+        assert focus_tracker_in_flight(tracker, now).is_some()
+        assert focus_tracker_resolve(mut tracker, now, .Some(w2)) == .Some(w2)
+        assert tracker.phase is .Synced
+    }
+}
+
+test "focus_tracker: a superseding request inherits the stale reports and the old target" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let w3 = FocusParitySuite.win(3)
+        let w4 = FocusParitySuite.win(4)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_request(mut tracker, now, w2, [.Some(w1)])
+        focus_tracker_request(mut tracker, now, w3, [.Some(w2)])
+        let .Some(first) = focus_tracker_in_flight(tracker, now) else {
+            assert false
+            return
+        }
+        let expected_first: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(w1), .Some(w2)]
+        assert first.stale == expected_first
+
+        // Re-targeting a window that was stale drops it from the list (#391).
+        focus_tracker_request(mut tracker, now, w1, [])
+        let .Some(second) = focus_tracker_in_flight(tracker, now) else {
+            assert false
+            return
+        }
+        let expected_second: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(w2), .Some(w3)]
+        assert second.stale == expected_second
+
+        // An expired request is not inherited.
+        let later = spaceman.instant_add(now, spaceman.duration_from_ms(FOCUS_SETTLE_MS))
+        focus_tracker_request(mut tracker, later, w4, [.None])
+        let .Some(third) = focus_tracker_in_flight(tracker, later) else {
+            assert false
+            return
+        }
+        let expected_third: Vec<Option<spaceman.PhysicalWindowId>> = [.None]
+        assert third.stale == expected_third
+    }
+}
+
+test "focus_tracker: a departure guard survives a request and its settling" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let w3 = FocusParitySuite.win(3)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_guard_departure(mut tracker, DepartureGuard {
+            window: .Some(w1)
+            app: .Some(w1.app)
+            modal_rescue_pending: false
+            departed: .None
+        })
+        focus_tracker_request(mut tracker, now, w2, [])
+        assert focus_tracker_guarded_window(tracker) == .Some(w1)
+        let _ = focus_tracker_resolve(mut tracker, now, .Some(w2))
+        assert tracker.phase is .GuardedDeparture
+        assert focus_tracker_holds_back(tracker, now, .Some(w1), .Some(w1.app), .Match)
+        assert !focus_tracker_holds_back(tracker, now, .Some(w3), .Some(w3.app), .Match)
+        focus_tracker_clear_guard(mut tracker)
+        assert tracker.phase is .Synced
+    }
+}
+
+test "focus_tracker: a report the request explains is held back from focus follow" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let w3 = FocusParitySuite.win(3)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_request(mut tracker, now, w2, [.Some(w1)])
+        assert focus_tracker_holds_back(tracker, now, .Some(w1), .Some(w1.app), .Match)
+        assert !focus_tracker_holds_back(tracker, now, .Some(w3), .Some(w3.app), .Match)
+    }
+}
+
+test "focus_tracker: a failed follow keeps the guard and is forgotten on its own" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_guard_departure(mut tracker, DepartureGuard {
+            window: .Some(w1)
+            app: .None
+            modal_rescue_pending: false
+            departed: .None
+        })
+        focus_tracker_follow_failed(mut tracker, now)
+        assert focus_tracker_failed_follow_at(tracker) == .Some(now)
+        assert focus_tracker_guarded_window(tracker) == .Some(w1)
+        focus_tracker_forget_failed_follow(mut tracker)
+        assert focus_tracker_failed_follow_at(tracker) == .None
+        assert focus_tracker_guarded_window(tracker) == .Some(w1)
+    }
+}
+
+test "focus_tracker: history seeds once then tracks the last two workspaces" {
+    let tracker = FocusParitySuite.new_tracker()
+    let one = spaceman.WorkspaceId.one()
+    let two = spaceman.WorkspaceId.two()
+    let six = spaceman.WorkspaceId.six()
+    focus_tracker_record_workspace(mut tracker, one, .Some(six))
+    assert focus_tracker_history(tracker).previous == .Some(six)
+    // Blood passes an eager Option seed instead of a closure; pass a decoy to verify it is ignored.
+    focus_tracker_record_workspace(mut tracker, two, .Some(test_ws(9)))
+    focus_tracker_record_workspace(mut tracker, two, .Some(test_ws(9)))
+    let history = focus_tracker_history(tracker)
+    assert history.current == .Some(two)
+    assert history.previous == .Some(one)
+}
+
+test "focus_tracker: modal rescue pending survives inflight request and reclaim late" {
+    provide { Backend.Memory } {
+        let now = Backend.now()
+        let w1 = FocusParitySuite.win(1)
+        let w2 = FocusParitySuite.win(2)
+        let w3 = FocusParitySuite.win(3)
+        let tracker = FocusParitySuite.new_tracker()
+        focus_tracker_guard_departure(mut tracker, DepartureGuard {
+            window: .Some(w1)
+            app: .Some(w1.app)
+            modal_rescue_pending: false
+            departed: .None
+        })
+        focus_tracker_mark_modal_rescue_pending(mut tracker)
+        assert focus_tracker_modal_rescue_pending(tracker)
+
+        focus_tracker_request(mut tracker, now, w2, [])
+        focus_tracker_reclaim_late(mut tracker, now, w3)
+        focus_tracker_end_request(mut tracker)
+        assert focus_tracker_modal_rescue_pending(tracker)
+        focus_tracker_clear_modal_rescue_pending(mut tracker)
+        assert !focus_tracker_modal_rescue_pending(tracker)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/tests/focus_follows_mouse.rs (11 tests)
+// ---------------------------------------------------------------------------
+
+test "focus_follows_mouse: a resting pointer focuses the tile under it without moving" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        FocusParitySuite.hover(mut runtime, test_window(60), point)
+        assert test_focused() == .Some(test_window(60))
+        assert FocusParitySuite.warp_calls().is_empty()
+    }
+}
+
+test "focus_follows_mouse: hover changes nothing with the lab off" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let runtime = FocusParitySuite.two_displays("version = 1\n", point)
+        FocusParitySuite.hover(mut runtime, test_window(60), point)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "focus_follows_mouse: hover is dropped once the pointer moved on or spaceman put it there" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let point: (i32, i32) = (1200, 200)
+
+        // The pointer left before the worker got to the hover.
+        let runtime1 = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, (300, 200))
+        FocusParitySuite.hover(mut runtime1, w60, point)
+        assert test_focused() == .Some(w10)
+
+        // Mouse follows focus warped it there: a warp is not a hover.
+        let runtime2 = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        focus_tracker_note_warp(mut runtime2.focus, point)
+        FocusParitySuite.hover(mut runtime2, w60, point)
+        assert test_focused() == .Some(w10)
+
+        // A held button (a drag, a context menu) holds focus where it is.
+        let runtime3 = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        Backend.TestControl.set_other_button_down(.On)
+        FocusParitySuite.hover(mut runtime3, w60, point)
+        assert test_focused() == .Some(w10)
+    }
+}
+
+test "focus_follows_mouse: hover never focuses a window that is not a visible tile" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        FocusParitySuite.hover(mut runtime, test_window(99), point)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "focus_follows_mouse: a window that refuses focus is left quietly" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        fake_update_state { mut s =>
+            s.focus_succeeds = false
+        }
+        assert FocusParitySuite.hover_result(mut runtime, test_window(60), point) is .Ok(_)
+        assert FocusParitySuite.focus_calls().contains(60u32)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "focus_follows_mouse: the last warp point hovers again once the pointer left and came back" {
+    provide { Backend.Memory } {
+        let warp: (i32, i32) = (1200, 200)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, warp)
+        focus_tracker_note_warp(mut runtime.focus, warp)
+        // Resting where the warp left it is not a hover.
+        FocusParitySuite.hover(mut runtime, w60, warp)
+        assert test_focused() == .Some(w10)
+        // The user moves onto the main tile and rests there, then comes back.
+        Backend.TestControl.set_pointer(.Some((300, 200)))
+        FocusParitySuite.hover(mut runtime, w10, (300, 200))
+        Backend.TestControl.set_pointer(.Some(warp))
+        FocusParitySuite.hover(mut runtime, w60, warp)
+        assert test_focused() == .Some(w60)
+    }
+}
+
+test "focus_follows_mouse: coming straight back to the last warp point hovers" {
+    provide { Backend.Memory } {
+        let warp: (i32, i32) = (1200, 200)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, warp)
+        focus_tracker_note_warp(mut runtime.focus, warp)
+        // The rest the warp itself caused is not a hover.
+        FocusParitySuite.hover(mut runtime, w60, warp)
+        assert test_focused() == .Some(w10)
+        // The main thread reports that point again only after the pointer moved.
+        FocusParitySuite.hover(mut runtime, w60, warp)
+        assert test_focused() == .Some(w60)
+    }
+}
+
+test "focus_follows_mouse: a queued hover leaves a float that now covers the point in front" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        fake_update_state { mut s =>
+            s.window_in_front = .Some(.Some(99u32))
+        }
+        FocusParitySuite.hover(mut runtime, w60, point)
+        assert test_focused() == .Some(w10)
+        let calls = Backend.TestControl.recorded_calls()
+        let touched = calls.any { call =>
+            match call {
+                .Raise(_) | .Focus(_) => true
+                _ => false
+            }
+        }
+        assert !touched
+        // With the tile in front again, the next hover focuses it.
+        fake_update_state { mut s =>
+            s.window_in_front = .None
+        }
+        FocusParitySuite.hover(mut runtime, w60, point)
+        assert test_focused() == .Some(w60)
+    }
+}
+
+test "focus_follows_mouse: leaving the warp point before any hover lets the first return hover" {
+    provide { Backend.Memory } {
+        let warp: (i32, i32) = (1200, 200)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, warp)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w10,
+            [(w10, test_frame(50)), (w60, test_frame(1050))],
+        )))
+        focus_tracker_note_warp(mut runtime.focus, warp)
+
+        Backend.TestControl.set_pointer(.Some((300, 200)))
+        let _ = FocusParitySuite.require_ok(try cycle_workspace(mut runtime, test_outputs()))
+
+        Backend.TestControl.set_pointer(.Some(warp))
+        FocusParitySuite.hover(mut runtime, w60, warp)
+        assert test_focused() == .Some(w60)
+    }
+}
+
+test "focus_follows_mouse: hover outside every displays usable frame does not focus" {
+    provide { Backend.Memory } {
+        let outside: (i32, i32) = (500, 900)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, outside)
+        FocusParitySuite.hover(mut runtime, test_window(60), outside)
+        assert test_focused() == .Some(test_window(10))
+    }
+}
+
+test "focus_follows_mouse: a hover during a space slide reports the hold and focuses after it" {
+    provide { Backend.Memory } {
+        let point: (i32, i32) = (1200, 200)
+        let w10 = test_window(10)
+        let w60 = test_window(60)
+        let runtime = FocusParitySuite.two_displays(FOCUS_PARITY_LAB, point)
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(s.clock)
+        }
+        let held = FocusParitySuite.require_ok(
+            FocusParitySuite.hover_result(mut runtime, w60, point),
+        )
+        assert held.space_hold_until.is_some()
+        assert test_focused() == .Some(w10)
+        // Once the slide settled, the retried hover focuses the tile.
+        fake_update_state { mut s =>
+            s.space_changed_at = .None
+        }
+        FocusParitySuite.hover(mut runtime, w60, point)
+        assert test_focused() == .Some(w60)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/tests/empty_monitor_focus.rs (5 remaining of 9 tests)
+// ---------------------------------------------------------------------------
+
+test "empty_monitor_focus: mouse follows focus warps pointer to center of empty monitor" {
+    provide { Backend.Memory } {
+        for mode in ["display", "window"] {
+            Backend.TestControl.reset_state()
+            let main_win = test_window(10)
+            fake_update_state { mut s =>
+                s.focused = .Some(main_win)
+                s.frontmost = .Some(main_win.app)
+                s.pointer = .Some((200, 200))
+                s.frames.insert(main_win, test_frame(50))
+            }
+            let config = test_parse_config(
+                "version = 1\n[settings]\nmouse_follows_focus = \"$mode\"\n",
+            )
+            let runtime = test_runtime_with_config(move config)
+            test_bind(mut runtime, test_ws(1), main_win)
+
+            let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+            // Secondary sits at x=1000..2000, y=0..800 -> center is (1500, 400).
+            assert FocusParitySuite.warp_calls() == [(1500, 400)]
+        }
+    }
+}
+
+test "empty_monitor_focus: spotlight launcher keeps empty monitor focus for launched app" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let launcher_win = test_window_for(test_app(50), 500)
+        let launched_win = test_window_for(test_app(60), 600)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"com.apple.Spotlight\"\naction = \"ignore\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, test_ws(1), main_win)
+
+        // Focus empty Secondary.
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+
+        // Spotlight opens on Main and takes focus: ignored overlay must not cancel empty choice.
+        fake_update_state { mut s =>
+            s.frames.insert(launcher_win, test_frame(300))
+            s.focused = .Some(launcher_win)
+            s.frontmost = .Some(launcher_win.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: main_win.app
+                            bundle_id: "com.example.Terminal"
+                        }
+                        focused: .None
+                        windows: [test_observed(main_win, test_frame(50))]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: launcher_win.app
+                            bundle_id: "com.apple.Spotlight"
+                        }
+                        focused: .Some(launcher_win)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: launcher_win
+                                frame: test_frame(300)
+                                resizable: false
+                                title: .None
+                                document: .None
+                            },
+                        ]
+                    },
+                ]
+            })
+        }
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+
+        // Spotlight closes and Safari launches with an initial frame on Main.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(launcher_win)
+            s.frames.insert(launched_win, test_frame(100))
+            s.focused = .Some(launched_win)
+            s.frontmost = .Some(launched_win.app)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: main_win.app
+                            bundle_id: "com.example.Terminal"
+                        }
+                        focused: .None
+                        windows: [test_observed(main_win, test_frame(50))]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: launched_win.app
+                            bundle_id: "com.apple.Safari"
+                        }
+                        focused: .Some(launched_win)
+                        windows: [test_observed(launched_win, test_frame(100))]
+                    },
+                ]
+            })
+        }
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+
+        assert runtime.workspaces.workspace_of(launched_win) == .Some(test_ws(6))
+        assert FocusParitySuite.must_frame(launched_win).x >= 1000
+    }
+}
+
+test "empty_monitor_focus: quick presses across columns onto empty monitor and back tolerate lagging ax" {
+    provide { Backend.Memory } {
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let w30 = test_window(30)
+        Backend.TestControl.set_focused(.Some(w10))
+        Backend.TestControl.set_frontmost(.Some(w10.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), w10)
+        test_bind(mut runtime, test_ws(1), w20)
+        test_bind(mut runtime, test_ws(1), w30)
+
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        Backend.TestControl.set_focused(.Some(w10))
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        Backend.TestControl.set_focused(.Some(w10))
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+        assert FocusParitySuite.focus_calls() == [20u32, 30u32]
+
+        // AX catches up mid-stream to 20; empty_choice still recognizes 20 from the in-flight chain.
+        Backend.TestControl.set_focused(.Some(w20))
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Left })
+        assert FocusParitySuite.focus_calls() == [20u32, 30u32, 30u32]
+    }
+}
+
+test "empty_monitor_focus: vertical focus reaches empty monitor above or below" {
+    provide { Backend.Memory } {
+        let stacked = test_outputs_from([
+            DisplayOutput {
+                id: "bottom-main"
+                name: "Bottom"
+                frame: test_rect(0, 800, 1000, 800)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "top-ext"
+                name: "Top"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: false
+            },
+        ])
+        let bottom_win = test_window(10)
+        fake_update_state { mut s =>
+            s.focused = .Some(bottom_win)
+            s.frontmost = .Some(bottom_win.app)
+            s.frames.insert(bottom_win, test_rect(50, 850, 900, 700))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), bottom_win)
+
+        let status = FocusParitySuite.act(mut runtime, move stacked, .Focus { direction: .Up })
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+        let .Some(hud) = status.hud else {
+            assert false
+            return
+        }
+        assert hud.workspace == test_ws(6)
+    }
+}
+
+test "empty_monitor_focus: routed apps second window adopts onto focused empty monitor while off display window stays out" {
+    provide { Backend.Memory } {
+        let main_win = test_window(10)
+        let off_screen_win = test_window(15)
+        let second_win = test_window(20)
+        fake_update_state { mut s =>
+            s.focused = .Some(main_win)
+            s.frontmost = .Some(main_win.app)
+            s.frames.insert(main_win, test_frame(50))
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Terminal",
+                main_win,
+                [(main_win, test_frame(50))],
+            ))
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"com.example.Terminal\"\naction = \"route\"\nworkspace = 1\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert runtime.workspaces.workspace_of(main_win) == .Some(test_ws(1))
+
+        // Focus empty Secondary (ws 6).
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Right })
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(6))
+
+        // A window centered outside every managed display (x = -800) must not be adopted.
+        let off_frame = test_frame(-800)
+        let main_after_first = FocusParitySuite.must_frame(main_win)
+        fake_update_state { mut s =>
+            s.frames.insert(off_screen_win, off_frame)
+            s.focused = .Some(off_screen_win)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Terminal",
+                off_screen_win,
+                [(main_win, main_after_first), (off_screen_win, off_frame)],
+            ))
+        }
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert runtime.workspaces.workspace_of(off_screen_win) == .None
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+
+        // A real second window opened on Main adopts onto empty Secondary (ws 6).
+        let main_after_second = FocusParitySuite.must_frame(main_win)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(off_screen_win)
+            s.frames.insert(second_win, test_frame(120))
+            s.focused = .Some(second_win)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Terminal",
+                second_win,
+                [(main_win, main_after_second), (second_win, test_frame(120))],
+            ))
+        }
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert runtime.workspaces.workspace_of(second_win) == .Some(test_ws(6))
+        assert FocusParitySuite.must_frame(second_win).x >= 1000
+    }
+}
+
+// ---------------------------------------------------------------------------
+// src/app/tests/empty_workspace_choice.rs (6 remaining/standalone of 10 tests)
+// ---------------------------------------------------------------------------
+
+test "empty_workspace_choice: choosing it from the menu or hud counts too" {
+    provide { Backend.Memory } {
+        let runtime = FocusParitySuite.chosen_with(.SelectWorkspace { workspace: test_ws(7) })
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert FocusParitySuite.moved(mut runtime) == .Some(test_ws(7))
+    }
+}
+
+test "empty_workspace_choice: another window taking focus ends the choice" {
+    provide { Backend.Memory } {
+        let runtime = FocusParitySuite.chosen()
+        Backend.TestControl.set_focused(.Some(test_window(FOCUS_PARITY_OTHER_MAIN_WINDOW)))
+        assert FocusParitySuite.moved(mut runtime) == .Some(test_ws(1))
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+    }
+}
+
+test "empty_workspace_choice: focusing toward main reaches its window and ends the choice" {
+    provide { Backend.Memory } {
+        let runtime = FocusParitySuite.chosen()
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Focus { direction: .Left })
+        assert focus_tracker_history(runtime.focus).current == .Some(test_ws(1))
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+        let calls = FocusParitySuite.focus_calls()
+        assert calls.any { id =>
+            id == FOCUS_PARITY_MAIN_WINDOW || id == FOCUS_PARITY_OTHER_MAIN_WINDOW
+        }
+    }
+}
+
+test "empty_workspace_choice: choosing a workspace with focus on main ends the choice" {
+    provide { Backend.Memory } {
+        let runtime = FocusParitySuite.chosen()
+        let _ = FocusParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SwitchWorkspace { workspace: test_ws(1) },
+        )
+        assert focus_tracker_empty_choice(runtime.focus).is_none()
+        assert FocusParitySuite.moved(mut runtime) == .Some(test_ws(1))
+    }
+}
+
+test "empty_workspace_choice: an observation cycle keeps the choice" {
+    provide { Backend.Memory } {
+        let runtime = FocusParitySuite.chosen()
+        let w10 = test_window(FOCUS_PARITY_MAIN_WINDOW)
+        let w11 = test_window(FOCUS_PARITY_OTHER_MAIN_WINDOW)
+        let w60 = test_window(60)
+        Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+            "com.example.Test",
+            w10,
+            [
+                (w10, FocusParitySuite.must_frame(w10)),
+                (w11, FocusParitySuite.must_frame(w11)),
+                (w60, FocusParitySuite.must_frame(w60)),
+            ],
+        )))
+        let _ = FocusParitySuite.act(mut runtime, test_outputs(), .Retile)
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert FocusParitySuite.moved(mut runtime) == .Some(test_ws(7))
+    }
+}
+
+test "empty_workspace_choice: an unmanaged window keeping focus counts by its display" {
+    provide { Backend.Memory } {
+        let unmanaged = test_window(12)
+        let tile = test_window(FOCUS_PARITY_MAIN_WINDOW)
+        let secondary = test_window(60)
+        fake_update_state { mut s =>
+            s.focused = .Some(unmanaged)
+            s.frontmost = .Some(unmanaged.app)
+            s.frames.insert(unmanaged, test_frame(300))
+            s.frames.insert(tile, test_frame(50))
+            s.frames.insert(secondary, test_frame(1050))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(1), tile)
+        test_bind(mut runtime, test_ws(6), secondary)
+        let _ = runtime.workspaces.switch(test_ws(6))
+        let _ = runtime.workspaces.switch(test_ws(1))
+        assert runtime.workspaces.workspace_of_any(unmanaged) == .None
+        let _ = FocusParitySuite.act(
+            mut runtime,
+            test_outputs(),
+            .SwitchWorkspace { workspace: test_ws(7) },
+        )
+        assert test_focused() == .Some(unmanaged)
+        assert focus_tracker_empty_choice(runtime.focus).is_some()
+        assert FocusParitySuite.moved(mut runtime) == .Some(test_ws(7))
+    }
+}

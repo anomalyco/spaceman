@@ -1,0 +1,235 @@
+/// The setup tour's requests on the main loop: its inventory of open windows, the arrangement that
+/// starts tiling, and its undo. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Whether automatic tiling may start without the user asking for it.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TilingStart {
+    /// Start now: Accessibility is granted and nothing is holding tiling.
+    Now
+    /// Hold: the first-run setup tour is still open.
+    AfterSetup
+    /// Hold: the user skipped setup before arranging, so Spaceman stays paused until resumed.
+    PausedAfterSkip
+}
+
+/// Automatic tiling's first start, held while a first-run setup tour is open or while the user
+/// chose to skip setup before arranging.
+@derive(Copy, Eq, Show)
+priv struct TilingStartup {
+    priv setup_tour_open: bool
+    priv paused_after_skip: bool
+}
+
+priv fn tiling_startup_new(options: TilingStartup.Options) -> TilingStartup {
+    TilingStartup {
+        setup_tour_open: options.setup_tour_open
+        paused_after_skip: options.paused_after_skip
+    }
+}
+
+/// Accessibility became available, or the loop noticed it now.
+priv fn tiling_startup_accessibility_granted(startup: TilingStartup) -> TilingStart {
+    if startup.setup_tour_open {
+        .AfterSetup
+    } else if startup.paused_after_skip {
+        .PausedAfterSkip
+    } else {
+        .Now
+    }
+}
+
+/// Whether an open setup or arrange-preview window currently holds tiling.
+priv fn tiling_startup_is_held(startup: TilingStartup) -> bool {
+    startup.setup_tour_open
+}
+
+/// Whether the user skipped setup before arranging and has not started tiling yet.
+priv fn tiling_startup_is_paused_after_skip(startup: TilingStartup) -> bool {
+    startup.paused_after_skip
+}
+
+/// Whether startup must stay paused rather than starting automatic tiling.
+priv fn tiling_startup_prevents_startup(startup: TilingStartup) -> bool {
+    startup.setup_tour_open || startup.paused_after_skip
+}
+
+/// Records that the first-run tour ended without arranging, holding future starts paused.
+priv fn tiling_startup_mark_skipped(mut startup: TilingStartup) {
+    startup.setup_tour_open = false
+    startup.paused_after_skip = true
+}
+
+/// Marks the Arrange preview open when resuming from a post-skip pause.
+priv fn tiling_startup_open_arrange_preview(mut startup: TilingStartup) {
+    startup.setup_tour_open = true
+}
+
+/// The first-run tour finished with arrangement, or headless `ctl resume` started tiling.
+priv fn tiling_startup_finished(mut startup: TilingStartup) -> TilingStart {
+    startup.setup_tour_open = false
+    startup.paused_after_skip = false
+    .Now
+}
+
+/// What the setup tour has asked for and the worker has not taken yet.
+@derive(Eq, Show)
+priv struct SetupRequests {
+    priv inventory: bool
+    /// Applied as the first input once automatic tiling is on.
+    priv arrangement: Option<spaceman.OnboardingPlan.Arrangement>
+    /// Preserves explicit-resume (`.Manual`) intent when `agent_arrange` or `FinishSetup` defers
+    /// startup behind an in-flight restoration.
+    priv pending_manual_start: bool
+    /// Monotonic count of processed `UiAction.UndoArrangement` actions echoed on snapshots.
+    priv undo_ack: u64
+}
+
+priv fn setup_requests_default() -> SetupRequests {
+    SetupRequests {
+        inventory: false
+        arrangement: .None
+        pending_manual_start: false
+        undo_ack: 0
+    }
+}
+
+priv fn setup_requests_note_pending_start(mut setup: SetupRequests, origin: StartOrigin) {
+    if origin is .Manual {
+        setup.pending_manual_start = true
+    }
+}
+
+priv fn setup_requests_take_pending_start(mut setup: SetupRequests) -> StartOrigin {
+    let was_manual = std.mem.replace(mut setup.pending_manual_start, false)
+    if was_manual { .Manual } else { .Automatic }
+}
+
+priv fn setup_requests_consume_start(
+    mut setup: SetupRequests,
+    origin: StartOrigin,
+) -> StartOrigin {
+    let pending = setup_requests_take_pending_start(mut setup)
+    if (pending is .Manual) || (origin is .Manual) { .Manual } else { .Automatic }
+}
+
+priv fn setup_requests_clear_arrangement(mut setup: SetupRequests) {
+    setup.arrangement = .None
+}
+
+priv fn agent_want_inventory(mut agent: AppLoop) {
+    agent.setup.inventory = true
+}
+
+/// Asks the worker for the inventory once it is idle and may read windows.
+priv fn agent_send_wanted_inventory(mut agent: AppLoop) needs { LoopHost } {
+    if !agent.setup.inventory
+        || !agent.accessibility
+        || agent.exit_intent.is_some()
+        || worker_dispatch_is_busy(agent.worker)
+        || worker_dispatch_is_restoring_or_pending(agent.worker)
+    {
+        return
+    }
+    let .Some(outputs) = app_loop_outputs_for_send() else {
+        return
+    }
+    if worker_dispatch_send(mut agent.worker, .Inventory { outputs: move outputs }) {
+        agent.setup.inventory = false
+    }
+}
+
+/// Ends a first-run tour's hold without starting tiling: windows stay where they are, persisted
+/// across launches until the user resumes and confirms their arrangement.
+priv fn agent_skip_setup(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    agent.setup.arrangement = .None
+    agent.setup.pending_manual_start = false
+    if agent.automatic {
+        let _ = tiling_startup_finished(mut agent.startup_tiling)
+        LoopHost.clear_paused_after_skip()
+        agent.ui_dirty = true
+        return
+    }
+    tiling_startup_mark_skipped(mut agent.startup_tiling)
+    LoopHost.record_paused_after_skip()
+    if agent.accessibility {
+        let required = LoopHost.permission_required_error()
+        status_clear_accessibility_required(mut agent.last_error, required)
+    }
+    agent.awaiting_accessibility = !agent.accessibility
+    agent_release_hotkeys(mut agent)
+    if !agent.accessibility {
+        LoopHost.set_status_text(LoopHost.permission_paused_status())
+    } else {
+        LoopHost.set_status_text(agent_paused_status(agent))
+    }
+    agent.ui_dirty = true
+}
+
+/// Opens the Arrange preview board when the user manually resumes after skipping setup.
+priv fn agent_resume_via_arrange_preview(mut agent: AppLoop) needs { LoopHost } {
+    let trusted = agent_refresh_accessibility(mut agent)
+    agent.awaiting_accessibility = !trusted
+    tiling_startup_open_arrange_preview(mut agent.startup_tiling)
+    LoopHost.set_status_text(agent_paused_status(agent))
+    agent.ui_dirty = false
+    agent_publish_ui(agent, .Unchanged)
+    match try LoopHost.open_arrange() {
+        .Ok(()) => {}
+        .Err(error) => {
+            tiling_startup_mark_skipped(mut agent.startup_tiling)
+            LoopHost.set_status_text("Could not open Setup: ${error.message}")
+            agent.ui_dirty = true
+        }
+    }
+}
+
+/// Starts tiling, as finishing the tour does, with `arrangement` applied first.
+priv fn agent_arrange(
+    mut agent: AppLoop,
+    move arrangement: spaceman.OnboardingPlan.Arrangement,
+) needs { LoopHost, spaceman.InputPort } {
+    let origin: StartOrigin = if tiling_startup_is_paused_after_skip(agent.startup_tiling) {
+        .Manual
+    } else {
+        .Automatic
+    }
+    agent.setup.arrangement = .Some(move arrangement)
+    let _ = tiling_startup_finished(mut agent.startup_tiling)
+    LoopHost.clear_paused_after_skip()
+    if agent.automatic {
+        agent_queue_arrangement(mut agent)
+    } else if worker_dispatch_is_restoring_or_pending(agent.worker) {
+        // The normal gate starts tiling once restoration ends.
+        setup_requests_note_pending_start(mut agent.setup, origin)
+        agent.awaiting_accessibility = true
+    } else {
+        agent_start_automatic(mut agent, origin)
+    }
+    agent.ui_dirty = true
+}
+
+/// Queues a waiting arrangement ahead of the first retile. Called whenever tiling starts.
+priv fn agent_queue_arrangement(mut agent: AppLoop) needs { LoopHost } {
+    if agent.setup.arrangement.take() is .Some(arrangement) {
+        agent_queue_worker_input(
+            mut agent,
+            .Action { action: .Arrange { arrangement: move arrangement } },
+        )
+    }
+}
+
+/// Pauses tiling and has the restore put back the frames the arrangement changed.
+priv fn agent_undo_arrangement(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    agent.setup.undo_ack = std.u64.wrapping_add(agent.setup.undo_ack, 1)
+    agent.setup.arrangement = .None
+    agent.setup.pending_manual_start = false
+    agent.awaiting_accessibility = false
+    agent_stop_automatic_and_restore(mut agent, .Undo)
+    let status = if worker_dispatch_is_busy(agent.worker) {
+        "Paused"
+    } else {
+        "Paused \u{00b7} worker unavailable"
+    }
+    LoopHost.set_status_text(status)
+}

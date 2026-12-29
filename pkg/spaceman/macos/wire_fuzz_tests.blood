@@ -1,0 +1,1383 @@
+/// Deterministic `pkg/verify` property fuzzers for `spaceman.macos` SMW1 wire decoders,
+/// event-ring decoders, settings action decoders, and macOS-guarded native C test hooks.
+namespace spaceman.macos
+
+@derive(Copy)
+priv struct WireFuzz {
+}
+
+priv const WIRE_FUZZ_KINDS: [u16; 14] = [
+    0u16,
+    SM_WIRE_DISPLAYS,
+    SM_WIRE_OBSERVATION,
+    SM_WIRE_WINDOW_FRAMES,
+    SM_WIRE_MODAL_CANDIDATES,
+    SM_WIRE_WINDOW_OWNERS,
+    SM_WIRE_WINDOW_RULE_PROBE,
+    SM_WIRE_KEYBOARD_LAYOUT,
+    SM_WIRE_SECURE_INPUT,
+    SM_WIRE_STATUS_ITEM,
+    SM_WIRE_HUD_COMMAND,
+    SM_WIRE_WINDOW_OVERLAY,
+    SM_WIRE_WINDOWS_AT_POINT,
+    SM_WIRE_SETTINGS,
+]
+
+priv const WIRE_FUZZ_EVENT_KINDS: [u16; 10] = [
+    0u16,
+    SM_EVENT_HOTKEY,
+    SM_EVENT_KEY,
+    SM_EVENT_TOUCH_REPORT,
+    SM_EVENT_STATUS_ACTION,
+    SM_EVENT_OPEN_URL,
+    SM_EVENT_HUD,
+    SM_EVENT_OVERLAY_ACTION,
+    SM_EVENT_SETTINGS_ACTION,
+    0xFFFFu16,
+]
+
+priv const WIRE_FUZZ_HUGE_COUNTS: [u32; 4] = [
+    0xFFFF_FFFFu32,
+    0x7FFF_FFFFu32,
+    0x0001_0000u32,
+    0x0010_0000u32,
+]
+
+priv const WIRE_FUZZ_SCALARS: [u32; 6] = [
+    0u32,
+    0x0061u32,
+    0x00E9u32,
+    0xD7FFu32,
+    0xE000u32,
+    0x10_FFFFu32,
+]
+
+// ---------------------------------------------------------------------------
+// Primitive generators
+// ---------------------------------------------------------------------------
+
+priv fn WireFuzz.byte(mut tape: std.Tape) -> u8 {
+    tape.pick(256u64).to_u8()
+}
+
+priv fn WireFuzz.u16_value(mut tape: std.Tape) -> u16 {
+    match tape.pick(5u64) {
+        0 => 0u16
+        1 => 1u16
+        2 => 127u16
+        3 => std.u16.MAX
+        _ => tape.pick(65_536u64).to_u16()
+    }
+}
+
+priv fn WireFuzz.u32_value(mut tape: std.Tape) -> u32 {
+    match tape.pick(6u64) {
+        0 => 0u32
+        1 => 1u32
+        2 => 0x0001_0000u32
+        3 => 0x7FFF_FFFFu32
+        4 => std.u32.MAX
+        _ => ((tape.pick(65_536u64) << 16) | tape.pick(65_536u64)).to_u32()
+    }
+}
+
+priv fn WireFuzz.u64_value(mut tape: std.Tape) -> u64 {
+    match tape.pick(6u64) {
+        0 => 0u64
+        1 => 1u64
+        2 => std.u32.MAX.to_u64()
+        3 => 0x7FFF_FFFF_FFFF_FFFFu64
+        4 => std.u64.MAX
+        _ => (WireFuzz.u32_value(mut tape).to_u64() << 32) | WireFuzz.u32_value(mut tape).to_u64()
+    }
+}
+
+priv fn WireFuzz.i32_value(mut tape: std.Tape) -> i32 {
+    match tape.pick(7u64) {
+        0 => 0i32
+        1 => 1i32
+        2 => -1i32
+        3 => -1440i32
+        4 => std.i32.MIN
+        5 => std.i32.MAX
+        _ => tape.int_span(-4096, 4096).to_i32()
+    }
+}
+
+priv fn WireFuzz.i64_value(mut tape: std.Tape) -> i64 {
+    match tape.pick(5u64) {
+        0 => 0i64
+        1 => -1i64
+        2 => std.i64.MIN
+        3 => std.i64.MAX
+        _ => WireFuzz.i32_value(mut tape).to_i64()
+    }
+}
+
+priv fn WireFuzz.f32_value(mut tape: std.Tape) -> f32 {
+    match tape.pick(6u64) {
+        0 => 0.0f32
+        1 => std.f32.from_bits(0x8000_0000u32)
+        2 => -12.5f32
+        3 => 1024.25f32
+        4 => std.f32.from_bits(0x7FC0_0001u32)
+        _ => std.f32.from_bits(0x7F80_0000u32)
+    }
+}
+
+priv fn WireFuzz.f64_value(mut tape: std.Tape) -> f64 {
+    match tape.pick(6u64) {
+        0 => 0.0
+        1 => std.f64.from_bits(0x8000_0000_0000_0000u64)
+        2 => -0.75
+        3 => 12345.625
+        4 => std.f64.from_bits(0x7FF8_0000_0000_0001u64)
+        _ => std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+    }
+}
+
+priv fn WireFuzz.text(mut tape: std.Tape) -> str {
+    match tape.pick(7u64) {
+        0 => ""
+        1 => "a"
+        2 => "com.example.alpha"
+        3 => "caf\u{00e9}"
+        4 => "\u{65e5}\u{672c}\u{8a9e}"
+        5 => "\u{1f680} rocket"
+        _ => wire_test_with_nul("pre", "post")
+    }
+}
+
+priv fn WireFuzz.optional_text(mut tape: std.Tape) -> Option<str> {
+    if tape.bool() {
+        .Some(WireFuzz.text(mut tape))
+    } else {
+        .None
+    }
+}
+
+priv fn WireFuzz.rect(mut tape: std.Tape) -> spaceman.Rect {
+    spaceman.Rect {
+        x: WireFuzz.i32_value(mut tape)
+        y: WireFuzz.i32_value(mut tape)
+        width: WireFuzz.i32_value(mut tape)
+        height: WireFuzz.i32_value(mut tape)
+    }
+}
+
+priv fn WireFuzz.app_id(mut tape: std.Tape) -> spaceman.AppInstanceId {
+    spaceman.AppInstanceId {
+        pid: WireFuzz.i32_value(mut tape)
+        launched_at: WireFuzz.u64_value(mut tape)
+    }
+}
+
+priv fn WireFuzz.window_id(mut tape: std.Tape) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId {
+        app: WireFuzz.app_id(mut tape)
+        window_id: WireFuzz.u32_value(mut tape)
+    }
+}
+
+priv fn WireFuzz.workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
+    spaceman.WorkspaceId.from_index(tape.pick(spaceman.WORKSPACE_TOTAL_SLOTS))
+}
+
+priv fn WireFuzz.random_bytes(mut tape: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = tape.pick(max_len + 1u64)
+    let out = Vec.with_capacity_u8(len)
+    for _ in 0..len {
+        out.push(WireFuzz.byte(mut tape))
+    }
+    out
+}
+
+priv fn WireFuzz.overwrite_u32_le(base: [u8], offset: u64, value: u32) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(base.len())
+    for i in 0..base.len() {
+        if i >= offset && i < offset + 4u64 {
+            let shift = ((i - offset) * 8u64).to_u32()
+            out.push(((value >> shift) & 0xFFu32).to_u8())
+        } else {
+            out.push(base[i])
+        }
+    }
+    out
+}
+
+priv fn WireFuzz.mutate(mut tape: std.Tape, base: [u8]) -> Vec<u8> {
+    let mode = tape.pick(6u64)
+    if mode == 0u64 {
+        // Truncation (including empty).
+        let cut = if base.is_empty() { 0u64 } else { tape.pick(base.len()) }
+        let out = Vec.with_capacity_u8(cut)
+        out.push_bytes(base[0..cut])
+        out
+    } else if mode == 1u64 {
+        // Trailing byte(s).
+        let extra = 1u64 + tape.pick(4u64)
+        let out = Vec.with_capacity_u8(base.len() + extra)
+        out.push_bytes(base)
+        for _ in 0..extra {
+            out.push(WireFuzz.byte(mut tape))
+        }
+        out
+    } else if mode == 2u64 {
+        // Single bit flip.
+        if base.is_empty() {
+            return [0xFFu8]
+        }
+        let at = tape.pick(base.len())
+        let mask = 1u8 << tape.pick(8u64).to_u8()
+        native_with_byte(base, at, base[at] ^ mask)
+    } else if mode == 3u64 {
+        // Invalid UTF-8 injection (0xFF, overlong 0xC0 0xAF, or truncated 3-byte 0xE2 0x82).
+        let out = Vec.with_capacity_u8(base.len() + 2u64)
+        let at = if base.is_empty() { 0u64 } else { tape.pick(base.len()) }
+        let bad_kind = tape.pick(3u64)
+        for i in 0..base.len() {
+            if i == at {
+                out.push(if bad_kind == 0u64 { 0xFFu8 } else if bad_kind == 1u64 { 0xC0u8 } else { 0xE2u8 })
+            } else if i == at + 1u64 && bad_kind == 1u64 {
+                out.push(0xAFu8)
+            } else if i == at + 1u64 && bad_kind == 2u64 {
+                out.push(0x82u8)
+            } else {
+                out.push(base[i])
+            }
+        }
+        out
+    } else if mode == 4u64 {
+        // Huge count / length injection (0xFFFF_FFFF, 0x7FFF_FFFF, 0x1_0000, 0x10_0000).
+        let huge = WIRE_FUZZ_HUGE_COUNTS[tape.pick(WIRE_FUZZ_HUGE_COUNTS.len())]
+        if base.len() < 4u64 {
+            let out = Vec.with_capacity_u8(4u64)
+            wire_write_u32(mut out, huge)
+            out
+        } else {
+            let offset = if base.len() >= 12u64 && tape.bool() {
+                8u64
+            } else {
+                tape.pick(base.len() - 3u64)
+            }
+            WireFuzz.overwrite_u32_le(base, offset, huge)
+        }
+    } else {
+        // Replace a byte with a boundary value (0, 1, 2, 0x7F, 0xFF).
+        if base.is_empty() {
+            return []
+        }
+        let values: [u8; 5] = [0u8, 1u8, 2u8, 0x7Fu8, 0xFFu8]
+        native_with_byte(base, tape.pick(base.len()), values[tape.pick(5u64)])
+    }
+}
+
+priv fn WireFuzz.with_trailing(base: [u8], tail: u8) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(base.len() + 1u64)
+    out.push_bytes(base)
+    out.push(tail)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Valid payload builders & round-trip checkers
+// ---------------------------------------------------------------------------
+
+priv fn WireFuzz.write_key_table(
+    mut out: Vec<u8>,
+    mut tape: std.Tape,
+) -> Vec<spaceman.KeyboardLayout.KeyOutput> {
+    let count = tape.pick(4u64)
+    wire_write_u16(mut out, count.to_u16())
+    let items = Vec.with_capacity<spaceman.KeyboardLayout.KeyOutput>(count)
+    for _ in 0..count {
+        let key_code = WireFuzz.u16_value(mut tape)
+        let shift = tape.bool()
+        let dead = tape.bool()
+        let flags = (if shift { SM_KEY_FLAG_SHIFT } else { 0u8 })
+            | (if dead { SM_KEY_FLAG_DEAD } else { 0u8 })
+        let scalar = WIRE_FUZZ_SCALARS[tape.pick(WIRE_FUZZ_SCALARS.len())]
+        wire_write_u16(mut out, key_code)
+        wire_write_u8(mut out, flags)
+        wire_write_u32(mut out, scalar)
+        items.push(spaceman.KeyboardLayout.KeyOutput {
+            key_code
+            character: std.text.Char(scalar)
+            shift
+            dead
+        })
+    }
+    items
+}
+
+priv fn WireFuzz.write_fingerprint(
+    mut out: Vec<u8>,
+    mut tape: std.Tape,
+) -> spaceman.KeyboardLayout.Fingerprint {
+    let selected_source = WireFuzz.text(mut tape)
+    let layout_source = WireFuzz.text(mut tape)
+    let ascii_source = WireFuzz.text(mut tape)
+    let primary_layout_hash = WireFuzz.u64_value(mut tape)
+    let ascii_layout_hash = WireFuzz.u64_value(mut tape)
+    wire_write_str(mut out, selected_source)
+    wire_write_str(mut out, layout_source)
+    wire_write_str(mut out, ascii_source)
+    wire_write_u64(mut out, primary_layout_hash)
+    wire_write_u64(mut out, ascii_layout_hash)
+    spaceman.KeyboardLayout.Fingerprint {
+        selected_source
+        layout_source
+        ascii_source
+        primary_layout_hash
+        ascii_layout_hash
+    }
+}
+
+priv fn WireFuzz.build_rule_action(mut tape: std.Tape) -> (u8, u8, spaceman.RuleAction) {
+    match tape.pick(5u64) {
+        0 => {
+            let workspace = WireFuzz.workspace(mut tape)
+            (SM_SETTINGS_RULE_ROUTE, workspace.unique_key(), .Route { workspace })
+        }
+        1 => (SM_SETTINGS_RULE_FLOAT, 0u8, .Float)
+        2 => (SM_SETTINGS_RULE_PIN, 0u8, .Pin)
+        3 => (SM_SETTINGS_RULE_TILE, 0u8, .Tile)
+        _ => (SM_SETTINGS_RULE_IGNORE, 0u8, .Ignore)
+    }
+}
+
+priv fn WireFuzz.build_settings_action(
+    mut tape: std.Tape,
+    tag: u8,
+) -> (Vec<u8>, SettingsWindow.Action) {
+    let out = Vec.with_capacity_u8(64u64)
+    wire_write_u8(mut out, tag)
+    let expected: SettingsWindow.Action = if tag == SM_SETTINGS_CMD_CLOSED {
+        .Closed
+    } else if tag == SM_SETTINGS_CMD_SELECT_PANE {
+        let raw = tape.pick(7u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let pane: spaceman.DeepLink.Pane = match settings_pane_from_wire(raw) { .Some(p) => p, .None => .General }
+        .SelectPane { pane }
+    } else if tag == SM_SETTINGS_CMD_TOGGLE_AUTOMATIC {
+        .ToggleAutomatic
+    } else if tag == SM_SETTINGS_CMD_OPEN_ACCESSIBILITY {
+        .OpenAccessibility
+    } else if tag == SM_SETTINGS_CMD_TOGGLE_LAUNCH_AT_LOGIN {
+        .ToggleLaunchAtLogin
+    } else if tag == SM_SETTINGS_CMD_OPEN_LOGIN_ITEMS {
+        .OpenLoginItems
+    } else if tag == SM_SETTINGS_CMD_SET_PAUSE_ON_BUILTIN {
+        let on = tape.bool()
+        wire_write_u8(mut out, if on { 1u8 } else { 0u8 })
+        .SetPauseOnBuiltin { state: if on { .On } else { .Off } }
+    } else if tag == SM_SETTINGS_CMD_SET_HUD_MODE {
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let mode: spaceman.HudMode = match settings_hud_mode_from_wire(raw) { .Some(m) => m, .None => .Off }
+        .SetHudMode { mode }
+    } else if tag == SM_SETTINGS_CMD_SET_HUD_POSITION {
+        let top = tape.bool()
+        wire_write_u8(mut out, if top { SM_HUD_POS_TOP } else { SM_HUD_POS_BOTTOM })
+        .SetHudPosition { position: if top { .Top } else { .Bottom } }
+    } else if tag == SM_SETTINGS_CMD_SET_MENU_BAR_ICON {
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let icon: spaceman.MenuBarIcon = if raw == SM_SETTINGS_MENU_FULL {
+            .Full
+        } else if raw == SM_SETTINGS_MENU_COMPACT {
+            .Compact
+        } else {
+            .Off
+        }
+        .SetMenuBarIcon { icon }
+    } else if tag == SM_SETTINGS_CMD_SET_MOUSE_FOLLOWS {
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let mode: spaceman.MouseFollowsFocus = if raw == SM_SETTINGS_MFF_OFF {
+            .Off
+        } else if raw == SM_SETTINGS_MFF_DISPLAY {
+            .Display
+        } else {
+            .Window
+        }
+        .SetMouseFollowsFocus { mode }
+    } else if tag == SM_SETTINGS_CMD_OPEN_CONFIG {
+        .OpenConfig
+    } else if tag == SM_SETTINGS_CMD_REVEAL_CONFIG {
+        .RevealConfig
+    } else if tag == SM_SETTINGS_CMD_QUIT {
+        .Quit
+    } else if tag == SM_SETTINGS_CMD_SET_LAYOUT {
+        let cols = tape.bool()
+        wire_write_u8(mut out, if cols { SM_SETTINGS_LAYOUT_COLUMNS } else { SM_SETTINGS_LAYOUT_DWINDLE })
+        .SetLayout { mode: if cols { .Columns } else { .Dwindle } }
+    } else if tag == SM_SETTINGS_CMD_SET_SPACING {
+        let spacing = spaceman.Spacing {
+            inner: WireFuzz.i32_value(mut tape)
+            top: WireFuzz.i32_value(mut tape)
+            bottom: WireFuzz.i32_value(mut tape)
+            left: WireFuzz.i32_value(mut tape)
+            right: WireFuzz.i32_value(mut tape)
+            single_window_max_width: WireFuzz.i32_value(mut tape)
+            single_window_max_height: WireFuzz.i32_value(mut tape)
+        }
+        wire_write_i32(mut out, spacing.inner)
+        wire_write_i32(mut out, spacing.top)
+        wire_write_i32(mut out, spacing.bottom)
+        wire_write_i32(mut out, spacing.left)
+        wire_write_i32(mut out, spacing.right)
+        wire_write_i32(mut out, spacing.single_window_max_width)
+        wire_write_i32(mut out, spacing.single_window_max_height)
+        .SetSpacing { spacing }
+    } else if tag == SM_SETTINGS_CMD_SET_PER_DISPLAY_WS {
+        let on = tape.bool()
+        wire_write_u8(mut out, if on { 1u8 } else { 0u8 })
+        .SetPerDisplayWorkspaces { state: if on { .On } else { .Off } }
+    } else if tag == SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR {
+        let workspace = WireFuzz.workspace(mut tape)
+        let selector = WireFuzz.text(mut tape)
+        wire_write_workspace(mut out, workspace)
+        wire_write_str(mut out, selector)
+        .SetWorkspaceMonitor { workspace, selector }
+    } else if tag == SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH {
+        let workspace = WireFuzz.workspace(mut tape)
+        let bundle_id = WireFuzz.optional_text(mut tape)
+        wire_write_workspace(mut out, workspace)
+        wire_write_optional_str(mut out, bundle_id)
+        .ToggleWorkspaceLaunch { workspace, bundle_id }
+    } else if tag == SM_SETTINGS_CMD_ADD_RULE {
+        let bundle_id = WireFuzz.text(mut tape)
+        let title_contains = WireFuzz.optional_text(mut tape)
+        let (raw_action, ws_raw, action) = WireFuzz.build_rule_action(mut tape)
+        wire_write_str(mut out, bundle_id)
+        wire_write_optional_str(mut out, title_contains)
+        wire_write_u8(mut out, raw_action)
+        wire_write_u8(mut out, ws_raw)
+        .AddRule { bundle_id, title_contains, action }
+    } else if tag == SM_SETTINGS_CMD_UPDATE_RULE {
+        let index = WireFuzz.u32_value(mut tape)
+        let revision = WireFuzz.u64_value(mut tape)
+        let title_contains = WireFuzz.optional_text(mut tape)
+        let (raw_action, ws_raw, action) = WireFuzz.build_rule_action(mut tape)
+        let keep = tape.bool()
+        wire_write_u32(mut out, index)
+        wire_write_u64(mut out, revision)
+        wire_write_optional_str(mut out, title_contains)
+        wire_write_u8(mut out, raw_action)
+        wire_write_u8(mut out, ws_raw)
+        wire_write_u8(mut out, if keep { 1u8 } else { 0u8 })
+        let title_filter: spaceman.TitleFilterUpdate = if keep {
+            .Keep
+        } else {
+            .Set { value: title_contains }
+        }
+        .UpdateRule { index, revision, title_filter, action }
+    } else if tag == SM_SETTINGS_CMD_REMOVE_RULE {
+        let index = WireFuzz.u32_value(mut tape)
+        let revision = WireFuzz.u64_value(mut tape)
+        wire_write_u32(mut out, index)
+        wire_write_u64(mut out, revision)
+        .RemoveRule { index, revision }
+    } else if tag == SM_SETTINGS_CMD_SET_DEFAULT_FLOAT {
+        let bundle_id = WireFuzz.text(mut tape)
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_str(mut out, bundle_id)
+        wire_write_u8(mut out, raw)
+        let mode: spaceman.DefaultFloatMode = match settings_default_float_mode_from_wire(raw) { .Some(m) => m, .None => .Float }
+        .SetDefaultFloat { bundle_id, mode }
+    } else if tag == SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER {
+        let modifier = WireFuzz.text(mut tape)
+        wire_write_str(mut out, modifier)
+        .SetShortcutModifier { modifier }
+    } else if tag == SM_SETTINGS_CMD_RESET_SHORTCUTS {
+        .ResetShortcuts
+    } else if tag == SM_SETTINGS_CMD_SET_RECORDING {
+        let on = tape.bool()
+        let command = WireFuzz.text(mut tape)
+        wire_write_u8(mut out, if on { 1u8 } else { 0u8 })
+        wire_write_str(mut out, command)
+        .SetRecording { state: if on { .On } else { .Off }, command }
+    } else if tag == SM_SETTINGS_CMD_RECORD_SHORTCUT {
+        let command = WireFuzz.text(mut tape)
+        let key_code = WireFuzz.u16_value(mut tape)
+        let raw_mods = tape.pick(16u64).to_u8()
+        let characters = WireFuzz.text(mut tape)
+        wire_write_str(mut out, command)
+        wire_write_u16(mut out, key_code)
+        wire_write_u8(mut out, raw_mods)
+        wire_write_str(mut out, characters)
+        let modifiers = spaceman.Modifiers {
+            control: (raw_mods & SM_SETTINGS_MOD_CONTROL) != 0u8
+            option: (raw_mods & SM_SETTINGS_MOD_OPTION) != 0u8
+            shift: (raw_mods & SM_SETTINGS_MOD_SHIFT) != 0u8
+            command: (raw_mods & SM_SETTINGS_MOD_COMMAND) != 0u8
+        }
+        .RecordShortcut { command, key_code, modifiers, characters }
+    } else if tag == SM_SETTINGS_CMD_UNBIND_SHORTCUT {
+        let command = WireFuzz.text(mut tape)
+        wire_write_str(mut out, command)
+        .UnbindShortcut { command }
+    } else if tag == SM_SETTINGS_CMD_SET_SWIPE_MODE {
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let mode: SettingsWindow.SwipeMode = match SettingsWindow.SwipeMode.from_wire(raw) { .Some(m) => m, .None => .Off }
+        .SetSwipeMode { mode }
+    } else if tag == SM_SETTINGS_CMD_SET_SWIPE_THRESHOLD {
+        let percent = (3u64 + tape.pick(38u64)).to_u8()
+        wire_write_u8(mut out, percent)
+        let threshold = match try spaceman.Swipe.Threshold.check(percent.to_i64()) {
+            .Ok(value) => value
+            .Err(_) => spaceman.Swipe.Threshold.normal()
+        }
+        .SetSwipeThreshold { threshold }
+    } else if tag == SM_SETTINGS_CMD_SET_LAB {
+        let key = WireFuzz.text(mut tape)
+        let on = tape.bool()
+        wire_write_str(mut out, key)
+        wire_write_u8(mut out, if on { 1u8 } else { 0u8 })
+        .SetLab { key, state: if on { .On } else { .Off } }
+    } else if tag == SM_SETTINGS_CMD_SAVE_SNAPSHOT {
+        .SaveSnapshot
+    } else if tag == SM_SETTINGS_CMD_REVEAL_JOURNAL {
+        .RevealJournal
+    } else if tag == SM_SETTINGS_CMD_REFRESH_ACTIVITY {
+        .RefreshActivity
+    } else if tag == SM_SETTINGS_CMD_DISMISS_ERROR {
+        .DismissError
+    } else if tag == SM_SETTINGS_CMD_CHECK_UPDATES {
+        .CheckForUpdates
+    } else if tag == SM_SETTINGS_CMD_INSTALL_UPDATE {
+        .InstallUpdate
+    } else {
+        .DownloadUpdate
+    }
+    (out, expected)
+}
+
+priv fn WireFuzz.feed_all_blood_decoders(data: [u8]) {
+    match try observe_decode_displays(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_observation(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_window_frames(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_modal_candidates(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_windows_at_point(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_window_owners(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_window_rule_probe(data) { .Ok(_) | .Err(_) => {} }
+    let key_cursor = wire_cursor_new()
+    match try observe_decode_key_table(data, mut key_cursor) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_layout_fingerprint(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_keyboard_layout(data) { .Ok(_) | .Err(_) => {} }
+    match try observe_decode_secure_input(data) { .Ok(_) | .Err(_) => {} }
+    match try settings_decode_action(data) { .Ok(_) | .Err(_) => {} }
+    for kind in WIRE_FUZZ_EVENT_KINDS {
+        match try events_decode_record(kind, data) { .Ok(_) | .Err(_) => {} }
+    }
+    let sticky = if data.len() >= 4u64 { std.bytes.load_u32_le(data, 0u64) } else { 0u32 }
+    let dropped = if data.len() >= 8u64 { std.bytes.load_u32_le(data, 4u64) } else { 0u32 }
+    let batch = events_decode_batch(sticky, dropped, data)
+    assert batch.dropped == dropped
+    assert batch.sticky == StickyFlags.from_bits(sticky)
+    if !data.is_empty() {
+        let first = data[0]
+        match try wire_decode_workspace(first) { .Ok(_) | .Err(_) => {} }
+        match try wire_decode_direction(first) { .Ok(_) | .Err(_) => {} }
+    }
+    let bits = if data.len() >= 4u64 { std.bytes.load_i32_le(data, 0u64) } else { 0i32 }
+    let focus = PermissionGuide.decode_settings_focus(bits)
+    assert focus.settings_frontmost == ((bits & SM_SETTINGS_FRONTMOST) != 0)
+    assert focus.spaceman_active == ((bits & SM_SETTINGS_SPACEMAN_ACTIVE) != 0)
+}
+
+priv fn WireFuzz.check_observe_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec<u8>>) -> bool {
+    let tail = WireFuzz.byte(mut tape)
+
+    // 1. displays (1..=3, guaranteed main display)
+    let disp_count = 1u64 + tape.pick(3u64)
+    let main_at = tape.pick(disp_count)
+    let disp_raw = wire_begin(SM_WIRE_DISPLAYS, 192u64)
+    wire_write_u32(mut disp_raw, disp_count.to_u32())
+    let exp_displays = Vec.with_capacity<spaceman.runtime.DisplayOutput>(disp_count)
+    let exp_bounds = Vec.with_capacity<spaceman.Rect>(disp_count)
+    for i in 0..disp_count {
+        let is_main = i == main_at
+        let visible = WireFuzz.rect(mut tape)
+        let full = WireFuzz.rect(mut tape)
+        let id = WireFuzz.text(mut tape)
+        let name = WireFuzz.text(mut tape)
+        wire_write_u32(mut disp_raw, WireFuzz.u32_value(mut tape))
+        wire_write_u8(mut disp_raw, if is_main { 1u8 } else { 0u8 })
+        wire_write_u8(mut disp_raw, if tape.bool() { 1u8 } else { 0u8 })
+        wire_write_u16(mut disp_raw, WireFuzz.u16_value(mut tape))
+        wire_write_rect(mut disp_raw, visible)
+        wire_write_rect(mut disp_raw, full)
+        wire_write_str(mut disp_raw, id)
+        wire_write_str(mut disp_raw, name)
+        exp_displays.push(spaceman.runtime.DisplayOutput { id, name, frame: visible, is_main })
+        exp_bounds.push(full)
+    }
+    let .Ok(outputs) = try observe_decode_displays(disp_raw) else { return false }
+    if outputs.displays().len() != disp_count || outputs.screens().len() != disp_count { return false }
+    for i in 0..disp_count {
+        if outputs.displays()[i] != exp_displays[i] || outputs.screens()[i] != exp_bounds[i] { return false }
+    }
+    let disp_cut = tape.pick(disp_raw.len())
+    if (try observe_decode_displays(disp_raw[0..disp_cut])).is_ok() { return false }
+    if (try observe_decode_displays(WireFuzz.with_trailing(disp_raw, tail))).is_ok() { return false }
+    samples.push(move disp_raw)
+
+    // 2. observation (Complete, Unavailable, Terminated)
+    let cycle = WireFuzz.u64_value(mut tape)
+    let mouse_down = tape.bool()
+    let app_count = tape.pick(4u64)
+    let obs_raw = wire_begin(SM_WIRE_OBSERVATION, 256u64)
+    wire_write_u64(mut obs_raw, cycle)
+    wire_write_u8(mut obs_raw, if mouse_down { 1u8 } else { 0u8 })
+    wire_write_u32(mut obs_raw, app_count.to_u32())
+    let exp_apps = Vec.with_capacity<spaceman.AppObservation>(app_count)
+    for _ in 0..app_count {
+        let app_id = WireFuzz.app_id(mut tape)
+        let kind = tape.pick(3u64)
+        if kind == 0u64 {
+            let bundle_id = WireFuzz.text(mut tape)
+            let focused: Option<spaceman.PhysicalWindowId> = if tape.bool() {
+                .Some(WireFuzz.window_id(mut tape))
+            } else {
+                .None
+            }
+            let win_count = tape.pick(3u64)
+            wire_write_u8(mut obs_raw, SM_APP_OBS_COMPLETE)
+            wire_write_app_id(mut obs_raw, app_id)
+            wire_write_str(mut obs_raw, bundle_id)
+            match focused {
+                .Some(win) => {
+                    wire_write_u8(mut obs_raw, 1u8)
+                    wire_write_window_id(mut obs_raw, win)
+                }
+                .None => wire_write_u8(mut obs_raw, 0u8)
+            }
+            wire_write_u32(mut obs_raw, win_count.to_u32())
+            let windows = Vec.with_capacity<spaceman.ObservedWindow>(win_count)
+            for _ in 0..win_count {
+                let id = WireFuzz.window_id(mut tape)
+                let frame = WireFuzz.rect(mut tape)
+                let resizable = tape.bool()
+                let title = WireFuzz.optional_text(mut tape)
+                let document = WireFuzz.optional_text(mut tape)
+                wire_write_window_id(mut obs_raw, id)
+                wire_write_rect(mut obs_raw, frame)
+                wire_write_u8(mut obs_raw, if resizable { 1u8 } else { 0u8 })
+                wire_write_optional_str(mut obs_raw, title)
+                wire_write_optional_str(mut obs_raw, document)
+                windows.push(spaceman.ObservedWindow { id, frame, resizable, title, document })
+            }
+            exp_apps.push(.Complete {
+                app: spaceman.ObservedApplication { id: app_id, bundle_id }
+                focused
+                windows
+            })
+        } else if kind == 1u64 {
+            let error = WireFuzz.text(mut tape)
+            wire_write_u8(mut obs_raw, SM_APP_OBS_UNAVAILABLE)
+            wire_write_app_id(mut obs_raw, app_id)
+            wire_write_str(mut obs_raw, error)
+            exp_apps.push(.Unavailable { app: app_id, error })
+        } else {
+            wire_write_u8(mut obs_raw, SM_APP_OBS_TERMINATED)
+            wire_write_app_id(mut obs_raw, app_id)
+            exp_apps.push(.Terminated { app: app_id })
+        }
+    }
+    let .Ok(obs) = try observe_decode_observation(obs_raw) else { return false }
+    if obs.cycle != cycle || obs.mouse_down != mouse_down || obs.applications.len() != app_count {
+        return false
+    }
+    for i in 0..app_count {
+        if obs.applications[i] != exp_apps[i] { return false }
+    }
+    if (try observe_decode_observation(obs_raw[0..tape.pick(obs_raw.len())])).is_ok() { return false }
+    if (try observe_decode_observation(WireFuzz.with_trailing(obs_raw, tail))).is_ok() { return false }
+    samples.push(move obs_raw)
+
+    // 3. window_frames
+    let frame_count = tape.pick(4u64)
+    let frames_raw = wire_begin(SM_WIRE_WINDOW_FRAMES, 128u64)
+    wire_write_u32(mut frames_raw, frame_count.to_u32())
+    let exp_frames = std.BTreeMap.new<u32, spaceman.Rect>()
+    for _ in 0..frame_count {
+        let wid = WireFuzz.u32_value(mut tape)
+        let rect = WireFuzz.rect(mut tape)
+        wire_write_u32(mut frames_raw, wid)
+        wire_write_i32(mut frames_raw, WireFuzz.i32_value(mut tape))
+        wire_write_rect(mut frames_raw, rect)
+        exp_frames.insert(wid, rect)
+    }
+    let .Ok(frames) = try observe_decode_window_frames(frames_raw) else { return false }
+    if frames != exp_frames { return false }
+    if (try observe_decode_window_frames(frames_raw[0..tape.pick(frames_raw.len())])).is_ok() { return false }
+    if (try observe_decode_window_frames(WireFuzz.with_trailing(frames_raw, tail))).is_ok() { return false }
+    samples.push(move frames_raw)
+
+    // 4. modal_candidates
+    let modal_count = tape.pick(4u64)
+    let modal_raw = wire_begin(SM_WIRE_MODAL_CANDIDATES, 160u64)
+    wire_write_u32(mut modal_raw, modal_count.to_u32())
+    let exp_modals = Vec.with_capacity<spaceman.runtime.ModalWindowCandidate>(modal_count)
+    for _ in 0..modal_count {
+        let window = WireFuzz.window_id(mut tape)
+        let frame = WireFuzz.rect(mut tape)
+        let layer = WireFuzz.i64_value(mut tape)
+        wire_write_window_id(mut modal_raw, window)
+        wire_write_rect(mut modal_raw, frame)
+        wire_write_i64(mut modal_raw, layer)
+        exp_modals.push(spaceman.runtime.ModalWindowCandidate { window, frame, layer })
+    }
+    let .Ok(modals) = try observe_decode_modal_candidates(modal_raw) else { return false }
+    if modals != exp_modals { return false }
+    if (try observe_decode_modal_candidates(modal_raw[0..tape.pick(modal_raw.len())])).is_ok() { return false }
+    if (try observe_decode_modal_candidates(WireFuzz.with_trailing(modal_raw, tail))).is_ok() { return false }
+    samples.push(move modal_raw)
+
+    // 5. windows_at_point
+    let hit_count = tape.pick(4u64)
+    let hit_raw = wire_begin(SM_WIRE_WINDOWS_AT_POINT, 128u64)
+    wire_write_u32(mut hit_raw, hit_count.to_u32())
+    let exp_hits = Vec.with_capacity<(spaceman.PhysicalWindowId, spaceman.Rect)>(hit_count)
+    for _ in 0..hit_count {
+        let window = WireFuzz.window_id(mut tape)
+        let frame = WireFuzz.rect(mut tape)
+        wire_write_window_id(mut hit_raw, window)
+        wire_write_rect(mut hit_raw, frame)
+        exp_hits.push((window, frame))
+    }
+    let .Ok(hits) = try observe_decode_windows_at_point(hit_raw) else { return false }
+    if hits != exp_hits { return false }
+    if (try observe_decode_windows_at_point(hit_raw[0..tape.pick(hit_raw.len())])).is_ok() { return false }
+    if (try observe_decode_windows_at_point(WireFuzz.with_trailing(hit_raw, tail))).is_ok() { return false }
+    samples.push(move hit_raw)
+
+    // 6. window_owners
+    let owner_count = tape.pick(4u64)
+    let owner_raw = wire_begin(SM_WIRE_WINDOW_OWNERS, 96u64)
+    wire_write_u32(mut owner_raw, owner_count.to_u32())
+    let exp_owners = std.BTreeMap.new<u32, spaceman.AppInstanceId>()
+    for _ in 0..owner_count {
+        let wid = WireFuzz.u32_value(mut tape)
+        let app = WireFuzz.app_id(mut tape)
+        wire_write_u32(mut owner_raw, wid)
+        wire_write_app_id(mut owner_raw, app)
+        exp_owners.insert(wid, app)
+    }
+    let unresolved_count = tape.pick(4u64)
+    wire_write_u32(mut owner_raw, unresolved_count.to_u32())
+    let exp_unresolved = std.BTreeSet.new<u32>()
+    for _ in 0..unresolved_count {
+        let wid = WireFuzz.u32_value(mut tape)
+        wire_write_u32(mut owner_raw, wid)
+        let _ = exp_unresolved.insert(wid)
+    }
+    let .Ok(owners) = try observe_decode_window_owners(owner_raw) else { return false }
+    if owners.owners != exp_owners || owners.unresolved != exp_unresolved { return false }
+    if (try observe_decode_window_owners(owner_raw[0..tape.pick(owner_raw.len())])).is_ok() { return false }
+    if (try observe_decode_window_owners(WireFuzz.with_trailing(owner_raw, tail))).is_ok() { return false }
+    samples.push(move owner_raw)
+
+    // 7. window_rule_probe
+    let probe_bundle = WireFuzz.text(mut tape)
+    let probe_resolved = tape.bool()
+    let probe_title = WireFuzz.optional_text(mut tape)
+    let probe_raw = wire_begin(SM_WIRE_WINDOW_RULE_PROBE, 64u64)
+    wire_write_str(mut probe_raw, probe_bundle)
+    wire_write_u8(mut probe_raw, if probe_resolved { 1u8 } else { 0u8 })
+    wire_write_optional_str(mut probe_raw, probe_title)
+    let .Ok(probe) = try observe_decode_window_rule_probe(probe_raw) else { return false }
+    if probe.bundle_id != probe_bundle || probe.resolved != probe_resolved || probe.title != probe_title {
+        return false
+    }
+    if (try observe_decode_window_rule_probe(probe_raw[0..tape.pick(probe_raw.len())])).is_ok() { return false }
+    if (try observe_decode_window_rule_probe(WireFuzz.with_trailing(probe_raw, tail))).is_ok() { return false }
+    samples.push(move probe_raw)
+
+    // 8. key_table, layout_fingerprint, keyboard_layout
+    let table_raw = Vec.with_capacity_u8(32u64)
+    let exp_table = WireFuzz.write_key_table(mut table_raw, mut tape)
+    let table_cursor = wire_cursor_new()
+    let .Ok(decoded_table) = try observe_decode_key_table(table_raw, mut table_cursor) else { return false }
+    if decoded_table != exp_table || table_cursor.at != table_raw.len() { return false }
+    let short_cursor = wire_cursor_new()
+    if (try observe_decode_key_table(table_raw[0..tape.pick(table_raw.len())], mut short_cursor)).is_ok() {
+        return false
+    }
+    samples.push(move table_raw)
+
+    let fp_raw = wire_begin(SM_WIRE_KEYBOARD_LAYOUT, 96u64)
+    let exp_fp = WireFuzz.write_fingerprint(mut fp_raw, mut tape)
+    wire_write_u8(mut fp_raw, 1u8)
+    let .Ok(fp) = try observe_decode_layout_fingerprint(fp_raw) else { return false }
+    if fp != exp_fp { return false }
+    if (try observe_decode_layout_fingerprint(fp_raw[0..tape.pick(fp_raw.len())])).is_ok() { return false }
+    if (try observe_decode_layout_fingerprint(WireFuzz.with_trailing(fp_raw, tail))).is_ok() { return false }
+    if (try observe_decode_keyboard_layout(fp_raw)).is_ok() { return false }
+    samples.push(move fp_raw)
+
+    let kb_raw = wire_begin(SM_WIRE_KEYBOARD_LAYOUT, 160u64)
+    let kb_fp = WireFuzz.write_fingerprint(mut kb_raw, mut tape)
+    wire_write_u8(mut kb_raw, 0u8)
+    let primary = WireFuzz.write_key_table(mut kb_raw, mut tape)
+    let option = WireFuzz.write_key_table(mut kb_raw, mut tape)
+    let ascii_fallback = WireFuzz.write_key_table(mut kb_raw, mut tape)
+    let .Ok(layout) = try observe_decode_keyboard_layout(kb_raw) else { return false }
+    let exp_layout = spaceman.KeyboardLayout.new(move kb_fp, move primary, move ascii_fallback, move option)
+    if layout != exp_layout { return false }
+    if (try observe_decode_keyboard_layout(kb_raw[0..tape.pick(kb_raw.len())])).is_ok() { return false }
+    if (try observe_decode_keyboard_layout(WireFuzz.with_trailing(kb_raw, tail))).is_ok() { return false }
+    if (try observe_decode_layout_fingerprint(kb_raw)).is_ok() { return false }
+    samples.push(move kb_raw)
+
+    // 9. secure_input
+    let enabled = tape.bool()
+    let has_holder = tape.bool()
+    let pid = WireFuzz.i32_value(mut tape)
+    let holder_name = WireFuzz.optional_text(mut tape)
+    let sec_raw = wire_begin(SM_WIRE_SECURE_INPUT, 48u64)
+    wire_write_u8(mut sec_raw, if enabled { 1u8 } else { 0u8 })
+    wire_write_u8(mut sec_raw, if has_holder { 1u8 } else { 0u8 })
+    wire_write_i32(mut sec_raw, pid)
+    wire_write_optional_str(mut sec_raw, holder_name)
+    let .Ok(sec) = try observe_decode_secure_input(sec_raw) else { return false }
+    let exp_holder: Option<spaceman.SecureInputHolder> = if has_holder {
+        .Some(spaceman.SecureInputHolder { pid, name: holder_name })
+    } else {
+        .None
+    }
+    if sec.enabled != enabled || sec.holder != exp_holder { return false }
+    if (try observe_decode_secure_input(sec_raw[0..tape.pick(sec_raw.len())])).is_ok() { return false }
+    if (try observe_decode_secure_input(WireFuzz.with_trailing(sec_raw, tail))).is_ok() { return false }
+    samples.push(move sec_raw)
+
+    true
+}
+
+priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec<u8>>) -> bool {
+    let tail = WireFuzz.byte(mut tape)
+    let ring = Vec.with_capacity_u8(256u64)
+
+    // 1. Hotkey
+    let hotkey_id = WireFuzz.u32_value(mut tape)
+    let p_hotkey = Vec.with_capacity_u8(4u64)
+    wire_write_u32(mut p_hotkey, hotkey_id)
+    if (try events_decode_record(SM_EVENT_HOTKEY, p_hotkey[0..tape.pick(p_hotkey.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_HOTKEY, WireFuzz.with_trailing(p_hotkey, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_HOTKEY, p_hotkey)
+    samples.push(move p_hotkey)
+
+    // 2. Key (all 5 sub-kinds)
+    let key_sub = tape.pick(5u64).to_u8()
+    let key_code = WireFuzz.u32_value(mut tape)
+    let key_mods = WireFuzz.u32_value(mut tape)
+    let p_key = Vec.with_capacity_u8(9u64)
+    wire_write_u8(mut p_key, key_sub)
+    wire_write_u32(mut p_key, key_code)
+    wire_write_u32(mut p_key, key_mods)
+    if (try events_decode_record(SM_EVENT_KEY, p_key[0..tape.pick(p_key.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_KEY, WireFuzz.with_trailing(p_key, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_KEY, p_key)
+    samples.push(move p_key)
+
+    // 3. TouchReport (0..=4 contacts, edge floats incl. NaN)
+    let at_sec = WireFuzz.f64_value(mut tape)
+    let ptr_x = WireFuzz.i32_value(mut tape)
+    let ptr_y = WireFuzz.i32_value(mut tape)
+    let touch_flags = tape.pick(128u64).to_u8()
+    let has_ids = (touch_flags & SM_TOUCH_FLAG_HAS_IDS) != 0u8
+    let contact_count = tape.pick(5u64)
+    let began = tape.pick(contact_count + 1u64)
+    let p_touch = Vec.with_capacity_u8(19u64 + contact_count * 24u64)
+    wire_write_f64(mut p_touch, at_sec)
+    wire_write_i32(mut p_touch, ptr_x)
+    wire_write_i32(mut p_touch, ptr_y)
+    wire_write_u8(mut p_touch, touch_flags)
+    wire_write_u8(mut p_touch, began.to_u8())
+    wire_write_u8(mut p_touch, contact_count.to_u8())
+    let exp_pts = Vec.with_capacity<(f64, f64)>(contact_count)
+    let exp_ids = Vec.with_capacity<u64>(contact_count)
+    for _ in 0..contact_count {
+        let cx = WireFuzz.f64_value(mut tape)
+        let cy = WireFuzz.f64_value(mut tape)
+        let cid = WireFuzz.u64_value(mut tape)
+        wire_write_f64(mut p_touch, cx)
+        wire_write_f64(mut p_touch, cy)
+        wire_write_u64(mut p_touch, cid)
+        exp_pts.push((cx, cy))
+        exp_ids.push(cid)
+    }
+    if (try events_decode_record(SM_EVENT_TOUCH_REPORT, p_touch[0..tape.pick(p_touch.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_TOUCH_REPORT, WireFuzz.with_trailing(p_touch, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_TOUCH_REPORT, p_touch)
+    samples.push(move p_touch)
+
+    // 4. StatusAction (all 10 commands)
+    let status_cmd = (1u64 + tape.pick(10u64)).to_u8()
+    let status_ws = WireFuzz.workspace(mut tape)
+    let p_status = Vec.with_capacity_u8(2u64)
+    wire_write_u8(mut p_status, status_cmd)
+    wire_write_workspace(mut p_status, status_ws)
+    if (try events_decode_record(SM_EVENT_STATUS_ACTION, p_status[0..tape.pick(p_status.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_STATUS_ACTION, WireFuzz.with_trailing(p_status, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_STATUS_ACTION, p_status)
+    samples.push(move p_status)
+
+    // 5. OpenUrl
+    let url = WireFuzz.text(mut tape)
+    let p_url = Vec.with_capacity_u8(32u64)
+    wire_write_str(mut p_url, url)
+    if (try events_decode_record(SM_EVENT_OPEN_URL, p_url[0..tape.pick(p_url.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_OPEN_URL, WireFuzz.with_trailing(p_url, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_OPEN_URL, p_url)
+    samples.push(move p_url)
+
+    // 6. Hud (all 7 sub-kinds)
+    let hud_sub = tape.pick(7u64).to_u8()
+    let hud_slot = WireFuzz.byte(mut tape)
+    let hud_ws = WireFuzz.workspace(mut tape)
+    let hud_val = if hud_sub == SM_HUD_EV_MENU_PICK {
+        (1u64 + tape.pick(4u64)).to_u8()
+    } else if tape.bool() {
+        1u8
+    } else {
+        0u8
+    }
+    let hud_x = WireFuzz.f32_value(mut tape)
+    let hud_y = WireFuzz.f32_value(mut tape)
+    let hud_bundle = WireFuzz.text(mut tape)
+    let p_hud = Vec.with_capacity_u8(40u64)
+    wire_write_u8(mut p_hud, hud_sub)
+    wire_write_u8(mut p_hud, hud_slot)
+    wire_write_workspace(mut p_hud, hud_ws)
+    wire_write_u8(mut p_hud, hud_val)
+    wire_write_f32(mut p_hud, hud_x)
+    wire_write_f32(mut p_hud, hud_y)
+    wire_write_u8(mut p_hud, 1u8)
+    wire_write_str(mut p_hud, hud_bundle)
+    if (try events_decode_record(SM_EVENT_HUD, p_hud[0..tape.pick(p_hud.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_HUD, WireFuzz.with_trailing(p_hud, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_HUD, p_hud)
+    samples.push(move p_hud)
+
+    // 7. OverlayAction (all 5 commands)
+    let ov_cmd = (1u64 + tape.pick(5u64)).to_u8()
+    let ov_win = WireFuzz.window_id(mut tape)
+    let ov_arg = if ov_cmd == SM_OVERLAY_CMD_MOVE_TO {
+        WireFuzz.workspace(mut tape).unique_key()
+    } else if ov_cmd == SM_OVERLAY_CMD_SWAP {
+        tape.pick(4u64).to_u8()
+    } else {
+        0u8
+    }
+    let p_ov = Vec.with_capacity_u8(18u64)
+    wire_write_u8(mut p_ov, ov_cmd)
+    wire_write_window_id(mut p_ov, ov_win)
+    wire_write_u8(mut p_ov, ov_arg)
+    if (try events_decode_record(SM_EVENT_OVERLAY_ACTION, p_ov[0..tape.pick(p_ov.len())])).is_ok() { return false }
+    if (try events_decode_record(SM_EVENT_OVERLAY_ACTION, WireFuzz.with_trailing(p_ov, tail))).is_ok() { return false }
+    events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p_ov)
+    samples.push(move p_ov)
+
+    // 8. SettingsAction (random tag inside batch; all 38 tags checked directly below)
+    let batch_tag = (1u64 + tape.pick(38u64)).to_u8()
+    let (p_set, exp_set) = WireFuzz.build_settings_action(mut tape, batch_tag)
+    events_test_push_frame(mut ring, SM_EVENT_SETTINGS_ACTION, p_set)
+    samples.push(move p_set)
+
+    let sticky_bits = WireFuzz.u32_value(mut tape)
+    let dropped = WireFuzz.u32_value(mut tape)
+    let batch = events_decode_batch(sticky_bits, dropped, ring)
+    if batch.malformed != 0u32 || batch.dropped != dropped || batch.events.len() != 8u64 {
+        return false
+    }
+    if batch.sticky != StickyFlags.from_bits(sticky_bits) { return false }
+    match batch.events[0] {
+        .Hotkey { id } => if id != hotkey_id { return false }
+        _ => return false
+    }
+    let key_ok = match batch.events[1] {
+        .Key { event } => match event {
+            .OptionChord { key_code: kc, modifiers: m } => key_sub == SM_KEY_SUB_OPTION_CHORD && kc == key_code && m == key_mods
+            .OptionDown { modifiers: m } => key_sub == SM_KEY_SUB_OPTION_DOWN && m == key_mods
+            .CommandUp => key_sub == SM_KEY_SUB_COMMAND_UP
+            .TapDisabled { reason: .Timeout } => key_sub == SM_KEY_SUB_TAP_DISABLED_TIMEOUT
+            .TapDisabled { reason: .UserInput } => key_sub == SM_KEY_SUB_TAP_DISABLED_USER
+        }
+        _ => false
+    }
+    if !key_ok { return false }
+    let touch_ok = match batch.events[2] {
+        .Touch { sample } => {
+            let header_ok = std.f64.to_bits(sample.at_sec) == std.f64.to_bits(at_sec)
+                && sample.pointer == (ptr_x, ptr_y)
+                && sample.button_down == ((touch_flags & SM_TOUCH_FLAG_BUTTON_DOWN) != 0u8)
+                && sample.natural_scroll == ((touch_flags & SM_TOUCH_FLAG_NATURAL_SCROLL) != 0u8)
+                && sample.pointer_pressed == ((touch_flags & SM_TOUCH_FLAG_POINTER_PRESSED) != 0u8)
+                && sample.pointer_released == ((touch_flags & SM_TOUCH_FLAG_POINTER_RELEASED) != 0u8)
+                && sample.tap_reset == ((touch_flags & SM_TOUCH_FLAG_TAP_RESET) != 0u8)
+                && sample.report.lifted == ((touch_flags & SM_TOUCH_FLAG_LIFTED) != 0u8)
+                && sample.report.began == began
+                && sample.report.touch_count == contact_count
+                && sample.report.identity_count == (if has_ids { contact_count } else { 0u64 })
+            let pts_ok = true
+            for i in 0..contact_count {
+                let got = sample.report.touching[i]
+                let want = exp_pts[i]
+                if std.f64.to_bits(got.0) != std.f64.to_bits(want.0)
+                    || std.f64.to_bits(got.1) != std.f64.to_bits(want.1) {
+                    pts_ok = false
+                }
+                if has_ids && sample.report.identities[i] != exp_ids[i] {
+                    pts_ok = false
+                }
+            }
+            header_ok && pts_ok
+        }
+        _ => false
+    }
+    if !touch_ok { return false }
+    let .Ok(exp_status) = try events_decode_status_action(status_cmd, status_ws.unique_key()) else { return false }
+    match batch.events[3] {
+        .StatusAction { action } => if action != exp_status { return false }
+        _ => return false
+    }
+    match batch.events[4] {
+        .OpenUrl { url: got_url } => if got_url != url { return false }
+        _ => return false
+    }
+    let hud_ok = match batch.events[5] {
+        .Hud { event } => match event {
+            .HoverCapsule { slot, hovered } => hud_sub == SM_HUD_EV_HOVER_CAPSULE && slot == hud_slot && hovered == (hud_val != 0u8)
+            .SwitchWorkspace { slot, workspace } => hud_sub == SM_HUD_EV_SWITCH_WORKSPACE && slot == hud_slot && workspace == hud_ws
+            .SecondaryClick { slot, workspace, x, y, bundle_id } => {
+                hud_sub == SM_HUD_EV_SECONDARY_CLICK && slot == hud_slot && workspace == hud_ws
+                    && std.f32.to_bits(x) == std.f32.to_bits(hud_x)
+                    && std.f32.to_bits(y) == std.f32.to_bits(hud_y)
+                    && bundle_id == hud_bundle
+            }
+            .MenuClosed { slot } => hud_sub == SM_HUD_EV_MENU_CLOSED && slot == hud_slot
+            .MenuPick { slot, workspace, action, bundle_id } => {
+                hud_sub == SM_HUD_EV_MENU_PICK && slot == hud_slot && workspace == hud_ws
+                    && action.to_raw() == hud_val && bundle_id == hud_bundle
+            }
+            .Drawn { slot } => hud_sub == SM_HUD_EV_DRAWN && slot == hud_slot
+            .DisplayDisconnected { slot } => hud_sub == SM_HUD_EV_DISPLAY_DISCONNECTED && slot == hud_slot
+        }
+        _ => false
+    }
+    if !hud_ok { return false }
+    let .Ok(exp_ov) = try events_decode_overlay_action(ov_cmd, ov_win, ov_arg) else { return false }
+    match batch.events[6] {
+        .OverlayAction { command } => if command != exp_ov { return false }
+        _ => return false
+    }
+    match batch.events[7] {
+        .SettingsAction { action } => if action != exp_set { return false }
+        _ => return false
+    }
+
+    // Truncating the final byte or appending 1 trailing byte must report malformed.
+    if events_decode_batch(0u32, 0u32, ring[0..ring.len() - 1u64]).malformed != 1u32 { return false }
+    if events_decode_batch(0u32, 0u32, WireFuzz.with_trailing(ring, tail)).malformed != 1u32 { return false }
+    samples.push(move ring)
+
+    // Exhaustively round-trip all 38 settings action tags + exact framing.
+    for raw_tag in 1u64..39u64 {
+        let (encoded, expected) = WireFuzz.build_settings_action(mut tape, raw_tag.to_u8())
+        let .Ok(decoded) = try settings_decode_action(encoded) else { return false }
+        if decoded != expected { return false }
+        if (try settings_decode_action(encoded[0..tape.pick(encoded.len())])).is_ok() { return false }
+        if (try settings_decode_action(WireFuzz.with_trailing(encoded, tail))).is_ok() { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Property trials
+// ---------------------------------------------------------------------------
+
+priv fn WireFuzz.arbitrary_and_mutated_trial(mut tape: std.Tape) -> bool {
+    // (a) Completely random byte slices (0..=256 bytes).
+    let raw = WireFuzz.random_bytes(mut tape, 256u64)
+    WireFuzz.feed_all_blood_decoders(raw)
+
+    // (b) Valid-header SMW1 frames with arbitrary kind/version and random or huge-count body.
+    let kind = WIRE_FUZZ_KINDS[tape.pick(WIRE_FUZZ_KINDS.len())]
+    let version = if tape.pick(4u64) == 0u64 { WireFuzz.u16_value(mut tape) } else { SM_WIRE_VERSION }
+    let framed = Vec.with_capacity_u8(96u64)
+    wire_write_u32(mut framed, SM_WIRE_MAGIC)
+    wire_write_u16(mut framed, version)
+    wire_write_u16(mut framed, kind)
+    if tape.bool() {
+        wire_write_u32(mut framed, WIRE_FUZZ_HUGE_COUNTS[tape.pick(WIRE_FUZZ_HUGE_COUNTS.len())])
+    }
+    let body = WireFuzz.random_bytes(mut tape, 64u64)
+    framed.push_bytes(body)
+    WireFuzz.feed_all_blood_decoders(framed)
+
+    // (c) Valid encoded payloads (exact framing verified) then mutated once and twice.
+    let samples = Vec.with_capacity<Vec<u8>>(24u64)
+    if !WireFuzz.check_observe_roundtrip(mut tape, mut samples) { return false }
+    if !WireFuzz.check_events_roundtrip(mut tape, mut samples) { return false }
+    let sample_index = tape.pick(samples.len())
+    let mutated = WireFuzz.mutate(mut tape, samples[sample_index])
+    WireFuzz.feed_all_blood_decoders(mutated)
+    let double_mutated = WireFuzz.mutate(mut tape, mutated)
+    WireFuzz.feed_all_blood_decoders(double_mutated)
+
+    // (d) Settings action strictly enforces the 4096-byte payload cap.
+    let oversized = Vec.with_capacity_u8(SM_EVENT_MAX_PAYLOAD + 1u64)
+    wire_write_u8(mut oversized, SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER)
+    wire_write_u32(mut oversized, (SM_EVENT_MAX_PAYLOAD - 4u64).to_u32())
+    for _ in 0..(SM_EVENT_MAX_PAYLOAD - 4u64) {
+        oversized.push(0x61u8)
+    }
+    if (try settings_decode_action(oversized)).is_ok() { return false }
+    true
+}
+
+priv fn WireFuzz.roundtrip_trial(mut tape: std.Tape) -> bool {
+    let samples = Vec.with_capacity<Vec<u8>>(16u64)
+    if !WireFuzz.check_observe_roundtrip(mut tape, mut samples) { return false }
+    if !WireFuzz.check_events_roundtrip(mut tape, mut samples) { return false }
+    let ws = WireFuzz.workspace(mut tape)
+    if (try wire_decode_workspace(ws.unique_key())) != .Ok(ws) { return false }
+    let raw_ws = WireFuzz.byte(mut tape)
+    let ws_valid = raw_ws >= 1u8 && raw_ws.to_u64() <= spaceman.WORKSPACE_TOTAL_SLOTS
+    if (try wire_decode_workspace(raw_ws)).is_ok() != ws_valid { return false }
+    let raw_dir = WireFuzz.byte(mut tape)
+    if (try wire_decode_direction(raw_dir)).is_ok() != (raw_dir <= SM_DIR_RIGHT) { return false }
+    true
+}
+
+priv fn WireFuzz.random_settings_snapshot(mut tape: std.Tape) -> SettingsWindow.Snapshot {
+    let snap = settings_test_full_snapshot()
+    snap.appearance = match tape.pick(3u64) { 0 => .System, 1 => .Dark, _ => .Light }
+    snap.reduce_motion = tape.bool()
+    snap.accessibility = tape.bool()
+    snap.automatic = tape.bool()
+    snap.hud_enabled = tape.bool()
+    snap.per_display_workspaces = tape.bool()
+    snap.trackpad_swipe = tape.bool()
+    snap.preview_overlay = match tape.pick(4u64) {
+        0 => .None
+        1 => .Some(.Search)
+        2 => .Some(.Filter)
+        _ => .Some(.Recording)
+    }
+    snap.version = WireFuzz.text(mut tape)
+    snap.banner = match tape.pick(4u64) {
+        0 => .None
+        1 => .Some(SettingsWindow.Banner { kind: .Config, message: WireFuzz.text(mut tape) })
+        2 => .Some(SettingsWindow.Banner { kind: .Ui, message: WireFuzz.text(mut tape) })
+        _ => .Some(SettingsWindow.Banner { kind: .Agent, message: WireFuzz.text(mut tape) })
+    }
+    snap.login_status = match tape.pick(4u64) {
+        0 => .Off
+        1 => .On
+        2 => .NeedsApproval
+        _ => .Failed { message: WireFuzz.text(mut tape) }
+    }
+    snap.hud_style = if tape.bool() { .Icons } else { .Layouts }
+    snap.hud_position = if tape.bool() { .Bottom } else { .Top }
+    snap.menu_bar_icon = match tape.pick(3u64) { 0 => .Full, 1 => .Compact, _ => .Off }
+    snap.mouse_follows_focus = match tape.pick(3u64) { 0 => .Off, 1 => .Display, _ => .Window }
+    snap.layout_mode = if tape.bool() { .Dwindle } else { .Columns }
+    snap.swipe_fingers = if tape.bool() { .Three } else { .Four }
+    let percent = (3u64 + tape.pick(38u64)).to_i64()
+    snap.swipe_threshold = match try spaceman.Swipe.Threshold.check(percent) {
+        .Ok(value) => value
+        .Err(_) => spaceman.Swipe.Threshold.normal()
+    }
+    snap.update_status = match tape.pick(12u64) {
+        0 => .Unavailable
+        1 => .SourceBuild
+        2 => .Idle
+        3 => .Checking
+        4 => .UpToDate
+        5 => .Downloading
+        6 => .Ready { version: WireFuzz.text(mut tape) }
+        7 => .Switch { channel: WireFuzz.text(mut tape), version: WireFuzz.text(mut tape) }
+        8 => .Download { version: WireFuzz.text(mut tape) }
+        9 => .Installing
+        10 => .NeedsReopen { version: WireFuzz.text(mut tape) }
+        _ => .Failed
+    }
+    snap.update_channel = match tape.pick(4u64) {
+        0 => .None
+        1 => .Some(.Beta)
+        2 => .Some(.Stable)
+        _ => .Some(.Dev)
+    }
+    // Intentionally randomized for every status to verify encoder normalization to None.
+    snap.update_detail = WireFuzz.optional_text(mut tape)
+    snap.spacing = spaceman.Spacing {
+        inner: WireFuzz.i32_value(mut tape)
+        top: WireFuzz.i32_value(mut tape)
+        bottom: WireFuzz.i32_value(mut tape)
+        left: WireFuzz.i32_value(mut tape)
+        right: WireFuzz.i32_value(mut tape)
+        single_window_max_width: WireFuzz.i32_value(mut tape)
+        single_window_max_height: WireFuzz.i32_value(mut tape)
+    }
+    snap.rules_revision = WireFuzz.u64_value(mut tape)
+    snap.recorder_state = match tape.pick(3u64) { 0 => .Idle, 1 => .Saved, _ => .Refused }
+    snap.recorder_seq = WireFuzz.u32_value(mut tape)
+    snap.recorder_command = WireFuzz.optional_text(mut tape)
+    snap.recorder_message = WireFuzz.optional_text(mut tape)
+    if tape.bool() { snap.activity = .None }
+    if tape.bool() { snap.rules = [] }
+    if tape.bool() { snap.active_workspaces = [] }
+    snap
+}
+
+priv fn WireFuzz.probe_native(
+    mut tape: std.Tape,
+    payload: [u8],
+) -> bool needs { TestNative, std.mem.Arena } {
+    if !(std.os.target() is .MacOs) {
+        return true
+    }
+    let counts: [u32] = std.slice.new<u32>(if tape.bool() { 10u64 } else { 1u64 }, 0u32)
+    let set_rc = TestNative.test_settings_decode(payload, mut counts)
+    if set_rc != SM_OK && set_rc != SM_ERR_INVALID && set_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let cls = TestNative.test_classify(payload)
+    if cls != 0xFFFF_FFFFu32 && cls >= (1u32 << 9) { return false }
+
+    let scroll_cap = if tape.bool() { 64u64 } else { 1u64 }
+    let scroll_out: [u8] = std.slice.new<u8>(scroll_cap, 0u8)
+    let scroll_rc = TestNative.test_suppress_scroll(payload, mut scroll_out)
+    if scroll_rc < 0i32 && scroll_rc != SM_ERR_INVALID && scroll_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    if scroll_rc >= 0i32 && scroll_rc.to_u64() > scroll_cap { return false }
+
+    let strip = TestNative.test_should_strip_option(payload)
+    if strip != 0u8 && strip != 1u8 && strip != 0xFFu8 { return false }
+
+    let guide_rc = TestNative.test_guide_analyze_windows(payload)
+    if (guide_rc < 0i32 || guide_rc > 3i32) && guide_rc != SM_ERR_INVALID && guide_rc != SM_ERR_FAILED {
+        return false
+    }
+    let tabs_rc = TestNative.test_tabs_classify(payload)
+    if (tabs_rc < 0i32 || tabs_rc > 2i32) && tabs_rc != SM_ERR_INVALID { return false }
+
+    let hover_wid: u32 = 0u32
+    let hover_rc = TestNative.test_hover_target(payload, mut hover_wid)
+    if hover_rc != SM_OK && hover_rc != SM_ERR_NOT_FOUND
+        && hover_rc != SM_ERR_INVALID && hover_rc != SM_ERR_FAILED {
+        return false
+    }
+    let expose_rc = TestNative.test_expose_overlay(payload)
+    if expose_rc != 0i32 && expose_rc != 1i32
+        && expose_rc != SM_ERR_INVALID && expose_rc != SM_ERR_FAILED {
+        return false
+    }
+
+    let focus_calls: [u8] = std.slice.new<u8>(32u64, 0u8)
+    let focus_info: [u32] = std.slice.new<u32>(6u64, 0u32)
+    let focus_rc = TestNative.test_focus_sequence(payload, mut focus_calls, mut focus_info)
+    if (focus_rc < 0i32 || focus_rc > 32i32)
+        && focus_rc != SM_ERR_INVALID && focus_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+
+    let obs_mode = tape.pick(6u64).to_u8()
+    let obs_cap = if tape.bool() { 256u64 } else { 1u64 }
+    let obs_out: [u8] = std.slice.new<u8>(obs_cap, 0u8)
+    let obs_info: [u32] = std.slice.new<u32>(5u64, 0u32)
+    let obs_rc = TestNative.test_observe_pure(obs_mode, payload, mut obs_out, mut obs_info)
+    if obs_rc != SM_OK && obs_rc != SM_ERR_INVALID
+        && obs_rc != SM_ERR_BUFFER_TOO_SMALL && obs_rc != SM_ERR_FAILED {
+        return false
+    }
+    if obs_mode == 0u8 && obs_rc == SM_OK && obs_info[0].to_u64() > obs_cap { return false }
+
+    let in_mode = tape.pick(6u64).to_u8()
+    let in_a = WireFuzz.u64_value(mut tape)
+    let in_b = WireFuzz.u64_value(mut tape)
+    let in_cap = if tape.bool() { 256u64 } else { 1u64 }
+    let in_out: [u8] = std.slice.new<u8>(in_cap, 0u8)
+    let in_val: u64 = 0u64
+    let in_rc = TestNative.test_input_pure(in_mode, in_a, in_b, payload, mut in_out, mut in_val)
+    if in_rc != SM_OK && in_rc != SM_ERR_NOT_FOUND
+        && in_rc != SM_ERR_INVALID && in_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    if in_mode == 2u8 && in_rc == SM_OK && in_val > in_cap { return false }
+    true
+}
+
+priv fn WireFuzz.native_decoders_trial(mut tape: std.Tape) -> bool needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return true
+    }
+    provide { std.mem.Arena } {
+        let random = WireFuzz.random_bytes(mut tape, 192u64)
+        if !WireFuzz.probe_native(mut tape, random) { return false }
+        let mutated_random = WireFuzz.mutate(mut tape, random)
+        if !WireFuzz.probe_native(mut tape, mutated_random) { return false }
+
+        // Valid SettingsWindow encoded payload must decode with SM_OK, and reject truncation/tail.
+        let snap = WireFuzz.random_settings_snapshot(mut tape)
+        let command: SettingsWindow.Command = match tape.pick(3u64) {
+            0 => {
+                let pane: Option<spaceman.DeepLink.Pane> = if tape.bool() { settings_pane_from_wire(tape.pick(7u64).to_u8()) } else { .None }
+                .Open { pane, highlight: WireFuzz.optional_text(mut tape), snapshot: snap }
+            }
+            1 => .Update { snapshot: snap }
+            _ => .Close
+        }
+        let encoded = settings_encode(command)
+        let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+        if TestNative.test_settings_decode(encoded, mut counts) != SM_OK { return false }
+        let cut = tape.pick(encoded.len())
+        if TestNative.test_settings_decode(encoded[0..cut], mut counts) != SM_ERR_INVALID {
+            return false
+        }
+        let trailing = WireFuzz.with_trailing(encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_settings_decode(trailing, mut counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_settings = WireFuzz.mutate(mut tape, encoded)
+        WireFuzz.probe_native(mut tape, mutated_settings)
+    }
+}
+
+test "property: macos SMW1 Blood decoders survive arbitrary and mutated bytes" {
+    verify.property(verify.TrialOptions {
+        name: "MacosWire.blood_decoders_arbitrary_and_mutated"
+        seed: 0x50AC_D101u64
+        trials: 150u64
+        shrink_replays: 64u64
+    }) { tape => WireFuzz.arbitrary_and_mutated_trial(mut tape) }
+}
+
+test "property: macos SMW1 Blood decoders round-trip valid payloads losslessly" {
+    verify.property(verify.TrialOptions {
+        name: "MacosWire.blood_decoders_roundtrip"
+        seed: 0x50AC_D102u64
+        trials: 150u64
+        shrink_replays: 64u64
+    }) { tape => WireFuzz.roundtrip_trial(mut tape) }
+}
+
+test "property: macos native C test-hook decoders reject malformed inputs cleanly" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        verify.property(verify.TrialOptions {
+            name: "MacosWire.native_decoders_no_ub"
+            seed: 0x50AC_D103u64
+            trials: 150u64
+            shrink_replays: 64u64
+        }) { tape => WireFuzz.native_decoders_trial(mut tape) }
+    }
+}

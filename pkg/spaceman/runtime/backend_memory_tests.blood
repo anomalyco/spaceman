@@ -1,0 +1,2235 @@
+/// Deterministic in-memory `Backend.Memory` layer, `Backend.TestControl` service, shared test
+/// fixture builders (ported from oracle `src/app/tests.rs` and `src/app/tests/support.rs`), and
+/// core runtime/parking/privacy smoke tests.
+///
+/// Zero capabilities, zero FFI, zero unsafe, zero wall-clock or filesystem access.
+namespace spaceman.runtime
+
+/// Initial virtual monotonic clock (100 seconds) so `instant_sub` has headroom in tests.
+priv const FAKE_CLOCK_START_NS: u64 = 100_000_000_000
+/// Initial virtual wall clock in Unix milliseconds (2023-11-14T22:13:20Z).
+priv const FAKE_UNIX_MILLIS_START: u64 = 1_700_000_000_000
+/// Default fake agent PID, chosen well above small synthetic test app PIDs (e.g. 1..100).
+priv const FAKE_AGENT_PID: u32 = 999_999
+
+/// Recorded side-effecting `Backend` call, matching oracle `FakeBackend`'s `BackendCall` order and
+/// variants so sequence assertions keep exact parity.
+@derive(Eq, Show)
+pub enum BackendCall {
+    Persist
+    SetPosition { window: spaceman.PhysicalWindowId, target: spaceman.Rect }
+    Apply { window: spaceman.PhysicalWindowId, target: spaceman.Rect }
+    Raise { window: spaceman.PhysicalWindowId }
+    Focus { window: spaceman.PhysicalWindowId }
+    WarpPointer { point: (i32, i32) }
+    DetachTab { window: spaceman.PhysicalWindowId }
+    LaunchApplication { bundle_id: str }
+}
+
+/// What pressing "Move Tab to New Window" does in the fake app.
+@derive(Copy, Eq, Show)
+priv enum FakeTabDetach {
+    /// Chromium: the tab opens in a new window at this frame, which takes focus.
+    NewWindow { window: spaceman.PhysicalWindowId, frame: spaceman.Rect }
+    /// AppKit tab group: the tab's own window moves to `moved_to` and keeps focus; the group's
+    /// next tab, `next`, shows in its old place.
+    TabGroup { next: spaceman.PhysicalWindowId, moved_to: spaceman.Rect }
+    /// Pressed, but no window has appeared yet.
+    Silent
+    /// `AXPress` failed.
+    Failed
+}
+
+/// Portable, cloneable predicate replacing oracle `Option<fn(Rect) -> bool>` for
+/// `FakeBackendState.refuses_position` (position writes macOS clamps back, leaving the window
+/// where it was).
+@derive(Copy, Eq, Show)
+priv enum FakePositionRefusal {
+    All
+    Exact { rect: spaceman.Rect }
+    WidthEquals { width: i32 }
+    HeightEquals { height: i32 }
+    XLessThan { x: i32 }
+    XGreaterOrEqual { x: i32 }
+    XNotEquals { x: i32 }
+    YLessThan { y: i32 }
+    YNotEquals { y: i32 }
+    CenterOutside { bounds: spaceman.Rect }
+}
+
+priv fn FakePositionRefusal.matches(rule: FakePositionRefusal, target: spaceman.Rect) -> bool {
+    match rule {
+        .All => true
+        .Exact { rect } => target == rect
+        .WidthEquals { width } => target.width == width
+        .HeightEquals { height } => target.height == height
+        .XLessThan { x } => target.x < x
+        .XGreaterOrEqual { x } => target.x >= x
+        .XNotEquals { x } => target.x != x
+        .YLessThan { y } => target.y < y
+        .YNotEquals { y } => target.y != y
+        .CenterOutside { bounds } => !bounds.contains_center(target)
+    }
+}
+
+/// Mutable state behind `Backend.Memory`, accessible across all `*_tests.blood` files in
+/// `namespace spaceman.runtime` via `Backend.TestControl.snapshot_state` / `replace_state` or
+/// `fake_update_state` / `fake_inspect_state`.
+pub struct FakeBackendState {
+    // Observation, liveness, and window geometry
+    priv apps_confirming_no_windows: std.BTreeSet<spaceman.AppInstanceId>
+    priv close_probes: Vec<spaceman.AppInstanceId>
+    /// Windows whose app is hidden or which are minimized.
+    priv set_aside: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Windows in macOS native fullscreen, on their own Space.
+    priv native_fullscreen: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Windows asked about native fullscreen, in order.
+    priv native_fullscreen_probes: Vec<spaceman.PhysicalWindowId>
+    priv frames: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    priv server_frames: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    /// Lagging window-server reveals: after `polls` calls to `window_server_frame(window)`, sets
+    /// `server_frames[window]` to the given frame.
+    priv reveal_after_polls: std.BTreeMap<spaceman.PhysicalWindowId, (u64, spaceman.Rect)>
+    /// Windows the window server still lists but has ordered out (closed windows an app keeps
+    /// alive, minimized windows, other Spaces).
+    priv ordered_out: std.BTreeSet<u32>
+    /// Simulates apps whose real window movement lags position writes.
+    priv frozen_server_frames: bool
+    priv focused: Option<spaceman.PhysicalWindowId>
+    priv frontmost: Option<spaceman.AppInstanceId>
+    /// The frontmost app's focus is Finder's desktop (a desktop item selected).
+    priv focus_on_desktop: bool
+    priv observation: Option<spaceman.NativeObservation>
+    /// Optional FIFO queue of observations consumed before falling back to `observation`.
+    priv snapshot_queue: Vec<spaceman.NativeObservation>
+    /// Optional one-shot or sticky error returned by `snapshot`.
+    priv snapshot_error: Option<Backend.Error>
+    /// Off-screen windows classified as ignored chrome (e.g. posframe or non-dialog overlay).
+    priv ignored_offscreen: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Simulated `CGWindowLayer` by window ID (default 0; 3 for JDialog, 8 for AppKit modal).
+    priv window_layers: std.BTreeMap<u32, i64>
+    priv server_snapshot_unavailable: bool
+    priv window_server_frames_calls: u64
+    priv fail_window_server_frames_on_call: Option<u64>
+    priv window_owners_unavailable: bool
+    priv unresolved_window_owners: std.BTreeSet<u32>
+    priv server_frames_calls: u64
+    priv rescuable_probes: u64
+    priv running_apps: Option<std.BTreeSet<spaceman.AppInstanceId>>
+    /// Bundle identifiers returned by `Backend.app_bundle_id` without calling Accessibility.
+    priv app_bundle_ids: std.BTreeMap<spaceman.AppInstanceId, str>
+    /// Application instances queried through `Backend.app_bundle_id`, in order.
+    priv app_bundle_id_calls: Vec<spaceman.AppInstanceId>
+    priv snapshot_count: u64
+    priv observed_apply_count: u64
+    /// Window-server stacking, front-most first.
+    priv stacking: Option<Vec<u32>>
+    /// Bundle ID, optional title, and resolution flag by window ID for unobserved windows.
+    priv rule_probes: std.BTreeMap<u32, WindowRuleProbe>
+    /// Window IDs whose bundle and title were read, in order.
+    priv rule_probe_calls: Vec<u32>
+
+    // Recorded writes, calls, and diagnostics
+    priv persisted: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    priv calls: Vec<BackendCall>
+    priv pauses: Vec<std.time.Duration>
+    priv pause_advances_clock: bool
+    /// Windows whose position writes went through `set_parked_position`.
+    priv parked_writes: Vec<spaceman.PhysicalWindowId>
+    /// Writes routed through `set_restore_frame`.
+    priv restore_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    /// Writes routed through `set_float_frame`.
+    priv float_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv workspace_state: Option<spaceman.WorkspaceState>
+    priv window_memory: Option<spaceman.WindowMemory>
+    /// Optional in-memory `config.toml` edited by `persist_workspace_monitor` (replaces oracle
+    /// `config_path` so `spaceman.runtime` stays capability-free).
+    priv config_toml: Option<str>
+    priv persisted_monitors: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)>
+    priv persist_parked_count: u64
+    priv persist_workspace_state_count: u64
+    priv persist_window_memory_count: u64
+    priv persist_workspace_monitor_count: u64
+    priv flush_state_count: u64
+    priv journal: Vec<spaceman.JournalEvent>
+    priv journal_lines: Vec<spaceman.JournalLine>
+    priv logs: Vec<str>
+
+    // Fault injection and write simulation
+    priv fail_persist_parked: bool
+    /// Optional 1-based `persist_parked_count` call index to fail once.
+    priv fail_persist_parked_on_call: Option<u64>
+    priv fail_persist_workspace_state: bool
+    /// Optional 1-based `persist_workspace_state_count` call index to fail once.
+    priv fail_persist_workspace_state_on_call: Option<u64>
+    priv fail_persist_window_memory: bool
+    priv fail_persist_workspace_monitor: bool
+    priv frame_outcome: Option<WindowAccessError>
+    priv managed_outcome: Option<ApplyOutcome>
+    /// Windows managed writes report gone (Accessibility cannot find them).
+    priv managed_gone: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Fails position writes with this outcome (an app briefly inaccessible).
+    priv position_outcome: Option<ApplyOutcome>
+    /// FIFO outcome overrides for `set_parked_position` (non-`Applied` short-circuits the write).
+    priv park_outcomes: Vec<ApplyOutcome>
+    /// FIFO outcome overrides for `set_restore_frame` (non-`Applied` short-circuits the write).
+    priv restore_outcomes: Vec<ApplyOutcome>
+    /// FIFO outcome overrides for `set_position` (non-`Applied` short-circuits the write).
+    priv position_outcomes: Vec<ApplyOutcome>
+    /// FIFO outcome overrides for `apply_managed` placements.
+    priv apply_outcomes: Vec<ApplyOutcome>
+    /// Apps not answering Accessibility (a hung main thread). Reads time out, and writes are sent
+    /// only on a cached handle: they report unavailable and land in order on `answer_again`.
+    priv unanswering: std.BTreeSet<spaceman.AppInstanceId>
+    /// Cached Accessibility handles, consulted only for unanswering apps.
+    priv handles: std.BTreeSet<spaceman.PhysicalWindowId>
+    /// Matches oracle `macos::keeps_failed_handle(WindowLookup::Unanswered)` (true).
+    priv keep_unanswered_handles: bool
+    /// Writes sent to unanswering apps that have not landed yet, oldest first.
+    priv queued_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    /// Position writes macOS clamps back, leaving the window where it was.
+    priv refuses_position: Option<FakePositionRefusal>
+    /// Windows that refuse every parking write.
+    priv refuses_parking: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv coupled_position: std.BTreeMap<spaceman.PhysicalWindowId, (spaceman.PhysicalWindowId, spaceman.Rect)>
+    /// Widths windows refuse to shrink below, clamped synchronously like AppKit.
+    priv minimum_widths: std.BTreeMap<spaceman.PhysicalWindowId, i32>
+    /// Skips managed writes to windows already within `settings.frame_tolerance` of their target.
+    priv honors_tolerance: bool
+    /// Display frames: moving a window from one of them to another clamps its height to the bottom
+    /// of the display it left (#428).
+    priv departed_display_clamp: Vec<spaceman.Rect>
+    priv focus_succeeds: bool
+    priv reject_focus: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv raise_succeeds: bool
+    priv warp_succeeds: bool
+    priv launch_succeeds: bool
+
+    // Cancellation
+    priv cancelled: bool
+    /// Raised by the next position write: an activation cancelling the worker mid-switch.
+    priv cancel_on_position: bool
+    /// Raised by the next snapshot: input cancelling a cycle still reading apps.
+    priv cancel_on_snapshot: bool
+    /// Raises `cancelled` once this many position writes have run (1 = next write).
+    priv cancel_after_positions: Option<u64>
+    /// Raises `cancelled` once this many managed placements have been applied (1 = next apply).
+    priv cancel_after_applies: Option<u64>
+    /// Raises `cancelled` once this many snapshots have run (1 = next snapshot).
+    priv cancel_after_snapshots: Option<u64>
+
+    // Pointer, Spaces, display, session, tabs, and virtual clock
+    priv pointer: Option<(i32, i32)>
+    /// The window in front at the pointer when a test sets one; otherwise the lowest-numbered
+    /// window whose frame holds the point.
+    priv window_in_front: Option<Option<u32>>
+    priv mouse_down: bool
+    /// The right or middle mouse button is held.
+    priv other_button_down: bool
+    priv space_changed_at: Option<std.time.Instant>
+    priv unhidden_at: Option<std.time.Instant>
+    /// Whether `window_server_frames` simulates full `.optionAll` window-ID tracking (#615).
+    priv tracks_all_window_ids: bool
+    /// Windows whose key window currently holds 2+ native tabs.
+    priv multi_tab_windows: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv displays_asleep: bool
+    priv screen_locked: bool
+    priv space_gesture_at: Option<std.time.Instant>
+    priv mission_control_active: bool
+    priv mission_control_at: Option<std.time.Instant>
+    priv recent_input: Option<RecentInput>
+    /// The next position write starts a Space slide.
+    priv space_change_on_position: bool
+    /// "Move Tab to New Window"; `.None` when the window has one tab.
+    priv tab_detach: Option<FakeTabDetach>
+    /// Virtual monotonic clock: moves only when advanced or paused.
+    priv clock: std.time.Instant
+    /// Virtual wall clock in Unix milliseconds: moves alongside `advance`.
+    priv unix_ms: u64
+    /// Fake agent process ID returned by `Backend.process_id`.
+    priv pid: u32
+    /// How long each Accessibility snapshot takes on the fake clock (#860).
+    priv snapshot_delay: std.time.Duration
+}
+
+priv fn fake_backend_state_new() -> FakeBackendState {
+    FakeBackendState {
+        apps_confirming_no_windows: std.BTreeSet.new()
+        close_probes: []
+        set_aside: std.BTreeSet.new()
+        native_fullscreen: std.BTreeSet.new()
+        native_fullscreen_probes: []
+        frames: std.BTreeMap.new()
+        server_frames: std.BTreeMap.new()
+        reveal_after_polls: std.BTreeMap.new()
+        ordered_out: std.BTreeSet.new()
+        frozen_server_frames: false
+        focused: .None
+        frontmost: .None
+        focus_on_desktop: false
+        observation: .None
+        snapshot_queue: []
+        snapshot_error: .None
+        ignored_offscreen: std.BTreeSet.new()
+        window_layers: std.BTreeMap.new()
+        server_snapshot_unavailable: false
+        window_server_frames_calls: 0
+        fail_window_server_frames_on_call: .None
+        window_owners_unavailable: false
+        unresolved_window_owners: std.BTreeSet.new()
+        server_frames_calls: 0
+        rescuable_probes: 0
+        running_apps: .None
+        app_bundle_ids: std.BTreeMap.new()
+        app_bundle_id_calls: []
+        snapshot_count: 0
+        observed_apply_count: 0
+        stacking: .None
+        rule_probes: std.BTreeMap.new()
+        rule_probe_calls: []
+        persisted: std.BTreeMap.new()
+        calls: []
+        pauses: []
+        pause_advances_clock: true
+        parked_writes: []
+        restore_writes: []
+        float_writes: []
+        workspace_state: .None
+        window_memory: .None
+        config_toml: .None
+        persisted_monitors: []
+        persist_parked_count: 0
+        persist_workspace_state_count: 0
+        persist_window_memory_count: 0
+        persist_workspace_monitor_count: 0
+        flush_state_count: 0
+        journal: []
+        journal_lines: []
+        logs: []
+        fail_persist_parked: false
+        fail_persist_parked_on_call: .None
+        fail_persist_workspace_state: false
+        fail_persist_workspace_state_on_call: .None
+        fail_persist_window_memory: false
+        fail_persist_workspace_monitor: false
+        frame_outcome: .None
+        managed_outcome: .None
+        managed_gone: std.BTreeSet.new()
+        position_outcome: .None
+        park_outcomes: []
+        restore_outcomes: []
+        position_outcomes: []
+        apply_outcomes: []
+        unanswering: std.BTreeSet.new()
+        handles: std.BTreeSet.new()
+        keep_unanswered_handles: true
+        queued_writes: []
+        refuses_position: .None
+        refuses_parking: std.BTreeSet.new()
+        coupled_position: std.BTreeMap.new()
+        minimum_widths: std.BTreeMap.new()
+        honors_tolerance: false
+        departed_display_clamp: []
+        focus_succeeds: true
+        reject_focus: std.BTreeSet.new()
+        raise_succeeds: true
+        warp_succeeds: true
+        launch_succeeds: true
+        cancelled: false
+        cancel_on_position: false
+        cancel_on_snapshot: false
+        cancel_after_positions: .None
+        cancel_after_applies: .None
+        cancel_after_snapshots: .None
+        pointer: .None
+        window_in_front: .None
+        mouse_down: false
+        other_button_down: false
+        space_changed_at: .None
+        unhidden_at: .None
+        tracks_all_window_ids: false
+        multi_tab_windows: std.BTreeSet.new()
+        displays_asleep: false
+        screen_locked: false
+        space_gesture_at: .None
+        mission_control_active: false
+        mission_control_at: .None
+        recent_input: .None
+        space_change_on_position: false
+        tab_detach: .None
+        clock: std.time.Instant { ns: FAKE_CLOCK_START_NS }
+        unix_ms: FAKE_UNIX_MILLIS_START
+        pid: FAKE_AGENT_PID
+        snapshot_delay: spaceman.duration_from_ms(0)
+    }
+}
+
+impl std.Default for FakeBackendState {
+    fn default() -> FakeBackendState {
+        fake_backend_state_new()
+    }
+}
+
+priv fn fake_pop_front<T>(mut queue: Vec<T>) -> Option<T> {
+    if queue.is_empty() {
+        return .None
+    }
+    match (try queue.remove(0)) {
+        .Ok(item) => .Some(move item)
+        .Err(_) => .None
+    }
+}
+
+/// Advances `state`'s virtual monotonic and wall clocks by `by`.
+priv fn fake_state_advance(mut state: FakeBackendState, by: std.time.Duration) {
+    state.clock = spaceman.instant_add(state.clock, by)
+    let delta_ms = spaceman.duration_to_ms(by)
+    if delta_ms > std.u64.MAX - state.unix_ms {
+        state.unix_ms = std.u64.MAX
+    } else {
+        state.unix_ms = state.unix_ms + delta_ms
+    }
+}
+
+/// `app` answers again: queued writes sent while it was unanswering land in order.
+priv fn fake_state_answer_again(mut state: FakeBackendState, app: spaceman.AppInstanceId) {
+    let _ = state.unanswering.remove(app)
+    let queued = std.mem.take(mut state.queued_writes)
+    let landing: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let waiting: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for (window, target) in move queued {
+        if window.app == app {
+            landing.push((window, target))
+        } else {
+            waiting.push((window, target))
+        }
+    }
+    state.queued_writes = move waiting
+    for (window, target) in move landing {
+        if state.frames.get_cloned(window) is .Some(current) {
+            state.frames.insert(
+                window,
+                spaceman.Rect {
+                    x: target.x
+                    y: target.y
+                    width: current.width
+                    height: current.height
+                },
+            )
+        }
+    }
+}
+
+/// A window the app opens: on screen at `rect` and appended to its next `observation`.
+priv fn fake_state_open_window(
+    mut state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) {
+    state.frames.insert(window, rect)
+    let .Some(current) = state.observation.take() else {
+        return
+    }
+    let current_cycle = current.cycle
+    let current_mouse_down = current.mouse_down
+    let updated: Vec<spaceman.AppObservation> = []
+    for entry in move current.applications {
+        match move entry {
+            .Complete { app, focused, windows } => {
+                if app.id == window.app {
+                    windows.push(spaceman.ObservedWindow {
+                        id: window
+                        frame: rect
+                        resizable: true
+                        title: .None
+                        document: .None
+                    })
+                }
+                updated.push(.Complete { app: move app, focused, windows: move windows })
+            }
+            other => updated.push(move other)
+        }
+    }
+    state.observation = .Some(spaceman.NativeObservation {
+        cycle: current_cycle
+        mouse_down: current_mouse_down
+        applications: move updated
+    })
+}
+
+priv fn FakeBackendState.tick_cancel(mut remaining: Option<u64>) -> bool {
+    match remaining {
+        .None => false
+        .Some(count) => {
+            if count <= 1 {
+                remaining = .None
+                true
+            } else {
+                remaining = .Some(count - 1)
+                false
+            }
+        }
+    }
+}
+
+priv fn FakeBackendState.is_modal_layer(layer: i64) -> bool {
+    layer == 0 || layer == 3 || layer == 8
+}
+
+priv fn FakeBackendState.unanswered(
+    mut state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+) {
+    if !state.keep_unanswered_handles {
+        let _ = state.handles.remove(window)
+    }
+}
+
+/// The frame macOS leaves a window written to `target` on another display: its height stops at the
+/// bottom of the display it left (#428).
+priv fn FakeBackendState.fit_to_departed_display(
+    state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> Option<spaceman.Rect> {
+    let .Some(before) = state.frames.get_cloned(window) else {
+        return .None
+    }
+    let departed: Option<spaceman.Rect> = for display in state.departed_display_clamp {
+        if display.contains_center(before) {
+            break .Some(display)
+        }
+    } else {
+        .None
+    }
+    let .Some(from) = departed else {
+        return .None
+    }
+    let height = from.y + from.height - target.y
+    if !from.contains_center(target) && height > 0 && height < target.height {
+        .Some(spaceman.Rect { x: target.x, y: target.y, width: target.width, height })
+    } else {
+        .None
+    }
+}
+
+priv fn FakeBackendState.snapshot(
+    mut state: FakeBackendState,
+    cycle: u64,
+    outputs: DisplayOutputs,
+) -> std.Result<spaceman.NativeObservation, Backend.Error> {
+    state.snapshot_count = state.snapshot_count + 1
+    let delay = state.snapshot_delay
+    fake_state_advance(mut state, delay)
+    if state.cancel_on_snapshot {
+        state.cancel_on_snapshot = false
+        state.cancelled = true
+    }
+    if FakeBackendState.tick_cancel(mut state.cancel_after_snapshots) {
+        state.cancelled = true
+    }
+    if state.snapshot_error is .Some(error) {
+        return .Err(error.clone())
+    }
+    let source: Option<spaceman.NativeObservation> = match fake_pop_front(mut state.snapshot_queue) {
+        .Some(queued) => .Some(move queued)
+        .None => state.observation.clone()
+    }
+    let .Some(observation) = move source else {
+        return .Err(Backend.Error { kind: .Snapshot, message: "missing fake observation" })
+    }
+    let observed_mouse_down = observation.mouse_down
+    let union = outputs.screen_union()
+    let applications: Vec<spaceman.AppObservation> = []
+    for entry in move observation.applications {
+        match move entry {
+            .Complete { app, focused, windows } => {
+                let kept: Vec<spaceman.ObservedWindow> = []
+                for window in move windows {
+                    let window_id = window.id
+                    if state.frames.get_cloned(window_id) is .Some(current_frame) {
+                        if union.contains_center(current_frame) {
+                            let updated = move window
+                            updated.frame = current_frame
+                            kept.push(move updated)
+                        }
+                    }
+                }
+                let next_focused: Option<spaceman.PhysicalWindowId> = match focused {
+                    .None => .None
+                    .Some(target) => {
+                        for window in kept {
+                            if window.id == target {
+                                break .Some(target)
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                applications.push(.Complete {
+                    app: move app
+                    focused: next_focused
+                    windows: move kept
+                })
+            }
+            other => applications.push(move other)
+        }
+    }
+    .Ok(spaceman.NativeObservation {
+        cycle
+        mouse_down: observed_mouse_down
+        applications: move applications
+    })
+}
+
+priv fn FakeBackendState.window_server_frames(
+    mut state: FakeBackendState,
+) -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+    state.server_frames_calls = state.server_frames_calls + 1
+    if state.server_snapshot_unavailable {
+        return .None
+    }
+    let out = std.BTreeMap.new<u32, spaceman.Rect>()
+    state.frames.for_each { window, rect =>
+        out.insert(window.window_id, rect)
+    }
+    state.server_frames.for_each { window, rect =>
+        out.insert(window.window_id, rect)
+    }
+    .Some(move out)
+}
+
+priv fn FakeBackendState.set_position(
+    mut state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> ApplyOutcome {
+    state.calls.push(.SetPosition { window, target })
+    if state.unanswering.contains(window.app) {
+        if state.handles.contains(window) {
+            state.queued_writes.push((window, target))
+        }
+        FakeBackendState.unanswered(mut state, window)
+        return .Unavailable
+    }
+    if state.space_change_on_position {
+        state.space_change_on_position = false
+        state.space_changed_at = .Some(state.clock)
+    }
+    if state.cancel_on_position {
+        state.cancel_on_position = false
+        state.cancelled = true
+    }
+    if FakeBackendState.tick_cancel(mut state.cancel_after_positions) {
+        state.cancelled = true
+    }
+    if fake_pop_front(mut state.position_outcomes) is .Some(queued_outcome) {
+        if queued_outcome != .Applied {
+            return queued_outcome
+        }
+    }
+    if state.position_outcome is .Some(outcome) {
+        return outcome
+    }
+    if state.refuses_position is .Some(rule) {
+        if FakePositionRefusal.matches(rule, target) {
+            return .Unavailable
+        }
+    }
+    let .Some(current) = state.frames.get_cloned(window) else {
+        return .Gone
+    }
+    state.frames.insert(
+        window,
+        spaceman.Rect {
+            x: target.x
+            y: target.y
+            width: current.width
+            height: current.height
+        },
+    )
+    if !state.frozen_server_frames {
+        if state.server_frames.get_cloned(window) is .Some(server) {
+            state.server_frames.insert(
+                window,
+                spaceman.Rect {
+                    x: target.x
+                    y: target.y
+                    width: server.width
+                    height: server.height
+                },
+            )
+        }
+    }
+    if state.coupled_position.remove(window) is .Some((child, child_frame)) {
+        state.frames.insert(child, child_frame)
+    }
+    .Applied
+}
+
+priv fn FakeBackendState.set_restore_frame(
+    mut state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> ApplyOutcome {
+    state.restore_writes.push((window, target))
+    if fake_pop_front(mut state.restore_outcomes) is .Some(queued_outcome) {
+        if queued_outcome != .Applied {
+            state.calls.push(.SetPosition { window, target })
+            return queued_outcome
+        }
+    }
+    let outcome = FakeBackendState.set_position(mut state, window, target)
+    if outcome == .Applied {
+        if state.frames.get_cloned(window) is .Some(current) {
+            state.frames.insert(
+                window,
+                spaceman.Rect {
+                    x: current.x
+                    y: current.y
+                    width: target.width
+                    height: target.height
+                },
+            )
+        }
+        if !state.frozen_server_frames {
+            if state.server_frames.get_cloned(window) is .Some(server) {
+                state.server_frames.insert(
+                    window,
+                    spaceman.Rect {
+                        x: server.x
+                        y: server.y
+                        width: target.width
+                        height: target.height
+                    },
+                )
+            }
+        }
+    }
+    outcome
+}
+
+priv fn FakeBackendState.set_parked_position(
+    mut state: FakeBackendState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> ApplyOutcome {
+    state.parked_writes.push(window)
+    if fake_pop_front(mut state.park_outcomes) is .Some(queued_outcome) {
+        if queued_outcome != .Applied {
+            return queued_outcome
+        }
+    }
+    if state.refuses_parking.contains(window) {
+        return .Unavailable
+    }
+    FakeBackendState.set_position(mut state, window, target)
+}
+
+priv fn FakeBackendState.apply_managed(
+    mut state: FakeBackendState,
+    placements: [spaceman.Placement],
+    settings: spaceman.Settings,
+    cancel: CancelPolicy,
+) -> Vec<ApplyResult> {
+    let results: Vec<ApplyResult> = []
+    for placement in placements {
+        if cancel is .Interruptible && state.cancelled {
+            break
+        }
+        let .Some(window) = placement.window else {
+            continue
+        }
+        if state.honors_tolerance {
+            if state.frames.get_cloned(window) is .Some(current) {
+                if current.approximately_equals(placement.frame, settings.frame_tolerance) {
+                    results.push(ApplyResult {
+                        window
+                        target: placement.frame
+                        actual: .Some(current)
+                        outcome: .Applied
+                    })
+                    continue
+                }
+            }
+        }
+        state.calls.push(.Apply { window, target: placement.frame })
+        let queued = fake_pop_front(mut state.apply_outcomes)
+        let outcome: ApplyOutcome = match queued {
+            .Some(override_outcome) => override_outcome
+            .None => match state.managed_outcome {
+                .Some(configured) => configured
+                .None => .Applied
+            }
+        }
+        if state.managed_gone.contains(window) {
+            outcome = .Gone
+        }
+        if queued.is_none() && state.managed_outcome.is_none() {
+            if state.minimum_widths.get_cloned(window) is .Some(min_width) {
+                if placement.frame.width < min_width {
+                    outcome = .Constrained
+                    state.frames.insert(
+                        window,
+                        spaceman.Rect {
+                            x: placement.frame.x
+                            y: placement.frame.y
+                            width: min_width
+                            height: placement.frame.height
+                        },
+                    )
+                }
+            }
+        }
+        if outcome is .Applied {
+            if FakeBackendState.fit_to_departed_display(state, window, placement.frame) is .Some(clamped) {
+                outcome = .Constrained
+                state.frames.insert(window, clamped)
+            }
+        }
+        if outcome is .Applied {
+            state.frames.insert(window, placement.frame)
+            if !state.frozen_server_frames && state.server_frames.contains(window) {
+                state.server_frames.insert(window, placement.frame)
+            }
+        }
+        if FakeBackendState.tick_cancel(mut state.cancel_after_applies) {
+            state.cancelled = true
+        }
+        results.push(ApplyResult {
+            window
+            target: placement.frame
+            actual: state.frames.get_cloned(window)
+            outcome
+        })
+    }
+    results
+}
+
+priv fn FakeBackendState.assert_no_leaked_secret(state: FakeBackendState, secret: str) {
+    for line in state.logs {
+        assert !std.text.contains(line, secret)
+    }
+    for entry in state.journal_lines {
+        assert !std.text.contains(entry.to_json_str(), secret)
+        assert !std.text.contains("$entry", secret)
+    }
+    for event in state.journal {
+        assert !std.text.contains("$event", secret)
+    }
+}
+
+/// Test-only inspection and mutation handle paired with `Backend.Memory`.
+///
+/// Every operation name is strictly disjoint from `Backend`'s 58 operations (multi-target layers
+/// reject shared operation names with `duplicate_definition`).
+pub service Backend.TestControl {
+    fn snapshot_state() -> FakeBackendState
+    fn replace_state(move next: FakeBackendState)
+    fn reset_state()
+    fn set_now(at: std.time.Instant)
+    fn set_unix_millis(millis: u64)
+    fn set_process_id(pid: u32)
+    fn advance(by: std.time.Duration)
+    fn advance_ms(millis: u64)
+    fn set_cancelled_flag(flag: spaceman.ToggleState)
+    fn set_observation(move observation: Option<spaceman.NativeObservation>)
+    fn push_snapshot(move observation: spaceman.NativeObservation)
+    fn set_frame(window: spaceman.PhysicalWindowId, rect: spaceman.Rect)
+    fn remove_frame(window: spaceman.PhysicalWindowId)
+    fn frame_of(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect>
+    fn set_server_frame(window: spaceman.PhysicalWindowId, rect: spaceman.Rect)
+    fn set_focused(window: Option<spaceman.PhysicalWindowId>)
+    fn set_frontmost(app: Option<spaceman.AppInstanceId>)
+    /// Seeds `state.persisted` (matching already-on-disk `parked-windows.json` at startup) so
+    /// `Backend.Memory.set_parked_position`'s durability assertion holds for pre-parked windows.
+    fn seed_parked(move parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>)
+    fn seed_parked_entry(window: spaceman.PhysicalWindowId, rect: spaceman.Rect)
+    fn set_persist_parked_fail(flag: spaceman.ToggleState)
+    fn set_persist_workspace_state_fail(flag: spaceman.ToggleState)
+    fn set_persist_window_memory_fail(flag: spaceman.ToggleState)
+    fn set_persist_workspace_monitor_fail(flag: spaceman.ToggleState)
+    fn set_pointer(point: Option<(i32, i32)>)
+    fn set_mouse_down(flag: spaceman.ToggleState)
+    fn set_other_button_down(flag: spaceman.ToggleState)
+    fn answer_again(app: spaceman.AppInstanceId)
+    fn open_window(window: spaceman.PhysicalWindowId, rect: spaceman.Rect)
+    fn recorded_calls() -> Vec<BackendCall>
+    fn take_calls() -> Vec<BackendCall>
+    fn recorded_logs() -> Vec<str>
+    fn take_logs() -> Vec<str>
+    fn recorded_journal() -> Vec<spaceman.JournalEvent>
+    fn recorded_journal_lines() -> Vec<spaceman.JournalLine>
+    fn take_journal() -> Vec<spaceman.JournalEvent>
+    fn persisted_parked() -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
+    fn persisted_workspace_state() -> Option<spaceman.WorkspaceState>
+    fn persisted_window_memory() -> Option<spaceman.WindowMemory>
+    fn persisted_workspace_monitors() -> Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)>
+    fn assert_no_leaked_secret(secret: str)
+}
+
+/// Deterministic in-memory implementation of `Backend` and `Backend.TestControl`.
+pub layer Backend.Memory: Backend, Backend.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeBackendState>> =
+        std.sync.Shared.new_mutex<FakeBackendState>(fake_backend_state_new())
+
+    // --- Backend: clock, cancellation, diagnostics ---
+
+    fn now() -> std.time.Instant {
+        state.with_mutex { s => s.clock }
+    }
+
+    fn unix_millis() -> u64 {
+        state.with_mutex { s => s.unix_ms }
+    }
+
+    fn process_id() -> u32 {
+        state.with_mutex { s => s.pid }
+    }
+
+    fn pause(duration: std.time.Duration) {
+        state.with_mutex { mut s =>
+            s.pauses.push(duration)
+            if s.pause_advances_clock {
+                fake_state_advance(mut s, duration)
+            }
+        }
+    }
+
+    fn is_cancelled() -> bool {
+        state.with_mutex { s => s.cancelled }
+    }
+
+    fn log(line: str) {
+        state.with_mutex { mut s => s.logs.push(line.clone()) }
+    }
+
+    // --- Backend: observation and liveness ---
+
+    fn snapshot(
+        cycle: u64,
+        outputs: DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { Backend.Error } {
+        let result = state.with_mutex { mut s =>
+            FakeBackendState.snapshot(mut s, cycle, outputs)
+        }
+        match move result {
+            .Ok(observation) => move observation
+            .Err(error) => fail move error
+        }
+    }
+
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: DisplayOutputs,
+        cancel: CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { Backend.Error } {
+        let result: std.Result<Option<spaceman.NativeObservation>, Backend.Error> =
+            state.with_mutex { mut s =>
+                match FakeBackendState.snapshot(mut s, cycle, outputs) {
+                    .Err(error) => .Err(move error)
+                    .Ok(observation) => {
+                        if cancel is .Interruptible && s.cancelled {
+                            .Ok(.None)
+                        } else {
+                            .Ok(.Some(move observation))
+                        }
+                    }
+                }
+            }
+        match move result {
+            .Ok(observation) => move observation
+            .Err(error) => fail move error
+        }
+    }
+
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool {
+        state.with_mutex { s =>
+            match s.running_apps {
+                .None => true
+                .Some(running) => running.contains(app)
+            }
+        }
+    }
+
+    fn app_bundle_id(app: spaceman.AppInstanceId) -> Option<str> {
+        state.with_mutex { mut s =>
+            s.app_bundle_id_calls.push(app)
+            s.app_bundle_ids.get_cloned(app)
+        }
+    }
+
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool {
+        state.with_mutex { mut s =>
+            s.close_probes.push(app)
+            s.apps_confirming_no_windows.contains(app)
+        }
+    }
+
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { s => s.set_aside.contains(window) }
+    }
+
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { mut s =>
+            s.native_fullscreen_probes.push(window)
+            s.native_fullscreen.contains(window)
+        }
+    }
+
+    fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool {
+        state.with_mutex { s =>
+            let windows = s.native_fullscreen.to_vec_cloned()
+            for window in windows {
+                if window.app == app {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+
+    fn frame(window: spaceman.PhysicalWindowId) -> spaceman.Rect fails { WindowAccessError } {
+        let result: std.Result<spaceman.Rect, WindowAccessError> = state.with_mutex { mut s =>
+            if s.frame_outcome is .Some(outcome) {
+                .Err(outcome)
+            } else if s.unanswering.contains(window.app) {
+                FakeBackendState.unanswered(mut s, window)
+                .Err(.Unavailable)
+            } else {
+                match s.frames.get_cloned(window) {
+                    .Some(rect) => .Ok(rect)
+                    .None => .Err(.Gone)
+                }
+            }
+        }
+        match result {
+            .Ok(rect) => rect
+            .Err(error) => fail error
+        }
+    }
+
+    fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>> {
+        state.with_mutex { s =>
+            let candidates: Vec<ModalWindowCandidate> = []
+            for (window, rect) in s.frames.entries_cloned() {
+                let layer = match s.window_layers.get_cloned(window.window_id) {
+                    .Some(value) => value
+                    .None => 0i64
+                }
+                if FakeBackendState.is_modal_layer(layer) {
+                    candidates.push(ModalWindowCandidate { window, frame: rect, layer })
+                }
+            }
+            .Some(move candidates)
+        }
+    }
+
+    fn modal_window_frame(window: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)> {
+        state.with_mutex { s =>
+            let layer = match s.window_layers.get_cloned(window.window_id) {
+                .Some(value) => value
+                .None => 0i64
+            }
+            if !FakeBackendState.is_modal_layer(layer) {
+                .None
+            } else {
+                match s.frames.get_cloned(window) {
+                    .Some(rect) => .Some((rect, layer))
+                    .None => .None
+                }
+            }
+        }
+    }
+
+    fn is_rescuable_offscreen_window(
+        window: spaceman.PhysicalWindowId,
+    ) -> bool fails { WindowAccessError } {
+        let result: std.Result<bool, WindowAccessError> = state.with_mutex { mut s =>
+            s.rescuable_probes = s.rescuable_probes + 1
+            if s.unanswering.contains(window.app) {
+                .Err(.Unavailable)
+            } else if s.set_aside.contains(window)
+                || s.native_fullscreen.contains(window)
+                || s.ordered_out.contains(window.window_id)
+                || s.ignored_offscreen.contains(window)
+                || !s.frames.contains(window)
+            {
+                .Ok(false)
+            } else {
+                .Ok(true)
+            }
+        }
+        match result {
+            .Ok(rescuable) => rescuable
+            .Err(error) => fail error
+        }
+    }
+
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+        state.with_mutex { mut s =>
+            if s.reveal_after_polls.remove(window) is .Some((remaining, revealed)) {
+                if remaining <= 1 {
+                    s.server_frames.insert(window, revealed)
+                } else {
+                    s.reveal_after_polls.insert(window, (remaining - 1, revealed))
+                }
+            }
+            match s.server_frames.get_cloned(window) {
+                .Some(rect) => .Some(rect)
+                .None => s.frames.get_cloned(window)
+            }
+        }
+    }
+
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { mut s =>
+            s.window_server_frames_calls = s.window_server_frames_calls + 1
+            if s.fail_window_server_frames_on_call == .Some(s.window_server_frames_calls) {
+                s.server_frames_calls = s.server_frames_calls + 1
+                .None
+            } else {
+                FakeBackendState.window_server_frames(mut s)
+            }
+        }
+    }
+
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> {
+        state.with_mutex { mut s =>
+            match FakeBackendState.window_server_frames(mut s) {
+                .None => .None
+                .Some(all) => {
+                    let visible = std.BTreeMap.new<u32, spaceman.Rect>()
+                    for (window_id, rect) in all.entries_cloned() {
+                        if !s.ordered_out.contains(window_id) {
+                            visible.insert(window_id, rect)
+                        }
+                    }
+                    .Some(move visible)
+                }
+            }
+        }
+    }
+
+    fn onscreen_window_order() -> Option<Vec<u32>> {
+        state.with_mutex { s => s.stacking.clone() }
+    }
+
+    fn window_owners(window_ids: std.BTreeSet<u32>) -> Option<WindowOwners> {
+        state.with_mutex { s =>
+            if s.window_owners_unavailable {
+                .None
+            } else {
+                let owners = std.BTreeMap.new<u32, spaceman.AppInstanceId>()
+                for window in s.frames.keys_cloned() {
+                    if window_ids.contains(window.window_id)
+                        && !s.unresolved_window_owners.contains(window.window_id)
+                    {
+                        owners.insert(window.window_id, window.app)
+                    }
+                }
+                let unresolved = std.BTreeSet.new<u32>()
+                for id in window_ids.to_vec_cloned() {
+                    if s.unresolved_window_owners.contains(id) {
+                        let _ = unresolved.insert(id)
+                    }
+                }
+                .Some(WindowOwners { owners, unresolved })
+            }
+        }
+    }
+
+    fn window_rule_probe(window: spaceman.PhysicalWindowId) -> Option<WindowRuleProbe> {
+        state.with_mutex { mut s =>
+            s.rule_probe_calls.push(window.window_id)
+            s.rule_probes.get_cloned(window.window_id)
+        }
+    }
+
+    // --- Backend: window writes ---
+
+    fn set_position(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome {
+        state.with_mutex { mut s => FakeBackendState.set_position(mut s, window, target) }
+    }
+
+    fn set_restore_frame(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome {
+        state.with_mutex { mut s => FakeBackendState.set_restore_frame(mut s, window, target) }
+    }
+
+    fn set_float_frame(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> ApplyOutcome {
+        state.with_mutex { mut s =>
+            s.float_writes.push((window, target))
+            FakeBackendState.set_restore_frame(mut s, window, target)
+        }
+    }
+
+    fn set_parked_position(move permit: ParkPermit) -> ApplyOutcome {
+        let write = ParkPermit.into_write(move permit)
+        state.with_mutex { mut s =>
+            // Durability invariant: recovery frame must already be persisted before moving
+            // any window off-screen.
+            assert s.persisted.contains(write.window)
+            FakeBackendState.set_parked_position(mut s, write.window, write.target)
+        }
+    }
+
+    fn apply_observed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult> {
+        state.with_mutex { mut s =>
+            s.observed_apply_count = s.observed_apply_count + 1
+            FakeBackendState.apply_managed(mut s, placements, settings, cancel)
+        }
+    }
+
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult> {
+        state.with_mutex { mut s =>
+            FakeBackendState.apply_managed(mut s, placements, settings, cancel)
+        }
+    }
+
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancel: CancelPolicy,
+    ) -> Vec<ApplyResult> {
+        let filtered: Vec<spaceman.Placement> = []
+        for placement in placements {
+            if placement.window != .Some(dragged) {
+                filtered.push(placement)
+            }
+        }
+        state.with_mutex { mut s =>
+            FakeBackendState.apply_managed(mut s, filtered.view_of(), settings, cancel)
+        }
+    }
+
+    // --- Backend: focus, Spaces, display and session state ---
+
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> {
+        state.with_mutex { s => s.focused }
+    }
+
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> {
+        state.with_mutex { s => s.frontmost }
+    }
+
+    fn frontmost_focus_is_desktop() -> bool {
+        state.with_mutex { s => s.focus_on_desktop }
+    }
+
+    fn recent_input() -> Option<RecentInput> {
+        state.with_mutex { s => s.recent_input }
+    }
+
+    fn active_space_changed_at() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.space_changed_at }
+    }
+
+    fn application_unhidden_at() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.unhidden_at }
+    }
+
+    fn tracks_all_window_ids() -> bool {
+        state.with_mutex { s => s.tracks_all_window_ids }
+    }
+
+    fn displays_asleep() -> bool {
+        state.with_mutex { s => s.displays_asleep }
+    }
+
+    fn screen_locked() -> bool {
+        state.with_mutex { s => s.screen_locked }
+    }
+
+    fn space_gesture_at() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.space_gesture_at }
+    }
+
+    fn mission_control_active(_outputs: DisplayOutputs) -> bool {
+        state.with_mutex { mut s =>
+            if s.mission_control_active {
+                s.mission_control_at = .Some(s.clock)
+            }
+            s.mission_control_active
+        }
+    }
+
+    fn mission_control_at() -> Option<std.time.Instant> {
+        state.with_mutex { s => s.mission_control_at }
+    }
+
+    // --- Backend: focus, tab, app, and pointer actions ---
+
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { mut s =>
+            s.calls.push(.Raise { window })
+            s.raise_succeeds
+        }
+    }
+
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { mut s =>
+            s.calls.push(.Focus { window })
+            if !s.focus_succeeds || s.reject_focus.contains(window) {
+                false
+            } else {
+                s.focused = .Some(window)
+                s.frontmost = .Some(window.app)
+                true
+            }
+        }
+    }
+
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool {
+        state.with_mutex { s => s.multi_tab_windows.contains(window) }
+    }
+
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> TabDetachResult {
+        state.with_mutex { mut s =>
+            s.calls.push(.DetachTab { window })
+            // Like the app's own menu command, the press acts on the key window (#597).
+            let pressed_on_key = s.focused == .Some(window)
+            match s.tab_detach.take() {
+                .None => .SingleTabOrUnsupported
+                .Some(action) => {
+                    if !pressed_on_key {
+                        .Detached
+                    } else {
+                        match action {
+                            .NewWindow { window: created, frame: rect } => {
+                                fake_state_open_window(mut s, created, rect)
+                                s.focused = .Some(created)
+                                .Detached
+                            }
+                            .TabGroup { next, moved_to } => {
+                                match s.frames.replace(window, moved_to) {
+                                    .None => .Error { message: "window is gone" }
+                                    .Some(old) => {
+                                        fake_state_open_window(mut s, next, old)
+                                        .Detached
+                                    }
+                                }
+                            }
+                            .Silent => .Detached
+                            .Failed => .Error { message: "AXPress: Failure" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn launch_application(bundle_id: str) -> bool {
+        state.with_mutex { mut s =>
+            s.calls.push(.LaunchApplication { bundle_id: bundle_id.clone() })
+            s.launch_succeeds
+        }
+    }
+
+    fn pointer_location() -> Option<(i32, i32)> {
+        state.with_mutex { s => s.pointer }
+    }
+
+    fn hover_window_at(point: (i32, i32), _outputs: DisplayOutputs) -> Option<u32> {
+        state.with_mutex { s =>
+            if s.window_in_front is .Some(front) {
+                front
+            } else {
+                let (px, py) = point
+                let best: Option<u32> = .None
+                for (window, rect) in s.frames.entries_cloned() {
+                    if rect.contains(px, py) {
+                        match best {
+                            .None => best = .Some(window.window_id)
+                            .Some(current) => {
+                                if window.window_id < current {
+                                    best = .Some(window.window_id)
+                                }
+                            }
+                        }
+                    }
+                }
+                best
+            }
+        }
+    }
+
+    fn mouse_down() -> bool {
+        state.with_mutex { s => s.mouse_down }
+    }
+
+    fn any_mouse_button_down() -> bool {
+        state.with_mutex { s => s.mouse_down || s.other_button_down }
+    }
+
+    fn warp_pointer(point: (i32, i32)) -> bool {
+        state.with_mutex { mut s =>
+            if s.mouse_down || !s.warp_succeeds {
+                false
+            } else {
+                s.calls.push(.WarpPointer { point })
+                s.pointer = .Some(point)
+                true
+            }
+        }
+    }
+
+    // --- Backend: persistence and journal ---
+
+    fn persist_parked(
+        parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>,
+    ) fails { Backend.Error } {
+        let failed = state.with_mutex { mut s =>
+            s.calls.push(.Persist)
+            s.persist_parked_count = s.persist_parked_count + 1
+            if s.fail_persist_parked
+                || s.fail_persist_parked_on_call == .Some(s.persist_parked_count)
+            {
+                true
+            } else {
+                s.persisted = parked.clone()
+                false
+            }
+        }
+        if failed {
+            fail Backend.Error { kind: .Persist, message: "injected persistence failure" }
+        }
+    }
+
+    fn persist_workspace_state(
+        workspace_state: spaceman.WorkspaceState,
+    ) fails { Backend.Error } {
+        let failed = state.with_mutex { mut s =>
+            s.persist_workspace_state_count = s.persist_workspace_state_count + 1
+            if s.fail_persist_workspace_state
+                || s.fail_persist_workspace_state_on_call == .Some(s.persist_workspace_state_count)
+            {
+                true
+            } else {
+                s.workspace_state = .Some(workspace_state.clone())
+                false
+            }
+        }
+        if failed {
+            fail Backend.Error {
+                kind: .Persist
+                message: "injected workspace state persistence failure"
+            }
+        }
+    }
+
+    fn persist_window_memory(memory: spaceman.WindowMemory) fails { Backend.Error } {
+        let failed = state.with_mutex { mut s =>
+            s.persist_window_memory_count = s.persist_window_memory_count + 1
+            if s.fail_persist_window_memory {
+                true
+            } else {
+                s.window_memory = .Some(memory.clone())
+                false
+            }
+        }
+        if failed {
+            fail Backend.Error {
+                kind: .Persist
+                message: "injected window memory persistence failure"
+            }
+        }
+    }
+
+    fn persist_workspace_monitor(
+        workspace: spaceman.WorkspaceId,
+        selector: spaceman.DisplaySelector,
+    ) fails { Backend.Error } {
+        let failure: Option<str> = state.with_mutex { mut s =>
+            s.persist_workspace_monitor_count = s.persist_workspace_monitor_count + 1
+            if s.fail_persist_workspace_monitor {
+                .Some("injected config persistence failure")
+            } else {
+                let existing_toml = s.config_toml.clone()
+                let edit_error: Option<str> = match existing_toml {
+                    .None => .None
+                    .Some(source) => {
+                        match (try spaceman.config.apply_edit(
+                            source,
+                            .SetWorkspaceMonitor {
+                                workspace
+                                selector: selector.clone()
+                            },
+                        )) {
+                            .Ok(edited) => {
+                                s.config_toml = .Some(move edited.source)
+                                .None
+                            }
+                            .Err(error) => .Some(error.to_str())
+                        }
+                    }
+                }
+                if edit_error.is_none() {
+                    s.persisted_monitors.push((workspace, selector.clone()))
+                }
+                move edit_error
+            }
+        }
+        match move failure {
+            .Some(message) => fail Backend.Error { kind: .Persist, message: move message }
+            .None => {}
+        }
+    }
+
+    fn journal(move line: spaceman.JournalLine) {
+        let slot: Option<spaceman.JournalLine> = .Some(move line)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.journal.push(item.event.clone())
+                s.journal_lines.push(move item)
+            }
+        }
+    }
+
+    fn flush_state() {
+        state.with_mutex { mut s =>
+            s.flush_state_count = s.flush_state_count + 1
+        }
+    }
+
+    // --- Backend.TestControl ---
+
+    fn snapshot_state() -> FakeBackendState {
+        state.with_mutex { s => s.clone() }
+    }
+
+    fn replace_state(move next: FakeBackendState) {
+        let slot: Option<FakeBackendState> = .Some(move next)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                let _ = std.mem.replace(mut s, move item)
+            }
+        }
+    }
+
+    fn reset_state() {
+        state.with_mutex { mut s =>
+            let _ = std.mem.replace(mut s, fake_backend_state_new())
+        }
+    }
+
+    fn set_now(at: std.time.Instant) {
+        state.with_mutex { mut s => s.clock = at }
+    }
+
+    fn set_unix_millis(millis: u64) {
+        state.with_mutex { mut s => s.unix_ms = millis }
+    }
+
+    fn set_process_id(pid: u32) {
+        state.with_mutex { mut s => s.pid = pid }
+    }
+
+    fn advance(by: std.time.Duration) {
+        state.with_mutex { mut s => fake_state_advance(mut s, by) }
+    }
+
+    fn advance_ms(millis: u64) {
+        state.with_mutex { mut s => fake_state_advance(mut s, spaceman.duration_from_ms(millis)) }
+    }
+
+    fn set_cancelled_flag(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.cancelled = flag.is_on() }
+    }
+
+    fn set_observation(move observation: Option<spaceman.NativeObservation>) {
+        let slot: Option<Option<spaceman.NativeObservation>> = .Some(move observation)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.observation = move item
+            }
+        }
+    }
+
+    fn push_snapshot(move observation: spaceman.NativeObservation) {
+        let slot: Option<spaceman.NativeObservation> = .Some(move observation)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.snapshot_queue.push(move item)
+            }
+        }
+    }
+
+    fn set_frame(window: spaceman.PhysicalWindowId, rect: spaceman.Rect) {
+        state.with_mutex { mut s => s.frames.insert(window, rect) }
+    }
+
+    fn remove_frame(window: spaceman.PhysicalWindowId) {
+        state.with_mutex { mut s =>
+            let _ = s.frames.remove(window)
+        }
+    }
+
+    fn frame_of(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+        state.with_mutex { s => s.frames.get_cloned(window) }
+    }
+
+    fn set_server_frame(window: spaceman.PhysicalWindowId, rect: spaceman.Rect) {
+        state.with_mutex { mut s => s.server_frames.insert(window, rect) }
+    }
+
+    fn set_focused(window: Option<spaceman.PhysicalWindowId>) {
+        state.with_mutex { mut s => s.focused = window }
+    }
+
+    fn set_frontmost(app: Option<spaceman.AppInstanceId>) {
+        state.with_mutex { mut s => s.frontmost = app }
+    }
+
+    fn seed_parked(move parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>) {
+        let slot: Option<std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>> =
+            .Some(move parked)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(entries) {
+                entries.for_each { window, rect =>
+                    s.persisted.insert(window, rect)
+                }
+            }
+        }
+    }
+
+    fn seed_parked_entry(window: spaceman.PhysicalWindowId, rect: spaceman.Rect) {
+        state.with_mutex { mut s => s.persisted.insert(window, rect) }
+    }
+
+    fn set_persist_parked_fail(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.fail_persist_parked = flag.is_on() }
+    }
+
+    fn set_persist_workspace_state_fail(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.fail_persist_workspace_state = flag.is_on() }
+    }
+
+    fn set_persist_window_memory_fail(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.fail_persist_window_memory = flag.is_on() }
+    }
+
+    fn set_persist_workspace_monitor_fail(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.fail_persist_workspace_monitor = flag.is_on() }
+    }
+
+    fn set_pointer(point: Option<(i32, i32)>) {
+        state.with_mutex { mut s => s.pointer = point }
+    }
+
+    fn set_mouse_down(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.mouse_down = flag.is_on() }
+    }
+
+    fn set_other_button_down(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.other_button_down = flag.is_on() }
+    }
+
+    fn answer_again(app: spaceman.AppInstanceId) {
+        state.with_mutex { mut s => fake_state_answer_again(mut s, app) }
+    }
+
+    fn open_window(window: spaceman.PhysicalWindowId, rect: spaceman.Rect) {
+        state.with_mutex { mut s => fake_state_open_window(mut s, window, rect) }
+    }
+
+    fn recorded_calls() -> Vec<BackendCall> {
+        state.with_mutex { s => s.calls.clone() }
+    }
+
+    fn take_calls() -> Vec<BackendCall> {
+        state.with_mutex { mut s => std.mem.take(mut s.calls) }
+    }
+
+    fn recorded_logs() -> Vec<str> {
+        state.with_mutex { s => s.logs.clone() }
+    }
+
+    fn take_logs() -> Vec<str> {
+        state.with_mutex { mut s => std.mem.take(mut s.logs) }
+    }
+
+    fn recorded_journal() -> Vec<spaceman.JournalEvent> {
+        state.with_mutex { s => s.journal.clone() }
+    }
+
+    fn recorded_journal_lines() -> Vec<spaceman.JournalLine> {
+        state.with_mutex { s => s.journal_lines.clone() }
+    }
+
+    fn take_journal() -> Vec<spaceman.JournalEvent> {
+        state.with_mutex { mut s => std.mem.take(mut s.journal) }
+    }
+
+    fn persisted_parked() -> std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect> {
+        state.with_mutex { s => s.persisted.clone() }
+    }
+
+    fn persisted_workspace_state() -> Option<spaceman.WorkspaceState> {
+        state.with_mutex { s => s.workspace_state.clone() }
+    }
+
+    fn persisted_window_memory() -> Option<spaceman.WindowMemory> {
+        state.with_mutex { s => s.window_memory.clone() }
+    }
+
+    fn persisted_workspace_monitors() -> Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> {
+        state.with_mutex { s => s.persisted_monitors.clone() }
+    }
+
+    fn assert_no_leaked_secret(secret: str) {
+        state.with_mutex { s => FakeBackendState.assert_no_leaked_secret(s, secret) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders and ergonomic helpers for runtime `*_tests.blood`
+// ---------------------------------------------------------------------------
+
+/// Mutates the active `Backend.Memory` state via a snapshot/replace pair.
+priv fn fake_update_state(body: (mut FakeBackendState) -> ()) needs { Backend.TestControl } {
+    let current = Backend.TestControl.snapshot_state()
+    body(mut current)
+    Backend.TestControl.replace_state(move current)
+}
+
+/// Reads a derived value from a snapshot of the active `Backend.Memory` state.
+priv fn fake_inspect_state<R>(body: FakeBackendState -> R) -> R needs { Backend.TestControl } {
+    let current = Backend.TestControl.snapshot_state()
+    body(current)
+}
+
+priv fn test_rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect {
+    spaceman.Rect.new(x, y, width, height)
+}
+
+priv fn test_ws(number: u8) -> spaceman.WorkspaceId {
+    match (try spaceman.WorkspaceId.new(number)) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            spaceman.WorkspaceId.one()
+        }
+    }
+}
+
+priv fn test_app(pid: i32) -> spaceman.AppInstanceId {
+    spaceman.AppInstanceId.new(pid, 1)
+}
+
+priv fn test_app_launch(pid: i32, launched_at: u64) -> spaceman.AppInstanceId {
+    spaceman.AppInstanceId.new(pid, launched_at)
+}
+
+priv fn test_window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId.new(test_app(1), id)
+}
+
+priv fn test_window_for(app: spaceman.AppInstanceId, id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId.new(app, id)
+}
+
+priv fn test_frame(x: i32) -> spaceman.Rect {
+    spaceman.Rect.new(x, 20, 400, 300)
+}
+
+priv fn test_outputs_from(move displays: Vec<DisplayOutput>) -> DisplayOutputs {
+    let .Some(main_index) = (displays.find_index { display => display.is_main }) else {
+        assert false
+        return DisplayOutputs { displays: move displays, bounds: .None, main_index: 0 }
+    }
+    DisplayOutputs { displays: move displays, bounds: .None, main_index }
+}
+
+/// Single 1000x800 main display.
+priv fn test_single_output() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: spaceman.Rect.new(0, 0, 1000, 800)
+            is_main: true
+        },
+    ])
+}
+
+/// Standard dual 1000x800 displays matching oracle `outputs()`.
+priv fn test_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: spaceman.Rect.new(0, 0, 1000, 800)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "secondary-id"
+            name: "Secondary"
+            frame: spaceman.Rect.new(1000, 0, 1000, 800)
+            is_main: false
+        },
+    ])
+}
+
+/// Three 1000x800 displays matching oracle `three_outputs()`.
+priv fn test_three_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: spaceman.Rect.new(0, 0, 1000, 800)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "secondary-id"
+            name: "Secondary"
+            frame: spaceman.Rect.new(1000, 0, 1000, 800)
+            is_main: false
+        },
+        DisplayOutput {
+            id: "third-id"
+            name: "Projector"
+            frame: spaceman.Rect.new(2000, 0, 1000, 800)
+            is_main: false
+        },
+    ])
+}
+
+/// Dual 2560x1410 Studio Displays side by side.
+priv fn test_studio_outputs() -> DisplayOutputs {
+    test_outputs_from([
+        DisplayOutput {
+            id: "studio-left"
+            name: "Studio Display (1)"
+            frame: spaceman.Rect.new(0, 0, 2560, 1410)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "studio-right"
+            name: "Studio Display (2)"
+            frame: spaceman.Rect.new(2560, 0, 2560, 1410)
+            is_main: false
+        },
+    ])
+}
+
+priv fn test_main_parked_frame(normal: spaceman.Rect) -> spaceman.Rect {
+    let outputs = test_outputs()
+    let displays = outputs.frames()
+    spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), normal)
+}
+
+priv fn test_observed(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: window
+        frame: rect
+        resizable: true
+        title: .None
+        document: .None
+    }
+}
+
+priv fn test_observation(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    test_observation_for("com.example.Test", window, rect)
+}
+
+priv fn test_observation_for(
+    bundle_id: str,
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.NativeObservation {
+    test_observation_for_windows(bundle_id, window, [(window, rect)])
+}
+
+priv fn test_observation_for_windows(
+    bundle_id: str,
+    focused: spaceman.PhysicalWindowId,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let observed: Vec<spaceman.ObservedWindow> = []
+    for (window, rect) in windows {
+        observed.push(test_observed(window, rect))
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: [
+            .Complete {
+                app: spaceman.ObservedApplication {
+                    id: focused.app
+                    bundle_id: bundle_id.clone()
+                }
+                focused: .Some(focused)
+                windows: move observed
+            },
+        ]
+    }
+}
+
+priv fn test_bind(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+) {
+    runtime.workspaces.with_engine(workspace) { engine =>
+        engine.insert_slot(spaceman.Slot.bound(
+            spaceman.SlotId.new(window.window_id.to_u64()),
+            window,
+        ))
+    }
+}
+
+priv fn test_runtime() -> WorkspaceRuntime {
+    WorkspaceRuntime.new(
+        .Both,
+        std.BTreeMap.new(),
+        spaceman.config.Config.default(),
+        .None,
+    )
+}
+
+priv fn test_runtime_with_config(move config: spaceman.config.Config) -> WorkspaceRuntime {
+    WorkspaceRuntime.new(.Both, std.BTreeMap.new(), move config, .None)
+}
+
+/// Builds a `WorkspaceRuntime` with pre-parked entries and seeds `Backend.Memory`'s persisted map
+/// so `set_parked_position`'s durability assertion matches an already-persisted startup file.
+priv fn test_runtime_with_parked(
+    entries: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    for (window, rect) in entries {
+        parked.insert(window, rect)
+    }
+    Backend.TestControl.seed_parked(parked.clone())
+    WorkspaceRuntime.new(.Both, move parked, spaceman.config.Config.default(), .None)
+}
+
+/// Executes one `WorkerAction` through `WorkspaceRuntime.execute` and extracts its `CycleStatus`
+/// result.
+priv fn test_run_action(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    match runtime.execute(.Action { action: move action, outputs: move outputs }) {
+        .Some(.Status { result, .. }) => move result
+        _ => {
+            assert false
+            .Err(.Message { message: "expected WorkerResult.Status" })
+        }
+    }
+}
+
+/// Asserts `secret` never appears in recorded `Backend.Memory` logs, journal events/lines, or the
+/// optional `DebugSnapshot` (both JSON and `std.Show`).
+priv fn test_assert_privacy(
+    secret: str,
+    debug: Option<DebugSnapshot>,
+) needs { Backend.TestControl } {
+    Backend.TestControl.assert_no_leaked_secret(secret)
+    if debug is .Some(snapshot) {
+        assert !std.text.contains(snapshot.to_json_str(), secret)
+        assert !std.text.contains("$snapshot", secret)
+    }
+}
+
+/// Parses a test TOML configuration, failing the test on any parse error.
+priv fn test_parse_config(source: str) -> spaceman.config.Config {
+    match (try spaceman.config.Config.parse(source)) {
+        .Ok(config) => config
+        .Err(_) => {
+            assert false
+            spaceman.config.Config.default()
+        }
+    }
+}
+
+/// Returns an empty `CycleStatus` with zero failures for test fixtures and unreachable error arms.
+priv fn test_empty_status() -> CycleStatus {
+    CycleStatus {
+        missing_frontmost_window: .None
+        close_recheck: .None
+        space_hold_until: .None
+        active: []
+        layouts: []
+        menu: []
+        failed: 0
+        hud: .None
+        window_overlay: .None
+        drag_outline: .None
+        ghost_displays: []
+    }
+}
+
+/// Runs one `cycle_workspace` pass, failing the test if it returns an error.
+priv fn test_cycle_ok(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match (try cycle_workspace(mut runtime, move outputs)) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+/// Returns `window`'s current frame in `Backend.Memory`, failing the test if absent.
+priv fn test_frame_of(
+    window: spaceman.PhysicalWindowId,
+) -> spaceman.Rect needs { Backend.TestControl } {
+    match Backend.TestControl.frame_of(window) {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            test_rect(0, 0, 0, 0)
+        }
+    }
+}
+
+/// Returns the currently focused window in `Backend.Memory`.
+priv fn test_focused() -> Option<spaceman.PhysicalWindowId> needs { Backend.TestControl } {
+    fake_inspect_state { s => s.focused }
+}
+
+// ---------------------------------------------------------------------------
+// Smoke tests
+// ---------------------------------------------------------------------------
+
+test "sort_back_to_front places missing IDs at back and preserves ties stably" {
+    let items: Vec<(u32, str)> = [
+        (10u32, "a"),
+        (99u32, "missing-1"),
+        (20u32, "b"),
+        (10u32, "c"),
+        (88u32, "missing-2"),
+        (30u32, "d"),
+    ]
+    // Front-most first: 30, then 10, then 20; 99 and 88 are absent.
+    sort_back_to_front(mut items, [30u32, 10u32, 20u32], { item => item.0 })
+    let expected: Vec<(u32, str)> = [
+        (99u32, "missing-1"),
+        (88u32, "missing-2"),
+        (20u32, "b"),
+        (10u32, "a"),
+        (10u32, "c"),
+        (30u32, "d"),
+    ]
+    assert items == expected
+}
+
+test "ParkPermit persists before set_parked_position and rolls back on persist failure" {
+    provide { Backend.Memory } {
+        let win = test_window(7)
+        let normal = test_frame(50)
+        let target = test_main_parked_frame(normal)
+        Backend.TestControl.set_frame(win, normal)
+        let runtime = test_runtime()
+        runtime.note_outputs(test_outputs())
+
+        // Persistence failure rolls back in-memory ParkTable and never moves the window.
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let failed_plan = ParkPlan {
+            window: win
+            frame: normal
+            was_parked: false
+            original: normal
+            recovery: normal
+            target
+        }
+        match acquire_park_permit(mut runtime, move failed_plan) {
+            .None => {}
+            .Some(unexpected) => {
+                let leftover = std.Vec.with_capacity<ParkPermit>(1)
+                leftover.push(move unexpected)
+                discard_unmoved_permits(mut runtime, move leftover)
+                assert false
+            }
+        }
+        assert !park_table_contains(runtime.parked, win)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert Backend.TestControl.take_calls() == [.Persist]
+
+        // Once persistence succeeds, the recovery frame is on disk before set_parked_position runs.
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let plan = ParkPlan {
+            window: win
+            frame: normal
+            was_parked: false
+            original: normal
+            recovery: normal
+            target
+        }
+        let .Some(permit) = acquire_park_permit(mut runtime, move plan) else {
+            assert false
+            return
+        }
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(normal)
+        let outcome = Backend.set_parked_position(move permit)
+        assert outcome == .Applied
+        assert Backend.TestControl.recorded_calls() == [
+            .Persist,
+            .SetPosition { window: win, target },
+        ]
+        assert Backend.TestControl.frame_of(win) == .Some(spaceman.Rect {
+            x: target.x
+            y: target.y
+            width: normal.width
+            height: normal.height
+        })
+        let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+        assert parked_writes == [win]
+    }
+}
+
+test "PendingUnpark rolls back to resting on persist_parked failure" {
+    provide { Backend.Memory } {
+        let win = test_window(11)
+        let normal = test_frame(80)
+        let runtime = test_runtime_with_parked([(win, normal)])
+        park_table_restore_written(mut runtime.parked, win, Backend.now())
+        assert park_table_is_restoring(runtime.parked, win)
+
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let staged = stage_unpark(mut runtime, win)
+        assert !park_table_contains(runtime.parked, win)
+        commit_unpark(mut runtime, move staged)
+
+        assert park_table_contains(runtime.parked, win)
+        assert park_table_get(runtime.parked, win) == .Some(normal)
+        assert !park_table_is_restoring(runtime.parked, win)
+        let is_resting = match park_table_record(runtime.parked, win) {
+            .Some(record) => record.phase == .Resting { reparks: 0u8 }
+            .None => false
+        }
+        assert is_resting
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(normal)
+
+        // Retrying once persistence recovers clears both memory and persisted state.
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        let retry = stage_unpark(mut runtime, win)
+        commit_unpark(mut runtime, move retry)
+        assert !park_table_contains(runtime.parked, win)
+        assert !Backend.TestControl.persisted_parked().contains(win)
+    }
+}
+
+test "WorkspaceRuntime Retile, SwitchWorkspace, and RestoreAll preserve window title privacy" {
+    provide { Backend.Memory } {
+        let secret_title = "TOP-SECRET-WINDOW-TITLE-9472"
+        let secret_document = "file:///private/TOP-SECRET-DOC-9472.txt"
+        let win = test_window(1)
+        let initial = test_frame(40)
+        let outputs = test_outputs()
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: win.app
+                        bundle_id: "com.example.Secret"
+                    }
+                    focused: .Some(win)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: win
+                            frame: initial
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(win, initial)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frontmost(.Some(win.app))
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let runtime = test_runtime()
+        let retiled = test_run_action(mut runtime, .Retile, outputs.clone())
+        assert retiled is .Ok(_)
+
+        let switched = test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        )
+        assert switched is .Ok(_)
+        assert runtime.parked_len() == 1
+        assert Backend.TestControl.persisted_parked().contains(win)
+
+        let debug_result = runtime.execute(.Debug { outputs: .Some(outputs.clone()) })
+        let debug_snapshot: Option<DebugSnapshot> = match move debug_result {
+            .Some(.Debug { snapshot }) => move snapshot
+            _ => .None
+        }
+        assert debug_snapshot.is_some()
+        test_assert_privacy(secret_title, debug_snapshot)
+        test_assert_privacy(secret_document, debug_snapshot)
+
+        let restored = runtime.execute(.RestoreAll { outputs: .Some(outputs.clone()) })
+        assert restored == .Some(.Restored { failed: 0 })
+        assert runtime.parked_len() == 0
+        assert !Backend.TestControl.persisted_parked().contains(win)
+
+        Backend.TestControl.assert_no_leaked_secret(secret_title)
+        Backend.TestControl.assert_no_leaked_secret(secret_document)
+    }
+}
+
+test "Backend.Memory queues unanswering writes, advances clock, and honors CancelPolicy" {
+    provide { Backend.Memory } {
+        let win = test_window(3)
+        let start_frame = test_frame(10)
+        let moved = test_rect(200, 60, 400, 300)
+        let outputs = test_single_output()
+        let start = Backend.now()
+        let start_unix = Backend.unix_millis()
+
+        Backend.pause(spaceman.duration_from_ms(250))
+        assert spaceman.duration_to_ms(spaceman.elapsed_since(start, Backend.now())) == 250
+        assert Backend.unix_millis() == start_unix + 250
+
+        fake_update_state { mut s =>
+            s.frames.insert(win, start_frame)
+            s.observation = .Some(test_observation(win, start_frame))
+            let _ = s.unanswering.insert(win.app)
+            let _ = s.handles.insert(win)
+            s.cancel_on_snapshot = true
+        }
+
+        assert Backend.set_position(win, moved) == .Unavailable
+        assert Backend.TestControl.frame_of(win) == .Some(start_frame)
+        Backend.TestControl.answer_again(win.app)
+        assert Backend.TestControl.frame_of(win) == .Some(moved)
+
+        let interrupted = try Backend.snapshot_unless_cancelled(1, outputs, .Interruptible)
+        assert interrupted == .Ok(.None)
+        assert Backend.is_cancelled()
+
+        let forced = try Backend.snapshot_unless_cancelled(2, outputs, .Uninterruptible)
+        assert forced is .Ok(.Some(_))
+    }
+}

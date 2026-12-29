@@ -1,0 +1,435 @@
+/// Comment-preservation and CRLF-aware CST byte-span helpers for `config.toml` editing.
+///
+/// Comments placed directly above a removed key, array element, or table header with no blank
+/// line between them are attached to that item and removed with it. Comments separated by at
+/// least one blank line (section headings, commented-out examples) and trailing comments after
+/// a section's last entry stay in place.
+///
+/// Upstream `pkg/toml` note: `toml.edit_with`'s `EditOp.Del` deletes `sec.start_offset..sec.end_offset`
+/// (dropping detached interior and trailing EOF comments) and deletes only `entry.line_span` or
+/// `elem.start..tail` (leaving attached leading comments behind). Once `pkg/toml` gains an
+/// attached-vs-detached comment deletion mode, `attached_entry_start`, `attached_array_trivia_start`,
+/// `detached_array_trivia_comments`, `section_delete_spans_into`, and `delete_line_spans` can be retired.
+namespace spaceman.config
+
+/// Half-open byte range `[start, end)` in a UTF-8 TOML source string.
+@derive(Copy, Eq, Ord, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteSpan.len(span: ByteSpan) -> u64 {
+    if span.end >= span.start { span.end - span.start } else { 0 }
+}
+
+pub fn ByteSpan.is_empty(span: ByteSpan) -> bool {
+    span.start >= span.end
+}
+
+/// Copies a valid UTF-8 byte range `[start, end)` from `source` into an owned `str`.
+priv fn copy_comment_slice(source: str, start: u64, end: u64) -> str {
+    let slice: view str = source[start..end]
+    slice.to_owned()
+}
+
+/// Strips one trailing `\r\n` or `\n` before `end`, returning the content end offset.
+priv fn comment_strip_eol_end(bytes: [u8], end: u64) -> u64 {
+    if end >= 2 && bytes[end - 2] == '\r' && bytes[end - 1] == '\n' {
+        end - 2
+    } else if end >= 1 && bytes[end - 1] == '\n' {
+        end - 1
+    } else {
+        end
+    }
+}
+
+/// Returns comments in `prefix` separated from the following item by at least one blank line,
+/// ending in a newline. Comments directly above the item (no blank line) return `.None`.
+pub fn detached_comments(prefix: str) -> Option<str> {
+    if !std.text.contains(prefix, "#") {
+        return .None
+    }
+    let bytes: [u8] = prefix
+    let n = bytes.len()
+    let last_blank_end: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(bytes, pos, n, '\n')
+        if nl >= n {
+            // A whole line only: indentation before the item itself is not a blank line.
+            break
+        }
+        let line_end = nl + 1
+        let line = copy_comment_slice(prefix, pos, line_end)
+        if spaceman.trimmed_unicode(line).is_empty() {
+            last_blank_end = .Some(line_end)
+        }
+        pos = line_end
+    }
+    let .Some(blank_end) = last_blank_end else { return .None }
+    let head = copy_comment_slice(prefix, 0, blank_end)
+    let kept = trimmed_trailing_blank_lines(head)
+    if kept.is_empty() || !std.text.contains(kept, "#") {
+        return .None
+    }
+    if std.text.ends_with(kept, "\n") {
+        .Some(move kept)
+    } else {
+        .Some("$kept\n")
+    }
+}
+
+/// Strips trailing blank lines while preserving each kept line's line ending.
+pub fn trimmed_trailing_blank_lines(text: str) -> str {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    while end > 0 {
+        let content_end = comment_strip_eol_end(bytes, end)
+        let start = line_start_at(bytes, content_end)
+        let content = copy_comment_slice(text, start, content_end)
+        if spaceman.trimmed_unicode(content).is_empty() {
+            end = start
+        } else {
+            break
+        }
+    }
+    copy_comment_slice(text, 0, end)
+}
+
+/// Joins `comment` ahead of an item's existing prefix, ensuring a blank line separates them.
+pub fn join_comment_prefix(comment: str, existing: str) -> str {
+    if existing.is_empty() {
+        "$comment\n"
+    } else if std.text.starts_with(existing, "\n") || std.text.starts_with(existing, "\r\n") {
+        "$comment$existing"
+    } else {
+        "$comment\n$existing"
+    }
+}
+
+/// Joins `comment` ahead of trailing document or array text, ensuring a blank line when needed.
+pub fn join_comment_trailing(comment: str, existing: str) -> str {
+    if existing.is_empty() {
+        comment.clone()
+    } else if std.text.starts_with(existing, "\n") || std.text.starts_with(existing, "\r\n") {
+        "$comment$existing"
+    } else {
+        "$comment\n$existing"
+    }
+}
+
+/// Combines two optional detached-comment blocks in document order.
+pub fn merge_detached_comments(first: Option<str>, second: Option<str>) -> Option<str> {
+    match (first, second) {
+        (.Some(a), .Some(b)) => .Some(join_comment_prefix(a, b))
+        (.Some(a), .None) => .Some(a.clone())
+        (.None, .Some(b)) => .Some(b.clone())
+        (.None, .None) => .None
+    }
+}
+
+/// Line ending string detected for a parsed `toml.CstDoc` (`"\r\n"` or `"\n"`).
+pub fn document_line_ending(document: toml.CstDoc) -> str {
+    if document.crlf { "\r\n" } else { "\n" }
+}
+
+/// Byte offset of the start of the line containing `pos`.
+pub fn line_start_at(bytes: [u8], pos: u64) -> u64 {
+    let clamped = if pos > bytes.len() { bytes.len() } else { pos }
+    if clamped == 0 { return 0 }
+    match std.bytes.rfind_byte(bytes[0..clamped], '\n') {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+}
+
+/// Byte offset immediately past the line containing `pos` (including its `\n` or `\r\n`).
+pub fn line_end_at(bytes: [u8], pos: u64) -> u64 {
+    if pos >= bytes.len() { return bytes.len() }
+    let hit = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
+    if hit < bytes.len() { hit + 1 } else { bytes.len() }
+}
+
+/// Byte offset of the end of the line containing `pos`, before its `\n` or `\r\n`.
+pub fn line_content_end_at(bytes: [u8], pos: u64) -> u64 {
+    comment_strip_eol_end(bytes, line_end_at(bytes, pos))
+}
+
+/// True when `bytes[start..end]` contains only ASCII spaces and horizontal tabs.
+pub fn is_horizontal_whitespace(bytes: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if bytes[i] != ' ' && bytes[i] != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `bytes[start..end]` contains only spaces, tabs, `\r`, and `\n`.
+pub fn is_blank_range(bytes: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+/// If the line immediately ending at `end` is blank, returns its start offset.
+pub fn previous_blank_line_start(bytes: [u8], end: u64) -> Option<u64> {
+    let content_end = comment_strip_eol_end(bytes, end)
+    if content_end == end { return .None }
+    let start = line_start_at(bytes, content_end)
+    if is_horizontal_whitespace(bytes, start, content_end) { .Some(start) } else { .None }
+}
+
+/// If the line starting at `start` is blank, returns the offset immediately past its line ending.
+pub fn next_blank_line_end(bytes: [u8], start: u64) -> Option<u64> {
+    if start >= bytes.len() { return .None }
+    let end = line_end_at(bytes, start)
+    let content_end = comment_strip_eol_end(bytes, end)
+    if is_horizontal_whitespace(bytes, start, content_end) { .Some(end) } else { .None }
+}
+
+/// Replaces the UTF-8-aligned byte range `[start, end)` of `source` with `replacement`.
+pub fn splice_bytes(source: str, start: u64, end: u64, replacement: str) -> str {
+    let bytes: [u8] = source
+    let repl: [u8] = replacement
+    let out = std.bytes.Bytes.with_capacity(bytes.len() - (end - start) + repl.len())
+    if start > 0 { out.push_bytes(bytes[0..start]) }
+    if repl.len() > 0 { out.push_bytes(repl) }
+    if end < bytes.len() { out.push_bytes(bytes[end..bytes.len()]) }
+    out.into_str_lossy()
+}
+
+/// Deletes line-aligned byte spans from `source`, merging spans separated only by blank lines
+/// and collapsing redundant blank lines at each deletion boundary (including BOF and EOF).
+pub fn delete_line_spans(source: str, move spans: Vec<ByteSpan>) -> str {
+    if spans.is_empty() {
+        return source.clone()
+    }
+    let bytes: [u8] = source
+    let n = bytes.len()
+    spans.sort_by({ (a: ByteSpan, b: ByteSpan) -> std.Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    })
+    let merged: Vec<ByteSpan> = []
+    for span in spans {
+        if span.is_empty() { continue }
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            let prev_end = merged[last].end
+            if span.start <= prev_end || is_blank_range(bytes, prev_end, span.start) {
+                if span.end > prev_end {
+                    merged[last].end = span.end
+                }
+                continue
+            }
+        }
+        merged.push(span)
+    }
+    if merged.is_empty() {
+        return source.clone()
+    }
+    // Adjacent merged spans are separated by at least one non-blank line, so absorbing at most
+    // one adjacent blank line per boundary keeps all adjusted spans strictly disjoint.
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    for span in merged {
+        let s = span.start
+        let e = span.end
+        let at_bof = is_blank_range(bytes, 0, s)
+        let at_eof = is_blank_range(bytes, e, n)
+        if at_bof && at_eof {
+            s = 0
+            e = n
+        } else if at_bof {
+            s = 0
+            if next_blank_line_end(bytes, e) is .Some(ne) {
+                e = ne
+            }
+        } else if at_eof {
+            e = n
+            if previous_blank_line_start(bytes, s) is .Some(ps) {
+                s = ps
+            }
+        } else if previous_blank_line_start(bytes, s).is_some() {
+            if next_blank_line_end(bytes, e) is .Some(ne) {
+                e = ne
+            }
+        }
+        if s > pos {
+            out.push_bytes(bytes[pos..s])
+        }
+        if e > pos {
+            pos = e
+        }
+    }
+    if pos < n {
+        out.push_bytes(bytes[pos..n])
+    }
+    out.into_str_lossy()
+}
+
+/// Returns the start offset of `items[entry_idx]` including any contiguous standalone comment
+/// lines immediately above it (stopping at the first blank line or preceding entry).
+pub fn attached_entry_start(items: [toml.Item], entry_idx: u64) -> u64 {
+    let start: u64 = match items[entry_idx] {
+        .Entry(entry) => entry.line_span.start
+        .Comment { line_span, .. } => line_span.start
+        .Blank(span) => span.start
+    }
+    let i = entry_idx
+    while i > 0 {
+        i -= 1
+        if items[i] is .Comment { line_span, .. } {
+            start = line_span.start
+        } else {
+            break
+        }
+    }
+    start
+}
+
+/// Returns the line start of the first contiguous standalone comment attached to an array or
+/// inline-table item (after the last `.Blank`), or `.None` if no standalone comment is attached.
+/// Comments sharing a line with `[` or an earlier token are ignored.
+pub fn attached_array_trivia_start(bytes: [u8], leading: [toml.ArrayTrivia]) -> Option<u64> {
+    let first: Option<u64> = .None
+    let i = leading.len()
+    while i > 0 {
+        i -= 1
+        if leading[i] is .Comment(span) {
+            let ls = line_start_at(bytes, span.start)
+            if is_horizontal_whitespace(bytes, ls, span.start) {
+                first = .Some(ls)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    first
+}
+
+/// Collects trimmed comment lines from `leading` that are detached from the following array item
+/// (separated by at least one `.Blank`, or sharing a line with the opening `[`).
+pub fn detached_array_trivia_comments(source: str, leading: [toml.ArrayTrivia]) -> Vec<str> {
+    let bytes: [u8] = source
+    let last_blank: Option<u64> = .None
+    for i in 0..leading.len() {
+        if leading[i] is .Blank {
+            last_blank = .Some(i)
+        }
+    }
+    let out: Vec<str> = []
+    let cutoff: u64 = match last_blank {
+        .Some(idx) => idx
+        .None => 0
+    }
+    for i in 0..leading.len() {
+        if i < cutoff {
+            match leading[i] {
+                .Comment(span) => {
+                    let raw = copy_comment_slice(source, span.start, span.end)
+                    out.push(spaceman.trimmed_unicode(raw))
+                }
+                .Blank => {
+                    if !out.is_empty() && !out[out.len() - 1].is_empty() {
+                        out.push("")
+                    }
+                }
+            }
+        } else if leading[i] is .Comment(span) {
+            let ls = line_start_at(bytes, span.start)
+            if !is_horizontal_whitespace(bytes, ls, span.start) {
+                let raw = copy_comment_slice(source, span.start, span.end)
+                out.push(spaceman.trimmed_unicode(raw))
+            }
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Collects trimmed comment lines from `trivia` (for example `CstArray.trailing`), preserving
+/// single blank lines between comment blocks.
+pub fn collect_array_trivia_comments(source: str, trivia: [toml.ArrayTrivia]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in trivia {
+        match item {
+            .Comment(span) => {
+                let raw = copy_comment_slice(source, span.start, span.end)
+                out.push(spaceman.trimmed_unicode(raw))
+            }
+            .Blank => {
+                if !out.is_empty() && !out[out.len() - 1].is_empty() {
+                    out.push("")
+                }
+            }
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Appends the line spans to delete when removing `sec`: its header plus attached
+/// `leading_comments`, and each entry plus its contiguous attached comment lines. Detached
+/// interior comments (separated by a blank line) and trailing comments after the last entry
+/// are intentionally omitted so they remain in place.
+pub fn section_delete_spans_into(sec: toml.CstSection, mut out: Vec<ByteSpan>) {
+    if sec.kind != .Root {
+        out.push(ByteSpan { start: sec.start_offset, end: sec.header_line_span.end })
+    }
+    let items = sec.items.view_of()
+    for i in 0..items.len() {
+        if items[i] is .Entry(entry) {
+            let start = attached_entry_start(items, i)
+            out.push(ByteSpan { start, end: entry.line_span.end })
+        }
+    }
+}
+
+/// Returns the byte offset immediately after `sec`'s last entry and any contiguous standalone
+/// comment lines directly beneath it (stopping before the first blank line, so detached comments
+/// belonging to a following section or EOF stay below a newly inserted sibling section).
+pub fn section_insert_after_offset(sec: toml.CstSection) -> u64 {
+    let items = sec.items.view_of()
+    let last_entry: Option<u64> = .None
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i] is .Entry(_) {
+            last_entry = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = last_entry else {
+        return sec.header_line_span.end
+    }
+    let end: u64 = match items[idx] {
+        .Entry(entry) => entry.line_span.end
+        _ => sec.header_line_span.end
+    }
+    let j = idx + 1
+    while j < items.len() {
+        if items[j] is .Comment { line_span, .. } {
+            end = line_span.end
+            j += 1
+        } else {
+            break
+        }
+    }
+    end
+}

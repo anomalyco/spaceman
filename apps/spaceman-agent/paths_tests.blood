@@ -1,0 +1,239 @@
+/// Linux-runnable tests for `AgentPaths.resolve` and the dev-bundle isolation guard.
+namespace spaceman_agent
+
+test "paths_release_bundle_defaults_and_overrides" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        let paths = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+        assert paths.bundle_id == "anomaly.spaceman"
+        assert paths.support_dir == "/Users/alice/Library/Application Support/Spaceman"
+        assert !paths.support_overridden
+        assert paths.config == "/Users/alice/Library/Application Support/Spaceman/config.toml"
+        assert !paths.config_overridden
+        assert paths.parked_windows == "/Users/alice/Library/Application Support/Spaceman/parked-windows.json"
+        assert paths.workspace_state == "/Users/alice/Library/Application Support/Spaceman/workspace-state.json"
+        assert paths.window_memory == "/Users/alice/Library/Application Support/Spaceman/window-memory.json"
+        assert paths.journal == "/Users/alice/Library/Application Support/Spaceman/journal.jsonl"
+        assert paths.journal_rotated == "/Users/alice/Library/Application Support/Spaceman/journal.jsonl.1"
+        assert paths.agent_log == "/Users/alice/Library/Application Support/Spaceman/agent.log"
+        assert paths.control_socket == "/Users/alice/Library/Application Support/Spaceman/control.sock"
+        assert paths.updates_dir == "/Users/alice/Library/Application Support/Spaceman/updates"
+        assert !paths.updates_disabled
+        assert paths.managed_display.is_none()
+
+        // Release bundle honors explicit overrides (required by gauntlet.sh), including live dir.
+        std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "/var/tmp/gauntlet-state")
+        std.sys.Env.Test.set("SPACEMAN_CONFIG", "/var/tmp/gauntlet-config.toml")
+        std.sys.Env.Test.set("SPACEMAN_DISABLE_UPDATES", "1")
+        std.sys.Env.Test.set("SPACEMAN_MANAGED_DISPLAY", "main")
+        let overridden = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+        assert overridden.support_dir == "/var/tmp/gauntlet-state"
+        assert overridden.support_overridden
+        assert overridden.config == "/var/tmp/gauntlet-config.toml"
+        assert overridden.config_overridden
+        assert overridden.control_socket == "/var/tmp/gauntlet-state/control.sock"
+        assert overridden.updates_dir == "/var/tmp/gauntlet-state/updates"
+        assert overridden.updates_disabled
+        assert overridden.managed_display == .Some("main")
+
+        // Empty SPACEMAN_CONFIG still counts as set, matching oracle `var_os(...).is_some()`.
+        std.sys.Env.Test.set("SPACEMAN_CONFIG", "")
+        let empty_config = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+        assert empty_config.config == ""
+        assert empty_config.config_overridden
+
+        std.sys.Env.Test.set(
+            "SPACEMAN_APPLICATION_SUPPORT",
+            "/Users/alice/Library/Application Support/Spaceman",
+        )
+        let explicit_live = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+        assert explicit_live.support_dir == "/Users/alice/Library/Application Support/Spaceman"
+        assert explicit_live.support_overridden
+    }
+}
+
+test "paths_dev_and_unbundled_default_to_isolated_dir" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        let dev = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+        assert dev.support_dir == "/Users/alice/Library/Application Support/Spaceman-blood-dev"
+        assert !dev.support_overridden
+        assert dev.config == "/Users/alice/Library/Application Support/Spaceman-blood-dev/config.toml"
+        assert !dev.config_overridden
+
+        let unbundled = AgentPaths.resolve("")?
+        assert unbundled.support_dir == "/Users/alice/Library/Application Support/Spaceman-blood-dev"
+
+        let other = AgentPaths.resolve("com.example.spaceman-test")?
+        assert other.support_dir == "/Users/alice/Library/Application Support/Spaceman-blood-dev"
+
+        // Custom isolated override is allowed for dev builds.
+        std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "/var/tmp/sm-dev-isolated")
+        let custom = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+        assert custom.support_dir == "/var/tmp/sm-dev-isolated"
+        assert custom.support_overridden
+        assert custom.config == "/var/tmp/sm-dev-isolated/config.toml"
+        assert !custom.config_overridden
+
+        std.sys.Env.Test.set("SPACEMAN_CONFIG", "/var/tmp/sm-dev-custom.toml")
+        let custom_config = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+        assert custom_config.config == "/var/tmp/sm-dev-custom.toml"
+        assert custom_config.config_overridden
+    }
+}
+
+test "paths_dev_bundle_refuses_live_application_support" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        let variants: [str; 7] = [
+            "/Users/alice/Library/Application Support/Spaceman",
+            "/Users/alice/Library/Application Support/Spaceman/",
+            "/Users/alice/Library/Application Support//Spaceman/.",
+            "/Users/alice/Library/Application Support/Spaceman-blood-dev/../Spaceman/",
+            "/Users/alice/Library/Application Support/spaceman",
+            "/Users/ALICE/library/application support/SPACEMAN/",
+            "/Users/alice/Library/Application Support/Spaceman/nested",
+        ]
+        for candidate in variants {
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", candidate)
+            let dev_err = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert dev_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            let bare_err = (try AgentPaths.resolve("")).err()
+            assert bare_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+        }
+
+        // Sibling directories sharing the prefix remain allowed.
+        std.sys.Env.Test.set(
+            "SPACEMAN_APPLICATION_SUPPORT",
+            "/Users/alice/Library/Application Support/Spaceman-other",
+        )
+        assert (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).is_ok()
+
+        // SPACEMAN_CONFIG pointing inside live Application Support is also refused.
+        let config_variants: [str; 3] = [
+            "/Users/alice/Library/Application Support/Spaceman/config.toml",
+            "/Users/alice/Library/Application Support/spaceman/Config.toml",
+            "/Users/alice/Library/Application Support/Spaceman-other/../Spaceman/sub/config.toml",
+        ]
+        for candidate in config_variants {
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", candidate)
+            let config_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert config_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+        }
+    }
+}
+
+test "paths_dev_bundle_refuses_relative_and_symlinked_live_paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cwd = std.sys.Fs.resolve(".")?
+        let tmp = std.r#test.TempDir.with_prefix("sm-paths-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.path()
+        let app_support = std.path.join(home, "Library/Application Support")
+        let live = std.path.join(app_support, "Spaceman")
+        std.sys.Fs.make_dir_all(live)?
+
+        let live_link = std.path.join(home, "live-alias")
+        std.sys.Fs.symlink(live, live_link)?
+        let parent_link = std.path.join(home, "support-alias")
+        std.sys.Fs.symlink(app_support, parent_link)?
+        let dangling_config = std.path.join(home, "dangling-config.toml")
+        std.sys.Fs.symlink(std.path.join(live, "config.toml"), dangling_config)?
+        let safe_config = std.path.join(home, "isolated.toml")
+
+        provide { std.sys.Env.Test } {
+            // Relative paths resolved against cwd.
+            std.sys.Env.Test.set("HOME", cwd)
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "Library/Application Support/spaceman/.")
+            let rel_err = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert rel_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", "Library/Application Support/Spaceman/config.toml")
+            let relative_config_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert relative_config_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            // Symlinks (direct, ancestor, and dangling config target) into live Application Support.
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", live_link)
+            let link_err = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert link_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.set(
+                "SPACEMAN_APPLICATION_SUPPORT",
+                std.path.join(parent_link, "Spaceman"),
+            )
+            let ancestor_err = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert ancestor_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", dangling_config)
+            let dangling_err = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert dangling_err is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(parent_link, "Spaceman/missing.toml"),
+            )
+            let ancestor_config_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert ancestor_config_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            // Isolated config outside live Application Support is allowed.
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", safe_config)
+            let ok = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+            assert ok.config == safe_config
+            assert ok.config_overridden
+
+            // Default dev directory (or its default config.toml) symlinked into live is refused.
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            let default_dev = std.path.join(app_support, "Spaceman-blood-dev")
+            std.sys.Fs.symlink(live, default_dev)?
+            let default_link_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert default_link_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Fs.remove(default_dev)?
+            std.sys.Fs.make_dir_all(default_dev)?
+            std.sys.Fs.symlink(
+                std.path.join(live, "config.toml"),
+                std.path.join(default_dev, "config.toml"),
+            )?
+            let default_config_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert default_config_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+        }
+    }
+}
+
+test "paths_rejects_missing_home_and_non_utf8_env" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let missing = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+        assert missing is .Some(err) && err.kind is .HomeUnavailable
+
+        std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "/Users/alice/Library/Application Support/Spaceman")
+        let missing_with_override = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+        assert missing_with_override is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+        std.sys.Env.Test.set("HOME", "")
+        let empty_with_override = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+        assert empty_with_override is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+        std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+
+        let bad: [u8; 3] = [0x2fu8, 0xffu8, 0xfeu8]
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        std.sys.Env.Test.set_bytes("SPACEMAN_APPLICATION_SUPPORT", bad)?
+        let bad_support = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+        assert bad_support is .Some(err) && err.kind is .InvalidEnv && err.exit_code() == 2u8
+
+        std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+        std.sys.Env.Test.set_bytes("SPACEMAN_CONFIG", bad)?
+        let bad_config = (try AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)).err()
+        assert bad_config is .Some(err) && err.kind is .InvalidEnv && err.exit_code() == 2u8
+
+        std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+        std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "/var/tmp/sm-dev")
+        std.sys.Env.Test.set_bytes("HOME", bad)?
+        let bad_home = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+        assert bad_home is .Some(err) && err.kind is .InvalidEnv && err.exit_code() == 2u8
+    }
+}

@@ -1,0 +1,9 @@
+/// Pure, platform-neutral Spaceman domain core. Zero capabilities, zero FFI, zero unsafe.
+Package {
+    name: "spaceman"
+    version: "0.3.11"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,927 @@
+/// #894: Rescue unmanaged off-screen modal dialogs (e.g. IntelliJ's layer-3 `JDialog` "Confirm
+/// Exit" or AppKit's layer-8 `NSAlert` / `runModalForWindow:`) spawned centered over a parked
+/// parent window during macOS Shut Down, app quit, workspace switch, or Scratchpad summon.
+namespace spaceman.runtime
+
+/// How long after a parked window restores its app remains eligible for off-screen modal
+/// dialog rescue (covering brief post-restore modal creation and multi-pass `restore_all`).
+priv const RECENT_RESTORE_WINDOW_SECS: u64 = 5
+
+/// How `modal_rescue_offscreen_app_windows_inner` respects departure guards and
+/// `parked_app_dialogs`.
+priv enum DepartureFilter {
+    /// Skip both `DepartureGuard` windows and any `parked_app_dialogs` entry.
+    Strict
+    /// Rollback blocking-modal rescue: bypass `DepartureGuard`, and skip `parked_app_dialogs`
+    /// entries whose parent is not in `eligible_parents` (unless matching `explicit_modal`).
+    BlockingRollback {
+        eligible_parents: std.BTreeSet<spaceman.PhysicalWindowId>
+        explicit_modal: Option<spaceman.PhysicalWindowId>
+    }
+    /// Unconditional rescue (pause/quit `restore_all`).
+    None
+}
+
+/// Summary returned by `modal_rescue_offscreen_app_windows_inner`.
+priv struct ModalRescueOutcome {
+    priv failed: u64
+    priv confirmed: std.BTreeSet<u32>
+    priv failed_ids: std.BTreeSet<u32>
+}
+
+priv fn ModalRescueOutcome.empty() -> ModalRescueOutcome {
+    ModalRescueOutcome {
+        failed: 0
+        confirmed: std.BTreeSet.new()
+        failed_ids: std.BTreeSet.new()
+    }
+}
+
+priv fn modal_rescue_contains_window(
+    windows: [spaceman.PhysicalWindowId],
+    target: spaceman.PhysicalWindowId,
+) -> bool {
+    for window in windows {
+        if window == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn modal_rescue_any_screen_contains_center(
+    screens: [spaceman.Rect],
+    frame: spaceman.Rect,
+) -> bool {
+    for screen in screens {
+        if screen.contains_center(frame) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn modal_rescue_probe_rescuable(
+    window: spaceman.PhysicalWindowId,
+) -> std.Result<bool, WindowAccessError> needs { Backend } {
+    try Backend.is_rescuable_offscreen_window(window)
+}
+
+priv fn modal_rescue_cached_window_frame(
+    window: spaceman.PhysicalWindowId,
+    mut server_frames: CachedServerFrames,
+) -> Option<spaceman.Rect> needs { Backend } {
+    if server_frames.frames.is_none() {
+        server_frames.frames = .Some(Backend.window_server_frames())
+    }
+    match server_frames.frames {
+        .Some(.Some(frames)) => frames.get_cloned(window.window_id)
+        _ => (try Backend.frame(window)).ok()
+    }
+}
+
+priv fn ModalRescueOutcome.live_app_workspace(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<spaceman.WorkspaceId> {
+    match server_snapshot {
+        .Some(frames) => runtime.workspaces.workspace_for_live_app(app, { window =>
+            !stays_on_screen(runtime, window) && frames.contains(window.window_id)
+        })
+        .None => runtime.workspaces.workspace_for_live_app(app, { window =>
+            !stays_on_screen(runtime, window)
+        })
+    }
+}
+
+priv fn ModalRescueOutcome.is_managed_enabled(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    runtime.workspaces.is_enabled(workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+}
+
+priv fn ModalRescueOutcome.candidate_lt(
+    left: (i64, spaceman.WorkspaceId, u32),
+    right: (i64, spaceman.WorkspaceId, u32),
+) -> bool {
+    if left.0 != right.0 {
+        return left.0 < right.0
+    }
+    match std.Ord.cmp(left.1.canonical(), right.1.canonical()) {
+        .Less => true
+        .Greater => false
+        .Equal => match std.Ord.cmp(left.1, right.1) {
+            .Less => true
+            .Greater => false
+            .Equal => left.2 < right.2
+        }
+    }
+}
+
+/// Whether `app` has any live workspace-owned or Scratchpad-owned window (excluding unowned
+/// orphans recovering from `parked-windows.json` prior to workspace adoption).
+priv fn ModalRescueOutcome.has_any_live_managed_window(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    mut server_frames: CachedServerFrames,
+) -> bool needs { Backend } {
+    let seen = std.BTreeSet.new<u32>()
+    let candidates: Vec<spaceman.PhysicalWindowId> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.windows(workspace) {
+            if window.app == app && seen.insert(window.window_id) {
+                candidates.push(window)
+            }
+        }
+    }
+    let scratchpad = runtime.workspaces.scratchpad()
+    for entry in scratchpad.entries() {
+        if entry.window.app == app && seen.insert(entry.window.window_id) {
+            candidates.push(entry.window)
+        }
+    }
+    for window in candidates {
+        if window_is_alive(mut runtime, window, mut server_frames) {
+            return true
+        }
+    }
+    false
+}
+
+/// Settles pending `fullscreen_restore` entries on `focus_workspace` and any visible
+/// workspace sharing `target_display` so Monocle focus restoration does not steal focus from
+/// or raise a parent tile over a just-rescued focused modal.
+priv fn ModalRescueOutcome.settle_fullscreen_for_rescued_modal(
+    mut runtime: WorkspaceRuntime,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    target_display: spaceman.Rect,
+    visible: [ResolvedWorkspace],
+) {
+    if focus_workspace is .Some(workspace) {
+        focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
+    }
+    for resolved in visible {
+        if resolved.output == target_display {
+            focus_tracker_settle_fullscreen(mut runtime.focus, resolved.workspace)
+        }
+    }
+}
+
+priv fn ModalRescueOutcome.clear_recently_restored_if_hidden_cached(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    outputs: DisplayOutputs,
+    mut server_frames: CachedServerFrames,
+) needs { Backend } {
+    let .Some((stored_display, _)) = runtime.recently_restored_apps.get_cloned(app) else {
+        return
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    let scratchpad = runtime.workspaces.scratchpad()
+    let visible_displays: Vec<spaceman.Rect> = []
+    for resolved in visible {
+        let workspace_windows: Vec<spaceman.PhysicalWindowId> = []
+        for window in runtime.workspaces.windows(resolved.workspace) {
+            if window.app == app && !stays_on_screen(runtime, window) {
+                workspace_windows.push(window)
+            }
+        }
+        for entry in scratchpad.entries() {
+            if entry.window.app == app && entry.shown_on == .Some(resolved.workspace) {
+                workspace_windows.push(entry.window)
+            }
+        }
+        let has_visible = for window in workspace_windows {
+            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_visible {
+            visible_displays.push(resolved.output)
+        }
+    }
+    // Unparked/restoring pinned floats stay visible on their actual display (#561).
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        let pinned: Vec<spaceman.PhysicalWindowId> = []
+        for window in runtime.workspaces.windows(workspace) {
+            if window.app == app && stays_on_screen(runtime, window) {
+                pinned.push(window)
+            }
+        }
+        for window in pinned {
+            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
+                visible_displays.push(pinned_window_display_cached(
+                    mut runtime,
+                    window,
+                    workspace,
+                    .None,
+                    mut server_frames,
+                    outputs,
+                ))
+            }
+        }
+    }
+    if visible_displays.is_empty() {
+        if ModalRescueOutcome.has_any_live_managed_window(mut runtime, app, mut server_frames) {
+            let _ = runtime.recently_restored_apps.remove(app)
+        }
+    } else if !visible_displays.contains(stored_display) {
+        if runtime.recently_restored_apps.get_cloned(app) is .Some((_, at)) {
+            runtime.recently_restored_apps.insert(app, (visible_displays[0], at))
+        }
+    }
+}
+
+priv fn note_restored_app(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    display: spaceman.Rect,
+) needs { Backend } {
+    let now = Backend.now()
+    runtime.recently_restored_apps.insert(app, (display, now))
+}
+
+priv fn prune_recently_restored_apps(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let now = Backend.now()
+    let limit = spaceman.duration_from_secs(RECENT_RESTORE_WINDOW_SECS)
+    let expired: Vec<spaceman.AppInstanceId> = []
+    runtime.recently_restored_apps.for_each { app, entry =>
+        if !spaceman.duration_lt(spaceman.elapsed_since(entry.1, now), limit) {
+            expired.push(app)
+        }
+    }
+    for app in expired {
+        let _ = runtime.recently_restored_apps.remove(app)
+    }
+    prune_parked_app_dialogs(mut runtime, .None)
+}
+
+priv fn is_visible_unhidden_window_cached(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut server_frames: CachedServerFrames,
+) -> bool needs { Backend } {
+    let unparked_or_restoring = !park_table_contains(runtime.parked, window)
+        || (park_table_is_restoring(runtime.parked, window)
+            && !runtime.inaccessible_since.contains(window))
+    if !unparked_or_restoring || Backend.confirms_set_aside(window) {
+        return false
+    }
+    match server_snapshot {
+        .Some(frames) => frames.contains(window.window_id)
+        .None => window_is_alive(mut runtime, window, mut server_frames)
+    }
+}
+
+/// Whether `window` is currently visible, live, and unhidden: unparked or actively `Restoring`
+/// (and not cross-Space `inaccessible_since`), not minimized/hidden (`confirms_set_aside`), and
+/// still live in WindowServer (falling back to AX only when the window-server snapshot is
+/// unavailable).
+priv fn is_visible_unhidden_window(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend } {
+    let server_frames = cached_server_frames_default()
+    is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames)
+}
+
+/// Resolves the cycle's off-screen unmanaged modal (if any) and target focus workspace.
+priv fn resolve_cycle_focus_target(
+    mut runtime: WorkspaceRuntime,
+    suppression: FocusSuppression,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    frontmost_match: FrontmostMatch,
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut already_rescued: std.BTreeSet<u32>,
+    mut failed: u64,
+    outputs: DisplayOutputs,
+) -> (Option<(spaceman.PhysicalWindowId, spaceman.Rect)>, Option<spaceman.WorkspaceId>) needs { Backend } {
+    let suppressed = suppression is .Suppressed
+    let offscreen_unmanaged_focus: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> =
+        if !suppressed || focus_tracker_allows_modal_rescue_retry(runtime.focus) {
+            detect_offscreen_focused_modal(
+                mut runtime,
+                focused,
+                frontmost_match,
+                mut already_rescued,
+                mut failed,
+                outputs,
+            )
+        } else {
+            .None
+        }
+    // A pinned window shows on every workspace, so focusing it never switches.
+    let focus_workspace: Option<spaceman.WorkspaceId> =
+        if offscreen_unmanaged_focus is .Some((window, modal_frame)) {
+        workspace_for_offscreen_modal(
+            mut runtime,
+            window,
+            modal_frame,
+            visible,
+            server_snapshot,
+            outputs,
+        )
+    } else if frontmost_match is .Match {
+        match focused {
+            .Some(window) => if !stays_on_screen(runtime, window) {
+                runtime.workspaces.workspace_of_any(window)
+            } else {
+                .None
+            }
+            .None => .None
+        }
+    } else if focused.is_none() && Backend.frontmost_focus_is_desktop() {
+        // Selecting a desktop item activates Finder without any of its
+        // windows: stay put rather than follow a parked Finder window (#991).
+        .None
+    } else {
+        // Only windows the window server still lists count: an app whose
+        // windows all just closed has nothing on a hidden workspace to
+        // follow (#516). No snapshot proves nothing closed.
+        match frontmost {
+            .Some(app) => ModalRescueOutcome.live_app_workspace(runtime, app, server_snapshot)
+            .None => .None
+        }
+    }
+    (offscreen_unmanaged_focus, focus_workspace)
+}
+
+/// Actual display frame of a pinned float (accounting for cross-display drags, #561), using
+/// `server_snapshot` or the shared `CachedServerFrames` (falling back to AX `frame()` only
+/// when the WindowServer snapshot itself is unavailable), and then recovery / home display.
+priv fn pinned_window_display_cached(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    home_workspace: spaceman.WorkspaceId,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut server_frames: CachedServerFrames,
+    outputs: DisplayOutputs,
+) -> spaceman.Rect needs { Backend } {
+    let displays = outputs.frames()
+    let frame = match server_snapshot {
+        .Some(frames) => frames.get_cloned(window.window_id)
+        .None => modal_rescue_cached_window_frame(window, mut server_frames)
+    }
+    if frame is .Some(current) {
+        if display_for_frame(current, displays.view_of()) is .Some(display) {
+            return display
+        }
+    }
+    if park_table_get(runtime.parked, window) is .Some(recovery) {
+        if display_for_frame(recovery, displays.view_of()) is .Some(display) {
+            return display
+        }
+    }
+    output_for(runtime.workspaces, home_workspace, outputs)
+}
+
+/// Resolves the target workspace for a focused off-screen modal dialog.
+/// 1. If `modal` is attributed to a genuinely hidden parked parent in `parked_app_dialogs`,
+///    prefers that parent's enabled, managed workspace so focusing a parked window's child
+///    dialog returns to its own workspace instead of yanking it onto a visible sibling's.
+/// 2. Otherwise, if `modal.app` already restored onto a currently-visible workspace in
+///    `recently_restored_apps` (including `Restoring` Scratchpad summons and pinned floats on
+///    that display), stays on that visible workspace instead of ping-ponging.
+/// 3. Falls back to `nearest_parked_workspace_for_modal`.
+priv fn workspace_for_offscreen_modal(
+    mut runtime: WorkspaceRuntime,
+    modal: spaceman.PhysicalWindowId,
+    modal_frame: spaceman.Rect,
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    outputs: DisplayOutputs,
+) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    prune_parked_app_dialogs(mut runtime, .Some(outputs))
+    if runtime.parked_app_dialogs.get_cloned(modal.window_id) is .Some(parent)
+        && !stays_on_screen(runtime, parent)
+    {
+        let parent_listed = match server_snapshot {
+            .Some(frames) => frames.contains(parent.window_id)
+            .None => true
+        }
+        if parent_listed {
+            return match runtime.workspaces.workspace_of_any(parent) {
+                .Some(workspace) => if ModalRescueOutcome.is_managed_enabled(runtime, workspace) {
+                    .Some(workspace)
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+        }
+    }
+    let app = modal.app
+    if runtime.recently_restored_apps.get_cloned(app) is .Some((display, _)) {
+        let connected = connected_display_for(display, outputs)
+        let scratchpad = runtime.workspaces.scratchpad()
+        let matching_visible: Vec<(spaceman.WorkspaceId, Vec<spaceman.PhysicalWindowId>)> = []
+        for resolved in visible {
+            if resolved.output != connected {
+                continue
+            }
+            let workspace_windows: Vec<spaceman.PhysicalWindowId> = []
+            for window in runtime.workspaces.windows(resolved.workspace) {
+                if window.app == app && !stays_on_screen(runtime, window) {
+                    workspace_windows.push(window)
+                }
+            }
+            for entry in scratchpad.entries() {
+                if entry.window.app == app && entry.shown_on == .Some(resolved.workspace) {
+                    workspace_windows.push(entry.window)
+                }
+            }
+            matching_visible.push((resolved.workspace, move workspace_windows))
+        }
+        let server_frames = cached_server_frames_default()
+        for entry in matching_visible {
+            let workspace = entry.0
+            for window in entry.1 {
+                if is_visible_unhidden_window_cached(
+                    mut runtime,
+                    window,
+                    server_snapshot,
+                    mut server_frames,
+                ) {
+                    return .Some(workspace)
+                }
+            }
+        }
+        if !matching_visible.is_empty() {
+            let active_workspace = matching_visible[0].0
+            for workspace in spaceman.WorkspaceId.all_slots() {
+                let pinned: Vec<spaceman.PhysicalWindowId> = []
+                for window in runtime.workspaces.windows(workspace) {
+                    if window.app == app && stays_on_screen(runtime, window) {
+                        pinned.push(window)
+                    }
+                }
+                for window in pinned {
+                    if is_visible_unhidden_window_cached(
+                        mut runtime,
+                        window,
+                        server_snapshot,
+                        mut server_frames,
+                    ) && pinned_window_display_cached(
+                        mut runtime,
+                        window,
+                        workspace,
+                        server_snapshot,
+                        mut server_frames,
+                        outputs,
+                    ) == connected {
+                        return .Some(active_workspace)
+                    }
+                }
+            }
+        }
+    }
+    nearest_parked_workspace_for_modal(runtime, app, modal_frame, server_snapshot)
+}
+
+/// Maps a cached display `Rect` onto a currently connected display in `outputs`, preventing
+/// a disconnected or resized display from stranding a rescued modal off-screen.
+priv fn connected_display_for(
+    display: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> spaceman.Rect {
+    let displays = outputs.frames()
+    if displays.contains(display) {
+        return display
+    }
+    match display.owning_display(displays.view_of(), 1) {
+        .Some(found) => found
+        .None => outputs.main().frame
+    }
+}
+
+/// Clamps every `recently_restored_apps` entry onto a connected display and prunes entries
+/// whose live managed windows now reside exclusively on hidden workspaces (while preserving
+/// unowned apps just recovered from `parked-windows.json` or apps whose last managed window
+/// closed before reconciliation retired it).
+priv fn reconcile_recently_restored_for_outputs(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let apps = runtime.recently_restored_apps.keys_cloned()
+    let server_frames = cached_server_frames_default()
+    for app in apps {
+        if runtime.recently_restored_apps.get_cloned(app) is .Some((display, at)) {
+            runtime.recently_restored_apps.insert(app, (connected_display_for(display, outputs), at))
+        }
+        ModalRescueOutcome.clear_recently_restored_if_hidden_cached(
+            mut runtime,
+            app,
+            outputs,
+            mut server_frames,
+        )
+    }
+}
+
+/// Removes `app` from `recently_restored_apps` once none of its live managed windows remain
+/// unparked (and non-minimized) on a visible workspace (or pinned / shown in the Scratchpad
+/// on a visible workspace). If `app` still has a visible unparked window on another display,
+/// retargets its stored display so subsequent modal rescues land on that display.
+priv fn clear_recently_restored_if_hidden(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    let server_frames = cached_server_frames_default()
+    ModalRescueOutcome.clear_recently_restored_if_hidden_cached(
+        mut runtime,
+        app,
+        outputs,
+        mut server_frames,
+    )
+}
+
+/// Whether `frame` is a genuine off-screen unmanaged window (not tiny chrome, not in a menu
+/// bar or Dock strip, not partially visible on screen, and not already at `centered_on`).
+priv fn is_offscreen_modal_geometry(
+    frame: spaceman.Rect,
+    screens: [spaceman.Rect],
+    display: spaceman.Rect,
+) -> bool {
+    if frame.width < spaceman.MIN_TILE_EXTENT
+        || frame.height < spaceman.MIN_TILE_EXTENT
+        || modal_rescue_any_screen_contains_center(screens, frame)
+        || frame.shows_wider_than(screens, 2)
+    {
+        return false
+    }
+    let target = frame.centered_on(display)
+    target.x != frame.x || target.y != frame.y
+}
+
+/// Detects and validates a frontmost focused unmanaged window sitting completely off every
+/// connected screen for an app with a parked or recently-restored window.
+///
+/// Runs `stale_window_ignored` and `is_rescuable_offscreen_window` up front so minimized,
+/// hidden, `ignore`-ruled, non-movable, or non-dialog floating overlays never bypass
+/// focus-follow guards or trigger a workspace switch.
+priv fn detect_offscreen_focused_modal(
+    mut runtime: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost_match: FrontmostMatch,
+    mut already_rescued: std.BTreeSet<u32>,
+    mut failed: u64,
+    outputs: DisplayOutputs,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.Rect)> needs { Backend } {
+    if !(frontmost_match is .Match) {
+        return .None
+    }
+    let .Some(window) = focused else {
+        return .None
+    }
+    if already_rescued.contains(window.window_id)
+        || runtime.workspaces.is_pinned(window)
+        || park_table_contains(runtime.parked, window)
+        || runtime.workspaces.scratchpad().contains(window)
+        || runtime.workspaces.workspace_of_any(window).is_some()
+    {
+        return .None
+    }
+    let has_parked_app = for parked in park_table_keys(runtime.parked) {
+        if parked.app == window.app {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_parked_app && !runtime.recently_restored_apps.contains(window.app) {
+        return .None
+    }
+    let .Some((frame, _layer)) = Backend.modal_window_frame(window) else {
+        return .None
+    }
+    let screens = outputs.screens()
+    if frame.width < spaceman.MIN_TILE_EXTENT
+        || frame.height < spaceman.MIN_TILE_EXTENT
+        || modal_rescue_any_screen_contains_center(screens.view_of(), frame)
+        || frame.shows_wider_than(screens.view_of(), 2)
+    {
+        if focus_tracker_guarded_window(runtime.focus) == .Some(window) {
+            focus_tracker_clear_modal_rescue_pending(mut runtime.focus)
+        }
+        return .None
+    }
+    let rescuable: Option<bool> = match modal_rescue_probe_rescuable(window) {
+        .Ok(true) => if runtime.config.has_ignore_rules() {
+            match stale_window_ignored(mut runtime, window, frame) {
+                .Some(ignored) => .Some(!ignored)
+                .None => .None
+            }
+        } else {
+            .Some(true)
+        }
+        .Ok(false) => .Some(false)
+        .Err(_) => .None
+    }
+    match rescuable {
+        .Some(true) => {}
+        .Some(false) => {
+            if focus_tracker_guarded_window(runtime.focus) == .Some(window) {
+                focus_tracker_clear_modal_rescue_pending(mut runtime.focus)
+            }
+            return .None
+        }
+        .None => {
+            let _ = already_rescued.insert(window.window_id)
+            failed += 1
+            if runtime.recently_restored_apps.get_cloned(window.app) is .Some((display, _)) {
+                note_restored_app(mut runtime, window.app, display)
+            }
+            if focus_tracker_guarded_window(runtime.focus) == .Some(window)
+                && focus_tracker_allows_modal_rescue_retry(runtime.focus)
+            {
+                focus_tracker_mark_modal_rescue_pending(mut runtime.focus)
+            }
+            return .None
+        }
+    }
+    .Some((window, frame))
+}
+
+/// Chooses the enabled, managed workspace of the live parked window of `app` nearest
+/// `modal_frame`, falling back to single-workspace live-app lookup when the parent is no
+/// longer parked. Closed parked windows absent from `server_snapshot` are never eligible
+/// (#516), and equal distances tie-break deterministically.
+priv fn nearest_parked_workspace_for_modal(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    modal_frame: spaceman.Rect,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> Option<spaceman.WorkspaceId> {
+    let best: Option<(i64, spaceman.WorkspaceId, u32)> = .None
+    for parked in park_table_keys(runtime.parked) {
+        if parked.app != app || stays_on_screen(runtime, parked) {
+            continue
+        }
+        let .Some(workspace) = runtime.workspaces.workspace_of_any(parked) else {
+            continue
+        }
+        if !ModalRescueOutcome.is_managed_enabled(runtime, workspace) {
+            continue
+        }
+        let parked_frame = match server_snapshot {
+            .Some(frames) => frames.get_cloned(parked.window_id)
+            .None => park_table_get(runtime.parked, parked)
+        }
+        let .Some(frame) = parked_frame else {
+            continue
+        }
+        let candidate = (squared_center_dist(frame, modal_frame), workspace, parked.window_id)
+        let replace = match best {
+            .Some(current) => ModalRescueOutcome.candidate_lt(candidate, current)
+            .None => true
+        }
+        if replace {
+            best = .Some(candidate)
+        }
+    }
+    if best is .Some((_, workspace, _)) {
+        return .Some(workspace)
+    }
+    match ModalRescueOutcome.live_app_workspace(runtime, app, server_snapshot) {
+        .Some(workspace) => if ModalRescueOutcome.is_managed_enabled(runtime, workspace) {
+            .Some(workspace)
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Rescues a single already-validated off-screen focused modal onto `target_display`, adding
+/// its window ID to `already_rescued` and settling visible Monocle `fullscreen_restore` on
+/// confirmed rescue so the parent tile does not steal focus back in the same cycle.
+priv fn rescue_focused_modal(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    target_display: spaceman.Rect,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+    mut already_rescued: std.BTreeSet<u32>,
+) -> u64 needs { Backend } {
+    let screens = outputs.screens()
+    if !is_offscreen_modal_geometry(frame, screens.view_of(), target_display) {
+        if modal_rescue_any_screen_contains_center(screens.view_of(), frame) {
+            ModalRescueOutcome.settle_fullscreen_for_rescued_modal(
+                mut runtime,
+                focus_workspace,
+                target_display,
+                visible,
+            )
+        }
+        return 0
+    }
+    let target = frame.centered_on(target_display)
+    let outcome = Backend.set_position(window, target)
+    Backend.log("rescue off-screen dialog $window from $frame to $target ($outcome)")
+    // Record the attempt regardless of outcome so `restore_visible` does not wait out
+    // a second AX timeout or double-count `failed` for the same window in the same cycle.
+    let _ = already_rescued.insert(window.window_id)
+    match outcome {
+        .Applied | .Constrained => {
+            focus_tracker_clear_modal_rescue_pending(mut runtime.focus)
+            ModalRescueOutcome.settle_fullscreen_for_rescued_modal(
+                mut runtime,
+                focus_workspace,
+                target_display,
+                visible,
+            )
+            0
+        }
+        .Gone => {
+            focus_tracker_clear_modal_rescue_pending(mut runtime.focus)
+            0
+        }
+        .Unavailable | .Deferred => {
+            if runtime.recently_restored_apps.contains(window.app) {
+                note_restored_app(mut runtime, window.app, target_display)
+            }
+            if focus_tracker_guarded_window(runtime.focus) == .Some(window)
+                && focus_tracker_allows_modal_rescue_retry(runtime.focus)
+            {
+                focus_tracker_mark_modal_rescue_pending(mut runtime.focus)
+            }
+            1
+        }
+    }
+}
+
+/// Rescues unmanaged off-screen modal dialogs (layers 0, 3, and 8: normal dialogs, JetBrains
+/// `JDialog` floating modals, and AppKit `NSModalPanelWindowLevel` sheets/alerts) belonging to
+/// `apps` onto each app's display.
+///
+/// Returns the number of rescues that transiently failed (`Unavailable`, `Deferred`, or an
+/// unresolved title rule) so `restore_all` and `run_cycle` retry instead of giving up while a
+/// modal remains stranded off-screen.
+priv fn rescue_offscreen_app_windows(
+    mut runtime: WorkspaceRuntime,
+    apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: DisplayOutputs,
+    mut already_rescued: std.BTreeSet<u32>,
+) -> u64 needs { Backend } {
+    let batch = modal_rescue_offscreen_app_windows_inner(
+        mut runtime,
+        apps,
+        outputs,
+        mut already_rescued,
+        .Strict,
+    )
+    batch.failed
+}
+
+priv fn rescue_offscreen_app_windows_unconditional(
+    mut runtime: WorkspaceRuntime,
+    apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: DisplayOutputs,
+    mut already_rescued: std.BTreeSet<u32>,
+) -> u64 needs { Backend } {
+    let batch = modal_rescue_offscreen_app_windows_inner(
+        mut runtime,
+        apps,
+        outputs,
+        mut already_rescued,
+        .None,
+    )
+    batch.failed
+}
+
+priv fn modal_rescue_offscreen_app_windows_inner(
+    mut runtime: WorkspaceRuntime,
+    apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: DisplayOutputs,
+    mut already_rescued: std.BTreeSet<u32>,
+    move filter: DepartureFilter,
+) -> ModalRescueOutcome needs { Backend } {
+    if apps.is_empty() {
+        return ModalRescueOutcome.empty()
+    }
+    let .Some(candidates_raw) = Backend.modal_window_candidates() else {
+        return ModalRescueOutcome.empty()
+    }
+    let now = Backend.now()
+    prune_parked_app_dialogs(mut runtime, .Some(outputs))
+    let screens = outputs.screens()
+    let parked_ids = std.BTreeSet.new<u32>()
+    for parked in park_table_keys(runtime.parked) {
+        let _ = parked_ids.insert(parked.window_id)
+    }
+    let candidates: Vec<ModalWindowCandidate> = []
+    for candidate in candidates_raw {
+        let id = candidate.window.window_id
+        if parked_ids.contains(id) || already_rescued.contains(id) {
+            continue
+        }
+        let allowed = match filter {
+            .Strict => !focus_tracker_guards_departing_window(runtime.focus, now, candidate.window)
+                && !runtime.parked_app_dialogs.contains(id)
+            .BlockingRollback { eligible_parents, explicit_modal } => {
+                match runtime.parked_app_dialogs.get_cloned(id) {
+                    .Some(parent) => eligible_parents.contains(parent)
+                        || explicit_modal == .Some(candidate.window)
+                    .None => true
+                }
+            }
+            .None => true
+        }
+        if !allowed || !apps.contains(candidate.window.app) {
+            continue
+        }
+        if candidate.frame.width < spaceman.MIN_TILE_EXTENT
+            || candidate.frame.height < spaceman.MIN_TILE_EXTENT
+            || modal_rescue_any_screen_contains_center(screens.view_of(), candidate.frame)
+            || candidate.frame.shows_wider_than(screens.view_of(), 2)
+        {
+            continue
+        }
+        candidates.push(candidate)
+    }
+    if candidates.is_empty() {
+        return ModalRescueOutcome.empty()
+    }
+    candidates.sort_by_key { candidate => candidate.window.window_id }
+    let unanswering_apps = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let result = ModalRescueOutcome.empty()
+    for candidate in candidates {
+        let window = candidate.window
+        let frame = candidate.frame
+        let layer = candidate.layer
+        if unanswering_apps.contains(window.app) {
+            let _ = already_rescued.insert(window.window_id)
+            let _ = result.failed_ids.insert(window.window_id)
+            continue
+        }
+        let .Some(raw_display) = apps.get_cloned(window.app) else {
+            continue
+        }
+        let display = connected_display_for(raw_display, outputs)
+        if !is_offscreen_modal_geometry(frame, screens.view_of(), display) {
+            continue
+        }
+        if runtime.workspaces.workspace_of_any(window).is_some()
+            || runtime.workspaces.scratchpad().contains(window)
+        {
+            continue
+        }
+        // Validate live rescuability BEFORE `stale_window_ignored` so ordered-out /
+        // inactive-tab `OptionAll` windows are rejected cleanly instead of tripping
+        // unresolved title probes into permanent retry failures.
+        match modal_rescue_probe_rescuable(window) {
+            .Ok(false) => continue
+            .Err(_) => {
+                let _ = unanswering_apps.insert(window.app)
+                let _ = already_rescued.insert(window.window_id)
+                let _ = result.failed_ids.insert(window.window_id)
+                note_restored_app(mut runtime, window.app, display)
+                result.failed += 1
+                continue
+            }
+            .Ok(true) => {}
+        }
+        if runtime.config.has_ignore_rules() {
+            match stale_window_ignored(mut runtime, window, frame) {
+                .Some(true) => continue
+                .Some(false) => {}
+                .None => {
+                    let _ = unanswering_apps.insert(window.app)
+                    let _ = already_rescued.insert(window.window_id)
+                    let _ = result.failed_ids.insert(window.window_id)
+                    note_restored_app(mut runtime, window.app, display)
+                    result.failed += 1
+                    continue
+                }
+            }
+        }
+        let target = frame.centered_on(display)
+        let outcome = Backend.set_position(window, target)
+        let _ = already_rescued.insert(window.window_id)
+        Backend.log(
+            "rescue off-screen dialog $window (layer $layer) from $frame to $target ($outcome)",
+        )
+        match outcome {
+            .Applied | .Constrained => {
+                let _ = result.confirmed.insert(window.window_id)
+            }
+            .Gone => {}
+            .Unavailable | .Deferred => {
+                let _ = result.failed_ids.insert(window.window_id)
+                note_restored_app(mut runtime, window.app, display)
+                result.failed += 1
+            }
+        }
+    }
+    result
+}

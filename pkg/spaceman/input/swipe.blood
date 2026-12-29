@@ -1,0 +1,712 @@
+/// Three- and four-finger horizontal trackpad swipes, as workspace steps, plus
+/// zero-allocation touch-report filtering for AppKit gesture events.
+namespace spaceman
+
+/// The most fingers a swipe may have; a fifth finger spends the gesture.
+priv const SWIPE_MAX_FINGERS: u64 = 4
+
+/// Maximum simultaneous trackpad contacts stored inline without heap allocation.
+/// Apple trackpads report at most 11 contacts; 5 or more already spend a swipe.
+pub const MAX_TOUCH_CONTACTS: u64 = 16
+
+/// Horizontal travel must beat vertical travel by this much, so Mission Control's
+/// upward swipe never switches.
+priv const SWIPE_DOMINANCE: f64 = 2.0
+
+/// How far three or four fingers must move horizontally (as a fraction of the
+/// trackpad's width) before Spaceman treats the touch as a macOS Space slide,
+/// ignoring stationary taps and resting palms.
+pub const SPACE_SLIDE_DISTANCE: f64 = 0.015
+
+/// A gap this long between frames means the swipe's end was missed.
+pub const SWIPE_STALE_SECONDS: f64 = 0.5
+
+/// How long reports with fewer contacts than the gesture had (or none), and no
+/// contact ending, are taken as partial reports and skipped before the lower
+/// count is believed (a lift whose end was lost).
+priv const SWIPE_PARTIAL_HOLD_SECONDS: f64 = 0.15
+
+priv const SWIPE_THRESHOLD_MIN: u8 = 3
+priv const SWIPE_THRESHOLD_SHORT: u8 = 6
+priv const SWIPE_THRESHOLD_NORMAL: u8 = 15
+priv const SWIPE_THRESHOLD_LONG: u8 = 25
+priv const SWIPE_THRESHOLD_MAX: u8 = 40
+
+priv fn swipe_centroid(touches: [(f64, f64)]) -> (f64, f64) {
+    let count = touches.len().to_f64()
+    let sum_x = 0.0
+    let sum_y = 0.0
+    for touch in touches {
+        sum_x += touch.0
+        sum_y += touch.1
+    }
+    (sum_x / count, sum_y / count)
+}
+
+priv fn swipe_empty_points() -> [(f64, f64); 16] {
+    [
+        (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0),
+        (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0),
+        (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0),
+        (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0),
+    ]
+}
+
+priv fn swipe_empty_identities() -> [u64; 16] {
+    [0; 16]
+}
+
+/// Validation error for trackpad swipe settings (`trackpad_swipe_threshold`,
+/// `trackpad_swipe_fingers`).
+@derive(Eq)
+pub struct Swipe.Error {
+    pub message: str
+}
+
+pub fn Swipe.Error.to_str(error: Swipe.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Swipe.Error {
+    fn show(error: Swipe.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// How far three or four fingers must travel horizontally (as a whole percentage
+/// of the trackpad's width, `3..=40`) before `Swipe.Tracker` fires a workspace
+/// step: `settings.trackpad_swipe_threshold`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Swipe.Threshold {
+    priv percent: u8
+}
+
+/// Smallest accepted travel percentage (`3%`).
+pub fn Swipe.Threshold.min() -> Swipe.Threshold {
+    Swipe.Threshold { percent: SWIPE_THRESHOLD_MIN }
+}
+
+/// Settings > Shortcuts `Short` preset (`6%`).
+pub fn Swipe.Threshold.short() -> Swipe.Threshold {
+    Swipe.Threshold { percent: SWIPE_THRESHOLD_SHORT }
+}
+
+/// Default travel percentage and Settings > Shortcuts `Normal` preset (`15%`).
+pub fn Swipe.Threshold.normal() -> Swipe.Threshold {
+    Swipe.Threshold { percent: SWIPE_THRESHOLD_NORMAL }
+}
+
+/// Settings > Shortcuts `Long` preset (`25%`).
+pub fn Swipe.Threshold.long() -> Swipe.Threshold {
+    Swipe.Threshold { percent: SWIPE_THRESHOLD_LONG }
+}
+
+/// Largest accepted travel percentage (`40%`).
+pub fn Swipe.Threshold.max() -> Swipe.Threshold {
+    Swipe.Threshold { percent: SWIPE_THRESHOLD_MAX }
+}
+
+pub fn Swipe.Threshold.default() -> Swipe.Threshold {
+    Swipe.Threshold.normal()
+}
+
+impl std.Default for Swipe.Threshold {
+    fn default() -> Swipe.Threshold {
+        Swipe.Threshold.normal()
+    }
+}
+
+/// Validates a `settings.trackpad_swipe_threshold` percentage (`3..=40`).
+pub fn Swipe.Threshold.check(value: i64) -> Swipe.Threshold fails { Swipe.Error } {
+    let min = SWIPE_THRESHOLD_MIN.to_i64()
+    let max = SWIPE_THRESHOLD_MAX.to_i64()
+    if value >= min && value <= max {
+        Swipe.Threshold { percent: value.to_u8() }
+    } else {
+        fail Swipe.Error {
+            message: "settings.trackpad_swipe_threshold must be between $min and $max%, got $value"
+        }
+    }
+}
+
+/// The travel threshold as a whole percentage (`3..=40`).
+pub fn Swipe.Threshold.percent(threshold: Swipe.Threshold) -> u8 {
+    threshold.percent
+}
+
+/// The travel threshold as a fraction of the trackpad's width (`0.03..=0.40`).
+pub fn Swipe.Threshold.fraction(threshold: Swipe.Threshold) -> f64 {
+    threshold.percent.to_f64() / 100.0
+}
+
+/// How many fingers made a swipe. Spaceman steps workspaces on the count
+/// `settings.trackpad_swipe_fingers` picks (default 3) and leaves the other to macOS.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Fingers {
+    Three
+    Four
+}
+
+pub fn Fingers.default() -> Fingers {
+    .Three
+}
+
+impl std.Default for Fingers {
+    fn default() -> Fingers {
+        .Three
+    }
+}
+
+/// Validates a `settings.trackpad_swipe_fingers` count (`3` or `4`).
+pub fn Fingers.check(value: i64) -> Fingers fails { Swipe.Error } {
+    match value {
+        3 => .Three
+        4 => .Four
+        _ => fail Swipe.Error {
+            message: "settings.trackpad_swipe_fingers must be 3 or 4, got $value"
+        }
+    }
+}
+
+/// The finger count as `3` or `4`.
+pub fn Fingers.count(fingers: Fingers) -> u8 {
+    match fingers {
+        .Three => 3
+        .Four => 4
+    }
+}
+
+/// Maps a raw contact count to `Fingers` when it is `3` or `4`.
+pub fn Fingers.of(count: u64) -> Option<Fingers> {
+    match count {
+        3 => .Some(.Three)
+        4 => .Some(.Four)
+        _ => .None
+    }
+}
+
+/// macOS scroll-direction preference for mapping raw finger travel to workspace steps.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScrollDirection {
+    Natural
+    Standard
+}
+
+/// Whether an AppKit gesture report included any contact ending or cancelling.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TouchLift {
+    None
+    Lifted
+}
+
+/// Whether an accepted touch report replaced prior contacts without a reported lift.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TouchRestart {
+    Continue
+    Restart
+}
+
+/// Which way a swipe steps: `Left` goes to the next workspace and `Right` to the
+/// previous one. The tracker reports the fingers' direction; see
+/// `Swipe.for_scroll_direction` for how that becomes a step.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Swipe {
+    Left
+    Right
+}
+
+/// Maps the fingers' direction to a workspace step the way macOS Spaces does.
+/// With Natural scrolling on, the fingers drag the desktop strip, so swiping
+/// left goes to the next workspace; with Standard scrolling they move the view,
+/// so swiping right does.
+pub fn Swipe.for_scroll_direction(swipe: Swipe, direction: ScrollDirection) -> Swipe {
+    match direction {
+        .Natural => swipe
+        .Standard => match swipe {
+            .Left => .Right
+            .Right => .Left
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Swipe.Tracker.State {
+    Ready
+    Tracking { fingers: Fingers, x: f64, y: f64 }
+    /// Fired, a fifth finger landed, or a finger lifted from four: nothing more
+    /// until every finger lifts.
+    Spent
+}
+
+/// Fires at most once per swipe, from the touching fingers' normalized positions.
+@derive(Copy, Eq, Show)
+pub struct Swipe.Tracker {
+    priv state: Swipe.Tracker.State
+    priv last_frame: Option<f64>
+    priv threshold: Swipe.Threshold
+}
+
+/// Creates a tracker that fires once horizontal travel reaches `threshold`.
+pub fn Swipe.Tracker.new(threshold: Swipe.Threshold) -> Swipe.Tracker {
+    Swipe.Tracker {
+        state: .Ready
+        last_frame: .None
+        threshold
+    }
+}
+
+pub fn Swipe.Tracker.default() -> Swipe.Tracker {
+    Swipe.Tracker.new(Swipe.Threshold.default())
+}
+
+impl std.Default for Swipe.Tracker {
+    fn default() -> Swipe.Tracker {
+        Swipe.Tracker.default()
+    }
+}
+
+/// Updates the horizontal travel threshold for subsequent frames.
+pub fn Swipe.Tracker.set_threshold(mut tracker: Swipe.Tracker, threshold: Swipe.Threshold) {
+    tracker.threshold = threshold
+}
+
+/// The active horizontal travel threshold.
+pub fn Swipe.Tracker.threshold(tracker: Swipe.Tracker) -> Swipe.Threshold {
+    tracker.threshold
+}
+
+/// Ends any active or spent gesture while keeping the configured threshold.
+pub fn Swipe.Tracker.reset(mut tracker: Swipe.Tracker) {
+    tracker.state = .Ready
+    tracker.last_frame = .None
+}
+
+/// Notes an event at `at` whose touches were skipped as a partial report,
+/// so the gap before the next frame is not mistaken for a missed lift.
+pub fn Swipe.Tracker.hold(mut tracker: Swipe.Tracker, at: f64) {
+    tracker.last_frame = .Some(at)
+}
+
+/// `at` is the frame's timestamp in seconds; `touches` are the fingers on the
+/// trackpad, each `(x, y)` from 0 to 1. Three fingers joined by a fourth
+/// start over as a four-finger swipe; four dropping to three never fires.
+pub fn Swipe.Tracker.frame(
+    mut tracker: Swipe.Tracker,
+    at: f64,
+    touches: [(f64, f64)],
+) -> Option<(Swipe, Fingers)> {
+    if tracker.last_frame is .Some(last) && at - last > SWIPE_STALE_SECONDS {
+        tracker.state = .Ready
+    }
+    tracker.last_frame = .Some(at)
+    if touches.is_empty() {
+        tracker.state = .Ready
+        return .None
+    }
+    if touches.len() > SWIPE_MAX_FINGERS {
+        tracker.state = .Spent
+        return .None
+    }
+    if tracker.state is .Spent {
+        return .None
+    }
+    let .Some(fingers) = Fingers.of(touches.len()) else {
+        tracker.state = .Ready
+        return .None
+    }
+    let (x, y) = swipe_centroid(touches)
+    let (start_x, start_y) = match tracker.state {
+        .Tracking { fingers: tracked, x: sx, y: sy } if tracked == fingers => (sx, sy)
+        .Tracking { fingers: .Four, .. } => {
+            tracker.state = .Spent
+            return .None
+        }
+        _ => {
+            tracker.state = .Tracking { fingers, x, y }
+            return .None
+        }
+    }
+    let dx = x - start_x
+    let dy = y - start_y
+    if dx.abs() < tracker.threshold.fraction() || dx.abs() < SWIPE_DOMINANCE * dy.abs() {
+        return .None
+    }
+    tracker.state = .Spent
+    let swipe: Swipe = if dx < 0.0 { .Left } else { .Right }
+    .Some((swipe, fingers))
+}
+
+/// Watches a touch for the horizontal three- or four-finger slide macOS uses to
+/// change desktops. It runs apart from `Swipe.Tracker`, whose spent state (a
+/// fired swipe, a fifth contact, four fingers dropping to three) must not stop
+/// macOS's own slide from holding layout (#677): a resting thumb that lifts or
+/// a palm that brushes the trackpad mid-swipe still leaves macOS sliding.
+@derive(Copy, Eq, Show)
+pub struct SpaceSlide {
+    /// Finger count and centroid where the current three- or four-finger set landed.
+    priv anchor: Option<(u64, f64, f64)>
+}
+
+pub fn SpaceSlide.new() -> SpaceSlide {
+    SpaceSlide { anchor: .None }
+}
+
+pub fn SpaceSlide.default() -> SpaceSlide {
+    SpaceSlide.new()
+}
+
+impl std.Default for SpaceSlide {
+    fn default() -> SpaceSlide {
+        SpaceSlide.new()
+    }
+}
+
+/// Forgets the current touch (fingers lifted, gesture stale, pointer drag).
+pub fn SpaceSlide.reset(mut slide: SpaceSlide) {
+    slide.anchor = .None
+}
+
+/// Feeds one frame of touching fingers. Returns whether three or four
+/// fingers have moved horizontally past `SPACE_SLIDE_DISTANCE` since that
+/// many landed, with horizontal travel exceeding vertical travel. Any other
+/// count forgets the anchor, and a change of count starts a new one there.
+pub fn SpaceSlide.frame(mut slide: SpaceSlide, touches: [(f64, f64)]) -> bool {
+    let count = touches.len()
+    if count != 3 && count != 4 {
+        slide.anchor = .None
+        return false
+    }
+    let (x, y) = swipe_centroid(touches)
+    match slide.anchor {
+        .Some((anchored_count, start_x, start_y)) if anchored_count == count => {
+            let dx = (x - start_x).abs()
+            let dy = (y - start_y).abs()
+            dx >= SPACE_SLIDE_DISTANCE && dx > dy
+        }
+        _ => {
+            slide.anchor = .Some((count, x, y))
+            false
+        }
+    }
+}
+
+/// One trackpad gesture event, as AppKit reports its touches, stored inline
+/// with zero heap allocation (up to `MAX_TOUCH_CONTACTS` contacts).
+pub struct TouchReport {
+    /// Inline buffer of positions for contacts reported as touching.
+    pub touching: [(f64, f64); 16]
+    /// Number of valid entries in `touching` (`0..=MAX_TOUCH_CONTACTS`).
+    pub touch_count: u64
+    /// How many of those contacts just began.
+    pub began: u64
+    /// Whether the event reports any contact ending or being cancelled.
+    pub lifted: bool
+    /// Inline buffer of identities for each touching contact, in the same order,
+    /// or empty (`identity_count == 0`) when unknown.
+    pub identities: [u64; 16]
+    /// Number of valid entries in `identities` (`0..=MAX_TOUCH_CONTACTS`).
+    pub identity_count: u64
+}
+
+/// Builds an inline `TouchReport` from borrowed contact and identity slices without allocating.
+pub fn TouchReport.new(
+    touching: [(f64, f64)],
+    began: u64,
+    lift: TouchLift,
+    identities: [u64],
+) -> TouchReport {
+    let points = swipe_empty_points()
+    let touch_count = std.num.min(touching.len(), MAX_TOUCH_CONTACTS)
+    for i in 0..touch_count {
+        points[i] = touching[i]
+    }
+    let ids = swipe_empty_identities()
+    let identity_count = std.num.min(identities.len(), MAX_TOUCH_CONTACTS)
+    for i in 0..identity_count {
+        ids[i] = identities[i]
+    }
+    let clamped_began = if touching.len() > MAX_TOUCH_CONTACTS {
+        if began == touching.len() {
+            MAX_TOUCH_CONTACTS
+        } else {
+            std.num.min(began, MAX_TOUCH_CONTACTS - 1)
+        }
+    } else {
+        began
+    }
+    TouchReport {
+        touching: points
+        touch_count
+        began: clamped_began
+        lifted: lift is .Lifted
+        identities: ids
+        identity_count
+    }
+}
+
+/// An empty report with no touching contacts and no reported lift.
+pub fn TouchReport.empty() -> TouchReport {
+    TouchReport {
+        touching: swipe_empty_points()
+        touch_count: 0
+        began: 0
+        lifted: false
+        identities: swipe_empty_identities()
+        identity_count: 0
+    }
+}
+
+/// Number of touching contacts in this report, bounded by `MAX_TOUCH_CONTACTS`.
+pub fn TouchReport.len(report: TouchReport) -> u64 {
+    std.num.min(report.touch_count, MAX_TOUCH_CONTACTS)
+}
+
+/// Whether this report contains no touching contacts.
+pub fn TouchReport.is_empty(report: TouchReport) -> bool {
+    report.touch_count == 0
+}
+
+/// The lift flag as a `TouchLift`.
+pub fn TouchReport.lift(report: TouchReport) -> TouchLift {
+    if report.lifted { .Lifted } else { .None }
+}
+
+impl std.Eq for TouchReport {
+    fn eq(a: TouchReport, b: TouchReport) -> bool {
+        let a_len = a.len()
+        let b_len = b.len()
+        let a_ids = std.num.min(a.identity_count, MAX_TOUCH_CONTACTS)
+        let b_ids = std.num.min(b.identity_count, MAX_TOUCH_CONTACTS)
+        if a_len != b_len || a.began != b.began || a.lifted != b.lifted || a_ids != b_ids {
+            return false
+        }
+        for i in 0..a_len {
+            if a.touching[i] != b.touching[i] { return false }
+        }
+        for i in 0..a_ids {
+            if a.identities[i] != b.identities[i] { return false }
+        }
+        true
+    }
+}
+
+impl std.Show for TouchReport {
+    fn show(report: TouchReport, mut out: str) {
+        out.push("TouchReport { touch_count: ")
+        std.Show.show(report.len(), mut out)
+        out.push(", began: ")
+        std.Show.show(report.began, mut out)
+        out.push(", lifted: ")
+        std.Show.show(report.lifted, mut out)
+        out.push(", identity_count: ")
+        std.Show.show(std.num.min(report.identity_count, MAX_TOUCH_CONTACTS), mut out)
+        out.push(" }")
+    }
+}
+
+/// A report the gesture should act on, stored inline without heap allocation.
+pub struct AcceptedTouches {
+    /// The fingers on the trackpad were replaced by freshly landed ones without
+    /// the old ones' lift being reported: end the old gesture first.
+    pub restart: bool
+    /// Inline buffer of accepted normalized `(x, y)` contact positions.
+    pub touches: [(f64, f64); 16]
+    /// Number of valid entries in `touches` (`0..=MAX_TOUCH_CONTACTS`).
+    pub count: u64
+}
+
+/// Builds an `AcceptedTouches` value from a slice without allocating.
+pub fn AcceptedTouches.new(restart: TouchRestart, touches: [(f64, f64)]) -> AcceptedTouches {
+    let points = swipe_empty_points()
+    let count = std.num.min(touches.len(), MAX_TOUCH_CONTACTS)
+    for i in 0..count {
+        points[i] = touches[i]
+    }
+    AcceptedTouches {
+        restart: restart is .Restart
+        touches: points
+        count
+    }
+}
+
+/// Number of valid contact entries in `touches`.
+pub fn AcceptedTouches.len(accepted: AcceptedTouches) -> u64 {
+    std.num.min(accepted.count, MAX_TOUCH_CONTACTS)
+}
+
+/// Whether no contacts remain touching.
+pub fn AcceptedTouches.is_empty(accepted: AcceptedTouches) -> bool {
+    accepted.count == 0
+}
+
+impl std.Eq for AcceptedTouches {
+    fn eq(a: AcceptedTouches, b: AcceptedTouches) -> bool {
+        let a_len = a.len()
+        let b_len = b.len()
+        if a.restart != b.restart || a_len != b_len {
+            return false
+        }
+        for i in 0..a_len {
+            if a.touches[i] != b.touches[i] { return false }
+        }
+        true
+    }
+}
+
+impl std.Show for AcceptedTouches {
+    fn show(accepted: AcceptedTouches, mut out: str) {
+        out.push("AcceptedTouches { restart: ")
+        std.Show.show(accepted.restart, mut out)
+        out.push(", len: ")
+        std.Show.show(accepted.len(), mut out)
+        out.push(" }")
+    }
+}
+
+/// Turns AppKit's gesture events into the frames `Swipe.Tracker` and `SpaceSlide`
+/// read (#781). Mid-swipe, macOS sends events with no touching contacts, or only
+/// some of them, while the fingers stay down. Taking those as lifts restarted the
+/// swipe from wherever the fingers were next, so it rarely travelled far enough to
+/// switch. A reported end lifts a contact at once; an empty or short report is
+/// skipped until it persists for `SWIPE_PARTIAL_HOLD_SECONDS`, so a lift whose end
+/// was lost still frees the next swipe. A whole set of fingers that all just
+/// landed, or that are all new contacts, while others were thought down also means
+/// the old lift was missed (#820). A report of fewer contacts than that, such as
+/// one stray finger landing beside the others, is a partial report and never ends
+/// the gesture.
+pub struct TouchFilter {
+    /// Contacts in the last accepted report.
+    priv count: u64
+    /// Identities of the contacts in the last accepted report, if known.
+    priv identities: [u64; 16]
+    /// Number of valid entries in `identities`.
+    priv identity_count: u64
+    /// When reports started showing fewer contacts with none ending.
+    priv short_since: Option<f64>
+    priv last_report: Option<f64>
+}
+
+pub fn TouchFilter.new() -> TouchFilter {
+    TouchFilter {
+        count: 0
+        identities: swipe_empty_identities()
+        identity_count: 0
+        short_since: .None
+        last_report: .None
+    }
+}
+
+pub fn TouchFilter.default() -> TouchFilter {
+    TouchFilter.new()
+}
+
+impl std.Default for TouchFilter {
+    fn default() -> TouchFilter {
+        TouchFilter.new()
+    }
+}
+
+impl std.Show for TouchFilter {
+    fn show(filter: TouchFilter, mut out: str) {
+        out.push("TouchFilter { count: ")
+        std.Show.show(filter.count, mut out)
+        out.push(", identity_count: ")
+        std.Show.show(filter.identity_count, mut out)
+        out.push(", short_since: ")
+        std.Show.show(filter.short_since, mut out)
+        out.push(", last_report: ")
+        std.Show.show(filter.last_report, mut out)
+        out.push(" }")
+    }
+}
+
+/// Forgets the current touch.
+pub fn TouchFilter.reset(mut filter: TouchFilter) {
+    filter.count = 0
+    filter.identities = swipe_empty_identities()
+    filter.identity_count = 0
+    filter.short_since = .None
+    filter.last_report = .None
+}
+
+/// Whether `identities` are known and every contact is new relative to the
+/// last accepted report.
+pub fn TouchFilter.are_all_new(filter: TouchFilter, identities: [u64]) -> bool {
+    if identities.is_empty() || filter.identity_count == 0 {
+        return false
+    }
+    for identity in identities {
+        for i in 0..filter.identity_count {
+            if filter.identities[i] == identity {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Classifies `identities` as `.AllNew` or `.Continuing` relative to the last
+/// accepted report.
+pub fn TouchFilter.freshness(filter: TouchFilter, identities: [u64]) -> TouchFreshness {
+    if filter.are_all_new(identities) { .AllNew } else { .Continuing }
+}
+
+/// Returns the touches to act on, or `.None` to skip a partial report.
+pub fn TouchFilter.report(
+    mut filter: TouchFilter,
+    at: f64,
+    report: TouchReport,
+) -> Option<AcceptedTouches> {
+    filter.report_with_stale(at, report, SWIPE_STALE_SECONDS)
+}
+
+/// Like `TouchFilter.report`, using `stale_seconds` as the maximum gap before
+/// forgetting prior contacts (extended to `SCRUB_HOLD_STALE_SECONDS` during an
+/// active HUD scrub).
+pub fn TouchFilter.report_with_stale(
+    mut filter: TouchFilter,
+    at: f64,
+    report: TouchReport,
+    stale_seconds: f64,
+) -> Option<AcceptedTouches> {
+    if filter.last_report is .Some(last) && at - last > stale_seconds {
+        filter.count = 0
+        filter.identity_count = 0
+        filter.short_since = .None
+    }
+    filter.last_report = .Some(at)
+    let count = report.len()
+    let id_count = std.num.min(report.identity_count, MAX_TOUCH_CONTACTS)
+    // Three fingers make a swipe, so that many fresh contacts are a whole
+    // new set even if the old gesture had four.
+    let whole_set = count > 0 && count >= std.num.min(filter.count, 3)
+    let all_new = filter.are_all_new(report.identities[0..id_count])
+    let restart = filter.count > 0 && whole_set && (report.began == count || all_new)
+    if !(restart || report.lifted || count >= filter.count) {
+        let since = match filter.short_since {
+            .Some(existing) => existing
+            .None => {
+                filter.short_since = .Some(at)
+                at
+            }
+        }
+        if at - since < SWIPE_PARTIAL_HOLD_SECONDS {
+            return .None
+        }
+    }
+    filter.count = count
+    filter.identity_count = id_count
+    for i in 0..id_count {
+        filter.identities[i] = report.identities[i]
+    }
+    filter.short_since = .None
+    let points = swipe_empty_points()
+    for i in 0..count {
+        points[i] = report.touching[i]
+    }
+    .Some(AcceptedTouches {
+        restart
+        touches: points
+        count
+    })
+}

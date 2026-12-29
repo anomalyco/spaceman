@@ -1,0 +1,607 @@
+/// Conservative reconciliation of physical window observations onto stable logical slots.
+namespace spaceman
+
+priv const GHOSTTY_REPLACEMENT_SETTLE_CYCLES: u64 = 3
+priv const GHOSTTY_BUNDLE_ID: str = "com.mitchellh.ghostty"
+
+pub const DEFAULT_FRAME_TOLERANCE: i32 = 2
+
+/// Evidence carried from prior accepted cycles for native-tab slot replacement.
+@derive(Eq, Show)
+pub struct Reconciliation.Evidence {
+    pub previous_placements: std.BTreeMap<SlotId, Rect>
+    /// Each slot's window frame as last observed. An app that clamps its window never reaches
+    /// `previous_placements`, but its incoming native tab takes the outgoing tab's observed frame.
+    pub previous_frames: std.BTreeMap<SlotId, Rect>
+    /// Windows routed as brand-new standalone windows in the current cycle, excluded from
+    /// native-tab slot replacement. Never serialized.
+    pub non_tab_windows: std.BTreeSet<PhysicalWindowId>
+}
+
+pub fn Reconciliation.Evidence.default() -> Reconciliation.Evidence {
+    Reconciliation.Evidence {
+        previous_placements: std.BTreeMap.new()
+        previous_frames: std.BTreeMap.new()
+        non_tab_windows: std.BTreeSet.new()
+    }
+}
+
+impl std.Default for Reconciliation.Evidence {
+    fn default() -> Reconciliation.Evidence { Reconciliation.Evidence.default() }
+}
+
+/// Remembers an accepted cycle's target placements and observed frames for slots still bound.
+pub fn Reconciliation.Evidence.record(
+    mut evidence: Reconciliation.Evidence,
+    observation: NativeObservation,
+    result: Reconciliation,
+) {
+    let placements = std.BTreeMap.new<SlotId, Rect>()
+    for placement in result.placements {
+        placements.insert(placement.slot, placement.frame)
+    }
+    evidence.previous_placements = move placements
+
+    let kept_frames = std.BTreeMap.new<SlotId, Rect>()
+    for slot in result.model.workspace.slots {
+        if evidence.previous_frames.get_cloned(slot.id) is .Some(frame) {
+            kept_frames.insert(slot.id, frame)
+        }
+    }
+    for app_obs in observation.applications {
+        if app_obs is .Complete { windows, .. } {
+            for window in windows {
+                for slot in result.model.workspace.slots {
+                    if slot.bound_window() == .Some(window.id) {
+                        kept_frames.insert(slot.id, window.frame)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    evidence.previous_frames = move kept_frames
+}
+
+/// Per-output layout and reconciliation parameters.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub output: Rect
+    pub frame_tolerance: i32 = 2
+    pub spacing: Spacing = Spacing {}
+    pub layout: LayoutMode = .Dwindle
+}
+
+pub fn Settings.for_output(output: Rect) -> Settings {
+    Settings {
+        output
+        frame_tolerance: DEFAULT_FRAME_TOLERANCE
+        spacing: Spacing.none()
+        layout: .Dwindle
+    }
+}
+
+pub fn Settings.with_spacing(settings: Settings, spacing: Spacing) -> Settings {
+    Settings { spacing, ..settings }
+}
+
+pub fn Settings.with_layout(settings: Settings, layout: LayoutMode) -> Settings {
+    Settings { layout, ..settings }
+}
+
+pub fn Settings.usable(settings: Settings) -> Rect {
+    settings.spacing.usable(settings.output)
+}
+
+pub fn Settings.canvas(settings: Settings) -> Rect {
+    settings.spacing.canvas(settings.usable())
+}
+
+pub fn Settings.single(settings: Settings) -> Rect {
+    settings.spacing.single(settings.usable())
+}
+
+/// Target frame computed for one logical slot.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub slot: SlotId
+    pub window: Option<PhysicalWindowId>
+    pub frame: Rect
+}
+
+/// One structured outcome emitted during a reconciliation cycle.
+@derive(Eq, Show)
+pub enum Decision {
+    WindowInserted { slot: SlotId, window: PhysicalWindowId }
+    WindowRemoved { slot: SlotId, window: PhysicalWindowId }
+    NativeTabReplaced { slot: SlotId, previous: PhysicalWindowId, current: PhysicalWindowId }
+    NativeTabAmbiguous { app: AppInstanceId }
+    ObservationUnavailable { app: AppInstanceId, error: str }
+    ApplicationTerminated { app: AppInstanceId }
+    MouseDownDeferred
+}
+
+/// Coherent result of reconciling one `NativeObservation` against a `Model`.
+@derive(Eq, Show)
+pub struct Reconciliation {
+    pub model: Model
+    pub placements: Vec<Placement>
+    pub decisions: Vec<Decision>
+}
+
+priv fn reset_settling(mut model: Model, cycle: u64, app: Option<AppInstanceId>) {
+    for slot in mut model.workspace.slots {
+        let applies = match app {
+            .None => true
+            .Some(target) => slot.belongs_to(target)
+        }
+        if !applies { continue }
+        if slot.binding is .Unresolved { previous, candidates, .. } {
+            let kept = candidates.clone()
+            slot.binding = .Unresolved { previous, candidates: move kept, since: cycle }
+        }
+    }
+}
+
+priv fn matches_known_frame(
+    evidence: Reconciliation.Evidence,
+    slot: SlotId,
+    frame: Rect,
+    tolerance: i32,
+) -> bool {
+    if evidence.previous_placements.get_cloned(slot) is .Some(target) {
+        if frame.approximately_equals(target, tolerance) {
+            return true
+        }
+    }
+    if evidence.previous_frames.get_cloned(slot) is .Some(observed) {
+        if frame.approximately_equals(observed, tolerance) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn candidate_matches_target(
+    slot: SlotId,
+    candidate: PhysicalWindowId,
+    windows: [ObservedWindow],
+    evidence: Reconciliation.Evidence,
+    tolerance: i32,
+) -> bool {
+    for window in windows {
+        if window.id == candidate {
+            return matches_known_frame(evidence, slot, window.frame, tolerance)
+        }
+    }
+    false
+}
+
+priv fn is_replacement_candidate(
+    model: Model,
+    stale: [PhysicalWindowId],
+    incoming: [PhysicalWindowId],
+    focused: Option<PhysicalWindowId>,
+    windows: [ObservedWindow],
+    evidence: Reconciliation.Evidence,
+    tolerance: i32,
+) -> bool {
+    if stale.len() != 1 || incoming.len() != 1 {
+        return false
+    }
+    let outgoing = stale[0]
+    let candidate = incoming[0]
+    if evidence.non_tab_windows.contains(candidate) {
+        return false
+    }
+    let found_slot: Option<SlotId> = .None
+    for slot in model.workspace.slots {
+        if slot.bound_window() == .Some(outgoing) {
+            found_slot = .Some(slot.id)
+            break
+        }
+    }
+    let .Some(slot_id) = found_slot else { return false }
+    if !candidate_matches_target(slot_id, candidate, windows, evidence, tolerance) {
+        return false
+    }
+    // Focus already on the incoming tab at the single missing slot's frame is accepted even when
+    // `previous_focused` lagged or was never recorded on this workspace.
+    if focused == .Some(candidate) {
+        return true
+    }
+    // When AX focus lagged (None or still on the outgoing tab), accept if `previous_focused`
+    // matches the outgoing tab or was never recorded.
+    let focus_lagging = focused.is_none() || focused == .Some(outgoing)
+    let previous_focused: Option<PhysicalWindowId> = match model.continuity.get_cloned(outgoing.app) {
+        .Some(entry) => entry.previous_focused
+        .None => .None
+    }
+    focus_lagging && (previous_focused == .Some(outgoing) || previous_focused.is_none())
+}
+
+priv fn remove_app_slots(mut model: Model, app: AppInstanceId, mut decisions: Vec<Decision>) {
+    let old = std.mem.take(mut model.workspace.slots)
+    let kept = Vec.with_capacity<Slot>(old.len())
+    for slot in move old {
+        if slot.belongs_to(app) {
+            if slot.bound_window() is .Some(window) {
+                decisions.push(.WindowRemoved { slot: slot.id, window })
+            }
+        } else {
+            kept.push(move slot)
+        }
+    }
+    model.workspace.slots = move kept
+}
+
+priv fn remove_window_slots(
+    mut model: Model,
+    windows: [PhysicalWindowId],
+    mut decisions: Vec<Decision>,
+) {
+    let old = std.mem.take(mut model.workspace.slots)
+    let kept = Vec.with_capacity<Slot>(old.len())
+    for slot in move old {
+        let drop_window: Option<PhysicalWindowId> = match slot.bound_window() {
+            .Some(window) => if (windows.any { target => target == window }) { .Some(window) } else { .None }
+            .None => .None
+        }
+        if drop_window is .Some(window) {
+            decisions.push(.WindowRemoved { slot: slot.id, window })
+        } else {
+            kept.push(move slot)
+        }
+    }
+    model.workspace.slots = move kept
+}
+
+priv fn insert_window_slots(
+    mut model: Model,
+    windows: [PhysicalWindowId],
+    mut decisions: Vec<Decision>,
+) {
+    let ordered = windows.to_vec()
+    ordered.sort_by_key { window => window.window_id }
+    for window in ordered {
+        let slot_id = SlotId.new(model.next_slot_id)
+        model.next_slot_id += 1
+        model.workspace.slots.push(Slot.bound(slot_id, window))
+        decisions.push(.WindowInserted { slot: slot_id, window })
+    }
+}
+
+priv fn reconcile_unresolved(
+    mut model: Model,
+    app: AppInstanceId,
+    focused: Option<PhysicalWindowId>,
+    windows: [ObservedWindow],
+    cycle: u64,
+    evidence: Reconciliation.Evidence,
+    tolerance: i32,
+    mut decisions: Vec<Decision>,
+) -> bool {
+    let unresolved: Vec<u64> = []
+    for index in 0..model.workspace.slots.len() {
+        let slot = model.workspace.slots[index]
+        if slot.binding is .Unresolved && slot.belongs_to(app) {
+            unresolved.push(index)
+        }
+    }
+    if unresolved.is_empty() {
+        return false
+    }
+
+    let bound = std.BTreeSet.new<PhysicalWindowId>()
+    for slot in model.workspace.slots {
+        if slot.bound_window() is .Some(window) {
+            let _ = bound.insert(window)
+        }
+    }
+    let candidates: Vec<PhysicalWindowId> = []
+    for window in windows {
+        if !bound.contains(window.id) {
+            candidates.push(window.id)
+        }
+    }
+
+    if unresolved.len() == 1
+        && candidates.len() == 1
+        && focused == .Some(candidates[0])
+        && !evidence.non_tab_windows.contains(candidates[0])
+    {
+        let index = unresolved[0]
+        let slot_id = model.workspace.slots[index].id
+        let candidate = candidates[0]
+        if candidate_matches_target(slot_id, candidate, windows, evidence, tolerance) {
+            if model.workspace.slots[index].binding is .Unresolved { previous, .. } {
+                model.workspace.slots[index].binding = .Bound(candidate)
+                decisions.push(.NativeTabReplaced { slot: slot_id, previous, current: candidate })
+                return true
+            }
+        }
+    }
+
+    let expired = for index in unresolved {
+        if model.workspace.slots[index].binding is .Unresolved { since, .. } {
+            if cycle.saturating_sub(since) < GHOSTTY_REPLACEMENT_SETTLE_CYCLES {
+                break false
+            }
+        }
+    } else {
+        true
+    }
+    if expired {
+        let old = std.mem.take(mut model.workspace.slots)
+        let kept = Vec.with_capacity<Slot>(old.len())
+        for slot in move old {
+            if slot.belongs_to(app) {
+                if slot.binding is .Unresolved { previous, .. } {
+                    decisions.push(.WindowRemoved { slot: slot.id, window: previous })
+                    continue
+                }
+            }
+            kept.push(move slot)
+        }
+        model.workspace.slots = move kept
+        insert_window_slots(mut model, candidates, mut decisions)
+        return true
+    }
+
+    for index in unresolved {
+        if model.workspace.slots[index].binding is .Unresolved { previous, since, .. } {
+            model.workspace.slots[index].binding = .Unresolved {
+                previous
+                candidates: candidates.clone()
+                since
+            }
+        }
+    }
+    decisions.push(.NativeTabAmbiguous(app))
+    true
+}
+
+priv fn reconcile_complete_app(
+    mut next: Model,
+    app: ObservedApplication,
+    focused: Option<PhysicalWindowId>,
+    windows: [ObservedWindow],
+    cycle: u64,
+    evidence: Reconciliation.Evidence,
+    tolerance: i32,
+    mut decisions: Vec<Decision>,
+) {
+    let handled = reconcile_unresolved(
+        mut next,
+        app.id,
+        focused,
+        windows,
+        cycle,
+        evidence,
+        tolerance,
+        mut decisions,
+    )
+    if !handled {
+        let current = std.BTreeSet.new<PhysicalWindowId>()
+        for window in windows {
+            let _ = current.insert(window.id)
+        }
+        let existing = std.BTreeSet.new<PhysicalWindowId>()
+        for slot in next.workspace.slots {
+            if slot.belongs_to(app.id) {
+                if slot.bound_window() is .Some(window) {
+                    let _ = existing.insert(window)
+                }
+            }
+        }
+        let stale: Vec<PhysicalWindowId> = []
+        existing.for_each { window =>
+            if !current.contains(window) {
+                stale.push(window)
+            }
+        }
+        let incoming: Vec<PhysicalWindowId> = []
+        current.for_each { window =>
+            if !existing.contains(window) {
+                incoming.push(window)
+            }
+        }
+
+        if is_replacement_candidate(next, stale, incoming, focused, windows, evidence, tolerance) {
+            let previous = stale[0]
+            let replacement = incoming[0]
+            for slot in mut next.workspace.slots {
+                if slot.bound_window() == .Some(previous) {
+                    slot.binding = .Bound(replacement)
+                    decisions.push(.NativeTabReplaced {
+                        slot: slot.id
+                        previous
+                        current: replacement
+                    })
+                    break
+                }
+            }
+        } else if app.bundle_id == GHOSTTY_BUNDLE_ID && !stale.is_empty() && !incoming.is_empty() {
+            // Only Ghostty settles ambiguous multi-window replacement evidence before retiring.
+            for slot in mut next.workspace.slots {
+                if slot.bound_window() is .Some(previous) {
+                    if (stale.any { target => target == previous }) {
+                        slot.binding = .Unresolved {
+                            previous
+                            candidates: incoming.clone()
+                            since: cycle
+                        }
+                    }
+                }
+            }
+            decisions.push(.NativeTabAmbiguous(app.id))
+        } else {
+            remove_window_slots(mut next, stale, mut decisions)
+            insert_window_slots(mut next, incoming, mut decisions)
+        }
+    }
+
+    // A snapshot with no focused window proves nothing about focus; keep the last known one.
+    if focused is .Some(focused_window) {
+        next.continuity.insert(app.id, AppContinuity { previous_focused: .Some(focused_window) })
+    }
+}
+
+/// An even horizontal row of the slots: what a model alone, without a layout tree, places.
+priv fn flat_placements(settings: Settings, slots: [Slot]) -> Vec<Placement> {
+    if slots.is_empty() {
+        return []
+    }
+    let ids = [slot.id for slot in slots]
+    let cells = LayoutTree.flat(.Horizontal, ids).placements(settings.canvas())
+    let placed = settings.spacing.place(settings.usable(), cells)
+    let out = Vec.with_capacity<Placement>(slots.len())
+    for i in 0..slots.len() {
+        let (slot_id, frame) = placed[i]
+        out.push(Placement {
+            slot: slot_id
+            window: slots[i].bound_window()
+            frame
+        })
+    }
+    out
+}
+
+/// Reconciles one `NativeObservation` against `model` without mutating `model`.
+pub fn reconcile(
+    model: Model,
+    observation: NativeObservation,
+    evidence: Reconciliation.Evidence,
+    settings: Settings,
+) -> Reconciliation {
+    if observation.mouse_down {
+        let deferred = model.clone()
+        reset_settling(mut deferred, observation.cycle, .None)
+        let placements = flat_placements(settings, deferred.workspace.slots)
+        return Reconciliation {
+            model: move deferred
+            placements: move placements
+            decisions: [.MouseDownDeferred]
+        }
+    }
+
+    let next = model.clone()
+    let decisions: Vec<Decision> = []
+    for app_obs in observation.applications {
+        match app_obs {
+            .Unavailable { app, error } => {
+                reset_settling(mut next, observation.cycle, .Some(app))
+                decisions.push(.ObservationUnavailable { app, error: error.clone() })
+            }
+            .Terminated(app) => {
+                remove_app_slots(mut next, app, mut decisions)
+                let _ = next.continuity.remove(app)
+                decisions.push(.ApplicationTerminated(app))
+            }
+            .Complete { app, focused, windows } => {
+                reconcile_complete_app(
+                    mut next,
+                    app,
+                    focused,
+                    windows,
+                    observation.cycle,
+                    evidence,
+                    settings.frame_tolerance,
+                    mut decisions,
+                )
+            }
+        }
+    }
+
+    let placements = flat_placements(settings, next.workspace.slots)
+    Reconciliation {
+        model: move next
+        placements: move placements
+        decisions: move decisions
+    }
+}
+
+/// Whether reconciling an app's `windows` against `model` would hand its one missing tile to
+/// `focused` as an unambiguous native-tab replacement.
+pub fn replaces_native_tab(
+    model: Model,
+    evidence: Reconciliation.Evidence,
+    settings: Settings,
+    windows: [ObservedWindow],
+    unbound: [PhysicalWindowId],
+    focused: Option<PhysicalWindowId>,
+) -> bool {
+    let app_opt: Option<AppInstanceId> = match focused {
+        .Some(window) => .Some(window.app)
+        .None => if unbound.is_empty() { .None } else { .Some(unbound[0].app) }
+    }
+    let .Some(app) = app_opt else { return false }
+    let stale: Vec<PhysicalWindowId> = []
+    for slot in model.workspace.slots {
+        if !slot.belongs_to(app) { continue }
+        if slot.binding is .Unresolved {
+            return false
+        }
+        if slot.bound_window() is .Some(bound) {
+            if !(windows.any { window => window.id == bound }) {
+                stale.push(bound)
+            }
+        }
+    }
+    is_replacement_candidate(
+        model,
+        stale,
+        unbound,
+        focused,
+        windows,
+        evidence,
+        settings.frame_tolerance,
+    )
+}
+
+/// Returns the bound window of a matching tile when `candidate` sits at that tile's target or
+/// last observed frame while the outgoing window is gone or still at that same frame.
+pub fn native_tab_handoff_target(
+    model: Model,
+    evidence: Reconciliation.Evidence,
+    settings: Settings,
+    candidate: ObservedWindow,
+    windows: [ObservedWindow],
+) -> Option<PhysicalWindowId> {
+    let app = candidate.id.app
+    let tolerance = settings.frame_tolerance
+    for slot in model.workspace.slots {
+        if slot.belongs_to(app) && slot.binding is .Unresolved {
+            return .None
+        }
+    }
+    for slot in model.workspace.slots {
+        if !slot.belongs_to(app) { continue }
+        let .Some(bound) = slot.bound_window() else { continue }
+        if !matches_known_frame(evidence, slot.id, candidate.frame, tolerance) {
+            continue
+        }
+        let outgoing_ok = for window in windows {
+            if window.id == bound {
+                break window.frame.approximately_equals(candidate.frame, tolerance)
+            }
+        } else {
+            true
+        }
+        if outgoing_ok {
+            return .Some(bound)
+        }
+    }
+    .None
+}
+
+/// Whether `candidate` looks like a native-tab switch caught mid-handoff.
+pub fn native_tab_handoff_pending(
+    model: Model,
+    evidence: Reconciliation.Evidence,
+    settings: Settings,
+    candidate: ObservedWindow,
+    windows: [ObservedWindow],
+) -> bool {
+    native_tab_handoff_target(model, evidence, settings, candidate, windows).is_some()
+}

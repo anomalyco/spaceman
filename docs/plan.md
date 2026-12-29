@@ -1,0 +1,445 @@
+# Blood Spaceman: Oracle Map and Phased Plan
+
+## 1. Frozen Oracle
+
+- Source: `anomalyco/spaceman` `origin/dev` at `611e25195089729622d9d8c1c4d9174803f498a3`
+  (`v0.3.11-40-g611e2519`, `Cargo.toml` version `0.3.11`).
+- Linux oracle build: `spaceman` CLI builds from `611e2519` on Linux (Rust `1.100.1`) with three
+  disposable `cfg(target_os = "macos")` adjustments in a temporary copy (`Cargo.toml`
+  `members = []`, `src/lib.rs` `build_version()` fallback, and gating `seed_first_run_config` in
+  `src/config/paths.rs` and `src/config.rs`).
+- Oracle `fixtures/ghostty-tab-replacement.json` replay output SHA-256 (verified identical across
+  two clean runs): `3a92386dc5cea4c2c0e33989c5d18cf0ec69df3a54332095d487ddf75d22bf06`.
+- Known oracle nondeterminism: `src/reconcile.rs` computes initial `BindingState::Unresolved`
+  `candidates` via `HashSet::difference`, so >1 simultaneous incoming Ghostty windows serialize in
+  random hash order until a later `Complete` observation refreshes `candidates` in
+  `observation.windows` order. Blood uses `std.BTreeSet` so initial `candidates` are strictly
+  sorted and deterministic, while matching exact `observation.windows` order on subsequent updates.
+
+## 2. Exact Oracle LOC (`611e2519`)
+
+Rust lines split by `tests/` paths, `*_tests.rs`, and `#[cfg(test)]` blocks (including comments
+and blanks, excluding `website/` and `.github/`):
+
+| Bucket | Files | Prod lines | Test lines | Total lines | `#[test]` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `src/app` (runtime, backend, loop) | 257 | 32,822 | 67,789 | 100,611 | 1,190 |
+| `agent` (Rune UI) | 109 | 29,852 | 13,585 | 43,437 | 359 |
+| `src` pure core (25 modules) | 71 | 18,273 | 13,184 | 31,457 | 403 |
+| `src/macos` + native adapters | 36 | 12,009 | 7,308 | 19,317 | 211 |
+| `src/cli` + `control` + `live` + `main` | 19 | 4,354 | 3,640 | 7,994 | 68 |
+| `src/updater` | 6 | 2,039 | 1,369 | 3,408 | 36 |
+| `src/input_supervisor` | 6 | 1,333 | 1,339 | 2,672 | 48 |
+| `tests/replay_cli.rs` + `build.rs` | 2 | 21 | 116 | 137 | 2 |
+| **Total Rust** | **506** | **100,703** | **108,330** | **209,033** | **2,317** |
+
+Non-Rust files: `native/permission_guide.m` (1,034 lines ObjC ARC), `scripts/*.sh` (13 files,
+1,880 lines), `scripts/*.swift` (8 files, 1,394 lines: 7 live-gauntlet harness files + 1 icon
+generator), `scripts/*.py` (1 file, 185 lines), `fixtures/` (4 files, 826 lines).
+
+Inside `src/app` (non-test files, raw lines): `runtime` + `backend` + `input` = 27,598,
+`app_loop` = 7,418, `bridge` + `worker` = 1,125.
+
+## 3. Feature Set (`0.3.11`)
+
+- **Tiling & identity:** stable logical slots, native-tab replacement (any app when unambiguous;
+  Ghostty 3-cycle ambiguous settle window), Dwindle and Columns layouts, nested weighted
+  `LayoutTree` with minimum-size fitting/regrouping, resize (drag, shrink/grow, exact
+  width/height), balance, Fullscreen Layout (Monocle), inner/outer/per-edge gaps, lone-window
+  width/height caps, drag-to-reorder/nest/cross-display with live preview, `move-tab` via the
+  app's own `Move Tab to New Window` menu item.
+- **Workspaces & displays:** 10 numbered (1-5 main, 6-10 secondary) + opt-in named A-Z, optional
+  `per_display_workspaces` (7 extra pools, 106 total slots), `main`/`secondary`/UUID/name display
+  assignment, `workspace_order`, `move-workspace`, `back-and-forth`, `switch-target`,
+  `launch` apps per workspace with Ghost Slots, `pause_on_builtin_display`, `float_new_windows`,
+  disjoint `Residency` (tiled, floating with cause + hand/rule pin, or Scratchpad), 20 built-in
+  floating utility bundle IDs, ordered first-match `[[rules]]` (`float`, `pin`, `tile`, `route`
+  with `windows = first|all`, `ignore`, `bundle_id`/`title`/`title_contains`).
+- **Recovery, persistence & privacy:** atomic `parked-windows.json` (with corrupt-array salvage and
+  mode-`0600` quarantine; non-arrays halt startup), `workspace-state.json` (validated, legacy
+  `maximized` migration), mode-`0600` `window-memory.json` (6-tier recall with fuzzy title match,
+  4 MiB cap, sole place titles/`AXDocument` are stored), mode-`0600` `journal.jsonl` (4 MiB
+  rotation) + `spaceman doctor`, mode-`0600` `agent.log` (5 MiB rotation), bounded exit restore
+  (15 s quit, 45 s restart/update), off-screen modal rescue, macOS Space round-trip snapshots,
+  stale-parked recovery, sleep/lock/Mission Control guards.
+- **Input & shortcuts:** Carbon global hotkeys, TIS/UCKeyTranslate layout-aware binding and
+  first-run `ctrl+alt` seeding, `InputSupervisor` (Secure Input detection + IOKit holder PID,
+  delivery/hold), cross-app Option-click `Option` stripping, 3/4-finger trackpad swipe + scroll
+  suppression, `mouse_follows_focus`.
+- **8 active Labs (all off by default) + 11 retired keys:** `scratchpad`, `activity`,
+  `focus_follows_mouse`, `window_overlay`, `command_tab` (Desk Switcher + watchdog),
+  `swipe_scrub`, `focus_border`, `dim_inactive_displays`.
+- **Off-by-default Cargo feature:** `motion` (unwired `CameraSpring`, `MotionHistory`,
+  `ScrollingDisplayBounds`, `CADisplayLink`, per-app `presenter` lanes).
+- **CLI & IPC:** `config` (`path|show|get|set|reset|check`), `rules` (`list|add|remove`),
+  `workspaces` (`list|assign|launch|clear`), `config-check`, `doctor [hours]`, `replay`,
+  `ctl` (mode-`0600` Unix socket, 4 KiB line, 4 concurrent clients, `ok\n`/`error\n`), `open`,
+  `displays`, `snapshot`, `hud`, `retile`, `watch`, `watch-window`, `run`, `spaceman://` deep
+  links.
+- **UI & host (`spaceman-agent`):** menu bar `NSStatusItem` (full/compact/off), Settings window
+  (7 panes: General, Layout, Rules map, Workspaces, Shortcuts, Activity, Labs; 2 modal sheets;
+  shortcut recorder), 4-step Setup Tour (Welcome, Setup + conflicts + native drag-tile
+  Accessibility guide, Arrange with undo, Try it miniature desktop + sounds), per-display
+  non-activating overlays (up to 8 displays: Workspace HUD with icons/layouts/scrub/context menu,
+  Window Overlay, Focus Border/Dim, Drag Outline, Ghost Slots, `Cmd+Tab` Desk Switcher with
+  `NSGlassEffectView`), headless `--scene`/`--snap` Playground.
+- **Updater:** Release v1 protocol (`anoma.ly/release/spaceman/desktop/<stable|dev>.json`,
+  `files/`), ETag + Range resume, SHA-256, `ditto`, pinned Developer ID `codesign` requirement
+  (team `5NZ4Q7NXJ4`), atomic `renamex_np(RENAME_SWAP)`, rollout bucket `0..99`. Note:
+  Blood Spaceman vendors the zero-FFI Release v1 client in `vendor/release` using `/usr/bin/curl`
+  and `std.sys.Fs.exchange` (see `vendor/release/README.md`).
+
+## 4. macOS Dependency Census
+
+- **Public C / CF / CG / AX / Carbon / IOKit:** `AXIsProcessTrusted*`, `AXUIElement*` (including
+  `CopyMultipleAttributeValues`, `SetMessagingTimeout`, `PerformAction` for `AXRaise`/`AXPress`),
+  `AXValue*`, `AXObserver*`, `CGWindowListCopyWindowInfo`, `CGDisplay*` (UUID, builtin, asleep,
+  online list), `CGWarpMouseCursorPosition`, `CGAssociateMouseAndMouseCursorPosition`,
+  `CGEventSource*`, `CGEventTap*` (keys, option-click, swipes/scroll, switcher),
+  `RegisterEventHotKey`/`UnregisterEventHotKey`/`InstallEventHandler`, `TIS*`/`UCKeyTranslate`/
+  `LMGetKbdType`, `IsSecureEventInputEnabled`, `IORegistry*`, `CFRunLoop*`/`CFMachPort`/
+  `CFFileDescriptor`, `proc_pidinfo`, `proc_pidpath`, `sysctlbyname`, `renamex_np`, `dup2`,
+  `fsync`, `flock`, `kill(pid, 0)`.
+- **Public ObjC frameworks:** AppKit (`NSApplication`, `NSStatusBar`/`NSStatusItem`/`NSMenu`,
+  `NSWindow`/`NSPanel`, `NSScreen`, `NSWorkspace` + 7 notifications +
+  `accessibilityDisplayShouldReduceMotion`, `NSRunningApplication`, `NSEvent`/`NSTouch`,
+  `NSImage`/`NSBitmapImageRep`/`NSGraphicsContext`/`NSBezierPath`/`NSAttributedString`,
+  `NSDraggingSession`, `NSSound`), Foundation (`NSBundle`, `NSFileManager`, `NSUserDefaults`,
+  `NSTimer`, `NSProcessInfo`), ServiceManagement (`SMAppService`), QuartzCore (`CADisplayLink`,
+  `CALayer`, `CATransaction`), CoreImage (`CIGaussianBlur` in `permission_guide.m`).
+- **Private / undocumented APIs (keep isolated behind dynamic `dlopen`/`dlsym` in
+  `pkg/spaceman/macos`):**
+  1. `_AXUIElementGetWindow` (HIServices, optional window-ID lookup).
+  2. `AXEnhancedUserInterface` (temporarily toggled off during AX frame writes).
+  3. SkyLight single-window focus: `GetProcessForPID`, `_SLPSSetFrontProcessWithOptions`,
+     `SLPSPostEventRecordTo` + hand-packed `CGSEventRecord` (gated to macOS 14..=27).
+  4. SkyLight symbolic hotkeys (`command_tab` Lab only): `CGSSetSymbolicHotKeyEnabled`,
+     `CGSIsSymbolicHotKeyEnabled` (IDs 1 and 2), strictly behind the pipe-EOF watchdog
+     (`--symbolic-hotkey-watchdog`).
+  5. IORegistry `IOConsoleUsers` keys `kCGSSessionSecureInputPID` and `kCGSSessionUserIDKey`.
+  6. WindowServer layer heuristics (18/19 Expose, 20 Dock, 24 menu bar, 101 popup, 0/3/8 modals,
+     4 click-through overlay, -1 ghost overlay), `com.apple.swipescrolldirection`,
+     `com.apple.WindowManager` defaults, and AppKit `MenuCommands.loctable` for localized
+     `moveTabToNewWindow:`.
+- **Subprocesses:** `/usr/bin/open`, `/usr/bin/ditto`, `/usr/bin/codesign`,
+  `/usr/libexec/PlistBuddy`, `/bin/sh` (relaunch helper), self `--symbolic-hotkey-watchdog`.
+- **Minimum OS note:** Rust `Info.plist` sets `LSMinimumSystemVersion` `14.0`; Blood `v0.0.26`
+  defaults to macOS `15.0+` arm64 (`MACOSX_DEPLOYMENT_TARGET` accepts `14.4+`).
+
+## 5. Phased Plan (Scope & Exit Gates, No Time Estimates)
+
+| Phase | Scope | Oracle size (prod / test) | Exit gate |
+| --- | --- | --- | --- |
+| **1A (done)** | Repo, frozen oracle, core spine (`geometry`, `model`, `observation`, `choices`, `workspace_id`, `spacing`, `disposition`, `defaults`, `navigation`, `deep_link`, `scratchpad`, `option_click`, `reconcile`, `json`, `replay`), `spaceman replay` CLI, differential replay harness | ~3.5k / ~3.6k | `canon-check`, `blood check`, `0` lint, 108/108 unit tests, 120/120 differential replay + fuzz + red-witness |
+| **1B (done)** | Remaining zero-cap pure core: `window/{memory,fuzzy,mru,overlay}`, `layout_tree` (flat arena or owned tree + `sizing`, `fitting`, `retain`, `recall` using `std.u64.mul_wide`/`div_rem_wide`), `engine` (`edits`, `ghost`, `space_snapshot`), `workspace` (`deck`, `display_map`, `lanes`, `pools`, `residency`, `state` + JSON), `swipe` (`scrub`, `suppress`), `switcher`, `shortcuts`, `onboarding_plan`, `journal` + `doctor`, `live` | ~12.5k / ~7.6k | All remaining pure-core unit tests (incl. 7 deferred from 1A) + differential JSON/state/doctor/layout probe vs Rust oracle + `pkg/verify` property tests |
+| **2 (done)** | `spaceman.config` (`pkg/toml` strict v1 parse + comment-preserving edit) + `spaceman.store` (`std.sys.AtomicFile`, `Fs.lock`, `0600` state files, `parked-windows.json` salvage/quarantine, journal append/rotate, `agent.log`) + CLI `config`, `rules`, `workspaces`, `config-check`, `doctor` | ~5.8k / ~5.0k | Differential CLI parity vs Rust oracle on `config.example.toml`, edit/comment-preservation suite, corrupt-parked salvage, and `EPIPE` |
+| **3 (done)** | `spaceman.runtime` (`caps: []`, platform-neutral!): `service Backend` + `Backend.Memory` (lifting `DisplayOutputs`, `ApplyOutcome`, `WindowAccessError`, etc. out of `macos`), `WorkspaceRuntime` (`cycle`, `switching`, `parking`, `modal_rescue`, `commands`, `drag`, `focus`, `memory`, `arrange`, `detach_tab`, `scratchpad`, `space_transition`, `per_display`, `input`), `InputSupervisor` state machine, and `spaceman.control` (mode-`0600` Unix socket + `ctl` CLI) | ~29k / ~68k | Cross-platform deterministic tests on Linux (porting the `src/app/tests` + `reported/` regressions), 3-tier DST (core chaos with injected persistence/AX faults, interaction bursts, idle drain), and paired `ctl` tests against Rust peer |
+| **4 (done)** | `spaceman.macos` (sole FFI package, built on macOS): thin ARC ObjC/C boundary for AX observe/apply/observer thread, CGWindow/CGDisplay/CGEventTap, Carbon hotkeys (>32) + TIS, IOKit Secure Input, SkyLight (single-window focus + watchdog-guarded `Cmd+Tab`), `NSStatusItem`, `SMAppService`, app icons/catalog, `permission_guide.m`, plus headless/menu-bar-only daemon & live CLI probes | ~12k Rust + 1k ObjC / ~7.3k | Isolated dev bundle ID + `SPACEMAN_APPLICATION_SUPPORT`, live oracle `scripts/gauntlet.sh` pass on a disposable/test Mac (never an active desktop), restore-before-exit and crash-recovery parity |
+| **5 (done; see deferred items in README.md)** | *(Shipped on native AppKit in `spaceman.macos` instead of `pkg/ui`; see `docs/blood-gaps.md`.)* Originally planned `apps/spaceman-agent` on `pkg/ui` + `ui.app` + `ui.desktop` + `ui.inbox.darwin`: Settings (7 panes + modals + recorder), Setup Tour, Workspace HUD, Drag Outline, then Labs overlays (Window Overlay, Focus Border/Dim, Ghost Slots, Desk Switcher), headless scene snapshots, and updater integration (vendored Release v1 client in `vendor/release`) | ~31.9k / ~15.0k | Upstream `pkg/ui` gaps closed (or cleanly bridged), headless scene comparison vs Rust `--snap` / `--tree`, release-protocol fixture suite (32 decision + 9 manifest + 17 semver cases), and side-by-side perf/RSS/idle check before any cutover |
+
+## 6. Phase 1A Deferred Oracle Tests (7 total)
+
+- `src/spacing/tests.rs` (4, need `Engine`/`LayoutTree` or `NavigationTile` wiring in 1B):
+  `directional_focus_crosses_inner_gaps`,
+  `resizing_a_gapped_window_moves_the_boundary_by_the_drag`,
+  `keyboard_resize_and_balance_stay_inside_the_usable_rect`,
+  `resize_to_sets_the_window_frame_through_gaps`.
+- `src/scratchpad.rs` (2, need `Workspaces` residency in 1B):
+  `toggles_cycle_through_windows_in_order`, `a_window_has_one_residency`.
+- `src/reconcile/tests.rs` (1, needs `LayoutTree::weighted_flat` in 1B):
+  `weighted_rows_preserve_cumulative_weight_rounding`.
+
+## 7. Intentional Post-Oracle Alignments and Divergences
+
+Frozen oracle remains `anomalyco/spaceman` `611e25195089729622d9d8c1c4d9174803f498a3` (`0.3.11`).
+The following deliberate post-oracle alignments and bug fixes are kept intentionally:
+
+- **Upstream `552f7703` (`#1029`):** log blocked-layout details (`cut_short`, `gone`, `unavailable`)
+  and retire an unreachable parked tile's slot on a complete refresh without it while keeping its
+  recovery frame saved and retried in `parked` and `inaccessible_since` (no custom `held_windows`).
+- **Upstream `ae54efb7` (`#1032`):** allow a switch when at least one incoming tile was laid out, and
+  exclude `layout.gone` windows from `live_incoming`.
+- **Upstream `22e1f4d5` (`#1034`):** while automatic tiling runs, check trackpad swipe tap health
+  (`CFMachPortIsValid`, `CFRunLoopSourceIsValid`, `CGEventTapIsEnabled`) every 5 s, reinstall an
+  unhealthy tap (resetting `SwipeGate` and tearing down the old tap first), and retry failed
+  installs while logging only the first failure in a row (clearing the latch on success or drop).
+- **Upstream `56b237b8` (`#1037`):** plan an outgoing showing float whose app returns `.Unavailable`
+  from the batch's WindowServer snapshot in `plan_park`, and in `park_outgoing` let a float whose
+  `send_park` returns `.Unavailable` keep its durable recovery frame and workspace (marked
+  `park_issued` for later `park_inactive` re-parking) instead of rolling back the switch; slow tiles
+  still roll back, and `undo_park` keeps the refuted-`.Gone` guard.
+- **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
+  first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
+  already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
+- **Transient `.Unavailable` frame-write backoff:** `ApplyOutcome.Unavailable` backs off
+  exponentially (`250ms..8000ms`) instead of counting toward `constrained`, so slow-starting apps
+  are never permanently frozen.
+- **Own-process focus neutrality, resumed-restart guard, and activation-hold filtering:** Spaceman's
+  own PID (such as Settings) leaves `DepartureGuard`, `ResumedFocusGuard`, `shown_focus`, and
+  empty-desktop click tracking untouched, so closing Settings on an empty workspace does not snap
+  back to a parked workspace. `probe_activation_space_transition` also skips `is_own_process`, and
+  `record_settled_window_server` preserves `settled_frontmost` and `settled_focused` while
+  Spaceman's own process is frontmost (or `frontmost` is `.None` and `focused` is own-process), so
+  reopening and closing Settings does not arm a bogus 700 ms hold; the Settings window sets
+  `NSWindowCollectionBehaviorMoveToActiveSpace` so activating it from another macOS Space moves it
+  to the current Space instead of sliding. Unfocused activation holds are likewise skipped when
+  `frontmost_focus_is_desktop()` is true (also clearing an active `activation_hold` early) or when
+  an app's only off-screen WindowServer surfaces are smaller than 100x100 pt on either axis.
+- **Tiled cross-display recovery frame:** `incoming_recovery_target` relocates recovery frames
+  across still-connected displays for tiled windows (keeping floats on their actual dragged display).
+- **Unreadable WindowServer guard:** for a live process with an absent or empty supplied snapshot,
+  `confirm_gone_with` does not confirm absence while displays are asleep, the screen is locked, or
+  `window_server_frames()` returns `.None` (exited processes still confirm gone, and a non-empty
+  supplied snapshot remains authoritative).
+- **Per-line UTF-8 skipping in `read_journal`:** `spaceman.store.read_journal` decodes each line as
+  UTF-8 and increments `skipped` on malformed bytes (matching `read_journal_from` and the oracle's
+  own doc comment on skipping crash-truncated lines), rather than aborting the entire `doctor` or
+  Activity read via `BufReader::lines()`.
+- **Bounded `window-memory.json` writes:** `spaceman.store.encode_window_memory` (used by both
+  `save_window_memory_at` and `Backend.Live.persist_window_memory`) leaves payloads at or under
+  4 MiB byte-identical and deterministically evicts the oldest apps (by `updated_at`, then
+  `bundle_id`) and their `returning` entries when larger, so the next startup never discards the
+  whole file.
+- **Deferred Arrange preview fallback:** while the onboarding wizard is deferred,
+  `LoopHost.Live.open_arrange` enqueues `UiAction.FinishSetup` so an existing `paused-after-skip`
+  marker cannot soft-lock resuming automatic tiling from the UI.
+- **Hung-app AX short-circuiting and observer recovery:** `apply.m` and `focus.m` short-circuit
+  additional AX calls on the same hung app (including `AXEnhancedUserInterface` reads/writes,
+  still queueing the restore on `kAXErrorSuccess` or `kAXErrorCannotComplete` so an in-flight
+  disable cannot leave assistive UI off, and remaining sibling windows in `sm_apply_group`,
+  keeping a dragged sibling `Deferred`) once a call hits `SM_AX_UNANSWERED_MS` (350 ms).
+  `sm_with_managed_window_attempt` sets `*out_unanswered` only on timed-out AX calls (never instant
+  lookup errors, `kAXErrorAPIDisabled`, or sub-350 ms transient errors) while still retaining cached
+  handles on unanswered lookups, and `events.m` resets `AXObserver` retry backoff when Accessibility
+  transitions to trusted.
+- **Off-Space cached AX handles:** `sm_managed_prune_app` retains cached `AXUIElementRef` handles
+  while WindowServer still lists their `CGWindowID` (and `observe.m` caches native-fullscreen
+  handles), treating a transient empty non-NULL WindowServer list (or one with zero valid
+  `kCGWindowNumber` entries) as unknown so cached handles stay retained, and evicting on
+  `kAXErrorInvalidUIElement` or confirmed WindowServer absence so native-fullscreen tile memory
+  survives the omission settle window.
+- **Cross-app quit focus handoff guard:** `guard_set_aside_sibling_focus` keeps same-app `#746`/`#876`
+  behavior unchanged and also holds back a cross-app handoff to a hidden workspace when the
+  previously focused listed window's app has exited (`!is_process_running`), a non-empty
+  WindowServer snapshot omits that window and every owned window of the exited app (`#735`), and
+  `frontmost` is present (never guarding unlisted transient windows per `#970`). On a
+  `focused = .None` cycle, `departed` is attached to the `DepartureGuard` scoped to `guard.app` so
+  a delayed window report from the same handed-off app stays held. Once the exit cycle has replaced
+  the guard with the handed-off app (or cleared it), activating a different app or relaunching
+  follows immediately; if the exited app's replacement PID becomes frontmost on a hidden workspace
+  in the very same cycle before the exit is consumed, it is held as the exit handoff (matching the
+  existing cross-app exit branch). The same exit check (`focus_requests_app_confirmed_exited`)
+  also guards chained handoffs when the currently held `DepartureGuard` app exits while parked or
+  after an earlier cross-app quit (for example, `move-app` without follow leaving a workspace empty,
+  or a second guarded app quitting in sequence), replacing the guard with the newly handed-off app,
+  carrying `guard.departed` across a `focused = .None` cycle when a guarded window was present, and
+  focusing a remaining visible candidate on the target workspace's display when one exists.
+- **Accessibility-free bundle ID seeding (`Backend.app_bundle_id`):** before departure sweeps and
+  journal checks, `seed_missing_app_bundles` probes each unseeded tracked app (known, parked, or
+  owned) and `Unavailable` app at most once per live incarnation via `Backend.app_bundle_id`,
+  backfilling `runtime.memory.bundles` and empty restored `known_apps` placeholders (non-owned
+  `Unavailable` apps are kept only when already present in `window-memory.json`, so double-restarts
+  while locked stay tracked without polluting `bundles`). Seeded instances stay in
+  `seeded_bundles` until a non-empty `Complete` observation arrives, and `record_window_memory`
+  skips both locked/asleep spans (including stale all-`Unavailable` unlock snapshots) and bundles
+  with an owned seeded-only instance so saved multi-window titles and documents are never
+  overwritten with `.None`. In addition, `carry_unobserved_identities` keeps saved
+  `document`/`title` on multi-window entries not yet present in `identities` (such as windows
+  still parked off-screen after a `--keep-parked` restart) when an unused saved placement matches
+  `(workspace, frame, floating)`. Bundle seeding shares `memory_seed_app_bundle` across
+  `pins.blood`, `switching/launch.blood`, and `probe_app_bundle`, and probed window titles are
+  tagged `CachedIdentityOrigin.ProbedTitle` so a rule-probe title does not clobber or masquerade as
+  a full observed identity (preserving saved `document` and observed metadata).
+- **Locked-screen startup recall and relaunch recall:** when `restore_window_memory` runs (or the
+  startup recall window is still open with no bundles seen) while `screen_locked()` or
+  `displays_asleep()` is true, `startup_deferred_by_lock` holds the 60 s startup window until the
+  first unlocked observation that is not entirely `Unavailable`. Departures record `DepartedApp`
+  (monotonic `at`, `earliest_unix_ms`, `unix_ms`, and `DepartureLockState`, capped at 256 entries
+  evicting oldest by `at`); live departures pause across lock, expire 30 s after unlock, and match a
+  new instance across lock only when `launched_at` falls within
+  `[earliest_unix_ms - 5s, unix_ms + 30s]` (with `earliest_unix_ms` bounded up to 60 s back to the
+  prior departure sweep, falling back to monotonic elapsed time when either timestamp is 0), so
+  prompt restarts while locked recall on
+  unlock while later cold launches do not. `lock_started_at` pauses open recalls (and any
+  still-open startup recall window) across lock and stale all-`Unavailable` unlock snapshots,
+  shifting their start instants forward on unlock so remaining time is preserved. Because idle
+  fallback retiles are skipped while locked or asleep, `events.m` also observes
+  `NSWorkspaceScreensDidSleepNotification` and immediate distributed `com.apple.screenIsLocked` /
+  `com.apple.screenIsUnlocked` notifications (`SM_STICKY_SESSION_LOCKED`), `spaceman_mac_screen_locked`
+  also checks `CGSessionCopyCurrentDictionary()`'s `CGSSessionScreenIsLocked`, and `AppLoop` sends
+  a zero-AX `WorkerCommand.NoteSessionLocked { at }` once per lock/sleep edge (including a fallback
+  from `agent_refresh_due_awake`) ordered before any unlock `Retile` or queued input.
+- **In-place inline-table shortcut edits:** `Edit.SetShortcut` preserves non-empty inline `bindings = { ... }` and root `shortcuts = { ... }` tables in place via `pkg/toml` (keeping valid TOML and detached-comment section order) instead of promoting them to `[shortcuts.bindings]` / `[shortcuts]` as oracle `agent/src/rules/shortcuts.rs::promote_table_at` does for `toml_edit` (see `docs/blood-gaps.md` section 3 and `edit_parity_tests.blood`).
+- **Straddling pinned-float overlay deduplication:** pinned floating windows that straddle multiple
+  monitors are deduplicated across managed visible displays using full screen bounds so the window
+  overlay shows them once on their owning display.
+- **Status-item layout tile stroke clip:** `status_item.m` clips layout tile strokes inside an inset
+  rounded rect so tile outlines stay crisp without bleeding outside the glyph bounds.
+- **Window overlay typography, corners, and hint fade:** `window_overlay.m` keeps AppKit's named
+  `NSFontWeight*` constants, circular rounded rects (`CGPathAddRoundedRect` and `overlay_draw.m`'s
+  `CGPathCreateWithRoundedRect` helper), and a single-slot hint opacity fade (restarting from 0 on
+  control change instead of overlapping two hint lines in a cross-fade) to avoid unnecessary
+  CoreGraphics rendering churn.
+- **Per-display recall pool check:** `can_recall_to` resolves `workspace_for_known_frame` under
+  `per_display_workspaces` and single-display `ManagementScope`, keeping recalled windows within the
+  eligible workspace pool for their display (`ManagementScope.manages_selector` itself stays
+  identical to oracle `src/app.rs`, matching only literal `.Secondary` rather than `.Preferred(id)`
+  after `sync_display_pools`).
+- **Sleep and screen-lock main-loop pacing:** `AppLoop.can_pace_for_sleep` ignores
+  `focus_follows_mouse`, and screen-lock pacing is gated on `is_session_lock_noted()` with a 1 s
+  post-wake grace period so awake ticks incur zero extra lock-check IPC.
+- **Deferred onboarding `open_setup` routing:** while the onboarding wizard is deferred,
+  `open_setup` routes untrusted calls through `UiAction.OpenAccessibility` and trusted calls to
+  Settings, while untrusted startup calls `open_settings` matching oracle `src/app.rs`.
+- **HUD inner tile and icon snapping:** HUD inner tile frames and app icons snap to the latest
+  layout, presence, and behind-dim state while workspace cells spring, avoiding extra per-tile and
+  per-icon CoreGraphics spring state.
+- **Bounded `agent.log` rotation on reopen failure:** `agent.log` rotation preserves
+  `agent.log.prev` across a transient reopen failure and truncates in place only once the open fd
+  exceeds `2 * SM_LOG_LIMIT` (10 MiB), rather than truncating immediately on any reopen failure.
+- **Ambiguous quit handoff and exited-app focus guard:** cross-app quit handoff handles ambiguous
+  multi-workspace targets safely, and `note_listed_focus` ignores focus reports for an exited app.
+- **`inaccessible_since` sleep/lock and probe handling:** `inaccessible_since` is skipped while
+  asleep, locked, or unreadable, and cleared on unrefuted `.Unavailable` when `Backend.frame`
+  succeeds.
+- **Confirmed-gone park retirement:** `plan_park`, `write_park`, and rollback confirm `.Gone` before
+  retiring a window via `retire_confirmed_gone_window`.
+- **`restore_visible` Space-change bypass:** `restore_visible` bypasses its throttle across a Space
+  change and schedules `close_recheck` to settle promptly.
+- **Dual-display pinned-float workspace resolution:** cycle, layout, and fullscreen resolve a
+  pinned floating window's workspace for its owning display on dual-display setups.
+- **`DeliveryWatch` lifetime:** `DeliveryWatch` enforces a 3 s max age and clears on lock, sleep,
+  wake, and Secure Input.
+- **`settled_onscreen_probe` filter:** `settled_onscreen_probe` applies a 100 pt filter before
+  treating a probed frame as settled on screen.
+- **Inconclusive empty WindowServer snapshots:** `DepartedSpaces.prune` and the same-app sibling
+  guard treat an empty WindowServer snapshot as inconclusive rather than proof of absence.
+- **`window_is_alive` while asleep or locked:** `window_is_alive` returns `true` when asleep or
+  locked and WindowServer is unreadable.
+- **Restored float ordering and handoff:** `settle_restored_float` runs before `app_holds_route`,
+  and `Workspaces.hand_float_to` preserves `last_focused_float`.
+- **Zero-disk `.NoteSessionLocked`:** `worker.blood` skips `config.toml` stat/reload on
+  `.NoteSessionLocked` so lock-edge recording never touches disk (any pending edit reloads on the
+  next command).
+- **Bare control socket path rejection:** `Server.listen_at` rejects bare socket filenames (empty
+  parent, e.g. `SPACEMAN_APPLICATION_SUPPORT=""`) with `"control socket path has no parent"` before
+  any filesystem call, rather than calling `create_dir_all("")` and failing in
+  `set_permissions("")`.
+- **Validated `Workspaces.restore_focus_intent`:** `restore_focus_intent` delegates `tile` to
+  `restore_last_focused_tile` (`has_slot`) and keeps `float` only while owned by `workspace` or
+  pinned, preventing a failed switch or rollback that retired a `.Gone` slot from restoring a
+  dangling `last_focused` entry that fails `WorkspaceState.validate()` (oracle `src/workspace.rs`
+  copies both fields unchecked).
+- **Restore retry throttle ignores park writes:** `restore_retry_deadline` reads
+  `park_table_last_restore_write` (`.Restoring` phase only) rather than `park_table_last_write`
+  (which also included `.Settling` park timestamps), so a freshly parked window whose workspace
+  becomes visible within 1 s (display reconnect, config reload, or pin rule) restores immediately
+  instead of waiting out the restore retry interval.
+- **Confirmed-gone cleanup for absent parked tiles:** `reconcile_display` calls
+  `retire_gone_absent_parked_tiles` before slot reconciliation for absent parked tiles whose app
+  would be treated as complete, empty, or terminated (for example, closed while a `.Restoring`
+  retry was throttled), durably dropping their `ParkRecord` once process exit or absence from both
+  WindowServer and Accessibility confirms closure, holding the app as unavailable when closure
+  cannot be verified or `persist_parked` fails, and leaving windows still listed by WindowServer
+  untouched.
+- **Durable unpark before dropping scratchpad or reveal-gone ownership:** `mark_scratchpad`,
+  `park_scratchpad_window`, `summon_scratchpad`, and `sync_scratchpad` commit `ParkRecord` removal
+  before releasing workspace or scratchpad ownership on `.Gone` (keeping ownership if
+  `persist_parked` fails), and `sync_scratchpad` keeps hidden entries while asleep, locked, or when
+  `confirm_gone` cannot confirm absence from WindowServer. `switch_with` and `move_workspace`
+  likewise keep ownership on `.Gone` when `commit_unpark` rolled back a failed persist.
+- **Unlock-zoom re-park guard and unscaled sizing:** `is_expose_thumbnail` also skips slight
+  WindowServer scale-downs (1+ px smaller on either axis, neither axis larger) while Accessibility
+  remains parked off-screen (`!ax.shows_on(displays)`), `server` stays within
+  `RESTORE_CONFIRM_TOLERANCE` of `ax`, and no display contains `server`'s center, avoiding the
+  macOS unlock-zoom double re-park (which otherwise pulls parked windows a few pixels onto screen
+  and burns 2 of 3 `REPARK_ATTEMPT_LIMIT` attempts; also present in the oracle). Genuine re-parks
+  size `parked_frame_clear_of` with `max(server, ax)` width and height when `Backend.frame`
+  succeeds.
+- **Per-PID on-screen snapshot lookup:** `spaceman_mac_observe_snapshot` queries
+  `[NSRunningApplication runningApplicationWithProcessIdentifier:]` for the sorted distinct
+  non-self PIDs owning on-screen normal/floating windows instead of scanning
+  `NSWorkspace.sharedWorkspace.runningApplications` plus an `extra_pids` fallback. This avoids
+  synchronous LaunchServices `_fetchDynamicProperties` XPC calls for every background process on
+  each worker snapshot and yields deterministic ascending-PID application order.
+- **Coarse-only pump coalescing timer:** `spaceman_mac_pump` arms its `CFRunLoopTimer` + synthetic
+  `NSEvent` wake only when `tolerance_ms >= 50` (such as 250 ms / 100 ms sleep and lock pacing) and
+  passes `untilDate` directly for 5-12 ms awake ticks, because `CFRunLoopStop` does not exit
+  `nextEventMatchingMask:untilDate:` and posting a synthetic `NSEvent`/`CGEvent` at 40 Hz uses more
+  CPU and interrupt wakeups than `untilDate`.
+- **Post-apply and post-restore window-memory frames:** `record_window_memory` returns early when
+  `Backend.window_server_frames()` returned `.None` even if `observation.applications` is empty
+  (avoiding wiping `pending` or shrinking saved multi-window memory to only parked windows). When
+  unlocked and `reconcile_display` applied placements, it refreshes `Backend.window_server_frames()`
+  once so `pending` pairs post-apply frames with post-reconcile `RememberedTile`s, and resets
+  `since` for unparked windows not in `parked_before` whose frame changed during the cycle (so a
+  bouncing window re-applied to its pending frame does not commit early). Otherwise it overlays
+  already-fetched `onscreen_frames` for windows in `parked_before` no longer in `runtime.parked`
+  with zero extra IPC, preserving `since` and avoiding stale parked frames in `pending`. A failed
+  (or unexpectedly empty) post-apply refresh or a missing post-restore `onscreen_frames` entry marks
+  the affected bundle unavailable for that cycle, dropping it from `current`/`pending` without
+  staging or committing a stale frame or shrinking settled memory.
+- **Window-memory recording, flush, and recall fidelity:**
+  - `seeded_bundles` holds `record_window_memory` only while saved memory for that bundle contains
+    a `title` or `document`, so parked-only single-window or identity-less apps still record
+    settled placements after a `--keep-parked` restart.
+  - `record_window_memory` holds bundles with saved memory while any sibling window remains live in
+    `released_set_aside_tiles` (hidden/minimized) or `fullscreen_tiles.by_window` (native
+    fullscreen), preventing a partial overwrite that strips saved multi-window identities.
+  - `WorkerCommand.Stop` flushes `memory.pending` entries that have already held for
+    `MEMORY_SETTLE_SECS` (using `lock_started_at` as the cutoff when set, and skipping when locked
+    without a recorded lock start) before logging `.Stop`; sub-10 s entries stay uncommitted and
+    `status.close_recheck` is unchanged.
+  - `prepare_recall` filters to windows on a managed display that are not ignored before clearing
+    `seeded_bundles`, consuming `considered`/`seen_bundles`/`departed`, and passing `presented` to
+    `open_recall`.
+  - `prepare_recall` allows a non-former-tile `.Floating { cause: .Automatic }` window whose traits
+    now tile (for example `resizable` flipping `false -> true` during launch) to claim a
+    remembered tiled placement.
+  - For a default first-window `route` rule, `prepare_recall` avoids pinning the first observed
+    non-floating window when a sibling in the same batch claims a route-holding placement on the
+    rule's canonical target workspace, recording `RecalledPlacement.reserved_route` (covering both
+    tiled claims and recalled manual floats via shared `recall_float_blocked`) and exposing
+    `memory_reserves_route` to `affinity.blood` so both same-batch reverse-order restarts and
+    outstanding claims from earlier cycles (even when temporarily omitted) hold the route.
+  - `restores_arrangement` resolves each saved placement's display pool (and filters with
+    `memory_can_recall_to`) so multi-display arrangements sharing one canonical workspace number
+    under `per_display_workspaces = true` still recall. `PerDisplayRollback.rehome_pool` also
+    rehomes `recall.claimed` entries (clamping frames to the main display).
+  - `note_departure` records `.Locked` when `lock_started_at.is_some()` as well as when
+    `session_locked()`, and `probe_app_bundle` retries transient `.None` results with a 5 s backoff
+    (up to 3 attempts) while keeping `.RememberedOnly` skips eligible for a later `.AnyValid` probe.
+  - `normalized_exact_title` truncates through `normalize_title` (`MEMORY_MAX_TITLE_LEN` scalars)
+    before lowercasing so overlong candidate titles match their truncated saved titles in Tier 2.
+- **Dwindle recall reorientation and same-bundle sibling weights:** when `LayoutMode.Dwindle`
+  recalls an outer tile beside a promoted `auto_axis` split whose children all match one
+  single-sided remembered branch and whose restored sibling frame has a different longer axis,
+  `layout_insert_remembered` wraps and reorients that subtree with `retain_reorient_dwindle`
+  instead of flattening it into a 3+ child split (manual splits, flat N-ary remembered splits, and
+  `Columns` mode stay flat). `recall_mark_matching_branches` and `recall_side_for_subtree` also
+  stop double-counting multiple same-bundle remembered branches against a single leaf.
+- **Transient `window_owners` misses in stale-park recovery:** `spaceman_mac_window_owners` returns
+  `SM_ERR_UNAVAILABLE` when `CGWindowListCopyWindowInfo` returns `NULL` and reports normal-layer
+  windows owned by a live, non-zombie, same-user non-self PID whose `NSRunningApplication` lookup
+  returned `nil` in `WindowOwners.unresolved` (`Backend.window_owners` returns
+  `Option<WindowOwners>`). `recover_stale_parked_windows` skips caching on `.None` and backs off
+  `unresolved` windows (2-32 s, logged once) instead of permanently caching them in
+  `unmovable_stale.ignored` (including when `proc_pidinfo` transiently fails while `kill(pid, 0)`
+  succeeds); confirmed exclusions (non-normal layer, `Prohibited`, own app, zombie, dead/other-user
+  PID) are still cached immediately. Activation-hold probing in `space_transition.blood` also skips
+  inferring absence when `onscreen.unresolved` is non-empty.
+- **Durable unpark before releasing remaining ownership paths:** `float_liveness` (exited parked
+  floats and hidden-workspace exited tiles), `reconcile_display` (absent parked tiles via
+  `retire_gone_absent_parked_tiles`), `route_before_reconcile` (failed initial float park),
+  `float_tab` and `hidden_tab` (native-tab handoffs, holding the incoming tab out of adoption,
+  retaining `pending_hidden_tab_handoffs` and the pending scratchpad summon destination via
+  `commit_summon_unpark` so the transfer retries once persistence recovers), `RestoreAll`,
+  `UndoArrangement`, and `sync_scratchpad` (when the Scratchpad Lab is turned off) keep workspace,
+  float, or hidden scratchpad ownership whenever a window's `ParkRecord` remains in
+  `runtime.parked` after a failed restore or failed `persist_parked`.
+- **In-app `beta` auto-updater:** stamped builds run the Release v1 updater in isolated
+  `--internal-update-{check,stage}` subprocesses pinned unconditionally to their stamped
+  `SpacemanReleaseChannel` without adding or writing `beta` to `config.toml`, enforce
+  `LSMinimumSystemVersion` against the host macOS version before staging completes, and clean up
+  both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale staging directories (failing
+  closed on unreadable or corrupt `updates/retained-recovery`).

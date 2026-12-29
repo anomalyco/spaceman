@@ -1,0 +1,313 @@
+/// Linux-runnable tests for `StateWriter` (oracle parity with `src/app/state_writer.rs`).
+namespace spaceman_agent
+
+priv fn test_set_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let opened: std.Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
+    let fd = match move opened {
+        .Ok(handle) => handle
+        .Err(_) => return false
+    }
+    let ok = (try std.sys.set_file_mode(fd, mode)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+priv fn test_set_mode_quiet(path: str, mode: u32) needs { std.sys.Fs } {
+    let _ = test_set_mode(path, mode)
+}
+
+priv fn test_file_mode(path: str) -> Option<u16> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(meta) => .Some(meta.mode & 0o777u16)
+        .Err(_) => .None
+    }
+}
+
+priv fn test_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => (try std.text.from_utf8(bytes)).ok()
+        .Err(_) => .None
+    }
+}
+
+priv fn test_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+priv fn test_replace_blocker_with_dir(blocker: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(blocker)).is_err() {
+        return false
+    }
+    (try std.sys.Fs.make_dir_all(blocker)).is_ok()
+}
+
+priv fn test_dir_enforces_readonly(dir: str) -> bool needs { std.sys.Fs } {
+    let probe = std.path.join(dir, ".ro-probe")
+    match try std.sys.Fs.write(probe, std.bytes.of_str("x")) {
+        .Ok(()) => {
+            match try std.sys.Fs.remove(probe) {
+                .Ok(()) | .Err(_) => {}
+            }
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+test "state_writer_writes_latest_contents_and_flushes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-latest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.json")
+
+        let (writer, runner) = StateWriter.new("")
+        let flushed = scope {
+            let task = fork { run_state_writer(runner) }
+            for value in 0..50u64 {
+                writer.write(path, std.bytes.of_str("$value"), "test")
+            }
+            let ok = writer.flush(spaceman.duration_from_secs(10u64))
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+            ok
+        }
+        StateWriter.release_runner(move runner)
+        assert flushed
+        assert test_read_text(path) == .Some("49")
+    }
+}
+
+test "state_writer_retries_failed_write_once_storage_recovers" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "box")
+        std.sys.Fs.make_dir_all(dir)?
+        defer test_set_mode_quiet(dir, 0o700u32)
+
+        let path = std.path.join(dir, "workspace-state.json")
+        let timeout = spaceman.duration_from_secs(2u64)
+
+        let (writer, runner) = StateWriter.new("")
+        scope {
+            let task = fork { run_state_writer(runner) }
+
+            writer.write(path, std.bytes.of_str("previous"), "workspace")
+            assert writer.flush(timeout)
+            assert test_read_text(path) == .Some("previous")
+
+            assert test_set_mode(dir, 0o500u32)
+            if test_dir_enforces_readonly(dir) {
+                writer.write(path, std.bytes.of_str("latest"), "workspace")
+                assert !writer.flush(timeout)
+                assert test_read_text(path) == .Some("previous")
+
+                assert test_set_mode(dir, 0o700u32)
+                assert writer.flush(timeout)
+                assert test_read_text(path) == .Some("latest")
+            } else {
+                // Running with CAP_DAC_OVERRIDE (root): force ENOTDIR with a blocking file.
+                assert test_set_mode(dir, 0o700u32)
+                let blocker = std.path.join(dir, "blocker")
+                let blocked_path = std.path.join(blocker, "workspace-state.json")
+                assert test_write_text(blocker, "file")
+                writer.write(blocked_path, std.bytes.of_str("latest"), "workspace")
+                assert !writer.flush(timeout)
+                assert test_replace_blocker_with_dir(blocker)
+                assert writer.flush(timeout)
+                assert test_read_text(blocked_path) == .Some("latest")
+            }
+
+            writer.write(path, std.bytes.of_str("control"), "workspace")
+            assert writer.flush(timeout)
+            assert test_read_text(path) == .Some("control")
+
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "state_writer_newer_write_supersedes_failed_snapshot" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-supersede")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "sub")
+        let path = std.path.join(blocker, "workspace-state.json")
+        assert test_write_text(blocker, "not-a-dir")
+        let timeout = spaceman.duration_from_secs(2u64)
+
+        let (writer, runner) = StateWriter.new("")
+        scope {
+            let task = fork { run_state_writer(runner) }
+
+            writer.write(path, std.bytes.of_str("stale"), "workspace")
+            assert !writer.flush(timeout)
+
+            writer.write(path, std.bytes.of_str("newer"), "workspace")
+            assert test_replace_blocker_with_dir(blocker)
+            assert writer.flush(timeout)
+            assert test_read_text(path) == .Some("newer")
+
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "state_writer_owner_only_sets_mode_0600_including_after_retry" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-0600")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "box")
+        std.sys.Fs.make_dir_all(dir)?
+        defer test_set_mode_quiet(dir, 0o700u32)
+
+        let path = std.path.join(dir, "window-memory.json")
+        assert test_write_text(path, "old")
+        assert test_set_mode(path, 0o644u32)
+        let timeout = spaceman.duration_from_secs(2u64)
+
+        let (writer, runner) = StateWriter.new("")
+        scope {
+            let task = fork { run_state_writer(runner) }
+
+            writer.write_owner_only(path, std.bytes.of_str("first"), "window memory")
+            assert writer.flush(timeout)
+            assert test_read_text(path) == .Some("first")
+            assert test_file_mode(path) == .Some(0o600u16)
+
+            assert test_set_mode(dir, 0o500u32)
+            if test_dir_enforces_readonly(dir) {
+                writer.write_owner_only(path, std.bytes.of_str("retried"), "window memory")
+                assert !writer.flush(timeout)
+
+                assert test_set_mode(dir, 0o700u32)
+                assert writer.flush(timeout)
+                assert test_read_text(path) == .Some("retried")
+                assert test_file_mode(path) == .Some(0o600u16)
+            } else {
+                assert test_set_mode(dir, 0o700u32)
+                let blocker = std.path.join(dir, "blocker")
+                let blocked_path = std.path.join(blocker, "window-memory.json")
+                assert test_write_text(blocker, "file")
+                writer.write_owner_only(blocked_path, std.bytes.of_str("retried"), "window memory")
+                assert !writer.flush(timeout)
+                assert test_replace_blocker_with_dir(blocker)
+                assert writer.flush(timeout)
+                assert test_read_text(blocked_path) == .Some("retried")
+                assert test_file_mode(blocked_path) == .Some(0o600u16)
+            }
+
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "state_writer_background_backoff_retries_without_flush" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-backoff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "sub")
+        let path = std.path.join(blocker, "workspace-state.json")
+        assert test_write_text(blocker, "not-a-dir")
+
+        let (writer, runner) = StateWriter.with_retry_bounds("", 25u64, 100u64)
+        scope {
+            let task = fork { run_state_writer(runner) }
+
+            writer.write(path, std.bytes.of_str("recovered"), "workspace")
+            assert !writer.flush(spaceman.duration_from_secs(2u64))
+
+            assert test_replace_blocker_with_dir(blocker)
+
+            let deadline = spaceman.instant_add(monotonic_now(), spaceman.duration_from_secs(2u64))
+            let landed = false
+            while spaceman.instant_lt(monotonic_now(), deadline) {
+                if test_read_text(path) == .Some("recovered") {
+                    landed = true
+                    break
+                }
+                match writer.done_rx.recv_timeout(250_000_000u64) {
+                    .Ok(()) => {}
+                    .Err(_) => {}
+                }
+            }
+            assert landed
+
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "state_writer_closer_returns_promptly_after_runner_exits_with_failed_write" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-sw-exited")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "sub")
+        let path = std.path.join(blocker, "workspace-state.json")
+        assert test_write_text(blocker, "not-a-dir")
+
+        let (writer, runner) = StateWriter.new("")
+        let closer = writer.closer()
+        scope {
+            let task = fork { run_state_writer(runner) }
+            writer.write(path, std.bytes.of_str("unsaved"), "workspace")
+            assert !writer.flush(spaceman.duration_from_secs(2u64))
+            StateWriter.release(move writer)
+            std.tasks.Task.join_ok(move task)
+        }
+        StateWriter.release_runner(move runner)
+
+        let started = monotonic_now()
+        let ok = StateWriter.Closer.flush_and_close(
+            move closer,
+            spaceman.duration_from_secs(10u64),
+        )
+        let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(started, monotonic_now()))
+        assert !ok
+        assert elapsed_ms < 2_000u64
+    }
+}

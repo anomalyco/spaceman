@@ -1,0 +1,54 @@
+/// Output-resolution and `ApplyResult` summarization helpers for `WorkspaceRuntime`.
+namespace spaceman.runtime
+
+priv fn output_for(
+    workspaces: spaceman.Workspaces,
+    workspace: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> spaceman.Rect {
+    outputs.resolve(workspaces.assignment(workspace)).frame
+}
+
+priv fn selector_available(
+    selector: spaceman.DisplaySelector,
+    outputs: DisplayOutputs,
+) -> bool {
+    outputs.resolve_exact(selector).is_some()
+}
+
+priv fn failed_results(results: [ApplyResult]) -> u64 {
+    let count: u64 = 0
+    for result in results {
+        if result.outcome != .Applied {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Summarizes a managed layout that expected `expected` results.
+priv fn layout_status_from_results(results: [ApplyResult], expected: u64) -> LayoutStatus {
+    let gone: Vec<spaceman.PhysicalWindowId> = []
+    let unavailable: Vec<spaceman.PhysicalWindowId> = []
+    let deferred = false
+    for result in results {
+        match result.outcome {
+            .Gone => gone.push(result.window)
+            .Unavailable => unavailable.push(result.window)
+            .Deferred => deferred = true
+            .Applied | .Constrained => {}
+        }
+    }
+    // Deferred means a drag is in progress and layout retries next cycle; it must not be treated
+    // as a failure that rolls back a switch.
+    let cut_short = results.len() != expected
+    let blocked = cut_short || !gone.is_empty() || !unavailable.is_empty()
+    LayoutStatus {
+        failed: failed_results(results)
+        blocked
+        cut_short
+        deferred
+        gone: move gone
+        unavailable: move unavailable
+    }
+}

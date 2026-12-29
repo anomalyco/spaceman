@@ -1,0 +1,76 @@
+/// Pure deterministic fixture replay matching `spaceman replay <fixture.json>`.
+namespace spaceman
+
+@derive(Eq, Show)
+pub struct Replay {
+    pub model: Model
+    pub evidence: Reconciliation.Evidence
+    pub settings: Settings
+    pub observations: Vec<NativeObservation>
+}
+
+@derive(Eq, Show)
+pub struct Replay.Output {
+    pub steps: Vec<Reconciliation>
+}
+
+@derive(Eq)
+pub enum Replay.Error {
+    InvalidJson { message: str }
+    InvalidModel { message: str }
+    InvalidSettings
+}
+
+pub fn Replay.Error.to_str(error: Replay.Error) -> str {
+    match error {
+        .InvalidJson(message) => "invalid fixture: $message"
+        .InvalidModel(message) => "invalid fixture model: $message"
+        .InvalidSettings => "invalid fixture settings"
+    }
+}
+
+impl std.Show for Replay.Error {
+    fn show(error: Replay.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+pub fn Replay.run(move replay: Replay) -> Replay.Output fails { Replay.Error } {
+    try {
+        replay.model.validate()?
+    } catch {
+        e => fail .InvalidModel(e.to_str())
+    }
+    if replay.settings.output.width <= 0
+        || replay.settings.output.height <= 0
+        || replay.settings.frame_tolerance < 0
+    {
+        fail .InvalidSettings
+    }
+    let model = move replay.model
+    let evidence = move replay.evidence
+    let settings = replay.settings
+    let steps = Vec.with_capacity<Reconciliation>(replay.observations.len())
+    for observation in replay.observations {
+        let result = reconcile(model, observation, evidence, settings)
+        evidence.record(observation, result)
+        model = result.model.clone()
+        steps.push(move result)
+    }
+    Replay.Output { steps: move steps }
+}
+
+/// Parses, validates, runs, and pretty-prints a replay fixture JSON document.
+pub fn Replay.run_json(input: str) -> str fails { Replay.Error } {
+    let replay = try {
+        Replay.from_json_str(input)?
+    } catch {
+        e => fail .InvalidJson(e.message)
+    }
+    let output = Replay.run(move replay)?
+    try {
+        output.to_json_pretty()?
+    } catch {
+        e => fail .InvalidJson(e.message)
+    }
+}

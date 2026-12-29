@@ -1,0 +1,379 @@
+/// Windows an application reopened at a Spaceman parking spot.
+///
+/// Quitting an app while some of its windows are parked lets macOS save those parked frames, so
+/// the relaunched app reopens them one pixel inside a display corner. Their centers are off
+/// screen, so no observation lists them, and their physical identity is new, so no recovery
+/// frame covers them. Revealing every such window (not only the focused one) lets observation,
+/// recall and reconciliation adopt it like any other window, on the workspace it remembers.
+namespace spaceman.runtime
+
+/// Rescued windows on one display cascade by this much, so none hides another.
+priv const RESCUE_CASCADE: i32 = 24
+
+/// First wait before retrying a window recovery could not move (seconds); it doubles per failure.
+priv const RESCUE_RETRY_FIRST_SECS: u64 = 2
+/// Longest wait between retries of a window recovery could not move (seconds).
+priv const RESCUE_RETRY_CAP_SECS: u64 = 32
+
+@derive(Copy, Eq, Show)
+priv enum StaleFailureReason {
+    UnreadableOwner
+    UnreadableTitle
+    MoveFailed
+}
+
+@derive(Copy, Eq, Show)
+priv struct StaleRescueFailure {
+    /// Window-server frame at the failure: a window that moves is retried at once.
+    priv frame: spaceman.Rect
+    priv attempts: u32
+    priv retry_at: std.time.Instant
+    priv reason: StaleFailureReason
+}
+
+@derive(Copy, Eq, Show)
+priv struct StaleCandidate {
+    priv id: u32
+    priv frame: spaceman.Rect
+    priv output: spaceman.Rect
+}
+
+/// Windows recovery could not move, by window ID. A failed write can wait out the
+/// Accessibility timeout, so retrying every cycle would slow every retile; a window that only
+/// failed because its app was still launching must still be rescued, so retries back off
+/// rather than stop.
+@derive(Eq, Show)
+priv struct UnmovableStale {
+    /// Display frames when the failures were recorded: a display change retries every window.
+    priv displays: Vec<spaceman.Rect>
+    priv windows: std.BTreeMap<u32, StaleRescueFailure>
+    /// Windows an `ignore` rule matched or the window server left unowned (such as an
+    /// always-on-top overlay off the normal layer, #581/#582), with their window-server frame
+    /// then. Judging one reads its title through Accessibility or queries window owners, so each
+    /// is checked once until it moves, closes, the displays change or the rules do (#562).
+    priv ignored: std.BTreeMap<u32, spaceman.Rect>
+}
+
+priv fn unmovable_stale_default() -> UnmovableStale {
+    UnmovableStale {
+        displays: []
+        windows: std.BTreeMap.new()
+        ignored: std.BTreeMap.new()
+    }
+}
+
+/// Judge every window again: the rules changed.
+priv fn unmovable_stale_forget_ignored(mut stale: UnmovableStale) {
+    stale.ignored.clear()
+}
+
+priv fn UnmovableStale.same_displays(left: [spaceman.Rect], right: [spaceman.Rect]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Forget failures and ignore verdicts for windows that closed or moved, and all of them
+/// when the displays changed.
+priv fn UnmovableStale.refresh(
+    mut stale: UnmovableStale,
+    displays: [spaceman.Rect],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) {
+    if !UnmovableStale.same_displays(stale.displays.view_of(), displays) {
+        stale.displays = std.slice.to_vec(displays)
+        stale.windows.clear()
+        stale.ignored.clear()
+    }
+    let dropped_windows: Vec<u32> = []
+    stale.windows.for_each { id, failure =>
+        if server_frames.get_cloned(id) != .Some(failure.frame) {
+            dropped_windows.push(id)
+        }
+    }
+    for id in dropped_windows {
+        let _ = stale.windows.remove(id)
+    }
+    let dropped_ignored: Vec<u32> = []
+    stale.ignored.for_each { id, frame =>
+        if server_frames.get_cloned(id) != .Some(frame) {
+            dropped_ignored.push(id)
+        }
+    }
+    for id in dropped_ignored {
+        let _ = stale.ignored.remove(id)
+    }
+}
+
+priv fn UnmovableStale.is_waiting(stale: UnmovableStale, id: u32, now: std.time.Instant) -> bool {
+    match stale.windows.get_cloned(id) {
+        .Some(failure) => spaceman.instant_lt(now, failure.retry_at)
+        .None => false
+    }
+}
+
+priv fn UnmovableStale.note_failed(
+    mut stale: UnmovableStale,
+    id: u32,
+    frame: spaceman.Rect,
+    now: std.time.Instant,
+    reason: StaleFailureReason,
+) {
+    let previous = match stale.windows.get_cloned(id) {
+        .Some(failure) => failure.attempts
+        .None => 0u32
+    }
+    let attempts = previous + 1u32
+    let exponent = if attempts - 1u32 < 8u32 { attempts - 1u32 } else { 8u32 }
+    let factor: u64 = 1
+    let step: u32 = 0
+    while step < exponent {
+        factor = factor * 2
+        step += 1u32
+    }
+    let scaled = std.u64.saturating_mul(RESCUE_RETRY_FIRST_SECS, factor)
+    let delay_secs = if scaled < RESCUE_RETRY_CAP_SECS { scaled } else { RESCUE_RETRY_CAP_SECS }
+    let delay = spaceman.duration_from_secs(delay_secs)
+    stale.windows.insert(
+        id,
+        StaleRescueFailure {
+            frame
+            attempts
+            retry_at: spaceman.instant_add(now, delay)
+            reason
+        },
+    )
+}
+
+priv fn UnmovableStale.note_succeeded(mut stale: UnmovableStale, id: u32) {
+    let _ = stale.windows.remove(id)
+}
+
+priv fn UnmovableStale.center_on_any(frame: spaceman.Rect, displays: [spaceman.Rect]) -> bool {
+    for display in displays {
+        if display.contains_center(frame) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reveal every window sitting exactly at a display's parking spot that Spaceman neither
+/// parked nor owns.
+priv fn recover_stale_parked_windows(
+    mut runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
+    already_rescued: std.BTreeSet<u32>,
+) needs { Backend } {
+    let displays = outputs.frames()
+    let screens = outputs.screens()
+    let parked_ids = std.BTreeSet.new<u32>()
+    for window in park_table_keys(runtime.parked) {
+        let _ = parked_ids.insert(window.window_id)
+    }
+    parked_before.for_each { window =>
+        let _ = parked_ids.insert(window.window_id)
+    }
+    let now = Backend.now()
+    prune_parked_app_dialogs(mut runtime, .Some(outputs))
+    UnmovableStale.refresh(mut runtime.unmovable_stale, displays.view_of(), server_frames)
+    // Almost every window is on screen or parked by Spaceman (or just rescued as a modal):
+    // all are skipped before any geometry or window-server lookup. Menu-bar strips (more
+    // than the parking strip, give or take its one-pixel tolerance, shows on a screen),
+    // one-pixel and empty windows are never at a parking spot.
+    let stale: Vec<StaleCandidate> = []
+    let output_displays = outputs.displays()
+    server_frames.for_each { id, frame =>
+        if !parked_ids.contains(id)
+            && !already_rescued.contains(id)
+            && !runtime.parked_app_dialogs.contains(id)
+            && !UnmovableStale.is_waiting(runtime.unmovable_stale, id, now)
+            && !runtime.unmovable_stale.ignored.contains(id)
+            && frame.width > 1
+            && frame.height > 1
+            && !UnmovableStale.center_on_any(frame, displays.view_of())
+            && !frame.shows_wider_than(screens.view_of(), 2)
+        {
+            for display in output_displays {
+                let parked = spaceman.Rect.parked_frame_clear_of(
+                    display.frame,
+                    displays.view_of(),
+                    screens.view_of(),
+                    frame,
+                )
+                if frame.is_parked_at(parked, 1) {
+                    stale.push(StaleCandidate { id, frame, output: display.frame })
+                    break
+                }
+            }
+        }
+    }
+    if stale.is_empty() {
+        return
+    }
+    // A window Spaceman owns but did not park (an app holding it off screen itself) is never
+    // rescued; leave it out before asking the window server, so it costs nothing per cycle.
+    let owned = std.BTreeSet.new<u32>()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.windows(workspace) {
+            let _ = owned.insert(window.window_id)
+        }
+    }
+    stale.retain { candidate => !owned.contains(candidate.id) }
+    if stale.is_empty() {
+        return
+    }
+    // Off-screen surfaces (embedded XPC extension views moving alongside a parked host window,
+    // hidden apps, or windows on another macOS Space) cannot be rescued from this Space; skip
+    // them without caching them as ignored so switching to their Space still rescues them.
+    let .Some(onscreen) = Backend.onscreen_window_frames() else {
+        return
+    }
+    stale.retain { candidate => onscreen.contains(candidate.id) }
+    if stale.is_empty() {
+        return
+    }
+    // Rescue in creation order, so the cascade matches the order recall assigns.
+    stale.sort_by_key { candidate => candidate.id }
+    let ids = std.BTreeSet.new<u32>()
+    for candidate in stale {
+        let _ = ids.insert(candidate.id)
+    }
+    // Always-on-top windows have no owner here: observation ignores them, so recall and
+    // tiling could never adopt one, and an app may keep a hidden one at the edge (#581).
+    let .Some(lookup) = Backend.window_owners(ids) else {
+        return
+    }
+    let cascade = std.BTreeMap.new<(i32, i32), i32>()
+    for candidate in stale {
+        let id = candidate.id
+        let frame = candidate.frame
+        let output = candidate.output
+        let .Some(app) = lookup.owners.get_cloned(id) else {
+            if lookup.unresolved.contains(id) {
+                let retrying_owner = match runtime.unmovable_stale.windows.get_cloned(id) {
+                    .Some(failure) => failure.reason is .UnreadableOwner
+                    .None => false
+                }
+                if !retrying_owner {
+                    Backend.log("stale parked window $id: owner not yet registered; retrying")
+                }
+                UnmovableStale.note_failed(
+                    mut runtime.unmovable_stale,
+                    id,
+                    frame,
+                    now,
+                    .UnreadableOwner,
+                )
+            } else {
+                runtime.unmovable_stale.ignored.insert(id, frame)
+            }
+            continue
+        }
+        let window = spaceman.PhysicalWindowId { app, window_id: id }
+        if runtime.workspaces.workspace_of_any(window).is_some()
+            || runtime.workspaces.scratchpad().contains(window)
+            || focus_tracker_guards_departing_window(runtime.focus, now, window)
+        {
+            continue
+        }
+        match stale_window_ignored(mut runtime, window, frame) {
+            .Some(false) => {}
+            .Some(true) => {
+                runtime.unmovable_stale.ignored.insert(id, frame)
+                continue
+            }
+            .None => {
+                let retrying_title = match runtime.unmovable_stale.windows.get_cloned(id) {
+                    .Some(failure) => failure.reason is .UnreadableTitle
+                    .None => false
+                }
+                if !retrying_title {
+                    Backend.log(
+                        "stale parked window $window: title unreadable for its rules; retrying",
+                    )
+                }
+                UnmovableStale.note_failed(
+                    mut runtime.unmovable_stale,
+                    id,
+                    frame,
+                    now,
+                    .UnreadableTitle,
+                )
+                continue
+            }
+        }
+        let key = (output.x, output.y)
+        let offset = cascade.get_cloned(key).unwrap_or(0)
+        let target = spaceman.Rect {
+            x: output.x + offset
+            y: output.y + offset
+            ..frame
+        }
+        cascade.insert(key, offset + RESCUE_CASCADE)
+        // A window Accessibility never reaches is retried every 32 seconds for as long as it
+        // stays put (once 2,488 lines in 12 hours): only its first attempt is logged.
+        let retrying = match runtime.unmovable_stale.windows.get_cloned(id) {
+            .Some(failure) => failure.reason is .MoveFailed
+            .None => false
+        }
+        if !retrying {
+            Backend.log("recover stale parked window: $window from $frame to $target")
+        }
+        let outcome = Backend.set_position(window, target)
+        if outcome is .Applied {
+            if retrying {
+                Backend.log("recovered stale parked window $window on a retry")
+            }
+            UnmovableStale.note_succeeded(mut runtime.unmovable_stale, id)
+        } else {
+            if !retrying {
+                Backend.log(
+                    "stale parked recovery incomplete for $window: $outcome; retrying quietly",
+                )
+            }
+            UnmovableStale.note_failed(mut runtime.unmovable_stale, id, frame, now, .MoveFailed)
+        }
+    }
+}
+
+/// Whether an `ignore` rule covers a window no observation in hand lists (a stale parked
+/// window, #562, or one about to be parked, #663), judged by its app's bundle and its title
+/// like any observed window. A just-relaunched app's bundle comes from the window's owner.
+/// `.None` when a title rule could decide but the title could not be read yet: the caller
+/// keeps its usual course rather than guess.
+priv fn stale_window_ignored(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+) -> Option<bool> needs { Backend } {
+    let .Some(probe) = Backend.window_rule_probe(window) else {
+        return .Some(match bundle_disposition(runtime, window, frame) {
+            .Some(patch) => patch.is_ignored()
+            .None => false
+        })
+    }
+    match move probe {
+        WindowRuleProbe { bundle_id, title, resolved } => {
+            if !resolved && runtime.config.has_title_rules(bundle_id) {
+                return .None
+            }
+            let observed = spaceman.ObservedWindow {
+                id: window
+                frame
+                resizable: true
+                title: move title
+                document: .None
+            }
+            .Some(runtime.config.patch(bundle_id, observed).is_ignored())
+        }
+    }
+}

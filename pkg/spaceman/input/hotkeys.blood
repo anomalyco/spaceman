@@ -1,0 +1,598 @@
+/// Pure global-hotkey planning against a `KeyboardLayout`.
+///
+/// Carbon `RegisterEventHotKey` / `InstallEventHandler` installation lives in `spaceman.macos`.
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman
+
+/// Carbon `cmdKey` modifier bit.
+pub const COMMAND_KEY: u32 = 1u32 << 8
+/// Carbon `shiftKey` modifier bit.
+pub const SHIFT_KEY: u32 = 1u32 << 9
+/// Carbon `optionKey` modifier bit.
+pub const OPTION_KEY: u32 = 1u32 << 11
+/// Carbon `controlKey` modifier bit.
+pub const CONTROL_KEY: u32 = 1u32 << 12
+
+/// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
+/// every chord without Command or Control while any process holds it, and the key reaches the
+/// focused app.
+pub fn pauses_under_secure_input(modifiers: u32) -> bool {
+    (modifiers & (COMMAND_KEY | CONTROL_KEY)) == 0
+}
+
+/// Planned global hotkey registrations for one keyboard layout snapshot.
+@derive(Eq, Show)
+pub struct HotkeyPlan {
+    priv registrations: Vec<HotkeyPlan.Registration>
+    priv layout_fingerprint: KeyboardLayout.Fingerprint
+    /// Shortcuts this keyboard layout could not map. Each one is skipped on its own; the rest of
+    /// the plan, and automatic tiling, keep running.
+    priv warnings: Vec<str>
+}
+
+/// One resolved hotkey ready to register with Carbon.
+@derive(Eq, Show)
+pub struct HotkeyPlan.Registration {
+    pub key_code: u32
+    pub modifiers: u32
+    pub action: WorkerAction
+    pub description: str
+}
+
+/// Category of failure when planning global hotkeys.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HotkeyPlan.Error.Kind {
+    Empty
+}
+
+/// Why no hotkey could be planned for the given layout and shortcuts.
+@derive(Eq)
+pub struct HotkeyPlan.Error {
+    pub kind: HotkeyPlan.Error.Kind
+    pub message: str
+}
+
+pub fn HotkeyPlan.Error.to_str(error: HotkeyPlan.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for HotkeyPlan.Error {
+    fn show(error: HotkeyPlan.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Plans all user, built-in, and (when `shortcuts.scratchpad` is enabled) Scratchpad shortcuts
+/// against `layout` for the enabled `workspaces`.
+pub fn HotkeyPlan.build(
+    layout: KeyboardLayout,
+    workspaces: [WorkspaceId],
+    shortcuts: Shortcuts,
+) -> HotkeyPlan fails { HotkeyPlan.Error } {
+    let capacity = 18 + workspaces.len() * 2 + shortcuts.bindings.len()
+    let builder = PlanBuilder.new(capacity)
+    // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same chord
+    // quietly gives way instead of colliding.
+    let named: Vec<WorkspaceId> = []
+    for workspace in workspaces {
+        if workspace.letter().is_some() {
+            named.push(workspace)
+        }
+    }
+    for binding in shortcuts.bindings {
+        // `none` on a built-in chord unbinds that built-in shortcut by name. Reserving the
+        // physical key instead would also silence a different built-in on a layout that types
+        // the character with Shift: Nordic and German `ctrl+alt+/` is Control+Option+Shift+7,
+        // Move to workspace 7's chord (#974).
+        if binding.command.is_none()
+            && shortcuts.defaults
+            && is_built_in_chord(binding.chord, shortcuts.modifier, named)
+        {
+            builder.unbound.push((
+                HotkeyPlan.logical_key(binding.chord.key),
+                HotkeyPlan.carbon_modifiers(binding.chord.modifiers),
+            ))
+            continue
+        }
+        PlanBuilder.push_binding(mut builder, layout, binding, workspaces)
+    }
+    if shortcuts.defaults {
+        HotkeyPlan.push_defaults(
+            mut builder,
+            layout,
+            workspaces,
+            HotkeyPlan.carbon_modifiers(shortcuts.modifier),
+        )
+    }
+    if shortcuts.scratchpad {
+        HotkeyPlan.push_scratchpad(mut builder, layout)
+    }
+
+    if builder.registrations.is_empty() {
+        let message = if builder.warnings.is_empty() {
+            "no shortcut could be planned"
+        } else {
+            "no shortcut could be planned: ${builder.warnings[0]}"
+        }
+        fail HotkeyPlan.Error { kind: .Empty, message: move message }
+    }
+    HotkeyPlan {
+        registrations: move builder.registrations
+        layout_fingerprint: layout.fingerprint().to_owned()
+        warnings: move builder.warnings
+    }
+}
+
+/// The keyboard layout this plan was made for.
+pub fn HotkeyPlan.fingerprint(plan: HotkeyPlan) -> view KeyboardLayout.Fingerprint {
+    plan.layout_fingerprint
+}
+
+/// The resolved hotkey registrations in this plan.
+pub fn HotkeyPlan.registrations(plan: HotkeyPlan) -> [HotkeyPlan.Registration] from { plan } {
+    plan.registrations.view_of()
+}
+
+/// Shortcuts this keyboard layout could not map and skipped.
+pub fn HotkeyPlan.warnings(plan: HotkeyPlan) -> [str] from { plan } {
+    plan.warnings.view_of()
+}
+
+/// The virtual key and Carbon modifiers `chord` is pressed as on `layout`: the key a shortcut
+/// with nothing else on it registers. `.None` when the layout has no key for it.
+pub fn HotkeyPlan.key_press(layout: KeyboardLayout, chord: Chord) -> Option<(u32, u32)> {
+    let .Ok(candidates) = (try layout.candidates(HotkeyPlan.logical_key(chord.key))) else {
+        return .None
+    }
+    if candidates.is_empty() {
+        return .None
+    }
+    let key = candidates[0]
+    let shift: u32 = if key.shift { SHIFT_KEY } else { 0 }
+    .Some((key.key_code, HotkeyPlan.carbon_modifiers(chord.modifiers) | shift))
+}
+
+/// The worker action a `[shortcuts]` command queues.
+pub fn Shortcuts.Command.to_worker_action(command: Shortcuts.Command) -> WorkerAction {
+    match command {
+        .Switch(workspace) => .SwitchWorkspace(workspace)
+        .Move(workspace) => .MoveFocused(workspace)
+        .MoveFollow(workspace) => .MoveFocusedFollow(workspace)
+        .SwitchStep(step) => .StepWorkspace(step)
+        .MoveStep(step) => .MoveFocusedStep { step, follow: .Stay }
+        .MoveStepFollow(step) => .MoveFocusedStep { step, follow: .Follow }
+        .MoveTab(workspace) => .MoveTab { target: workspace, follow: .Stay }
+        .MoveTabFollow(workspace) => .MoveTab { target: workspace, follow: .Follow }
+        .BackAndForth => .WorkspaceBackAndForth
+        .MoveWorkspace(target) => .MoveWorkspaceToDisplay(target.clone())
+        .Focus(direction) => .Focus(direction)
+        .FocusNext => .CycleFocus
+        .FocusPrev => .CycleFocusPrevious
+        .FocusRecent => .FocusRecent
+        .MoveDirection(direction) => .Reorder(direction)
+        .Layout => .ToggleLayout
+        .Fullscreen => .ToggleFullscreenLayout
+        .Float => .ToggleFloat
+        .Pin => .TogglePin
+        .Resize(direction) => .Resize(direction)
+        .ResizeTo { axis, points } => .ResizeTo { axis, points }
+        .Balance => .Balance
+        .Retile => .Retile
+    }
+}
+
+priv fn HotkeyPlan.contains_workspace(workspaces: [WorkspaceId], target: WorkspaceId) -> bool {
+    for workspace in workspaces {
+        if workspace == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn HotkeyPlan.contains_char(chars: [std.text.Char], target: std.text.Char) -> bool {
+    for item in chars {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// The built-in shortcuts, in priority order.
+/// `base` is `[shortcuts] modifier`'s Carbon modifiers; Move shortcuts add Shift to it.
+priv fn HotkeyPlan.push_defaults(
+    mut builder: PlanBuilder,
+    layout: KeyboardLayout,
+    enabled: [WorkspaceId],
+    base: u32,
+) {
+    let claimed_letters: Vec<std.text.Char> = []
+    for workspace in enabled {
+        if workspace.letter() is .Some(letter) {
+            let lower = std.text.ascii_lower(letter)
+            claimed_letters.push(std.text.Char(lower.to_u32()))
+        }
+    }
+    for workspace in WorkspaceId.all() {
+        if !HotkeyPlan.contains_workspace(enabled, workspace) {
+            continue
+        }
+        let key: LogicalKey = if workspace.number() is .Some(number) {
+            .Semantic(.Workspace(number))
+        } else if workspace.letter() is .Some(letter) {
+            let lower = std.text.ascii_lower(letter)
+            .Character(std.text.Char(lower.to_u32()))
+        } else {
+            continue
+        }
+        PlanBuilder.push(
+            mut builder,
+            layout,
+            key,
+            base,
+            .SwitchWorkspace(workspace),
+            "switch workspace $workspace",
+        )
+        PlanBuilder.push(
+            mut builder,
+            layout,
+            key,
+            base | SHIFT_KEY,
+            .MoveFocused(workspace),
+            "move window to workspace $workspace",
+        )
+    }
+    let directions: [(std.text.Char, Direction, str); 4] = [
+        (std.text.Char('h'), .Left, "left"),
+        (std.text.Char('j'), .Down, "down"),
+        (std.text.Char('k'), .Up, "up"),
+        (std.text.Char('l'), .Right, "right"),
+    ]
+    for (character, direction, name) in directions {
+        if HotkeyPlan.contains_char(claimed_letters, character) {
+            continue
+        }
+        PlanBuilder.push(
+            mut builder,
+            layout,
+            .Character(character),
+            base,
+            .Focus(direction),
+            "focus $name",
+        )
+        PlanBuilder.push(
+            mut builder,
+            layout,
+            .Character(character),
+            base | SHIFT_KEY,
+            .Reorder(direction),
+            "move window $name",
+        )
+    }
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('f')),
+        base | SHIFT_KEY,
+        .ToggleFullscreenLayout,
+        "toggle fullscreen layout",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Semantic(.Space),
+        base | SHIFT_KEY,
+        .ToggleFloat,
+        "toggle floating window",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('/')),
+        base,
+        .ToggleLayout,
+        "toggle layout",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('`')),
+        base,
+        .CycleFocus,
+        "cycle workspace windows",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('`')),
+        base | SHIFT_KEY,
+        .CycleFocusPrevious,
+        "cycle workspace windows backward",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Semantic(.Tab),
+        base,
+        .WorkspaceBackAndForth,
+        "workspace back-and-forth",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Semantic(.Tab),
+        base | SHIFT_KEY,
+        .MoveWorkspaceToDisplay(.Next),
+        "move workspace to next display",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('-')),
+        base,
+        .Resize(.Shrink),
+        "shrink layout",
+    )
+    PlanBuilder.push_if_unclaimed(
+        mut builder,
+        layout,
+        claimed_letters,
+        .Character(std.text.Char('=')),
+        base,
+        .Resize(.Grow),
+        "grow layout",
+    )
+}
+
+/// The Scratchpad Lab's shortcuts, planned only while `[labs] scratchpad` is on so a default
+/// install registers exactly the built-in set.
+priv fn HotkeyPlan.push_scratchpad(mut builder: PlanBuilder, layout: KeyboardLayout) {
+    let backslash = LogicalKey.Character(std.text.Char('\\'))
+    PlanBuilder.push(
+        mut builder,
+        layout,
+        backslash,
+        OPTION_KEY,
+        .Scratchpad(.Toggle),
+        "show or hide the scratchpad",
+    )
+    PlanBuilder.push(
+        mut builder,
+        layout,
+        backslash,
+        OPTION_KEY | SHIFT_KEY,
+        .Scratchpad(.Mark),
+        "move window to or from the scratchpad",
+    )
+}
+
+priv fn HotkeyPlan.logical_key(key: Key) -> LogicalKey {
+    match key {
+        .Character(character) => .Character(character)
+        .Number(number) => .Semantic(.Workspace(number))
+        // Tab and Space are the built-in shortcuts' own semantic keys (same virtual key codes),
+        // so a binding spelled `alt+tab` names the same key the built-in shortcut does.
+        .Code(0x30) => .Semantic(.Tab)
+        .Code(0x31) => .Semantic(.Space)
+        .Code(code) => .Semantic(.KeyCode(code))
+    }
+}
+
+priv fn HotkeyPlan.carbon_modifiers(modifiers: Modifiers) -> u32 {
+    let bits: u32 = 0
+    if modifiers.command { bits |= COMMAND_KEY }
+    if modifiers.control { bits |= CONTROL_KEY }
+    if modifiers.option { bits |= OPTION_KEY }
+    if modifiers.shift { bits |= SHIFT_KEY }
+    bits
+}
+
+/// Builds a plan in priority order, keeping the first shortcut that claims a chord and skipping
+/// later ones that would collide. Unusual layouts (Italian, AZERTY) place two characters onto one
+/// physical key with different Shift states, and that must cost one shortcut rather than every
+/// shortcut and automatic tiling.
+priv struct PlanBuilder {
+    priv registrations: Vec<HotkeyPlan.Registration>
+    priv occupied: std.BTreeMap<(u32, u32), str>
+    /// Chords a `[shortcuts]` binding claimed (or unbound); built-in shortcuts skip them quietly.
+    priv user_chords: std.BTreeSet<(u32, u32)>
+    /// Built-in shortcuts a `none` binding unbinds, as their key and Carbon modifiers before the
+    /// layout adds Shift.
+    priv unbound: Vec<(LogicalKey, u32)>
+    /// Shortcuts this layout could not map, kept for diagnosis instead of pausing the agent.
+    priv warnings: Vec<str>
+}
+
+priv fn PlanBuilder.new(capacity: u64) -> PlanBuilder {
+    PlanBuilder {
+        registrations: Vec.with_capacity<HotkeyPlan.Registration>(capacity)
+        occupied: std.BTreeMap.new()
+        user_chords: std.BTreeSet.new()
+        unbound: []
+        warnings: []
+    }
+}
+
+/// Claims a `[shortcuts]` binding's chord: registers its command, or for `none` only reserves the
+/// chord so no built-in shortcut takes it.
+priv fn PlanBuilder.push_binding(
+    mut builder: PlanBuilder,
+    layout: KeyboardLayout,
+    binding: Shortcuts.Binding,
+    enabled: [WorkspaceId],
+) {
+    let source = binding.source
+    let candidates = match try layout.candidates(HotkeyPlan.logical_key(binding.chord.key)) {
+        .Ok(found) => found
+        .Err(error) => {
+            builder.warnings.push("skipped shortcut $source: ${error.to_str()}")
+            return
+        }
+    }
+    let base = HotkeyPlan.carbon_modifiers(binding.chord.modifiers)
+    let chosen: Option<(u32, u32)> = .None
+    for candidate in candidates {
+        let shift: u32 = if candidate.shift { SHIFT_KEY } else { 0 }
+        let chord = (candidate.key_code, base | shift)
+        if !builder.occupied.contains(chord) {
+            chosen = .Some(chord)
+            break
+        }
+    }
+    let .Some(chord) = chosen else {
+        builder.warnings.push("skipped shortcut $source: another shortcut already uses that key")
+        return
+    }
+    let _ = builder.user_chords.insert(chord)
+    let .Some(command) = binding.command else {
+        builder.occupied.insert(chord, "$source (unbound)")
+        return
+    }
+    if command.workspace() is .Some(workspace) && !HotkeyPlan.contains_workspace(enabled, workspace) {
+        builder.occupied.insert(chord, "$source (unavailable)")
+        builder.warnings.push(
+            "skipped shortcut $source: workspace $workspace is not enabled on a managed display",
+        )
+        return
+    }
+    let description = command.description()
+    builder.occupied.insert(chord, description.clone())
+    builder.registrations.push(HotkeyPlan.Registration {
+        key_code: chord.0
+        modifiers: chord.1
+        action: command.to_worker_action()
+        description: move description
+    })
+}
+
+priv fn PlanBuilder.push_if_unclaimed(
+    mut builder: PlanBuilder,
+    layout: KeyboardLayout,
+    claimed_letters: Vec<std.text.Char>,
+    key: LogicalKey,
+    modifiers: u32,
+    move action: WorkerAction,
+    move description: str,
+) {
+    if key is .Character(character) && HotkeyPlan.contains_char(claimed_letters, character) {
+        return
+    }
+    PlanBuilder.push(mut builder, layout, key, modifiers, move action, move description)
+}
+
+priv fn PlanBuilder.push(
+    mut builder: PlanBuilder,
+    layout: KeyboardLayout,
+    key: LogicalKey,
+    modifiers: u32,
+    move action: WorkerAction,
+    move description: str,
+) {
+    if builder.unbound.contains((key, modifiers)) {
+        return
+    }
+    let candidates = match try layout.candidates(key) {
+        .Ok(found) => found
+        .Err(error) => {
+            builder.warnings.push("skipped $description: ${error.to_str()}")
+            return
+        }
+    }
+    let types: Option<((u32, u32), std.text.Char)> = .None
+    let chosen: Option<(u32, u32)> = .None
+    for candidate in candidates {
+        let shift: u32 = if candidate.shift { SHIFT_KEY } else { 0 }
+        let chord_modifiers = modifiers | shift
+        let chord = (candidate.key_code, chord_modifiers)
+        if builder.user_chords.contains(chord) {
+            // A `[shortcuts]` binding replaced this built-in shortcut.
+            return
+        }
+        if builder.occupied.contains(chord) {
+            continue
+        }
+        if PlanBuilder.option_layer_punctuation(layout, chord) is .Some(character) {
+            if types.is_none() {
+                types = .Some((chord, character))
+            }
+            continue
+        }
+        chosen = .Some(chord)
+        break
+    }
+    if chosen is .Some(chord) {
+        builder.occupied.insert(chord, description.clone())
+        builder.registrations.push(HotkeyPlan.Registration {
+            key_code: chord.0
+            modifiers: chord.1
+            action: move action
+            description: move description
+        })
+        return
+    }
+    if types is .Some((chord, character)) {
+        let label = PlanBuilder.chord_label(layout, chord)
+        let quoted = format_debug_char(character)
+        builder.warnings.push(
+            "skipped $description: $label is how this keyboard layout types $quoted; bind that chord in [shortcuts.bindings] to take it anyway, or set [shortcuts] modifier = \"ctrl+alt\" to move the built-in shortcuts off plain Option",
+        )
+        return
+    }
+    builder.warnings.push("skipped $description: every key it can use is already taken")
+}
+
+/// The punctuation `chord` types when it is plain Option (with or without Shift) and the layout
+/// has no other way to type it. Only built-in shortcuts ask; a binding is the user's choice.
+priv fn PlanBuilder.option_layer_punctuation(
+    layout: KeyboardLayout,
+    chord: (u32, u32),
+) -> Option<std.text.Char> {
+    let (key_code, modifiers) = chord
+    if (modifiers & OPTION_KEY) == 0 || (modifiers & (COMMAND_KEY | CONTROL_KEY)) != 0 {
+        return .None
+    }
+    let shift: ShiftLayer = if (modifiers & SHIFT_KEY) != 0 { .Shifted } else { .Base }
+    let .Some(character) = layout.option_only_character(key_code, shift) else {
+        return .None
+    }
+    if KeyboardLayout.is_option_layer_punctuation(character) {
+        .Some(character)
+    } else {
+        .None
+    }
+}
+
+/// `Option+Shift+7`: a chord as the keycaps of this layout name it.
+priv fn PlanBuilder.chord_label(layout: KeyboardLayout, chord: (u32, u32)) -> str {
+    let (key_code, modifiers) = chord
+    let label = std.text.with_capacity(32)
+    let names: [(u32, str); 4] = [
+        (CONTROL_KEY, "Control+"),
+        (OPTION_KEY, "Option+"),
+        (SHIFT_KEY, "Shift+"),
+        (COMMAND_KEY, "Command+"),
+    ]
+    for (bit, name) in names {
+        if (modifiers & bit) != 0 {
+            label.push(name)
+        }
+    }
+    match layout.base_character(key_code) {
+        .Some(character) => {
+            let raw = std.text.with_capacity(4)
+            std.text.push_char(mut raw, character)
+            label.push(uppercased_unicode(raw))
+        }
+        .None => label.push("key $key_code")
+    }
+    label
+}

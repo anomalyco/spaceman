@@ -1,0 +1,451 @@
+/// Pure parser and resolver for `spaceman://` deep links.
+///
+/// Supported links (case-insensitive `spaceman://` scheme):
+/// - `spaceman://settings`: open Settings on the default pane
+/// - `spaceman://settings/<pane>`: open a Settings pane (`general`, `rules`,
+///   `workspaces`, `shortcuts`, `labs`, `layout`, `activity`)
+/// - `spaceman://settings/<pane>/<focus>`: open a Settings pane and highlight
+///   a specific sub-feature or setting row
+/// - `spaceman://labs` / `spaceman://labs/<slug>`: open Settings > Labs and
+///   highlight `<slug>` (for example `swipe-scrub`, `playground`)
+/// - `spaceman://features/<slug>`: map a feature slug to its Settings pane
+///   and optional highlight target
+///
+/// Security invariant: deep links only open Settings and highlight a pane,
+/// setting, or Lab card. They never mutate `config.toml`, never enable a Lab,
+/// and never run tiling or destructive commands.
+namespace spaceman
+
+/// The registered macOS URL scheme for Spaceman.
+pub const DEEP_LINK_SCHEME: str = "spaceman"
+
+/// Maximum accepted raw link length in bytes.
+pub const DEEP_LINK_MAX_LEN: u64 = 2048
+
+/// Maximum accepted length for a single host, pane, or slug segment.
+pub const DEEP_LINK_MAX_SEGMENT_LEN: u64 = 64
+
+/// A validated `spaceman://` deep link.
+@derive(Eq, Show)
+pub enum DeepLink {
+    /// `spaceman://settings[/<pane>[/<focus>]]`
+    Settings {
+        pane: Option<DeepLink.Pane>
+        /// Preserved when the link named an unrecognized pane slug.
+        unknown_pane: Option<str>
+        focus: Option<str>
+    }
+    /// `spaceman://labs[/<slug>]`
+    Labs { slug: Option<str> }
+    /// `spaceman://features/<slug>`
+    Feature { slug: str }
+    /// A syntactically clean `spaceman://<host>` whose host is unrecognized;
+    /// resolves to default Settings with a diagnostic note.
+    UnknownHost { host: str }
+}
+
+/// Settings panes addressable by `spaceman://` links.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DeepLink.Pane {
+    General
+    Rules
+    Workspaces
+    Shortcuts
+    Labs
+    Layout
+    Activity
+}
+
+priv const DEEP_LINK_PANES: [DeepLink.Pane; 7] = [
+    .General,
+    .Rules,
+    .Workspaces,
+    .Shortcuts,
+    .Labs,
+    .Layout,
+    .Activity,
+]
+
+pub fn DeepLink.Pane.to_str(pane: DeepLink.Pane) -> str {
+    match pane {
+        .General => "general"
+        .Rules => "rules"
+        .Workspaces => "workspaces"
+        .Shortcuts => "shortcuts"
+        .Labs => "labs"
+        .Layout => "layout"
+        .Activity => "activity"
+    }
+}
+
+/// Parses a normalized lowercase pane slug.
+pub fn DeepLink.Pane.parse(slug: str) -> Option<DeepLink.Pane> {
+    for pane in DEEP_LINK_PANES {
+        if pane.to_str() == slug {
+            return .Some(pane)
+        }
+    }
+    .None
+}
+
+/// The resolved UI destination passed to Settings when a deep link opens.
+@derive(Eq, Show)
+pub struct DeepLink.Target {
+    /// Target Settings pane, or `.None` for the default pane.
+    pub pane: Option<DeepLink.Pane> = .None
+    /// Optional Lab slug to highlight/focus in Settings > Labs.
+    pub highlight_lab: Option<str> = .None
+    /// Optional setting or feature slug to highlight/focus in the target pane.
+    pub highlight_feature: Option<str> = .None
+    /// Diagnostic message to log when a link named an unknown host, pane, or slug.
+    pub diagnostic: Option<str> = .None
+}
+
+impl std.Default for DeepLink.Target {
+    fn default() -> DeepLink.Target { DeepLink.Target {} }
+}
+
+/// Why a raw URL or CLI target was rejected before touching the UI.
+@derive(Copy, Eq, Ord, Hash)
+pub enum DeepLink.Error {
+    Empty
+    TooLong
+    UnsafeCharacters
+    InvalidScheme
+    MissingHost
+    InvalidHost
+    InvalidSegment
+    TooManySegments
+}
+
+pub fn DeepLink.Error.to_str(error: DeepLink.Error) -> str {
+    match error {
+        .Empty => "deep link is empty"
+        .TooLong => "deep link exceeds maximum length"
+        .UnsafeCharacters => "deep link contains disallowed characters"
+        .InvalidScheme => "deep link must use the spaceman:// scheme"
+        .MissingHost => "deep link is missing a target host"
+        .InvalidHost => "deep link host must use only [a-z0-9-]"
+        .InvalidSegment => "deep link path segment must use only [a-z0-9-]"
+        .TooManySegments => "deep link has too many path segments"
+    }
+}
+
+impl std.Show for DeepLink.Error {
+    fn show(error: DeepLink.Error, mut out: str) {
+        out.push(error.to_str())
+    }
+}
+
+/// Formats the link in canonical lowercase `spaceman://...` form (no query
+/// string or fragment).
+pub fn DeepLink.canonical_url(link: DeepLink) -> str {
+    match link {
+        .Settings { pane, unknown_pane, focus } => match pane {
+            .Some(known) => match focus {
+                .Some(target) => "$DEEP_LINK_SCHEME://settings/${known.to_str()}/$target"
+                .None => "$DEEP_LINK_SCHEME://settings/${known.to_str()}"
+            }
+            .None => match unknown_pane {
+                .Some(unknown) => match focus {
+                    .Some(target) => "$DEEP_LINK_SCHEME://settings/$unknown/$target"
+                    .None => "$DEEP_LINK_SCHEME://settings/$unknown"
+                }
+                .None => "$DEEP_LINK_SCHEME://settings"
+            }
+        }
+        .Labs(slug) => match slug {
+            .Some(name) => "$DEEP_LINK_SCHEME://labs/$name"
+            .None => "$DEEP_LINK_SCHEME://labs"
+        }
+        .Feature(slug) => "$DEEP_LINK_SCHEME://features/$slug"
+        .UnknownHost(host) => "$DEEP_LINK_SCHEME://$host"
+    }
+}
+
+/// Resolves this link into a `DeepLink.Target` for the Settings window.
+pub fn DeepLink.resolve(link: DeepLink) -> DeepLink.Target {
+    match link {
+        .Settings { pane, unknown_pane, focus } => match pane {
+            .Some(known) => if known is .Labs {
+                DeepLink.labs_target(focus)
+            } else {
+                DeepLink.pane_target(known, focus)
+            }
+            .None => match unknown_pane {
+                .Some(name) => DeepLink.Target {
+                    pane: .None
+                    highlight_lab: .None
+                    highlight_feature: focus.clone()
+                    diagnostic: .Some("unknown settings pane '$name'; opening default Settings")
+                }
+                .None => DeepLink.Target {
+                    pane: .None
+                    highlight_lab: .None
+                    highlight_feature: focus.clone()
+                    diagnostic: .None
+                }
+            }
+        }
+        .Labs(slug) => DeepLink.labs_target(slug)
+        .Feature(slug) => DeepLink.resolve_feature(slug)
+        .UnknownHost(host) => DeepLink.Target {
+            pane: .None
+            highlight_lab: .None
+            highlight_feature: .None
+            diagnostic: .Some("unknown deep link host '$host'; opening default Settings")
+        }
+    }
+}
+
+/// Parses a full `spaceman://...` URL from macOS or another external caller.
+///
+/// Query strings and fragments are ignored safely. Percent-encoded bytes,
+/// control characters, path traversal (`..`), userinfo (`@`), ports (`:`),
+/// and non-`[a-z0-9-]` tokens are rejected cleanly.
+pub fn DeepLink.parse_url(raw: str) -> DeepLink fails { DeepLink.Error } {
+    if raw.is_empty() {
+        fail .Empty
+    }
+    if raw.len() > DEEP_LINK_MAX_LEN {
+        fail .TooLong
+    }
+    if DeepLink.has_control_byte(raw) {
+        fail .UnsafeCharacters
+    }
+
+    let scheme_split = try {
+        std.text.split_once(raw, "://")?
+    } catch {
+        std.NotFound { .. } => fail .InvalidScheme
+    }
+    if !std.text.eq_ignore_ascii_case(scheme_split.before, DEEP_LINK_SCHEME) {
+        fail .InvalidScheme
+    }
+
+    // Ignore `#fragment` and `?query` safely; never echo them into logs or UI.
+    let before_fragment = DeepLink.before_delimiter(scheme_split.after, "#")
+    let authority_and_path = DeepLink.before_delimiter(before_fragment, "?")
+
+    let host_and_path: std.text.Pair = try {
+        std.text.split_once(authority_and_path, "/")?
+    } catch {
+        std.NotFound { .. } => std.text.Pair {
+            before: authority_and_path.clone()
+            after: ""
+        }
+    }
+
+    if host_and_path.before.is_empty() {
+        fail .MissingHost
+    }
+    let .Some(host) = DeepLink.normalize_slug(host_and_path.before) else {
+        fail .InvalidHost
+    }
+
+    let path_end: u64 = host_and_path.after.len()
+    while path_end > 0 && host_and_path.after.byte(path_end - 1) == '/' {
+        path_end -= 1
+    }
+    let segments: Vec<str> = []
+    if path_end > 0 {
+        let trimmed_path = host_and_path.after[0..path_end].clone()
+        let parts = trimmed_path.split("/")
+        for segment in parts {
+            let .Some(normalized) = DeepLink.normalize_slug(segment) else {
+                fail .InvalidSegment
+            }
+            segments.push(move normalized)
+        }
+    }
+
+    if host == "settings" {
+        if segments.is_empty() {
+            .Settings { pane: .None, unknown_pane: .None, focus: .None }
+        } else if segments.len() == 1 {
+            DeepLink.settings_link(segments[0], .None)
+        } else if segments.len() == 2 {
+            DeepLink.settings_link(segments[0], .Some(segments[1].clone()))
+        } else {
+            fail .TooManySegments
+        }
+    } else if host == "labs" {
+        if segments.is_empty() {
+            .Labs(.None)
+        } else if segments.len() == 1 {
+            .Labs(.Some(segments[0].clone()))
+        } else {
+            fail .TooManySegments
+        }
+    } else if host == "features" {
+        if segments.is_empty() {
+            .UnknownHost(host)
+        } else if segments.len() == 1 {
+            .Feature(segments[0].clone())
+        } else {
+            fail .TooManySegments
+        }
+    } else {
+        if segments.len() > 2 {
+            fail .TooManySegments
+        }
+        .UnknownHost(host)
+    }
+}
+
+/// Parses either a full `spaceman://...` URL or a CLI shorthand target such as
+/// `settings/workspaces`, `labs/swipe-scrub`, `features/gaps`, `labs`,
+/// `settings`, or a bare pane name (`workspaces`, `rules`, `general`, ...).
+pub fn DeepLink.parse_input(raw: str) -> DeepLink fails { DeepLink.Error } {
+    let trimmed = trimmed_unicode(raw)
+    if trimmed.is_empty() {
+        fail .Empty
+    }
+    if trimmed.contains("://") {
+        return DeepLink.parse_url(trimmed)?
+    }
+    if trimmed.contains(":") || DeepLink.has_control_byte(trimmed) {
+        fail .InvalidScheme
+    }
+    let first_raw = DeepLink.before_delimiter(trimmed, "/")
+    let normalized_first = DeepLink.normalize_slug(first_raw)
+    let url = match normalized_first {
+        .Some(first) => if first == "settings" || first == "labs" || first == "features" {
+            "$DEEP_LINK_SCHEME://$trimmed"
+        } else if DeepLink.Pane.parse(first).is_some() {
+            "$DEEP_LINK_SCHEME://settings/$trimmed"
+        } else {
+            "$DEEP_LINK_SCHEME://$trimmed"
+        }
+        .None => "$DEEP_LINK_SCHEME://$trimmed"
+    }
+    DeepLink.parse_url(url)?
+}
+
+priv fn DeepLink.pane_target(pane: DeepLink.Pane, highlight: Option<str>) -> DeepLink.Target {
+    DeepLink.Target {
+        pane: .Some(pane)
+        highlight_lab: .None
+        highlight_feature: highlight.clone()
+        diagnostic: .None
+    }
+}
+
+priv fn DeepLink.normalize_lab_slug(slug: str) -> str {
+    if slug == "scrolling-strip" {
+        "swipe-scrub"
+    } else {
+        slug.clone()
+    }
+}
+
+priv fn DeepLink.labs_target(slug: Option<str>) -> DeepLink.Target {
+    let resolved: Option<str> = match slug {
+        .Some(name) => .Some(DeepLink.normalize_lab_slug(name))
+        .None => .None
+    }
+    DeepLink.Target {
+        pane: .Some(.Labs)
+        highlight_lab: resolved.clone()
+        highlight_feature: resolved
+        diagnostic: .None
+    }
+}
+
+priv fn DeepLink.resolve_feature(slug: str) -> DeepLink.Target {
+    if slug == "scrolling-strip" || slug == "swipe-scrub" || slug == "playground" {
+        return DeepLink.labs_target(.Some(slug.clone()))
+    }
+    match slug {
+        "workspaces" => DeepLink.pane_target(.Workspaces, .None)
+        "monitors" => DeepLink.pane_target(.Workspaces, .Some("monitors"))
+        "displays" => DeepLink.pane_target(.Workspaces, .Some("displays"))
+        "rules" => DeepLink.pane_target(.Rules, .None)
+        "app-rules" => DeepLink.pane_target(.Rules, .Some("rules"))
+        "shortcuts" => DeepLink.pane_target(.Shortcuts, .None)
+        "hotkeys" => DeepLink.pane_target(.Shortcuts, .Some("hotkeys"))
+        "keybindings" => DeepLink.pane_target(.Shortcuts, .Some("keybindings"))
+        "activity" => DeepLink.pane_target(.Activity, .None)
+        "journal" => DeepLink.pane_target(.Activity, .Some("journal"))
+        "doctor" => DeepLink.pane_target(.Activity, .Some("doctor"))
+        "gaps" => DeepLink.pane_target(.Layout, .Some("gaps"))
+        "max-width" => DeepLink.pane_target(.Layout, .Some("max-width"))
+        "single-window-height" => DeepLink.pane_target(.Layout, .Some("single-window-height"))
+        "layout" => DeepLink.pane_target(.Layout, .Some("layout"))
+        "hud" => DeepLink.pane_target(.General, .Some("hud"))
+        "workspace-hud" => DeepLink.pane_target(.General, .Some("hud"))
+        "menu-bar-icon" => DeepLink.pane_target(.General, .Some("menu-bar-icon"))
+        "mouse-follows-focus" => DeepLink.pane_target(.General, .Some("mouse-follows-focus"))
+        "tiling" => DeepLink.pane_target(.General, .Some("tiling"))
+        "automatic-tiling" => DeepLink.pane_target(.General, .Some("tiling"))
+        "pause-on-builtin-display" => DeepLink.pane_target(.General, .Some("pause-on-builtin-display"))
+        "updates" => DeepLink.pane_target(.General, .Some("updates"))
+        "update-channel" => DeepLink.pane_target(.General, .Some("updates"))
+        "login" => DeepLink.pane_target(.General, .Some("login"))
+        "launch-at-login" => DeepLink.pane_target(.General, .Some("login"))
+        "setup" => DeepLink.pane_target(.General, .Some("setup-tour"))
+        "setup-tour" => DeepLink.pane_target(.General, .Some("setup-tour"))
+        "onboarding" => DeepLink.pane_target(.General, .Some("setup-tour"))
+        "config" => DeepLink.pane_target(.General, .Some("config"))
+        _ => DeepLink.Target {
+            pane: .None
+            highlight_lab: .None
+            highlight_feature: .Some(slug.clone())
+            diagnostic: .Some("unknown feature '$slug'; opening default Settings")
+        }
+    }
+}
+
+priv fn DeepLink.settings_link(pane_slug: str, focus: Option<str>) -> DeepLink {
+    match DeepLink.Pane.parse(pane_slug) {
+        .Some(pane) => .Settings {
+            pane: .Some(pane)
+            unknown_pane: .None
+            focus: focus.clone()
+        }
+        .None => .Settings {
+            pane: .None
+            unknown_pane: .Some(pane_slug.clone())
+            focus: focus.clone()
+        }
+    }
+}
+
+/// Accepts non-empty ASCII `[a-z0-9-]` slugs (case-insensitive) up to
+/// `DEEP_LINK_MAX_SEGMENT_LEN`, rejecting leading/trailing hyphens, percent
+/// escapes, dots, spaces, and punctuation.
+priv fn DeepLink.normalize_slug(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > DEEP_LINK_MAX_SEGMENT_LEN {
+        return .None
+    }
+    if raw.byte(0) == '-' || raw.byte(raw.len() - 1) == '-' {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(raw))
+}
+
+priv fn DeepLink.has_control_byte(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte < 0x20 || byte == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn DeepLink.before_delimiter(text: str, delimiter: str) -> str {
+    try {
+        let pair = std.text.split_once(text, delimiter)?
+        pair.before
+    } catch {
+        std.NotFound { .. } => text.clone()
+    }
+}
+

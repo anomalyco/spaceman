@@ -1,0 +1,374 @@
+/// Unit tests for `spaceman-dev` canon checks, lint JSON filtering, and `exchange` dispatch.
+namespace spaceman_dev
+
+priv layer Stdio.None: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_text: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn write_canon_fixture(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, rel)
+    match try std.path.parent(full) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?
+        .Err(_) => {}
+    }
+    std.sys.write_text(full, content)?
+}
+
+priv fn has_error_containing(items: [str], needle: str) -> bool {
+    for item in items {
+        if item.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_bytes_from_str(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+priv fn test_raw_entry_bytes(dir: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 8)
+    out.push_str(dir)
+    out.push_str("/entry-")
+    out.push_byte(0xffu8)
+    out
+}
+
+test "canon passes on a clean sample tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-clean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        write_canon_fixture(root, "AGENTS.md", "# Guide\nKeep things clean.\n")?
+        write_canon_fixture(root, "workspace.blood", "Workspace {\n    members: [\"pkg/sample\"]\n}\n")?
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package {\n    name: \"sample\"\n}\n")?
+        write_canon_fixture(
+            root,
+            "pkg/sample/sample.blood",
+            "namespace sample\n\n@derive(Copy)\n@tag(k == 1)\n@tag(k != 1)\n@tag(k <= 1)\n@tag(k >= 1)\npub struct Point {\n    pub x: i32\n    priv y: i32\n}\n\npub fn try_push(xs: [u8]) -> u64 {\n    let stat = xs.len()\n    stat\n}\n",
+        )?
+        write_canon_fixture(root, "scripts/check.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n")?
+
+        let report = check_canon(root)?
+        assert report.errors.is_empty()
+    }
+}
+
+test "canon catches line rules, trailing bool, bare struct field, and dashes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let let_mut = std.text.concat("let ", "mut x = 1")
+        let semi = std.text.concat("let y = 2", ";")
+        let attr_eq = std.text.concat(std.text.concat("@", "tag"), std.text.concat("(k ", "= 1)"))
+        let attr_lead_eq = std.text.concat(std.text.concat("@", "tag"), std.text.concat("(", "=1)"))
+        let lookup = std.text.concat("m.", "lookup(k)")
+        let unsafe_ref = std.text.concat("std.", "Unsafe")
+        let short_context = std.text.concat("let c", "tx = 0")
+        let legacy_len = std.text.concat("let n = items.", "len")
+        let em_dash = std.text.from_scalar(0x2014u32)
+        let en_dash = std.text.from_scalar(0x2013u32)
+
+        let body = "namespace sample\n\npub struct Bad {\n    count: u64\n}\n\npub fn toggle(\n    id: u64,\n    enabled: bool,\n) -> u64 {\n    $let_mut\n    $semi\n    $lookup\n    $unsafe_ref\n    $short_context\n    $legacy_len\n    id\n}\n\n$attr_eq\n$attr_lead_eq\npub fn try_parse() -> u64 { 0 }\n// allowed in comment: $let_mut\npub struct Split\n{\n    x: i32\n}\npub fn c_fast() -> u64 { 0 }\npub fn c_exn() -> u64 { 0 }\npub fn c_wrap_fast() -> u64 { 0 }\n"
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/bad.blood", body)?
+        write_canon_fixture(root, "docs/note.md", "one $em_dash two\nthree $en_dash four\n")?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, std.text.concat("let ", "mut:"))
+        assert has_error_containing(errs, "trailing semicolon:")
+        assert has_error_containing(errs, std.text.concat("legacy @", "attr"))
+        assert has_error_containing(errs, "pkg/sample/bad.blood:21:")
+        assert has_error_containing(errs, std.text.concat("Map.", "lookup:"))
+        assert has_error_containing(errs, "unsafe outside macos:")
+        assert has_error_containing(errs, "abbreviated identifier")
+        assert has_error_containing(errs, "legacy .len field")
+        assert has_error_containing(errs, "try_ prefix on fn:")
+        assert has_error_containing(errs, "trailing bool param:")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/bad.blood: Bad.count: u64")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/bad.blood: Split.x: i32")
+        assert has_error_containing(errs, "banned fn suffix: pkg/sample/bad.blood:28:")
+        assert has_error_containing(errs, "banned fn suffix: pkg/sample/bad.blood:29:")
+        assert has_error_containing(errs, "banned fn suffix: pkg/sample/bad.blood:30:")
+        assert has_error_containing(errs, "em/en dash: docs/note.md:1:")
+        assert has_error_containing(errs, "em/en dash: docs/note.md:2:")
+    }
+}
+
+test "canon enforces test hook boundary and zero-Python policy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-boundary")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let hook = std.text.concat("spaceman_mac_", "test_probe")
+        write_canon_fixture(root, "pkg/spaceman/macos/mac/spaceman_mac.h", "void $hook(void);\n")?
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/prod.blood", "namespace sample\npriv const H: str = \"$hook\"\n")?
+        write_canon_fixture(root, "pkg/sample/prod_tests.blood", "namespace sample\npriv const H: str = \"$hook\"\n")?
+        write_canon_fixture(root, "scripts/legacy.py", "print(1)\n")?
+        write_canon_fixture(root, "scripts/run.sh", "#!/usr/bin/env bash\npython3 -V\n")?
+        write_canon_fixture(root, ".github/workflows/ci.yml", "steps:\n  - run: python3 -V\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "scripts/__pycache__"))?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, "outside test boundary: pkg/spaceman/macos/mac/spaceman_mac.h:1:")
+        assert has_error_containing(errs, "outside test boundary: pkg/sample/prod.blood:2:")
+        assert !has_error_containing(errs, "prod_tests.blood")
+        assert has_error_containing(errs, "python file: scripts/legacy.py")
+        assert has_error_containing(errs, "python reference in scripts: scripts/run.sh:2:")
+        assert has_error_containing(errs, "python reference in .github: .github/workflows/ci.yml:2:")
+        assert has_error_containing(errs, "python cache directory: scripts/__pycache__")
+    }
+}
+
+test "canon fails closed on missing root, file root, and empty directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let missing = std.path.join(base, "missing")
+        match try check_canon(missing) {
+            .Err(error) => assert error.kind is .NotFound
+            .Ok(_) => assert false
+        }
+
+        let file_root = std.path.join(base, "not-a-dir")
+        std.sys.write_text(file_root, "plain file\n")?
+        match try check_canon(file_root) {
+            .Err(error) => assert error.kind is .Invalid
+            .Ok(_) => assert false
+        }
+
+        let empty_dir = std.path.join(base, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let report = check_canon(empty_dir)?
+        assert report.errors.len() == 1
+        assert has_error_containing(report.errors.view_of(), "no canon targets found under $empty_dir")
+    }
+}
+
+test "canon does not exempt apps/spaceman-dev/canon.blood" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-self")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let hook = std.text.concat("spaceman_mac_", "test_probe")
+        let session_short = std.text.concat("ses_", "0123abcd")
+        let session_nine = std.text.concat("ses_", "0123abcde")
+        let macos_home = std.text.concat("/Users/", "jdoe/work")
+        let linux_home = std.text.concat("/home/", "jdoe/work")
+        let tailnet = std.text.concat("host.tail0000.", "ts.net")
+        let bare_tailnet = std.text.concat("tail", "0123ab")
+        let vm_host = std.text.concat("vm.", "exe.xyz")
+        let body = "namespace spaceman_dev\npriv const A: str = \"$hook\"\npriv const B: str = \"$session_short\"\npriv const C: str = \"$session_nine\"\npriv const D: str = \"$macos_home\"\npriv const E: str = \"$linux_home\"\npriv const F: str = \"$tailnet\"\npriv const G: str = \"$bare_tailnet\"\npriv const H: str = \"$vm_host\"\n"
+        let placeholders = "/Users/alice/x\n/Users/ALICE/x\n/Users/example/x\n/Users/Shared/x\n/home/tester/x\ntail01\n"
+        write_canon_fixture(root, "apps/spaceman-dev/package.blood", "Package { name: \"spaceman-dev\" }\n")?
+        write_canon_fixture(root, "apps/spaceman-dev/canon.blood", body)?
+        write_canon_fixture(root, "docs/placeholders.md", placeholders)?
+
+        let report = check_canon(root)?
+        let errors = report.errors.view_of()
+        assert has_error_containing(errors, "outside test boundary: apps/spaceman-dev/canon.blood:2:")
+        for line_no in 3u64..10u64 {
+            assert has_error_containing(errors, "private ref: apps/spaceman-dev/canon.blood:$line_no:")
+        }
+        assert !has_error_containing(errors, "docs/placeholders.md")
+
+        // Optional out-of-repo pattern list catches local bare hostnames/repo names and fails closed on bad regex.
+        write_canon_fixture(root, "docs/local.md", "worker-node-7\n")?
+        let extra = ["# comment", "", "\\bworker-node-[0-9]+\\b"]
+        let extra_report = check_canon_with_patterns(root, extra)?
+        assert has_error_containing(extra_report.errors.view_of(), "private ref: docs/local.md:1:")
+        assert (try check_canon_with_patterns(root, ["[unclosed"])).is_err()
+    }
+}
+
+test "canon enforces vendor zero-FFI and zero-unsafe without style rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-vendor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let unsafe_ref = std.text.concat("std.", "Unsafe")
+        let extern_ref = std.text.concat("extern ", "service")
+        let ffi_line = std.text.concat("    ffi", ": []")
+        let hook = std.text.concat("spaceman_mac_", "test_probe")
+        let macos_home = std.text.concat("/Users/", "jdoe/work")
+        let em_dash = "\u{2014}"
+
+        write_canon_fixture(root, "vendor/dep/package.blood", "Package {\n    name: \"dep\"\n$ffi_line\n}\n")?
+        write_canon_fixture(root, "vendor/dep/src/bad.blood", "namespace dep\npriv const A: str = \"$unsafe_ref\"\npriv const B: str = \"$extern_ref\"\npriv const C: str = \"$hook\"\n")?
+        write_canon_fixture(root, "vendor/dep/src/ok.blood", "namespace dep\npub fn toggle(id: u64, enabled: bool) -> u64 { id }\n")?
+        write_canon_fixture(root, "vendor/dep/src/ok_tests.blood", "namespace dep\npriv const H: str = \"$hook\"\n")?
+        write_canon_fixture(root, "vendor/dep/tool.py", "print(1)\n")?
+        write_canon_fixture(root, "vendor/dep/testdata/sample.txt", "one $em_dash two\n$macos_home\n")?
+        write_canon_fixture(root, "vendor/dep/testdata/extra.py", "print(2)\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "vendor/dep/testdata/__pycache__"))?
+
+        let report = check_canon(root)?
+        let errors = report.errors.view_of()
+        assert has_error_containing(errors, "ffi in vendor manifest: vendor/dep/package.blood:3:")
+        assert has_error_containing(errors, "unsafe outside macos: vendor/dep/src/bad.blood:2:")
+        assert has_error_containing(errors, "unsafe outside macos: vendor/dep/src/bad.blood:3:")
+        assert has_error_containing(errors, "outside test boundary: vendor/dep/src/bad.blood:4:")
+        assert has_error_containing(errors, "python file: vendor/dep/tool.py")
+        assert has_error_containing(errors, "python file: vendor/dep/testdata/extra.py")
+        assert has_error_containing(errors, "python cache directory: vendor/dep/testdata/__pycache__")
+        assert !has_error_containing(errors, "vendor/dep/src/ok.blood")
+        assert !has_error_containing(errors, "vendor/dep/src/ok_tests.blood")
+        assert !has_error_containing(errors, "vendor/dep/testdata/sample.txt")
+    }
+}
+
+test "canon allows em dash in config.example.toml while rejecting private refs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let em_dash = "\u{2014}"
+        let macos_home = std.text.concat("/Users/", "jdoe/work")
+        write_canon_fixture(root, "config.example.toml", "title_contains = \"Work $em_dash\"\npath = \"$macos_home\"\n")?
+
+        let report = check_canon(root)?
+        let errors = report.errors.view_of()
+        assert !has_error_containing(errors, "em/en dash: config.example.toml:")
+        assert has_error_containing(errors, "private ref: config.example.toml:2:")
+    }
+}
+
+test "canon checks repeated file prefixes without capping folder breadth" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-shape")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        write_canon_fixture(root, "pkg/wide/package.blood", "Package { name: \"wide\" }\n")?
+        for i in 0u64..42u64 {
+            write_canon_fixture(root, "pkg/wide/item$i.blood", "namespace wide\n")?
+        }
+        write_canon_fixture(root, "pkg/wide/alpha_one.blood", "namespace wide\n")?
+        write_canon_fixture(root, "pkg/wide/alpha_two.blood", "namespace wide\n")?
+        write_canon_fixture(root, "pkg/wide/alpha_three.blood", "namespace wide\n")?
+
+        let report = check_canon(root)?
+        assert report.errors.len() == 1
+        assert has_error_containing(report.errors.view_of(), "3+ alpha_* files in pkg/wide (3)")
+    }
+}
+
+test "lint-filter drops dependency findings, handles null span, and keeps real findings" {
+    let cache_roots = ["/cache/blood/v1/pkgs", "/custom/pkg-cache"]
+    let deps_only = "{\"diagnostics\":[{\"file\":\".blood/pkgs/foo/a.blood\",\"span\":null},{\"path\":\".blood/pkgs/bar/b.blood\"},{\"span\":{\"file\":\".blood/pkgs/baz/c.blood\"}},{\"file\":\"/repo/.blood/pkgs/qux/d.blood\"},{\"file\":\"/cache/blood/v1/pkgs/semver/a.blood\",\"span\":null},{\"file\":\"/custom/pkg-cache/zip/z.blood\"},{\"span\":null,\"def\":\"verify.check\"},{\"span\":null,\"symbol\":\"toml.parse\"},{\"span\":null,\"def\":\"log.info\"},{\"span\":null,\"def_name\":\"regex.Matcher.compile\"},{\"span\":null,\"def\":null,\"def_name\":\"diff.unified\"},{\"span\":null,\"symbol\":\"semver.parse\"},{\"span\":null,\"def_name\":\"zip.extract\"}]}"
+    match filter_lint_json(deps_only, "/repo", cache_roots) {
+        .Ok(.Clean) => {}
+        _ => assert false
+    }
+
+    // First-party paths take precedence over /v1/pkgs/ substrings and dependency symbol prefixes.
+    for kept in [
+        "{\"findings\":[{\"file\":\"pkg/spaceman/v1/pkgs/example.blood\",\"message\":\"oops\"}]}",
+        "{\"findings\":[{\"file\":\"/repo/pkg/spaceman/v1/pkgs/example.blood\",\"message\":\"oops\"}]}",
+        "{\"findings\":[{\"file\":\"pkg/spaceman/version.blood\",\"symbol\":\"semver.parse\"}]}",
+        "{\"findings\":[{\"file\":\"apps/spaceman-cli/main.blood\",\"def_name\":\"zip.extract\"}]}",
+        "{\"findings\":[{\"file\":\"/other/v1/pkgs/semver/a.blood\",\"message\":\"untrusted root\"}]}",
+    ] {
+        assert filter_lint_json(kept, "/repo", cache_roots) is .Ok(.Findings)
+    }
+
+    // Refusal/error objects without diagnostics or findings fail closed.
+    assert filter_lint_json("{\"ok\":false,\"error\":\"workspace_refused\"}", "/repo", cache_roots).is_err()
+
+    let real_null_span = "{\"findings\":[{\"span\":null,\"symbol\":\"spaceman.Bad\",\"code\":\"unmarked_copy\"}]}"
+    match filter_lint_json(real_null_span, "/repo", cache_roots) {
+        .Ok(.Findings { formatted }) => assert formatted.contains("spaceman.Bad")
+        _ => assert false
+    }
+
+    let real_def_name = "{\"findings\":[{\"span\":null,\"def_name\":\"spaceman.AlsoBad\",\"code\":\"unmarked_copy\"}]}"
+    match filter_lint_json(real_def_name, "/repo", cache_roots) {
+        .Ok(.Findings { formatted }) => assert formatted.contains("spaceman.AlsoBad")
+        _ => assert false
+    }
+
+    let root_array = "[{\"file\":\"pkg/spaceman/core.blood\",\"message\":\"oops\"}]"
+    match filter_lint_json(root_array, "/repo", cache_roots) {
+        .Ok(.Findings { formatted }) => assert formatted.contains("pkg/spaceman/core.blood")
+        _ => assert false
+    }
+}
+
+test "dispatch_dev_bytes exchange atomically swaps two directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Stdio.None, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-exchange")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let left = std.path.join(tmp.path(), "left")
+        let right = std.path.join(tmp.path(), "right")
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.Fs.make_dir_all(right)?
+        std.sys.write_text(std.path.join(left, "marker"), "from-left")?
+        std.sys.write_text(std.path.join(right, "marker"), "from-right")?
+
+        let args = Vec.with_capacity<std.bytes.Bytes>(3)
+        args.push(test_bytes_from_str("exchange"))
+        args.push(test_bytes_from_str(left))
+        args.push(test_bytes_from_str(right))
+        assert dispatch_dev_bytes(args.view_of()) == 0
+
+        assert std.sys.Fs.read_text(std.path.join(left, "marker"))? == "from-right"
+        assert std.sys.Fs.read_text(std.path.join(right, "marker"))? == "from-left"
+    }
+}
+
+test "dispatch_dev_bytes exchange rejects non-UTF-8 paths without aliasing U+FFFD" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Stdio.None, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-exchange-utf8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let fffd_path = std.path.join(root, "entry-\u{FFFD}")
+        let target_path = std.path.join(root, "target")
+        std.sys.write_text(fffd_path, "fffd")?
+        std.sys.write_text(target_path, "target")?
+
+        let raw_bytes = test_raw_entry_bytes(root)
+        let raw_path = std.path.OsPath.from_bytes(raw_bytes.view_of())
+        defer remove_os_best_effort(raw_path)
+        if std.os.target() is .Linux {
+            std.sys.Fs.write_os(raw_path, std.bytes.of_str("raw"))?
+        }
+
+        let bad_from = Vec.with_capacity<std.bytes.Bytes>(3)
+        bad_from.push(test_bytes_from_str("exchange"))
+        bad_from.push(test_raw_entry_bytes(root))
+        bad_from.push(test_bytes_from_str(target_path))
+        assert dispatch_dev_bytes(bad_from.view_of()) == 2
+
+        let bad_to = Vec.with_capacity<std.bytes.Bytes>(3)
+        bad_to.push(test_bytes_from_str("exchange"))
+        bad_to.push(test_bytes_from_str(target_path))
+        bad_to.push(test_raw_entry_bytes(root))
+        assert dispatch_dev_bytes(bad_to.view_of()) == 2
+
+        assert std.sys.Fs.read_text(fffd_path)? == "fffd"
+        assert std.sys.Fs.read_text(target_path)? == "target"
+        if std.os.target() is .Linux {
+            assert std.sys.Fs.read_os(raw_path)? == std.bytes.of_str("raw")
+        }
+    }
+}

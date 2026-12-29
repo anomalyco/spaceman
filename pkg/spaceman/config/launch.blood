@@ -1,0 +1,163 @@
+/// Single-string or ordered multi-app `[[workspaces]] launch` configuration.
+namespace spaceman.config
+
+/// One or more macOS bundle identifiers configured to launch when switching to a workspace.
+///
+/// Accepts either `launch = "com.brave.Browser"` or
+/// `launch = ["com.mitchellh.ghostty", "com.apple.Notes"]`, and serializes back as a plain string
+/// whenever a single bundle identifier is present so existing single-app configs and CLI outputs
+/// keep the same shape.
+@derive(Eq, Show)
+pub struct WorkspaceLaunch {
+    priv bundle_ids: Vec<str>
+}
+
+/// Validates and constructs an ordered launch list for `workspace`.
+pub fn WorkspaceLaunch.new(
+    workspace: spaceman.WorkspaceId,
+    move bundles: Vec<str>,
+) -> WorkspaceLaunch fails { Error } {
+    let spec = WorkspaceLaunch { bundle_ids: move bundles }
+    spec.validate(workspace)?
+    spec
+}
+
+/// Decodes a `[[workspaces]] launch` TOML value (a string or array of strings) before validation.
+pub fn WorkspaceLaunch.from_toml(value: toml.Value) -> WorkspaceLaunch fails { Error } {
+    match value {
+        .Str(bundle_id) => WorkspaceLaunch { bundle_ids: [bundle_id.clone()] }
+        .Array(items) => {
+            let bundles = Vec.with_capacity<str>(items.len())
+            for item in items {
+                match item {
+                    .Str(bundle_id) => bundles.push(bundle_id.clone())
+                    _ => {
+                        let kind = config_toml_kind(item)
+                        fail Error {
+                            kind: .Invalid
+                            message: "invalid type for `launch` element: expected a string, got $kind"
+                        }
+                    }
+                }
+            }
+            WorkspaceLaunch { bundle_ids: move bundles }
+        }
+        _ => {
+            let kind = config_toml_kind(value)
+            fail Error {
+                kind: .Invalid
+                message: "invalid type for `launch`: expected a bundle identifier string or array of bundle identifiers, got $kind"
+            }
+        }
+    }
+}
+
+priv fn validate_launch_bundle(workspace: spaceman.WorkspaceId, bundle_id: str) fails { Error } {
+    try {
+        validate_bundle_id(bundle_id)?
+    } catch {
+        Error { message, .. } => fail Error {
+            kind: .Invalid
+            message: "workspace $workspace launch $message"
+        }
+    }
+}
+
+/// Validates that `launch` is non-empty, contains only valid bundle identifiers, and has no
+/// ASCII case-insensitive duplicates.
+pub fn WorkspaceLaunch.validate(
+    launch: WorkspaceLaunch,
+    workspace: spaceman.WorkspaceId,
+) fails { Error } {
+    if launch.bundle_ids.is_empty() {
+        fail Error { kind: .Invalid, message: "workspace $workspace launch cannot be empty" }
+    }
+    for index in 0..launch.bundle_ids.len() {
+        let bundle_id = launch.bundle_ids[index]
+        validate_launch_bundle(workspace, bundle_id)?
+        for earlier_index in 0..index {
+            if spaceman.same_bundle_id(launch.bundle_ids[earlier_index], bundle_id) {
+                let quoted = spaceman.format_debug_str(bundle_id)
+                fail Error {
+                    kind: .Invalid
+                    message: "workspace $workspace launch lists $quoted more than once"
+                }
+            }
+        }
+    }
+}
+
+/// Number of configured bundle identifiers.
+pub fn WorkspaceLaunch.len(launch: WorkspaceLaunch) -> u64 {
+    launch.bundle_ids.len()
+}
+
+/// Whether no bundle identifiers are present.
+pub fn WorkspaceLaunch.is_empty(launch: WorkspaceLaunch) -> bool {
+    launch.bundle_ids.is_empty()
+}
+
+/// The first configured bundle identifier, if any.
+pub fn WorkspaceLaunch.first(launch: WorkspaceLaunch) -> Option<str> {
+    if launch.bundle_ids.is_empty() { .None } else { .Some(launch.bundle_ids[0].clone()) }
+}
+
+/// Clones the configured bundle identifiers into an owned ordered list.
+pub fn WorkspaceLaunch.to_vec(launch: WorkspaceLaunch) -> Vec<str> {
+    launch.bundle_ids.clone()
+}
+
+/// Consumes `launch` into its ordered list of bundle identifiers.
+pub fn WorkspaceLaunch.into_vec(move launch: WorkspaceLaunch) -> Vec<str> {
+    match move launch {
+        WorkspaceLaunch { bundle_ids } => move bundle_ids
+    }
+}
+
+/// Converts `launch` to a `toml.Value`: a plain string when `len() == 1`, else an array.
+pub fn WorkspaceLaunch.to_toml_value(launch: WorkspaceLaunch) -> toml.Value {
+    if launch.bundle_ids.len() == 1 {
+        return .Str(launch.bundle_ids[0].clone())
+    }
+    let items = Vec.with_capacity<toml.Value>(launch.bundle_ids.len())
+    for bundle_id in launch.bundle_ids {
+        items.push(.Str(bundle_id.clone()))
+    }
+    .Array(move items)
+}
+
+/// Formats `launch` as a TOML value expression: a plain string when `len() == 1`, else an array.
+pub fn WorkspaceLaunch.to_toml_str(launch: WorkspaceLaunch) -> str {
+    if launch.bundle_ids.len() == 1 {
+        return toml.format_toml_string(launch.bundle_ids[0])
+    }
+    let out = "["
+    for index in 0..launch.bundle_ids.len() {
+        if index > 0 {
+            out.push(", ")
+        }
+        out.push(toml.format_toml_string(launch.bundle_ids[index]))
+    }
+    out.push("]")
+    out
+}
+
+/// Writes `launch` as JSON: a plain string when `len() == 1`, else an array of strings.
+pub fn WorkspaceLaunch.write_json(launch: WorkspaceLaunch, mut w: std.json.Writer) {
+    if launch.bundle_ids.len() == 1 {
+        w.str(launch.bundle_ids[0])
+        return
+    }
+    w.array { w =>
+        for bundle_id in launch.bundle_ids {
+            w.str(bundle_id)
+        }
+    }
+}
+
+/// Encodes `launch` as a compact JSON string.
+pub fn WorkspaceLaunch.to_json_str(launch: WorkspaceLaunch) -> str {
+    let w = std.json.Writer.new()
+    launch.write_json(mut w)
+    w.finish()
+}

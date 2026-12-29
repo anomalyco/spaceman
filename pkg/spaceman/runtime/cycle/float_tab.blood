@@ -1,0 +1,140 @@
+/// A native-tab switch inside a floated tab group (#747).
+///
+/// Selecting another tab of an AppKit tab group swaps which window the group shows: the outgoing
+/// tab is ordered out and the incoming one appears at the same frame. A tile keeps its slot through
+/// that swap (reconciliation binds the incoming tab to it), but a float is a record keyed by
+/// window, so the outgoing tab's float was forgotten once it left the snapshot and the incoming tab
+/// was tiled as a new window. The incoming tab takes the float instead: its workspace, why it
+/// floats, and its pin. While both tabs are still listed at the same frame, the incoming one is
+/// held for a bounded settle rather than adopted. A Scratchpad window that is shown floats too, and
+/// its tab switch hands over its Scratchpad entry the same way, so Toggle still hides the group
+/// (#754).
+///
+/// Right after a macOS Space slide, though, a float the snapshot omits is on the desktop the slide
+/// left, still listed by the window server at its frame, and a window of its app at that frame is
+/// on the arriving desktop, not a tab that replaced it: neither hands over nor holds (#769).
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum FloatTabHandoff {
+    None
+    HandedOff
+    PendingPersist { incoming: spaceman.PhysicalWindowId }
+}
+
+/// Hands `outgoing`, an owned float its app's Complete snapshot omitted, to the one window of
+/// `windows` that nothing owns yet and that sits where the window server still lists `outgoing`:
+/// the tab that replaced it.
+priv fn hand_float_to_incoming_tab(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    outgoing: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow],
+    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+) -> FloatTabHandoff needs { Backend } {
+    let pending_summon = park_table_summon_destination(runtime.parked, outgoing)
+    let server_frame = server_frames.get_cloned(outgoing.window_id)
+    if (server_frame.is_none() && pending_summon.is_none()) || space_slide_just_settled(mut runtime) {
+        return .None
+    }
+    let matched: Option<spaceman.PhysicalWindowId> = .None
+    for window in windows {
+        let matches_server = match server_frame {
+            .Some(frame) => is_unowned_tab_at(runtime, bundle_id, window, frame)
+            .None => false
+        }
+        let matches_summon = match pending_summon {
+            .Some(frame) => is_unowned_tab_at(runtime, bundle_id, window, frame)
+            .None => false
+        }
+        if matches_server || matches_summon {
+            if matched.is_some() {
+                return .None
+            }
+            matched = .Some(window.id)
+        }
+    }
+    let .Some(incoming) = matched else {
+        return .None
+    }
+    if !has_positive_tab_evidence(mut runtime, incoming, focused)
+        || runtime.workspaces.workspace_of(incoming).is_some()
+        || runtime.workspaces.floating_workspace_of(outgoing).is_none()
+    {
+        return .None
+    }
+    if pending_summon is .Some(destination) {
+        // The summoned group is already on screen showing `incoming`; retire `outgoing`'s pending
+        // summon recovery record before handing off ownership so a failed persist cannot leave an
+        // unowned parked window (#765), keeping `destination` and holding `incoming` for retry.
+        commit_summon_unpark(mut runtime, outgoing, destination)
+        if park_table_contains(runtime.parked, outgoing) {
+            return .PendingPersist { incoming }
+        }
+    }
+    if !runtime.workspaces.hand_float_to(outgoing, incoming) {
+        return .None
+    }
+    Backend.log("native tab $incoming takes the float of $outgoing")
+    let _ = runtime.tab_handoffs.remove(incoming)
+    .HandedOff
+}
+
+/// When `window`, owned by nothing yet, opened at the frame of one of its app's floats that is
+/// still listed: the deadline its hold ends, so the outgoing tab can leave the snapshot and hand
+/// over its float before `window` is adopted as a new window.
+priv fn hold_float_tab_handoff(
+    mut runtime: WorkspaceRuntime,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+    windows: [spaceman.ObservedWindow],
+) -> Option<std.time.Instant> needs { Backend } {
+    if !is_unowned_tab_at(runtime, bundle_id, window, window.frame)
+        || space_slide_just_settled(mut runtime)
+    {
+        return .None
+    }
+    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let window_id = window.id
+    let float_id = for other in windows {
+        if other.id != window_id
+            && runtime.workspaces.floating_workspace_of(other.id).is_some()
+            && (!park_table_contains(runtime.parked, other.id)
+                || park_table_summon_destination(runtime.parked, other.id).is_some())
+            && other.frame.approximately_equals(window.frame, tolerance)
+        {
+            break other.id
+        }
+    } else {
+        return .None
+    }
+    let now = Backend.now()
+    let since = match runtime.tab_handoffs.get_cloned(window_id) {
+        .Some(existing) => existing
+        .None => {
+            Backend.log("hold $window_id: a native tab mid-handoff at the float $float_id")
+            runtime.tab_handoffs.insert(window_id, now)
+            now
+        }
+    }
+    let deadline = spaceman.instant_add(since, spaceman.duration_from_secs(TAB_HANDOFF_SETTLE_SECS))
+    if spaceman.instant_lt(now, deadline) {
+        .Some(deadline)
+    } else {
+        .None
+    }
+}
+
+/// Whether `window` is owned by nothing, not parked, not ignored, and at `frame`.
+priv fn is_unowned_tab_at(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+    frame: spaceman.Rect,
+) -> bool {
+    window.frame.approximately_equals(frame, spaceman.DEFAULT_FRAME_TOLERANCE)
+        && runtime.workspaces.residency(window.id).is_none()
+        && !park_table_contains(runtime.parked, window.id)
+        && !runtime.config.patch(bundle_id, window).is_ignored()
+}

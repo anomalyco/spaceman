@@ -1,0 +1,860 @@
+/// Exact serde-compatible JSON codecs for Spaceman's wire, fixture, and persisted core types.
+///
+/// Privacy invariant: `ObservedWindow` encoding and decoding never emit or read `title` or
+/// `document`. Maps encode as sorted `[key, value]` arrays and reject duplicate keys on decode.
+namespace spaceman
+
+@derive(Eq)
+pub struct JsonError {
+    pub message: str
+}
+
+impl std.Show for JsonError {
+    fn show(error: JsonError, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+priv fn json_bad(bad: std.json.Bad) -> JsonError {
+    JsonError { message: bad.format() }
+}
+
+priv fn json_fail(message: str) -> JsonError {
+    JsonError { message: message.clone() }
+}
+
+/// Formats serde's `unknown variant` message with exact `OneOf` wording.
+priv fn json_unknown_variant(found: str, expected: [str]) -> str {
+    let out: str = "unknown variant `$found`, "
+    if expected.is_empty() {
+        out.push("there are no variants")
+    } else if expected.len() == 1 {
+        out.push("expected `")
+        out.push(expected[0])
+        out.push("`")
+    } else if expected.len() == 2 {
+        out.push("expected `")
+        out.push(expected[0])
+        out.push("` or `")
+        out.push(expected[1])
+        out.push("`")
+    } else {
+        out.push("expected one of ")
+        for i in 0..expected.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push("`")
+            out.push(expected[i])
+            out.push("`")
+        }
+    }
+    out
+}
+
+priv fn read_kind(cursor: std.json.Cursor) -> std.json.Kind fails { JsonError } {
+    try { cursor.kind()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn expect_object(cursor: std.json.Cursor) fails { JsonError } {
+    let kind = read_kind(cursor)?
+    if !(kind is .Object) {
+        fail json_fail("expected JSON object")
+    }
+}
+
+priv fn expect_array(cursor: std.json.Cursor) fails { JsonError } {
+    let kind = read_kind(cursor)?
+    if !(kind is .Array) {
+        fail json_fail("expected JSON array")
+    }
+}
+
+priv fn read_field(cursor: std.json.Cursor, key: str) -> std.json.Cursor fails { JsonError } {
+    try { cursor.field(key)? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn find_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { JsonError } {
+    try { cursor.get_field(key)? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn read_bool(cursor: std.json.Cursor) -> bool fails { JsonError } {
+    try { cursor.as_bool()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn read_u64(cursor: std.json.Cursor) -> u64 fails { JsonError } {
+    try { cursor.as_u64()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn read_i64(cursor: std.json.Cursor) -> i64 fails { JsonError } {
+    try { cursor.as_i64()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn read_i32(cursor: std.json.Cursor) -> i32 fails { JsonError } {
+    let value = read_i64(cursor)?
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        fail json_fail("integer $value out of i32 range")
+    }
+    value.to_i32()
+}
+
+priv fn read_u32(cursor: std.json.Cursor) -> u32 fails { JsonError } {
+    let value = read_u64(cursor)?
+    if value > std.u32.MAX.to_u64() {
+        fail json_fail("integer $value out of u32 range")
+    }
+    value.to_u32()
+}
+
+priv fn read_u16(cursor: std.json.Cursor) -> u16 fails { JsonError } {
+    let value = read_u64(cursor)?
+    if value > std.u16.MAX.to_u64() {
+        fail json_fail("integer $value out of u16 range")
+    }
+    value.to_u16()
+}
+
+priv fn read_u8(cursor: std.json.Cursor) -> u8 fails { JsonError } {
+    let value = read_u64(cursor)?
+    if value > std.u8.MAX.to_u64() {
+        fail json_fail("integer $value out of u8 range")
+    }
+    value.to_u8()
+}
+
+priv fn read_str(cursor: std.json.Cursor) -> str fails { JsonError } {
+    try { cursor.as_str()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn read_optional_str(cursor: std.json.Cursor, key: str) -> Option<str> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null { .None } else { .Some(read_str(field)?) }
+}
+
+priv fn read_optional_u64(cursor: std.json.Cursor, key: str) -> Option<u64> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null { .None } else { .Some(read_u64(field)?) }
+}
+
+priv fn read_optional_bool(cursor: std.json.Cursor, key: str) -> Option<bool> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null { .None } else { .Some(read_bool(field)?) }
+}
+
+pub fn Axis.write_json(axis: Axis, mut w: std.json.Writer) {
+    w.str(axis.to_str())
+}
+
+pub fn Axis.from_json_cursor(cursor: std.json.Cursor) -> Axis fails { JsonError } {
+    let text = read_str(cursor)?
+    let .Some(axis) = Axis.parse(text) else {
+        fail json_fail(json_unknown_variant(text, ["horizontal", "vertical"]))
+    }
+    axis
+}
+
+pub fn Rect.from_json_cursor(cursor: std.json.Cursor) -> Rect fails { JsonError } {
+    decode_rect(cursor)?
+}
+
+pub fn AppInstanceId.from_json_cursor(cursor: std.json.Cursor) -> AppInstanceId fails { JsonError } {
+    decode_app_id(cursor)?
+}
+
+pub fn PhysicalWindowId.from_json_cursor(cursor: std.json.Cursor) -> PhysicalWindowId fails { JsonError } {
+    decode_window_id(cursor)?
+}
+
+pub fn BindingState.from_json_cursor(cursor: std.json.Cursor) -> BindingState fails { JsonError } {
+    decode_binding(cursor)?
+}
+
+pub fn Slot.from_json_cursor(cursor: std.json.Cursor) -> Slot fails { JsonError } {
+    decode_slot(cursor)?
+}
+
+priv fn step_elem(mut cursor: std.json.Cursor) -> Option<std.json.Cursor> fails { JsonError } {
+    try { cursor.next_elem()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn step_field(mut cursor: std.json.Cursor) -> Option<std.json.Field> fails { JsonError } {
+    try { cursor.next_field()? } catch { bad => fail json_bad(bad) }
+}
+
+priv fn parse_root_cursor(bytes: [u8]) -> std.json.Cursor fails { JsonError } {
+    let scan = std.json.Cursor.new(bytes)
+    let has_first = try { scan.next_doc()?.is_some() } catch { bad => fail json_bad(bad) }
+    if !has_first {
+        fail json_fail("EOF while parsing a value")
+    }
+    let has_extra = try { scan.next_doc()?.is_some() } catch { bad => fail json_bad(bad) }
+    if has_extra {
+        fail json_fail("trailing characters after JSON value")
+    }
+    std.json.Cursor.new(bytes)
+}
+
+/// Validates that a JSON object has no duplicate keys.
+priv fn check_no_duplicate_keys(cursor: std.json.Cursor) fails { JsonError } {
+    expect_object(cursor)?
+    let seen = std.BTreeSet.new<str>()
+    let iter = cursor
+    while step_field(mut iter)? is .Some(field) {
+        let name = try { field.key_str()? } catch { bad => fail json_bad(bad) }
+        if !seen.insert(name.clone()) {
+            fail json_fail("duplicate field `$name`")
+        }
+    }
+}
+
+/// Reads the sole key of a serde externally tagged enum object (`{"Variant": payload}`).
+priv fn read_variant_key(cursor: std.json.Cursor, label: str) -> str fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let iter = cursor
+    let key = match step_field(mut iter)? {
+        .Some(field) => try { field.key_str()? } catch { bad => fail json_bad(bad) }
+        .None => fail json_fail("expected $label variant object with 1 key")
+    }
+    if step_field(mut iter)?.is_some() {
+        fail json_fail("expected $label variant object with 1 key")
+    }
+    key
+}
+
+priv fn read_pair(cursor: std.json.Cursor) -> (std.json.Cursor, std.json.Cursor) fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let count: u64 = 0
+    while step_elem(mut iter)?.is_some() {
+        count += 1
+        if count > 2 {
+            fail json_fail("invalid length, expected a tuple of size 2")
+        }
+    }
+    if count != 2 {
+        fail json_fail("invalid length $count, expected a tuple of size 2")
+    }
+    let first = try { cursor.index(0)? } catch { bad => fail json_bad(bad) }
+    let second = try { cursor.index(1)? } catch { bad => fail json_bad(bad) }
+    (first, second)
+}
+
+// --- Writers ---
+
+pub fn Rect.write_json(rect: Rect, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_i64("x", rect.x.to_i64())
+        w.field_i64("y", rect.y.to_i64())
+        w.field_i64("width", rect.width.to_i64())
+        w.field_i64("height", rect.height.to_i64())
+    }
+}
+
+pub fn AppInstanceId.write_json(id: AppInstanceId, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_i64("pid", id.pid.to_i64())
+        w.field_u64("launched_at", id.launched_at)
+    }
+}
+
+pub fn PhysicalWindowId.write_json(id: PhysicalWindowId, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("app")
+        id.app.write_json(mut w)
+        w.field_u64("window_id", id.window_id.to_u64())
+    }
+}
+
+priv fn write_optional_window(mut w: std.json.Writer, name: str, window: Option<PhysicalWindowId>) {
+    w.key(name)
+    match window {
+        .Some(id) => id.write_json(mut w)
+        .None => w.null()
+    }
+}
+
+pub fn WorkspaceId.write_json(id: WorkspaceId, mut w: std.json.Writer) {
+    match id.number() {
+        .Some(number) => w.u64(number.to_u64())
+        .None => w.str(id.to_str())
+    }
+}
+
+pub fn BindingState.write_json(binding: BindingState, mut w: std.json.Writer) {
+    match binding {
+        .Bound(window) => {
+            w.object { w =>
+                w.field_str("state", "bound")
+                w.key("app")
+                window.app.write_json(mut w)
+                w.field_u64("window_id", window.window_id.to_u64())
+            }
+        }
+        .Unresolved { previous, candidates, since } => {
+            w.object { w =>
+                w.field_str("state", "unresolved")
+                w.key("previous")
+                previous.write_json(mut w)
+                w.field_array("candidates") { w =>
+                    for candidate in candidates {
+                        candidate.write_json(mut w)
+                    }
+                }
+                w.field_u64("since", since)
+            }
+        }
+    }
+}
+
+pub fn Slot.write_json(slot: Slot, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("id", slot.id.raw)
+        w.key("binding")
+        slot.binding.write_json(mut w)
+    }
+}
+
+pub fn Model.write_json(model: Model, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_object("workspace") { w =>
+            w.field_array("slots") { w =>
+                for slot in model.workspace.slots {
+                    slot.write_json(mut w)
+                }
+            }
+        }
+        w.field_array("continuity") { w =>
+            model.continuity.for_each { app, entry =>
+                w.array { w =>
+                    app.write_json(mut w)
+                    w.object { w =>
+                        write_optional_window(mut w, "previous_focused", entry.previous_focused)
+                    }
+                }
+            }
+        }
+        w.field_u64("next_slot_id", model.next_slot_id)
+    }
+}
+
+pub fn ObservedWindow.write_json(window: ObservedWindow, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("id")
+        window.id.write_json(mut w)
+        w.key("frame")
+        window.frame.write_json(mut w)
+        w.field_bool("resizable", window.resizable)
+    }
+}
+
+pub fn AppObservation.write_json(observation: AppObservation, mut w: std.json.Writer) {
+    match observation {
+        .Complete { app, focused, windows } => {
+            w.object { w =>
+                w.field_str("status", "complete")
+                w.field_object("app") { w =>
+                    w.key("id")
+                    app.id.write_json(mut w)
+                    w.field_str("bundle_id", app.bundle_id)
+                }
+                write_optional_window(mut w, "focused", focused)
+                w.field_array("windows") { w =>
+                    for window in windows {
+                        window.write_json(mut w)
+                    }
+                }
+            }
+        }
+        .Unavailable { app, error } => {
+            w.object { w =>
+                w.field_str("status", "unavailable")
+                w.key("app")
+                app.write_json(mut w)
+                w.field_str("error", error)
+            }
+        }
+        .Terminated(app) => {
+            w.object { w =>
+                w.field_str("status", "terminated")
+                w.key("app")
+                app.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn NativeObservation.write_json(observation: NativeObservation, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("cycle", observation.cycle)
+        w.field_bool("mouse_down", observation.mouse_down)
+        w.field_array("applications") { w =>
+            for app_obs in observation.applications {
+                app_obs.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn Spacing.write_json(spacing: Spacing, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_i64("inner", spacing.inner.to_i64())
+        w.field_i64("top", spacing.top.to_i64())
+        w.field_i64("bottom", spacing.bottom.to_i64())
+        w.field_i64("left", spacing.left.to_i64())
+        w.field_i64("right", spacing.right.to_i64())
+        w.field_i64("single_window_max_width", spacing.single_window_max_width.to_i64())
+        w.field_i64("single_window_max_height", spacing.single_window_max_height.to_i64())
+    }
+}
+
+pub fn Settings.write_json(settings: Settings, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("output")
+        settings.output.write_json(mut w)
+        w.field_i64("frame_tolerance", settings.frame_tolerance.to_i64())
+        if !settings.spacing.is_none() {
+            w.key("spacing")
+            settings.spacing.write_json(mut w)
+        }
+        if settings.layout != LayoutMode.default() {
+            w.field_str("layout", settings.layout.to_str())
+        }
+    }
+}
+
+priv fn write_slot_rect_map(mut w: std.json.Writer, entries: std.BTreeMap<SlotId, Rect>) {
+    w.array { w =>
+        entries.for_each { slot, rect =>
+            w.array { w =>
+                w.u64(slot.raw)
+                rect.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn Reconciliation.Evidence.write_json(evidence: Reconciliation.Evidence, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("previous_placements")
+        write_slot_rect_map(mut w, evidence.previous_placements)
+        if !evidence.previous_frames.is_empty() {
+            w.key("previous_frames")
+            write_slot_rect_map(mut w, evidence.previous_frames)
+        }
+    }
+}
+
+pub fn Placement.write_json(placement: Placement, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_u64("slot", placement.slot.raw)
+        write_optional_window(mut w, "window", placement.window)
+        w.key("frame")
+        placement.frame.write_json(mut w)
+    }
+}
+
+pub fn Decision.write_json(decision: Decision, mut w: std.json.Writer) {
+    match decision {
+        .WindowInserted { slot, window } => {
+            w.object { w =>
+                w.field_str("type", "window_inserted")
+                w.field_u64("slot", slot.raw)
+                w.key("window")
+                window.write_json(mut w)
+            }
+        }
+        .WindowRemoved { slot, window } => {
+            w.object { w =>
+                w.field_str("type", "window_removed")
+                w.field_u64("slot", slot.raw)
+                w.key("window")
+                window.write_json(mut w)
+            }
+        }
+        .NativeTabReplaced { slot, previous, current } => {
+            w.object { w =>
+                w.field_str("type", "native_tab_replaced")
+                w.field_u64("slot", slot.raw)
+                w.key("previous")
+                previous.write_json(mut w)
+                w.key("current")
+                current.write_json(mut w)
+            }
+        }
+        .NativeTabAmbiguous(app) => {
+            w.object { w =>
+                w.field_str("type", "native_tab_ambiguous")
+                w.key("app")
+                app.write_json(mut w)
+            }
+        }
+        .ObservationUnavailable { app, error } => {
+            w.object { w =>
+                w.field_str("type", "observation_unavailable")
+                w.key("app")
+                app.write_json(mut w)
+                w.field_str("error", error)
+            }
+        }
+        .ApplicationTerminated(app) => {
+            w.object { w =>
+                w.field_str("type", "application_terminated")
+                w.key("app")
+                app.write_json(mut w)
+            }
+        }
+        .MouseDownDeferred => {
+            w.object { w =>
+                w.field_str("type", "mouse_down_deferred")
+            }
+        }
+    }
+}
+
+pub fn Reconciliation.write_json(result: Reconciliation, mut w: std.json.Writer) {
+    w.object { w =>
+        w.key("model")
+        result.model.write_json(mut w)
+        w.field_array("placements") { w =>
+            for placement in result.placements {
+                placement.write_json(mut w)
+            }
+        }
+        w.field_array("decisions") { w =>
+            for decision in result.decisions {
+                decision.write_json(mut w)
+            }
+        }
+    }
+}
+
+pub fn ObservedWindow.to_json_str(window: ObservedWindow) -> str {
+    let w = std.json.Writer.new()
+    window.write_json(mut w)
+    w.finish()
+}
+
+pub fn AppObservation.to_json_str(observation: AppObservation) -> str {
+    let w = std.json.Writer.new()
+    observation.write_json(mut w)
+    w.finish()
+}
+
+pub fn NativeObservation.to_json_str(observation: NativeObservation) -> str {
+    let w = std.json.Writer.new()
+    observation.write_json(mut w)
+    w.finish()
+}
+
+pub fn WorkspaceId.to_json_str(id: WorkspaceId) -> str {
+    let w = std.json.Writer.new()
+    id.write_json(mut w)
+    w.finish()
+}
+
+pub fn format_json_pretty(compact: str) -> str fails { JsonError } {
+    try { std.json.format_pretty(compact)? } catch { bad => fail json_bad(bad) }
+}
+
+// --- Readers ---
+
+priv fn decode_rect(cursor: std.json.Cursor) -> Rect fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    Rect {
+        x: read_i32(read_field(cursor, "x")?)?
+        y: read_i32(read_field(cursor, "y")?)?
+        width: read_i32(read_field(cursor, "width")?)?
+        height: read_i32(read_field(cursor, "height")?)?
+    }
+}
+
+priv fn decode_app_id(cursor: std.json.Cursor) -> AppInstanceId fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    AppInstanceId {
+        pid: read_i32(read_field(cursor, "pid")?)?
+        launched_at: read_u64(read_field(cursor, "launched_at")?)?
+    }
+}
+
+priv fn decode_window_id(cursor: std.json.Cursor) -> PhysicalWindowId fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    PhysicalWindowId {
+        app: decode_app_id(read_field(cursor, "app")?)?
+        window_id: read_u32(read_field(cursor, "window_id")?)?
+    }
+}
+
+priv fn decode_optional_window(cursor: std.json.Cursor, key: str) -> Option<PhysicalWindowId> fails { JsonError } {
+    let .Some(field) = find_field(cursor, key)? else { return .None }
+    if read_kind(field)? is .Null {
+        .None
+    } else {
+        .Some(decode_window_id(field)?)
+    }
+}
+
+pub fn WorkspaceId.from_json_cursor(cursor: std.json.Cursor) -> WorkspaceId fails { JsonError } {
+    match read_kind(cursor)? {
+        .Number => {
+            let value = read_u64(cursor)?
+            if value > std.u8.MAX.to_u64() {
+                fail json_fail("workspace number $value out of range")
+            }
+            try { WorkspaceId.new(value.to_u8())? } catch { e => fail json_fail(e.to_str()) }
+        }
+        .Str => {
+            let text = read_str(cursor)?
+            try { WorkspaceId.parse(text)? } catch { e => fail json_fail(e.to_str()) }
+        }
+        .Null | .Bool | .Array | .Object => {
+            fail json_fail("expected workspace number or name")
+        }
+    }
+}
+
+pub fn WorkspaceId.from_json_str(text: str) -> WorkspaceId fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    WorkspaceId.from_json_cursor(root)?
+}
+
+priv fn decode_binding(cursor: std.json.Cursor) -> BindingState fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let state = read_str(read_field(cursor, "state")?)?
+    if state == "bound" {
+        let window = PhysicalWindowId {
+            app: decode_app_id(read_field(cursor, "app")?)?
+            window_id: read_u32(read_field(cursor, "window_id")?)?
+        }
+        .Bound(window)
+    } else if state == "unresolved" {
+        let previous = decode_window_id(read_field(cursor, "previous")?)?
+        let list = read_field(cursor, "candidates")?
+        expect_array(list)?
+        let iter = list
+        let candidates: Vec<PhysicalWindowId> = []
+        while step_elem(mut iter)? is .Some(item) {
+            candidates.push(decode_window_id(item)?)
+        }
+        let since = read_u64(read_field(cursor, "since")?)?
+        .Unresolved { previous, candidates: move candidates, since }
+    } else {
+        fail json_fail(json_unknown_variant(state, ["bound", "unresolved"]))
+    }
+}
+
+priv fn decode_slot(cursor: std.json.Cursor) -> Slot fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    Slot {
+        id: SlotId.new(read_u64(read_field(cursor, "id")?)?)
+        binding: decode_binding(read_field(cursor, "binding")?)?
+    }
+}
+
+priv fn decode_model(cursor: std.json.Cursor) -> Model fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let ws_cursor = read_field(cursor, "workspace")?
+    check_no_duplicate_keys(ws_cursor)?
+    let slots_cursor = read_field(ws_cursor, "slots")?
+    expect_array(slots_cursor)?
+    let slots_iter = slots_cursor
+    let slots: Vec<Slot> = []
+    while step_elem(mut slots_iter)? is .Some(item) {
+        slots.push(decode_slot(item)?)
+    }
+
+    let cont_cursor = read_field(cursor, "continuity")?
+    expect_array(cont_cursor)?
+    let cont_iter = cont_cursor
+    let continuity = std.BTreeMap.new<AppInstanceId, AppContinuity>()
+    while step_elem(mut cont_iter)? is .Some(item) {
+        let (key_cursor, val_cursor) = read_pair(item)?
+        let app = decode_app_id(key_cursor)?
+        check_no_duplicate_keys(val_cursor)?
+        let previous_focused = decode_optional_window(val_cursor, "previous_focused")?
+        if continuity.replace(app, AppContinuity { previous_focused }) is .Some(_) {
+            fail json_fail("duplicate map key")
+        }
+    }
+
+    let next_slot_id = read_u64(read_field(cursor, "next_slot_id")?)?
+    Model {
+        workspace: Workspace { slots: move slots }
+        continuity: move continuity
+        next_slot_id
+    }
+}
+
+priv fn decode_slot_rect_map(cursor: std.json.Cursor) -> std.BTreeMap<SlotId, Rect> fails { JsonError } {
+    expect_array(cursor)?
+    let iter = cursor
+    let out = std.BTreeMap.new<SlotId, Rect>()
+    while step_elem(mut iter)? is .Some(item) {
+        let (key_cursor, val_cursor) = read_pair(item)?
+        let slot = SlotId.new(read_u64(key_cursor)?)
+        let rect = decode_rect(val_cursor)?
+        if out.replace(slot, rect) is .Some(_) {
+            fail json_fail("duplicate map key")
+        }
+    }
+    out
+}
+
+priv fn decode_evidence(cursor: std.json.Cursor) -> Reconciliation.Evidence fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let previous_placements = decode_slot_rect_map(read_field(cursor, "previous_placements")?)?
+    let previous_frames = match find_field(cursor, "previous_frames")? {
+        .Some(field) => decode_slot_rect_map(field)?
+        .None => std.BTreeMap.new()
+    }
+    Reconciliation.Evidence {
+        previous_placements: move previous_placements
+        previous_frames: move previous_frames
+        non_tab_windows: std.BTreeSet.new()
+    }
+}
+
+priv fn decode_spacing(cursor: std.json.Cursor) -> Spacing fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let spacing = Spacing.none()
+    let iter = cursor
+    while step_field(mut iter)? is .Some(field) {
+        let name = try { field.key_str()? } catch { bad => fail json_bad(bad) }
+        if name == "inner" { spacing.inner = read_i32(field.value)? }
+        else if name == "top" { spacing.top = read_i32(field.value)? }
+        else if name == "bottom" { spacing.bottom = read_i32(field.value)? }
+        else if name == "left" { spacing.left = read_i32(field.value)? }
+        else if name == "right" { spacing.right = read_i32(field.value)? }
+        else if name == "single_window_max_width" { spacing.single_window_max_width = read_i32(field.value)? }
+        else if name == "single_window_max_height" { spacing.single_window_max_height = read_i32(field.value)? }
+        else { fail json_fail("unknown field `$name` in spacing") }
+    }
+    spacing
+}
+
+priv fn decode_settings(cursor: std.json.Cursor) -> Settings fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let output = decode_rect(read_field(cursor, "output")?)?
+    let frame_tolerance = match find_field(cursor, "frame_tolerance")? {
+        .Some(field) => read_i32(field)?
+        .None => DEFAULT_FRAME_TOLERANCE
+    }
+    let spacing = match find_field(cursor, "spacing")? {
+        .Some(field) => decode_spacing(field)?
+        .None => Spacing.none()
+    }
+    let layout = match find_field(cursor, "layout")? {
+        .Some(field) => {
+            let raw = read_str(field)?
+            let .Some(mode) = LayoutMode.parse(raw) else {
+                fail json_fail(json_unknown_variant(raw, ["dwindle", "columns"]))
+            }
+            mode
+        }
+        .None => LayoutMode.default()
+    }
+    Settings { output, frame_tolerance, spacing, layout }
+}
+
+priv fn decode_observed_window(cursor: std.json.Cursor) -> ObservedWindow fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let id = decode_window_id(read_field(cursor, "id")?)?
+    let frame = decode_rect(read_field(cursor, "frame")?)?
+    let resizable = match find_field(cursor, "resizable")? {
+        .Some(field) => read_bool(field)?
+        .None => true
+    }
+    // Intentionally ignore any `title` or `document` keys in JSON (matches `#[serde(skip)]`).
+    ObservedWindow { id, frame, resizable, title: .None, document: .None }
+}
+
+pub fn ObservedWindow.from_json_str(text: str) -> ObservedWindow fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    decode_observed_window(root)?
+}
+
+priv fn decode_app_observation(cursor: std.json.Cursor) -> AppObservation fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let status = read_str(read_field(cursor, "status")?)?
+    if status == "complete" {
+        let app_cursor = read_field(cursor, "app")?
+        check_no_duplicate_keys(app_cursor)?
+        let app = ObservedApplication {
+            id: decode_app_id(read_field(app_cursor, "id")?)?
+            bundle_id: read_str(read_field(app_cursor, "bundle_id")?)?
+        }
+        let focused = decode_optional_window(cursor, "focused")?
+        let wins_cursor = read_field(cursor, "windows")?
+        expect_array(wins_cursor)?
+        let iter = wins_cursor
+        let windows: Vec<ObservedWindow> = []
+        while step_elem(mut iter)? is .Some(item) {
+            windows.push(decode_observed_window(item)?)
+        }
+        .Complete { app, focused, windows: move windows }
+    } else if status == "unavailable" {
+        let app = decode_app_id(read_field(cursor, "app")?)?
+        let error = read_str(read_field(cursor, "error")?)?
+        .Unavailable { app, error }
+    } else if status == "terminated" {
+        let app = decode_app_id(read_field(cursor, "app")?)?
+        .Terminated(app)
+    } else {
+        fail json_fail(json_unknown_variant(status, ["complete", "unavailable", "terminated"]))
+    }
+}
+
+priv fn decode_native_observation(cursor: std.json.Cursor) -> NativeObservation fails { JsonError } {
+    check_no_duplicate_keys(cursor)?
+    let cycle = read_u64(read_field(cursor, "cycle")?)?
+    let mouse_down = read_bool(read_field(cursor, "mouse_down")?)?
+    let apps_cursor = read_field(cursor, "applications")?
+    expect_array(apps_cursor)?
+    let iter = apps_cursor
+    let applications: Vec<AppObservation> = []
+    while step_elem(mut iter)? is .Some(item) {
+        applications.push(decode_app_observation(item)?)
+    }
+    NativeObservation { cycle, mouse_down, applications: move applications }
+}
+
+pub fn Replay.from_json_str(text: str) -> Replay fails { JsonError } {
+    let bytes = std.bytes.of_str(text)
+    let root = parse_root_cursor(bytes)?
+    check_no_duplicate_keys(root)?
+    let model = match find_field(root, "model")? {
+        .Some(field) => decode_model(field)?
+        .None => Model.default()
+    }
+    let evidence = match find_field(root, "evidence")? {
+        .Some(field) => decode_evidence(field)?
+        .None => Reconciliation.Evidence.default()
+    }
+    let settings = decode_settings(read_field(root, "settings")?)?
+    let obs_cursor = read_field(root, "observations")?
+    expect_array(obs_cursor)?
+    let iter = obs_cursor
+    let observations: Vec<NativeObservation> = []
+    while step_elem(mut iter)? is .Some(item) {
+        observations.push(decode_native_observation(item)?)
+    }
+    Replay {
+        model: move model
+        evidence: move evidence
+        settings
+        observations: move observations
+    }
+}
+
+pub fn Replay.Output.to_json_pretty(output: Replay.Output) -> str fails { JsonError } {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("steps") { w =>
+            for step in output.steps {
+                step.write_json(mut w)
+            }
+        }
+    }
+    format_json_pretty(w.finish())?
+}

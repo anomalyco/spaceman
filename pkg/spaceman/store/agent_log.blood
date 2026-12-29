@@ -1,0 +1,158 @@
+/// Owner-only (`0600`), size-capped `agent.log` writer with one `.prev` generation.
+///
+/// Write and rotation errors (such as a full disk) are ignored so logging never traps.
+/// On macOS, `spaceman-agent` routes lines through the persistent native stderr sink; this helper
+/// serves as the fallback and cross-platform writer, serializing appends and rotations with an
+/// exclusive `flock` and `FileId` re-verification.
+namespace spaceman.store
+
+/// Largest `agent.log` kept before rotating it to `agent.log.prev`.
+pub const AGENT_LOG_LIMIT: u64 = 5 * 1024 * 1024
+
+/// Default agent log file name under Application Support.
+pub const AGENT_LOG_FILE: str = "agent.log"
+
+priv fn agent_log_previous_path(path: str) -> str {
+    match try std.path.with_extension(path, "log.prev") {
+        .Ok(previous) => previous
+        .Err(_) => "$path.prev"
+    }
+}
+
+priv fn open_locked_agent_log(
+    path: str,
+) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        open_locked_append(path, .Create)?
+    } catch {
+        error => match move error {
+            .Open(cause) => fail cause
+            .Lock(cause) => fail cause
+            .Inspect(cause) => fail cause
+            .RotatedRepeatedly => fail std.sys.io(.WouldBlock, path)
+        }
+    }
+}
+
+priv fn tighten_agent_log_mode(fd: std.os.Fd, meta: std.sys.Stat) needs { std.sys.Fs } {
+    if (meta.mode & PERMISSION_BITS_MASK) != 0o600u16 {
+        if (try std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)).is_err() {
+            return
+        }
+    }
+}
+
+priv fn truncate_agent_log_if_live(
+    path: str,
+    fd: std.os.Fd,
+    fd_meta: std.sys.Stat,
+) needs { std.sys.Fs } {
+    if !path_matches_stat(path, fd_meta) {
+        return
+    }
+    if (try std.sys.Fs.truncate(fd, 0u64)).is_err() {
+        return
+    }
+}
+
+/// Tightens `fd` to `0600` and moves `path` to `<stem>.log.prev` while `fd` is exclusively locked.
+/// Returns `true` only when `rename` succeeded and `path` no longer resolves to `fd_meta`.
+/// Never truncates `fd` after `rename` succeeds or when `fd` no longer matches `path`.
+priv fn rotate_locked_agent_log(
+    path: str,
+    fd: std.os.Fd,
+    fd_meta: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    tighten_agent_log_mode(fd, fd_meta)
+    if !path_matches_stat(path, fd_meta) {
+        return false
+    }
+    let previous = agent_log_previous_path(path)
+    if path_matches_stat(previous, fd_meta) {
+        // `path` and `previous` alias the same inode; POSIX rename is a no-op, so truncate in
+        // place instead of self-deadlocking when reopening `path`.
+        truncate_agent_log_if_live(path, fd, fd_meta)
+        return false
+    }
+    if (try std.sys.Fs.rename(path, previous)).is_err() {
+        truncate_agent_log_if_live(path, fd, fd_meta)
+        return false
+    }
+    !path_matches_stat(path, fd_meta)
+}
+
+priv fn reopen_fresh_agent_log(path: str) needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let reopened: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(open_append_fd(path, os_path, .Create)?)
+    } catch {
+        error => .Err(error)
+    }
+    match move reopened {
+        .Ok(fresh_fd) => {
+            if (try std.sys.Fs.stat_fd(fresh_fd)) is .Ok(fresh_meta) {
+                tighten_agent_log_mode(fresh_fd, fresh_meta)
+            }
+            std.sys.Fs.close_quiet(move fresh_fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn write_and_rotate_agent_log(
+    path: str,
+    fd: std.os.Fd,
+    line: str,
+    limit: u64,
+) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(line)
+    if bytes.is_empty() {
+        return
+    }
+    if (try std.sys.Fs.write_all(fd, bytes)).is_err() {
+        return
+    }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(after_meta) {
+        if after_meta.len > limit && rotate_locked_agent_log(path, fd, after_meta) {
+            reopen_fresh_agent_log(path)
+        }
+    }
+}
+
+/// Appends `line` to `path` (mode `0600`), rotating to `<stem>.log.prev` once past
+/// [`AGENT_LOG_LIMIT`] and truncating in place if rotation fails. Ignores all I/O errors.
+pub fn append_agent_log(path: str, line: str) needs { std.sys.Fs } {
+    append_agent_log_with_limit(path, line, AGENT_LOG_LIMIT)
+}
+
+priv fn append_agent_log_inner(
+    path: str,
+    line: str,
+    limit: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (fd, meta) = open_locked_agent_log(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    tighten_agent_log_mode(fd, meta)
+    if meta.len > limit {
+        if rotate_locked_agent_log(path, fd, meta) {
+            let (fresh_fd, fresh_meta) = open_locked_agent_log(path)?
+            defer std.sys.Fs.close_quiet(move fresh_fd)
+            tighten_agent_log_mode(fresh_fd, fresh_meta)
+            write_and_rotate_agent_log(path, fresh_fd, line, limit)
+            return
+        }
+        if !path_matches_stat(path, meta) {
+            return
+        }
+    }
+
+    write_and_rotate_agent_log(path, fd, line, limit)
+}
+
+/// Like [`append_agent_log`], with an explicit rotation threshold in bytes.
+pub fn append_agent_log_with_limit(path: str, line: str, limit: u64) needs { std.sys.Fs } {
+    if (try append_agent_log_inner(path, line, limit)).is_err() {
+        return
+    }
+}

@@ -1,0 +1,1706 @@
+/// Ported frozen-oracle parking durability, reappearance, recovery, and rollback tests from
+/// `src/app/tests/parking.rs` (all 26 tests) and `src/app/tests/reported/rollback_stalled_restore.rs`
+/// (1 test).
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ParkingSuite {
+}
+
+priv fn ParkingSuite.cycle(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try cycle_workspace(mut runtime, move outputs)
+}
+
+priv fn ParkingSuite.switch(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)
+}
+
+priv fn ParkingSuite.seed_parked(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) needs { Backend.TestControl } {
+    let _ = park_table_insert(mut runtime.parked, window, rect, .None)
+    Backend.TestControl.seed_parked_entry(window, rect)
+}
+
+priv fn ParkingSuite.require_server_frames() -> std.BTreeMap<u32, spaceman.Rect> needs { Backend } {
+    match Backend.window_server_frames() {
+        .Some(frames) => frames
+        .None => {
+            assert false
+            std.BTreeMap.new()
+        }
+    }
+}
+
+priv fn ParkingSuite.count_logs(needle: str) -> u64 needs { Backend.TestControl } {
+    let logs = fake_inspect_state { s => s.logs.clone() }
+    let count: u64 = 0
+    for line in logs {
+        if line.contains(needle) {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn ParkingSuite.has_any_set_position(calls: [BackendCall]) -> bool {
+    calls.any { call =>
+        match call {
+            .SetPosition => true
+            _ => false
+        }
+    }
+}
+
+priv fn ParkingSuite.has_set_position_for(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .SetPosition { window, .. } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn ParkingSuite.has_set_position_for_id(calls: [BackendCall], window_id: u32) -> bool {
+    calls.any { call =>
+        match call {
+            .SetPosition { window, .. } => window.window_id == window_id
+            _ => false
+        }
+    }
+}
+
+priv fn ParkingSuite.has_apply_for(
+    calls: [BackendCall],
+    expected: spaceman.PhysicalWindowId,
+) -> bool {
+    calls.any { call =>
+        match call {
+            .Apply { window, .. } => window == expected
+            _ => false
+        }
+    }
+}
+
+priv fn ParkingSuite.non_resizable_observed(
+    window: spaceman.PhysicalWindowId,
+    rect: spaceman.Rect,
+) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: window
+        frame: rect
+        resizable: false
+        title: .None
+        document: .None
+    }
+}
+
+test "parking: inactive windows are positioned offscreen without a minimize operation" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, normal)
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(2), win)
+
+        let failed: u64 = 0
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let server_frames = ParkingSuite.require_server_frames()
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        let displays = outputs.frames()
+        let expected = spaceman.Rect.parked_frame(outputs.main().frame, displays.view_of(), normal)
+        assert failed == 0
+        assert Backend.TestControl.frame_of(win) == .Some(expected)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(normal)
+        let calls = Backend.TestControl.recorded_calls()
+        assert calls.len() >= 2
+        assert calls[0] == .Persist
+        let second_matches = match calls[1] {
+            .SetPosition { target, .. } => target == expected
+            _ => false
+        }
+        assert second_matches
+        let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+        assert parked_writes == [win]
+    }
+}
+
+test "parking: parked window observed back on screen re-homes and drops recovery frame" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let overlay = test_window(11)
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: tiled.app
+                        bundle_id: "com.example.Test"
+                    }
+                    focused: .Some(tiled)
+                    windows: [
+                        test_observed(tiled, test_frame(50)),
+                        ParkingSuite.non_resizable_observed(overlay, test_frame(60)),
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frontmost = .Some(overlay.app)
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(overlay, test_frame(60))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        runtime.workspaces.own_floating(overlay, hidden)
+        ParkingSuite.seed_parked(mut runtime, overlay, test_frame(70))
+
+        let cycled = ParkingSuite.cycle(mut runtime, test_outputs())
+        assert cycled is .Ok(_)
+
+        assert !park_table_contains(runtime.parked, overlay)
+        assert !Backend.TestControl.persisted_parked().contains(overlay)
+        assert runtime.workspaces.floating_workspace_of(overlay) == .Some(spaceman.WorkspaceId.one())
+        assert test_outputs().union().contains_center(test_frame_of(overlay))
+    }
+}
+
+test "parking: parked tiled window observed back on screen re-homes to the visible workspace" {
+    provide { Backend.Memory } {
+        let existing = test_window(10)
+        let returned = test_window(11)
+        let obs = test_observation_for_windows(
+            "com.example.Test",
+            existing,
+            [(existing, test_frame(50)), (returned, test_frame(400))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frontmost = .Some(returned.app)
+            s.frames.insert(existing, test_frame(50))
+            s.frames.insert(returned, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), existing)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, returned)
+        ParkingSuite.seed_parked(mut runtime, returned, test_frame(70))
+
+        let cycled = ParkingSuite.cycle(mut runtime, test_outputs())
+        assert cycled is .Ok(_)
+
+        assert !park_table_contains(runtime.parked, returned)
+        assert runtime.workspaces.workspace_of(returned) == .Some(spaceman.WorkspaceId.one())
+        assert test_outputs().union().contains_center(test_frame_of(returned))
+    }
+}
+
+test "parking: stale accessibility observation does not heal a genuinely parked window" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let parked = test_window(11)
+        let offscreen = test_rect(-500, 1400, 471, 1002)
+        let obs = test_observation_for_windows(
+            "com.example.Test",
+            tiled,
+            [(tiled, test_frame(50)), (parked, test_frame(400))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frames.insert(tiled, test_frame(50))
+            // Accessibility still reports the pre-park frame (stale)...
+            s.frames.insert(parked, test_frame(400))
+            // ...but the window server knows it is parked off-screen.
+            s.server_frames.insert(parked, offscreen)
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, parked)
+        ParkingSuite.seed_parked(mut runtime, parked, test_frame(400))
+
+        let cycled = ParkingSuite.cycle(mut runtime, test_outputs())
+        assert cycled is .Ok(_)
+
+        assert park_table_get(runtime.parked, parked) == .Some(test_frame(400))
+        assert runtime.workspaces.workspace_of(parked) == .Some(hidden)
+    }
+}
+
+test "parking: stale accessibility frame does not skip parking an on-screen window" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let stale_offscreen = test_rect(-2559, 1408, 2560, 1409)
+        fake_update_state { mut s =>
+            // Accessibility reports a stale parked position...
+            s.frames.insert(win, stale_offscreen)
+            // ...but the window server says the window is really on-screen.
+            s.server_frames.insert(win, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+
+        assert park_window(mut runtime, win, outputs.main().frame, outputs) == .Applied
+        // The recovery frame is the window server's truth, not the stale read.
+        assert park_table_get(runtime.parked, win) == .Some(test_frame(50))
+        let calls = Backend.TestControl.recorded_calls()
+        assert ParkingSuite.has_any_set_position(calls.view_of())
+    }
+}
+
+test "parking: second confirmed self-un-park keeps tiling but stops parking the window" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let fighter = test_window(11)
+        let obs = test_observation_for_windows(
+            "com.example.Test",
+            tiled,
+            [(tiled, test_frame(50)), (fighter, test_frame(400))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frontmost = .Some(fighter.app)
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(fighter, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, fighter)
+
+        // First confirmed self-un-park: healed and re-homed to workspace 1.
+        ParkingSuite.seed_parked(mut runtime, fighter, test_frame(400))
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.one())
+
+        // The user switches away (window back on a hidden workspace, parked),
+        // and the window un-parks itself again shortly after: parking-exempt.
+        let _ = runtime.workspaces.move_window(fighter, hidden)
+        ParkingSuite.seed_parked(mut runtime, fighter, test_frame(400))
+        fake_update_state { mut s =>
+            s.frames.insert(fighter, test_frame(400))
+            s.server_frames.insert(fighter, test_frame(400))
+            s.calls = []
+        }
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert park_table_is_exempt(runtime.parked, fighter)
+        assert runtime.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.one())
+        assert !park_table_contains(runtime.parked, fighter)
+        let calls = Backend.TestControl.recorded_calls()
+        assert ParkingSuite.has_apply_for(calls.view_of(), fighter)
+
+        // Switching away leaves the exempt window exactly where it is without
+        // releasing its logical workspace ownership.
+        let before = test_frame_of(fighter)
+        assert ParkingSuite.switch(mut runtime, hidden, test_outputs()) is .Ok(_)
+        assert !park_table_contains(runtime.parked, fighter)
+        assert Backend.TestControl.frame_of(fighter) == .Some(before)
+        assert runtime.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "parking: frontmost window relaunched at a spaceman parking edge is recovered" {
+    let outputs = test_outputs()
+    let display = outputs.main().frame
+    let normal = test_frame(50)
+    let displays = outputs.frames()
+    let parked = spaceman.Rect.parked_frame(display, displays.view_of(), normal)
+    // macOS holds a titled window above the requested corner to keep its title bar on screen.
+    let held_up = spaceman.Rect {
+        x: parked.x
+        y: parked.y - 31
+        width: parked.width
+        height: parked.height
+    }
+    for at in [parked, held_up] {
+        provide { Backend.Memory } {
+            let stranded = test_window(10)
+            fake_update_state { mut s =>
+                s.observation = .Some(test_observation(stranded, at))
+                s.focused = .Some(stranded)
+                s.frontmost = .Some(stranded.app)
+                s.frames.insert(stranded, at)
+                s.server_frames.insert(stranded, at)
+            }
+            let runtime = test_runtime()
+
+            assert ParkingSuite.cycle(mut runtime, outputs.clone()) is .Ok(_)
+
+            assert runtime.workspaces.workspace_of(stranded) == .Some(spaceman.WorkspaceId.one())
+            assert outputs.union().contains_center(test_frame_of(stranded))
+            let calls = Backend.TestControl.recorded_calls()
+            let moved_to_origin = calls.any { call =>
+                match call {
+                    .SetPosition { window, target } =>
+                        window == stranded && target.x == display.x && target.y == display.y
+                    _ => false
+                }
+            }
+            assert moved_to_origin
+        }
+    }
+}
+
+test "parking: background reappearance is re-parked instead of re-homed" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let drifter = test_window(11)
+        let obs = test_observation_for_windows(
+            "com.example.Test",
+            tiled,
+            [(tiled, test_frame(50)), (drifter, test_frame(400))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            // A different application is frontmost: the reappearance is a
+            // background bounds re-assertion, not the user summoning it.
+            s.frontmost = .Some(test_app_launch(999, 999))
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(drifter, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, drifter)
+        ParkingSuite.seed_parked(mut runtime, drifter, test_frame(400))
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        // Ownership and recovery metadata are untouched; the window was simply
+        // pushed back off-screen.
+        assert park_table_get(runtime.parked, drifter) == .Some(test_frame(400))
+        assert runtime.workspaces.workspace_of(drifter) == .Some(hidden)
+        assert !test_outputs().union().contains_center(test_frame_of(drifter))
+    }
+}
+
+test "parking: undone re-parks escalate to honoring the reappearance" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let fighter = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(tiled, test_frame(50)))
+            s.frontmost = .Some(test_app_launch(999, 999))
+            // The app undoes every position write.
+            s.frozen_server_frames = true
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(fighter, test_frame(400))
+            s.server_frames.insert(fighter, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, fighter)
+        ParkingSuite.seed_parked(mut runtime, fighter, test_frame(400))
+
+        let outputs = test_outputs()
+        let limit = REPARK_ATTEMPT_LIMIT.to_u64() + 1
+        for _ in 0..limit {
+            let server_frames = ParkingSuite.require_server_frames()
+            let visible = visible_workspaces(runtime, outputs)
+            let failed: u64 = 0
+            let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+            // The settle grace would otherwise defer the next attempt.
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+        }
+
+        // The fight ended by honoring the window: recovery frame dropped and
+        // the window re-homed to the visible workspace it appears on.
+        assert !park_table_contains(runtime.parked, fighter)
+        assert runtime.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.one())
+    }
+}
+
+test "parking: heal waits for a fresh park to settle before trusting reappearance" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let parked = test_window(11)
+        let obs = test_observation_for_windows(
+            "com.example.Test",
+            tiled,
+            [(tiled, test_frame(50)), (parked, test_frame(400))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frames.insert(tiled, test_frame(50))
+            s.frames.insert(parked, test_frame(400))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, parked)
+        // The park write just happened; the app is still applying it, so both
+        // Accessibility and the window server still report the old frame.
+        ParkingSuite.seed_parked(mut runtime, parked, test_frame(400))
+        park_table_park_applied(mut runtime.parked, parked, Backend.now())
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert park_table_get(runtime.parked, parked) == .Some(test_frame(400))
+        assert runtime.workspaces.workspace_of(parked) == .Some(hidden)
+    }
+}
+
+test "parking: restore keeps recovery frame until the window server confirms arrival" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let parked_position = test_rect(-2559, 1408, 2560, 1409)
+        fake_update_state { mut s =>
+            s.frozen_server_frames = true
+            s.frames.insert(win, parked_position)
+            s.server_frames.insert(win, parked_position)
+        }
+        let runtime = test_runtime()
+        ParkingSuite.seed_parked(mut runtime, win, test_frame(50))
+
+        // Accessibility read-back reports success, but the window server still
+        // shows the window parked: the recovery frame must survive.
+        assert restore_window(mut runtime, win) == .Applied
+        assert park_table_get(runtime.parked, win) == .Some(test_frame(50))
+
+        // Once the real move lands, the next restore confirms and commits.
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+        }
+        assert restore_window(mut runtime, win) == .Applied
+        assert !park_table_contains(runtime.parked, win)
+        assert !Backend.TestControl.persisted_parked().contains(win)
+    }
+}
+
+test "parking: non-resizable window parks and restores with its workspace" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        let obs = spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: win.app
+                        bundle_id: "com.example.Test"
+                    }
+                    focused: .Some(win)
+                    windows: [ParkingSuite.non_resizable_observed(win, normal)]
+                },
+            ]
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+        fake_update_state { mut s =>
+            s.frames.insert(win, normal)
+        }
+        let runtime = test_runtime()
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.workspaces.floating_workspace_of(win) == .Some(spaceman.WorkspaceId.one())
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).slots().is_empty()
+
+        let other = test_ws(2)
+        assert ParkingSuite.switch(mut runtime, other, test_outputs()) is .Ok(_)
+        assert park_table_contains(runtime.parked, win)
+        assert !test_outputs().union().contains_center(test_frame_of(win))
+
+        assert ParkingSuite.switch(mut runtime, spaceman.WorkspaceId.one(), test_outputs()) is .Ok(_)
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert !park_table_contains(runtime.parked, win)
+    }
+}
+
+/// A route is applied before reconciliation: a park that fails leaves the window owned by no
+/// workspace (never tiled on the one on screen), and the next cycle routes it again.
+test "parking: failed route parking leaves the window unowned until a later cycle routes it" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(win, normal))
+            s.fail_persist_parked = true
+            s.frames.insert(win, normal)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2",
+        )
+        let runtime = test_runtime_with_config(move config)
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert runtime.workspaces.workspace_of_any(win) == .None
+        assert !park_table_contains(runtime.parked, win)
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+
+        Backend.TestControl.set_persist_parked_fail(.Off)
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+
+        assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.two())
+        assert park_table_contains(runtime.parked, win)
+        assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().is_empty()
+    }
+}
+
+test "parking: restore_all repositions windows at their original frames" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, normal)
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(2), win)
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let server_frames = ParkingSuite.require_server_frames()
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert runtime.restore_all() == 0
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "parking: restore_all restores the size an app changed while parked" {
+    // #554: an app resized its window while parked; Pause must bring back
+    // the recorded size too, not just the position.
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, normal)
+        let runtime = test_runtime()
+        test_bind(mut runtime, test_ws(2), win)
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let server_frames = ParkingSuite.require_server_frames()
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+        assert park_table_get(runtime.parked, win) == .Some(normal)
+
+        let current = test_frame_of(win)
+        Backend.TestControl.set_frame(
+            win,
+            spaceman.Rect { x: current.x, y: current.y, width: 490, height: 380 },
+        )
+
+        assert runtime.restore_all() == 0
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "parking: restore persistence failure keeps retry state" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, test_frame(5000))
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let runtime = test_runtime_with_parked([(win, normal)])
+
+        assert restore_window(mut runtime, win) == .Applied
+
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert park_table_get(runtime.parked, win) == .Some(normal)
+        assert runtime.restore_all() == 1
+    }
+}
+
+test "parking: persistence failure prevents offscreen positioning" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, normal)
+        Backend.TestControl.set_persist_parked_fail(.On)
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+
+        assert park_window(mut runtime, win, outputs.main().frame, outputs) == .Unavailable
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_any_set_position(calls.view_of())
+    }
+}
+
+test "parking: already offscreen window is not recorded as a recovery frame" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let offscreen = test_rect(-500, 100, 400, 300)
+        Backend.TestControl.set_frame(win, offscreen)
+        let runtime = test_runtime()
+        let outputs = test_outputs()
+
+        assert park_window(mut runtime, win, outputs.main().frame, outputs) == .Applied
+        assert !park_table_contains(runtime.parked, win)
+        assert Backend.TestControl.persisted_parked().is_empty()
+        let calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_any_set_position(calls.view_of())
+    }
+}
+
+test "parking: persisted frames recover after a simulated crash" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let normal = test_frame(50)
+        Backend.TestControl.set_frame(win, normal)
+        let first = test_runtime()
+        let outputs = test_outputs()
+        assert park_window(mut first, win, outputs.main().frame, outputs) == .Applied
+        let parked_frame = test_frame_of(win)
+        let persisted = Backend.TestControl.persisted_parked()
+
+        Backend.TestControl.reset_state()
+        Backend.TestControl.set_frame(win, parked_frame)
+        Backend.TestControl.seed_parked(persisted.clone())
+        let second = WorkspaceRuntime.new(
+            .Both,
+            move persisted,
+            spaceman.config.Config.default(),
+            .None,
+        )
+
+        assert second.restore_all() == 0
+        assert Backend.TestControl.frame_of(win) == .Some(normal)
+        assert Backend.TestControl.persisted_parked().is_empty()
+    }
+}
+
+test "parking: hidden window accessibility cannot find keeps its slot while the window server lists it" {
+    // Right after launch, Accessibility may fail to find windows that exist.
+    // That must not silently drop every hidden workspace's windows.
+    provide { Backend.Memory } {
+        let hidden = test_window(10)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(hidden, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.server_frames.insert(hidden, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, hidden)
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.workspaces.workspace_of(hidden) == .Some(workspace)
+
+        // Accessibility recovers: the slot is intact and parking proceeds.
+        fake_update_state { mut s =>
+            s.frame_outcome = .None
+            s.frames.insert(hidden, test_frame(50))
+        }
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.workspaces.workspace_of(hidden) == .Some(workspace)
+        assert park_table_contains(runtime.parked, hidden)
+        assert runtime.inaccessible_since.is_empty()
+    }
+}
+
+test "parking: persistently inaccessible or closed hidden windows are forgotten" {
+    provide { Backend.Memory } {
+        let stuck = test_window(10)
+        let closed = test_window(11)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(stuck, test_frame(50)))
+            s.frame_outcome = .Some(.Gone)
+            s.server_frames.insert(stuck, test_frame(50))
+        }
+        let runtime = test_runtime()
+        let workspace = test_ws(2)
+        test_bind(mut runtime, workspace, stuck)
+        test_bind(mut runtime, workspace, closed)
+
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        // The window server does not list the closed window: forgotten at once.
+        assert runtime.workspaces.workspace_of(closed) == .None
+        assert runtime.workspaces.workspace_of(stuck) == .Some(workspace)
+
+        let .Some(since) = runtime.inaccessible_since.get_cloned(stuck) else {
+            assert false
+            return
+        }
+        runtime.inaccessible_since.insert(
+            stuck,
+            spaceman.instant_sub(since, spaceman.duration_from_secs(INACCESSIBLE_GRACE_SECS)),
+        )
+        assert ParkingSuite.cycle(mut runtime, test_outputs()) is .Ok(_)
+        assert runtime.workspaces.workspace_of(stuck) == .None
+    }
+}
+
+test "parking: mission control thumbnail frames do not trigger repark or escalation" {
+    provide { Backend.Memory } {
+        let tiled = test_window(10)
+        let parked_window = test_window(11)
+        let outputs = test_outputs()
+        let original = outputs.main().frame
+        let parked_frame = test_main_parked_frame(original)
+        let expose_thumbnail = test_rect(200, 200, 300, 200)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(tiled, test_frame(50)))
+            s.frontmost = .Some(tiled.app)
+            s.frames.insert(tiled, test_frame(50))
+            // Accessibility still reports the parked off-screen frame...
+            s.frames.insert(parked_window, parked_frame)
+            // ...while the window server reports a scaled-down Mission Control thumbnail on screen.
+            s.server_frames.insert(parked_window, expose_thumbnail)
+        }
+        let runtime = test_runtime_with_parked([(parked_window, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), tiled)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, parked_window)
+
+        let limit = REPARK_ATTEMPT_LIMIT.to_u64() + 1
+        for _ in 0..limit {
+            let server_frames = ParkingSuite.require_server_frames()
+            let visible = visible_workspaces(runtime, outputs)
+            let failed: u64 = 0
+            let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+        }
+
+        assert park_table_reparks(runtime.parked, parked_window) == 0u8
+        assert park_table_get(runtime.parked, parked_window) == .Some(original)
+        assert runtime.workspaces.workspace_of(parked_window) == .Some(hidden)
+        let calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_set_position_for(calls.view_of(), parked_window)
+    }
+}
+
+/// #553 regression: a transient CGWindowList omission while Accessibility still
+/// reaches a parked window (or while displays are settling) must never drop its
+/// durable recovery frame or workspace slot.
+test "parking: transient cg absence keeps parked recovery and slot while ax still reaches window" {
+    provide { Backend.Memory } {
+        let other = test_window(10)
+        let parked_win = test_window(11)
+        let hidden = test_ws(2)
+        let original = test_frame(50)
+        let parked_pos = test_main_parked_frame(original)
+
+        fake_update_state { mut s =>
+            s.frames.insert(other, test_frame(20))
+            s.frames.insert(parked_win, parked_pos)
+        }
+        let runtime = test_runtime_with_parked([(parked_win, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), other)
+        test_bind(mut runtime, hidden, parked_win)
+
+        // Non-empty server_frames snapshot transiently omits parked_win while AX
+        // still resolves it.
+        let transient_server_frames = std.BTreeMap.new<u32, spaceman.Rect>()
+        transient_server_frames.insert(other.window_id, test_frame(20))
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let _ = park_inactive(
+            mut runtime,
+            outputs,
+            visible.view_of(),
+            transient_server_frames,
+            mut failed,
+        )
+
+        assert park_table_get(runtime.parked, parked_win) == .Some(original)
+        assert Backend.TestControl.persisted_parked().get_cloned(parked_win) == .Some(original)
+        assert runtime.workspaces.workspace_of(parked_win) == .Some(hidden)
+
+        // While awaiting a display re-park, even an AX Gone + CG absence keeps the
+        // recovery entry until displays settle.
+        let _ = park_table_displays_changed(mut runtime.parked)
+        Backend.TestControl.remove_frame(parked_win)
+        let _ = park_inactive(
+            mut runtime,
+            outputs,
+            visible.view_of(),
+            transient_server_frames,
+            mut failed,
+        )
+        assert park_table_get(runtime.parked, parked_win) == .Some(original)
+        assert runtime.workspaces.workspace_of(parked_win) == .Some(hidden)
+    }
+}
+
+/// #582: an edge window the window server leaves unowned (such as a layer-3
+/// overlay filtered out of `window_owners`) is cached in `unmovable_stale`
+/// so subsequent cycles do not scan workspaces and query `window_owners` on
+/// every cycle.
+test "parking: unowned edge window is cached as ignored across cycles" {
+    provide { Backend.Memory } {
+        let active = test_window(10)
+        let overlay = test_window(99)
+        let outputs = test_outputs()
+        let tile = outputs.main().frame
+        let edge = test_main_parked_frame(test_frame(50))
+
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, tile))
+            s.frames.insert(active, tile)
+            // Present in window-server frames at the parking spot, absent from AX
+            // `frames` so `Backend.Memory`'s `window_owners` omits it (like a layer-3 overlay).
+            s.server_frames.insert(overlay, edge)
+        }
+        let runtime = test_runtime()
+
+        assert ParkingSuite.cycle(mut runtime, move outputs) is .Ok(_)
+
+        assert runtime.unmovable_stale.ignored.contains(overlay.window_id)
+    }
+}
+
+test "parking: unavailable window_owners does not ignore stale parked window" {
+    provide { Backend.Memory } {
+        let active = test_window(10)
+        let stale = test_window(99)
+        let outputs = test_outputs()
+        let tile = outputs.main().frame
+        let edge = test_main_parked_frame(test_frame(50))
+
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, tile))
+            s.frames.insert(active, tile)
+            s.frames.insert(stale, edge)
+            s.window_owners_unavailable = true
+        }
+        let runtime = test_runtime()
+
+        assert ParkingSuite.cycle(mut runtime, outputs.clone()) is .Ok(_)
+        assert !runtime.unmovable_stale.ignored.contains(stale.window_id)
+        assert !runtime.unmovable_stale.windows.contains(stale.window_id)
+        let first_calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_set_position_for_id(first_calls.view_of(), stale.window_id)
+
+        fake_update_state { mut s =>
+            s.window_owners_unavailable = false
+        }
+        assert ParkingSuite.cycle(mut runtime, move outputs) is .Ok(_)
+        let second_calls = Backend.TestControl.recorded_calls()
+        assert ParkingSuite.has_set_position_for_id(second_calls.view_of(), stale.window_id)
+    }
+}
+
+test "parking: unresolved window owner backs off while confirmed-unowned overlay is ignored" {
+    provide { Backend.Memory } {
+        let active = test_window(10)
+        let lagging = test_window(98)
+        let overlay = test_window(99)
+        let outputs = test_outputs()
+        let tile = outputs.main().frame
+        let edge = test_main_parked_frame(test_frame(50))
+
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, tile))
+            s.frames.insert(active, tile)
+            s.frames.insert(lagging, edge)
+            let _ = s.unresolved_window_owners.insert(lagging.window_id)
+            s.server_frames.insert(overlay, edge)
+        }
+        let runtime = test_runtime()
+
+        assert ParkingSuite.cycle(mut runtime, outputs.clone()) is .Ok(_)
+        assert !runtime.unmovable_stale.ignored.contains(lagging.window_id)
+        assert runtime.unmovable_stale.windows.contains(lagging.window_id)
+        assert runtime.unmovable_stale.ignored.contains(overlay.window_id)
+        let first_calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_set_position_for_id(first_calls.view_of(), lagging.window_id)
+
+        fake_update_state { mut s =>
+            let _ = s.unresolved_window_owners.remove(lagging.window_id)
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESCUE_RETRY_FIRST_SECS - 1))
+        assert ParkingSuite.cycle(mut runtime, outputs.clone()) is .Ok(_)
+        let early_calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_set_position_for_id(early_calls.view_of(), lagging.window_id)
+
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        assert ParkingSuite.cycle(mut runtime, move outputs) is .Ok(_)
+        let later_calls = Backend.TestControl.recorded_calls()
+        assert ParkingSuite.has_set_position_for_id(later_calls.view_of(), lagging.window_id)
+        assert !runtime.unmovable_stale.windows.contains(lagging.window_id)
+        assert runtime.unmovable_stale.ignored.contains(overlay.window_id)
+    }
+}
+
+test "parking: offscreen surface at parking spot is skipped until it comes onscreen" {
+    // Embedded XPC extension views ride off-screen alongside their parked host window,
+    // and windows on other Spaces are also ordered out. Neither should trigger rescue
+    // writes while off-screen, yet a real window that later comes on-screen at the
+    // parking spot must still be rescued.
+    provide { Backend.Memory } {
+        let active = test_window(10)
+        let surface = test_window(99)
+        let outputs = test_outputs()
+        let tile = outputs.main().frame
+        let edge = test_main_parked_frame(test_frame(50))
+
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, tile))
+            s.frames.insert(active, tile)
+            s.frames.insert(surface, edge)
+            let _ = s.ordered_out.insert(surface.window_id)
+        }
+        let runtime = test_runtime()
+
+        assert ParkingSuite.cycle(mut runtime, outputs.clone()) is .Ok(_)
+
+        let first_calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_set_position_for_id(first_calls.view_of(), surface.window_id)
+        assert !runtime.unmovable_stale.ignored.contains(surface.window_id)
+
+        // Once the window actually comes on-screen (e.g. switching to its Space), it is rescued.
+        fake_update_state { mut s =>
+            let _ = s.ordered_out.remove(surface.window_id)
+        }
+        assert ParkingSuite.cycle(mut runtime, move outputs) is .Ok(_)
+        let second_calls = Backend.TestControl.recorded_calls()
+        assert ParkingSuite.has_set_position_for_id(second_calls.view_of(), surface.window_id)
+    }
+}
+
+test "parking: an on-screen window an ignore rule now matches is released instead of parked" {
+    // Pause restored a hidden workspace's window and an `ignore` rule for it was loaded
+    // before Resume: it stays where it is and leaves its workspace, while its sibling on the
+    // same hidden workspace still parks (#663).
+    provide { Backend.Memory } {
+        let kept = test_window(10)
+        let sibling = test_window(11)
+        let kept_frame = test_frame(50)
+        let sibling_frame = test_frame(400)
+        fake_update_state { mut s =>
+            s.rule_probes.insert(
+                10u32,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .Some("Keep Visible")
+                    resolved: true
+                },
+            )
+            s.rule_probes.insert(
+                11u32,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .Some("Other")
+                    resolved: true
+                },
+            )
+            s.frames.insert(kept, kept_frame)
+            s.frames.insert(sibling, sibling_frame)
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Keep Visible'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let hidden = test_ws(2)
+        test_bind(mut runtime, hidden, kept)
+        test_bind(mut runtime, hidden, sibling)
+
+        let failed: u64 = 0
+        let outputs = test_outputs()
+        let visible = visible_workspaces(runtime, outputs)
+        let server_frames = ParkingSuite.require_server_frames()
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert failed == 0
+        assert Backend.TestControl.frame_of(kept) == .Some(kept_frame)
+        assert !park_table_contains(runtime.parked, kept)
+        assert runtime.workspaces.workspace_of_any(kept) == .None
+        assert park_table_contains(runtime.parked, sibling)
+        let parked_writes = fake_inspect_state { s => s.parked_writes.clone() }
+        assert parked_writes == [sibling]
+    }
+}
+
+/// #722 (reported/rollback_stalled_restore.rs): a switch rolled back because a window's app
+/// stopped answering. Its restore write had already been sent and landed once the app answered
+/// again, so the rollback must re-park it behind the queued restore.
+test "parking: a window whose app stalls mid-switch stays parked when the app answers again" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        // A separate app, so only this window stops answering.
+        let stalled = test_window_for(test_app(2), 20)
+        let outputs = test_outputs()
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        let displays = outputs.frames()
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(50))
+            s.frames.insert(stalled, parked)
+            // Spaceman parked the window earlier, so it holds a handle to it.
+            let _ = s.handles.insert(stalled)
+        }
+        let runtime = test_runtime_with_parked([(stalled, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), outgoing)
+        let target = test_ws(2)
+        test_bind(mut runtime, target, stalled)
+        fake_update_state { mut s =>
+            let _ = s.unanswering.insert(stalled.app)
+        }
+
+        assert ParkingSuite.switch(mut runtime, target, outputs.clone()) is .Err(_)
+        let queued = fake_inspect_state { s => s.queued_writes.clone() }
+        let restore_queued = queued.any { entry =>
+            entry.0 == stalled && spaceman.Rect.shows_on(entry.1, displays.view_of())
+        }
+        assert restore_queued
+
+        Backend.TestControl.answer_again(stalled.app)
+
+        assert runtime.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.one())
+        assert park_table_get(runtime.parked, stalled) == .Some(original)
+        let landed = test_frame_of(stalled)
+        assert !spaceman.Rect.shows_on(landed, displays.view_of())
+        assert Backend.TestControl.frame_of(outgoing) == .Some(test_frame(50))
+    }
+}
+
+test "parking: settle_restore_write preserves inaccessible_since on unavailable and deferred" {
+    provide { Backend.Memory } {
+        let orphan = test_window(30)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, parked)
+            s.server_frames.insert(orphan, parked)
+        }
+        let runtime = test_runtime_with_parked([(orphan, original)])
+        runtime.inaccessible_since.insert(orphan, Backend.now())
+
+        let outcomes: Vec<ApplyOutcome> = [.Unavailable, .Deferred]
+        for outcome in outcomes {
+            let (_settled, _refusal, pending) =
+                settle_restore_write(mut runtime, orphan, original, outcome)
+            commit_unpark(mut runtime, move pending)
+            assert runtime.inaccessible_since.contains(orphan)
+        }
+        assert park_table_last_write(runtime.parked, orphan).is_some()
+
+        let rescued = std.BTreeSet.new<u32>()
+        assert (try recover_unowned_parked(mut runtime, mut rescued)).is_ok()
+
+        let (_settled, _refusal, pending) =
+            settle_restore_write(mut runtime, orphan, original, .Constrained)
+        commit_unpark(mut runtime, move pending)
+        assert !runtime.inaccessible_since.contains(orphan)
+    }
+}
+
+test "parking: restore_visible throttles unavailable tiles and deduplicates pinned windows" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let tile = test_window(40)
+        let pinned_float = test_window(41)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(tile, parked)
+            s.frames.insert(pinned_float, parked)
+            s.position_outcome = .Some(.Unavailable)
+        }
+        let runtime = test_runtime_with_parked([(tile, original), (pinned_float, original)])
+        test_bind(mut runtime, one, tile)
+        runtime.workspaces.own_floating(pinned_float, one)
+        assert runtime.workspaces.pin(pinned_float)
+        let visible = visible_workspaces(runtime, outputs)
+
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert failed == 2
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 2
+
+        // Immediate retry within RESTORE_RETRY_INTERVAL_SECS is throttled for both.
+        Backend.TestControl.advance_ms(200)
+        let failed_again: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed_again)
+        assert failed_again == 0
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 2
+
+        // After the retry interval elapses, restore_visible tries each once more.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS))
+        let failed_later: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed_later)
+        assert failed_later == 2
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 4
+    }
+}
+
+test "parking: confirm_gone_with keeps parked window during sleep lock or unreadable window server" {
+    provide { Backend.Memory } {
+        let win = test_window(50)
+        let original = test_frame(100)
+        let runtime = test_runtime_with_parked([(win, original)])
+
+        fake_update_state { mut s => s.displays_asleep = true }
+        assert !confirm_gone(mut runtime, win)
+        assert !runtime.inaccessible_since.contains(win)
+
+        fake_update_state { mut s =>
+            s.displays_asleep = false
+            s.screen_locked = true
+        }
+        let empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        assert !confirm_gone_with(mut runtime, win, .Some(empty))
+        assert !runtime.inaccessible_since.contains(win)
+
+        fake_update_state { mut s =>
+            s.screen_locked = false
+            s.server_snapshot_unavailable = true
+        }
+        assert !confirm_gone(mut runtime, win)
+        assert !confirm_gone_with(mut runtime, win, .Some(empty))
+        assert !runtime.inaccessible_since.contains(win)
+        assert ParkingSuite.count_logs("another macOS desktop?") == 0
+
+        // Awake, unlocked, and readable WindowServer confirms a genuinely absent window.
+        fake_update_state { mut s => s.server_snapshot_unavailable = false }
+        assert confirm_gone(mut runtime, win)
+        assert !runtime.inaccessible_since.contains(win)
+
+        // An exited process still confirms gone even while displays are asleep.
+        let dead = test_window_for(test_app(9), 51)
+        ParkingSuite.seed_parked(mut runtime, dead, original)
+        fake_update_state { mut s =>
+            s.displays_asleep = true
+            s.running_apps = .Some(std.BTreeSet.new())
+        }
+        assert confirm_gone(mut runtime, dead)
+    }
+}
+
+test "parking: repark_drifted_window escalation matches edge-straddling window and throttles unmatched" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let two = test_ws(2)
+        let win = test_window(60)
+        let original = test_frame(100)
+        // Center is at main.x - 50 (off-screen), but 100px overlaps main.
+        let edge = test_rect(main.x - 200, main.y + 100, 300, 300)
+        assert !main.contains_center(edge)
+        fake_update_state { mut s =>
+            s.frames.insert(win, edge)
+            s.server_frames.insert(win, edge)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        test_bind(mut runtime, two, win)
+        let attempt: u8 = 0u8
+        while attempt < REPARK_ATTEMPT_LIMIT {
+            park_table_repark_applied(mut runtime.parked, win, Backend.now())
+            attempt = attempt + 1u8
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(10))
+
+        let context = ParkContext {
+            displays: outputs.frames()
+            screens: outputs.screens()
+            frontmost: .None
+            focused: .None
+            bulk_reappeared_apps: std.BTreeSet.new()
+        }
+        let server_frames = ParkingSuite.require_server_frames()
+
+        // Unmatched (no visible workspace covers it): throttles so a second call stays quiet.
+        let no_visible: Vec<ResolvedWorkspace> = []
+        assert repark_drifted_window(
+            mut runtime,
+            win,
+            original,
+            main,
+            context,
+            server_frames,
+            no_visible.view_of(),
+        ).is_none()
+        assert park_table_is_settling(runtime.parked, win, Backend.now())
+        assert ParkingSuite.count_logs("re-park escalation") == 1
+        assert repark_drifted_window(
+            mut runtime,
+            win,
+            original,
+            main,
+            context,
+            server_frames,
+            no_visible.view_of(),
+        ).is_none()
+        assert ParkingSuite.count_logs("re-park escalation") == 1
+
+        // Once settled, a visible workspace overlapping the edge honors the reappearance.
+        Backend.TestControl.advance(spaceman.duration_from_secs(10))
+        let visible = visible_workspaces(runtime, outputs)
+        let _ = repark_drifted_window(
+            mut runtime,
+            win,
+            original,
+            main,
+            context,
+            server_frames,
+            visible.view_of(),
+        )
+        assert !park_table_contains(runtime.parked, win)
+    }
+}
+
+test "parking: relocating an already-parked unreachable window updates its recovery frame" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main = outputs.main().frame
+        let .Some(secondary_display) = outputs.secondary() else {
+            assert false
+            return
+        }
+        let secondary = secondary_display.frame
+        let win = test_window(70)
+        let original = test_rect(main.x + 100, main.y + 80, 300, 250)
+        fake_update_state { mut s =>
+            // Absent from AX frames, still listed by WindowServer.
+            s.server_frames.insert(win, test_main_parked_frame(original))
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        runtime.note_outputs(outputs)
+
+        fake_update_state { mut s => s.fail_persist_parked = true }
+        assert park_window_across(mut runtime, win, main, secondary, outputs) == .Unavailable
+        assert park_table_get(runtime.parked, win) == .Some(original)
+
+        fake_update_state { mut s => s.fail_persist_parked = false }
+        assert park_window_across(mut runtime, win, main, secondary, outputs) == .Applied
+        let expected = translate_frame_to_output(original, main, secondary)
+        assert park_table_get(runtime.parked, win) == .Some(expected)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(expected)
+
+        let remembered = test_rect(secondary.x + 40, secondary.y + 40, 260, 220)
+        assert park_window_at(mut runtime, win, secondary, remembered, outputs) == .Applied
+        assert park_table_get(runtime.parked, win) == .Some(remembered)
+    }
+}
+
+test "parking: permit batch rollback runs in reverse and discard reverts overwritten recovery" {
+    provide { Backend.Memory } {
+        let win = test_window(80)
+        let original = test_frame(100)
+        let first = test_frame(200)
+        let second = test_frame(300)
+        let target = test_main_parked_frame(original)
+        let runtime = test_runtime_with_parked([(win, original)])
+
+        fake_update_state { mut s => s.fail_persist_parked = true }
+        let duplicate_plans: Vec<ParkPlan> = [
+            ParkPlan { window: win, frame: original, was_parked: true, original, recovery: first, target },
+            ParkPlan { window: win, frame: original, was_parked: true, original: first, recovery: second, target },
+        ]
+        match acquire_park_permits(mut runtime, move duplicate_plans) {
+            .Ok(permits) => {
+                discard_unmoved_permits(mut runtime, move permits)
+                assert false
+            }
+            .Err(_) => {}
+        }
+        assert park_table_get(runtime.parked, win) == .Some(original)
+
+        fake_update_state { mut s => s.fail_persist_parked = false }
+        let relocate_plans: Vec<ParkPlan> = [
+            ParkPlan { window: win, frame: original, was_parked: true, original, recovery: first, target },
+        ]
+        let .Ok(permits) = acquire_park_permits(mut runtime, move relocate_plans) else {
+            assert false
+            return
+        }
+        assert park_table_get(runtime.parked, win) == .Some(first)
+        discard_unmoved_permits(mut runtime, move permits)
+        assert park_table_get(runtime.parked, win) == .Some(original)
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(original)
+    }
+}
+
+test "parking: stale parked unreadable title logs once and still logs first move after resolving" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let stale = test_window(90)
+        let edge = test_main_parked_frame(test_frame(50))
+        fake_update_state { mut s =>
+            s.frames.insert(stale, edge)
+            s.rule_probes.insert(
+                stale.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .None
+                    resolved: false
+                },
+            )
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Keep'\naction = 'ignore'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let server_frames = ParkingSuite.require_server_frames()
+        let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+        let already_rescued = std.BTreeSet.new<u32>()
+
+        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        Backend.TestControl.advance(spaceman.duration_from_secs(60))
+        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        assert ParkingSuite.count_logs("title unreadable for its rules") == 1
+
+        // Once the title resolves to a non-ignored window, the first move attempt is still logged.
+        fake_update_state { mut s =>
+            s.rule_probes.insert(
+                stale.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .Some("Normal")
+                    resolved: true
+                },
+            )
+        }
+        Backend.TestControl.advance(spaceman.duration_from_secs(60))
+        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        assert ParkingSuite.count_logs("recover stale parked window:") == 1
+    }
+}
+
+test "parking: cycle keeps inactive unparked binding when window server snapshot is unavailable" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let hidden = test_ws(2)
+        let win = test_window(77)
+        let runtime = test_runtime()
+        test_bind(mut runtime, hidden, win)
+        // Live process, AX returns Gone (not in `s.frames`), and WindowServer cannot be read.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+        }
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: []
+        }))
+
+        let _ = try cycle_workspace(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(win) == .Some(hidden)
+        assert runtime.inaccessible_since.contains(win)
+
+        // Repeated checks past INACCESSIBLE_GRACE_SECS still keep the binding while unreadable.
+        for _ in 0u64..(INACCESSIBLE_GRACE_SECS + 2) {
+            Backend.TestControl.advance(spaceman.duration_from_secs(1))
+            let _ = try cycle_workspace(mut runtime, outputs.clone())
+            assert runtime.workspaces.workspace_of(win) == .Some(hidden)
+        }
+
+        // Once WindowServer is readable and genuinely omits `win`, the cycle retires the binding.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = false
+        }
+        let _ = try cycle_workspace(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of(win) == .None
+        assert !runtime.inaccessible_since.contains(win)
+    }
+}
+
+test "parking: restore_visible clears inaccessible_since only on unrefuted unavailable when reachable" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let win = test_window(80)
+        let original = test_frame(100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+            s.restore_outcomes.push(.Gone)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        test_bind(mut runtime, one, win)
+        let stamped = Backend.now()
+        runtime.inaccessible_since.insert(win, stamped)
+        runtime.inaccessible_checked.insert(win, stamped)
+        let visible = visible_workspaces(runtime, outputs)
+
+        // Refuted .Gone preserves inaccessible_since and suppresses modal rescue.
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert failed == 1
+        assert runtime.inaccessible_since.contains(win)
+        assert !runtime.recently_restored_apps.contains(win.app)
+
+        // Unrefuted .Unavailable while Backend.frame succeeds clears the stale marker.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS))
+        fake_update_state { mut s => s.restore_outcomes.push(.Unavailable) }
+        let failed_next: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed_next)
+        assert failed_next == 1
+        assert !runtime.inaccessible_since.contains(win)
+        assert !runtime.inaccessible_checked.contains(win)
+        assert runtime.recently_restored_apps.contains(win.app)
+    }
+}
+
+test "parking: restore_visible returns retry deadline and bypasses throttle on space change or gesture" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let win = test_window(81)
+        let original = test_frame(100)
+        fake_update_state { mut s =>
+            s.frames.insert(win, test_main_parked_frame(original))
+            s.position_outcome = .Some(.Unavailable)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        test_bind(mut runtime, one, win)
+        let visible = visible_workspaces(runtime, outputs)
+        let interval = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+
+        let first_at = Backend.now()
+        assert restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed) == .None
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 1
+
+        Backend.TestControl.advance_ms(200)
+        let deadline = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert deadline == .Some(spaceman.instant_add(first_at, interval))
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 1
+
+        // A newer active Space change bypasses the throttle immediately.
+        let changed_at = Backend.now()
+        fake_update_state { mut s => s.space_changed_at = .Some(changed_at) }
+        assert restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed) == .None
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 2
+
+        // A newer Space gesture also bypasses the throttle immediately.
+        Backend.TestControl.advance_ms(100)
+        let gestured_at = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .None
+            s.space_gesture_at = .Some(gestured_at)
+        }
+        assert restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed) == .None
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 3
+    }
+}
+
+test "parking: plan_park and write_park return unavailable on refuted gone" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let win = test_window(82)
+        let original = test_frame(100)
+        fake_update_state { mut s =>
+            s.frames.insert(win, original)
+            s.server_frames.insert(win, original)
+            s.frame_outcome = .Some(.Gone)
+        }
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        let blocked = plan_park(mut runtime, win, outputs.main().frame, .Keep, outputs, .None)
+        assert blocked is .Err(.Unavailable)
+
+        fake_update_state { mut s =>
+            s.frame_outcome = .None
+            s.park_outcomes.push(.Gone)
+            s.restore_outcomes.push(.Gone)
+        }
+        let .Ok(.Some(plan)) = plan_park(
+            mut runtime,
+            win,
+            outputs.main().frame,
+            .Keep,
+            outputs,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        let .Some(permit) = acquire_park_permit(mut runtime, move plan) else {
+            assert false
+            return
+        }
+        assert write_park(mut runtime, move permit) == .Unavailable
+        assert park_table_contains(runtime.parked, win)
+    }
+}
+
+test "parking: restore_visible does not throttle a freshly parked settling window" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let single = test_single_output()
+        let six = spaceman.WorkspaceId.six()
+        let win = test_window(90)
+        let original = test_frame(1100)
+        let parked = test_main_parked_frame(original)
+        fake_update_state { mut s =>
+            s.frames.insert(win, parked)
+            s.server_frames.insert(win, parked)
+        }
+        let runtime = test_runtime_with_parked([(win, original)])
+        test_bind(mut runtime, six, win)
+        runtime.note_outputs(single)
+        // Simulate a park write that just landed at t = 0 (`.Settling`, not `.Restoring`).
+        park_table_park_applied(mut runtime.parked, win, Backend.now())
+        assert park_table_last_write(runtime.parked, win).is_some()
+        assert park_table_last_restore_write(runtime.parked, win).is_none()
+
+        // Secondary reconnects immediately at t = 0: restore runs without waiting 1 s.
+        runtime.note_outputs(outputs)
+        let visible = visible_workspaces(runtime, outputs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let recheck = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert recheck == .None
+        assert failed == 0
+        assert !park_table_contains(runtime.parked, win)
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 1
+    }
+}
+
+test "parking: cycle retires confirmed-gone parked tile closed while restore retry is throttled" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let anchor = test_window(91)
+        let closed = test_window(92)
+        let anchor_frame = test_frame(50)
+        let closed_original = test_frame(400)
+        fake_update_state { mut s =>
+            s.frames.insert(anchor, anchor_frame)
+            s.server_frames.insert(anchor, anchor_frame)
+            s.observation = .Some(test_observation(anchor, anchor_frame))
+        }
+        let runtime = test_runtime_with_parked([(closed, closed_original)])
+        test_bind(mut runtime, one, anchor)
+        test_bind(mut runtime, one, closed)
+        // Prior restore attempt just ran, so restore_visible throttles `closed` on this cycle;
+        // `closed` is now gone from AX and WindowServer while its app keeps running.
+        park_table_restore_written(mut runtime.parked, closed, Backend.now())
+        Backend.TestControl.advance_ms(100)
+
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of_any(closed) == .None
+        assert (fake_inspect_state { s => s.restore_writes.len() }) == 0
+        assert !park_table_contains(runtime.parked, closed)
+        assert Backend.TestControl.persisted_parked().get_cloned(closed) == .None
+    }
+}
+
+test "parking: unlock-zoom slight WindowServer shrink does not trigger double repark" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: spaceman.Rect.new(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: spaceman.Rect.new(2560, 30, 2560, 1410)
+                is_main: false
+            },
+        ])
+        let main = outputs.main().frame
+        let hidden = test_ws(2)
+        let full_five = test_window_for(test_app(1), 101)
+        let full_one = test_window_for(test_app(2), 102)
+        let small = test_window_for(test_app(3), 103)
+        let small_original = test_rect(200, 200, 461, 203)
+        let full_parked = test_rect(-2559, 1408, 2560, 1410)
+        let small_parked = test_rect(-460, 1408, 461, 203)
+        fake_update_state { mut s =>
+            // Accessibility remains parked off-screen (1 px edge strip).
+            s.frames.insert(full_five, full_parked)
+            s.frames.insert(full_one, full_parked)
+            s.frames.insert(small, small_parked)
+            // WindowServer briefly scales around display center (5x2, 1x0, and 2x1 px shrinks).
+            s.server_frames.insert(full_five, test_rect(-2551, 1406, 2555, 1408))
+            s.server_frames.insert(full_one, test_rect(-2556, 1407, 2559, 1410))
+            s.server_frames.insert(small, test_rect(-449, 1403, 459, 202))
+        }
+        let runtime = test_runtime_with_parked([
+            (full_five, main),
+            (full_one, main),
+            (small, small_original),
+        ])
+        test_bind(mut runtime, hidden, full_five)
+        test_bind(mut runtime, hidden, full_one)
+        test_bind(mut runtime, hidden, small)
+
+        let server_frames = ParkingSuite.require_server_frames()
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert failed == 0
+        assert park_table_reparks(runtime.parked, full_five) == 0u8
+        assert park_table_reparks(runtime.parked, full_one) == 0u8
+        assert park_table_reparks(runtime.parked, small) == 0u8
+        let calls = Backend.TestControl.recorded_calls()
+        assert !ParkingSuite.has_any_set_position(calls.view_of())
+    }
+}
+
+test "parking: genuine drift still reparks and uses unscaled AX size" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: spaceman.Rect.new(0, 30, 2560, 1410)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: spaceman.Rect.new(2560, 30, 2560, 1410)
+                is_main: false
+            },
+        ])
+        let main = outputs.main().frame
+        let hidden = test_ws(2)
+        // 1. AX itself drifted onto screen while WindowServer reports a 5x2 px smaller frame:
+        //    must re-park using the unscaled 2560 width (x = -2559, not -2554).
+        let drifted_scaled = test_window_for(test_app(1), 104)
+        // 2. Stale parked AX, unshrunk WindowServer drift 20 px onto screen: must re-park.
+        let drifted_unshrunk = test_window_for(test_app(2), 105)
+        // 3. Stale parked AX, 1 px narrower WindowServer frame drifted 200 px onto screen:
+        //    outside position tolerance, so must still re-park.
+        let drifted_far = test_window_for(test_app(3), 106)
+        fake_update_state { mut s =>
+            s.frames.insert(drifted_scaled, test_rect(-2500, 1408, 2560, 1410))
+            s.server_frames.insert(drifted_scaled, test_rect(-2492, 1406, 2555, 1408))
+            s.frames.insert(drifted_unshrunk, test_rect(-2559, 1408, 2560, 1410))
+            s.server_frames.insert(drifted_unshrunk, test_rect(-2539, 1408, 2560, 1410))
+            s.frames.insert(drifted_far, test_rect(-2559, 1408, 2560, 1410))
+            s.server_frames.insert(drifted_far, test_rect(-2359, 1408, 2559, 1410))
+        }
+        let runtime = test_runtime_with_parked([
+            (drifted_scaled, main),
+            (drifted_unshrunk, main),
+            (drifted_far, main),
+        ])
+        test_bind(mut runtime, hidden, drifted_scaled)
+        test_bind(mut runtime, hidden, drifted_unshrunk)
+        test_bind(mut runtime, hidden, drifted_far)
+
+        let server_frames = ParkingSuite.require_server_frames()
+        let visible = visible_workspaces(runtime, outputs)
+        let failed: u64 = 0
+        let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+
+        assert failed == 0
+        assert park_table_reparks(runtime.parked, drifted_scaled) == 1u8
+        assert park_table_reparks(runtime.parked, drifted_unshrunk) == 1u8
+        assert park_table_reparks(runtime.parked, drifted_far) == 1u8
+        assert Backend.TestControl.frame_of(drifted_scaled) == .Some(test_rect(-2559, 1439, 2560, 1410))
+        assert Backend.TestControl.frame_of(drifted_far) == .Some(test_rect(-2559, 1439, 2560, 1410))
+    }
+}

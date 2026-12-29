@@ -1,0 +1,122 @@
+/// `focus recent`: switch between the two most recently focused windows on the focused workspace.
+/// The history is the cross-workspace MRU (`WindowMru`), filtered to the workspace so this action
+/// never leaves it.
+namespace spaceman.runtime
+
+/// Focus the most recently focused window on the focused workspace other than the focused one, so
+/// pressing it again comes back. A workspace with no other live window (or no focused window) does
+/// nothing.
+priv fn focus_recent(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let (focused, workspace) = match try focused_cycle_workspace(mut runtime, outputs) {
+        .Ok(pair) => pair
+        .Err(.Cancelled) => fail .Cancelled
+        .Err(.Message(_)) => return runtime_status(runtime, 0, outputs)
+    }
+    let candidates = focus_recent_candidates_on_workspace(mut runtime, focused, workspace, outputs)
+    if candidates.is_empty() {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let mru_before = runtime.focus.mru.clone()
+    let last_error: Option<Error> = .None
+    for target in candidates {
+        // Record the window we are leaving even if the user clicked it right before the next
+        // observation cycle, so a second press bounces back.
+        note_mru_focus(mut runtime, focused)
+        match try focus_tile(mut runtime, .Some(focused), target, outputs, .Explicit) {
+            .Ok(()) => return runtime_status(runtime, 0, outputs)
+            .Err(error) => {
+                // If the focus write itself succeeded and a follow-up step (such as fullscreen
+                // state persistence) failed, do not move focus a second time.
+                let already_in_flight = match focus_tracker_in_flight(runtime.focus, Backend.now()) {
+                    .Some(request) => request.target == target
+                    .None => false
+                }
+                if already_in_flight {
+                    fail error
+                }
+                runtime.focus.mru = mru_before.clone()
+                last_error = .Some(move error)
+            }
+        }
+    }
+    match move last_error {
+        .Some(error) => fail error
+        .None => fail .Message("Target window could not be focused")
+    }
+}
+
+/// Live windows shown on `workspace` other than `focused`, ordered most recently focused first.
+/// Includes pinned windows currently standing on `workspace` (excluding parked, set-aside, or
+/// unreadable-frame pins) and excludes home-owned pins whose live frame moved onto another visible
+/// display or cannot be read.
+priv fn focus_recent_candidates_on_workspace(
+    mut runtime: WorkspaceRuntime,
+    focused: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    let onscreen = Backend.onscreen_window_frames()
+    let home_windows = runtime.workspaces.windows(workspace)
+    let live = Vec.with_capacity<spaceman.PhysicalWindowId>(home_windows.len())
+    for window in home_windows {
+        if park_table_contains(runtime.parked, window) {
+            continue
+        }
+        let listed_onscreen = match onscreen {
+            .Some(frames) => frames.contains(window.window_id)
+            .None => true
+        }
+        if !listed_onscreen && Backend.confirms_set_aside(window) {
+            continue
+        }
+        if runtime.workspaces.is_pinned(window) {
+            let on_workspace = match visible_workspace_under(mut runtime, window, visible.view_of()) {
+                .Some(shown) => shown.workspace == workspace
+                .None => false
+            }
+            if !on_workspace {
+                continue
+            }
+        }
+        live.push(window)
+    }
+
+    // A pin shows on every workspace of its display without changing its home, so add unparked,
+    // non-set-aside pins standing on this workspace using the same window-server snapshot fetched
+    // above.
+    let foreign_pins: Vec<spaceman.PhysicalWindowId> = []
+    for entry in runtime.focus.mru.entries() {
+        if !live.contains(entry.window)
+            && runtime.workspaces.is_pinned(entry.window)
+            && !park_table_contains(runtime.parked, entry.window)
+        {
+            foreign_pins.push(entry.window)
+        }
+    }
+    for window in foreign_pins {
+        let listed_onscreen = match onscreen {
+            .Some(frames) => frames.contains(window.window_id)
+            .None => true
+        }
+        if !listed_onscreen && Backend.confirms_set_aside(window) {
+            continue
+        }
+        if visible_workspace_under(mut runtime, window, visible.view_of()) is .Some(shown)
+            && shown.workspace == workspace
+        {
+            live.push(window)
+        }
+    }
+
+    let ordered: Vec<spaceman.PhysicalWindowId> = []
+    for entry in runtime.focus.mru.entries() {
+        if entry.window != focused && live.contains(entry.window) {
+            ordered.push(entry.window)
+        }
+    }
+    ordered
+}

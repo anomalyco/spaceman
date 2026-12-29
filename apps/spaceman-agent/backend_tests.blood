@@ -1,0 +1,765 @@
+/// Linux-runnable tests for `Backend.Live`, `SpaceTimes` clock-domain parity, journal failure
+/// streak logging, and `LoopHost` title-refresh coalescing.
+namespace spaceman_agent
+
+priv struct PlatformSpyState {
+    priv observed_calls: u64
+    priv managed_calls: u64
+    priv last_placements: Vec<spaceman.Placement>
+    priv last_output: Option<spaceman.Rect>
+    priv last_cancel: Option<spaceman.runtime.CancelPolicy>
+    priv space_times: spaceman.macos.SpaceTimes
+}
+
+priv fn platform_spy_state_new() -> PlatformSpyState {
+    PlatformSpyState {
+        observed_calls: 0u64
+        managed_calls: 0u64
+        last_placements: []
+        last_output: .None
+        last_cancel: .None
+        space_times: spaceman.macos.SpaceTimes {}
+    }
+}
+
+priv fn release_platform_spy_state(move state: std.sync.Shared<std.sync.Mutex<PlatformSpyState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn release_atomic_u64(move cell: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic(move cell)
+}
+
+/// Minimal `Platform` spy recording `apply_observed` vs `apply_managed` routing and returning
+/// configured `SpaceTimes`.
+priv layer Platform.Spy(
+    move state: std.sync.Shared<std.sync.Mutex<PlatformSpyState>>,
+): spaceman.macos.Platform {
+    defer release_platform_spy_state(move state)
+
+    fn wake_main() {}
+    fn cancel_open_menus() {}
+    fn log_write(_formatted: str) -> bool { false }
+    fn now_ns() -> u64 { 0u64 }
+    fn sleep_ms(_ms: u64) {}
+    fn set_cancelled(_state: spaceman.ToggleState) {}
+    fn is_cancelled() -> bool { false }
+    fn accessibility_trusted() -> bool { true }
+    fn permission_list_name() -> str { "Accessibility" }
+    fn permission_drag_support() -> spaceman.macos.PermissionGuide.DragSupport { .Supported }
+    fn displays_asleep() -> bool { false }
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology> { .None }
+    fn screen_locked() -> bool { false }
+    fn space_times() -> spaceman.macos.SpaceTimes {
+        state.with_mutex { s => s.space_times }
+    }
+    fn secure_input_enabled() -> bool { false }
+    fn secure_input() -> spaceman.macos.SecureInputState fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn command_tab_enabled() -> Option<bool> { .None }
+    fn restore_command_tab() -> spaceman.macos.CommandTabRestore fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn process_alive(_pid: u32) -> bool { false }
+    fn launch_application(_bundle_id: str) -> bool { false }
+    fn login_item_status() -> spaceman.runtime.LoginItemStatus fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn login_item_set(
+        _operation: spaceman.macos.LoginItemOperation,
+    ) -> spaceman.runtime.LoginItemStatus fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+
+    fn snapshot(
+        _cycle: u64,
+        _outputs: spaceman.runtime.DisplayOutputs,
+    ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn snapshot_unless_cancelled(
+        _cycle: u64,
+        _outputs: spaceman.runtime.DisplayOutputs,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Option<spaceman.NativeObservation> fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn snapshot_in_output(
+        _cycle: u64,
+        _output: spaceman.Rect,
+    ) -> spaceman.NativeObservation fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+    fn is_process_running(_app: spaceman.AppInstanceId) -> bool { false }
+    fn app_bundle_id(_app: spaceman.AppInstanceId) -> Option<str> { .None }
+    fn confirms_no_windows(_app: spaceman.AppInstanceId) -> bool { false }
+    fn confirms_set_aside(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn confirms_native_fullscreen(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn confirms_app_native_fullscreen(_app: spaceman.AppInstanceId) -> bool { false }
+    fn frame(
+        _window: spaceman.PhysicalWindowId,
+    ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {
+        fail .Gone
+    }
+    fn window_server_frame(_window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> { .None }
+    fn modal_window_frame(
+        _window: spaceman.PhysicalWindowId,
+    ) -> Option<(spaceman.Rect, i64)> {
+        .None
+    }
+    fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
+    fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>> { .None }
+    fn onscreen_window_order() -> Option<Vec<u32>> { .None }
+    fn window_owners(
+        _window_ids: std.BTreeSet<u32>,
+    ) -> Option<spaceman.runtime.WindowOwners> {
+        .None
+    }
+    fn modal_window_candidates() -> Option<Vec<spaceman.runtime.ModalWindowCandidate>> { .None }
+    fn windows_at_point(_point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+        []
+    }
+    fn is_rescuable_offscreen_window(
+        _window: spaceman.PhysicalWindowId,
+    ) -> bool fails { spaceman.runtime.WindowAccessError } {
+        fail .Gone
+    }
+    fn window_rule_probe(
+        _window: spaceman.PhysicalWindowId,
+    ) -> Option<spaceman.runtime.WindowRuleProbe> {
+        .None
+    }
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> { .None }
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> { .None }
+    fn frontmost_focus_is_desktop() -> bool { false }
+    fn mission_control_active(_outputs: spaceman.runtime.DisplayOutputs) -> bool { false }
+    fn pointer_location() -> Option<(i32, i32)> { .None }
+    fn hover_window_at(
+        _point: (i32, i32),
+        _outputs: spaceman.runtime.DisplayOutputs,
+    ) -> Option<u32> {
+        .None
+    }
+    fn mouse_down() -> bool { false }
+    fn any_mouse_button_down() -> bool { false }
+    fn pointer_modifiers() -> spaceman.InputPort.PointerModifiers {
+        spaceman.InputPort.PointerModifiers { modifiers: spaceman.Modifiers {} }
+    }
+    fn recent_input() -> Option<spaceman.runtime.RecentInput> { .None }
+
+    fn set_position(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_restore_frame(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_float_frame(
+        _window: spaceman.PhysicalWindowId,
+        _target: spaceman.Rect,
+    ) -> spaceman.runtime.ApplyOutcome {
+        .Unavailable
+    }
+    fn set_parked_position(
+        move permit: spaceman.runtime.ParkPermit,
+    ) -> spaceman.runtime.ApplyOutcome {
+        let _ = permit.into_write()
+        .Unavailable
+    }
+    fn apply_observed(
+        _placements: [spaceman.Placement],
+        _settings: spaceman.Settings,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        state.with_mutex { mut s =>
+            s.observed_calls += 1u64
+        }
+        []
+    }
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        let copied: Vec<spaceman.Placement> = []
+        let results: Vec<spaceman.runtime.ApplyResult> = []
+        for placement in placements {
+            copied.push(placement)
+            if placement.window is .Some(window) {
+                results.push(spaceman.runtime.ApplyResult {
+                    window
+                    target: placement.frame
+                    actual: .Some(placement.frame)
+                    outcome: .Applied
+                })
+            }
+        }
+        let slot: Option<Vec<spaceman.Placement>> = .Some(move copied)
+        let output = settings.output
+        state.with_mutex { mut s =>
+            s.managed_calls += 1u64
+            if slot.take() is .Some(items) {
+                s.last_placements = move items
+            }
+            s.last_output = .Some(output)
+            s.last_cancel = .Some(cancel)
+        }
+        results
+    }
+    fn apply_managed_during_drag(
+        _placements: [spaceman.Placement],
+        _settings: spaceman.Settings,
+        _dragged: spaceman.PhysicalWindowId,
+        _cancel: spaceman.runtime.CancelPolicy,
+    ) -> Vec<spaceman.runtime.ApplyResult> {
+        []
+    }
+    fn raise_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn focus_window(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn warp_pointer(_point: (i32, i32)) -> bool { false }
+    fn window_has_multiple_tabs(_window: spaceman.PhysicalWindowId) -> bool { false }
+    fn detach_tab(_window: spaceman.PhysicalWindowId) -> spaceman.runtime.TabDetachResult {
+        .SingleTabOrUnsupported
+    }
+}
+
+/// Deterministic monotonic clock that advances by `step_ns` on every `now()` call.
+priv layer Clock.Step(step_ns: u64): std.sys.Clock {
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(1_000_000_000u64)
+    defer release_atomic_u64(move cursor)
+
+    fn now() -> u64 {
+        cursor.with { cell =>
+            let current = cell.load(.Relaxed)
+            cell.store(current + step_ns, .Relaxed)
+            current
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn backend_test_paths(dir: str) -> AgentPaths {
+    AgentPaths {
+        bundle_id: "anomaly.spaceman.blood-dev"
+        support_dir: dir.clone()
+        config: std.path.join(dir, "config.toml")
+        config_overridden: false
+        parked_windows: std.path.join(dir, spaceman.store.PARKED_WINDOWS_FILE)
+        workspace_state: std.path.join(dir, spaceman.store.WORKSPACE_STATE_FILE)
+        window_memory: std.path.join(dir, spaceman.store.WINDOW_MEMORY_FILE)
+        journal: std.path.join(dir, spaceman.JOURNAL_FILE)
+        journal_rotated: std.path.join(dir, spaceman.ROTATED_JOURNAL_FILE)
+        agent_log: std.path.join(dir, spaceman.store.AGENT_LOG_FILE)
+        control_socket: std.path.join(dir, spaceman.control.SOCKET_FILE)
+        updates_dir: std.path.join(dir, "updates")
+        updates_disabled: true
+        managed_display: .None
+    }
+}
+
+priv fn backend_test_journal_line(pid: u32) -> spaceman.JournalLine {
+    spaceman.JournalLine {
+        t: 1_700_000_000_000u64
+        event: .Start {
+            version: VERSION
+            pid
+            restored_state: false
+            slots: 0u64
+            parked: 0u64
+            remembered_apps: 0u64
+        }
+    }
+}
+
+priv fn count_lines_containing(text: str, needle: str) -> u64 {
+    let count = 0u64
+    for line in std.text.lines(text) {
+        if std.text.contains(line, needle) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "backend_live_apply_observed_routes_to_platform_apply_managed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-apply")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let log_path = paths.agent_log.clone()
+        let (writer, runner) = StateWriter.new("")
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(platform_spy_state_new())
+        let spy_for_layer = spy.share()
+
+        let window = spaceman.PhysicalWindowId.new(spaceman.AppInstanceId.new(42, 99u64), 7u32)
+        // Target sits on a secondary display (x = 2560), matching cross-display restart recall.
+        let target = spaceman.Rect { x: 2560, y: 30, width: 2560, height: 1410 }
+        let placement = spaceman.Placement {
+            slot: spaceman.SlotId.new(1u64)
+            window: .Some(window)
+            frame: target
+        }
+        let settings = spaceman.Settings.for_output(target)
+
+        let results = provide {
+            Platform.Spy(move spy_for_layer),
+            Log.AgentFile(move log_path),
+            Backend.Live(move paths, move writer),
+        } {
+            spaceman.runtime.Backend.apply_observed([placement], settings, .Interruptible)
+        }
+        StateWriter.release_runner(move runner)
+
+        let (observed, managed, count, last_output, last_cancel) = spy.with_mutex { s =>
+            (s.observed_calls, s.managed_calls, s.last_placements.len(), s.last_output, s.last_cancel)
+        }
+        std.sync.Shared.release_mutex(move spy)
+
+        assert observed == 0u64
+        assert managed == 1u64
+        assert count == 1u64
+        assert last_output == .Some(target)
+        assert last_cancel == .Some(.Interruptible)
+        assert results.len() == 1u64
+        assert results[0].window == window
+        assert results[0].outcome == .Applied
+    }
+}
+
+test "backend_live_space_times_returns_exact_native_instants" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        Clock.Step(500_000_000u64),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-space")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let log_path = paths.agent_log.clone()
+        let (writer, runner) = StateWriter.new("")
+        let initial = platform_spy_state_new()
+        initial.space_times = spaceman.macos.SpaceTimes {
+            now_ns: 9_000_000_000u64
+            changed_ns: 4_100_000_000u64
+            gesture_ns: 4_200_000_000u64
+            mission_control_ns: 0u64
+            unhidden_ns: 4_300_000_000u64
+        }
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(move initial)
+
+        provide {
+            Platform.Spy(move spy),
+            Log.AgentFile(move log_path),
+            Backend.Live(move paths, move writer),
+        } {
+            assert spaceman.runtime.Backend.active_space_changed_at()
+                == .Some(std.time.Instant { ns: 4_100_000_000u64 })
+            assert spaceman.runtime.Backend.space_gesture_at()
+                == .Some(std.time.Instant { ns: 4_200_000_000u64 })
+            assert spaceman.runtime.Backend.mission_control_at() is .None
+            assert spaceman.runtime.Backend.application_unhidden_at()
+                == .Some(std.time.Instant { ns: 4_300_000_000u64 })
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "backend_live_logs_journal_first_failure_per_streak" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let blocker = std.path.join(tmp.path(), "jdir")
+        assert test_write_text(blocker, "not-a-dir")
+        let paths = backend_test_paths(tmp.path())
+        paths.journal = std.path.join(blocker, "journal.jsonl")
+        paths.journal_rotated = std.path.join(blocker, "journal.jsonl.1")
+        let log_path = paths.agent_log.clone()
+        let log_for_layer = log_path.clone()
+        let (writer, runner) = StateWriter.new("")
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(platform_spy_state_new())
+
+        provide {
+            Platform.Spy(move spy),
+            Log.AgentFile(move log_for_layer),
+            Backend.Live(move paths, move writer),
+        } {
+            // Three consecutive failures log once.
+            spaceman.runtime.Backend.journal(backend_test_journal_line(1u32))
+            spaceman.runtime.Backend.journal(backend_test_journal_line(2u32))
+            spaceman.runtime.Backend.journal(backend_test_journal_line(3u32))
+            let first = test_read_text(log_path) ?? ""
+            assert count_lines_containing(first, "arrangement journal unavailable:") == 1u64
+
+            // Recovery clears the streak.
+            assert test_replace_blocker_with_dir(blocker)
+            spaceman.runtime.Backend.journal(backend_test_journal_line(4u32))
+
+            // A later failure logs once more.
+            let journal_file = std.path.join(blocker, "journal.jsonl")
+            assert test_replace_blocker_with_dir(journal_file)
+            spaceman.runtime.Backend.journal(backend_test_journal_line(5u32))
+            spaceman.runtime.Backend.journal(backend_test_journal_line(6u32))
+            let second = test_read_text(log_path) ?? ""
+            assert count_lines_containing(second, "arrangement journal unavailable:") == 2u64
+        }
+        StateWriter.release_runner(move runner)
+    }
+}
+
+test "backend_live_logs_slow_parked_write_and_flush_timeout" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        Clock.Step(6_000_000_000u64),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-be-slow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let log_path = paths.agent_log.clone()
+        let log_for_layer = log_path.clone()
+        // Leave the runner unstarted so the queued write stays pending and flush_state times out.
+        let (writer, runner) = StateWriter.new("")
+        writer.write(paths.workspace_state, std.bytes.of_str("{}"), "workspace")
+        let spy = std.sync.Shared.new_mutex<PlatformSpyState>(platform_spy_state_new())
+
+        provide {
+            Platform.Spy(move spy),
+            Log.AgentFile(move log_for_layer),
+            Backend.Live(move paths, move writer),
+        } {
+            let empty = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+            assert (try spaceman.runtime.Backend.persist_parked(empty)).is_ok()
+            spaceman.runtime.Backend.flush_state()
+        }
+        StateWriter.release_runner(move runner)
+
+        let logged = test_read_text(log_path) ?? ""
+        assert count_lines_containing(logged, "slow parked-window state write:") == 1u64
+        assert count_lines_containing(logged, "state writes still pending after 5s") == 1u64
+    }
+}
+
+test "loop_host_title_spinners_coalesce_into_one_refresh_per_interval" {
+    let start = std.time.Instant { ns: 10_000_000_000u64 }
+    let state = main_host_state_new(
+        spaceman.macos.StatusItem.Snapshot.default(),
+        spaceman.macos.Hud.Config {},
+        .On,
+        spaceman.Fingers.default(),
+        spaceman.Swipe.Threshold.default(),
+        .None,
+        .Ok(.Disabled),
+        .SourceBuild,
+        VERSION,
+        start,
+    )
+    assert !take_coalesced_dirty(mut state, start)
+
+    state.sticky_dirty = true
+    assert take_coalesced_dirty(mut state, start)
+
+    // Nine spinner frames inside one 500 ms interval refresh nothing yet...
+    for frame in 1u64..10u64 {
+        state.sticky_title_changed = true
+        let at = spaceman.instant_add(
+            start,
+            spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS * frame / 10u64),
+        )
+        assert !take_coalesced_dirty(mut state, at)
+    }
+    // ...then once at 500 ms, consuming the pending title change.
+    let due = spaceman.instant_add(start, spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS))
+    assert take_coalesced_dirty(mut state, due)
+    let later = spaceman.instant_add(due, spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS))
+    assert !take_coalesced_dirty(mut state, later)
+
+    // A full dirty event refreshes at once and covers pending title changes.
+    state.sticky_title_changed = true
+    state.sticky_dirty = true
+    let soon = spaceman.instant_add(due, spaceman.duration_from_ms(1u64))
+    assert take_coalesced_dirty(mut state, soon)
+    let after_soon = spaceman.instant_add(
+        soon,
+        spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS),
+    )
+    assert !take_coalesced_dirty(mut state, after_soon)
+}
+
+priv fn backend_test_host_state(now: std.time.Instant) -> MainHostState {
+    main_host_state_new(
+        spaceman.macos.StatusItem.Snapshot.default(),
+        spaceman.macos.Hud.Config {},
+        .On,
+        spaceman.Fingers.default(),
+        spaceman.Swipe.Threshold.default(),
+        .None,
+        .Ok(.Disabled),
+        .SourceBuild,
+        VERSION,
+        now,
+    )
+}
+
+priv fn backend_test_hud_display(
+    id: str,
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.runtime.UiHudEvent.Display {
+    spaceman.runtime.UiHudEvent.Display {
+        id: id.clone()
+        visible: .Some(workspace)
+        from: .None
+        workspaces: [
+            spaceman.runtime.UiHudEvent.Workspace {
+                workspace
+                fullscreen: false
+                front_tile: .None
+                tiles: []
+                floating: []
+            },
+        ]
+        order: []
+        portrait: false
+    }
+}
+
+priv fn backend_test_hud_event(
+    workspace: spaceman.WorkspaceId,
+    move displays: Vec<spaceman.runtime.UiHudEvent.Display>,
+) -> spaceman.runtime.UiHudEvent {
+    spaceman.runtime.UiHudEvent {
+        workspace
+        kind: .Workspace
+        displays: move displays
+    }
+}
+
+test "loop_host_session_locked_sticky_sets_needs_tick_and_drains_once" {
+    let start = std.time.Instant { ns: 1_000_000_000u64 }
+    let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+    let paths = backend_test_paths("/tmp/blood-spaceman-session-lock-test")
+    let batch = spaceman.macos.EventBatch {
+        sticky: spaceman.macos.StickyFlags { session_locked: true }
+        dropped: 0u32
+        malformed: 0u32
+        events: []
+    }
+    let summary = provide {
+        std.sys.SystemFs,
+        Clock.Step(0u64),
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        ingest_host_events(shared, paths, move batch)
+    }
+    assert summary.needs_tick
+    assert summary.has_events
+    assert !summary.has_fast_action
+    let first = shared.with_mutex { mut s => take_session_locked_flag(mut s) }
+    let second = shared.with_mutex { mut s => take_session_locked_flag(mut s) }
+    assert first
+    assert !second
+    std.sync.Shared.release_mutex(move shared)
+}
+
+test "loop_host_hud_disable_animates_out_then_hides_after_leave_ms" {
+    let start = std.time.Instant { ns: 1_000_000_000u64 }
+    let state = backend_test_host_state(start)
+    let ws1 = spaceman.WorkspaceId.one()
+    let shown = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, [backend_test_hud_display("d1", ws1)]),
+        100u64,
+        .Full,
+    )
+    assert shown is .Some(.SyncDisplays)
+
+    let disabled = set_hud_flows_enabled_in_state(mut state, .Off, 200u64, .Full)
+    let .Some(.SyncDisplays { panels: leave_panels, .. }) = disabled else {
+        assert false
+        return
+    }
+    assert leave_panels.len() == 1u64
+    assert leave_panels[0].slot == 0u8
+    assert leave_panels[0].action == .Update
+    assert !leave_panels[0].shown
+
+    let before_gone = 200u64 + spaceman.macos.HUD_LEAVE_MS - 1u64
+    let (early_cmd, _, _) = tick_hud_flows_in_state(mut state, before_gone, .Full)
+    assert early_cmd is .None
+
+    let at_gone = 200u64 + spaceman.macos.HUD_LEAVE_MS
+    let (gone_cmd, _, _) = tick_hud_flows_in_state(mut state, at_gone, .Full)
+    let .Some(.SyncDisplays { panels: gone_panels, .. }) = gone_cmd else {
+        assert false
+        return
+    }
+    assert gone_panels.len() == 1u64
+    assert gone_panels[0].slot == 0u8
+    assert gone_panels[0].action == .HideInstant
+
+    // Disabling the Workspace HUD leaves an active status toast up.
+    let _ = set_hud_flows_enabled_in_state(mut state, .On, 500u64, .Full)
+    let _ = state.hud_toast_flow.trigger_toast(
+        spaceman.runtime.UiHudEvent.Toast.paused("Paused"),
+        510u64,
+    )
+    let toast_disabled = set_hud_flows_enabled_in_state(mut state, .Off, 520u64, .Full)
+    assert toast_disabled is .None
+    assert state.hud_toast_flow.is_up()
+}
+
+test "loop_host_hud_publish_dismisses_omitted_display_and_reuses_slot" {
+    let start = std.time.Instant { ns: 1_000_000_000u64 }
+    let state = backend_test_host_state(start)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws6 = spaceman.WorkspaceId.six()
+
+    let initial = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, [
+            backend_test_hud_display("d1", ws1),
+            backend_test_hud_display("d2", ws6),
+        ]),
+        100u64,
+        .Full,
+    )
+    let .Some(.SyncDisplays { panels: initial_panels, .. }) = initial else {
+        assert false
+        return
+    }
+    assert initial_panels.len() == 2u64
+    assert state.hud_slots[0].display_id == "d1"
+    assert state.hud_slots[1].display_id == "d2"
+
+    // Display 2 disconnects: slot 1 is dismissed, cleared, and hidden immediately.
+    let single = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, [backend_test_hud_display("d1", ws1)]),
+        200u64,
+        .Full,
+    )
+    let .Some(.SyncDisplays { panels: single_panels, .. }) = single else {
+        assert false
+        return
+    }
+    assert single_panels.len() == 2u64
+    assert single_panels[0].slot == 0u8
+    assert single_panels[0].action == .Update
+    assert single_panels[1].slot == 1u8
+    assert single_panels[1].action == .HideInstant
+    assert state.hud_slots[1].display_id == ""
+    assert !state.hud_slots[1].flow.is_up()
+
+    // Reconnect display 2, then replace it with display 3 in a single event: slot 1 is reused
+    // with `.Show` and no redundant `.HideInstant` is emitted.
+    let _ = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, [
+            backend_test_hud_display("d1", ws1),
+            backend_test_hud_display("d2", ws6),
+        ]),
+        300u64,
+        .Full,
+    )
+    let replaced = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, [
+            backend_test_hud_display("d1", ws1),
+            backend_test_hud_display("d3", ws6),
+        ]),
+        400u64,
+        .Full,
+    )
+    let .Some(.SyncDisplays { panels: replaced_panels, .. }) = replaced else {
+        assert false
+        return
+    }
+    assert replaced_panels.len() == 2u64
+    assert replaced_panels[0].slot == 0u8
+    assert replaced_panels[0].action == .Update
+    assert replaced_panels[1].slot == 1u8
+    assert replaced_panels[1].action == .Show
+    assert replaced_panels[1].display_id == "d3"
+    assert state.hud_slots[1].display_id == "d3"
+
+    // Hide-only reconciliation does not dismiss an active status toast.
+    let _ = state.hud_toast_flow.trigger_toast(
+        spaceman.runtime.UiHudEvent.Toast.paused("Paused"),
+        450u64,
+    )
+    let cleared = publish_hud_event_in_state(
+        mut state,
+        backend_test_hud_event(ws1, []),
+        500u64,
+        .Full,
+    )
+    let .Some(.SyncDisplays { panels: cleared_panels, .. }) = cleared else {
+        assert false
+        return
+    }
+    assert cleared_panels.len() == 2u64
+    assert cleared_panels[0].action == .HideInstant
+    assert cleared_panels[1].action == .HideInstant
+    assert state.hud_slots[0].display_id == ""
+    assert state.hud_slots[1].display_id == ""
+    assert state.hud_toast_flow.is_up()
+}
+
+test "platform_now_ns_shares_clock_live_domain_on_macos" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide {
+        std.sys.Clock.Live,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Platform.Live,
+    } {
+        let before = std.sys.Clock.now()
+        let native = spaceman.macos.Platform.now_ns()
+        let after = std.sys.Clock.now()
+        assert before <= native
+        assert native <= after
+    }
+}
+
+test "title_refresh_due_allows_initial_and_exact_interval_boundary" {
+    let now = std.time.Instant { ns: 100_000_000_000u64 }
+    let half = spaceman.instant_add(
+        now,
+        spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS / 2u64),
+    )
+    let exact = spaceman.instant_add(
+        now,
+        spaceman.duration_from_ms(TITLE_REFRESH_INTERVAL_MS),
+    )
+    assert title_refresh_due(.None, now)
+    assert !title_refresh_due(.Some(now), half)
+    assert title_refresh_due(.Some(now), exact)
+}

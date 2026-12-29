@@ -1,0 +1,824 @@
+/// Focus intent as one automaton. Accessibility reports focus asynchronously: after Spaceman asks
+/// for a window it can keep reporting the window focus left (or nothing) for a few cycles, and a
+/// hidden window can keep focus after its workspace is switched away. Every reader asks the tracker
+/// what focus effectively is, so commands, focus follow, history, and diagnostics never disagree
+/// about which window a lagging report stands for.
+namespace spaceman.runtime
+
+/// How long Accessibility may keep reporting the previously focused window after a focus command
+/// (milliseconds). App activation is asynchronous, so a second Option+L pressed in that window
+/// would otherwise step from the stale window and land on the same target again.
+priv const FOCUS_SETTLE_MS: u64 = 250
+
+/// How long after Spaceman focuses a window its app may still hand focus to another of its windows
+/// on a different workspace without any user input (milliseconds). Activation can lag well past
+/// `FOCUS_SETTLE_MS` (#737).
+priv const SIBLING_HANDOFF_MS: u64 = 1500
+
+/// How long after a failed focus follow a macOS Space change may still explain it (seconds).
+priv const FAILED_FOLLOW_RETRY_WINDOW_SECS: u64 = 3
+
+/// How long a resumed-restart `PendingWindow` guard waits for Accessibility to report the
+/// frontmost app's focused window ID before disarming the window-ID upgrade window so a later
+/// deliberate window activation is followed (milliseconds).
+priv const RESUMED_GUARD_PENDING_MS: u64 = 2_000
+
+/// Focus Spaceman just requested, until Accessibility reports it.
+@derive(Eq, Show)
+priv struct FocusRequest {
+    priv target: spaceman.PhysicalWindowId
+    /// Reports Accessibility may still give while the target takes focus: the window focus left
+    /// and earlier targets in a run of quick presses.
+    priv stale: Vec<Option<spaceman.PhysicalWindowId>>
+    priv issued_at: std.time.Instant
+}
+
+priv fn FocusRequest.is_live(request: FocusRequest, now: std.time.Instant) -> bool {
+    spaceman.duration_lt(
+        spaceman.elapsed_since(request.issued_at, now),
+        spaceman.duration_from_ms(FOCUS_SETTLE_MS),
+    )
+}
+
+/// A report that stands for the target while it settles: nothing at all (Accessibility could not
+/// say, #398) or a window this request left behind.
+priv fn FocusRequest.explains(
+    request: FocusRequest,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> bool {
+    reported.is_none() || request.stale.contains(reported)
+}
+
+/// Focus left behind by a workspace switch, a move, or a rollback. Focus follow ignores it until
+/// Accessibility reports a different focus, so a hidden window that keeps (or has not yet lost)
+/// focus cannot pull its workspace back. Affine (> 64 bytes).
+@derive(Eq, Show)
+priv struct DepartureGuard {
+    priv window: Option<spaceman.PhysicalWindowId>
+    /// The frontmost application then, for when Accessibility reports no focused window for it
+    /// (or one that is not frontmost).
+    priv app: Option<spaceman.AppInstanceId>
+    /// Keeps rescuing a guarded off-screen modal whose rescue failed transiently even across an
+    /// in-flight focus request or past the 3 s Space-slide window.
+    priv modal_rescue_pending: bool
+    /// Window and workspace that departed on a `focused = None` cycle when a fallback focus
+    /// replaced `shown_focus`, so a delayed handoff to that app's parked sibling is still guarded
+    /// until this departure guard clears (#906).
+    priv departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+}
+
+priv fn DepartureGuard.default() -> DepartureGuard {
+    DepartureGuard {
+        window: .None
+        app: .None
+        modal_rescue_pending: false
+        departed: .None
+    }
+}
+
+/// The application held by `guard`, preferring its recorded frontmost `app` and falling back to
+/// the guarded `window`'s owner.
+priv fn departure_guard_held_app(guard: DepartureGuard) -> Option<spaceman.AppInstanceId> {
+    match guard.app {
+        .Some(app) => .Some(app)
+        .None => match guard.window {
+            .Some(window) => .Some(window.app)
+            .None => .None
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv enum FocusPhase {
+    /// Accessibility and Spaceman agree; an outside activation is followed.
+    Synced
+    /// Spaceman asked for the request's target; reports it explains stand for it.
+    InFlight { request: FocusRequest, departure: Option<DepartureGuard> }
+    /// Focus left behind; only a fresh, different report ends the guard.
+    GuardedDeparture { guard: DepartureGuard, failed_follow_at: Option<std.time.Instant> }
+}
+
+/// The workspace focused now and the one before it, across displays: Option+Tab bounces between
+/// them wherever they live.
+@derive(Copy, Eq, Show)
+priv struct WorkspaceHistory {
+    priv current: Option<spaceman.WorkspaceId>
+    priv previous: Option<spaceman.WorkspaceId>
+}
+
+/// The last window Spaceman focused, kept after its request settles: an app that activates late
+/// can still hand focus to a sibling (#737).
+@derive(Eq, Show)
+priv struct FocusHandoff {
+    priv target: spaceman.PhysicalWindowId
+    priv at: std.time.Instant
+    /// Siblings already refocused away from, once each.
+    priv reclaimed: Vec<spaceman.PhysicalWindowId>
+}
+
+/// One-shot guard armed when resuming saved workspace state with windows still parked off-screen.
+/// `DepartureGuard` is in-memory only, so a restart or crash while an empty workspace is active
+/// (or while Settings was frontmost) must not chase the parked window macOS left focused.
+@derive(Copy, Eq, Show)
+priv enum ResumedFocusGuard {
+    Done
+    Pending
+    /// Frontmost app matched a parked window before Accessibility reported its focused window ID.
+    PendingWindow { app: spaceman.AppInstanceId, since: std.time.Instant }
+}
+
+@derive(Eq, Show)
+priv struct FocusTracker {
+    priv phase: FocusPhase
+    priv history: WorkspaceHistory
+    /// An empty workspace chosen on another display while a window there kept focus.
+    priv empty_choice: Option<EmptyChoice>
+    /// The last focus Spaceman requested, for a late sibling handoff.
+    priv handoff: Option<FocusHandoff>
+    /// Restored Fullscreen Layout workspaces whose front tile is raised again on their first cycle
+    /// after a restart.
+    priv fullscreen_restore: std.BTreeSet<spaceman.WorkspaceId>
+    /// Where mouse follows focus last put the pointer. Focus follows mouse never counts the pointer
+    /// resting there as a hover, so the two cannot feed each other.
+    priv last_warp: Option<(i32, i32)>
+    /// Managed windows by accepted focus, across workspaces.
+    priv mru: spaceman.WindowMru
+    /// The last accepted focus and the shown workspace it sat on, managed or not: a floating or
+    /// ignored window never leads the history above, and a closed float leaves it at once, yet
+    /// closing either can hand focus to a parked sibling (#906).
+    priv shown_focus: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    /// Whether `shown_focus` is currently live (false while retained across a `focused = None`
+    /// cycle for the set-aside sibling-focus guard).
+    priv shown_focus_live: bool
+    /// Of `shown_focus` and a guarded departure, those an observation has listed as windows. A
+    /// transient popup (an `AXUnknown` menu such as Chrome's profile menu) is never listed, so its
+    /// closing is the user choosing something in it, not macOS handing focus on (#970).
+    priv listed_focus: Vec<spaceman.PhysicalWindowId>
+    /// When focus (or an explicit workspace choice / consumed desktop click) was last established,
+    /// so passive empty-desktop click detection only reacts to newer clicks.
+    priv last_focus_at: Option<std.time.Instant>
+    /// Holds back a parked window that stayed focused across a restart with saved workspace state.
+    priv resumed_guard: ResumedFocusGuard
+}
+
+priv fn focus_tracker_with_fullscreen_restore(
+    move workspaces: std.BTreeSet<spaceman.WorkspaceId>,
+    resumed_guard: ResumedFocusGuard,
+) -> FocusTracker {
+    FocusTracker {
+        phase: .Synced
+        history: WorkspaceHistory { current: .None, previous: .None }
+        empty_choice: .None
+        handoff: .None
+        fullscreen_restore: move workspaces
+        last_warp: .None
+        mru: spaceman.WindowMru.default()
+        shown_focus: .None
+        shown_focus_live: false
+        listed_focus: []
+        last_focus_at: .None
+        resumed_guard
+    }
+}
+
+/// Mouse follows focus just moved the pointer to `point`.
+priv fn focus_tracker_note_warp(mut tracker: FocusTracker, point: (i32, i32)) {
+    tracker.last_warp = .Some(point)
+}
+
+/// The pointer is at `point` now. Once it has left the last warp point, a later return there is
+/// the user's own movement, not a warp (#522).
+priv fn focus_tracker_note_pointer(mut tracker: FocusTracker, point: Option<(i32, i32)>) {
+    if point.is_some() && tracker.last_warp != point {
+        tracker.last_warp = .None
+    }
+}
+
+/// Whether the pointer resting at `point` is where Spaceman last warped it, and if so forgets that
+/// warp. The main thread reports a rest only once and only after the pointer moved, so the first
+/// hover at the warp point is the warp's own and any later one there is the user coming back (#522).
+priv fn focus_tracker_take_warp(mut tracker: FocusTracker, point: (i32, i32)) -> bool {
+    if tracker.last_warp == .Some(point) {
+        tracker.last_warp = .None
+        true
+    } else {
+        false
+    }
+}
+
+/// The request still settling at `now`.
+priv fn focus_tracker_in_flight(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+) -> Option<FocusRequest> {
+    match tracker.phase {
+        .InFlight { request, .. } if request.is_live(now) => .Some(request.clone())
+        _ => .None
+    }
+}
+
+/// The window focus effectively is: the in-flight target while Accessibility gives a report the
+/// request explains, else the report.
+priv fn focus_tracker_effective(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> Option<spaceman.PhysicalWindowId> {
+    match focus_tracker_in_flight(tracker, now) {
+        .Some(request) if request.explains(reported) => .Some(request.target)
+        _ => reported
+    }
+}
+
+/// Whether the report is one the in-flight request explains, so it says nothing about where the
+/// user put focus.
+priv fn focus_tracker_explains(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> bool {
+    match focus_tracker_in_flight(tracker, now) {
+        .Some(request) => request.explains(reported)
+        .None => false
+    }
+}
+
+/// `focus_tracker_effective`, then settles the request: it ends once Accessibility reports its
+/// target, a focus it does not explain, or it times out. A departure guard it carried stays.
+priv fn focus_tracker_resolve(
+    mut tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: Option<spaceman.PhysicalWindowId>,
+) -> Option<spaceman.PhysicalWindowId> {
+    let effective = focus_tracker_effective(tracker, now, reported)
+    let should_end = match tracker.phase {
+        .InFlight { request, .. } => !(request.is_live(now) && request.explains(reported))
+        _ => false
+    }
+    if should_end {
+        focus_tracker_end_request(mut tracker)
+    }
+    if effective.is_none() {
+        tracker.shown_focus_live = false
+    }
+    effective
+}
+
+/// Records that Spaceman focused `target`, superseding any request still settling: its target and
+/// stale reports become stale for this one, along with what Accessibility may keep reporting
+/// (`left`).
+priv fn focus_tracker_request(
+    mut tracker: FocusTracker,
+    now: std.time.Instant,
+    target: spaceman.PhysicalWindowId,
+    left: [Option<spaceman.PhysicalWindowId>],
+) {
+    tracker.resumed_guard = .Done
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = []
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    let departure: Option<DepartureGuard> = match move previous {
+        .Synced => .None
+        .GuardedDeparture { guard, .. } => .Some(move guard)
+        .InFlight { request, departure } => {
+            if request.is_live(now) {
+                let prior_target = request.target
+                stale = move request.stale
+                stale.push(.Some(prior_target))
+            }
+            move departure
+        }
+    }
+    for entry in left {
+        stale.push(entry)
+    }
+    // Spaceman focused a window, which ends any choice of an empty workspace.
+    tracker.empty_choice = .None
+    tracker.handoff = .Some(FocusHandoff {
+        target
+        at: now
+        reclaimed: []
+    })
+    let unique = Vec.with_capacity<Option<spaceman.PhysicalWindowId>>(stale.len())
+    for entry in stale {
+        if entry != .Some(target) && !unique.contains(entry) {
+            unique.push(entry)
+        }
+    }
+    tracker.phase = .InFlight {
+        request: FocusRequest {
+            target
+            stale: move unique
+            issued_at: now
+        }
+        departure: move departure
+    }
+}
+
+/// The in-flight target when `reported` is another window of the target's app: activating an app
+/// can make its own last key window focused instead of the one Spaceman raised (#534).
+priv fn focus_tracker_sibling_target(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: spaceman.PhysicalWindowId,
+) -> Option<spaceman.PhysicalWindowId> {
+    match focus_tracker_in_flight(tracker, now) {
+        .Some(request) if request.target != reported && request.target.app == reported.app => {
+            .Some(request.target)
+        }
+        _ => .None
+    }
+}
+
+/// With no request in flight, the last target Spaceman focused and when, while `reported` is
+/// another window of its app that has not taken focus from it yet and the handoff window is open
+/// (#737).
+priv fn focus_tracker_late_sibling_target(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: spaceman.PhysicalWindowId,
+) -> Option<(spaceman.PhysicalWindowId, std.time.Instant)> {
+    if focus_tracker_in_flight(tracker, now).is_some() {
+        return .None
+    }
+    let window = spaceman.duration_from_ms(SIBLING_HANDOFF_MS)
+    match tracker.handoff {
+        .Some(handoff) if spaceman.duration_lt(spaceman.elapsed_since(handoff.at, now), window)
+            && handoff.target != reported
+            && handoff.target.app == reported.app
+            && !handoff.reclaimed.contains(reported) =>
+        {
+            .Some((handoff.target, handoff.at))
+        }
+        _ => .None
+    }
+}
+
+/// Lets `reported` stand for the in-flight target until the request settles at its original
+/// deadline. Returns whether it is newly added.
+priv fn focus_tracker_explain_as_target(
+    mut tracker: FocusTracker,
+    reported: spaceman.PhysicalWindowId,
+) -> bool {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    let added_target: Option<spaceman.PhysicalWindowId> = .None
+    tracker.phase = match move previous {
+        .InFlight { request, departure } => {
+            if !request.stale.contains(.Some(reported)) {
+                request.stale.push(.Some(reported))
+                added_target = .Some(request.target)
+            }
+            .InFlight { request: move request, departure: move departure }
+        }
+        other => move other
+    }
+    let .Some(request_target) = added_target else {
+        return false
+    }
+    if tracker.handoff.take() is .Some(handoff) {
+        if handoff.target == request_target && !handoff.reclaimed.contains(reported) {
+            handoff.reclaimed.push(reported)
+        }
+        tracker.handoff = .Some(move handoff)
+    }
+    true
+}
+
+/// Spaceman focused the handoff's target again after `reported` took focus from it late: `reported`
+/// stands for the target for one more settle, keeping any departure guard. The handoff window does
+/// not move, and `reported` is not refocused away from again.
+priv fn focus_tracker_reclaim_late(
+    mut tracker: FocusTracker,
+    now: std.time.Instant,
+    reported: spaceman.PhysicalWindowId,
+) {
+    let .Some(handoff) = tracker.handoff.take() else {
+        return
+    }
+    handoff.reclaimed.push(reported)
+    let target = handoff.target
+    tracker.handoff = .Some(move handoff)
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    let departure: Option<DepartureGuard> = match move previous {
+        .Synced => .None
+        .GuardedDeparture { guard, .. } => .Some(move guard)
+        .InFlight { departure, .. } => move departure
+    }
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = [.Some(reported)]
+    tracker.phase = .InFlight {
+        request: FocusRequest {
+            target
+            stale: move stale
+            issued_at: now
+        }
+        departure: move departure
+    }
+}
+
+/// Forgets the request, keeping any departure guard it carried.
+priv fn focus_tracker_end_request(mut tracker: FocusTracker) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { departure: .Some(guard), .. } => {
+            .GuardedDeparture { guard: move guard, failed_follow_at: .None }
+        }
+        .InFlight { departure: .None, .. } => .Synced
+        other => move other
+    }
+}
+
+priv fn focus_tracker_guard(tracker: FocusTracker) -> Option<DepartureGuard> {
+    match tracker.phase {
+        .InFlight { departure: .Some(guard), .. } | .GuardedDeparture { guard, .. } => {
+            .Some(guard.clone())
+        }
+        .Synced | .InFlight { departure: .None, .. } => .None
+    }
+}
+
+/// The window a departure guard holds back, if any.
+priv fn focus_tracker_guarded_window(tracker: FocusTracker) -> Option<spaceman.PhysicalWindowId> {
+    match focus_tracker_guard(tracker) {
+        .Some(guard) => guard.window
+        .None => .None
+    }
+}
+
+/// Guards the focus left behind, keeping any request in flight.
+priv fn focus_tracker_guard_departure(mut tracker: FocusTracker, move guard: DepartureGuard) {
+    tracker.resumed_guard = .Done
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, .. } => {
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        _ => .GuardedDeparture { guard: move guard, failed_follow_at: .None }
+    }
+}
+
+/// Attaches the departed `(window, workspace)` to the active departure guard.
+priv fn focus_tracker_set_guard_departed(
+    mut tracker: FocusTracker,
+    departed: (spaceman.PhysicalWindowId, spaceman.WorkspaceId),
+) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, departure: .Some(guard) } => {
+            guard.departed = .Some(departed)
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        .GuardedDeparture { guard, failed_follow_at } => {
+            guard.departed = .Some(departed)
+            .GuardedDeparture { guard: move guard, failed_follow_at }
+        }
+        other => move other
+    }
+}
+
+/// Drops the departure guard: Accessibility reported a new focus.
+priv fn focus_tracker_clear_guard(mut tracker: FocusTracker) {
+    tracker.resumed_guard = .Done
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, .. } => .InFlight { request: move request, departure: .None }
+        _ => .Synced
+    }
+}
+
+/// Removes matching windows from an in-flight focus request's `stale` list (used when a departing
+/// app returns onto screen within `FOCUS_SETTLE_MS` so its child modal can rescue).
+priv fn focus_tracker_prune_stale_matching(
+    mut tracker: FocusTracker,
+    drop_window: spaceman.PhysicalWindowId -> bool,
+) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, departure } => {
+            request.stale.retain { entry =>
+                match entry {
+                    .Some(window) => !drop_window(window)
+                    .None => true
+                }
+            }
+            .InFlight { request: move request, departure: move departure }
+        }
+        other => move other
+    }
+}
+
+/// Whether this report is still the focus left behind (or one a request in flight explains), so
+/// focus follow must not chase it. When the focused window is missing or lags the frontmost app,
+/// the app is the evidence; with neither reported nothing has changed.
+priv fn focus_tracker_holds_back(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    frontmost_match: FrontmostMatch,
+) -> bool {
+    if focused.is_some() && focus_tracker_explains(tracker, now, focused) {
+        return true
+    }
+    let guard = focus_tracker_guard(tracker)
+    if frontmost_match is .Match {
+        let guarded_window: Option<spaceman.PhysicalWindowId> = match guard {
+            .Some(entry) => entry.window
+            .None => .None
+        }
+        focused == guarded_window
+    } else if frontmost is .Some(app) {
+        let guarded_app: Option<spaceman.AppInstanceId> = match guard {
+            .Some(entry) => entry.app
+            .None => .None
+        }
+        guarded_app == .Some(app)
+    } else {
+        true
+    }
+}
+
+/// A focus follow failed; a Space slide may still explain it.
+priv fn focus_tracker_follow_failed(mut tracker: FocusTracker, started: std.time.Instant) {
+    let guard = match focus_tracker_guard(tracker) {
+        .Some(existing) => move existing
+        .None => DepartureGuard.default()
+    }
+    tracker.phase = .GuardedDeparture {
+        guard: move guard
+        failed_follow_at: .Some(started)
+    }
+}
+
+/// Marks the guarded window as needing continued off-screen modal rescue retries independently of
+/// the 3 s Space-slide `failed_follow_at` timer.
+priv fn focus_tracker_mark_modal_rescue_pending(mut tracker: FocusTracker) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .GuardedDeparture { guard, failed_follow_at } => {
+            guard.modal_rescue_pending = true
+            .GuardedDeparture { guard: move guard, failed_follow_at }
+        }
+        .InFlight { request, departure: .Some(guard) } => {
+            guard.modal_rescue_pending = true
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        .InFlight { request, departure: .None } => {
+            let guard = DepartureGuard.default()
+            guard.modal_rescue_pending = true
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        _ => {
+            let guard = DepartureGuard.default()
+            guard.modal_rescue_pending = true
+            .GuardedDeparture { guard: move guard, failed_follow_at: .None }
+        }
+    }
+}
+
+priv fn focus_tracker_clear_modal_rescue_pending(mut tracker: FocusTracker) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .GuardedDeparture { guard, failed_follow_at } => {
+            guard.modal_rescue_pending = false
+            .GuardedDeparture { guard: move guard, failed_follow_at }
+        }
+        .InFlight { request, departure: .Some(guard) } => {
+            guard.modal_rescue_pending = false
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        other => move other
+    }
+}
+
+priv fn focus_tracker_modal_rescue_pending(tracker: FocusTracker) -> bool {
+    match tracker.phase {
+        .GuardedDeparture { guard, .. } | .InFlight { departure: .Some(guard), .. } => {
+            guard.modal_rescue_pending
+        }
+        .Synced | .InFlight { departure: .None, .. } => false
+    }
+}
+
+priv fn focus_tracker_allows_modal_rescue_retry(tracker: FocusTracker) -> bool {
+    focus_tracker_failed_follow_at(tracker).is_some()
+        || focus_tracker_modal_rescue_pending(tracker)
+}
+
+/// Whether `window` is currently held back as a departing focus (either in `DepartureGuard` or as
+/// a stale report of an in-flight focus request) and not awaiting modal rescue retry.
+priv fn focus_tracker_guards_departing_window(
+    tracker: FocusTracker,
+    now: std.time.Instant,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    !focus_tracker_allows_modal_rescue_retry(tracker)
+        && (focus_tracker_guarded_window(tracker) == .Some(window)
+            || focus_tracker_explains(tracker, now, .Some(window)))
+}
+
+priv fn focus_tracker_failed_follow_at(tracker: FocusTracker) -> Option<std.time.Instant> {
+    match tracker.phase {
+        .GuardedDeparture { failed_follow_at, .. } => failed_follow_at
+        _ => .None
+    }
+}
+
+priv fn focus_tracker_forget_failed_follow(mut tracker: FocusTracker) {
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .GuardedDeparture { guard, .. } => {
+            .GuardedDeparture { guard: move guard, failed_follow_at: .None }
+        }
+        other => move other
+    }
+}
+
+priv fn focus_tracker_history(tracker: FocusTracker) -> WorkspaceHistory { tracker.history }
+
+priv fn focus_tracker_last_focus_at(tracker: FocusTracker) -> Option<std.time.Instant> {
+    tracker.last_focus_at
+}
+
+priv fn focus_tracker_note_focus_at(mut tracker: FocusTracker, now: std.time.Instant) {
+    tracker.last_focus_at = .Some(now)
+}
+
+/// The last accepted focus on a shown workspace, and that workspace.
+priv fn focus_tracker_shown_focus(
+    tracker: FocusTracker,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> {
+    tracker.shown_focus
+}
+
+/// The accepted focus on a shown workspace while it is still live (not retained across a
+/// `focused = None` cycle for the sibling-focus guard).
+priv fn focus_tracker_live_shown_focus(
+    tracker: FocusTracker,
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> {
+    if tracker.shown_focus_live { tracker.shown_focus } else { .None }
+}
+
+priv fn focus_tracker_note_shown_focus(
+    mut tracker: FocusTracker,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+) {
+    tracker.shown_focus = .Some((window, workspace))
+    tracker.shown_focus_live = true
+}
+
+/// Prunes `listed_focus` to the currently tracked windows (shown focus and any guarded departure)
+/// and returns those not yet marked listed.
+priv fn focus_tracker_unlisted_focus(
+    mut tracker: FocusTracker,
+) -> Vec<spaceman.PhysicalWindowId> {
+    let tracked: Vec<spaceman.PhysicalWindowId> = []
+    if tracker.shown_focus is .Some((window, _)) {
+        tracked.push(window)
+    }
+    if focus_tracker_guard(tracker) is .Some(guard) {
+        if guard.departed is .Some((window, _)) && !tracked.contains(window) {
+            tracked.push(window)
+        }
+    }
+    tracker.listed_focus.retain { window => tracked.contains(window) }
+    let unlisted: Vec<spaceman.PhysicalWindowId> = []
+    for window in tracked {
+        if !tracker.listed_focus.contains(window) {
+            unlisted.push(window)
+        }
+    }
+    unlisted
+}
+
+/// Marks a tracked window returned by `focus_tracker_unlisted_focus` as observed.
+priv fn focus_tracker_mark_listed_focus(
+    mut tracker: FocusTracker,
+    window: spaceman.PhysicalWindowId,
+) {
+    if !tracker.listed_focus.contains(window) {
+        tracker.listed_focus.push(window)
+    }
+}
+
+/// Whether an observation listed `window` while it was the shown focus or a guarded departure.
+priv fn focus_tracker_was_listed(
+    tracker: FocusTracker,
+    window: spaceman.PhysicalWindowId,
+) -> bool {
+    tracker.listed_focus.contains(window)
+}
+
+priv fn focus_tracker_clear_live_shown_focus(mut tracker: FocusTracker) {
+    tracker.shown_focus_live = false
+}
+
+priv fn focus_tracker_forget_shown_focus(mut tracker: FocusTracker) {
+    tracker.shown_focus = .None
+    tracker.shown_focus_live = false
+}
+
+/// Remembers that `workspace` took focus. The first record after a launch seeds the previous
+/// workspace from `seed`, so Option+Tab works at once.
+priv fn focus_tracker_record_workspace(
+    mut tracker: FocusTracker,
+    workspace: spaceman.WorkspaceId,
+    seed: Option<spaceman.WorkspaceId>,
+) {
+    tracker.resumed_guard = .Done
+    let clear_choice = match tracker.empty_choice {
+        .Some(choice) => choice.workspace != workspace
+        .None => false
+    }
+    if clear_choice {
+        tracker.empty_choice = .None
+    }
+    if tracker.history.current == .Some(workspace) {
+        return
+    }
+    tracker.history.previous = match tracker.history.current {
+        .Some(current) => .Some(current)
+        .None => match seed {
+            .Some(previous) if previous != workspace => .Some(previous)
+            _ => .None
+        }
+    }
+    tracker.history.current = .Some(workspace)
+}
+
+priv fn focus_tracker_restores_fullscreen(
+    tracker: FocusTracker,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    tracker.fullscreen_restore.contains(workspace)
+}
+
+priv fn focus_tracker_in_flight_stale(
+    tracker: FocusTracker,
+) -> Vec<Option<spaceman.PhysicalWindowId>> {
+    match tracker.phase {
+        .InFlight { request, .. } => {
+            let stale = request.stale.clone()
+            let target: Option<spaceman.PhysicalWindowId> = .Some(request.target)
+            if !stale.contains(target) {
+                stale.push(target)
+            }
+            stale
+        }
+        _ => []
+    }
+}
+
+priv fn focus_tracker_settle_fullscreen(
+    mut tracker: FocusTracker,
+    workspace: spaceman.WorkspaceId,
+) {
+    let _ = tracker.fullscreen_restore.remove(workspace)
+}
+
+priv fn focus_tracker_rehome_workspace(
+    mut tracker: FocusTracker,
+    source: spaceman.WorkspaceId,
+    target: spaceman.WorkspaceId,
+) {
+    if source == target {
+        return
+    }
+    if tracker.history.current == .Some(source) {
+        tracker.history.current = .Some(target)
+    }
+    if tracker.history.previous == .Some(source) {
+        tracker.history.previous = .Some(target)
+    }
+    if tracker.history.current.is_some() && tracker.history.current == tracker.history.previous {
+        tracker.history.previous = .None
+    }
+    let clear_choice = match tracker.empty_choice {
+        .Some(choice) => choice.workspace == source
+        .None => false
+    }
+    if clear_choice {
+        tracker.empty_choice = .None
+    }
+    if tracker.fullscreen_restore.remove(source) {
+        let _ = tracker.fullscreen_restore.insert(target)
+    }
+    if tracker.shown_focus is .Some((window, workspace)) && workspace == source {
+        tracker.shown_focus = .Some((window, target))
+    }
+    let previous = std.mem.replace(mut tracker.phase, .Synced)
+    tracker.phase = match move previous {
+        .InFlight { request, departure: .Some(guard) } => {
+            if guard.departed is .Some((window, workspace)) && workspace == source {
+                guard.departed = .Some((window, target))
+            }
+            .InFlight { request: move request, departure: .Some(move guard) }
+        }
+        .GuardedDeparture { guard, failed_follow_at } => {
+            if guard.departed is .Some((window, workspace)) && workspace == source {
+                guard.departed = .Some((window, target))
+            }
+            .GuardedDeparture { guard: move guard, failed_follow_at }
+        }
+        other => move other
+    }
+}

@@ -1,0 +1,881 @@
+/// `[shortcuts]`: user-defined global shortcuts, parsed without touching Carbon so the core
+/// stays platform-neutral. The macOS hotkey layer turns each binding into a registration.
+namespace spaceman
+
+/// The parsed `[shortcuts]` table.
+@derive(Eq, Show)
+pub struct Shortcuts {
+    /// Keep the built-in shortcuts that no binding overrides.
+    pub defaults: bool = true
+    /// The modifiers every built-in shortcut holds (`modifier`, Option by default). The
+    /// built-in Move shortcuts add Shift to it.
+    pub modifier: Modifiers
+    /// Keep the current application visible when Option-clicking another app's window
+    /// (`option_click_keep_visible`, true by default).
+    pub option_click_keep_visible: bool = true
+    /// User bindings in chord order. Each claims its chord before any built-in shortcut.
+    pub bindings: Vec<Shortcuts.Binding> = []
+    /// Register the Scratchpad Lab's shortcuts. Set from `[labs] scratchpad`, not this table.
+    pub scratchpad: bool = false
+}
+
+pub fn Shortcuts.default() -> Shortcuts {
+    Shortcuts {
+        defaults: true
+        modifier: Modifiers.OPTION
+        option_click_keep_visible: true
+        bindings: []
+        scratchpad: false
+    }
+}
+
+impl std.Default for Shortcuts {
+    fn default() -> Shortcuts { Shortcuts.default() }
+}
+
+/// Why a `[shortcuts]` table, modifier, chord, or command was rejected.
+@derive(Eq)
+pub struct Shortcuts.Error {
+    pub message: str
+}
+
+pub fn Shortcuts.Error.to_str(error: Shortcuts.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for Shortcuts.Error {
+    fn show(error: Shortcuts.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// One user-defined `[shortcuts.bindings]` entry.
+@derive(Eq, Show)
+pub struct Shortcuts.Binding {
+    pub chord: Chord
+    /// `.None` unbinds the chord, so no built-in shortcut claims it either.
+    pub command: Option<Shortcuts.Command>
+    /// The chord as written, for log messages.
+    pub source: str
+}
+
+/// Result of looking up a chord in `Shortcuts.binding`.
+@derive(Eq, Show)
+pub enum Shortcuts.Lookup {
+    /// No user binding mentions the chord; a built-in shortcut may still claim it.
+    Unset
+    /// Explicitly unbound with `none`, so no built-in shortcut claims it either.
+    Disabled
+    /// Bound to a command.
+    Bound { command: Shortcuts.Command }
+}
+
+/// Whether a built-in default shortcut sits on the base modifier or adds Shift.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShiftLayer {
+    Base
+    Shifted
+}
+
+pub fn ShiftLayer.is_shifted(layer: ShiftLayer) -> bool {
+    layer is .Shifted
+}
+
+/// One non-workspace built-in default shortcut entry.
+@derive(Eq, Show)
+pub struct Shortcuts.BuiltInAction {
+    pub command: str
+    pub shift: ShiftLayer
+    pub key: Key
+}
+
+/// How many `[shortcuts]` bindings stop working while Secure Event Input is held.
+pub fn Shortcuts.bindings_paused_by_secure_input(shortcuts: Shortcuts) -> u64 {
+    let count: u64 = 0
+    for binding in shortcuts.bindings {
+        if binding.command.is_some() && !binding.chord.modifiers.works_during_secure_input() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn Shortcuts.cmp_meaning(a: (Chord, Option<str>), b: (Chord, Option<str>)) -> Ordering {
+    let (a_chord, a_desc) = a
+    let (b_chord, b_desc) = b
+    if a_chord < b_chord { return .Less }
+    if a_chord > b_chord { return .Greater }
+    match (a_desc, b_desc) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(left), .Some(right)) => std.text.cmp(left, right)
+    }
+}
+
+priv fn Shortcuts.meaning(shortcuts: Shortcuts) -> Vec<(Chord, Option<str>)> {
+    let entries = Vec.with_capacity<(Chord, Option<str>)>(shortcuts.bindings.len())
+    for binding in shortcuts.bindings {
+        let description: Option<str> = match binding.command {
+            .Some(command) => .Some(command.description())
+            .None => .None
+        }
+        entries.push((binding.chord, move description))
+    }
+    entries.sort_by { a, b => Shortcuts.cmp_meaning(a, b) }
+    entries
+}
+
+/// Whether `other` registers different hotkeys: the same chords and commands spelled
+/// another way (`alt+h` or `option+H`), in another order, or changing
+/// `option_click_keep_visible` (which applies live without re-registering Carbon
+/// hotkeys) are no change.
+pub fn Shortcuts.differs_from(shortcuts: Shortcuts, other: Shortcuts) -> bool {
+    shortcuts.defaults != other.defaults
+        || shortcuts.modifier != other.modifier
+        || shortcuts.scratchpad != other.scratchpad
+        || Shortcuts.meaning(shortcuts) != Shortcuts.meaning(other)
+}
+
+/// The command a binding gives `chord`, distinguishing unset from explicitly disabled (`none`).
+pub fn Shortcuts.binding(shortcuts: Shortcuts, chord: Chord) -> Shortcuts.Lookup {
+    for binding in shortcuts.bindings {
+        if binding.chord == chord {
+            return match binding.command {
+                .None => .Disabled
+                .Some(command) => .Bound(command.clone())
+            }
+        }
+    }
+    .Unset
+}
+
+/// A modifier set and a single key.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Chord {
+    pub modifiers: Modifiers
+    pub key: Key
+}
+
+/// Modifier keys held for a chord. Field order matches the oracle's `Ord` order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Modifiers {
+    pub command: bool = false
+    pub control: bool = false
+    pub option: bool = false
+    pub shift: bool = false
+}
+
+pub const Modifiers.OPTION: Modifiers = Modifiers {
+    command: false
+    control: false
+    option: true
+    shift: false
+}
+
+pub fn Modifiers.default() -> Modifiers { Modifiers {} }
+
+impl std.Default for Modifiers {
+    fn default() -> Modifiers { Modifiers {} }
+}
+
+/// These modifiers with Shift held too.
+pub fn Modifiers.with_shift(modifiers: Modifiers) -> Modifiers {
+    Modifiers { shift: true, ..modifiers }
+}
+
+/// These modifiers, adding Shift when `layer` is `.Shifted`.
+pub fn Modifiers.with_shift_layer(modifiers: Modifiers, layer: ShiftLayer) -> Modifiers {
+    if layer.is_shifted() { modifiers.with_shift() } else { modifiers }
+}
+
+/// Whether a shortcut holding these keeps working while Secure Event Input is held (a
+/// password field has focus): macOS skips every chord without Command or Control then.
+pub fn Modifiers.works_during_secure_input(modifiers: Modifiers) -> bool {
+    modifiers.command || modifiers.control
+}
+
+/// Whether a chord holding these can be a global shortcut: one of Option, Command, or Control.
+pub fn Modifiers.can_bind(modifiers: Modifiers) -> bool {
+    modifiers.option || modifiers.command || modifiers.control
+}
+
+/// In `config.toml` spelling, `ctrl+alt+shift+cmd`, without a trailing `+`.
+pub fn Modifiers.source(modifiers: Modifiers) -> str {
+    let parts: Vec<str> = []
+    if modifiers.control { parts.push("ctrl") }
+    if modifiers.option { parts.push("alt") }
+    if modifiers.shift { parts.push("shift") }
+    if modifiers.command { parts.push("cmd") }
+    std.text.join(parts, "+")
+}
+
+/// The keycaps macOS prints for them, in its order: ⌃ ⌥ ⇧ ⌘.
+pub fn Modifiers.keycaps(modifiers: Modifiers) -> Vec<str> {
+    let caps: Vec<str> = []
+    if modifiers.control { caps.push("⌃") }
+    if modifiers.option { caps.push("⌥") }
+    if modifiers.shift { caps.push("⇧") }
+    if modifiers.command { caps.push("⌘") }
+    caps
+}
+
+/// Parses `[shortcuts] modifier`: `alt`, `ctrl+alt`, or `ctrl+alt+cmd`. Shift is left for the
+/// built-in Move shortcuts, which add it.
+pub fn Modifiers.parse(source: str) -> Modifiers fails { Shortcuts.Error } {
+    let chord = try {
+        Chord.parse("$source+a")?
+    } catch {
+        Shortcuts.Error { message } => {
+            let quoted = format_debug_str(source)
+            fail Shortcuts.Error { message: "modifier $quoted $message" }
+        }
+    }
+    if chord.modifiers.shift {
+        let quoted = format_debug_str(source)
+        fail Shortcuts.Error {
+            message: "modifier $quoted can't include shift; the built-in Move shortcuts add it"
+        }
+    }
+    chord.modifiers
+}
+
+/// Whether `chord` is one of the Scratchpad Lab's fixed chords (`alt+\` or `alt+shift+\`).
+pub fn Chord.is_scratchpad(chord: Chord) -> bool {
+    chord.key == .Character(std.text.Char('\\'))
+        && !chord.modifiers.control
+        && !chord.modifiers.command
+        && chord.modifiers.option
+}
+
+/// The chord in `config.toml` spelling, which `Chord.parse` reads back as the same chord.
+pub fn Chord.source(chord: Chord) -> str {
+    let key = match chord.key {
+        .Character(character) => scalar_to_str(character)
+        .Number(10) => "0"
+        .Number(number) => "$number"
+        .Code(code) => key_code_name(code) ?? "$code"
+    }
+    "${chord.modifiers.source()}+$key"
+}
+
+/// The chord's keycaps, modifiers first: `⌃ ⌥ H`, `⌥ ⇧ Space`, `⌘ ←`.
+pub fn Chord.keycaps(chord: Chord) -> Vec<str> {
+    let caps = chord.modifiers.keycaps()
+    let key = match chord.key {
+        .Character(character) => uppercased_unicode(scalar_to_str(character))
+        .Number(10) => "0"
+        .Number(number) => "$number"
+        .Code(code) => Key.code_keycap(code)
+    }
+    caps.push(move key)
+    caps
+}
+
+/// Parses `alt+shift+left`, `cmd+ctrl+1`, `alt+-`, or `option+=`: modifiers and one key,
+/// joined by `+`. A trailing `++` is the `+` key.
+pub fn Chord.parse(source: str) -> Chord fails { Shortcuts.Error } {
+    let stripped = std.text.with_capacity(source.len())
+    let at: u64 = 0
+    while at < source.len() {
+        let decoded = std.text.decode_char(source, at)
+        if !std.text.is_whitespace(decoded.c) {
+            std.text.push_char(mut stripped, decoded.c)
+        }
+        at += decoded.len
+    }
+    let compact = std.text.lower(stripped)
+    let split: std.text.Pair = if compact.ends_with("++") {
+        let prefix: view str = compact[0..(compact.len() - 2)]
+        std.text.Pair { before: prefix.to_owned(), after: "+" }
+    } else {
+        try {
+            std.text.rsplit_once(compact, "+")?
+        } catch {
+            std.NotFound { .. } => std.text.Pair { before: "", after: compact.clone() }
+        }
+    }
+    let modifiers = Modifiers {}
+    for name in split.before.split("+") {
+        if name.is_empty() {
+            continue
+        }
+        let duplicate = if name == "alt" || name == "opt" || name == "option" {
+            let was_set = modifiers.option
+            modifiers.option = true
+            was_set
+        } else if name == "cmd" || name == "command" {
+            let was_set = modifiers.command
+            modifiers.command = true
+            was_set
+        } else if name == "ctrl" || name == "control" {
+            let was_set = modifiers.control
+            modifiers.control = true
+            was_set
+        } else if name == "shift" {
+            let was_set = modifiers.shift
+            modifiers.shift = true
+            was_set
+        } else {
+            let quoted = format_debug_str(name)
+            fail Shortcuts.Error {
+                message: "unknown modifier $quoted; expected alt, cmd, ctrl, or shift"
+            }
+        }
+        if duplicate {
+            let quoted = format_debug_str(name)
+            fail Shortcuts.Error { message: "modifier $quoted appears twice" }
+        }
+    }
+    if !modifiers.can_bind() {
+        fail Shortcuts.Error { message: "needs at least one of alt, cmd, or ctrl" }
+    }
+    Chord {
+        modifiers
+        key: Key.parse(split.after)?
+    }
+}
+
+/// A single non-modifier key in a shortcut chord.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Key {
+    /// A character, found on whatever key types it in the active keyboard layout.
+    Character { character: std.text.Char }
+    /// A number-row key, 1 through 10 (the `0` key), by physical position.
+    Number { number: u8 }
+    /// A key that types no character (arrows, Return, F-keys), by macOS virtual key code.
+    Code { code: u16 }
+}
+
+priv struct NamedKeyCode {
+    priv primary: str
+    priv alias: Option<str>
+    priv code: u16
+}
+
+/// macOS virtual key codes (`kVK_*`) of the keys that type no character.
+priv const NAMED_KEY_CODES: [NamedKeyCode; 14] = [
+    NamedKeyCode { primary: "left", alias: .None, code: 0x7b },
+    NamedKeyCode { primary: "right", alias: .None, code: 0x7c },
+    NamedKeyCode { primary: "down", alias: .None, code: 0x7d },
+    NamedKeyCode { primary: "up", alias: .None, code: 0x7e },
+    NamedKeyCode { primary: "return", alias: .Some("enter"), code: 0x24 },
+    NamedKeyCode { primary: "tab", alias: .None, code: 0x30 },
+    NamedKeyCode { primary: "space", alias: .None, code: 0x31 },
+    NamedKeyCode { primary: "backspace", alias: .Some("delete"), code: 0x33 },
+    NamedKeyCode { primary: "escape", alias: .Some("esc"), code: 0x35 },
+    NamedKeyCode { primary: "forwarddelete", alias: .None, code: 0x75 },
+    NamedKeyCode { primary: "home", alias: .None, code: 0x73 },
+    NamedKeyCode { primary: "end", alias: .None, code: 0x77 },
+    NamedKeyCode { primary: "pageup", alias: .None, code: 0x74 },
+    NamedKeyCode { primary: "pagedown", alias: .None, code: 0x79 },
+]
+
+priv const FUNCTION_KEY_CODES: [u16; 12] = [
+    0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f,
+]
+
+priv fn scalar_to_str(character: std.text.Char) -> str {
+    let out = std.text.with_capacity(4)
+    std.text.push_char(mut out, character)
+    out
+}
+
+/// The name `config.toml` uses for a key that types no character.
+priv fn key_code_name(code: u16) -> Option<str> {
+    for index in 0..FUNCTION_KEY_CODES.len() {
+        if FUNCTION_KEY_CODES[index] == code {
+            return .Some("f${index + 1}")
+        }
+    }
+    for entry in NAMED_KEY_CODES {
+        if entry.code == code {
+            return .Some(entry.primary.clone())
+        }
+    }
+    .None
+}
+
+priv fn Key.code_keycap(code: u16) -> str {
+    let .Some(name) = key_code_name(code) else {
+        return "#$code"
+    }
+    if name == "left" { "←" }
+    else if name == "right" { "→" }
+    else if name == "down" { "↓" }
+    else if name == "up" { "↑" }
+    else if name == "return" { "↩" }
+    else if name == "tab" { "Tab" }
+    else if name == "space" { "Space" }
+    else if name == "backspace" { "⌫" }
+    else if name == "escape" { "esc" }
+    else if name == "forwarddelete" { "⌦" }
+    else if name == "home" { "↖" }
+    else if name == "end" { "↘" }
+    else if name == "pageup" { "⇞" }
+    else if name == "pagedown" { "⇟" }
+    else { std.text.upper(name) }
+}
+
+priv fn Key.parse(name: str) -> Key fails { Shortcuts.Error } {
+    if name.is_empty() {
+        fail Shortcuts.Error { message: "is missing a key" }
+    }
+    let decoded = std.text.decode_char(name, 0)
+    if decoded.len == name.len() {
+        if decoded.c == '0' {
+            return .Number(10)
+        }
+        if decoded.c >= '1' && decoded.c <= '9' {
+            return .Number((decoded.c - '0').to_u8())
+        }
+        return .Character(decoded.c)
+    }
+    if name.starts_with("f") {
+        let rest_view: view str = name[1..name.len()]
+        let rest = rest_view.to_owned()
+        let parsed: Option<u64> = try {
+            .Some(std.text.parse_u64(rest)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        if parsed is .Some(number) {
+            if number >= 1 && number <= FUNCTION_KEY_CODES.len() {
+                return .Code(FUNCTION_KEY_CODES[number - 1])
+            }
+        }
+    }
+    for entry in NAMED_KEY_CODES {
+        if entry.primary == name {
+            return .Code(entry.code)
+        }
+        if entry.alias is .Some(alias) {
+            if alias == name {
+                return .Code(entry.code)
+            }
+        }
+    }
+    let quoted = format_debug_str(name)
+    fail Shortcuts.Error { message: "unknown key $quoted" }
+}
+
+/// Single source of truth for non-workspace built-in default shortcuts.
+///
+/// Used by both `is_built_in_chord` and the Settings Shortcuts catalog so default chords never
+/// drift between the engine and the UI.
+pub const BUILT_IN_ACTION_DEFAULTS: [Shortcuts.BuiltInAction; 17] = [
+    Shortcuts.BuiltInAction { command: "back-and-forth", shift: .Base, key: .Code(0x30) },
+    Shortcuts.BuiltInAction { command: "move-workspace next", shift: .Shifted, key: .Code(0x30) },
+    Shortcuts.BuiltInAction { command: "focus next", shift: .Base, key: .Character(std.text.Char('`')) },
+    Shortcuts.BuiltInAction { command: "focus prev", shift: .Shifted, key: .Character(std.text.Char('`')) },
+    Shortcuts.BuiltInAction { command: "focus left", shift: .Base, key: .Character(std.text.Char('h')) },
+    Shortcuts.BuiltInAction { command: "focus down", shift: .Base, key: .Character(std.text.Char('j')) },
+    Shortcuts.BuiltInAction { command: "focus up", shift: .Base, key: .Character(std.text.Char('k')) },
+    Shortcuts.BuiltInAction { command: "focus right", shift: .Base, key: .Character(std.text.Char('l')) },
+    Shortcuts.BuiltInAction { command: "move-direction left", shift: .Shifted, key: .Character(std.text.Char('h')) },
+    Shortcuts.BuiltInAction { command: "move-direction down", shift: .Shifted, key: .Character(std.text.Char('j')) },
+    Shortcuts.BuiltInAction { command: "move-direction up", shift: .Shifted, key: .Character(std.text.Char('k')) },
+    Shortcuts.BuiltInAction { command: "move-direction right", shift: .Shifted, key: .Character(std.text.Char('l')) },
+    Shortcuts.BuiltInAction { command: "layout", shift: .Base, key: .Character(std.text.Char('/')) },
+    Shortcuts.BuiltInAction { command: "resize shrink", shift: .Base, key: .Character(std.text.Char('-')) },
+    Shortcuts.BuiltInAction { command: "resize grow", shift: .Base, key: .Character(std.text.Char('=')) },
+    Shortcuts.BuiltInAction { command: "float", shift: .Shifted, key: .Code(0x31) },
+    Shortcuts.BuiltInAction { command: "fullscreen", shift: .Shifted, key: .Character(std.text.Char('f')) },
+]
+
+/// Returns the built-in `(ShiftLayer, Key)` default for `command`, if any.
+pub fn built_in_action_default(command: str) -> Option<(ShiftLayer, Key)> {
+    for entry in BUILT_IN_ACTION_DEFAULTS {
+        if entry.command == command {
+            return .Some((entry.shift, entry.key))
+        }
+    }
+    .None
+}
+
+/// The enabled named workspace whose letter `key` types, if any.
+pub fn named_workspace_for_key(named_workspaces: [WorkspaceId], key: Key) -> Option<WorkspaceId> {
+    let .Character(character) = key else {
+        return .None
+    }
+    if character >= 128 {
+        return .None
+    }
+    let upper = std.text.ascii_upper(character.to_u8())
+    for workspace in named_workspaces {
+        if workspace.letter() == .Some(upper) {
+            return .Some(workspace)
+        }
+    }
+    .None
+}
+
+/// Built-in default chord for a non-workspace `command` under `base`, ignoring
+/// `shortcuts.defaults` and enabled named-workspace claims.
+pub fn Shortcuts.raw_action_default_chord(base: Modifiers, command: str) -> Option<Chord> {
+    let .Some((shift, key)) = built_in_action_default(command) else {
+        return .None
+    }
+    .Some(Chord { modifiers: base.with_shift_layer(shift), key })
+}
+
+/// Active built-in default chord for a non-workspace `command` under `shortcuts`, or `.None` when
+/// `shortcuts.defaults` is `false`, `command` has no built-in default, or an enabled named
+/// workspace claims its letter.
+pub fn Shortcuts.action_default_chord(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    command: str,
+) -> Option<Chord> {
+    if !shortcuts.defaults {
+        return .None
+    }
+    let .Some(chord) = Shortcuts.raw_action_default_chord(shortcuts.modifier, command) else {
+        return .None
+    }
+    if named_workspace_for_key(named_workspaces, chord.key).is_some() {
+        return .None
+    }
+    .Some(chord)
+}
+
+/// Returns the built-in default chord for switching to (`.Base`) or moving a window to
+/// (`.Shifted`) `workspace` under `base`.
+pub fn Shortcuts.workspace_default_chord(
+    base: Modifiers,
+    shift: ShiftLayer,
+    workspace: WorkspaceId,
+) -> Option<Chord> {
+    let key: Key = match workspace.number() {
+        .Some(number) => .Number(number)
+        .None => match workspace.letter() {
+            .Some(letter) => .Character(std.text.Char(std.text.ascii_lower(letter).to_u32()))
+            .None => return .None
+        }
+    }
+    .Some(Chord { modifiers: base.with_shift_layer(shift), key })
+}
+
+/// Whether `chord` is a built-in default shortcut under `base` (with `named_workspaces`
+/// enabled), i.e. a shortcut that moves when `[shortcuts] modifier` changes.
+///
+/// Fixed Lab chords such as Scratchpad's `alt+\` and `alt+shift+\` do not follow
+/// `[shortcuts] modifier` and return `false`.
+pub fn is_built_in_chord(chord: Chord, base: Modifiers, named_workspaces: [WorkspaceId]) -> bool {
+    let shift: ShiftLayer = if chord.modifiers == base {
+        .Base
+    } else if chord.modifiers == base.with_shift() {
+        .Shifted
+    } else {
+        return false
+    }
+    if chord.key is .Number(number) {
+        if number >= 1 && number <= 10 {
+            return true
+        }
+    }
+    if named_workspace_for_key(named_workspaces, chord.key).is_some() {
+        return true
+    }
+    for entry in BUILT_IN_ACTION_DEFAULTS {
+        if entry.shift == shift && entry.key == chord.key {
+            return true
+        }
+    }
+    false
+}
+
+/// Platform-neutral fallback for what `key` types with Shift held on the active keyboard layout.
+///
+/// Always returns `.None` in the zero-capability core; live macOS `TIS`/`UCKeyTranslate` layout
+/// lookup lives in `spaceman.macos`.
+pub fn shifted_character(key: Key) -> Option<std.text.Char> {
+    let _ = key
+    .None
+}
+
+/// What a binding does. The vocabulary is `spaceman ctl`'s.
+@derive(Eq, Show)
+pub enum Shortcuts.Command {
+    Switch { workspace: WorkspaceId }
+    Move { workspace: WorkspaceId }
+    MoveFollow { workspace: WorkspaceId }
+    /// Show the next or previous workspace of the focused display (the Workspace Steps Lab).
+    SwitchStep { step: WorkspaceStep }
+    /// Send the focused window one workspace along its display (the Workspace Steps Lab).
+    MoveStep { step: WorkspaceStep }
+    MoveStepFollow { step: WorkspaceStep }
+    /// Send the focused window's active tab to a workspace (`move-tab`).
+    MoveTab { workspace: WorkspaceId }
+    MoveTabFollow { workspace: WorkspaceId }
+    BackAndForth
+    MoveWorkspace { target: DisplayTarget }
+    Focus { direction: Direction }
+    FocusNext
+    FocusPrev
+    /// Focus the most recently focused other window on the focused workspace.
+    FocusRecent
+    MoveDirection { direction: Direction }
+    Layout
+    Fullscreen
+    Float
+    /// Pin the focused window on every workspace of its display, or unpin it.
+    Pin
+    Resize { direction: ResizeDirection }
+    /// Resize the focused window to this width (`Horizontal`) or height (`Vertical`) in points.
+    ResizeTo { axis: Axis, points: i32 }
+    Balance
+    Retile
+}
+
+pub const COMMAND_USAGE: str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none"
+
+/// `[shortcuts]` as decoded from configuration before validation.
+@derive(Eq, Show)
+pub struct Shortcuts.Raw {
+    pub defaults: bool = true
+    pub modifier: Option<str> = .None
+    pub option_click_keep_visible: bool = true
+    pub bindings: std.BTreeMap<str, str>
+}
+
+pub fn Shortcuts.Raw.default() -> Shortcuts.Raw {
+    Shortcuts.Raw {
+        defaults: true
+        modifier: .None
+        option_click_keep_visible: true
+        bindings: std.BTreeMap.new()
+    }
+}
+
+impl std.Default for Shortcuts.Raw {
+    fn default() -> Shortcuts.Raw { Shortcuts.Raw.default() }
+}
+
+/// Validates and parses a raw `[shortcuts]` table into `Shortcuts`.
+pub fn Shortcuts.Raw.parse(raw: Shortcuts.Raw) -> Shortcuts fails { Shortcuts.Error } {
+    let modifier = match raw.modifier {
+        .Some(source) => try {
+            Modifiers.parse(source)?
+        } catch {
+            Shortcuts.Error { message } =>
+                fail Shortcuts.Error { message: "shortcuts.$message" }
+        }
+        .None => Modifiers.OPTION
+    }
+    let bindings = Vec.with_capacity<Shortcuts.Binding>(raw.bindings.len())
+    let entries = raw.bindings.entries_cloned()
+    for (chord_source, command_source) in move entries {
+        let chord = try {
+            Chord.parse(chord_source)?
+        } catch {
+            Shortcuts.Error { message } => {
+                let quoted = format_debug_str(chord_source)
+                fail Shortcuts.Error { message: "shortcut $quoted: $message" }
+            }
+        }
+        for existing in bindings {
+            if existing.chord == chord {
+                let first = format_debug_str(existing.source)
+                let second = format_debug_str(chord_source)
+                fail Shortcuts.Error {
+                    message: "shortcuts $first and $second are the same chord"
+                }
+            }
+        }
+        let command = try {
+            Shortcuts.Command.parse(command_source)?
+        } catch {
+            Shortcuts.Error { message } => {
+                let quoted = format_debug_str(chord_source)
+                fail Shortcuts.Error { message: "shortcut $quoted: $message" }
+            }
+        }
+        bindings.push(Shortcuts.Binding {
+            chord
+            command: move command
+            source: move chord_source
+        })
+    }
+    // Automatic tiling needs at least one shortcut, so an empty keymap is a config error
+    // rather than a silently paused agent.
+    if !raw.defaults && (bindings.all { binding => binding.command.is_none() }) {
+        fail Shortcuts.Error {
+            message: "shortcuts.defaults = false needs at least one binding with a command"
+        }
+    }
+    Shortcuts {
+        defaults: raw.defaults
+        modifier
+        option_click_keep_visible: raw.option_click_keep_visible
+        bindings: move bindings
+        scratchpad: false
+    }
+}
+
+
+priv fn Shortcuts.parse_workspace(value: str) -> WorkspaceId fails { Shortcuts.Error } {
+    match try WorkspaceId.parse(value) {
+        .Ok(workspace) => workspace
+        .Err(err) => fail Shortcuts.Error { message: err.to_str() }
+    }
+}
+
+priv fn Shortcuts.parse_direction(value: str) -> Direction fails { Shortcuts.Error } {
+    match try Direction.parse(value) {
+        .Ok(direction) => direction
+        .Err(err) => fail Shortcuts.Error { message: err.to_str() }
+    }
+}
+
+priv fn Shortcuts.unknown_command(trimmed: str) -> Shortcuts.Error {
+    let quoted = format_debug_str(trimmed)
+    Shortcuts.Error { message: "unknown command $quoted; expected $COMMAND_USAGE" }
+}
+
+/// Parses a command in `spaceman ctl` syntax, or `none` to unbind.
+pub fn Shortcuts.Command.parse(source: str) -> Option<Shortcuts.Command> fails { Shortcuts.Error } {
+    let trimmed = trimmed_unicode(source)
+    let move_ws_prefix = "move-workspace"
+    if trimmed.starts_with(move_ws_prefix) {
+        let rest_view: view str = trimmed[move_ws_prefix.len()..trimmed.len()]
+        let rest = rest_view.to_owned()
+        if rest.is_empty() || std.text.is_whitespace(std.text.decode_char(rest, 0).c) {
+            let arg = trimmed_unicode(rest)
+            let target: DisplayTarget = if arg.is_empty() || arg == "next" {
+                .Next
+            } else if arg == "prev" {
+                .Prev
+            } else {
+                .Selector(DisplaySelector.parse(arg))
+            }
+            return .Some(.MoveWorkspace(move target))
+        }
+    }
+    let parts = split_unicode_whitespace(trimmed)
+    let command: Shortcuts.Command = if parts.len() == 1 {
+        if parts[0] == "none" { return .None }
+        else if parts[0] == "back-and-forth" { .BackAndForth }
+        else if parts[0] == "layout" { .Layout }
+        else if parts[0] == "fullscreen" { .Fullscreen }
+        else if parts[0] == "float" { .Float }
+        else if parts[0] == "pin" { .Pin }
+        else if parts[0] == "balance" { .Balance }
+        else if parts[0] == "retile" { .Retile }
+        else { fail Shortcuts.unknown_command(trimmed) }
+    } else if parts.len() == 2 {
+        if parts[0] == "switch" {
+            match WorkspaceStep.parse(parts[1]) {
+                .Some(step) => .SwitchStep(step)
+                .None => .Switch(Shortcuts.parse_workspace(parts[1])?)
+            }
+        } else if parts[0] == "move" {
+            match WorkspaceStep.parse(parts[1]) {
+                .Some(step) => .MoveStep(step)
+                .None => .Move(Shortcuts.parse_workspace(parts[1])?)
+            }
+        } else if parts[0] == "move-tab" {
+            .MoveTab(Shortcuts.parse_workspace(parts[1])?)
+        } else if parts[0] == "focus" {
+            if parts[1] == "next" { .FocusNext }
+            else if parts[1] == "prev" { .FocusPrev }
+            else if parts[1] == "recent" { .FocusRecent }
+            else { .Focus(Shortcuts.parse_direction(parts[1])?) }
+        } else if parts[0] == "move-direction" {
+            .MoveDirection(Shortcuts.parse_direction(parts[1])?)
+        } else if parts[0] == "resize" && parts[1] == "shrink" {
+            .Resize(.Shrink)
+        } else if parts[0] == "resize" && parts[1] == "grow" {
+            .Resize(.Grow)
+        } else {
+            fail Shortcuts.unknown_command(trimmed)
+        }
+    } else if parts.len() == 3 {
+        if parts[0] == "move" && (parts[2] == "--follow" || parts[1] == "--follow") {
+            let target_index: u64 = if parts[2] == "--follow" { 1 } else { 2 }
+            match WorkspaceStep.parse(parts[target_index]) {
+                .Some(step) => .MoveStepFollow(step)
+                .None => .MoveFollow(Shortcuts.parse_workspace(parts[target_index])?)
+            }
+        } else if parts[0] == "move-tab" && (parts[2] == "--follow" || parts[1] == "--follow") {
+            let target_index: u64 = if parts[2] == "--follow" { 1 } else { 2 }
+            .MoveTabFollow(Shortcuts.parse_workspace(parts[target_index])?)
+        } else if parts[0] == "resize" {
+            let (axis, points) = match try parse_resize_to(parts[1], parts[2]) {
+                .Ok(pair) => pair
+                .Err(err) => fail Shortcuts.Error { message: err.to_str() }
+            }
+            .ResizeTo { axis, points }
+        } else {
+            fail Shortcuts.unknown_command(trimmed)
+        }
+    } else {
+        fail Shortcuts.unknown_command(trimmed)
+    }
+    .Some(move command)
+}
+
+/// The workspace this command needs enabled, if any.
+pub fn Shortcuts.Command.workspace(command: Shortcuts.Command) -> Option<WorkspaceId> {
+    match command {
+        .Switch(workspace)
+        | .Move(workspace)
+        | .MoveFollow(workspace)
+        | .MoveTab(workspace)
+        | .MoveTabFollow(workspace) => .Some(workspace)
+        .SwitchStep(_)
+        | .MoveStep(_)
+        | .MoveStepFollow(_)
+        | .BackAndForth
+        | .MoveWorkspace(_)
+        | .Focus(_)
+        | .FocusNext
+        | .FocusPrev
+        | .FocusRecent
+        | .MoveDirection(_)
+        | .Layout
+        | .Fullscreen
+        | .Float
+        | .Pin
+        | .Resize(_)
+        | .ResizeTo
+        | .Balance
+        | .Retile => .None
+    }
+}
+
+/// A short description for logs, matching the built-in shortcuts' wording.
+pub fn Shortcuts.Command.description(command: Shortcuts.Command) -> str {
+    match command {
+        .Switch(workspace) => "switch workspace $workspace"
+        .Move(workspace) => "move window to workspace $workspace"
+        .MoveFollow(workspace) => "move window to workspace $workspace and follow"
+        .SwitchStep(.Next) => "switch to next workspace on display"
+        .SwitchStep(.Prev) => "switch to previous workspace on display"
+        .MoveStep(.Next) => "move window to next workspace on display"
+        .MoveStep(.Prev) => "move window to previous workspace on display"
+        .MoveStepFollow(.Next) => "move window to next workspace on display and follow"
+        .MoveStepFollow(.Prev) => "move window to previous workspace on display and follow"
+        .MoveTab(workspace) => "move tab to workspace $workspace"
+        .MoveTabFollow(workspace) => "move tab to workspace $workspace and follow"
+        .BackAndForth => "workspace back-and-forth"
+        .MoveWorkspace(.Next) => "move workspace to next display"
+        .MoveWorkspace(.Prev) => "move workspace to previous display"
+        .MoveWorkspace(.Selector(selector)) => "move workspace to display ${selector.to_str()}"
+        .Focus(direction) => "focus $direction"
+        .FocusNext => "cycle workspace windows"
+        .FocusPrev => "cycle workspace windows backward"
+        .FocusRecent => "focus the last used window"
+        .MoveDirection(direction) => "move window $direction"
+        .Layout => "toggle layout"
+        .Fullscreen => "toggle fullscreen layout"
+        .Float => "toggle floating window"
+        .Pin => "toggle pinned window"
+        .Resize(.Shrink) => "shrink layout"
+        .Resize(.Grow) => "grow layout"
+        .ResizeTo { axis: .Horizontal, points } => "resize focused window to $points wide"
+        .ResizeTo { axis: .Vertical, points } => "resize focused window to $points tall"
+        .Balance => "balance layout"
+        .Retile => "retile"
+    }
+}

@@ -1,0 +1,1208 @@
+/// Tests for `InputSupervisor`, `InputPort.Memory`, `DeliveryWatch`, `OverlayHold`, hold/reload
+/// policy, and `SecureInputWatch` on a stepped clock with zero Carbon, key tap, or wall time.
+namespace spaceman
+
+/// Virtual key for 1 on the number row; Workspace 1's shortcuts use it on every layout.
+priv const SUPERVISOR_KEY_1: u32 = 0x12
+
+@derive(Copy, Eq, Show)
+priv enum SampleSupervisorDefaults {
+    Include
+    Omit
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleLayoutHealth {
+    Readable
+    Unreadable
+}
+
+priv struct FakeInputState {
+    priv layout: Option<KeyboardLayout>
+    /// Fail this many coming registrations.
+    priv fail_registrations: u64
+    priv layout_health: SampleLayoutHealth
+    priv registrations: u64
+    priv live: std.BTreeSet<HotkeyRegistrationId>
+    priv max_concurrent_live: u64
+    priv unknown_unregisters: u64
+    priv listening: bool
+    priv secure_input: SecureInputReading
+    priv holder: Option<SecureInputHolder>
+    priv pointer: InputPort.PointerModifiers
+    priv logs: Vec<str>
+    priv journal: Vec<JournalEvent>
+    priv toasts: Vec<str>
+    priv menu: Vec<Option<str>>
+}
+
+priv fn fake_input_state_new() -> FakeInputState {
+    FakeInputState {
+        layout: .None
+        fail_registrations: 0
+        layout_health: .Readable
+        registrations: 0
+        live: std.BTreeSet.new()
+        max_concurrent_live: 0
+        unknown_unregisters: 0
+        listening: false
+        secure_input: .Inactive
+        holder: .None
+        pointer: InputPort.PointerModifiers { modifiers: Modifiers.default(), mouse: .Up }
+        logs: []
+        journal: []
+        toasts: []
+        menu: []
+    }
+}
+
+priv service InputPort.TestControl {
+    fn set_layout(layout: Option<KeyboardLayout>)
+    fn set_fail_registrations(count: u64)
+    fn set_layout_health(health: SampleLayoutHealth)
+    fn set_secure_input(reading: SecureInputReading)
+    fn set_holder(holder: Option<SecureInputHolder>)
+    fn set_pointer(pointer: InputPort.PointerModifiers)
+    fn registrations() -> u64
+    fn live_registrations() -> Vec<u64>
+    fn max_concurrent_live() -> u64
+    fn unknown_unregisters() -> u64
+    fn is_listening() -> bool
+    fn logged(needle: str) -> bool
+    fn journal_events() -> Vec<JournalEvent>
+    fn toasts() -> Vec<str>
+    fn menu_lines() -> Vec<Option<str>>
+}
+
+priv layer InputPort.Memory: InputPort, InputPort.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeInputState>> =
+        std.sync.Shared.new_mutex<FakeInputState>(fake_input_state_new())
+
+    fn plan(
+        workspaces: [WorkspaceId],
+        shortcuts: Shortcuts,
+    ) -> HotkeyPlan fails { InputPort.Error } {
+        let current = state.with_mutex { s =>
+            match s.layout {
+                .Some(layout) => layout.clone()
+                .None => sample_supervisor_layout()
+            }
+        }
+        match (try HotkeyPlan.build(current, workspaces, shortcuts)) {
+            .Ok(plan) => move plan
+            .Err(error) => fail InputPort.Error { kind: .Plan, message: move error.message }
+        }
+    }
+
+    fn register(
+        move plan: HotkeyPlan,
+    ) -> (HotkeyRegistrationId, HotkeyTable) fails { InputPort.Error } {
+        let assigned: Option<HotkeyRegistrationId> = state.with_mutex { mut s =>
+            if s.fail_registrations > 0 {
+                s.fail_registrations -= 1
+                .None
+            } else {
+                s.registrations += 1
+                let id = HotkeyRegistrationId.from_raw(s.registrations)
+                let _ = s.live.insert(id)
+                if s.live.len() > s.max_concurrent_live {
+                    s.max_concurrent_live = s.live.len()
+                }
+                .Some(id)
+            }
+        }
+        let .Some(id) = assigned else {
+            fail InputPort.Error { kind: .Register, message: "hotkey is unavailable (-9878)" }
+        }
+        (id, HotkeyTable.registered(move plan))
+    }
+
+    fn unregister(id: HotkeyRegistrationId) {
+        state.with_mutex { mut s =>
+            if !s.live.remove(id) {
+                s.unknown_unregisters += 1
+            }
+        }
+    }
+
+    fn layout() -> KeyboardLayout.Fingerprint fails { InputPort.Error } {
+        let result: Option<KeyboardLayout.Fingerprint> = state.with_mutex { s =>
+            if s.layout_health is .Unreadable {
+                .None
+            } else {
+                let current = match s.layout {
+                    .Some(layout) => layout.fingerprint().to_owned()
+                    .None => sample_supervisor_layout().fingerprint().to_owned()
+                }
+                .Some(move current)
+            }
+        }
+        let .Some(fingerprint) = move result else {
+            fail InputPort.Error { kind: .Layout, message: "no keyboard layout" }
+        }
+        move fingerprint
+    }
+
+    fn listen() {
+        state.with_mutex { mut s => s.listening = true }
+    }
+
+    fn secure_input() -> bool {
+        state.with_mutex { s => s.secure_input is .Active }
+    }
+
+    fn secure_input_holder() -> Option<SecureInputHolder> {
+        state.with_mutex { s => s.holder.clone() }
+    }
+
+    fn modifiers() -> InputPort.PointerModifiers {
+        state.with_mutex { s => s.pointer }
+    }
+
+    fn log(line: str) {
+        state.with_mutex { mut s => s.logs.push(line.clone()) }
+    }
+
+    fn journal(move event: JournalEvent) {
+        let slot: Option<JournalEvent> = .Some(move event)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.journal.push(move item)
+            }
+        }
+    }
+
+    fn toast(message: str) {
+        state.with_mutex { mut s => s.toasts.push(message.clone()) }
+    }
+
+    fn menu_line(line: Option<str>) {
+        state.with_mutex { mut s => s.menu.push(line.clone()) }
+    }
+
+    fn set_layout(layout: Option<KeyboardLayout>) {
+        state.with_mutex { mut s => s.layout = layout.clone() }
+    }
+
+    fn set_fail_registrations(count: u64) {
+        state.with_mutex { mut s => s.fail_registrations = count }
+    }
+
+    fn set_layout_health(health: SampleLayoutHealth) {
+        state.with_mutex { mut s => s.layout_health = health }
+    }
+
+    fn set_secure_input(reading: SecureInputReading) {
+        state.with_mutex { mut s => s.secure_input = reading }
+    }
+
+    fn set_holder(holder: Option<SecureInputHolder>) {
+        state.with_mutex { mut s => s.holder = holder.clone() }
+    }
+
+    fn set_pointer(pointer: InputPort.PointerModifiers) {
+        state.with_mutex { mut s => s.pointer = pointer }
+    }
+
+    fn registrations() -> u64 {
+        state.with_mutex { s => s.registrations }
+    }
+
+    fn live_registrations() -> Vec<u64> {
+        state.with_mutex { s =>
+            let ids = s.live.to_vec_cloned()
+            let out: Vec<u64> = []
+            for id in move ids {
+                out.push(id.raw())
+            }
+            out
+        }
+    }
+
+    fn max_concurrent_live() -> u64 {
+        state.with_mutex { s => s.max_concurrent_live }
+    }
+
+    fn unknown_unregisters() -> u64 {
+        state.with_mutex { s => s.unknown_unregisters }
+    }
+
+    fn is_listening() -> bool {
+        state.with_mutex { s => s.listening }
+    }
+
+    fn logged(needle: str) -> bool {
+        state.with_mutex { s =>
+            for line in s.logs {
+                if line.contains(needle) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+
+    fn journal_events() -> Vec<JournalEvent> {
+        state.with_mutex { s => s.journal.clone() }
+    }
+
+    fn toasts() -> Vec<str> {
+        state.with_mutex { s => s.toasts.clone() }
+    }
+
+    fn menu_lines() -> Vec<Option<str>> {
+        state.with_mutex { s => s.menu.clone() }
+    }
+}
+
+priv fn sample_supervisor_layout() -> KeyboardLayout {
+    let primary: [KeyboardLayout.KeyOutput; 9] = [
+        KeyboardLayout.KeyOutput { key_code: 0x04, character: std.text.Char('h') },
+        KeyboardLayout.KeyOutput { key_code: 0x26, character: std.text.Char('j') },
+        KeyboardLayout.KeyOutput { key_code: 0x28, character: std.text.Char('k') },
+        KeyboardLayout.KeyOutput { key_code: 0x25, character: std.text.Char('l') },
+        KeyboardLayout.KeyOutput { key_code: 0x0b, character: std.text.Char('b') },
+        KeyboardLayout.KeyOutput { key_code: 0x09, character: std.text.Char('v') },
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('=') },
+        KeyboardLayout.KeyOutput { key_code: 0x18, character: std.text.Char('+'), shift: true },
+        KeyboardLayout.KeyOutput { key_code: 0x45, character: std.text.Char('+') },
+    ]
+    let empty: Vec<KeyboardLayout.KeyOutput> = []
+    sample_keyboard_layout(primary, empty)
+}
+
+priv fn sample_supervisor_shortcuts(
+    defaults: SampleSupervisorDefaults,
+    modifier: Option<str>,
+    bindings: [(str, str)],
+) -> Shortcuts fails { Shortcuts.Error } {
+    let raw = Shortcuts.Raw.default()
+    raw.defaults = defaults is .Include
+    raw.modifier = modifier.clone()
+    for (chord, command) in bindings {
+        let _ = raw.bindings.insert(chord.clone(), command.clone())
+    }
+    raw.parse()?
+}
+
+priv fn sample_supervisor_start_instant() -> std.time.Instant {
+    std.time.Instant { ns: 100_000_000_000 }
+}
+
+priv fn sample_supervisor_at(start: std.time.Instant, millis: u64) -> std.time.Instant {
+    std.time.Instant { ns: start.ns + millis * 1_000_000 }
+}
+
+priv fn sample_supervisor_new(move shortcuts: Shortcuts) -> InputSupervisor {
+    InputSupervisor.new(WorkspaceId.numbered(), move shortcuts, .Disabled)
+}
+
+priv fn sample_supervisor_started(
+    move shortcuts: Shortcuts,
+) -> InputSupervisor needs { InputPort } fails { InputPort.Error } {
+    let input = sample_supervisor_new(move shortcuts)
+    input.start()?
+    input
+}
+
+priv fn sample_supervisor_workspace(number: u8) -> WorkerAction fails { WorkspaceId.Error } {
+    .SwitchWorkspace { workspace: WorkspaceId.new(number)? }
+}
+
+priv fn sample_supervisor_id_for(
+    input: InputSupervisor,
+    key_code: u32,
+    modifiers: u32,
+) -> u32 fails { NotFound } {
+    let found: Option<u32> = match input.keys {
+        .Live { table, .. } => table.id_for(key_code, modifiers)
+        .Off | .Held => .None
+    }
+    found.get()?
+}
+
+priv fn sample_supervisor_option_chord(key_code: u32, modifiers: u32) -> KeyEvent {
+    .OptionChord { key_code, modifiers }
+}
+
+priv fn sample_supervisor_holder(name: str) -> Option<SecureInputHolder> {
+    .Some(SecureInputHolder { pid: 812, name: .Some(name.clone()) })
+}
+
+priv fn sample_supervisor_assert_clean_registrations(
+    expected_live: [u64],
+) needs { InputPort.TestControl, std.r#test.Asserts } {
+    let live = InputPort.TestControl.live_registrations()
+    assert live.len() == expected_live.len()
+    for index in 0..expected_live.len() {
+        assert live[index] == expected_live[index]
+    }
+    assert InputPort.TestControl.max_concurrent_live() <= 1
+    assert InputPort.TestControl.unknown_unregisters() == 0
+}
+
+priv fn sample_supervisor_press_flags(
+    mut watch: SecureInputWatch,
+    start: std.time.Instant,
+    millis: u64,
+    mut unexpected_calls: u64,
+) -> Option<(bool, bool)> {
+    if watch.needs_holder_on_option(.Active, OPTION_KEY, .Pauses) {
+        unexpected_calls += 1
+    }
+    let blocked = watch.apply_option_pressed(
+        sample_supervisor_at(start, millis),
+        .Active,
+        OPTION_KEY,
+        .Pauses,
+        .None,
+    )
+    match blocked {
+        .Some(entry) => .Some((entry.toast, entry.journal))
+        .None => .None
+    }
+}
+
+// --- delivery.blood (oracle: input_supervisor/delivery.rs) ---
+
+test "a delivery after the press is not a miss" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_pressed(mut watch, 3, start)
+    delivery_watch_delivered(mut watch, 3, sample_supervisor_at(start, 5))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 2_000)) == .None
+}
+
+test "a delivery before the press is not a miss" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_delivered(mut watch, 3, start)
+    delivery_watch_pressed(mut watch, 3, sample_supervisor_at(start, 5))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 2_000)) == .None
+}
+
+test "an undelivered press is reported once after the deadline" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_pressed(mut watch, 3, start)
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 100)) == .None
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 800)) == .Some(3)
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 900)) == .None
+}
+
+test "an old delivery does not cover a later press" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_delivered(mut watch, 3, start)
+    delivery_watch_pressed(mut watch, 3, sample_supervisor_at(start, 1_000))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 2_000)) == .Some(3)
+}
+
+test "one delivery covers only one press" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_delivered(mut watch, 3, start)
+    delivery_watch_pressed(mut watch, 3, sample_supervisor_at(start, 5))
+    delivery_watch_pressed(mut watch, 3, sample_supervisor_at(start, 10))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 1_000)) == .Some(3)
+}
+
+test "a different hotkey does not cover the press" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_pressed(mut watch, 3, start)
+    delivery_watch_delivered(mut watch, 4, sample_supervisor_at(start, 5))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 1_000)) == .Some(3)
+}
+
+test "a second press within the deadline does not drop watching the first" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_pressed(mut watch, 3, start)
+    delivery_watch_pressed(mut watch, 4, sample_supervisor_at(start, 100))
+    delivery_watch_delivered(mut watch, 4, sample_supervisor_at(start, 105))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 749)) == .None
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 750)) == .Some(3)
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 1_000)) == .None
+}
+
+test "multiple missed presses report in fifo order and respect the cap" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    for id in 1u32..=10u32 {
+        delivery_watch_pressed(mut watch, id, sample_supervisor_at(start, id.to_u64() * 10))
+    }
+    let missed: Vec<u32> = []
+    while delivery_watch_missed(mut watch, sample_supervisor_at(start, 2_000)) is .Some(id) {
+        missed.push(id)
+    }
+    let expected: Vec<u32> = [3, 4, 5, 6, 7, 8, 9, 10]
+    assert missed == expected
+}
+
+test "rapid early deliveries each match their own press" {
+    let start = sample_supervisor_start_instant()
+    let watch = delivery_watch_new()
+    delivery_watch_delivered(mut watch, 3, start)
+    delivery_watch_delivered(mut watch, 4, sample_supervisor_at(start, 5))
+    delivery_watch_pressed(mut watch, 4, sample_supervisor_at(start, 10))
+    delivery_watch_pressed(mut watch, 3, sample_supervisor_at(start, 15))
+    assert delivery_watch_missed(mut watch, sample_supervisor_at(start, 2_000)) == .None
+}
+
+// --- hold.blood (oracle: input_supervisor/hold.rs) ---
+
+test "a recording holds for its limit and the tour for as long as it practices" {
+    assert supervisor_hold_reason(.None, .Idle) == .None
+    assert supervisor_hold_reason(.Some(std.time.millis(0)), .Idle) == .Some(.Recording)
+    // A recorder left listening gives the shortcuts back.
+    assert supervisor_hold_reason(.Some(recording_limit()), .Idle) == .None
+    // The tour's hold has no limit of its own, with or without a recording beside it.
+    assert supervisor_hold_reason(.None, .Practicing) == .Some(.Practicing)
+    assert supervisor_hold_reason(.Some(recording_limit()), .Practicing) == .Some(.Practicing)
+}
+
+test "a changed table reinstalls only registered hotkeys" {
+    let active = sample_supervisor_shortcuts(.Include, .None, [("alt+h", "none")])?
+    let rebound = sample_supervisor_shortcuts(.Include, .None, [("alt+h", "focus right")])?
+    assert supervisor_shortcut_change(active, rebound, .Live) == .Reinstall
+    assert supervisor_shortcut_change(active, rebound, .Off) == .Store
+    assert supervisor_shortcut_change(active, rebound, .Held) == .Defer
+}
+
+test "a respelled or untouched table is no change" {
+    let active = sample_supervisor_shortcuts(.Include, .None, [("alt+h", "none")])?
+    let respelled = sample_supervisor_shortcuts(.Include, .None, [("Option + H", "none")])?
+    assert supervisor_shortcut_change(active, respelled, .Live) == .Same
+    assert supervisor_shortcut_change(Shortcuts.default(), Shortcuts.default(), .Live) == .Same
+}
+
+// --- secure_input.blood (oracle: input_supervisor/secure_input.rs) ---
+
+test "a blip shorter than the threshold changes nothing" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    let resolved = 0u64
+    let millis = 0u64
+    while millis <= 125 {
+        let at = sample_supervisor_at(start, millis)
+        let holder: Option<SecureInputHolder> = if watch.needs_holder_on_poll(at, .Active) {
+            resolved += 1
+            sample_supervisor_holder("OpenCode")
+        } else {
+            .None
+        }
+        assert watch.apply_poll(at, .Active, move holder) == .None
+        millis += 25
+    }
+    // The holder is read once, when the episode starts.
+    assert resolved == 1
+    assert watch.long_holder() == .None
+    let end_at = sample_supervisor_at(start, 150)
+    assert !watch.needs_holder_on_poll(end_at, .Inactive)
+    assert watch.apply_poll(end_at, .Inactive, .None) == .None
+    assert watch.long_holder() == .None
+}
+
+test "a long episode reports once then its end" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    // macOS first names the frontmost app, then the real holder once it settles.
+    assert watch.needs_holder_on_poll(start, .Active)
+    assert watch.apply_poll(start, .Active, sample_supervisor_holder("Safari")) == .None
+    let before_long = sample_supervisor_at(start, 1_475)
+    assert !watch.needs_holder_on_poll(before_long, .Active)
+    assert watch.apply_poll(before_long, .Active, .None) == .None
+    let at_long = sample_supervisor_at(start, 1_500)
+    assert watch.needs_holder_on_poll(at_long, .Active)
+    let expected_long: Option<SecureInputWatch.Change> = .Some(.Long {
+        holder: sample_supervisor_holder("1Password")
+        held: secure_input_indicator_after()
+    })
+    assert watch.apply_poll(at_long, .Active, sample_supervisor_holder("1Password")) == expected_long
+    let expected_holder: Option<Option<SecureInputHolder>> =
+        .Some(sample_supervisor_holder("1Password"))
+    assert watch.long_holder() == expected_holder
+    let still_long = sample_supervisor_at(start, 9_000)
+    assert !watch.needs_holder_on_poll(still_long, .Active)
+    assert watch.apply_poll(still_long, .Active, .None) == .None
+    let at_end = sample_supervisor_at(start, 100_000)
+    assert !watch.needs_holder_on_poll(at_end, .Inactive)
+    let expected_end: Option<SecureInputWatch.Change> = .Some(.Ended {
+        holder: sample_supervisor_holder("1Password")
+        held: std.time.seconds(100)
+    })
+    assert watch.apply_poll(at_end, .Inactive, .None) == expected_end
+    assert watch.long_holder() == .None
+    // Staying off reports nothing more.
+    let after_end = sample_supervisor_at(start, 100_025)
+    assert !watch.needs_holder_on_poll(after_end, .Inactive)
+    assert watch.apply_poll(after_end, .Inactive, .None) == .None
+}
+
+test "an option press under secure input toasts when shortcuts pause" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    assert !watch.needs_holder_on_option(.Inactive, OPTION_KEY, .Pauses)
+    assert watch.apply_option_pressed(start, .Inactive, OPTION_KEY, .Pauses, .None) == .None
+    assert !watch.needs_holder_on_option(.Active, OPTION_KEY, .Immune)
+    assert watch.apply_option_pressed(start, .Active, OPTION_KEY, .Immune, .None) == .None
+    for trusted in [CONTROL_KEY | OPTION_KEY, COMMAND_KEY | OPTION_KEY] {
+        assert !watch.needs_holder_on_option(.Active, trusted, .Pauses)
+        assert watch.apply_option_pressed(start, .Active, trusted, .Pauses, .None) == .None
+    }
+    // The press lands before the tick notices the episode: it starts the episode.
+    assert watch.needs_holder_on_option(.Active, OPTION_KEY | SHIFT_KEY, .Pauses)
+    let expected: Option<SecureInputWatch.Blocked> = .Some(SecureInputWatch.Blocked {
+        holder: sample_supervisor_holder("1Password")
+        toast: true
+        journal: true
+    })
+    assert watch.apply_option_pressed(
+        start,
+        .Active,
+        OPTION_KEY | SHIFT_KEY,
+        .Pauses,
+        sample_supervisor_holder("1Password"),
+    ) == expected
+    let next_tick = sample_supervisor_at(start, 25)
+    assert !watch.needs_holder_on_poll(next_tick, .Active)
+    assert watch.apply_poll(next_tick, .Active, .None) == .None
+}
+
+test "repeated presses toast once per cooldown and journal once per episode" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    let unexpected_calls = 0u64
+    assert watch.needs_holder_on_poll(start, .Active)
+    let _ = watch.apply_poll(start, .Active, sample_supervisor_holder("Ghostty"))
+    assert sample_supervisor_press_flags(mut watch, start, 100, mut unexpected_calls) == .Some((true, true))
+    assert sample_supervisor_press_flags(mut watch, start, 400, mut unexpected_calls) == .Some((false, false))
+    assert sample_supervisor_press_flags(mut watch, start, 5_099, mut unexpected_calls) == .Some((false, false))
+    assert sample_supervisor_press_flags(mut watch, start, 5_100, mut unexpected_calls) == .Some((true, false))
+    // A new episode journals its first press again; the toast still waits out its cooldown.
+    let release_at = sample_supervisor_at(start, 6_000)
+    assert !watch.needs_holder_on_poll(release_at, .Inactive)
+    let _ = watch.apply_poll(release_at, .Inactive, .None)
+    let restart_at = sample_supervisor_at(start, 6_025)
+    assert watch.needs_holder_on_poll(restart_at, .Active)
+    let _ = watch.apply_poll(restart_at, .Active, sample_supervisor_holder("Ghostty"))
+    assert sample_supervisor_press_flags(mut watch, start, 6_050, mut unexpected_calls) == .Some((false, true))
+    assert sample_supervisor_press_flags(mut watch, start, 10_100, mut unexpected_calls) == .Some((true, false))
+    assert unexpected_calls == 0
+}
+
+test "a long episode keeps its first holder when the second reading names none" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    assert watch.needs_holder_on_poll(start, .Active)
+    let _ = watch.apply_poll(start, .Active, sample_supervisor_holder("Ghostty"))
+    let at_long = sample_supervisor_at(start, 2_000)
+    assert watch.needs_holder_on_poll(at_long, .Active)
+    let expected: Option<SecureInputWatch.Change> = .Some(.Long {
+        holder: sample_supervisor_holder("Ghostty")
+        held: std.time.seconds(2)
+    })
+    assert watch.apply_poll(at_long, .Active, .None) == expected
+}
+
+test "copy names the holder and hedges when macos cannot tell" {
+    assert secure_input_toast_message(sample_supervisor_holder("1Password"))
+        == "⌥ shortcuts paused \u{2014} Secure Input active (1Password)"
+    assert secure_input_status_line(sample_supervisor_holder("1Password"))
+        == "Shortcuts paused by 1Password (Secure Input)"
+    assert secure_input_toast_message(sample_supervisor_holder("loginwindow"))
+        == "⌥ shortcuts paused \u{2014} Secure Input active (reported: loginwindow)"
+    assert secure_input_status_line(sample_supervisor_holder("Finder"))
+        == "Shortcuts paused by Secure Input (reported: Finder)"
+    let unnamed = SecureInputHolder { pid: 9, name: .None }
+    assert secure_input_toast_message(.Some(unnamed.clone()))
+        == "⌥ shortcuts paused \u{2014} Secure Input active"
+    assert secure_input_status_line(.None) == "Shortcuts paused by Secure Input"
+    assert secure_input_describe(sample_supervisor_holder("1Password")) == "1Password (pid 812)"
+    assert secure_input_describe(.Some(move unnamed)) == "pid 9"
+    assert secure_input_describe(.None) == "an unreported process"
+}
+
+test "ui state ignores blips and reports sustained or blocked episodes" {
+    let start = sample_supervisor_start_instant()
+    let watch = SecureInputWatch.default()
+    assert watch.ui_state() == .None
+
+    // A short blip stays invisible to Settings.
+    let _ = watch.apply_poll(
+        sample_supervisor_at(start, 0),
+        .Active,
+        sample_supervisor_holder("1Password"),
+    )
+    assert watch.ui_state() == .None
+
+    // Once sustained past the indicator threshold, Settings sees the holding app.
+    let _ = watch.apply_poll(
+        sample_supervisor_at(start, 1_500),
+        .Active,
+        sample_supervisor_holder("1Password"),
+    )
+    let expected_app: Option<UiSecureInput> = .Some(.App { name: "1Password" })
+    assert watch.ui_state() == expected_app
+
+    // Releasing Secure Input clears the live state immediately.
+    let _ = watch.apply_poll(sample_supervisor_at(start, 1_600), .Inactive, .None)
+    assert watch.ui_state() == .None
+
+    // A swallowed Option press surfaces immediately even before the indicator threshold,
+    // and unreliable holders are tagged as reported.
+    let _ = watch.apply_option_pressed(
+        sample_supervisor_at(start, 2_000),
+        .Active,
+        OPTION_KEY,
+        .Pauses,
+        sample_supervisor_holder("loginwindow"),
+    )
+    let expected_reported: Option<UiSecureInput> = .Some(.Reported { name: "loginwindow" })
+    assert watch.ui_state() == expected_reported
+}
+
+// --- supervisor.blood (oracle: input_supervisor/tests.rs) ---
+
+test "a delivered hotkey runs at once in either order with the tap" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        assert input.state() == .Normal
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert InputPort.TestControl.logged("hotkeys: registered")
+        input.listen()
+        assert InputPort.TestControl.is_listening()
+        let id = sample_supervisor_id_for(input, SUPERVISOR_KEY_1, OPTION_KEY)?
+
+        // The tap reports the press, then Carbon delivers it.
+        assert input.key(start, sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY)) == .None
+        let pressed = input.hotkey(sample_supervisor_at(start, 3), id, .Active)
+        let ws1: Option<WorkerAction> = .Some(sample_supervisor_workspace(1)?)
+        assert pressed.run == ws1
+        assert InputPort.TestControl.logged("hotkey: switch workspace 1")
+        assert input.heal(sample_supervisor_at(start, 2_000)) == .None
+
+        // Carbon first, then the tap.
+        assert input.hotkey(sample_supervisor_at(start, 3_000), id, .Active).run == ws1
+        let _ = input.key(
+            sample_supervisor_at(start, 3_004),
+            sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY),
+        )
+        assert input.heal(sample_supervisor_at(start, 5_000)) == .None
+        assert InputPort.TestControl.registrations() == 1
+        sample_supervisor_assert_clean_registrations([1u64])
+
+        assert !input.stop()
+        sample_supervisor_assert_clean_registrations([])
+    }
+}
+
+test "a hotkey while paused or for a replaced table runs nothing" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let id = sample_supervisor_id_for(input, SUPERVISOR_KEY_1, OPTION_KEY)?
+        assert input.hotkey(start, id, .Paused) == InputSupervisor.Pressed.default()
+        assert InputPort.TestControl.logged("switch workspace 1 ignored: tiling is paused")
+        assert input.hotkey(start, 9_999, .Active) == InputSupervisor.Pressed.default()
+        assert InputPort.TestControl.logged("dropped id 9999")
+        input.refuse_hotkey(id, "Spaceman is quitting")
+        assert InputPort.TestControl.logged("switch workspace 1 ignored: Spaceman is quitting")
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "an undelivered press registers again once per cooldown and still runs" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+
+        let _ = input.key(start, sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY))
+        assert input.heal(sample_supervisor_at(start, 749)) == .None
+        let expected_registered: Option<InputSupervisor.Healed> = .Some(InputSupervisor.Healed {
+            upkeep: .Registered
+            run: sample_supervisor_workspace(1)?
+        })
+        assert input.heal(sample_supervisor_at(start, 750)) == expected_registered
+        assert InputPort.TestControl.registrations() == 2
+        sample_supervisor_assert_clean_registrations([2u64])
+        assert InputPort.TestControl.logged("registering shortcuts again")
+
+        // Another miss inside the cooldown runs the press but leaves the registration alone.
+        let _ = input.key(
+            sample_supervisor_at(start, 1_000),
+            sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY),
+        )
+        let expected_kept: Option<InputSupervisor.Healed> = .Some(InputSupervisor.Healed {
+            upkeep: .Kept
+            run: sample_supervisor_workspace(1)?
+        })
+        assert input.heal(sample_supervisor_at(start, 1_750)) == expected_kept
+        assert InputPort.TestControl.registrations() == 2
+        sample_supervisor_assert_clean_registrations([2u64])
+
+        // Past it, the next miss registers again; this time Carbon refuses, so tiling must stop.
+        let _ = input.key(
+            sample_supervisor_at(start, 5_000),
+            sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY),
+        )
+        InputPort.TestControl.set_fail_registrations(1)
+        let healed = input.heal(sample_supervisor_at(start, 5_750)).get()?
+        assert healed.upkeep == .Lost {
+            message: "Hotkeys unavailable: hotkey is unavailable (-9878)"
+        }
+        assert input.state() == .Off
+        sample_supervisor_assert_clean_registrations([])
+    }
+}
+
+test "a chord that is no shortcut is not watched" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let _ = input.key(start, sample_supervisor_option_chord(0x7e, OPTION_KEY))
+        assert input.heal(sample_supervisor_at(start, 1_000)) == .None
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "a stale undelivered press past the max age is discarded without healing" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let _ = input.key(start, sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY))
+        assert input.heal(sample_supervisor_at(start, 3_001)) == .None
+        assert InputPort.TestControl.registrations() == 1
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "secure input and clear_pending_delivery discard pending presses" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+
+        let _ = input.key(start, sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY))
+        InputPort.TestControl.set_secure_input(.Active)
+        assert input.tick(sample_supervisor_at(start, 100), .Active) == .None
+        assert input.heal(sample_supervisor_at(start, 1_000)) == .None
+
+        // An Option-only chord seen while Secure Input is active is not watched either.
+        let _ = input.key(
+            sample_supervisor_at(start, 1_100),
+            sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY),
+        )
+        InputPort.TestControl.set_secure_input(.Inactive)
+        assert input.tick(sample_supervisor_at(start, 1_200), .Active) == .None
+        assert input.heal(sample_supervisor_at(start, 2_000)) == .None
+
+        let _ = input.key(
+            sample_supervisor_at(start, 2_100),
+            sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY),
+        )
+        input.clear_pending_delivery()
+        assert input.heal(sample_supervisor_at(start, 3_000)) == .None
+        assert InputPort.TestControl.registrations() == 1
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "secure input toasts an option press and shows in the menu bar once long" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        InputPort.TestControl.set_secure_input(.Active)
+        InputPort.TestControl.set_holder(sample_supervisor_holder("1Password"))
+
+        // A blip says nothing on its own.
+        assert input.tick(start, .Active) == .None
+        assert input.state() == .SecureInput
+        assert InputPort.TestControl.menu_lines().is_empty()
+
+        // Control+Option and Command+Option still work, so they say nothing.
+        let _ = input.key(
+            sample_supervisor_at(start, 10),
+            .OptionDown { modifiers: CONTROL_KEY | OPTION_KEY },
+        )
+        let _ = input.key(
+            sample_supervisor_at(start, 10),
+            .OptionDown { modifiers: COMMAND_KEY | OPTION_KEY },
+        )
+        assert InputPort.TestControl.toasts().is_empty()
+        let _ = input.key(sample_supervisor_at(start, 20), .OptionDown { modifiers: OPTION_KEY })
+        let expected_toasts: Vec<str> = [
+            "⌥ shortcuts paused \u{2014} Secure Input active (1Password)",
+        ]
+        assert InputPort.TestControl.toasts() == expected_toasts
+        let events = InputPort.TestControl.journal_events()
+        assert events.len() == 1
+        assert events[0] is .SecureInput { state: .Blocked, .. }
+
+        // Held for 1.5 s: the menu bar says so, once.
+        let millis = 25u64
+        while millis < 1_500 {
+            let _ = input.tick(sample_supervisor_at(start, millis), .Active)
+            millis += 25
+        }
+        assert InputPort.TestControl.menu_lines().is_empty()
+        let _ = input.tick(sample_supervisor_at(start, 1_500), .Active)
+        let _ = input.tick(sample_supervisor_at(start, 1_525), .Active)
+        let expected_menu: Vec<Option<str>> = [
+            .Some("Shortcuts paused by 1Password (Secure Input)"),
+        ]
+        assert InputPort.TestControl.menu_lines() == expected_menu
+
+        // Released: the line clears on the next tick and the episode is journaled.
+        InputPort.TestControl.set_secure_input(.Inactive)
+        let _ = input.tick(sample_supervisor_at(start, 1_550), .Active)
+        let menu = InputPort.TestControl.menu_lines()
+        assert menu.len() == 2
+        assert menu[menu.len() - 1] == .None
+        assert input.state() == .Normal
+        let ended_events = InputPort.TestControl.journal_events()
+        assert !ended_events.is_empty()
+        let last = ended_events[ended_events.len() - 1]
+        match last {
+            .SecureInput { state, duration_ms, .. } => {
+                assert state == .End
+                assert duration_ms == .Some(1_550)
+            }
+            _ => assert false
+        }
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "secure input menu line stays quiet on steady ticks and tracks hotkey holds" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        InputPort.TestControl.set_secure_input(.Active)
+        InputPort.TestControl.set_holder(sample_supervisor_holder("loginwindow"))
+
+        let _ = input.tick(start, .Active)
+        let _ = input.tick(sample_supervisor_at(start, 1_500), .Active)
+        let _ = input.tick(sample_supervisor_at(start, 1_525), .Active)
+        let _ = input.key(sample_supervisor_at(start, 1_530), .OptionDown { modifiers: OPTION_KEY })
+        let _ = input.tick(sample_supervisor_at(start, 1_550), .Active)
+        let expected_line = "Shortcuts paused by Secure Input (reported: loginwindow)"
+        let after_steady: Vec<Option<str>> = [.Some(expected_line.clone())]
+        assert InputPort.TestControl.menu_lines() == after_steady
+
+        // Holding hotkeys stops pausing under Secure Input, so the menu line clears even though
+        // the episode itself did not change; releasing the hold restores it without a new episode.
+        let recording = InputSupervisor.HoldRequest { recording: true }
+        let release = InputSupervisor.HoldRequest {}
+        assert input.hold(sample_supervisor_at(start, 1_560), recording) == .Kept
+        let _ = input.tick(sample_supervisor_at(start, 1_575), .Active)
+        let _ = input.tick(sample_supervisor_at(start, 1_600), .Active)
+        assert input.hold(sample_supervisor_at(start, 1_610), release) == .Registered
+        let _ = input.tick(sample_supervisor_at(start, 1_625), .Active)
+        let _ = input.tick(sample_supervisor_at(start, 1_650), .Active)
+        let expected_menu: Vec<Option<str>> = [
+            .Some(expected_line.clone()),
+            .None,
+            .Some(expected_line),
+        ]
+        assert InputPort.TestControl.menu_lines() == expected_menu
+        sample_supervisor_assert_clean_registrations([2u64])
+    }
+}
+
+test "shortcuts that all hold control or command ignore secure input" {
+    let empty_bindings: Vec<(str, str)> = []
+    for modifier in ["ctrl+alt", "cmd+alt", "ctrl+alt+cmd"] {
+        provide { InputPort.Memory } {
+            let start = sample_supervisor_start_instant()
+            let shortcuts = sample_supervisor_shortcuts(
+                .Include,
+                .Some(modifier.clone()),
+                empty_bindings.view_of(),
+            )?
+            let input = sample_supervisor_started(move shortcuts)?
+            InputPort.TestControl.set_secure_input(.Active)
+            let _ = input.tick(start, .Active)
+            assert input.state() == .Normal
+            let _ = input.key(
+                sample_supervisor_at(start, 10),
+                .OptionDown { modifiers: OPTION_KEY },
+            )
+            let _ = input.tick(sample_supervisor_at(start, 2_000), .Active)
+            assert InputPort.TestControl.toasts().is_empty()
+            assert InputPort.TestControl.menu_lines().is_empty()
+            sample_supervisor_assert_clean_registrations([1u64])
+        }
+    }
+}
+
+test "a recording holds the hotkeys and resumes with the table saved meanwhile" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let id = sample_supervisor_id_for(input, SUPERVISOR_KEY_1, OPTION_KEY)?
+        sample_supervisor_assert_clean_registrations([1u64])
+
+        let recording = InputSupervisor.HoldRequest { recording: true }
+        let release = InputSupervisor.HoldRequest {}
+        assert input.hold(start, recording) == .Kept
+        assert input.state() == .Held { reason: .Recording }
+        sample_supervisor_assert_clean_registrations([])
+        assert InputPort.TestControl.logged("paused while Settings records a shortcut")
+        // The recorder gets the chord; nothing Spaceman registered fires.
+        assert input.hotkey(sample_supervisor_at(start, 10), id, .Active).run == .None
+
+        // Settings saves the recorded chord while still holding.
+        let rebound = sample_supervisor_shortcuts(.Include, .None, [("ctrl+alt+b", "balance")])?
+        assert input.set_shortcuts(rebound.clone()) == .Kept
+        assert input.shortcuts() != rebound
+        assert input.hold(sample_supervisor_at(start, 20), recording) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+
+        assert input.hold(sample_supervisor_at(start, 30), release) == .Applied
+        assert input.state() == .Normal
+        assert input.shortcuts() == rebound
+        sample_supervisor_assert_clean_registrations([2u64])
+        assert InputPort.TestControl.logged("hotkeys: resumed")
+        assert InputPort.TestControl.logged("hotkeys: reloaded")
+        let balance = sample_supervisor_id_for(input, 0x0b, CONTROL_KEY | OPTION_KEY)?
+        let expected_balance: Option<WorkerAction> = .Some(.Balance)
+        assert input.hotkey(sample_supervisor_at(start, 40), balance, .Active).run
+            == expected_balance
+    }
+}
+
+test "a recorder left listening gives the shortcuts back after a minute" {
+    let start = sample_supervisor_start_instant()
+    let recording = InputSupervisor.HoldRequest { recording: true }
+    let practicing = InputSupervisor.HoldRequest { practicing: true }
+    let both = InputSupervisor.HoldRequest { recording: true, practicing: true }
+    let release = InputSupervisor.HoldRequest {}
+
+    provide { InputPort.Memory } {
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.hold(start, recording) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        assert input.hold(sample_supervisor_at(start, 59_999), recording) == .Kept
+        assert input.state() == .Held { reason: .Recording }
+        assert input.hold(sample_supervisor_at(start, 60_000), recording) == .Registered
+        assert input.state() == .Normal
+        sample_supervisor_assert_clean_registrations([2u64])
+        // The same recording does not take them again; a new one does.
+        assert input.hold(sample_supervisor_at(start, 60_025), recording) == .Kept
+        assert input.state() == .Normal
+        assert input.hold(sample_supervisor_at(start, 60_050), release) == .Kept
+        assert input.hold(sample_supervisor_at(start, 60_075), recording) == .Kept
+        assert input.state() == .Held { reason: .Recording }
+        sample_supervisor_assert_clean_registrations([])
+    }
+
+    // The tour's practice has no limit.
+    provide { InputPort.Memory } {
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.hold(start, practicing) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        assert input.hold(sample_supervisor_at(start, 600_000), practicing) == .Kept
+        assert input.state() == .Held { reason: .Practicing }
+        // A recording beside it says why, and ending both lets the shortcuts back.
+        assert input.hold(sample_supervisor_at(start, 600_025), both) == .Kept
+        assert input.state() == .Held { reason: .Recording }
+        assert input.hold(sample_supervisor_at(start, 600_050), release) == .Registered
+        sample_supervisor_assert_clean_registrations([2u64])
+    }
+}
+
+test "an unplannable table saved during a hold restores the previous one" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let original = sample_supervisor_shortcuts(
+            .Omit,
+            .None,
+            [("alt++", "none"), ("ctrl+alt+b", "balance")],
+        )?
+        let unusable = sample_supervisor_shortcuts(
+            .Omit,
+            .None,
+            [("alt++", "none"), ("alt+shift+=", "balance")],
+        )?
+        let input = sample_supervisor_started(original.clone())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.hold(start, InputSupervisor.HoldRequest { recording: true }) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        assert input.set_shortcuts(move unusable) == .Kept
+        match input.hold(sample_supervisor_at(start, 10), InputSupervisor.HoldRequest {}) {
+            .Rejected { reason } => {
+                assert reason.contains("another shortcut already uses that key")
+            }
+            _ => assert false
+        }
+        assert input.shortcuts() == original
+        assert input.state() == .Normal
+        sample_supervisor_assert_clean_registrations([2u64])
+        let _ = sample_supervisor_id_for(input, 0x0b, CONTROL_KEY | OPTION_KEY)?
+    }
+}
+
+test "a table carbon refuses after a hold rolls back or stops tiling" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let original = sample_supervisor_shortcuts(.Omit, .None, [("ctrl+alt+b", "balance")])?
+        let blocked = sample_supervisor_shortcuts(.Omit, .None, [("ctrl+alt+v", "balance")])?
+        let recording = InputSupervisor.HoldRequest { recording: true }
+        let release = InputSupervisor.HoldRequest {}
+
+        let input = sample_supervisor_started(original.clone())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.hold(start, recording) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        assert input.set_shortcuts(blocked.clone()) == .Kept
+        InputPort.TestControl.set_fail_registrations(1)
+        assert input.hold(sample_supervisor_at(start, 10), release)
+            == .Rejected { reason: "hotkey is unavailable (-9878)" }
+        assert input.shortcuts() == original
+        assert input.state() == .Normal
+        sample_supervisor_assert_clean_registrations([2u64])
+
+        // Neither registers: no shortcut is left, so tiling must stop.
+        assert input.hold(sample_supervisor_at(start, 20), recording) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        assert input.set_shortcuts(move blocked) == .Kept
+        InputPort.TestControl.set_fail_registrations(2)
+        assert input.hold(sample_supervisor_at(start, 30), release) == .RejectedLost {
+            error: "hotkey is unavailable (-9878)"
+            rejected: "hotkey is unavailable (-9878)"
+        }
+        assert input.state() == .Off
+        sample_supervisor_assert_clean_registrations([])
+        assert InputPort.TestControl.logged("could not restore the previous shortcuts")
+    }
+}
+
+test "stopping during a hold keeps the saved table for the next start" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.hold(start, InputSupervisor.HoldRequest { recording: true }) == .Kept
+        sample_supervisor_assert_clean_registrations([])
+        let rebound = sample_supervisor_shortcuts(.Include, .None, [("ctrl+alt+b", "balance")])?
+        assert input.set_shortcuts(rebound.clone()) == .Kept
+        assert input.stop()
+        assert input.state() == .Off
+        assert input.shortcuts() == rebound
+        sample_supervisor_assert_clean_registrations([])
+        // Paused, a saved table only waits for the next start.
+        let respelled = sample_supervisor_shortcuts(
+            .Include,
+            .None,
+            [("Control + Option + B", "balance")],
+        )?
+        assert input.set_shortcuts(move respelled) == .Applied
+        input.start()?
+        sample_supervisor_assert_clean_registrations([2u64])
+        let _ = sample_supervisor_id_for(input, 0x0b, CONTROL_KEY | OPTION_KEY)?
+    }
+}
+
+test "a live table change reloads or keeps the previous table" {
+    provide { InputPort.Memory } {
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        let rebound = sample_supervisor_shortcuts(.Include, .None, [("ctrl+alt+b", "balance")])?
+        assert input.set_shortcuts(rebound.clone()) == .Applied
+        assert InputPort.TestControl.registrations() == 2
+        sample_supervisor_assert_clean_registrations([2u64])
+        let unusable = sample_supervisor_shortcuts(
+            .Omit,
+            .None,
+            [("alt++", "none"), ("alt+shift+=", "balance")],
+        )?
+        assert input.set_shortcuts(move unusable) is .Rejected
+        assert input.shortcuts() == rebound
+        assert InputPort.TestControl.registrations() == 2
+        sample_supervisor_assert_clean_registrations([2u64])
+    }
+}
+
+test "a tap timeout forgets pending presses and journals once a minute" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let _ = input.key(start, sample_supervisor_option_chord(SUPERVISOR_KEY_1, OPTION_KEY))
+        let _ = input.key(sample_supervisor_at(start, 100), .TapDisabled { reason: .Timeout })
+        assert input.heal(sample_supervisor_at(start, 1_000)) == .None
+        let tapped = JournalEvent.EventTapDisabled { reason: .Timeout }
+        let expected_one: Vec<JournalEvent> = [tapped.clone()]
+        assert InputPort.TestControl.journal_events() == expected_one
+        assert InputPort.TestControl.logged(
+            "macOS turned it off (event_tap_timeout); turned back on",
+        )
+
+        let _ = input.key(sample_supervisor_at(start, 30_000), .TapDisabled { reason: .Timeout })
+        assert InputPort.TestControl.journal_events().len() == 1
+        let _ = input.key(sample_supervisor_at(start, 60_100), .TapDisabled { reason: .Timeout })
+        let expected_two: Vec<JournalEvent> = [tapped.clone(), move tapped]
+        assert InputPort.TestControl.journal_events() == expected_two
+        assert InputPort.TestControl.logged("1 more times since the last report")
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "a layout change registers the shortcuts again at most once a second" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        sample_supervisor_assert_clean_registrations([1u64])
+        assert input.check_layout(start) == .Kept
+        InputPort.TestControl.set_layout(.Some(sample_supervisor_layout().with_source("dvorak")))
+        assert input.check_layout(sample_supervisor_at(start, 500)) == .Kept
+        assert input.check_layout(sample_supervisor_at(start, 1_000)) == .Registered
+        sample_supervisor_assert_clean_registrations([2u64])
+        assert InputPort.TestControl.logged("keyboard layout changed")
+        assert input.check_layout(sample_supervisor_at(start, 2_000)) == .Kept
+        InputPort.TestControl.set_layout_health(.Unreadable)
+        assert input.check_layout(sample_supervisor_at(start, 3_000))
+            == .Trouble { message: "Hotkeys unavailable: no keyboard layout" }
+        assert input.state() == .Normal
+        sample_supervisor_assert_clean_registrations([2u64])
+    }
+}
+
+test "the overlay chord shows when held alone and hides on a hotkey" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let input = sample_supervisor_started(Shortcuts.default())?
+        let id = sample_supervisor_id_for(input, SUPERVISOR_KEY_1, OPTION_KEY | SHIFT_KEY)?
+        let option_shift = InputPort.PointerModifiers {
+            modifiers: Modifiers.OPTION.with_shift()
+            mouse: .Up
+        }
+        let none = InputPort.PointerModifiers {
+            modifiers: Modifiers.default()
+            mouse: .Up
+        }
+        InputPort.TestControl.set_pointer(option_shift)
+        // The Lab is off: nothing.
+        assert input.tick(start, .Active) == .None
+        assert input.hotkey(start, id, .Active).overlay == .None
+
+        input.set_overlay_lab(.Enabled)
+        let later = sample_supervisor_at(start, 5_000)
+        assert input.tick(later, .Active) == .None
+        assert input.tick(sample_supervisor_at(later, 60), .Active) == .Some(.Warm)
+        assert input.tick(sample_supervisor_at(later, 150), .Active) == .Some(.Show)
+        assert input.hotkey(sample_supervisor_at(later, 200), id, .Active).overlay == .Some(.Hide)
+        // Paused tiling never shows it.
+        InputPort.TestControl.set_pointer(none)
+        let _ = input.tick(sample_supervisor_at(later, 300), .Active)
+        InputPort.TestControl.set_pointer(option_shift)
+        assert input.tick(sample_supervisor_at(later, 400), .Paused) == .None
+        assert input.tick(sample_supervisor_at(later, 1_000), .Paused) == .None
+        sample_supervisor_assert_clean_registrations([1u64])
+    }
+}

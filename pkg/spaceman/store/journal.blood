@@ -1,0 +1,226 @@
+/// Owner-only (`0600`) rotating JSONL arrangement journal persistence and incremental tailing.
+namespace spaceman.store
+
+priv const JOURNAL_READ_CHUNK: u64 = 65_536
+
+/// Parsed lines and skipped malformed-line count returned by [`read_journal`].
+@derive(Eq, Show)
+pub struct JournalRead {
+    pub lines: Vec<spaceman.JournalLine>
+    pub skipped: u64
+}
+
+/// Parsed complete lines, skipped count, and next byte offset returned by [`read_journal_from`].
+@derive(Eq, Show)
+pub struct JournalTail {
+    pub lines: Vec<spaceman.JournalLine>
+    pub skipped: u64
+    pub offset: u64
+}
+
+/// Default `(live, rotated)` journal paths under Application Support.
+pub fn default_journal_paths() -> Option<(str, str)> needs { std.sys.Env } fails { Error } {
+    let .Some(live) = application_support_path(spaceman.JOURNAL_FILE)? else { return .None }
+    let .Some(rotated) = application_support_path(spaceman.ROTATED_JOURNAL_FILE)? else {
+        return .None
+    }
+    .Some((live, rotated))
+}
+
+priv fn open_locked_journal(
+    path: str,
+) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    try {
+        open_locked_append(path, .Fail)?
+    } catch {
+        error => match error {
+            .Open(cause) => fail Error {
+                kind: .Write
+                message: "failed to write journal: ${format_os_error(cause)}"
+            }
+            .Lock(cause) => fail Error {
+                kind: .Lock
+                message: "failed to lock journal: ${format_os_error(cause)}"
+            }
+            .Inspect(cause) => fail Error {
+                kind: .Lock
+                message: "failed to inspect journal: ${format_os_error(cause)}"
+            }
+            .RotatedRepeatedly => fail Error {
+                kind: .Lock
+                message: "failed to lock journal: rotated repeatedly"
+            }
+        }
+    }
+}
+
+priv fn write_locked_journal_line(
+    fd: std.os.Fd,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)?
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: "failed to write journal: ${format_os_error(error)}" }
+    }
+}
+
+/// Appends one JSONL record to `path`, rotating `path` to `rotated` first when it exceeds
+/// `spaceman.MAX_JOURNAL_BYTES`. Both files are kept owner-only (`0600`), and the journal file
+/// itself is locked exclusively with inode re-verification so concurrent appends never race a
+/// rotation or collide with `ConfigLock` on the parent directory.
+pub fn append_journal(
+    path: str,
+    rotated: str,
+    line: spaceman.JournalLine,
+) needs { std.sys.Fs } fails { Error } {
+    let parent = parent_dir_or_dot(path)
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        error => fail Error { kind: .Write, message: "failed to create journal directory: ${format_os_error(error)}" }
+    }
+
+    let bytes = std.bytes.of_str(line.to_json_line())
+    let (fd, meta) = open_locked_journal(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    if meta.len > spaceman.MAX_JOURNAL_BYTES && path_matches_stat(rotated, meta) {
+        // `path` and `rotated` alias the same inode; POSIX rename is a no-op, so truncate in
+        // place to keep the size cap without self-deadlocking on reopen.
+        if path_matches_stat(path, meta) {
+            try {
+                std.sys.Fs.truncate(fd, 0u64)?
+            } catch {
+                error => fail Error {
+                    kind: .Write
+                    message: "failed to rotate journal: ${format_os_error(error)}"
+                }
+            }
+        }
+    } else if meta.len > spaceman.MAX_JOURNAL_BYTES {
+        try {
+            std.sys.Fs.rename(path, rotated)?
+        } catch {
+            error => fail Error { kind: .Write, message: "failed to rotate journal: ${format_os_error(error)}" }
+        }
+        try {
+            std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)?
+        } catch {
+            error => fail Error {
+                kind: .Write
+                message: "failed to secure rotated journal: ${format_os_error(error)}"
+            }
+        }
+        if !path_matches_stat(path, meta) {
+            let (fresh_fd, _) = open_locked_journal(path)?
+            defer std.sys.Fs.close_quiet(move fresh_fd)
+            write_locked_journal_line(fresh_fd, bytes)?
+            return
+        }
+    }
+
+    write_locked_journal_line(fd, bytes)?
+}
+
+/// Reads one or more journal generations in order, skipping missing files and counting malformed
+/// lines (such as a final line truncated by a crash).
+pub fn read_journal(paths: [str]) -> JournalRead needs { std.sys.Fs } fails { Error } {
+    let lines: Vec<spaceman.JournalLine> = []
+    let skipped: u64 = 0
+    for path in paths {
+        let maybe_bytes = try {
+            read_optional_bytes(path)?
+        } catch {
+            error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
+        }
+        let .Some(bytes) = maybe_bytes else {
+            continue
+        }
+        let raw = bytes.view_of()
+        let len = raw.len()
+        let start: u64 = 0
+        while start < len {
+            let nl = std.bytes.find_byte(raw, start, len, '\n')
+            let end = if nl < len && nl > start && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line_bytes = raw[start..end]
+            let decoded: Option<str> = try {
+                .Some(std.text.from_utf8_slice(line_bytes)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match move decoded {
+                .Some(text) => {
+                    if !spaceman.trimmed_unicode(text).is_empty() {
+                        match try spaceman.JournalLine.from_json_str(text) {
+                            .Ok(line) => lines.push(move line)
+                            .Err(_) => skipped += 1
+                        }
+                    }
+                }
+                .None => skipped += 1
+            }
+            if nl == len {
+                break
+            }
+            start = nl + 1
+        }
+    }
+    JournalRead { lines: move lines, skipped }
+}
+
+/// Reads complete `\n`-terminated journal lines from `path` starting at byte `offset`, returning
+/// no lines and keeping `offset` unchanged when the file is at or shorter than `offset` (so callers
+/// detect truncation on their next stat and reload), and leaving any trailing incomplete line
+/// unconsumed for the next poll.
+pub fn read_journal_from(
+    path: str,
+    offset: u64,
+) -> JournalTail needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        error => {
+            if error.kind is .NotFound {
+                return JournalTail { lines: [], skipped: 0, offset: 0 }
+            }
+            fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
+    }
+    if size <= offset {
+        return JournalTail { lines: [], skipped: 0, offset }
+    }
+
+    let remaining = size - offset
+    let buf = std.bytes.Bytes.with_capacity(remaining)
+    let at = offset
+    while at < size {
+        let want = if size - at > JOURNAL_READ_CHUNK { JOURNAL_READ_CHUNK } else { size - at }
+        let read_count = try {
+            std.sys.Fs.read_at(fd, at, want, mut buf)?
+        } catch {
+            error => fail Error { kind: .Read, message: "failed to read journal: ${format_os_error(error)}" }
+        }
+        if read_count == 0 {
+            break
+        }
+        at += read_count
+    }
+
+    let chunk = spaceman.JournalLine.parse_chunk(buf.view_of())
+    match move chunk {
+        spaceman.JournalLine.Chunk { lines, skipped, consumed } => JournalTail {
+            lines: move lines
+            skipped
+            offset: offset + consumed
+        }
+    }
+}

@@ -1,0 +1,380 @@
+namespace spaceman_cli
+
+priv fn raw_arg(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+priv fn run_cli_case(
+    args: [str],
+    config_path: Option<str>,
+) -> Outcome needs { std.sys.Env, std.sys.Fs } {
+    assert !args.is_empty()
+    let command = args[0]
+    let rest = tail_args(args)
+    let .Some(outcome) = dispatch_at("spaceman", command, rest.view_of(), config_path, VERSION) else {
+        assert false
+        return Outcome.err("command should be handled by cli module")
+    }
+    outcome
+}
+
+test "cli prints version and exits 0" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = run_raw([raw_arg("--version")])
+        assert code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "spaceman 0.3.11\n"
+    }
+}
+
+test "cli exits 2 on missing or unknown arguments" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let empty: Vec<std.bytes.Bytes> = []
+        assert run_raw(empty) == 2
+        assert run_raw([raw_arg("unknown")]) == 2
+        assert run_raw([raw_arg("replay")]) == 2
+    }
+}
+
+test "cli replays a fixture from MemFs and exits cleanly on broken pipe" {
+    let fixture = "{\"settings\":{\"output\":{\"x\":0,\"y\":0,\"width\":1440,\"height\":900}},\"observations\":[{\"cycle\":1,\"mouse_down\":false,\"applications\":[]}]}"
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/fixture.json", std.bytes.of_str(fixture))?
+        let code = run_raw([raw_arg("replay"), raw_arg("/fixture.json")])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"steps\"")
+        assert out.contains("\"next_slot_id\": 1")
+    }
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.write("/fixture.json", std.bytes.of_str(fixture))?
+        let code = run_raw([raw_arg("replay"), raw_arg("/fixture.json")])
+        assert code == 0
+    }
+}
+
+test "cli rejects non-UTF-8 env overrides without falling back to HOME" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set_bytes("SPACEMAN_CONFIG", [0xFFu8])?
+        assert run_raw([raw_arg("config"), raw_arg("path")]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("SPACEMAN_CONFIG must be valid UTF-8")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+        std.sys.Env.Test.set_bytes("SPACEMAN_APPLICATION_SUPPORT", [0xFEu8])?
+        assert run_raw([raw_arg("doctor")]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(
+            "SPACEMAN_APPLICATION_SUPPORT must be valid UTF-8",
+        )
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "doctor_since_saturates_extreme_hour_counts_instead_of_overflowing" {
+    let now: u64 = 1_795_500_000_000
+    assert doctor_since(now, .None) == 0
+    assert doctor_since(now, .Some(1)) == now - 3_600_000
+    assert doctor_since(now, .Some(144_115_188_075_855_872)) == 0
+    assert doctor_since(now, .Some(std.u64.MAX)) == 0
+}
+
+test "help_and_version_exit_zero_on_stdout" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cases: Vec<Vec<str>> = [
+            ["--help"],
+            ["-h"],
+            ["help"],
+            ["help", "config"],
+            ["config", "--help"],
+            ["config", "-h"],
+            ["config", "set", "--help"],
+            ["rules", "--help"],
+            ["rules", "add", "--help"],
+            ["workspaces", "--help"],
+            ["workspaces", "assign", "--help"],
+            ["replay", "--help"],
+            ["doctor", "--help"],
+            ["config-check", "--help"],
+        ]
+        for args in cases {
+            let outcome = run_cli_case(args.view_of(), .None)
+            assert outcome.exit_code == 0
+            let .Some(stdout) = outcome.stdout else {
+                assert false
+                return
+            }
+            assert !stdout.is_empty()
+            assert outcome.stderr.is_none()
+        }
+
+        if std.os.macos() {
+            let macos_cases: Vec<Vec<str>> = [
+                ["ctl", "--help"],
+                ["ctl", "-h"],
+                ["ctl", "help"],
+                ["help", "ctl"],
+                ["open", "--help"],
+                ["help", "open"],
+                ["snapshot", "--help"],
+                ["displays", "--help"],
+            ]
+            for args in macos_cases {
+                let outcome = run_cli_case(args.view_of(), .None)
+                assert outcome.exit_code == 0
+                let .Some(stdout) = outcome.stdout else {
+                    assert false
+                    return
+                }
+                assert !stdout.is_empty()
+                assert outcome.stderr.is_none()
+            }
+        }
+
+        let expected_version = "spaceman $VERSION"
+        for flag in ["--version", "-V"] {
+            let outcome = run_cli_case([flag.clone()], .None)
+            assert outcome.exit_code == 0
+            let .Some(stdout) = outcome.stdout else {
+                assert false
+                return
+            }
+            assert stdout == expected_version
+            assert outcome.stderr.is_none()
+        }
+
+        let unknown = run_cli_case(["help", "nonexistent"], .None)
+        assert unknown.exit_code == 2
+        let .Some(stderr) = unknown.stderr else {
+            assert false
+            return
+        }
+        assert stderr.contains("unknown command")
+    }
+}
+
+test "ctl_help_describes_restart_as_exit_without_relaunch" {
+    if std.os.macos() {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            let outcome = run_cli_case(["ctl", "--help"], .None)
+            assert outcome.exit_code == 0
+            let .Some(stdout) = outcome.stdout else {
+                assert false
+                return
+            }
+            assert !stdout.contains("restart or quit")
+            assert stdout.contains("does not relaunch")
+        }
+    } else {
+        let stdout = ctl_help("spaceman")
+        assert !stdout.contains("restart or quit")
+        assert stdout.contains("does not relaunch")
+    }
+}
+
+test "every_lab_feature_round_trips_through_cli_config" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-labs-round-trip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let help = config_help("spaceman")
+
+        for feature in spaceman.LAB_FEATURES {
+            let key = "labs.${feature.key()}"
+            let parsed_key = ConfigKey.parse(key)?
+            assert parsed_key == .Lab(feature)
+            let lab_key: ConfigKey = .Lab(feature)
+            assert lab_key.to_str() == key
+            assert help.contains(key)
+
+            let set = run_config("spaceman", ["set", key.clone(), "true"], .Some(path.clone()))
+            assert set.exit_code == 0
+            let expected_set = "set $key = true"
+            let .Some(set_out) = set.stdout else {
+                assert false
+                return
+            }
+            assert set_out == expected_set
+
+            let get = run_config("spaceman", ["get", key.clone()], .Some(path.clone()))
+            assert get.exit_code == 0
+            let .Some(get_out) = get.stdout else {
+                assert false
+                return
+            }
+            assert get_out == "true"
+
+            let saved = std.sys.Fs.read_text(path)?
+            let parsed = spaceman.config.Config.parse(saved)?
+            assert parsed.labs().is_enabled(feature)
+
+            let reset = run_config("spaceman", ["reset", key.clone()], .Some(path.clone()))
+            assert reset.exit_code == 0
+            let expected_reset = "reset $key = false"
+            let .Some(reset_out) = reset.stdout else {
+                assert false
+                return
+            }
+            assert reset_out == expected_reset
+
+            let get_after = run_config("spaceman", ["get", key.clone()], .Some(path.clone()))
+            assert get_after.exit_code == 0
+            let .Some(get_after_out) = get_after.stdout else {
+                assert false
+                return
+            }
+            assert get_after_out == "false"
+
+            let saved_after = std.sys.Fs.read_text(path)?
+            let parsed_after = spaceman.config.Config.parse(saved_after)?
+            assert !parsed_after.labs().is_enabled(feature)
+        }
+    }
+}
+
+test "rules_list_handles_double_dash_like_other_subcommands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-rules-list-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+
+        assert (try run_rules_list(["--json", "--"], .Some(path.clone()))).is_ok()
+        let .Err(unexpected) = (try run_rules_list(["--", "--json"], .Some(path.clone()))) else {
+            assert false
+            return
+        }
+        assert unexpected.to_str() == "unexpected argument: --json"
+        let .Err(bogus) = (try run_rules_list(["--bogus"], .Some(path.clone()))) else {
+            assert false
+            return
+        }
+        assert bogus.to_str() == "unknown option: --bogus"
+    }
+}
+
+test "version_and_root_help_accept_stamped_version" {
+    assert version_text(VERSION) == "spaceman 0.3.11"
+    assert version_text("0.4.0-beta.1") == "spaceman 0.4.0-beta.1"
+    let stamped_help = root_help("spaceman", "0.4.0-beta.1")
+    assert stamped_help.starts_with("Spaceman 0.4.0-beta.1 \u{2014} macOS tiling window manager\n")
+    assert root_help("spaceman", VERSION).starts_with("Spaceman 0.3.11 \u{2014} macOS tiling window manager\n")
+    assert resolve_cli_version(.Some("0.4.0-beta.1")) == "0.4.0-beta.1"
+    assert resolve_cli_version(.Some("not-a-version")) == VERSION
+    assert resolve_cli_version(.None) == VERSION
+}
+
+test "dev_cli_support_isolation_and_stateless_classification" {
+    let empty: Vec<std.bytes.Bytes> = []
+    assert is_stateless_cli_invocation(empty)
+    assert is_stateless_cli_invocation([raw_arg("-h")])
+    assert is_stateless_cli_invocation([raw_arg("--help")])
+    assert is_stateless_cli_invocation([raw_arg("-V")])
+    assert is_stateless_cli_invocation([raw_arg("--version")])
+    assert is_stateless_cli_invocation([raw_arg("help")])
+    assert is_stateless_cli_invocation([raw_arg("help"), raw_arg("config")])
+    assert is_stateless_cli_invocation([raw_arg("replay"), raw_arg("fixture.json")])
+    assert is_stateless_cli_invocation([raw_arg("config-check"), raw_arg("config.toml")])
+    assert !is_stateless_cli_invocation([raw_arg("config-check")])
+    assert !is_stateless_cli_invocation([raw_arg("config"), raw_arg("path")])
+    assert !is_stateless_cli_invocation([raw_arg("doctor")])
+    assert !is_stateless_cli_invocation([raw_arg("ctl"), raw_arg("status")])
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-dev-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.path()
+        let app_support = std.path.join(home, "Library/Application Support")
+        let live = std.path.join(app_support, "Spaceman")
+        let expected_dev = std.path.join(app_support, "Spaceman-blood-dev")
+        let custom = std.path.join(home, "custom-support")
+        let live_link = std.path.join(home, "live-alias")
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.make_dir_all(custom)?
+        std.sys.Fs.symlink(live, live_link)?
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home)
+
+            // Unset SPACEMAN_APPLICATION_SUPPORT defaults to Spaceman-blood-dev.
+            assert resolve_dev_cli_support() == .Ok(.Some(expected_dev.clone()))
+            let .Ok(.Some(patch)) = prepare_dev_cli_env_patch() else {
+                assert false
+                return
+            }
+            let expected_config = std.path.join(expected_dev, "config.toml")
+            let resolved_config = provide { std.sys.Env.Overlay(move patch) } {
+                spaceman.store.config_path()?
+            }
+            assert resolved_config == .Some(expected_config)
+
+            // Custom isolated directory is allowed as-is.
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", custom)
+            assert resolve_dev_cli_support() == .Ok(.None)
+            assert prepare_dev_cli_env_patch() is .Ok(.None)
+
+            // Live Spaceman directory, case variant, and symlink are refused with exit 2.
+            for blocked in [
+                live.clone(),
+                std.path.join(app_support, "spaceman"),
+                live_link.clone(),
+            ] {
+                std.sys.Stdio.Capture.clear_stderr()
+                std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", blocked)
+                assert prepare_dev_cli_env_patch() == .Err(2u8)
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to run")
+            }
+
+            // SPACEMAN_CONFIG inside live Spaceman is refused with exit 2.
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", std.path.join(live, "config.toml"))
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("SPACEMAN_CONFIG")
+
+            // Malformed UTF-8 is refused with exit 2.
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            std.sys.Env.Test.set_bytes("SPACEMAN_APPLICATION_SUPPORT", [0xFFu8])?
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(
+                "SPACEMAN_APPLICATION_SUPPORT must be valid UTF-8",
+            )
+
+            // Missing or empty HOME is refused with exit 2 even when an override is set.
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", live)
+            std.sys.Env.Test.unset("HOME")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("without HOME")
+
+            std.sys.Env.Test.set("HOME", "")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("without HOME")
+
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.unset("HOME")
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+
+            // Default dev directory (or its default config.toml) symlinked into live is refused.
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Fs.symlink(live, expected_dev)?
+            std.sys.Stdio.Capture.clear_stderr()
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to run")
+
+            std.sys.Fs.remove(expected_dev)?
+            std.sys.Fs.make_dir_all(expected_dev)?
+            std.sys.Fs.symlink(
+                std.path.join(live, "config.toml"),
+                std.path.join(expected_dev, "config.toml"),
+            )?
+            std.sys.Stdio.Capture.clear_stderr()
+            assert prepare_dev_cli_env_patch() == .Err(2u8)
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("config.toml")
+        }
+    }
+}

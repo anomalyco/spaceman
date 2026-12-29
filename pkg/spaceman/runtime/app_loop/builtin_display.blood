@@ -1,0 +1,254 @@
+/// Auto-pause when only the built-in display is connected, and auto-resume when an external
+/// display reconnects (`settings.pause_on_builtin_display`). Zero capabilities, zero FFI, zero
+/// unsafe.
+namespace spaceman.runtime
+
+priv const TOAST_PAUSED: str = "Tiling paused \u{2014} built-in display"
+priv const TOAST_RESUMED: str = "Tiling resumed \u{2014} external display"
+priv const BUILTIN_PAUSED_STATUS: str = "Paused \u{00b7} built-in display"
+/// How often the main loop checks connected display topology when the feature is active (ms).
+priv const BUILTIN_DISPLAY_TOPOLOGY_INTERVAL_MS: u64 = 500
+/// Consecutive built-in-only samples required before auto-pausing an active session, preventing
+/// single-tick KVM/dock/mirror reconfiguration glitches from triggering restore + retile churn.
+priv const BUILTIN_AUTO_PAUSE_SAMPLES: u8 = 2
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum BuiltinDisplayAction {
+    None
+    AutoPause
+    AutoResume
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum BuiltinStartDecision {
+    /// Proceed with starting automatic tiling.
+    Start
+    /// Enter auto-pause instead of tiling (internal start on a built-in-only display).
+    AutoPause
+}
+
+@derive(Copy, Eq, Show)
+priv struct BuiltinDisplaySample {
+    priv enabled: bool = false
+    priv automatic: bool = false
+    priv trusted: bool = false
+    priv restoring: bool = false
+    priv topology: DisplayTopology = DisplayTopology {}
+}
+
+@derive(Copy, Eq, Show)
+priv struct BuiltinDisplayPolicy {
+    /// True only when Spaceman itself paused tiling because only a built-in display was attached.
+    priv auto_paused_for_builtin: bool
+    /// Built-in-only topology where the user explicitly resumed tiling; suppresses immediate
+    /// re-pausing until the display topology actually changes.
+    priv manual_resume_topology: Option<DisplayTopology>
+    /// Consecutive `evaluate` samples that observed a built-in-only topology while tiling.
+    priv builtin_only_samples: u8
+}
+
+priv fn builtin_display_policy_default() -> BuiltinDisplayPolicy {
+    BuiltinDisplayPolicy {
+        auto_paused_for_builtin: false
+        manual_resume_topology: .None
+        builtin_only_samples: 0
+    }
+}
+
+/// Decides whether the observed `sample.topology` should auto-pause or auto-resume tiling.
+priv fn builtin_display_evaluate(
+    mut policy: BuiltinDisplayPolicy,
+    sample: BuiltinDisplaySample,
+) -> BuiltinDisplayAction {
+    if policy.manual_resume_topology is .Some(saved) && saved != sample.topology {
+        policy.manual_resume_topology = .None
+    }
+    if !sample.enabled {
+        policy.auto_paused_for_builtin = false
+        policy.builtin_only_samples = 0
+        return .None
+    }
+    if sample.automatic && sample.topology.is_builtin_only() {
+        if policy.manual_resume_topology == .Some(sample.topology) {
+            policy.builtin_only_samples = 0
+            return .None
+        }
+        policy.builtin_only_samples = std.u8.saturating_add(policy.builtin_only_samples, 1)
+        if policy.builtin_only_samples < BUILTIN_AUTO_PAUSE_SAMPLES {
+            return .None
+        }
+        policy.builtin_only_samples = 0
+        policy.auto_paused_for_builtin = true
+        return .AutoPause
+    }
+    policy.builtin_only_samples = 0
+    if !sample.automatic && policy.auto_paused_for_builtin && sample.topology.has_external() {
+        if !sample.trusted || sample.restoring {
+            return .None
+        }
+        policy.auto_paused_for_builtin = false
+        policy.manual_resume_topology = .None
+        return .AutoResume
+    }
+    .None
+}
+
+/// Startup gate: when `state` is `.On` and only a built-in display is connected at launch, start
+/// already auto-paused so windows are not briefly tiled and immediately restored.
+priv fn builtin_display_should_start_auto_paused(
+    mut policy: BuiltinDisplayPolicy,
+    state: spaceman.ToggleState,
+    topology: Option<DisplayTopology>,
+) -> bool {
+    policy.builtin_only_samples = 0
+    let builtin_only = match topology {
+        .Some(current) => current.is_builtin_only()
+        .None => false
+    }
+    if state.is_on() && builtin_only {
+        policy.auto_paused_for_builtin = true
+        true
+    } else {
+        false
+    }
+}
+
+/// Decides whether starting automatic tiling should tile now or enter auto-pause.
+///
+/// A manual user start always tiles and suppresses immediate re-pausing while the current
+/// built-in-only topology holds. An internal start enters auto-pause immediately when enabled and
+/// only a built-in display is connected.
+priv fn builtin_display_on_start(
+    mut policy: BuiltinDisplayPolicy,
+    origin: StartOrigin,
+    state: spaceman.ToggleState,
+    topology: Option<DisplayTopology>,
+) -> BuiltinStartDecision {
+    policy.builtin_only_samples = 0
+    if origin is .Manual {
+        builtin_display_on_manual_resume(mut policy, state, topology)
+        .Start
+    } else if builtin_display_should_start_auto_paused(mut policy, state, topology) {
+        .AutoPause
+    } else {
+        policy.auto_paused_for_builtin = false
+        .Start
+    }
+}
+
+priv fn builtin_display_mark_auto_paused(mut policy: BuiltinDisplayPolicy) {
+    policy.auto_paused_for_builtin = true
+    policy.builtin_only_samples = 0
+}
+
+priv fn builtin_display_clear_auto_pause(mut policy: BuiltinDisplayPolicy) {
+    policy.auto_paused_for_builtin = false
+    policy.builtin_only_samples = 0
+}
+
+/// User manually paused tiling: clear auto-pause so reconnecting displays never resumes it.
+priv fn builtin_display_on_manual_pause(mut policy: BuiltinDisplayPolicy) {
+    policy.auto_paused_for_builtin = false
+    policy.manual_resume_topology = .None
+    policy.builtin_only_samples = 0
+}
+
+/// User manually resumed tiling: clear auto-pause and suppress immediate re-pausing while the
+/// current built-in-only display topology stays unchanged.
+priv fn builtin_display_on_manual_resume(
+    mut policy: BuiltinDisplayPolicy,
+    state: spaceman.ToggleState,
+    topology: Option<DisplayTopology>,
+) {
+    policy.auto_paused_for_builtin = false
+    policy.builtin_only_samples = 0
+    policy.manual_resume_topology = if state.is_on() {
+        match topology {
+            .Some(current) if current.is_builtin_only() => .Some(current)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Updates state when `settings.pause_on_builtin_display` changes at runtime.
+priv fn builtin_display_on_setting_changed(mut policy: BuiltinDisplayPolicy, state: spaceman.ToggleState) {
+    policy.manual_resume_topology = .None
+    policy.builtin_only_samples = 0
+    if !state.is_on() {
+        policy.auto_paused_for_builtin = false
+    }
+}
+
+priv fn agent_set_pause_on_builtin_display(
+    mut agent: AppLoop,
+    state: spaceman.ToggleState,
+) needs { LoopHost } {
+    let enabled = state.is_on()
+    if agent.pause_on_builtin_display == enabled {
+        return
+    }
+    agent.pause_on_builtin_display = enabled
+    builtin_display_on_setting_changed(mut agent.builtin_display, state)
+    agent.display_topology_dirty = true
+    if !agent.automatic {
+        LoopHost.set_status_text(agent_paused_status(agent))
+    }
+}
+
+priv fn agent_tick_builtin_display(
+    mut agent: AppLoop,
+) needs { LoopHost, spaceman.InputPort } {
+    if agent.exit_intent.is_some()
+        || tiling_startup_prevents_startup(agent.startup_tiling)
+        || (!agent.pause_on_builtin_display && !agent.builtin_display.auto_paused_for_builtin)
+    {
+        return
+    }
+    let now = LoopHost.now()
+    let due = agent.display_topology_dirty
+        || spaceman.duration_ge(
+            spaceman.elapsed_since(agent.last_display_topology_check, now),
+            spaceman.duration_from_ms(BUILTIN_DISPLAY_TOPOLOGY_INTERVAL_MS),
+        )
+    if !due {
+        return
+    }
+    agent.display_topology_dirty = false
+    agent.last_display_topology_check = now
+    let .Some(topology) = LoopHost.display_topology() else {
+        return
+    }
+    let trusted = LoopHost.accessibility_trusted()
+    let sample = BuiltinDisplaySample {
+        enabled: agent.pause_on_builtin_display
+        automatic: agent.automatic
+        trusted
+        restoring: worker_dispatch_is_restoring_or_pending(agent.worker)
+        topology
+    }
+    match builtin_display_evaluate(mut agent.builtin_display, sample) {
+        .None => {}
+        .AutoPause => {
+            agent.awaiting_accessibility = false
+            agent_stop_automatic_and_restore(mut agent, .Restore)
+            builtin_display_mark_auto_paused(mut agent.builtin_display)
+            LoopHost.log("auto-paused tiling: built-in display only")
+            let status = if worker_dispatch_is_busy(agent.worker) {
+                BUILTIN_PAUSED_STATUS
+            } else {
+                "Paused \u{00b7} worker unavailable"
+            }
+            LoopHost.set_status_text(status)
+            LoopHost.publish_toast(UiHudEvent.Toast.paused(TOAST_PAUSED))
+        }
+        .AutoResume => {
+            agent_start_automatic(mut agent, .Automatic)
+            if agent.automatic {
+                LoopHost.log("auto-resumed tiling: external display connected")
+                LoopHost.publish_toast(UiHudEvent.Toast.resumed(TOAST_RESUMED))
+            }
+        }
+    }
+}

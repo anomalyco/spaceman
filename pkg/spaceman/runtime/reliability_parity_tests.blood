@@ -1,0 +1,1520 @@
+/// Parity tests ported from oracle `src/app/tests/reliability.rs` (remaining 8 of 12),
+/// `src/app/tests/stacked_resize.rs` (remaining 6 of 12), `src/app/tests/focus_cues.rs`
+/// (remaining 4 of 8), and `src/app/tests/ghost_slots.rs` (all 9).
+namespace spaceman.runtime
+
+priv const RELIABILITY_PARITY_GHOSTTY: str = "com.mitchellh.ghostty"
+priv const RELIABILITY_PARITY_CHAT: str = "com.example.Chat"
+priv const RELIABILITY_PARITY_TERMINAL: str = "com.example.Terminal"
+priv const RELIABILITY_PARITY_NOTES: str = "com.example.Notes"
+priv const RELIABILITY_PARITY_BROWSER: str = "com.example.Browser"
+priv const RELIABILITY_PARITY_FLOAT_TOOL: str = "com.example.FloatTool"
+/// Built-in floating bundle from `spaceman.FLOATING_BUNDLES`.
+priv const RELIABILITY_PARITY_BUILTIN_FLOAT: str = "anomaly.hex"
+
+@derive(Copy)
+priv struct ReliabilityParitySuite {
+}
+
+priv fn ReliabilityParitySuite.wide_frame() -> spaceman.Rect {
+    test_rect(0, 0, 1400, 800)
+}
+
+priv fn ReliabilityParitySuite.runtime_with_orphan(
+    orphan: spaceman.PhysicalWindowId,
+    normal: spaceman.Rect,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    parked.insert(orphan, normal)
+    Backend.TestControl.seed_parked(parked.clone())
+    WorkspaceRuntime.new(
+        .Both,
+        move parked,
+        spaceman.config.Config.default(),
+        .Some(spaceman.Workspaces.default().state()),
+    )
+}
+
+priv fn ReliabilityParitySuite.position_calls_for(
+    target_window: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    let count: u64 = 0
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .SetPosition { window, .. } && window == target_window {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn ReliabilityParitySuite.has_apply_for(
+    target_window: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let calls = Backend.TestControl.recorded_calls()
+    calls.any { call =>
+        match call {
+            .Apply { window, .. } => window == target_window
+            _ => false
+        }
+    }
+}
+
+priv fn ReliabilityParitySuite.stacked_pair() -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let a = test_window(10)
+    let b = test_window(11)
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.focused = .Some(a)
+        s.frames.insert(a, test_frame(0))
+        s.frames.insert(b, test_frame(0))
+        s.minimum_widths.insert(a, 600)
+        s.minimum_widths.insert(b, 600)
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    let main = test_outputs().main().frame
+    let _ = layout_workspace(mut runtime, one, main)
+    let _ = layout_workspace(mut runtime, one, main)
+    (move runtime, a, b)
+}
+
+priv fn ReliabilityParitySuite.three_with_minimums(
+    min_a: i32,
+    min_b: i32,
+    min_c: i32,
+) -> (
+    WorkspaceRuntime,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+    spaceman.PhysicalWindowId,
+) needs { Backend, Backend.TestControl } {
+    let a = test_window(10)
+    let b = test_window(20)
+    let c = test_window(30)
+    Backend.TestControl.reset_state()
+    fake_update_state { mut s =>
+        s.focused = .Some(a)
+        s.frames.insert(a, test_frame(0))
+        s.frames.insert(b, test_frame(0))
+        s.frames.insert(c, test_frame(0))
+        s.minimum_widths.insert(a, min_a)
+        s.minimum_widths.insert(b, min_b)
+        s.minimum_widths.insert(c, min_c)
+    }
+    let runtime = test_runtime()
+    let one = spaceman.WorkspaceId.one()
+    test_bind(mut runtime, one, a)
+    test_bind(mut runtime, one, b)
+    test_bind(mut runtime, one, c)
+    let main = test_outputs().main().frame
+    let _ = layout_workspace(mut runtime, one, main)
+    let _ = layout_workspace(mut runtime, one, main)
+    fake_update_state { mut s => s.workspace_state = .None }
+    (move runtime, a, b, c)
+}
+
+priv fn ReliabilityParitySuite.drop_on(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+    phase: GesturePhase,
+) needs { Backend } {
+    let command: WorkerCommand = .Gesture {
+        gesture: FinalGesture.drop(window, point)
+        phase
+        outputs: test_outputs()
+    }
+    match runtime.execute(move command) {
+        .Some(.Status { result: .Ok(status), .. }) => {
+            assert status.failed == 0
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+priv fn ReliabilityParitySuite.b_beside_a_over_c(
+    a: spaceman.PhysicalWindowId,
+    b: spaceman.PhysicalWindowId,
+    c: spaceman.PhysicalWindowId,
+) -> bool needs { Backend.TestControl } {
+    let wide = ReliabilityParitySuite.wide_frame()
+    let fa = test_frame_of(a)
+    let fb = test_frame_of(b)
+    let fc = test_frame_of(c)
+    fb == spaceman.Rect { width: 700, ..wide } && fa.x == 700 && fc.x == 700 && fa.y < fc.y
+}
+
+priv fn ReliabilityParitySuite.cues_two_outputs() -> DisplayOutputs {
+    let displays: Vec<DisplayOutput> = [
+        DisplayOutput {
+            id: "main-id"
+            name: "Main"
+            frame: test_rect(0, 30, 2560, 1410)
+            is_main: true
+        },
+        DisplayOutput {
+            id: "sec-id"
+            name: "Secondary"
+            frame: test_rect(2560, 30, 2560, 1410)
+            is_main: false
+        },
+    ]
+    let bounds: Vec<spaceman.Rect> = [
+        test_rect(0, 0, 2560, 1440),
+        test_rect(2560, 0, 2560, 1440),
+    ]
+    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_outputs()
+        }
+    }
+}
+
+priv fn ReliabilityParitySuite.execute_cues(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> UiFocusCues needs { Backend } {
+    match runtime.execute(.Action { action: move action, outputs: move outputs }) {
+        .Some(.Status { focus_cues, .. }) => move focus_cues
+        _ => {
+            assert false
+            UiFocusCues.default()
+        }
+    }
+}
+
+priv fn ReliabilityParitySuite.press(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, test_outputs()) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn ReliabilityParitySuite.app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app_launch(pid, pid.to_u64()), window_id)
+}
+
+priv fn ReliabilityParitySuite.multi_app_observation(
+    apps: [(str, spaceman.PhysicalWindowId, spaceman.Rect)],
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = []
+    for (bundle_id, window, rect) in apps {
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication {
+                id: window.app
+                bundle_id: bundle_id.clone()
+            }
+            focused: .Some(window)
+            windows: [test_observed(window, rect)]
+        })
+    }
+    spaceman.NativeObservation {
+        cycle: 0
+        mouse_down: false
+        applications: move applications
+    }
+}
+
+priv fn ReliabilityParitySuite.assert_clean_persisted_state(
+    runtime: WorkspaceRuntime,
+) needs { Backend.TestControl } {
+    let state = runtime.workspaces.state()
+    assert (try state.validate()) is .Ok(_)
+    let json = state.to_json_str()
+    let .Ok(round_tripped) = (try spaceman.WorkspaceState.from_json_str(json)) else {
+        assert false
+        return
+    }
+    assert (try round_tripped.validate()) is .Ok(_)
+    let ghost_bit_text = "${spaceman.GHOST_SLOT_BIT}"
+    assert !std.text.contains(json, ghost_bit_text)
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        let engine = runtime.workspaces.engine(workspace)
+        assert (try engine.layout().validate(engine.slots())) is .Ok(_)
+        for slot in engine.slots() {
+            assert !spaceman.is_ghost_slot(slot.id)
+        }
+        for slot_id in engine.layout().slots() {
+            assert !spaceman.is_ghost_slot(slot_id)
+        }
+    }
+    for window in Backend.TestControl.persisted_parked().keys_cloned() {
+        assert window.window_id > 0u32
+    }
+}
+
+priv fn ReliabilityParitySuite.rects_disjoint(a: spaceman.Rect, b: spaceman.Rect) -> bool {
+    a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
+}
+
+// ---------------------------------------------------------------------------
+// reliability.rs (remaining 8 of 12)
+// ---------------------------------------------------------------------------
+
+test "reliability: floating disposition wins over pending replacement reservation" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        for resizable in [true, false] {
+            Backend.TestControl.reset_state()
+            let old = test_window(10)
+            let replacement = test_window(11)
+            let observed = spaceman.NativeObservation {
+                cycle: 0
+                mouse_down: false
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: replacement.app
+                            bundle_id: RELIABILITY_PARITY_GHOSTTY.clone()
+                        }
+                        focused: .Some(replacement)
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: replacement
+                                frame: test_frame(50)
+                                resizable
+                                title: .None
+                                document: .None
+                            },
+                        ]
+                    },
+                ]
+            }
+            let config = if resizable {
+                test_parse_config(
+                    "version = 1\n[[rules]]\nbundle_id = 'com.mitchellh.ghostty'\naction = 'float'",
+                )
+            } else {
+                spaceman.config.Config.default()
+            }
+            Backend.TestControl.set_frame(replacement, test_frame(50))
+            Backend.TestControl.set_observation(.Some(move observed))
+            let runtime = test_runtime_with_config(move config)
+            runtime.workspaces.with_engine(one) { engine =>
+                engine.insert_slot(spaceman.Slot {
+                    id: spaceman.SlotId.new(1)
+                    binding: .Unresolved {
+                        previous: old
+                        candidates: [replacement]
+                        since: 0
+                    }
+                })
+            }
+
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert runtime.workspaces.workspace_of(replacement) == .None
+            assert runtime.workspaces.floating_workspace_of(replacement) == .Some(one)
+        }
+    }
+}
+
+test "reliability: parked window in a display gap is not reparked or exempted" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(1000, 900, 1000, 800)
+                is_main: false
+            },
+            DisplayOutput {
+                id: "third-id"
+                name: "Projector"
+                frame: test_rect(2000, 0, 1000, 800)
+                is_main: false
+            },
+        ])
+        let win = test_window(10)
+        let original = test_rect(1100, 1000, 100, 100)
+        // Off the secondary display's right edge, below the third display.
+        let parked = spaceman.Rect { x: 1999, y: 1600, ..original }
+        let display_frames = outputs.frames()
+        assert !spaceman.Rect.shows_on(parked, display_frames.view_of())
+        assert outputs.union().contains_center(parked)
+        assert !(display_frames.any { display => display.contains_center(parked) })
+
+        Backend.TestControl.set_frame(win, parked)
+        Backend.TestControl.set_observation(.Some(test_observation(win, parked)))
+        let runtime = test_runtime_with_parked([(win, original)])
+        test_bind(mut runtime, test_ws(7), win)
+
+        for _ in 0u64..10u64 {
+            let _ = test_cycle_ok(mut runtime, outputs.clone())
+        }
+        assert park_table_reparks(runtime.parked, win) == 0u8
+        assert !park_table_is_exempt(runtime.parked, win)
+        assert !(Backend.TestControl.recorded_calls().any { call => call is .SetPosition })
+        assert park_table_get(runtime.parked, win) == .Some(original)
+    }
+}
+
+test "reliability: ambiguous ghostty replacement stays reserved on its original display" {
+    provide { Backend.Memory } {
+        let old = test_window(10)
+        let other = test_window(20)
+        let replacement = test_window(11)
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        fake_update_state { mut s =>
+            s.frames.insert(old, test_frame(50))
+            s.frames.insert(other, test_frame(1050))
+            s.focused = .Some(old)
+            s.frontmost = .Some(old.app)
+            s.observation = .Some(test_observation_for_windows(
+                RELIABILITY_PARITY_GHOSTTY,
+                old,
+                [(old, test_frame(50)), (other, test_frame(1050))],
+            ))
+        }
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, old)
+        test_bind(mut runtime, six, other)
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        let slot = runtime.workspaces.engine(one).slots()[0].id
+
+        let main_frame = outputs.main().frame
+        let secondary_frame = match outputs.secondary() {
+            .Some(secondary) => secondary.frame
+            .None => {
+                assert false
+                return
+            }
+        }
+        let changed_frame = spaceman.Rect { width: 997, ..main_frame }
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(old)
+            s.frames.insert(replacement, changed_frame)
+            s.focused = .Some(replacement)
+            s.observation = .Some(test_observation_for_windows(
+                RELIABILITY_PARITY_GHOSTTY,
+                replacement,
+                [(replacement, changed_frame), (other, secondary_frame)],
+            ))
+        }
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.engine(one).slots()[0].binding is .Unresolved
+
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(replacement) != .Some(six)
+
+        // Even drift to the other display must not steal a reserved candidate.
+        Backend.TestControl.set_frame(replacement, test_frame(1050))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(replacement) != .Some(six)
+
+        // Fresh exact evidence at the settling boundary still preserves identity.
+        Backend.TestControl.set_frame(replacement, main_frame)
+        let _ = test_cycle_ok(mut runtime, outputs)
+        assert runtime.workspaces.workspace_of(replacement) == .Some(one)
+        assert runtime.workspaces.engine(one).slots()[0].id == slot
+    }
+}
+
+test "reliability: switch keeps outgoing visible when incoming reveal never arrives" {
+    provide { Backend.Memory } {
+        let outgoing = test_window(10)
+        let incoming = test_window(20)
+        let outputs = test_outputs()
+        let normal = test_frame(100)
+        let parked = test_main_parked_frame(normal)
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(50))
+            s.frames.insert(incoming, parked)
+            s.server_frames.insert(incoming, parked)
+            s.frozen_server_frames = true
+        }
+        let runtime = test_runtime_with_parked([(incoming, normal)])
+        let one = spaceman.WorkspaceId.one()
+        let target = test_ws(2)
+        test_bind(mut runtime, one, outgoing)
+        test_bind(mut runtime, target, incoming)
+
+        assert (try switch_with(mut runtime, target, outputs.clone(), .KeepFocus, .Direct)) is .Err(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        let .Some(outgoing_server) = Backend.window_server_frame(outgoing) else {
+            assert false
+            return
+        }
+        assert outputs.main().frame.contains_center(outgoing_server)
+        // Rollback must supersede the outstanding asynchronous reveal write too.
+        assert !outputs.main().frame.contains_center(test_frame_of(incoming))
+        assert park_table_get(runtime.parked, incoming) == .Some(normal)
+        assert !park_table_contains(runtime.parked, outgoing)
+
+        fake_update_state { mut s => s.frozen_server_frames = false }
+        assert (try switch_with(mut runtime, target, outputs, .KeepFocus, .Direct)) is .Ok(_)
+        assert runtime.workspaces.active_for(.Main) == .Some(target)
+        assert !park_table_contains(runtime.parked, incoming)
+    }
+}
+
+test "reliability: cross space unowned parked window throttles without wedging and blocks once reachable" {
+    provide { Backend.Memory } {
+        let orphan = test_window(77)
+        let active_win = test_window(78)
+        let normal = test_frame(100)
+        let parked_at = test_frame(5000)
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, parked_at)
+            s.frames.insert(active_win, test_frame(50))
+            s.server_frames.insert(orphan, parked_at)
+            s.server_frames.insert(active_win, test_frame(50))
+            s.position_outcome = .Some(.Gone)
+            s.observation = .Some(test_observation(active_win, test_frame(50)))
+        }
+        let runtime = ReliabilityParitySuite.runtime_with_orphan(orphan, normal)
+
+        // Cycle 1: orphan is on another macOS Space (AX Gone while WindowServer lists it).
+        let status = test_cycle_ok(mut runtime, test_outputs())
+        assert status.failed == 1
+        assert park_table_contains(runtime.parked, orphan)
+        assert ReliabilityParitySuite.position_calls_for(orphan) == 1
+        assert runtime.workspaces.workspace_of(active_win) == .Some(spaceman.WorkspaceId.one())
+
+        // Cycle 2 immediately after: throttled by RESTORE_RETRY_INTERVAL_SECS.
+        let status2 = test_cycle_ok(mut runtime, test_outputs())
+        assert status2.failed == 1
+        assert ReliabilityParitySuite.position_calls_for(orphan) == 1
+
+        // Advance past RESTORE_RETRY_INTERVAL_SECS and make the orphan reachable again with
+        // frozen server_frames so confirmation stays pending.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2))
+        fake_update_state { mut s =>
+            s.position_outcome = .None
+            s.frozen_server_frames = true
+        }
+        let .Err(error) = (try cycle_workspace(mut runtime, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("Recovery pending")
+        assert ReliabilityParitySuite.position_calls_for(orphan) == 2
+    }
+}
+
+test "reliability: cross space orphan unthrottles on space arrival and recovers if observed early" {
+    provide { Backend.Memory } {
+        let orphan = test_window(81)
+        let active_win = test_window(82)
+        let normal = test_frame(120)
+        let parked_at = test_frame(5000)
+        fake_update_state { mut s =>
+            s.frames.insert(orphan, parked_at)
+            s.frames.insert(active_win, test_frame(50))
+            s.server_frames.insert(orphan, parked_at)
+            s.server_frames.insert(active_win, test_frame(50))
+            s.position_outcome = .Some(.Gone)
+            s.observation = .Some(test_observation(active_win, test_frame(50)))
+        }
+        let runtime = ReliabilityParitySuite.runtime_with_orphan(orphan, normal)
+
+        // Cycle 1 marks orphan cross-Space.
+        let status = test_cycle_ok(mut runtime, test_outputs())
+        assert status.failed == 1
+
+        // Space switch 50ms later, settling 700ms after (750ms < 1000ms retry interval)
+        // unthrottles recovery immediately on arrival.
+        Backend.TestControl.advance_ms(50)
+        fake_update_state { mut s => s.space_changed_at = .Some(s.clock) }
+        Backend.TestControl.advance_ms(700)
+        fake_update_state { mut s => s.position_outcome = .None }
+        let status2 = test_cycle_ok(mut runtime, test_outputs())
+        assert status2.failed == 0
+        assert !park_table_contains(runtime.parked, orphan)
+        assert test_frame_of(orphan) == normal
+
+        // Pre-report case: orphan appears in observation before the 1s throttle expires and
+        // without space_changed_at; it must block adoption until recovery settles.
+        Backend.TestControl.reset_state()
+        let orphan2 = test_window(83)
+        let clamped = test_frame(900)
+        fake_update_state { mut s =>
+            s.frames.insert(orphan2, clamped)
+            s.frames.insert(active_win, test_frame(50))
+            s.server_frames.insert(orphan2, clamped)
+            s.server_frames.insert(active_win, test_frame(50))
+            s.position_outcome = .Some(.Gone)
+            s.observation = .Some(test_observation(active_win, test_frame(50)))
+        }
+        let rt2 = ReliabilityParitySuite.runtime_with_orphan(orphan2, normal)
+        let _ = test_cycle_ok(mut rt2, test_outputs())
+
+        Backend.TestControl.advance_ms(100)
+        fake_update_state { mut s =>
+            s.position_outcome = .None
+            s.frozen_server_frames = true
+            s.observation = .Some(test_observation(orphan2, clamped))
+        }
+        let .Err(error) = (try cycle_workspace(mut rt2, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error.contains("Recovery pending")
+        assert rt2.workspaces.workspace_of(orphan2) == .None
+        assert park_table_get(rt2.parked, orphan2) == .Some(normal)
+
+        // Even if set_restore_frame transiently returns Gone while observed, adoption stays blocked.
+        fake_update_state { mut s =>
+            s.frozen_server_frames = false
+            s.position_outcome = .Some(.Gone)
+        }
+        let .Err(error2) = (try cycle_workspace(mut rt2, test_outputs())) else {
+            assert false
+            return
+        }
+        assert error2.contains("Recovery pending")
+        assert rt2.workspaces.workspace_of(orphan2) == .None
+        assert park_table_get(rt2.parked, orphan2) == .Some(normal)
+    }
+}
+
+test "reliability: write park double failure keeps parked aligned with disk" {
+    provide { Backend.Memory } {
+        let win = test_window(92)
+        let original = test_frame(100)
+        let translated = test_frame(1100)
+        let outs = test_outputs()
+        Backend.TestControl.set_frame(win, original)
+        let runtime = test_runtime()
+        runtime.note_outputs(outs)
+
+        let .Ok(.Some(plan)) = plan_park(
+            mut runtime,
+            win,
+            outs.main().frame,
+            .At { frame: translated },
+            outs,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        let .Some(permit) = acquire_park_permit(mut runtime, move plan) else {
+            assert false
+            return
+        }
+        assert Backend.TestControl.persisted_parked().get_cloned(win) == .Some(translated)
+
+        fake_update_state { mut s =>
+            s.calls.clear()
+            s.position_outcome = .Some(.Unavailable)
+            s.fail_persist_parked = true
+        }
+        assert write_park(mut runtime, move permit) == .Unavailable
+        let on_disk = Backend.TestControl.persisted_parked().get_cloned(win)
+        assert park_table_get(runtime.parked, win) == on_disk
+        assert park_table_get(runtime.parked, win) == .Some(translated)
+        assert (Backend.TestControl.recorded_calls().any { call =>
+            call == .SetPosition { window: win, target: original }
+        })
+    }
+}
+
+test "reliability: restore visible batches window server frames lookup" {
+    provide { Backend.Memory } {
+        let w1 = test_window(93)
+        let w2 = test_window(94)
+        let w3 = test_window(95)
+        let t1 = test_frame(50)
+        let t2 = test_frame(250)
+        let t3 = test_frame(450)
+        Backend.TestControl.set_frame(w1, test_main_parked_frame(t1))
+        Backend.TestControl.set_frame(w2, test_main_parked_frame(t2))
+        Backend.TestControl.set_frame(w3, test_main_parked_frame(t3))
+        let runtime = test_runtime_with_parked([(w1, t1), (w2, t2), (w3, t3)])
+        let one = spaceman.WorkspaceId.one()
+        for win in [w1, w2, w3] {
+            test_bind(mut runtime, one, win)
+        }
+        let outs = test_outputs()
+        let visible = visible_workspaces(runtime, outs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        fake_update_state { mut s =>
+            s.server_frames_calls = 0
+            s.calls.clear()
+        }
+
+        restore_visible(mut runtime, visible.view_of(), outs, mut rescued, mut failed)
+
+        assert failed == 0
+        for win in [w1, w2, w3] {
+            assert !park_table_contains(runtime.parked, win)
+        }
+        assert (fake_inspect_state { s => s.server_frames_calls }) == 1
+        let persist_calls: u64 = 0
+        for call in Backend.TestControl.recorded_calls() {
+            if call is .Persist {
+                persist_calls = persist_calls + 1
+            }
+        }
+        assert persist_calls == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stacked_resize.rs (remaining 6 of 12)
+// ---------------------------------------------------------------------------
+
+test "stacked_resize: flipping there and back after a resize keeps the row" {
+    provide { Backend.Memory } {
+        let (runtime, a, b) = ReliabilityParitySuite.stacked_pair()
+        assert (try resize_focused(mut runtime, .Grow, test_outputs())) is .Ok(_)
+        assert (try toggle_layout(mut runtime, test_outputs())) is .Ok(_)
+        assert (try toggle_layout(mut runtime, test_outputs())) is .Ok(_)
+        let wide = spaceman.Rect { width: 1400, ..test_outputs().main().frame }
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), wide)
+        assert test_frame_of(a).x != test_frame_of(b).x
+    }
+}
+
+test "stacked_resize: drag nest without a preview keeps the requested layout" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = ReliabilityParitySuite.three_with_minimums(400, 250, 450)
+        let one = spaceman.WorkspaceId.one()
+        let target = test_frame_of(c)
+        let requested = runtime.workspaces.engine(one).layout().to_owned()
+
+        ReliabilityParitySuite.drop_on(
+            mut runtime,
+            a,
+            (target.x + target.width / 2, target.y + 10),
+            .Commit,
+        )
+
+        assert runtime.workspaces.engine(one).layout() != requested
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+        let _ = layout_workspace(mut runtime, one, ReliabilityParitySuite.wide_frame())
+        assert ReliabilityParitySuite.b_beside_a_over_c(a, b, c)
+    }
+}
+
+test "stacked_resize: drag nest on the other stacked tile commits against gesture start" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = ReliabilityParitySuite.three_with_minimums(400, 250, 450)
+        let one = spaceman.WorkspaceId.one()
+        let target = test_frame_of(b)
+        let point = (target.x + target.width / 2, target.y + 10)
+
+        ReliabilityParitySuite.drop_on(mut runtime, a, point, .Preview)
+        ReliabilityParitySuite.drop_on(mut runtime, a, point, .Preview)
+        assert Backend.TestControl.persisted_workspace_state().is_none()
+        ReliabilityParitySuite.drop_on(mut runtime, a, point, .Commit)
+
+        assert runtime.workspaces.engine(one).layout().root_axis() == .Horizontal
+        let wide = ReliabilityParitySuite.wide_frame()
+        let _ = layout_workspace(mut runtime, one, wide)
+        assert test_frame_of(c) == spaceman.Rect { x: 700, width: 700, ..wide }
+        assert test_frame_of(a).x == 0
+        assert test_frame_of(b).x == 0
+        assert test_frame_of(a).y < test_frame_of(b).y
+    }
+}
+
+test "stacked_resize: drag nest through a reweighting fit keeps the requested weights" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = ReliabilityParitySuite.three_with_minimums(500, 200, 200)
+        let one = spaceman.WorkspaceId.one()
+        let fa = test_frame_of(a)
+        let fb = test_frame_of(b)
+        let target = test_frame_of(c)
+        assert fa.x < fb.x && fb.x < target.x
+        assert fa.width >= 500
+
+        ReliabilityParitySuite.drop_on(
+            mut runtime,
+            a,
+            (target.x + target.width / 2, target.y + 10),
+            .Commit,
+        )
+
+        let engine = runtime.workspaces.engine(one)
+        assert engine.bound_windows() == [b, a, c]
+        for slot in engine.slots() {
+            assert engine.layout().weight(slot.id) == .Some(1u32)
+        }
+    }
+}
+
+test "stacked_resize: perpendicular move through a temporary stack keeps the requested row" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = ReliabilityParitySuite.three_with_minimums(400, 250, 450)
+        assert test_frame_of(b).x == test_frame_of(c).x
+
+        let status = ReliabilityParitySuite.press(mut runtime, .Reorder { direction: .Up })
+        assert status.failed == 0
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+
+        let wide = ReliabilityParitySuite.wide_frame()
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), wide)
+        assert test_frame_of(a) == spaceman.Rect { height: 400, ..wide }
+        assert test_frame_of(b).y == 400
+        assert test_frame_of(c).y == 400
+        assert test_frame_of(b).x < test_frame_of(c).x
+    }
+}
+
+test "stacked_resize: perpendicular move through stack stays local when saved tree changes even with adjacent display" {
+    provide { Backend.Memory } {
+        let (runtime, a, b, c) = ReliabilityParitySuite.three_with_minimums(400, 250, 450)
+        let one = spaceman.WorkspaceId.one()
+        assert test_frame_of(b).x == test_frame_of(c).x
+        let outputs = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(0, -800, 1000, 800)
+                is_main: false
+            },
+        ])
+
+        let .Ok(status) = test_run_action(mut runtime, .Reorder { direction: .Up }, outputs) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+        assert runtime.workspaces.workspace_of(a) == .Some(one)
+        assert Backend.TestControl.persisted_workspace_state().is_some()
+
+        let wide = ReliabilityParitySuite.wide_frame()
+        let _ = layout_workspace(mut runtime, one, wide)
+        assert test_frame_of(a) == spaceman.Rect { height: 400, ..wide }
+        assert test_frame_of(b).y == 400
+        assert test_frame_of(c).y == 400
+        assert test_frame_of(b).x < test_frame_of(c).x
+    }
+}
+
+// ---------------------------------------------------------------------------
+// focus_cues.rs (remaining 4 of 8)
+// ---------------------------------------------------------------------------
+
+test "focus_cues: disabled labs emit empty cues" {
+    provide { Backend.Memory } {
+        let win = test_window(10)
+        let tile = test_rect(0, 30, 1280, 1410)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frame(win, tile)
+        let runtime = test_runtime_with_config(test_parse_config("version = 1\n"))
+        let outs = ReliabilityParitySuite.cues_two_outputs()
+        let cues = focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None)
+        assert cues == UiFocusCues.default()
+    }
+}
+
+test "focus_cues: empty desktop click undims clicked display without clobbering menu switches or passive hover" {
+    provide { Backend.Memory } {
+        let outs = ReliabilityParitySuite.cues_two_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let six = spaceman.WorkspaceId.six()
+        Backend.TestControl.set_pointer(.Some((500, 500)))
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+        record_focused_workspace(mut runtime, one)
+
+        // 1. Clicking menu bar / HUD on Main to select empty Workspace 6 on Secondary must not be
+        // clobbered by mouse_down <= key_down while the pointer still sits on Main.
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 10.0
+                mouse_down: 0.05
+                modifiers_changed: 10.0
+                command_held: false
+            })
+        }
+        let cues1 = ReliabilityParitySuite.execute_cues(
+            mut runtime,
+            .SelectWorkspace { workspace: six },
+            outs.clone(),
+        )
+        assert cues1.border == .None
+        assert cues1.dimmed_displays == ["main-id"]
+        assert focus_tracker_history(runtime.focus).current == .Some(six)
+
+        // 2. Passive cursor motion onto Main 2s later (no new click since the switch) keeps
+        // Secondary active and Main dimmed.
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 12.0
+                mouse_down: 2.05
+                modifiers_changed: 12.0
+                command_held: false
+            })
+        }
+        let cues2 = ReliabilityParitySuite.execute_cues(mut runtime, .Retile, outs.clone())
+        assert cues2.dimmed_displays == ["main-id"]
+        assert focus_tracker_history(runtime.focus).current == .Some(six)
+
+        // 3. Clicking empty desktop on Main (0.05s ago < 2s elapsed) moves focus cues and
+        // workspace history to Main, dimming Secondary.
+        fake_update_state { mut s =>
+            s.recent_input = .Some(RecentInput {
+                key_down: 12.0
+                mouse_down: 0.05
+                modifiers_changed: 12.0
+                command_held: false
+            })
+        }
+        let cues3 = ReliabilityParitySuite.execute_cues(mut runtime, .Retile, outs.clone())
+        assert cues3.border == .None
+        assert cues3.dimmed_displays == ["sec-id"]
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+
+        // 4. Subsequent desktop keystroke while pointer moves to Secondary keeps Main active.
+        Backend.TestControl.advance(spaceman.duration_from_secs(1))
+        fake_update_state { mut s =>
+            s.pointer = .Some((3200, 500))
+            s.recent_input = .Some(RecentInput {
+                key_down: 0.05
+                mouse_down: 1.05
+                modifiers_changed: 1.05
+                command_held: false
+            })
+        }
+        let cues4 = ReliabilityParitySuite.execute_cues(mut runtime, .Retile, outs)
+        assert cues4.dimmed_displays == ["sec-id"]
+        assert focus_tracker_history(runtime.focus).current == .Some(one)
+    }
+}
+
+test "focus_cues: management scope excludes unmanaged displays from border and dim" {
+    provide { Backend.Memory } {
+        let w_main = test_window(10)
+        let w_sec = test_window(20)
+        let left = test_rect(0, 30, 1280, 1410)
+        let right = test_rect(2560, 30, 1280, 1410)
+        let outs = ReliabilityParitySuite.cues_two_outputs()
+        Backend.TestControl.set_frame(w_main, left)
+        Backend.TestControl.set_frame(w_sec, right)
+        let .Ok(scope) = (try ManagementScope.parse("main")) else {
+            assert false
+            return
+        }
+        let runtime = WorkspaceRuntime.new(
+            scope,
+            std.BTreeMap.new(),
+            spaceman.config.Config.default(),
+            .None,
+        )
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+        ))
+
+        // Managed Main gets border; unmanaged Secondary is never dimmed.
+        let main_cues = focus_cues_with(mut runtime, outs, .Some(w_main), .Some(w_main), .None)
+        let .Some(border) = main_cues.border else {
+            assert false
+            return
+        }
+        assert border.display_id == "main-id"
+        assert main_cues.dimmed_displays.is_empty()
+
+        // Unmanaged Secondary gets neither border nor dim.
+        let sec_cues = focus_cues_with(mut runtime, outs, .Some(w_sec), .Some(w_sec), .None)
+        assert sec_cues.border == .None
+        assert sec_cues.dimmed_displays.is_empty()
+    }
+}
+
+test "focus_cues: explicit command and exact spacing retile never reuse stale cycle cues cache" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(20)
+        let outs = ReliabilityParitySuite.cues_two_outputs()
+        let main_frame = outs.main().frame
+        let half_width = main_frame.width / 2
+        let left = test_rect(main_frame.x, main_frame.y, half_width, main_frame.height)
+        let right = test_rect(
+            main_frame.x + half_width,
+            main_frame.y,
+            main_frame.width - half_width,
+            main_frame.height,
+        )
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.frontmost = .Some(w1.app)
+            s.frames.insert(w1, left)
+            s.frames.insert(w2, right)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.App",
+                w1,
+                [(w1, left), (w2, right)],
+            ))
+        }
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\n",
+        ))
+        let _ = runtime.execute(.Action { action: .Retile, outputs: outs.clone() })
+
+        // 1. Explicit Focus(Right) must reflect w2's frame, not pre-command w1.
+        let cues1 = ReliabilityParitySuite.execute_cues(
+            mut runtime,
+            .Focus { direction: .Right },
+            outs.clone(),
+        )
+        let .Some(border1) = cues1.border else {
+            assert false
+            return
+        }
+        assert border1.frame == right
+
+        // 2. Exact-spacing retile must invalidate cycle_cues_cache and publish the exact frame.
+        let slightly_off = test_rect(right.x, right.y, right.width - 3, right.height)
+        fake_update_state { mut s =>
+            s.frames.insert(w2, slightly_off)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.App",
+                w2,
+                [(w1, left), (w2, slightly_off)],
+            ))
+        }
+        let _ = runtime.exact_spacing_workspaces.insert(spaceman.WorkspaceId.one())
+        let cues2 = ReliabilityParitySuite.execute_cues(mut runtime, .Retile, outs)
+        let .Some(border2) = cues2.border else {
+            assert false
+            return
+        }
+        assert border2.frame == right
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ghost_slots.rs (all 9)
+// ---------------------------------------------------------------------------
+
+test "ghost_slots: single app launch on empty workspace emits full desk ghost slot and clears when bound" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings.gaps]\nouter = 12\ninner = 10\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.example.Chat\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let main_frame = test_outputs().main().frame
+        let expected_full = layout_settings(runtime, main_frame).single()
+        let two = spaceman.WorkspaceId.two()
+
+        let switched = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+        assert switched.ghost_displays.len() == 1
+        assert switched.ghost_displays[0].display_id == "main-id"
+        assert switched.ghost_displays[0].workspace == .Some(two)
+        assert switched.ghost_displays[0].slots.len() == 1
+        assert switched.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_CHAT
+        assert switched.ghost_displays[0].slots[0].frame == expected_full
+        assert switched.ghost_displays[0].slots[0].single
+        assert switched.close_recheck.is_some()
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+        // Periodic Retile while still launching keeps the ghost slot alive.
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: []
+        }))
+        let retiled = ReliabilityParitySuite.press(mut runtime, .Retile)
+        assert retiled.ghost_displays.len() == 1
+        assert retiled.ghost_displays[0].slots[0].frame == expected_full
+
+        // Window arrives -> binds to that exact full-desk frame and ghost slots clear immediately.
+        let chat = ReliabilityParitySuite.app_window(42, 200)
+        let initial = test_frame(80)
+        Backend.TestControl.set_frame(chat, initial)
+        Backend.TestControl.set_server_frame(chat, initial)
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            RELIABILITY_PARITY_CHAT,
+            chat,
+            initial,
+        )))
+        let settled = test_cycle_ok(mut runtime, test_outputs())
+        assert settled.ghost_displays.is_empty()
+        assert test_frame_of(chat) == expected_full
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: multi app launch places arriving windows into final frames with zero churn" {
+    provide { Backend.Memory } {
+        let three = spaceman.WorkspaceId.three()
+        for layout_mode in ["dwindle", "columns"] {
+            Backend.TestControl.reset_state()
+            let config = test_parse_config(
+                "version = 1\n[settings]\nlayout = \"$layout_mode\"\n[settings.gaps]\nouter = 10\ninner = 8\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\", \"com.example.Browser\"]\n",
+            )
+            let runtime = test_runtime_with_config(move config)
+            let switched = ReliabilityParitySuite.press(
+                mut runtime,
+                .SwitchWorkspace { workspace: three },
+            )
+            assert switched.ghost_displays.len() == 1
+            assert switched.ghost_displays[0].slots.len() == 3
+            for slot in switched.ghost_displays[0].slots {
+                assert !slot.single
+            }
+            let reserved_a = switched.ghost_displays[0].slots[0].frame
+            let reserved_b = switched.ghost_displays[0].slots[1].frame
+            let reserved_c = switched.ghost_displays[0].slots[2].frame
+            assert ReliabilityParitySuite.rects_disjoint(reserved_a, reserved_b)
+            assert ReliabilityParitySuite.rects_disjoint(reserved_a, reserved_c)
+            assert ReliabilityParitySuite.rects_disjoint(reserved_b, reserved_c)
+            ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+            // 1. App A arrives first: placed directly into its final frame.
+            let win_a = ReliabilityParitySuite.app_window(101, 1001)
+            Backend.TestControl.set_frame(win_a, test_frame(40))
+            Backend.TestControl.set_server_frame(win_a, test_frame(40))
+            Backend.TestControl.set_observation(.Some(
+                ReliabilityParitySuite.multi_app_observation([
+                    (RELIABILITY_PARITY_TERMINAL.clone(), win_a, test_frame(40)),
+                ]),
+            ))
+            let after_a = test_cycle_ok(mut runtime, test_outputs())
+            let frame_a_initial = test_frame_of(win_a)
+            assert frame_a_initial == reserved_a
+            assert after_a.ghost_displays.len() == 1
+            assert after_a.ghost_displays[0].slots.len() == 2
+            assert after_a.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_NOTES
+            assert after_a.ghost_displays[0].slots[0].frame == reserved_b
+            assert after_a.ghost_displays[0].slots[1].bundle_id == RELIABILITY_PARITY_BROWSER
+            assert after_a.ghost_displays[0].slots[1].frame == reserved_c
+            ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+            // 2. App B arrives second: A's frame does not move or resize by a single point.
+            let win_b = ReliabilityParitySuite.app_window(102, 1002)
+            Backend.TestControl.set_frame(win_b, test_frame(120))
+            Backend.TestControl.set_server_frame(win_b, test_frame(120))
+            let _ = Backend.TestControl.take_calls()
+            Backend.TestControl.set_observation(.Some(
+                ReliabilityParitySuite.multi_app_observation([
+                    (RELIABILITY_PARITY_TERMINAL.clone(), win_a, frame_a_initial),
+                    (RELIABILITY_PARITY_NOTES.clone(), win_b, test_frame(120)),
+                ]),
+            ))
+            let after_b = test_cycle_ok(mut runtime, test_outputs())
+            let frame_b_initial = test_frame_of(win_b)
+            assert test_frame_of(win_a) == frame_a_initial
+            assert frame_b_initial == reserved_b
+            assert !ReliabilityParitySuite.has_apply_for(win_a)
+            assert after_b.ghost_displays[0].slots.len() == 1
+            assert after_b.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_BROWSER
+            assert after_b.ghost_displays[0].slots[0].frame == reserved_c
+            ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+            // 3. App C arrives third: neither A nor B moves or resizes, and ghost slots clear.
+            let win_c = ReliabilityParitySuite.app_window(103, 1003)
+            Backend.TestControl.set_frame(win_c, test_frame(200))
+            Backend.TestControl.set_server_frame(win_c, test_frame(200))
+            let _ = Backend.TestControl.take_calls()
+            Backend.TestControl.set_observation(.Some(
+                ReliabilityParitySuite.multi_app_observation([
+                    (RELIABILITY_PARITY_TERMINAL.clone(), win_a, frame_a_initial),
+                    (RELIABILITY_PARITY_NOTES.clone(), win_b, frame_b_initial),
+                    (RELIABILITY_PARITY_BROWSER.clone(), win_c, test_frame(200)),
+                ]),
+            ))
+            let after_c = test_cycle_ok(mut runtime, test_outputs())
+            assert after_c.ghost_displays.is_empty()
+            assert test_frame_of(win_a) == frame_a_initial
+            assert test_frame_of(win_b) == frame_b_initial
+            assert test_frame_of(win_c) == reserved_c
+            assert !ReliabilityParitySuite.has_apply_for(win_a)
+            assert !ReliabilityParitySuite.has_apply_for(win_b)
+            ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+        }
+    }
+}
+
+test "ghost_slots: out of order arrival claims each apps exact reserved slot without swapping or resizing" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = \"dwindle\"\n[settings.gaps]\nouter = 12\ninner = 10\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\", \"com.example.Browser\"]\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let switched = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.three() },
+        )
+        let reserved_a = switched.ghost_displays[0].slots[0].frame
+        let reserved_b = switched.ghost_displays[0].slots[1].frame
+        let reserved_c = switched.ghost_displays[0].slots[2].frame
+        let key_a = switched.ghost_displays[0].slots[0].key
+        let key_b = switched.ghost_displays[0].slots[1].key
+
+        // C arrives first (before A and B).
+        let win_c = ReliabilityParitySuite.app_window(203, 2003)
+        Backend.TestControl.set_frame(win_c, test_frame(50))
+        Backend.TestControl.set_server_frame(win_c, test_frame(50))
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_BROWSER.clone(), win_c, test_frame(50)),
+            ]),
+        ))
+        let after_c = test_cycle_ok(mut runtime, test_outputs())
+        assert test_frame_of(win_c) == reserved_c
+        assert after_c.ghost_displays[0].slots.len() == 2
+        assert after_c.ghost_displays[0].slots[0].key == key_a
+        assert after_c.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_TERMINAL
+        assert after_c.ghost_displays[0].slots[0].frame == reserved_a
+        assert after_c.ghost_displays[0].slots[1].key == key_b
+        assert after_c.ghost_displays[0].slots[1].bundle_id == RELIABILITY_PARITY_NOTES
+        assert after_c.ghost_displays[0].slots[1].frame == reserved_b
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+        // A arrives second -> claims reserved_a; C does not move.
+        let win_a = ReliabilityParitySuite.app_window(201, 2001)
+        Backend.TestControl.set_frame(win_a, test_frame(90))
+        Backend.TestControl.set_server_frame(win_a, test_frame(90))
+        let _ = Backend.TestControl.take_calls()
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_BROWSER.clone(), win_c, reserved_c),
+                (RELIABILITY_PARITY_TERMINAL.clone(), win_a, test_frame(90)),
+            ]),
+        ))
+        let after_a = test_cycle_ok(mut runtime, test_outputs())
+        assert test_frame_of(win_a) == reserved_a
+        assert test_frame_of(win_c) == reserved_c
+        assert !ReliabilityParitySuite.has_apply_for(win_c)
+        assert after_a.ghost_displays[0].slots.len() == 1
+        assert after_a.ghost_displays[0].slots[0].frame == reserved_b
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+        // B arrives last -> claims reserved_b; A and C do not move.
+        let win_b = ReliabilityParitySuite.app_window(202, 2002)
+        Backend.TestControl.set_frame(win_b, test_frame(130))
+        Backend.TestControl.set_server_frame(win_b, test_frame(130))
+        let _ = Backend.TestControl.take_calls()
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_BROWSER.clone(), win_c, reserved_c),
+                (RELIABILITY_PARITY_TERMINAL.clone(), win_a, reserved_a),
+                (RELIABILITY_PARITY_NOTES.clone(), win_b, test_frame(130)),
+            ]),
+        ))
+        let after_b = test_cycle_ok(mut runtime, test_outputs())
+        assert after_b.ghost_displays.is_empty()
+        assert test_frame_of(win_a) == reserved_a
+        assert test_frame_of(win_b) == reserved_b
+        assert test_frame_of(win_c) == reserved_c
+        assert !ReliabilityParitySuite.has_apply_for(win_a)
+        assert !ReliabilityParitySuite.has_apply_for(win_c)
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: launch timeout expires unlaunched ghost slot and reclaims space for live siblings" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = \"dwindle\"\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\", \"com.example.Browser\"]\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let t0 = Backend.now()
+        let timeout = spaceman.duration_from_secs(LAUNCH_ROUTE_TIMEOUT_SECS)
+        let expected_expiry = spaceman.instant_add(t0, timeout)
+        let switched = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.three() },
+        )
+        assert switched.close_recheck == .Some(expected_expiry)
+        let reserved_b = switched.ghost_displays[0].slots[1].frame
+
+        // A and B arrive at t = 2s; C never launches.
+        Backend.TestControl.advance(spaceman.duration_from_secs(2))
+        let win_a = ReliabilityParitySuite.app_window(301, 3001)
+        let win_b = ReliabilityParitySuite.app_window(302, 3002)
+        for win in [win_a, win_b] {
+            Backend.TestControl.set_frame(win, test_frame(60))
+            Backend.TestControl.set_server_frame(win, test_frame(60))
+        }
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_TERMINAL.clone(), win_a, test_frame(60)),
+                (RELIABILITY_PARITY_NOTES.clone(), win_b, test_frame(80)),
+            ]),
+        ))
+        let mid = test_cycle_ok(mut runtime, test_outputs())
+        assert mid.ghost_displays.len() == 1
+        assert mid.ghost_displays[0].slots.len() == 1
+        assert mid.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_BROWSER
+        assert test_frame_of(win_b) == reserved_b
+        assert mid.close_recheck == .Some(expected_expiry)
+
+        // Advance to LAUNCH_ROUTE_TIMEOUT_SECS total: C's ghost vanishes and B fills right half.
+        let frame_a = test_frame_of(win_a)
+        let frame_b = test_frame_of(win_b)
+        Backend.TestControl.advance(spaceman.duration_from_secs(LAUNCH_ROUTE_TIMEOUT_SECS - 2))
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_TERMINAL.clone(), win_a, frame_a),
+                (RELIABILITY_PARITY_NOTES.clone(), win_b, frame_b),
+            ]),
+        ))
+        let expired = test_cycle_ok(mut runtime, test_outputs())
+        assert expired.ghost_displays.is_empty()
+        assert expired.close_recheck == .None
+        assert test_frame_of(win_a).width == 500
+        assert test_frame_of(win_b).width == 500
+        assert test_frame_of(win_b).height == 800
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: floating bundles never leave tile holes in single or multi app launches" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = \"$RELIABILITY_PARITY_FLOAT_TOOL\"\naction = \"float\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"$RELIABILITY_PARITY_BUILTIN_FLOAT\", \"com.example.Notes\", \"$RELIABILITY_PARITY_FLOAT_TOOL\"]\n[[workspaces]]\nworkspace = 4\nlaunch = \"$RELIABILITY_PARITY_BUILTIN_FLOAT\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let main_frame = test_outputs().main().frame
+
+        // Lone floating app on empty workspace 4 emits zero tile ghost slots.
+        let ws4 = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.four() },
+        )
+        assert ws4.ghost_displays.is_empty()
+
+        // Workspace 2 launches all 3 apps, but reserves only 1 full-desk tile slot for Notes.
+        Backend.TestControl.advance(spaceman.duration_from_ms(LAUNCH_DEBOUNCE_MS))
+        let ws2 = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: spaceman.WorkspaceId.two() },
+        )
+        assert ws2.ghost_displays.len() == 1
+        assert ws2.ghost_displays[0].slots.len() == 1
+        assert ws2.ghost_displays[0].slots[0].bundle_id == RELIABILITY_PARITY_NOTES
+        assert ws2.ghost_displays[0].slots[0].frame == main_frame
+        assert ws2.ghost_displays[0].slots[0].single
+
+        // Notes arrives -> fills the whole display with no hole left for floating apps.
+        let notes = ReliabilityParitySuite.app_window(401, 4001)
+        Backend.TestControl.set_frame(notes, test_frame(50))
+        Backend.TestControl.set_server_frame(notes, test_frame(50))
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            RELIABILITY_PARITY_NOTES,
+            notes,
+            test_frame(50),
+        )))
+        let after_notes = test_cycle_ok(mut runtime, test_outputs())
+        assert after_notes.ghost_displays.is_empty()
+        assert test_frame_of(notes) == main_frame
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: switching away hides ghost overlay while preserving background out of order routing and pause clears" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = \"columns\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\"]\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let four = spaceman.WorkspaceId.four()
+
+        let on_two = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+        assert on_two.ghost_displays.len() == 1
+        assert on_two.ghost_displays[0].slots.len() == 2
+
+        // Switching away to workspace 1 hides workspace 2's ghost overlay immediately.
+        let on_one = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: one })
+        assert on_one.ghost_displays.is_empty()
+        assert pending_launch_workspace(runtime, RELIABILITY_PARITY_TERMINAL) == .Some(two)
+        assert pending_launch_workspace(runtime, RELIABILITY_PARITY_NOTES) == .Some(two)
+
+        // While hidden on workspace 1, Notes (2nd) arrives before Terminal (1st).
+        let notes = ReliabilityParitySuite.app_window(502, 5002)
+        Backend.TestControl.set_frame(notes, test_frame(100))
+        Backend.TestControl.set_server_frame(notes, test_frame(100))
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            RELIABILITY_PARITY_NOTES,
+            notes,
+            test_frame(100),
+        )))
+        let bg1 = test_cycle_ok(mut runtime, test_outputs())
+        assert bg1.ghost_displays.is_empty()
+        assert runtime.workspaces.workspace_of(notes) == .Some(two)
+        assert park_table_contains(runtime.parked, notes)
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+        // Terminal (1st) arrives next while still on workspace 1.
+        let terminal = ReliabilityParitySuite.app_window(501, 5001)
+        Backend.TestControl.set_frame(terminal, test_frame(140))
+        Backend.TestControl.set_server_frame(terminal, test_frame(140))
+        Backend.TestControl.set_observation(.Some(test_observation_for(
+            RELIABILITY_PARITY_TERMINAL,
+            terminal,
+            test_frame(140),
+        )))
+        let bg2 = test_cycle_ok(mut runtime, test_outputs())
+        assert bg2.ghost_displays.is_empty()
+        assert runtime.workspaces.workspace_of(terminal) == .Some(two)
+
+        // Switching back to workspace 2 reveals Terminal on the left (0) and Notes on the right (500).
+        let back_on_two = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: two },
+        )
+        assert back_on_two.ghost_displays.is_empty()
+        assert test_frame_of(terminal).x == 0
+        assert test_frame_of(notes).x == 500
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+
+        // Display sleep and RestoreAll (pause/quit) clear active ghost overlays immediately.
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 4\nlaunch = \"com.example.Browser\"\n",
+        ))
+        let on_four = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: four },
+        )
+        assert on_four.ghost_displays.len() == 1
+
+        fake_update_state { mut s => s.displays_asleep = true }
+        assert runtime_status(runtime, 0, test_outputs()).ghost_displays.is_empty()
+        fake_update_state { mut s => s.displays_asleep = false }
+        assert runtime_status(runtime, 0, test_outputs()).ghost_displays.len() == 1
+
+        let _ = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
+        assert runtime.pending_launches.is_empty()
+        assert runtime_status(runtime, 0, test_outputs()).ghost_displays.is_empty()
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: fullscreen layout with live tile does not overlay ghost slots on top" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\"]\n",
+        )
+        let terminal = ReliabilityParitySuite.app_window(601, 6001)
+        let main_frame = test_outputs().main().frame
+        let two = spaceman.WorkspaceId.two()
+        fake_update_state { mut s =>
+            s.focused = .Some(terminal)
+            s.frontmost = .Some(terminal.app)
+            s.frames.insert(terminal, main_frame)
+            s.server_frames.insert(terminal, main_frame)
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.memory.bundles.insert(terminal.app, RELIABILITY_PARITY_TERMINAL.clone())
+        test_bind(mut runtime, two, terminal)
+        runtime.workspaces.set_deck(two, .Monocle)
+
+        let status = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+        assert runtime.workspaces.deck(two).is_monocle()
+        assert pending_launch_workspace(runtime, RELIABILITY_PARITY_NOTES) == .Some(two)
+        assert status.ghost_displays.is_empty()
+        assert test_frame_of(terminal) == main_frame
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: displacing pending launch to another workspace clears old ghost stage" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\"]\n[[workspaces]]\nworkspace = 3\nlaunch = \"com.example.Notes\"\n",
+        )
+        let terminal = ReliabilityParitySuite.app_window(701, 7001)
+        let main_frame = test_outputs().main().frame
+        let two = spaceman.WorkspaceId.two()
+        let three = spaceman.WorkspaceId.three()
+        fake_update_state { mut s =>
+            s.focused = .Some(terminal)
+            s.frontmost = .Some(terminal.app)
+            s.frames.insert(terminal, main_frame)
+            s.server_frames.insert(terminal, main_frame)
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.memory.bundles.insert(terminal.app, RELIABILITY_PARITY_TERMINAL.clone())
+        test_bind(mut runtime, two, terminal)
+
+        let on_two = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+        assert on_two.ghost_displays.len() == 1
+        assert runtime.workspaces.engine(two).has_ghost_stage()
+
+        let on_three = ReliabilityParitySuite.press(
+            mut runtime,
+            .SwitchWorkspace { workspace: three },
+        )
+        assert on_three.ghost_displays.len() == 1
+        assert on_three.ghost_displays[0].workspace == .Some(three)
+        assert !runtime.workspaces.engine(two).has_ghost_stage()
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}
+
+test "ghost_slots: toggle axis while ghost staged keeps persisted layout consistent with projection" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[settings]\nlayout = \"dwindle\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.example.Terminal\", \"com.example.Notes\", \"com.example.Browser\"]\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let two = spaceman.WorkspaceId.two()
+        let _ = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+
+        // Notes (slot 2) and Browser (slot 3) land into the inner vertical split while Terminal's
+        // root-left ghost slot is still launching: Horizontal(ghost, Vertical(Notes, Browser)).
+        let notes = ReliabilityParitySuite.app_window(801, 8001)
+        let browser = ReliabilityParitySuite.app_window(802, 8002)
+        let main_frame = test_outputs().main().frame
+        for win in [notes, browser] {
+            Backend.TestControl.set_frame(win, main_frame)
+            Backend.TestControl.set_server_frame(win, main_frame)
+        }
+        Backend.TestControl.set_observation(.Some(
+            ReliabilityParitySuite.multi_app_observation([
+                (RELIABILITY_PARITY_NOTES.clone(), notes, main_frame),
+                (RELIABILITY_PARITY_BROWSER.clone(), browser, main_frame),
+            ]),
+        ))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+
+        let staged_root_before = runtime.workspaces.engine(two).root_axis()
+        let real_before = runtime.workspaces.engine(two).layout().to_owned()
+
+        runtime.workspaces.with_engine(two) { engine =>
+            engine.toggle_axis()
+        }
+        assert runtime.workspaces.engine(two).root_axis() != staged_root_before
+        let after_toggle = runtime.workspaces.engine(two).layout().to_owned()
+        assert after_toggle.root_axis() == real_before.root_axis()
+
+        // Expiring Terminal's ghost slot preserves the exact persisted layout from toggle time.
+        Backend.TestControl.advance(spaceman.duration_from_secs(LAUNCH_ROUTE_TIMEOUT_SECS))
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert runtime.workspaces.engine(two).layout() == after_toggle
+        ReliabilityParitySuite.assert_clean_persisted_state(runtime)
+    }
+}

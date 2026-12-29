@@ -1,0 +1,335 @@
+/// SMW1 encoders for Blood-to-C UI surfaces (`StatusItem.Snapshot`, `Hud.Command`,
+/// `UiWindowOverlay.News`, and `PreviewScene`).
+///
+/// Privacy invariant: none of these encoders accept or emit window titles or `AXDocument` values.
+/// Display identifiers are encoded as length-prefixed UTF-8 UUID strings (resolved by `displays.m`).
+namespace spaceman.macos
+
+priv const OVERLAY_MAX_DISPLAYS: u64 = 8
+priv const OVERLAY_MAX_APPS: u64 = 4
+priv const OVERLAY_MAX_WINDOWS: u64 = 32
+
+/// Offscreen PNG preview scene passed to `Host.render_preview_png`.
+@derive(Eq, Show)
+pub enum PreviewScene {
+    StatusItem { snapshot: StatusItem.Snapshot }
+    Hud { command: Hud.Command }
+    WindowOverlay { news: spaceman.runtime.UiWindowOverlay.News, motion: MotionPolicy }
+    DragOutline { outline: spaceman.runtime.UiDragOutline, motion: MotionPolicy }
+    PermissionGuideLegacy
+    PermissionGuideProtected
+    Settings { command: SettingsWindow.Command }
+}
+
+/// Encodes a `StatusItem.Snapshot` as `SM_WIRE_STATUS_ITEM`.
+priv fn present_encode_status_item(snapshot: StatusItem.Snapshot) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_STATUS_ITEM, 256)
+    wire_write_u8(mut out, if snapshot.visible { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if snapshot.automatic { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if snapshot.hud_enabled { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if snapshot.trusted { 1u8 } else { 0u8 })
+    let login: u8 = match snapshot.login_status {
+        .Disabled => SM_LOGIN_DISABLED.to_u8()
+        .Enabled => SM_LOGIN_ENABLED.to_u8()
+        .RequiresApproval => SM_LOGIN_REQUIRES_APPROVAL.to_u8()
+    }
+    wire_write_u8(mut out, login)
+    let content = snapshot.content()
+    let content_kind: u8 = match content {
+        .Paused => SM_STATUS_CONTENT_PAUSED
+        .Numbers => SM_STATUS_CONTENT_NUMBERS
+        .Layouts => SM_STATUS_CONTENT_LAYOUTS
+    }
+    wire_write_u8(mut out, content_kind)
+    wire_write_optional_str(mut out, snapshot.status_line)
+    wire_write_optional_str(mut out, snapshot.secure_input_line)
+    wire_write_optional_str(mut out, snapshot.update_version)
+    match content {
+        .Paused => {}
+        .Numbers { labels } => {
+            let n = std.num.min(labels.len(), std.u16.MAX.to_u64())
+            wire_write_u16(mut out, n.to_u16())
+            for i in 0..n {
+                wire_write_str(mut out, labels[i])
+            }
+        }
+        .Layouts { layouts } => {
+            let n = std.num.min(layouts.len(), std.u16.MAX.to_u64())
+            wire_write_u16(mut out, n.to_u16())
+            for i in 0..n {
+                let item = layouts[i]
+                wire_write_str(mut out, item.workspace)
+                wire_write_optional_str(mut out, item.display)
+                wire_write_u8(mut out, if item.portrait { 1u8 } else { 0u8 })
+                match item.mode {
+                    .Fullscreen => {
+                        wire_write_u8(mut out, 1u8)
+                        wire_write_u16(mut out, 0u16)
+                    }
+                    .Split { rects } => {
+                        wire_write_u8(mut out, 0u8)
+                        let tile_n = std.num.min(rects.len(), std.u16.MAX.to_u64())
+                        wire_write_u16(mut out, tile_n.to_u16())
+                        for j in 0..tile_n {
+                            wire_write_rect(mut out, rects[j])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let section_n = if snapshot.automatic {
+        std.num.min(snapshot.menu.len(), std.u16.MAX.to_u64())
+    } else {
+        0u64
+    }
+    wire_write_u16(mut out, section_n.to_u16())
+    for i in 0..section_n {
+        let section = snapshot.menu[i]
+        wire_write_str(mut out, section.display)
+        wire_write_u8(mut out, if section.bind_number_shortcuts { 1u8 } else { 0u8 })
+        let binding: StatusItem.NumberShortcuts = if section.bind_number_shortcuts {
+            .Bound
+        } else {
+            .Unbound
+        }
+        let ws_n = std.num.min(section.workspaces.len(), std.u16.MAX.to_u64())
+        wire_write_u16(mut out, ws_n.to_u16())
+        for j in 0..ws_n {
+            let row = section.workspaces[j]
+            wire_write_workspace(mut out, row.workspace)
+            wire_write_u8(mut out, if row.current { 1u8 } else { 0u8 })
+            wire_write_str(mut out, row.workspace.to_str())
+            wire_write_str(mut out, StatusItem.row_key_equivalent(row.workspace, binding))
+            let pid_n = std.num.min(row.apps.len(), std.u16.MAX.to_u64())
+            wire_write_u16(mut out, pid_n.to_u16())
+            for k in 0..pid_n {
+                wire_write_i32(mut out, row.apps[k])
+            }
+        }
+    }
+    out
+}
+
+priv fn present_write_hud_header(mut out: Vec<u8>, op: u8, config: Hud.Config) {
+    wire_write_u8(mut out, op)
+    let style: u8 = match config.style {
+        .Icons => SM_HUD_STYLE_ICONS
+        .Layouts => SM_HUD_STYLE_LAYOUTS
+    }
+    let position: u8 = match config.position {
+        .Bottom => SM_HUD_POS_BOTTOM
+        .Top => SM_HUD_POS_TOP
+    }
+    wire_write_u8(mut out, style)
+    wire_write_u8(mut out, position)
+    wire_write_u8(mut out, if config.motion.is_reduced() { 1u8 } else { 0u8 })
+}
+
+priv fn present_write_hud_workspace(
+    mut out: Vec<u8>,
+    entry: spaceman.runtime.UiHudEvent.Workspace,
+) {
+    wire_write_workspace(mut out, entry.workspace)
+    wire_write_str(mut out, entry.workspace.to_str())
+    wire_write_u8(mut out, if entry.fullscreen { 1u8 } else { 0u8 })
+    match entry.front_tile {
+        .Some(key) => {
+            wire_write_u8(mut out, 1u8)
+            wire_write_u64(mut out, key)
+        }
+        .None => {
+            wire_write_u8(mut out, 0u8)
+            wire_write_u64(mut out, 0u64)
+        }
+    }
+    let front_bundle: Option<str> = match entry.front() {
+        .Some(tile) => tile.to_owned().bundle
+        .None => .None
+    }
+    wire_write_optional_str(mut out, front_bundle)
+    let tile_n = std.num.min(entry.tiles.len(), spaceman.runtime.HUD_MAX_TILES)
+    wire_write_u16(mut out, tile_n.to_u16())
+    for i in 0..tile_n {
+        let tile = entry.tiles[i]
+        wire_write_u64(mut out, tile.key)
+        wire_write_rect(mut out, tile.rect)
+        wire_write_optional_str(mut out, tile.bundle)
+    }
+    let float_n = std.num.min(entry.floating.len(), spaceman.runtime.HUD_MAX_FLOATING)
+    wire_write_u16(mut out, float_n.to_u16())
+    for i in 0..float_n {
+        wire_write_str(mut out, entry.floating[i])
+    }
+}
+
+/// Encodes a `Hud.Command` as `SM_WIRE_HUD_COMMAND`.
+priv fn present_encode_hud(command: Hud.Command) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_HUD_COMMAND, 256)
+    match command {
+        .SyncDisplays { config, panels } => {
+            present_write_hud_header(mut out, SM_HUD_OP_SYNC_DISPLAYS, config)
+            let panel_n = std.num.min(panels.len(), spaceman.runtime.HUD_MAX_DISPLAYS)
+            wire_write_u8(mut out, panel_n.to_u8())
+            for i in 0..panel_n {
+                let panel = panels[i]
+                wire_write_u8(mut out, panel.slot)
+                let action: u8 = match panel.action {
+                    .Hide => SM_HUD_PANEL_HIDE
+                    .HideInstant => SM_HUD_PANEL_HIDE_INSTANT
+                    .Show => SM_HUD_PANEL_SHOW
+                    .Update => SM_HUD_PANEL_UPDATE
+                }
+                wire_write_u8(mut out, action)
+                wire_write_str(mut out, panel.display_id)
+                wire_write_u8(mut out, if panel.shown { 1u8 } else { 0u8 })
+                wire_write_u8(mut out, if panel.fresh { 1u8 } else { 0u8 })
+                wire_write_u8(mut out, if panel.portrait { 1u8 } else { 0u8 })
+                match panel.scrub_position {
+                    .Some(pos) => {
+                        wire_write_u8(mut out, 1u8)
+                        wire_write_f32(mut out, pos)
+                    }
+                    .None => {
+                        wire_write_u8(mut out, 0u8)
+                        wire_write_f32(mut out, 0.0f32)
+                    }
+                }
+                wire_write_optional_workspace(mut out, panel.focus)
+                let ws_n = std.num.min(panel.workspaces.len(), std.u16.MAX.to_u64())
+                wire_write_u16(mut out, ws_n.to_u16())
+                for j in 0..ws_n {
+                    present_write_hud_workspace(mut out, panel.workspaces[j])
+                }
+            }
+        }
+        .Toast { config, shown, toast } => {
+            present_write_hud_header(mut out, SM_HUD_OP_TOAST, config)
+            wire_write_u8(mut out, if shown { 1u8 } else { 0u8 })
+            wire_write_u8(mut out, if toast.paused { 1u8 } else { 0u8 })
+            wire_write_str(mut out, toast.message)
+        }
+        .SetConfig { config } => {
+            present_write_hud_header(mut out, SM_HUD_OP_SET_CONFIG, config)
+        }
+        .ShowAppMenu { config, slot, x, y, workspace, bundle_id, menu } => {
+            present_write_hud_header(mut out, SM_HUD_OP_SHOW_APP_MENU, config)
+            wire_write_u8(mut out, slot)
+            wire_write_f32(mut out, x)
+            wire_write_f32(mut out, y)
+            wire_write_workspace(mut out, workspace)
+            wire_write_str(mut out, bundle_id)
+            let item_n = std.num.min(menu.items.len(), std.u8.MAX.to_u64())
+            wire_write_u8(mut out, item_n.to_u8())
+            for i in 0..item_n {
+                match menu.items[i] {
+                    .Separator => {
+                        wire_write_u8(mut out, SM_HUD_MENU_SEPARATOR)
+                        wire_write_u8(mut out, 0u8)
+                        wire_write_str(mut out, "")
+                        wire_write_str(mut out, "")
+                    }
+                    .Action { action, checked, title, sf_symbol } => {
+                        wire_write_u8(mut out, action.to_raw())
+                        wire_write_u8(mut out, if checked { 1u8 } else { 0u8 })
+                        wire_write_str(mut out, title)
+                        wire_write_str(mut out, sf_symbol)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `UiWindowOverlay.News` as `SM_WIRE_WINDOW_OVERLAY`.
+priv fn present_encode_window_overlay(
+    news: spaceman.runtime.UiWindowOverlay.News,
+    motion: MotionPolicy,
+) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_WINDOW_OVERLAY, 256)
+    let reduced = if motion.is_reduced() { 1u8 } else { 0u8 }
+    match news {
+        .Hide => {
+            wire_write_u8(mut out, SM_OVERLAY_OP_HIDE)
+            wire_write_u8(mut out, reduced)
+            wire_write_u8(mut out, 0u8)
+        }
+        .Show { overlay } => {
+            wire_write_u8(mut out, SM_OVERLAY_OP_SHOW)
+            wire_write_u8(mut out, reduced)
+            let display_n = std.num.min(overlay.displays.len(), OVERLAY_MAX_DISPLAYS)
+            wire_write_u8(mut out, display_n.to_u8())
+            for i in 0..display_n {
+                let display = overlay.displays[i]
+                wire_write_str(mut out, display.id)
+                wire_write_rect(mut out, display.screen)
+                wire_write_workspace(mut out, display.workspace)
+                wire_write_u8(mut out, if display.fullscreen { 1u8 } else { 0u8 })
+                let ws_n = std.num.min(display.workspaces.len(), std.u16.MAX.to_u64())
+                wire_write_u16(mut out, ws_n.to_u16())
+                for j in 0..ws_n {
+                    let ws = display.workspaces[j]
+                    wire_write_workspace(mut out, ws.workspace)
+                    wire_write_str(mut out, ws.workspace.to_str())
+                    wire_write_u16(mut out, std.num.min(ws.windows, std.u16.MAX.to_u64()).to_u16())
+                    wire_write_u8(mut out, if ws.on_this_display { 1u8 } else { 0u8 })
+                    wire_write_u8(mut out, if ws.visible { 1u8 } else { 0u8 })
+                    wire_write_u16(mut out, std.num.min(ws.display, std.u16.MAX.to_u64()).to_u16())
+                    let app_n = std.num.min(ws.apps.len(), OVERLAY_MAX_APPS)
+                    wire_write_u8(mut out, app_n.to_u8())
+                    for k in 0..app_n {
+                        wire_write_str(mut out, ws.apps[k])
+                    }
+                }
+                let win_n = std.num.min(display.windows.len(), OVERLAY_MAX_WINDOWS)
+                wire_write_u16(mut out, win_n.to_u16())
+                for j in 0..win_n {
+                    let win = display.windows[j]
+                    wire_write_window_id(mut out, win.window)
+                    wire_write_optional_str(mut out, win.bundle_id)
+                    wire_write_rect(mut out, win.frame)
+                    wire_write_workspace(mut out, win.workspace)
+                    let flags: u8 = 0u8
+                    if win.floating { flags |= SM_OVERLAY_WIN_FLOATING }
+                    if win.pinned { flags |= SM_OVERLAY_WIN_PINNED }
+                    if win.focused { flags |= SM_OVERLAY_WIN_FOCUSED }
+                    wire_write_u8(mut out, flags)
+                    let swaps: u8 = 0u8
+                    for dir in win.swaps {
+                        match dir {
+                            .Left => { swaps |= SM_SWAP_MASK_LEFT }
+                            .Up => { swaps |= SM_SWAP_MASK_UP }
+                            .Down => { swaps |= SM_SWAP_MASK_DOWN }
+                            .Right => { swaps |= SM_SWAP_MASK_RIGHT }
+                        }
+                    }
+                    wire_write_u8(mut out, swaps)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a `PreviewScene` into its `(scene_id, payload)` pair for `render_preview_png`.
+priv fn present_encode_preview(scene: PreviewScene) -> (u32, Vec<u8>) {
+    match scene {
+        .StatusItem { snapshot } => (SM_PREVIEW_STATUS_ITEM, present_encode_status_item(snapshot))
+        .Hud { command } => (SM_PREVIEW_HUD, present_encode_hud(command))
+        .WindowOverlay { news, motion } => (
+            SM_PREVIEW_WINDOW_OVERLAY,
+            present_encode_window_overlay(news, motion),
+        )
+        .DragOutline { outline, motion } => {
+            let out = Vec.with_capacity_u8(48)
+            wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+            wire_write_rect(mut out, outline.screen)
+            wire_write_rect(mut out, outline.frame)
+            (SM_PREVIEW_DRAG_OUTLINE, out)
+        }
+        .PermissionGuideLegacy => (SM_PREVIEW_GUIDE_LEGACY, [])
+        .PermissionGuideProtected => (SM_PREVIEW_GUIDE_PROTECTED, [])
+        .Settings { command } => (SM_PREVIEW_SETTINGS, settings_encode(command))
+    }
+}

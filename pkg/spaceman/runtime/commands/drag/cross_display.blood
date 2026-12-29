@@ -1,0 +1,158 @@
+/// Cross-display tile drag classification, live destination preview, and placement.
+namespace spaceman.runtime
+
+@derive(Copy, Eq, Show)
+priv enum CrossDisplayDrop {
+    /// Dock into a full-height half-width column on the destination display's left or right edge,
+    /// or a full-width half-height row on a portrait display.
+    DisplayEdge { direction: spaceman.Direction }
+    /// Split beside a visible tile on the destination display.
+    Tile { target: spaceman.PhysicalWindowId, direction: spaceman.Direction }
+    /// Default workspace insertion (empty workspace or gap).
+    Default
+}
+
+priv fn apply_cross_display_drop(
+    mut engine: spaceman.Engine,
+    window: spaceman.PhysicalWindowId,
+    drop: CrossDisplayDrop,
+) {
+    match drop {
+        .DisplayEdge { direction } => {
+            let _ = engine.dock_window_at_edge(window, direction)
+        }
+        .Tile { target, direction } => {
+            let _ = engine.move_window_relative(window, target, direction)
+        }
+        .Default => {}
+    }
+}
+
+priv fn drag_resolve_cross_display_drop(
+    runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    point: (i32, i32),
+    bounds: Option<PointerBounds>,
+    tiles: [spaceman.NavigationTile],
+    outputs: DisplayOutputs,
+) -> CrossDisplayDrop {
+    if runtime.workspaces.deck(target).is_monocle()
+        || runtime.workspaces.engine(target).bound_windows().is_empty()
+    {
+        return .Default
+    }
+    let target_output = output_for(runtime.workspaces, target, outputs)
+    let target_usable = layout_settings(runtime, target_output).usable()
+    let edge_drop = drag_display_edge_or_row_drop(point, target_output, target_usable, bounds, outputs)
+    if edge_drop is .Some(direction) {
+        return .DisplayEdge { direction }
+    }
+    for tile in tiles {
+        if tile.workspace == target
+            && tile.window != window
+            && tile.frame.contains(point.0, point.1)
+        {
+            let direction: spaceman.Direction = match drag_drop_direction(point, tile.frame) {
+                .Some(found) => found
+                .None => if runtime.config.layout() == .Columns
+                    || tile.frame.width >= tile.frame.height
+                {
+                    .Right
+                } else {
+                    .Down
+                }
+            }
+            return .Tile { target: tile.window, direction }
+        }
+    }
+    .Default
+}
+
+priv fn drag_preview_cross_display_drop(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    source_settings: spaceman.Settings,
+    target: spaceman.WorkspaceId,
+    drop: CrossDisplayDrop,
+    outputs: DisplayOutputs,
+) -> (u64, Option<spaceman.WorkspaceId>, Option<UiDragOutline>) needs { Backend } {
+    let failed: u64 = 0
+    if !runtime.workspaces.deck(source).is_monocle() {
+        let source_engine = runtime.workspaces.engine(source).to_owned()
+        let _ = source_engine.take_slot_with(
+            window,
+            runtime.config.layout(),
+            source_settings.canvas(),
+        )
+        let _ = source_engine.fit_minimums(source_settings, runtime.minimum_sizes)
+        let source_placements = source_engine.placements(source_settings)
+        failed = failed + apply_gesture_preview(
+            mut runtime,
+            move source_placements,
+            source,
+            source_settings,
+            window,
+        )
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    let target_index: Option<u64> = for index in 0..visible.len() {
+        if visible[index].workspace == target {
+            break .Some(index)
+        }
+    } else {
+        .None
+    }
+    let .Some(idx) = target_index else {
+        return (failed, .None, .None)
+    }
+    let target_display_id = visible[idx].display_id.clone()
+    let target_screen = visible[idx].screen
+    let target_output = visible[idx].output
+    let target_settings = layout_settings(runtime, target_output)
+    if runtime.workspaces.deck(target).is_monocle() {
+        let outline = UiDragOutline {
+            display_id: move target_display_id
+            screen: target_screen
+            frame: target_settings.single()
+        }
+        return (failed, .None, .Some(move outline))
+    }
+    let mode = runtime.config.layout()
+    let anchor: Option<spaceman.SlotId> = match mode {
+        .Dwindle => runtime.workspaces.last_focused_tile(target)
+        .Columns => .None
+    }
+    let target_engine = runtime.workspaces.engine(target).to_owned()
+    let slot_id = spaceman.SlotId.new(target_engine.model().next_slot_id)
+    target_engine.insert_slot_with(
+        spaceman.Slot.bound(slot_id, window),
+        mode,
+        target_settings.canvas(),
+        anchor,
+    )
+    apply_cross_display_drop(mut target_engine, window, drop)
+    let _ = target_engine.fit_minimums(target_settings, runtime.minimum_sizes)
+    let placements = target_engine.placements(target_settings)
+    let frame = for placement in placements {
+        if placement.window == .Some(window) {
+            break placement.frame
+        }
+    } else {
+        target_settings.single()
+    }
+    let outline = UiDragOutline {
+        display_id: move target_display_id
+        screen: target_screen
+        frame
+    }
+    failed = failed + apply_gesture_preview(
+        mut runtime,
+        move placements,
+        target,
+        target_settings,
+        window,
+    )
+    (failed, .Some(target), .Some(move outline))
+}

@@ -1,0 +1,312 @@
+/* Test-only C ABI declarations for `pkg/spaceman/macos` (`TestNative` in `native_tests.blood`).
+ *
+ * Kept out of `spaceman_mac.h` and marked hidden visibility because Blood v0.0.26
+ * `Package`/`Ffi`/`Link` has no `test_c_sources` or `test_c_flags` (and `native_opt_flags`
+ * emits no `-DBLOOD_TEST`/`-DNDEBUG`). Release builds dead-strip these symbols and
+ * `scripts/build-macos.sh` asserts zero `spaceman_mac_test_` symbols via `/usr/bin/nm`.
+ */
+#pragma once
+
+#include "spaceman_mac.h"
+
+#define SM_TEST_HOOK __attribute__((visibility("hidden")))
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+SM_TEST_HOOK uint8_t spaceman_mac_test_should_strip_option(const uint8_t *payload, uint64_t payload_len);
+SM_TEST_HOOK int32_t spaceman_mac_test_suppress_scroll(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap
+);
+SM_TEST_HOOK void spaceman_mac_test_guide_origin(
+    const SmRect *settings, const SmRect *visible,
+    int32_t width, int32_t height, uint8_t protected_mode,
+    double *out_x, double *out_y
+);
+/* Pure `sm_guide_analyze_windows` hook (`permission_guide.m`).
+ * Little-endian payload (no header, no trailing bytes):
+ *   i32 self_pid, i32 modal_layer, u32 count,
+ *   for each: i32 pid, i32 layer, f64 alpha, f64 x, f64 y, f64 width, f64 height,
+ *     u8 flags (bit 0 = is_settings_owner, bit 1 = is_system_prompt_owner,
+ *               bit 2 = is_ignored_chrome; bits 3..7 must be 0).
+ * Returns bitmask (bit 0 = has_settings_frame, bit 1 = has_blocking_sheet_or_prompt),
+ * or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_guide_analyze_windows(
+    const uint8_t *payload, uint64_t payload_len
+);
+/* Little-endian payload (no SMW1 header; no trailing bytes; `str` is
+ * `u32 byte_len + raw UTF-8`, `opt_str` is `u8 tag` 0 or 1 followed by `str`):
+ *   i64     layer
+ *   u8      accessory        (0/1)
+ *   str     subrole          (e.g. "AXStandardWindow")
+ *   u8      modal            (0/1)
+ *   u8      fullscreen       (0=Absent, 1=Disabled, 2=Enabled)
+ *   u8      zoom             (0=Absent, 1=Disabled, 2=Enabled)
+ *   u8      close            (0=Absent, 1=Disabled, 2=Enabled)
+ *   u8      close_enabled    (0=Absent, 1=Disabled, 2=Enabled)
+ *   u8      minimize_enabled (0=Absent, 1=Disabled, 2=Enabled)
+ *   u8      cancel_button    (0/1)
+ *   u8      default_button   (0/1)
+ *   u8      title_ui_element (0/1)
+ *   str     bundle_id
+ *   opt_str identifier
+ *   opt_str document
+ *
+ * Returns `UINT32_MAX` on malformed input (NULL non-empty payload, truncated
+ * or trailing bytes, or out-of-range flag/button values), otherwise a bitmask
+ * (when bit 0 is clear, bits 1..4 stay 0 while bits 5..8 are still computed):
+ *   bit 0: valid_subrole
+ *   bit 1: is_ignored
+ *   bit 2: is_dialog
+ *   bit 3: needs_zoom_button
+ *   bit 4: is_rescuable_offscreen_dialog
+ *   bit 5: is_chromium_popup
+ *   bit 6: is_file_panel_identifier
+ *   bit 7: is_primary
+ *   bit 8: is_buttonless
+ */
+SM_TEST_HOOK uint32_t spaceman_mac_test_classify(const uint8_t *payload, uint64_t payload_len);
+/* Pure SM_WIRE_SETTINGS decode hook (creates zero windows and touches no NSApp).
+ * Requires out_cap >= 10 when out_counts != NULL. On SM_OK writes:
+ *   [0]=op, [1]=pane, [2]=active_ws, [3]=displays, [4]=workspaces,
+ *   [5]=rules, [6]=default_floats, [7]=shortcuts, [8]=labs, [9]=activity_recent.
+ * Returns SM_ERR_INVALID on malformed, truncated, out-of-range, or trailing bytes. */
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure frame-write predicate hook (`apply.m`).
+ * `flags`: bit 0 = has_before, bit 1 = has_actual, bit 2 = moved, bit 3 = sized.
+ * Returns packed bits (or UINT32_MAX on NULL pointer):
+ *   bits 0..1: write_plan (0=PositionThenSize, 1=SizeThenPosition, 2=SizeMoveSize)
+ *   bit  2:    drifted
+ *   bit  3:    arrived_short
+ *   bits 4..7: frame_outcome (SM_OUTCOME_*)
+ *   bit  8:    position_matches(actual, target) */
+SM_TEST_HOOK uint32_t spaceman_mac_test_frame_logic(
+    const SmRect *before, const SmRect *target, const SmRect *actual,
+    const SmRect *output, int32_t tolerance, uint8_t flags
+);
+/* Pure `sm_write_frame_with` / `sm_apply_frame_with` simulation hook (`apply.m`).
+ * `mode` 0..2 runs `sm_write_frame_with` for plan `mode` (bit k of `size_fail_mask` /
+ * `pos_fail_mask` fails the k-th call with `kAXErrorCannotComplete`).
+ * `mode` 3 runs full `sm_apply_frame_with` starting at `before` where `set_size` snaps the
+ * window back to `before` (Little Arc #705 re-anchor) and `set_position` moves origin to `target`.
+ * Writes call trace bytes ('P' = position, 'S' = size) into `out_calls`, sets `*out_actual`,
+ * and sets `*out_meta` = (moved ? 1 : 0) | (sized ? 2 : 0) | (outcome << 4).
+ * Returns number of calls written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_frame_apply(
+    uint8_t mode,
+    const SmRect *before, const SmRect *target, const SmRect *output,
+    int32_t tolerance, uint8_t size_fail_mask, uint8_t pos_fail_mask,
+    uint8_t *out_calls, uint64_t out_calls_cap,
+    SmRect *out_actual, uint32_t *out_meta
+);
+/* Pure `focus_first` and `lane_assignment` hook (`apply.m`).
+ * Copies `pids` rotated via `sm_focus_first_groups` (when `has_first != 0`) into `out_pids`.
+ * Computes `lane_count` for `(app_count, max_lanes)` (0 when `app_count == 0`), writes
+ * `(lane_index << 16) | app_index` in lane-major order to `out_lanes[0..app_count]`, and sets
+ * `*out_lane_count`. Returns `SM_MAX_APPLY_LANES` (> 0) on success, or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_managed_order(
+    const int32_t *pids, uint64_t pids_len,
+    int32_t *out_pids, uint64_t out_pids_cap,
+    uint8_t has_first, int32_t first_pid,
+    uint32_t app_count, uint32_t max_lanes,
+    uint32_t *out_lanes, uint64_t out_lanes_cap,
+    uint32_t *out_lane_count
+);
+/* Pure `SmKeyWindowRecord` layout, `sm_post_key_window_pair`, and SkyLight symbol-resolution
+ * hook (`focus.m`). Uses sysctl, dlopen/dlsym, and NSProcessInfo.operatingSystemVersion only
+ * (zero WindowServer/HID/AX IPC).
+ * Requires `out_record_cap >= 0x100` and `out_info_cap >= 9`. Writes:
+ *   [0] = sizeof(SmKeyWindowRecord)
+ *   [1] = _Alignof(SmKeyWindowRecord)
+ *   [2] = sm_skylight_functions() != NULL ? 1 : 0
+ *   [3] = invalid-arg rejection mask: bit 0=(-1,1), bit 1=(0,1), bit 2=(1,0)
+ *   [4] = pair return mask: bit 0=(both ok -> true), bit 1=(down fails -> false),
+ *         bit 2=(up fails -> false)
+ *   [5..7] = packed edges for each of the 3 pair runs: count | (edge0 << 8) | (edge1 << 16)
+ *   [8] = host macOS major from NSProcessInfo.operatingSystemVersion (0 on failure),
+ *         independent of sm_current_macos_version / sm_parse_macos_major / sm_is_tested_macos_major. */
+SM_TEST_HOOK int32_t spaceman_mac_test_key_window_record(
+    uint32_t window_id, uint32_t event_type,
+    uint8_t *out_record, uint64_t out_record_cap,
+    uint32_t *out_info, uint64_t out_info_cap
+);
+/* Pure macOS major version parser and gate (`focus.m`).
+ * Returns 0 = parse failed, 1 = parsed and untested, 2 = parsed and tested. */
+SM_TEST_HOOK uint8_t spaceman_mac_test_macos_major(
+    const uint8_t *version, uint64_t version_len,
+    uint32_t *out_major
+);
+/* Pure `sm_classify_menu_item` hook (`tabs.m`).
+ * Little-endian payload (no header, no trailing bytes):
+ *   opt_str identifier, opt_str title, u8 use_system_loctable (0/1),
+ *   u32 extra_count, str[extra_count] extra_localized.
+ * Returns 0=Other, 1=Title, 2=Selector, or `SM_ERR_INVALID`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_tabs_classify(const uint8_t *payload, uint64_t payload_len);
+/* Reads AppKit's cached `MenuCommands.loctable` translation count (file read only, no AX).
+ * Sets `*out_has_english` to 1 iff "Move Tab to New Window" is present. */
+SM_TEST_HOOK uint32_t spaceman_mac_test_tabs_loctable_count(uint8_t *out_has_english);
+/* Pure `sm_is_transient_ax_error` bitmask for:
+ *   bit 0=CannotComplete, bit 1=APIDisabled, bit 2=NoValue,
+ *   bit 3=AttributeUnsupported, bit 4=Failure, bit 5=InvalidUIElement. */
+SM_TEST_HOOK uint8_t spaceman_mac_test_tabs_transient_mask(void);
+/* Pure `hover_target` hook (`ax.m`); never calls CGWindowList or `sm_note_mission_control`.
+ * Little-endian payload (no header, no trailing bytes):
+ *   i32 point_x, i32 point_y, i32 own_pid,
+ *   u32 screen_count, SmRect[screen_count],
+ *   u32 window_count, for each: i32 pid, u32 id, i64 layer, f64 alpha, SmRect frame,
+ *     opt_str owner_name, opt_str owner_bundle.
+ * Returns SM_OK (sets `*out_window_id`), SM_ERR_NOT_FOUND, or SM_ERR_INVALID. */
+SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_window_id
+);
+/* Pure `sm_is_expose_overlay_surface` hook (`ax.m`).
+ * Little-endian payload (no header, no trailing bytes):
+ *   i64 layer, SmRect frame, u32 screen_count, SmRect[screen_count],
+ *   opt_str owner_bundle, opt_str owner_name.
+ * Returns 1 (true), 0 (false), or SM_ERR_INVALID. */
+SM_TEST_HOOK int32_t spaceman_mac_test_expose_overlay(const uint8_t *payload, uint64_t payload_len);
+/* Pure `sm_round_i32` hook (`ax.m`). */
+SM_TEST_HOOK int32_t spaceman_mac_test_round_i32(double value);
+/* Pure launch-time match hook (`ax.m`):
+ *   bit 0 = sm_same_launch(observed, recorded)
+ *   bit 1 = sm_kernel_start_matches_launch(observed, recorded). */
+SM_TEST_HOOK uint8_t spaceman_mac_test_launch_match(uint64_t observed, uint64_t recorded);
+/* Pure `sm_rect_contains_within(rect, point.x, point.y, SM_RESIZE_BORDER_REACH)` hook (`ax.m`). */
+SM_TEST_HOOK uint8_t spaceman_mac_test_rect_reaches_point(const SmRect *rect, const SmPoint *point);
+/* Reads `getpid()` and `sm_proc_start_ms(getpid(), ...)` (libproc only; no AX/WS/HID).
+ * Returns 1 iff self succeeded and `sm_proc_start_ms(0, ...)` returned false. */
+SM_TEST_HOOK uint8_t spaceman_mac_test_self_proc_start(int32_t *out_pid, uint64_t *out_started_ms);
+/* Scans `NSWorkspace.sharedWorkspace.runningApplications` for the oldest (smallest
+ * non-zero `launched_at`) non-terminated app with `pid > 0`, non-empty
+ * `bundleIdentifier`, and a valid `sm_proc_start_ms`. Does not call
+ * `spaceman_mac_app_bundle_id`. Returns `SM_OK`, `SM_ERR_NOT_FOUND`,
+ * `SM_ERR_BUFFER_TOO_SMALL` (setting `*out_len`), or `SM_ERR_INVALID`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_sample_bundled_app(
+    SmAppId *out_app,
+    uint8_t *out_bundle,
+    uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Pure focus orchestration hook (`focus.m`); zero AX/SkyLight/WindowServer/sleep IPC.
+ * Little-endian payload (no header, no trailing bytes), starting with `u8 mode`:
+ *   0 (focus_sequence):         u8 raise_attempt (0..3), u8 frontmost_ok (0/1), u8 activate_ok (0/1)
+ *                               trace: 'R' raise, 'F' frontmost, 'A' activate; info[0] = SmAppFocus
+ *   1 (single_window_sequence): u8 incarnation (0/1), u8 prepare_attempt (0..3),
+ *                               u8 skylight_ok (0/1), u8 raise_attempt (0..3)
+ *                               trace: 'I' incarnation, 'E' evict, 'P' prepare, 'K' skylight,
+ *                               'R' raise; info[0] = SmSingleWindowFocus
+ *   2 (interpret_preflight):    u8 main_err (0=Success, 1=InvalidUIElement, 2=AttributeUnsupported,
+ *                               3=CannotComplete), u8 main_unanswered (0/1),
+ *                               u8 frame_state (0=absent, 1=present, 2=unanswered)
+ *                               trace: 'G' has_frame; info[0] = SM_ATTEMPT_* (0..3)
+ *   3 (focus_window_with):      u8 frontmost_rule (0=never, 1=always, 2=polls>=p, 3=single>=p,
+ *                               4=app>=p), u32 param,
+ *                               u8 single_count (1..8), u8[single_count] single_results (0..3),
+ *                               u8 app_count (1..8), u8[app_count] app_results (0..3)
+ *                               trace: 'S' single, 'A' app; info[0] = focused (0/1)
+ *   4 (raise_with_focus):       u8 set_focus (0/1), u8 main_err (0..3), u8 main_unanswered (0/1),
+ *                               u8 focused_err (0..3), u8 focused_unanswered (0/1),
+ *                               u8 raise_err (0..3), u8 raise_unanswered (0/1)
+ *                               trace: 'M' main, 'F' focused, 'R' raise; info[0] = SM_ATTEMPT_*
+ * Requires `out_info_cap >= 6`:
+ *   [0]=result, [1]=polls, [2]=sleeps, [3]=total_slept_ms,
+ *   [4]=all_sleeps_equal_poll (0/1), [5]=reasserts.
+ * Returns trace bytes written (>= 0), or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_focus_sequence(
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out_calls, uint64_t out_calls_cap,
+    uint32_t *out_info, uint64_t out_info_cap
+);
+/* Pure display geometry/sleep hook (`displays.m`); zero CoreGraphics/AppKit IPC.
+ *   mode 0: sm_rect_from_appkit(*a, primary_height) -> *out_rect, returns 1.
+ *   mode 1: sm_menu_bar_strip(*a, *b, out_rect) -> returns 1 if present, 0 if hidden.
+ *   mode 2: sm_all_displays_asleep(has_online = a->x != 0, count = a->y in 0..32,
+ *           ids = 1..count, asleep(id) = (mask >> (id - 1)) & 1) -> returns 1 or 0.
+ * Returns `SM_ERR_INVALID` on NULL/out-of-range inputs. */
+SM_TEST_HOOK int32_t spaceman_mac_test_display_logic(
+    uint8_t mode,
+    const SmRect *a, const SmRect *b,
+    double primary_height, uint32_t mask,
+    SmRect *out_rect
+);
+/* Pure AXObserver retry-backoff and subscription-sync hook (`events.m`); zero AX/CFRunLoop IPC.
+ * Requires `out_info_cap >= 12`. Writes:
+ *   [0]=first_delay_ns, [1]=second_delay_ns, [2]=capped_delay_ns,
+ *   [3]=sync1_changed | (sync2_changed << 1),
+ *   [4]=has_retry_1 | (has_retry_2 << 1), [5]=retry_at_1, [6]=retry_at_2,
+ *   [7]=attempt_count, [8]=packed sorted attempt pids (1 byte each),
+ *   [9]=exit_sync_changed | (exit_has_next_retry << 1),
+ *   [10]=released_count, [11]=released_pid_0.
+ * Returns `SM_OK` or negative `SM_ERR_*`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_event_schedule(
+    uint64_t *out_info, uint64_t out_info_cap
+);
+/* Pure key-modifier and secure-input app-name hook (`input.m`); zero HID/CGEventTap/IOKit IPC.
+ *   mode 0: sm_carbon_modifiers((CGEventFlags)a) -> *out_val, returns SM_OK.
+ *   mode 1: sm_flags_changed((u32)a, (u32)b) -> *out_val = opt_down | (cmd_up << 1)
+ *           | (opt_down ? ((u64)(u32)b << 32) : 0), returns SM_OK.
+ *   mode 2: sm_app_name_from_path(path, path_len) -> copies into `out`, sets *out_val = len,
+ *           returns SM_OK, SM_ERR_NOT_FOUND, or SM_ERR_BUFFER_TOO_SMALL.
+ *   mode 3: sm_strip_option_flag((CGEventFlags)a) -> *out_val, returns SM_OK. */
+SM_TEST_HOOK int32_t spaceman_mac_test_input_pure(
+    uint8_t mode, uint64_t a, uint64_t b,
+    const uint8_t *path, uint64_t path_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_val
+);
+/* Pure `sm_swipe_tap_masks` hook (`swipes.m`). Requires `out_cap >= 4`.
+ * Writes `[0]=listen_mask, [1]=scroll_mask, [2]=gesture_bit, [3]=scroll_bit`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_swipe_tap_masks(
+    uint8_t suppress_scroll,
+    uint64_t *out_masks, uint64_t out_cap
+);
+/* Pure `sm_scroll_event_from_cg` hook (`swipes.m`) via `CGEventCreateScrollWheelEvent`
+ * (zero `CGEventSourceButtonState` and zero event tap). Requires `out_meta_cap >= 4`.
+ * Writes `out_meta[0]=is_continuous, [1]=phase, [2]=momentum, [3]=phase_consts_match`,
+ * plus `*out_dx`, `*out_dy`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_scroll_event_from_cg(
+    uint8_t pixel_units,
+    int32_t wheel1, int32_t wheel2,
+    int64_t phase, int64_t momentum,
+    uint32_t *out_meta, uint64_t out_meta_cap,
+    double *out_dx, double *out_dy
+);
+/* Pure observation helper hook (`observe.m`); zero AX IPC and zero `sm_log` output.
+ * Requires `out_info_cap >= 5`.
+ *   mode 0: sm_sanitize_ax_token(input) -> `out`, out_info[0]=len, out_info[1]=max_chars.
+ *   mode 1: isolated `SmObserveDiagLog` dedupe/cap/reset -> out_info[0]=cap,
+ *           out_info[1]=bitmask (0=first, 1=dup, 2=restarted, 3=all_fill, 4=dup_at_cap, 5=overflow),
+ *           out_info[2..4]=len after fill / dup_at_cap / overflow.
+ *   mode 2: sm_attrs_is_settable short-circuit on `SM_ATTRS_FAILED(CannotComplete)` ->
+ *           out_info[0] bit 0=AXPosition, bit 1=AXSize.
+ *   mode 3: sm_interpret_ax_title mapping -> out_info[0] bits 0..5 for
+ *           "Work", NoValue, AttributeUnsupported, CannotComplete, APIDisabled, non-string. */
+SM_TEST_HOOK int32_t spaceman_mac_test_observe_pure(
+    uint8_t mode,
+    const uint8_t *input, uint64_t input_len,
+    uint8_t *out, uint64_t out_cap,
+    uint32_t *out_info, uint64_t out_info_cap
+);
+/* Pure `sm_login_action_for` hook (`login_item.m`); zero `SMAppService` calls.
+ * Returns 0=Noop, 1=Register, 2=Unregister, 3=OpenSettings, or `SM_ERR_INVALID`. */
+SM_TEST_HOOK int32_t spaceman_mac_test_login_action(uint8_t op, int32_t current_status);
+/* Pure offscreen shadow-cache parity hooks (`hud.m`, `window_overlay.m`); no window or `NSApp`.
+ * Writes `out_info[0]=max_channel_diff`, `out_info[1]=max_edge_alpha`, `out_info[2]=reused`,
+ * `out_info[3]=cleared` (HUD) or `sm_draw_integer_scale` sanity bitmask `0x7f` (overlay). */
+SM_TEST_HOOK int32_t spaceman_mac_test_hud_shadow_cache(
+    uint32_t scale, uint32_t pill_width_pt, uint32_t *out_info, uint64_t out_info_cap
+);
+SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
+    uint32_t scale, uint32_t width_pt, uint32_t height_pt,
+    uint32_t *out_info, uint64_t out_info_cap
+);
+
+#ifdef __cplusplus
+}
+#endif
