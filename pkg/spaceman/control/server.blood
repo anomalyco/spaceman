@@ -8,7 +8,8 @@ namespace spaceman.control
 
 priv const LISTEN_BACKLOG: i32 = 16
 priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 0u64 }
-priv const POLL_EVENT_CAPACITY: u64 = 16
+priv const POLL_EVENT_CAPACITY: u64 = 32
+priv const SUBSCRIBER_PROBE_BYTES: u64 = 64
 
 /// Opaque identifier correlating a [`Server.Request`] with its pending client connection.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -52,6 +53,37 @@ priv linear struct ClientSlot {
 }
 
 @derive(Copy, Eq)
+priv enum SubscriberInterest {
+    ReadOnly
+    ReadWrite
+}
+
+priv linear struct SubscriberSlot {
+    priv id: RequestId
+    priv fd: std.os.Fd
+    priv registered: bool
+    priv want_write: bool
+    priv sent_initial: bool
+    priv tx: std.bytes.Bytes
+    priv tx_offset: u64
+    priv pending: Option<str>
+    priv write_deadline_ns: Option<u64>
+}
+
+priv linear enum ClientStep {
+    Closed
+    Client { slot: ClientSlot }
+    Subscribe { slot: ClientSlot }
+}
+
+priv fn ClientStep.from_option(move slot: Option<ClientSlot>) -> ClientStep {
+    match move slot {
+        .Some(alive) => .Client { slot: move alive }
+        .None => .Closed
+    }
+}
+
+@derive(Copy, Eq)
 priv struct SlotReadiness {
     priv readable: bool = false
     priv writable: bool = false
@@ -68,6 +100,8 @@ pub linear struct Server {
     priv listener: std.os.Fd
     priv poller: std.sys.Poller
     priv clients: Vec<ClientSlot>
+    priv subscribers: Vec<SubscriberSlot>
+    priv latest_state: Option<str>
     priv next_id: u64
 }
 
@@ -181,6 +215,8 @@ pub fn Server.listen_at(
         listener: move listener
         poller: move poller
         clients: Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS)
+        subscribers: Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS)
+        latest_state: .None
         next_id: 1u64
     }
 }
@@ -204,6 +240,21 @@ pub fn Server.poll_once(
     let now_ns = std.sys.Clock.now()
     let requests: Vec<Server.Request> = []
 
+    // Advance subscribers first so disconnected streams free their slot before promotions/accepts.
+    let current_subs = std.mem.replace(
+        mut server.subscribers,
+        Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
+    )
+    for slot in move current_subs {
+        let ready = Server.readiness_for(events, slot.id.raw)
+        let kept = SubscriberSlot.advance(move slot, mut server.poller, ready, now_ns)
+        match move kept {
+            .Some(alive) => server.subscribers.push(move alive)
+            .None => {}
+        }
+    }
+    Server.clear_latest_if_unsubscribed(mut server)
+
     // Advance existing clients before accepting so finished writers release their slot first.
     let current = std.mem.replace(
         mut server.clients,
@@ -211,11 +262,8 @@ pub fn Server.poll_once(
     )
     for slot in move current {
         let ready = Server.readiness_for(events, slot.id.raw)
-        let kept = ClientSlot.advance(move slot, mut server.poller, ready, now_ns, mut requests)
-        match move kept {
-            .Some(alive) => server.clients.push(move alive)
-            .None => {}
-        }
+        let stepped = ClientSlot.advance(move slot, mut server.poller, ready, now_ns, mut requests)
+        Server.record_client_step(mut server, move stepped, now_ns, mut requests)
     }
 
     let listener_ready = Server.readiness_for(events, LISTENER_TOKEN.raw)
@@ -245,7 +293,12 @@ pub fn Server.respond(
         }
         index += 1
     }
-    let .Some(target_index) = found else { return }
+    let .Some(target_index) = found else {
+        if response is .Err(_) {
+            Server.drop_subscriber(mut server, id)
+        }
+        return
+    }
     let removed = try server.clients.remove(target_index)
     let .Ok(slot) = move removed else { return }
 
@@ -263,18 +316,65 @@ pub fn Server.respond(
     }
 }
 
-/// Drains clients currently in the writing phase for up to `timeout_ms` without accepting new
-/// connections or advancing readers.
+/// Publishes a single-line JSON state snapshot to every active subscriber, deduplicating unchanged
+/// payloads for already-synced subscribers and coalescing queued updates behind any in-flight line
+/// so a slow reader never sees a spliced frame.
+pub fn Server.publish_state(
+    mut server: Server,
+    json: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server.subscribers.is_empty() {
+        server.latest_state = .None
+        return
+    }
+    let unchanged = match server.latest_state {
+        .Some(previous) => previous == json
+        .None => false
+    }
+    if !unchanged {
+        server.latest_state = .Some(json.clone())
+    }
+    let now_ns = std.sys.Clock.now()
+    let current = std.mem.replace(
+        mut server.subscribers,
+        Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
+    )
+    for slot in move current {
+        let sub = move slot
+        if unchanged && sub.sent_initial {
+            server.subscribers.push(move sub)
+            continue
+        }
+        sub.sent_initial = true
+        if sub.tx_offset < sub.tx.len() {
+            sub.pending = .Some(json.clone())
+            server.subscribers.push(move sub)
+        } else {
+            sub.tx = bytes_from_str("$json\n")
+            sub.tx_offset = 0u64
+            sub.pending = .None
+            let kept = SubscriberSlot.flush_write(move sub, mut server.poller, now_ns)
+            match move kept {
+                .Some(alive) => server.subscribers.push(move alive)
+                .None => {}
+            }
+        }
+    }
+    Server.clear_latest_if_unsubscribed(mut server)
+}
+
+/// Drains clients and subscribers currently in the writing phase for up to `timeout_ms` without
+/// accepting new connections or advancing idle readers.
 pub fn Server.flush_writes(
     mut server: Server,
     timeout_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !Server.has_writing_clients(server) {
+    if !Server.has_writing_slots(server) {
         return
     }
     let deadline_ns = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
-    // Temporarily unregister the listener and any reading slots so level-triggered readable events
-    // cannot spin `Poll.wait` while waiting for blocked writers to drain.
+    // Temporarily unregister the listener, reading clients, and idle subscribers so level-triggered
+    // readable events cannot spin `Poll.wait` while waiting for blocked writers to drain.
     deregister_fd_quiet(mut server.poller, server.listener)
     let paused = std.mem.replace(
         mut server.clients,
@@ -287,8 +387,19 @@ pub fn Server.flush_writes(
         }
         server.clients.push(move current)
     }
+    let paused_subs = std.mem.replace(
+        mut server.subscribers,
+        Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
+    )
+    for slot in move paused_subs {
+        let current = move slot
+        if current.tx_offset >= current.tx.len() {
+            SubscriberSlot.set_unregistered(mut current, mut server.poller)
+        }
+        server.subscribers.push(move current)
+    }
 
-    while Server.has_writing_clients(server) {
+    while Server.has_writing_slots(server) {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
             break
@@ -300,6 +411,7 @@ pub fn Server.flush_writes(
             .Err(error) if error.is_interrupted() => continue
             .Err(_) => break
         }
+        let step_now_ns = std.sys.Clock.now()
         let current = std.mem.replace(
             mut server.clients,
             Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS),
@@ -320,6 +432,32 @@ pub fn Server.flush_writes(
                 server.clients.push(move slot)
             }
         }
+        let current_subs = std.mem.replace(
+            mut server.subscribers,
+            Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
+        )
+        for slot in move current_subs {
+            if slot.tx_offset < slot.tx.len() {
+                let ready = Server.readiness_for(events, slot.id.raw)
+                if ready.writable || ready.readable || ready.closed {
+                    let kept = SubscriberSlot.advance(move slot, mut server.poller, ready, step_now_ns)
+                    match move kept {
+                        .Some(alive) => {
+                            let next = move alive
+                            if next.tx_offset >= next.tx.len() {
+                                SubscriberSlot.set_unregistered(mut next, mut server.poller)
+                            }
+                            server.subscribers.push(move next)
+                        }
+                        .None => {}
+                    }
+                } else {
+                    server.subscribers.push(move slot)
+                }
+            } else {
+                server.subscribers.push(move slot)
+            }
+        }
     }
 
     let resumed = std.mem.replace(
@@ -333,6 +471,21 @@ pub fn Server.flush_writes(
         }
         server.clients.push(move current)
     }
+    let resumed_subs = std.mem.replace(
+        mut server.subscribers,
+        Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
+    )
+    for slot in move resumed_subs {
+        let current = move slot
+        let desired: SubscriberInterest =
+            if current.tx_offset < current.tx.len() { .ReadWrite } else { .ReadOnly }
+        if SubscriberSlot.set_interest(mut current, mut server.poller, desired) {
+            server.subscribers.push(move current)
+        } else {
+            SubscriberSlot.close(move current, mut server.poller)
+        }
+    }
+    Server.clear_latest_if_unsubscribed(mut server)
     match try std.sys.Poll.register_fd(
         mut server.poller,
         server.listener.borrow(),
@@ -343,18 +496,28 @@ pub fn Server.flush_writes(
     }
 }
 
-priv fn Server.has_writing_clients(server: Server) -> bool {
+priv fn Server.has_writing_slots(server: Server) -> bool {
     for slot in server.clients {
         if slot.phase is .Writing {
+            return true
+        }
+    }
+    for slot in server.subscribers {
+        if slot.tx_offset < slot.tx.len() {
             return true
         }
     }
     false
 }
 
-/// Number of currently occupied client slots (at most `MAX_CONCURRENT_CLIENTS`).
+/// Number of currently occupied one-shot client slots (at most `MAX_CONCURRENT_CLIENTS`).
 pub fn Server.active_clients(server: Server) -> u64 {
     server.clients.len()
+}
+
+/// Number of currently active streaming subscriber slots (at most `MAX_SUBSCRIBERS`).
+pub fn Server.active_subscribers(server: Server) -> u64 {
+    server.subscribers.len()
 }
 
 /// Bound socket path.
@@ -392,10 +555,13 @@ pub fn Server.into_lock(
     move server: Server,
 ) -> Server.Lock needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move server {
-        Server { path, lock, listener, poller, clients, next_id: _ } => {
+        Server { path, lock, listener, poller, clients, subscribers, latest_state: _, next_id: _ } => {
             let active_poller = move poller
             for slot in move clients {
                 ClientSlot.close(move slot, mut active_poller)
+            }
+            for slot in move subscribers {
+                SubscriberSlot.close(move slot, mut active_poller)
             }
             deregister_fd_quiet(mut active_poller, listener)
             std.sys.Net.close_quiet(move listener)
@@ -485,6 +651,15 @@ priv fn Server.compute_wait_ns(
             .None => .Some(remaining)
         }
     }
+    for slot in server.subscribers {
+        if slot.write_deadline_ns is .Some(deadline_ns) {
+            let remaining = std.u64.saturating_sub(deadline_ns, now_ns)
+            wait_ns = match wait_ns {
+                .Some(current) => .Some(std.num.min(current, remaining))
+                .None => .Some(remaining)
+            }
+        }
+    }
     wait_ns
 }
 
@@ -500,11 +675,118 @@ priv fn Server.readiness_for(events: Vec<std.sys.PollEvent>, raw_token: u64) -> 
     ready
 }
 
+priv fn Server.clear_latest_if_unsubscribed(mut server: Server) {
+    if server.subscribers.is_empty() {
+        server.latest_state = .None
+    }
+}
+
+priv fn Server.drop_subscriber(
+    mut server: Server,
+    id: RequestId,
+) needs { std.sys.Net, std.sys.Poll } {
+    let found: Option<u64> = .None
+    let index: u64 = 0
+    for slot in server.subscribers {
+        if slot.id == id {
+            found = .Some(index)
+            break
+        }
+        index += 1
+    }
+    let .Some(target_index) = found else { return }
+    let removed = try server.subscribers.remove(target_index)
+    let .Ok(slot) = move removed else { return }
+    SubscriberSlot.close(move slot, mut server.poller)
+    Server.clear_latest_if_unsubscribed(mut server)
+}
+
+priv fn Server.id_in_use(server: Server, raw: u64) -> bool {
+    for slot in server.clients {
+        if slot.id.raw == raw {
+            return true
+        }
+    }
+    for slot in server.subscribers {
+        if slot.id.raw == raw {
+            return true
+        }
+    }
+    false
+}
+
 priv fn Server.allocate_id(mut server: Server) -> RequestId {
-    let raw = server.next_id
-    let next = raw + 1
-    server.next_id = if next >= std.sys.WAKE_CHANNEL_TOKEN.raw { 1u64 } else { next }
-    RequestId { raw }
+    loop {
+        let raw = server.next_id
+        let next = raw + 1
+        server.next_id = if next >= std.sys.WAKE_CHANNEL_TOKEN.raw { 1u64 } else { next }
+        if raw != 0u64
+            && raw != std.sys.WAKE_CHANNEL_TOKEN.raw
+            && raw != std.sys.WAKE_TOKEN.raw
+            && !Server.id_in_use(server, raw)
+        {
+            return RequestId { raw }
+        }
+    }
+}
+
+priv fn Server.record_client_step(
+    mut server: Server,
+    move stepped: ClientStep,
+    now_ns: u64,
+    mut requests: Vec<Server.Request>,
+) needs { std.sys.Net, std.sys.Poll } {
+    match move stepped {
+        .Closed => {}
+        .Client { slot } => server.clients.push(move slot)
+        .Subscribe { slot } => Server.promote_subscriber(mut server, move slot, now_ns, mut requests)
+    }
+}
+
+priv fn Server.promote_subscriber(
+    mut server: Server,
+    move slot: ClientSlot,
+    now_ns: u64,
+    mut requests: Vec<Server.Request>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if server.subscribers.len() >= MAX_SUBSCRIBERS {
+        let payload = format_response(.Err(SUBSCRIBERS_FULL_MESSAGE))
+        let kept = ClientSlot.begin_write(move slot, mut server.poller, payload, now_ns)
+        match move kept {
+            .Some(alive) => server.clients.push(move alive)
+            .None => {}
+        }
+        return
+    }
+    let (id, fd, registered) = match move slot {
+        ClientSlot { id, fd, phase: _, registered, rx: _, tx: _, tx_offset: _, deadline_ns: _ } =>
+            (id, move fd, registered)
+    }
+    let (initial_tx, sent_initial) = match server.latest_state {
+        .Some(latest) => (bytes_from_str("ok\n$latest\n"), true)
+        .None => (bytes_from_str("ok\n"), false)
+    }
+    let subscriber = SubscriberSlot {
+        id
+        fd: move fd
+        registered
+        want_write: false
+        sent_initial
+        tx: move initial_tx
+        tx_offset: 0u64
+        pending: .None
+        write_deadline_ns: .None
+    }
+    let kept = SubscriberSlot.flush_write(move subscriber, mut server.poller, now_ns)
+    match move kept {
+        .Some(alive) => {
+            server.subscribers.push(move alive)
+            if !sent_initial {
+                requests.push(Server.Request { id, command: .Subscribe })
+            }
+        }
+        .None => {}
+    }
 }
 
 priv fn Server.accept_ready(
@@ -539,11 +821,8 @@ priv fn Server.accept_ready(
                     tx_offset: 0u64
                     deadline_ns: deadline_after_ms(now_ns, REQUEST_READ_TIMEOUT_MS)
                 }
-                let kept = ClientSlot.step_read(move slot, mut server.poller, now_ns, mut requests)
-                match move kept {
-                    .Some(alive) => server.clients.push(move alive)
-                    .None => {}
-                }
+                let stepped = ClientSlot.step_read(move slot, mut server.poller, now_ns, mut requests)
+                Server.record_client_step(mut server, move stepped, now_ns, mut requests)
             }
             .Err(error) => {
                 if error.is_interrupted() {
@@ -623,36 +902,40 @@ priv fn ClientSlot.advance(
     ready: SlotReadiness,
     now_ns: u64,
     mut requests: Vec<Server.Request>,
-) -> Option<ClientSlot> needs { std.sys.Net, std.sys.Poll } {
+) -> ClientStep needs { std.sys.Net, std.sys.Poll } {
     let initial_phase = slot.phase
-    let stepped: Option<ClientSlot> = match initial_phase {
+    let stepped: ClientStep = match initial_phase {
         .Reading if ready.readable || ready.closed =>
             ClientSlot.step_read(move slot, mut poller, now_ns, mut requests)
         .Writing if ready.writable || ready.closed =>
-            ClientSlot.flush_write(move slot, mut poller)
-        .Reading | .WaitingReply | .Writing => .Some(move slot)
+            ClientStep.from_option(ClientSlot.flush_write(move slot, mut poller))
+        .Reading | .WaitingReply | .Writing => .Client { slot: move slot }
     }
-    let .Some(current) = move stepped else { return .None }
+    let current = match move stepped {
+        .Client { slot: alive } => move alive
+        .Subscribe { slot: sub } => return .Subscribe { slot: move sub }
+        .Closed => return .Closed
+    }
     if now_ns < current.deadline_ns {
-        return .Some(move current)
+        return .Client { slot: move current }
     }
     let expired_phase = current.phase
     match expired_phase {
-        .Reading => ClientSlot.begin_write(
+        .Reading => ClientStep.from_option(ClientSlot.begin_write(
             move current,
             mut poller,
             format_response(.Err(READ_TIMEOUT_MESSAGE)),
             now_ns,
-        )
-        .WaitingReply => ClientSlot.begin_write(
+        ))
+        .WaitingReply => ClientStep.from_option(ClientSlot.begin_write(
             move current,
             mut poller,
             format_response(.Err(RESPONSE_TIMEOUT_MESSAGE)),
             now_ns,
-        )
+        ))
         .Writing => {
             ClientSlot.close(move current, mut poller)
-            .None
+            .Closed
         }
     }
 }
@@ -662,7 +945,7 @@ priv fn ClientSlot.step_read(
     mut poller: std.sys.Poller,
     now_ns: u64,
     mut requests: Vec<Server.Request>,
-) -> Option<ClientSlot> needs { std.sys.Net, std.sys.Poll } {
+) -> ClientStep needs { std.sys.Net, std.sys.Poll } {
     let current = move slot
     while current.rx.len() <= MAX_REQUEST_BYTES {
         let remaining = (MAX_REQUEST_BYTES + 1) - current.rx.len()
@@ -686,15 +969,17 @@ priv fn ClientSlot.step_read(
                 if !current.registered {
                     if !ClientSlot.set_interest(mut current, mut poller, .Readable) {
                         ClientSlot.close(move current, mut poller)
-                        return .None
+                        return .Closed
                     }
                 }
-                return .Some(move current)
+                return .Client { slot: move current }
             }
             .Err(error) => {
                 let detail = spaceman.store.format_os_error(error)
                 let payload = format_response(.Err("failed to read control command: $detail"))
-                return ClientSlot.begin_write(move current, mut poller, payload, now_ns)
+                return ClientStep.from_option(
+                    ClientSlot.begin_write(move current, mut poller, payload, now_ns),
+                )
             }
         }
     }
@@ -706,7 +991,7 @@ priv fn ClientSlot.finish_request(
     mut poller: std.sys.Poller,
     now_ns: u64,
     mut requests: Vec<Server.Request>,
-) -> Option<ClientSlot> needs { std.sys.Net, std.sys.Poll } {
+) -> ClientStep needs { std.sys.Net, std.sys.Poll } {
     let current = move slot
     let parsed: std.Result<spaceman.ControlCommand, Error> = try {
         let line = decode_request_frame(current.rx.view_of())?
@@ -715,6 +1000,16 @@ priv fn ClientSlot.finish_request(
         error => .Err(error)
     }
     match move parsed {
+        .Ok(.Subscribe) => {
+            let newline_at = std.bytes.find_byte(current.rx.view_of(), 0, current.rx.len(), '\n')
+            if newline_at + 1 < current.rx.len() {
+                let payload = format_response(.Err("unexpected input after subscribe"))
+                return ClientStep.from_option(
+                    ClientSlot.begin_write(move current, mut poller, payload, now_ns),
+                )
+            }
+            .Subscribe { slot: move current }
+        }
         .Ok(command) => {
             // Deregister while waiting on the worker so a half-closed client (SHUT_WR) does not
             // trigger level-triggered readable wakeups on every subsequent poll_once call.
@@ -723,11 +1018,11 @@ priv fn ClientSlot.finish_request(
             current.phase = .WaitingReply
             current.deadline_ns = deadline_after_ms(now_ns, RESPONSE_TIMEOUT_MS)
             requests.push(Server.Request { id: current.id, command })
-            .Some(move current)
+            .Client { slot: move current }
         }
         .Err(error) => {
-            let payload = format_response(.Err(error.message))
-            ClientSlot.begin_write(move current, mut poller, payload, now_ns)
+            let payload = format_response(.Err(error.message.clone()))
+            ClientStep.from_option(ClientSlot.begin_write(move current, mut poller, payload, now_ns))
         }
     }
 }
@@ -774,4 +1069,163 @@ priv fn ClientSlot.flush_write(
     }
     ClientSlot.close(move current, mut poller)
     .None
+}
+
+priv fn SubscriberSlot.token(slot: SubscriberSlot) -> std.sys.Token {
+    std.sys.Token { raw: slot.id.raw }
+}
+
+priv fn SubscriberSlot.set_interest(
+    mut slot: SubscriberSlot,
+    mut poller: std.sys.Poller,
+    desired: SubscriberInterest,
+) -> bool needs { std.sys.Poll } {
+    let want_write = desired is .ReadWrite
+    if slot.registered && slot.want_write == want_write {
+        return true
+    }
+    let base = std.sys.Interest.of(.Readable)
+    let interest = if want_write { base.with(.Writable) } else { base }
+    let token = SubscriberSlot.token(slot)
+    let result = if slot.registered {
+        try std.sys.Poll.modify_fd(mut poller, slot.fd.borrow(), token, interest)
+    } else {
+        try std.sys.Poll.register_fd(mut poller, slot.fd.borrow(), token, interest)
+    }
+    if result.is_ok() {
+        slot.registered = true
+        slot.want_write = want_write
+        true
+    } else {
+        false
+    }
+}
+
+priv fn SubscriberSlot.set_unregistered(
+    mut slot: SubscriberSlot,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } {
+    if slot.registered {
+        deregister_fd_quiet(mut poller, slot.fd)
+        slot.registered = false
+        slot.want_write = false
+    }
+}
+
+priv fn SubscriberSlot.close(
+    move slot: SubscriberSlot,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        SubscriberSlot {
+            id: _,
+            fd,
+            registered,
+            want_write: _,
+            sent_initial: _,
+            tx: _,
+            tx_offset: _,
+            pending: _,
+            write_deadline_ns: _,
+        } => {
+            if registered {
+                deregister_fd_quiet(mut poller, fd)
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Probes a readable subscriber socket: EOF or any unexpected extra input closes the stream.
+priv fn SubscriberSlot.probe_readable_alive(slot: SubscriberSlot) -> bool needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.with_capacity(SUBSCRIBER_PROBE_BYTES)
+    loop {
+        match try std.sys.Net.recv_upto(slot.fd, mut scratch, SUBSCRIBER_PROBE_BYTES) {
+            .Ok(_) => return false
+            .Err(error) if error.is_interrupted() => continue
+            .Err(error) if error.kind is .WouldBlock => return true
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn SubscriberSlot.advance(
+    move slot: SubscriberSlot,
+    mut poller: std.sys.Poller,
+    ready: SlotReadiness,
+    now_ns: u64,
+) -> Option<SubscriberSlot> needs { std.sys.Net, std.sys.Poll } {
+    let current = move slot
+    if ready.closed {
+        SubscriberSlot.close(move current, mut poller)
+        return .None
+    }
+    if ready.readable && !SubscriberSlot.probe_readable_alive(current) {
+        SubscriberSlot.close(move current, mut poller)
+        return .None
+    }
+    let next = if ready.writable && current.tx_offset < current.tx.len() {
+        let .Some(alive) = SubscriberSlot.flush_write(move current, mut poller, now_ns) else {
+            return .None
+        }
+        move alive
+    } else {
+        move current
+    }
+    if next.write_deadline_ns is .Some(deadline_ns) && now_ns >= deadline_ns {
+        SubscriberSlot.close(move next, mut poller)
+        return .None
+    }
+    .Some(move next)
+}
+
+priv fn SubscriberSlot.flush_write(
+    move slot: SubscriberSlot,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> Option<SubscriberSlot> needs { std.sys.Net, std.sys.Poll } {
+    let current = move slot
+    loop {
+        while current.tx_offset < current.tx.len() {
+            match try std.sys.Net.send_from(current.fd, current.tx, current.tx_offset) {
+                .Ok(0) => {
+                    SubscriberSlot.close(move current, mut poller)
+                    return .None
+                }
+                .Ok(sent) => {
+                    current.tx_offset += sent
+                    current.write_deadline_ns = .None
+                }
+                .Err(error) if error.is_interrupted() => continue
+                .Err(error) if error.kind is .WouldBlock => {
+                    if current.write_deadline_ns.is_none() {
+                        current.write_deadline_ns =
+                            .Some(deadline_after_ms(now_ns, SUBSCRIBER_WRITE_TIMEOUT_MS))
+                    }
+                    if !SubscriberSlot.set_interest(mut current, mut poller, .ReadWrite) {
+                        SubscriberSlot.close(move current, mut poller)
+                        return .None
+                    }
+                    return .Some(move current)
+                }
+                .Err(_) => {
+                    SubscriberSlot.close(move current, mut poller)
+                    return .None
+                }
+            }
+        }
+        if current.pending.take() is .Some(next_json) {
+            current.tx = bytes_from_str("$next_json\n")
+            current.tx_offset = 0u64
+            continue
+        }
+        current.tx.clear()
+        current.tx_offset = 0u64
+        current.write_deadline_ns = .None
+        if !SubscriberSlot.set_interest(mut current, mut poller, .ReadOnly) {
+            SubscriberSlot.close(move current, mut poller)
+            return .None
+        }
+        return .Some(move current)
+    }
 }

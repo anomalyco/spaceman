@@ -250,7 +250,10 @@ Rendered via `spaceman_mac_render_preview_png` (`mac/preview.m`, `scripts/build-
   unbundled and `anomaly.spaceman` CLIs are unchanged.
 - **Control socket (`pkg/spaceman/control`):** `control.sock` and `control.lock` live under the
   resolved Application Support directory at mode `0600` with bounded 4 KiB newline-framed requests
-  and non-blocking `std.sys.Poll` multiplexing.
+  and non-blocking `std.sys.Poll` multiplexing, keeping up to 4 one-shot clients separate from a
+  bounded pool of up to 16 `ctl subscribe` streaming subscribers with coalesced latest-state
+  writes. Direct socket subscribers must keep their write side open after `subscribe\n`;
+  half-closing (`SHUT_WR`) or sending extra bytes closes the stream.
 
 ## Module Overview
 

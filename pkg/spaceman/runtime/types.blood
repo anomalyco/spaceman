@@ -843,6 +843,8 @@ pub enum WorkerCommand {
     Inventory { outputs: DisplayOutputs }
     /// On-demand `spaceman ctl debug` snapshot.
     Debug { outputs: Option<DisplayOutputs> }
+    /// On-demand `spaceman ctl state` or `spaceman ctl subscribe` snapshot.
+    State { outputs: Option<DisplayOutputs> }
     /// Record a session-lock or display-sleep edge without taking an Accessibility snapshot.
     NoteSessionLocked { at: std.time.Instant }
     Stop
@@ -859,6 +861,7 @@ pub fn WorkerCommand.label(command: WorkerCommand) -> str {
         .UndoArrangement(_) => "undo arrangement"
         .Inventory(_) => "inventory"
         .Debug(_) => "debug"
+        .State => "state"
         .NoteSessionLocked => "note session locked"
         .Stop => "stop"
     }
@@ -888,6 +891,7 @@ pub enum WorkerResult {
     Restored { failed: u64 }
     Inventory { inventory: spaceman.OnboardingPlan.Inventory }
     Debug { snapshot: Option<DebugSnapshot> }
+    State { snapshot: Option<StateSnapshot> }
     SessionLockNoted
 }
 

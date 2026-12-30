@@ -528,7 +528,11 @@ priv fn run_live_macos_with_version(
     }
 
     match try parse_live_command(command, rest.view_of()) {
-        .Ok(.Some(live_command)) => emit_command_result(try execute_live_command(move live_command))
+        .Ok(.Some(live_command)) => match try execute_live_command(move live_command) {
+            .Ok(.Some(output)) => write_stdout_line(output)
+            .Ok(.None) => 0
+            .Err(error) => emit_command_result(.Err(move error))
+        }
         .Ok(.None) => finish_unmatched_command(executable, command)
         .Err(error) => emit_command_result(.Err(move error))
     }

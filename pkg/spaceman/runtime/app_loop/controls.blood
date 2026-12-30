@@ -68,6 +68,39 @@ priv fn debug_requests_is_empty(requests: DebugRequests) -> bool {
     requests.pending.is_empty() && requests.in_flight.is_empty()
 }
 
+/// Tracks one-shot `spaceman ctl state` requests alongside coalesced, deduplicated streaming
+/// snapshots for active `spaceman ctl subscribe` clients.
+@derive(Eq, Show)
+priv struct StateStream {
+    priv requests: DebugRequests
+    priv in_flight: bool
+    priv dirty: bool
+    priv force_publish: bool
+    priv latest: Option<StateSnapshot>
+    priv last_published_json: Option<str>
+    priv last_published_mode: Option<str>
+}
+
+priv fn state_stream_default() -> StateStream {
+    StateStream {
+        requests: debug_requests_default()
+        in_flight: false
+        dirty: false
+        force_publish: false
+        latest: .None
+        last_published_json: .None
+        last_published_mode: .None
+    }
+}
+
+priv fn state_stream_clear_subscriber_cache(mut stream: StateStream) {
+    stream.dirty = false
+    stream.force_publish = false
+    stream.latest = .None
+    stream.last_published_json = .None
+    stream.last_published_mode = .None
+}
+
 priv fn app_loop_app_action_to_action(action: spaceman.AppAction) -> Action {
     match action {
         .OpenSettings => .Ui { action: .OpenSettings }
@@ -77,9 +110,9 @@ priv fn app_loop_app_action_to_action(action: spaceman.AppAction) -> Action {
     }
 }
 
-/// Encodes the `spaceman ctl status` JSON object in `serde_json::json!` (sorted-key) order.
-priv fn agent_status_json(agent: AppLoop) -> str {
-    let mode = match agent.exit_intent {
+/// Current agent mode label shared by `spaceman ctl status`, `state`, and `subscribe`.
+priv fn agent_mode_label(agent: AppLoop) -> str {
+    match agent.exit_intent {
         .Some(intent) => intent.mode_label()
         .None => {
             if worker_dispatch_is_restoring_or_pending(agent.worker) {
@@ -91,6 +124,11 @@ priv fn agent_status_json(agent: AppLoop) -> str {
             }
         }
     }
+}
+
+/// Encodes the `spaceman ctl status` JSON object in `serde_json::json!` (sorted-key) order.
+priv fn agent_status_json(agent: AppLoop) -> str {
+    let mode = agent_mode_label(agent)
     let w = std.json.Writer.new()
     w.object { w =>
         w.field_array("active_workspaces") { w =>
@@ -128,6 +166,23 @@ priv fn agent_drain_controls(
             .Open { link } => {
                 let ack = "opened ${link.canonical_url()}"
                 app_loop_queue_action(.OpenTarget { target: link.resolve() }, ack)
+            }
+            .State => {
+                if agent.exit_intent.is_some() {
+                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                } else {
+                    debug_requests_push(mut agent.state_stream.requests, id)
+                }
+                continue
+            }
+            .Subscribe => {
+                if agent.exit_intent.is_some() {
+                    LoopHost.respond_control(id, .Err("Spaceman agent is stopping"))
+                } else {
+                    agent.state_stream.dirty = true
+                    agent.state_stream.force_publish = true
+                }
+                continue
             }
             .Debug => {
                 if agent.exit_intent.is_some() {
@@ -304,6 +359,121 @@ priv fn agent_respond_pending_debug(
 
 priv fn agent_fail_pending_debug(mut agent: AppLoop, reason: str) needs { LoopHost } {
     debug_requests_fail_all(mut agent.debug_requests, reason)
+}
+
+priv fn agent_publish_state_if_needed(
+    mut stream: StateStream,
+    json: str,
+    mode: str,
+) needs { LoopHost } {
+    let changed = match stream.last_published_json {
+        .Some(previous) => previous != json
+        .None => true
+    }
+    if stream.force_publish || changed {
+        LoopHost.publish_control_state(json)
+        stream.last_published_json = .Some(json.clone())
+        stream.last_published_mode = .Some(mode.clone())
+    }
+    stream.force_publish = false
+}
+
+priv fn agent_sync_and_dispatch_state(mut agent: AppLoop) needs { LoopHost } {
+    let has_subscribers = LoopHost.has_state_subscribers()
+    if !has_subscribers {
+        state_stream_clear_subscriber_cache(mut agent.state_stream)
+    } else {
+        let mode = agent_mode_label(agent)
+        let mode_changed = match agent.state_stream.last_published_mode {
+            .Some(previous) => previous != mode
+            .None => true
+        }
+        if mode_changed {
+            let encoded: Option<str> = match agent.state_stream.latest {
+                .Some(snapshot) => .Some(snapshot.to_json_str(mode))
+                .None => .None
+            }
+            if encoded is .Some(json) {
+                agent_publish_state_if_needed(mut agent.state_stream, json, mode)
+            }
+        }
+    }
+
+    if agent.exit_intent.is_some() {
+        if !debug_requests_is_empty(agent.state_stream.requests) {
+            agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+        }
+        return
+    }
+
+    let has_queued = !agent.state_stream.requests.pending.is_empty()
+    let want_stream = has_subscribers
+        && agent.state_stream.dirty
+        && !gesture_tracker_is_dragging(agent.gesture_tracker)
+    if agent.state_stream.in_flight || (!has_queued && !want_stream) {
+        return
+    }
+    if worker_dispatch_is_busy(agent.worker)
+        || worker_dispatch_has_pending_initial_restore(agent.worker)
+        || !input_queue_is_empty(agent.pending_inputs)
+    {
+        return
+    }
+
+    let outputs = app_loop_outputs_if_available()
+    if worker_dispatch_send(mut agent.worker, .State { outputs: move outputs }) {
+        agent.state_stream.in_flight = true
+        agent.state_stream.dirty = false
+        debug_requests_mark_dispatched(mut agent.state_stream.requests)
+    } else {
+        agent.state_stream.dirty = false
+        agent_fail_pending_state(mut agent, "Spaceman worker is unavailable")
+    }
+}
+
+priv fn agent_handle_state_result(
+    mut agent: AppLoop,
+    move snapshot: Option<StateSnapshot>,
+) needs { LoopHost } {
+    agent.state_stream.in_flight = false
+    let mode = agent_mode_label(agent)
+    let has_waiters = !agent.state_stream.requests.in_flight.is_empty()
+    let has_subscribers = LoopHost.has_state_subscribers()
+    match move snapshot {
+        .Some(snap) => {
+            let encoded: Option<str> = if has_waiters || has_subscribers {
+                .Some(snap.to_json_str(mode))
+            } else {
+                .None
+            }
+            if has_waiters {
+                let payload = match encoded {
+                    .Some(json) => json.clone()
+                    .None => snap.to_json_str(mode)
+                }
+                debug_requests_respond_in_flight(mut agent.state_stream.requests, .Ok(move payload))
+            }
+            if has_subscribers {
+                if encoded is .Some(json) {
+                    agent_publish_state_if_needed(mut agent.state_stream, json, mode)
+                }
+                agent.state_stream.latest = .Some(move snap)
+            }
+        }
+        .None => {
+            if has_waiters {
+                debug_requests_respond_in_flight(
+                    mut agent.state_stream.requests,
+                    .Err("runtime state is not ready"),
+                )
+            }
+        }
+    }
+}
+
+priv fn agent_fail_pending_state(mut agent: AppLoop, reason: str) needs { LoopHost } {
+    agent.state_stream.in_flight = false
+    debug_requests_fail_all(mut agent.state_stream.requests, reason)
 }
 
 priv fn app_loop_retry_paused_restore(

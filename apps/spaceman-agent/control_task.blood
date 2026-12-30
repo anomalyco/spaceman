@@ -8,23 +8,42 @@ priv const CONTROL_FLUSH_TIMEOUT_MS: u64 = 250
 priv const CONTROL_RETRY_SLEEP_MS: u64 = 50
 priv const CONTROL_STOPPING_MESSAGE: str = "Spaceman agent is stopping"
 
-/// Reply sent from the main thread back to `run_control_task`.
+/// Outbound message sent from the main thread back to `run_control_task`.
 @derive(Eq, Show)
-pub struct ControlReply {
-    pub id: u64
-    pub response: std.Result<str, str>
+pub enum ControlReply {
+    Response { id: u64, response: std.Result<str, str> }
+    State { json: str }
+}
+
+priv fn sync_subscriber_flag(
+    server: spaceman.control.Server,
+    has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
+) {
+    let active = server.active_subscribers() > 0u64
+    has_subscribers.with { flag => flag.store(active, .Release) }
 }
 
 priv fn drain_control_replies(
     mut server: spaceman.control.Server,
     replies: std.sync.Channel<ControlReply>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let latest_state: Option<str> = .None
     loop {
         let .Some(reply) = replies.try_recv().ok() else {
             break
         }
-        let request_id = spaceman.control.RequestId.from_raw(reply.id)
-        server.respond(request_id, reply.response)
+        match move reply {
+            .Response { id, response } => {
+                let request_id = spaceman.control.RequestId.from_raw(id)
+                server.respond(request_id, response)
+            }
+            .State { json } => {
+                latest_state = .Some(move json)
+            }
+        }
+    }
+    if latest_state is .Some(json) {
+        server.publish_state(json)
     }
 }
 
@@ -32,6 +51,7 @@ priv fn pump_control_server(
     move server: spaceman.control.Server,
     requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
     replies: std.sync.Channel<ControlReply>,
+    has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
     ready: std.sync.Shared<std.sync.Atomic<bool>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     log_path: str,
@@ -45,12 +65,16 @@ priv fn pump_control_server(
 } {
     loop {
         drain_control_replies(mut server, replies)
+        sync_subscriber_flag(server, has_subscribers)
         let should_stop = stop.with { flag => flag.load(.Acquire) }
         if should_stop {
             break
         }
         match try server.poll_once(.None) {
             .Ok(batch) => {
+                // Publish subscriber presence before queueing `.Subscribe` and waking main so
+                // `AppLoop` always sees `has_state_subscribers() == true` when draining it.
+                sync_subscriber_flag(server, has_subscribers)
                 if !batch.is_empty() {
                     let pushed = false
                     let cancel_menus = false
@@ -82,6 +106,9 @@ priv fn pump_control_server(
                             }
                         }
                     }
+                    if closed {
+                        sync_subscriber_flag(server, has_subscribers)
+                    }
                     if pushed {
                         ready.with { flag => flag.store(true, .Release) }
                         if cancel_menus {
@@ -110,6 +137,7 @@ priv fn pump_control_server(
 
     drain_control_replies(mut server, replies)
     server.flush_writes(CONTROL_FLUSH_TIMEOUT_MS)
+    has_subscribers.with { flag => flag.store(false, .Release) }
     spaceman.control.Server.into_lock(move server)
 }
 
@@ -122,6 +150,7 @@ pub fn run_control_task(
     lock_handoff: std.sync.Channel<spaceman.control.Server.Lock>,
     requests: std.sync.Sink<spaceman.runtime.ControlRequest>,
     replies: std.sync.Channel<ControlReply>,
+    has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
     ready: std.sync.Shared<std.sync.Atomic<bool>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     done: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -138,7 +167,15 @@ pub fn run_control_task(
         try server_handoff.recv()
     match move received {
         .Ok(server) => {
-            let lock = pump_control_server(move server, requests, replies, ready, stop, log_path)
+            let lock = pump_control_server(
+                move server,
+                requests,
+                replies,
+                has_subscribers,
+                ready,
+                stop,
+                log_path,
+            )
             let sent = lock_handoff.try_send(move lock)
             match move sent {
                 .Ok(()) => {}

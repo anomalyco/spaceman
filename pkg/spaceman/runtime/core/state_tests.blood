@@ -1,0 +1,305 @@
+/// Tests for `StateSnapshot` JSON v1 encoding, `WorkerCommand.State`, and title/document privacy.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct StateSuite {
+}
+
+priv fn StateSuite.find_workspace(
+    snapshot: StateSnapshot,
+    id: str,
+) -> Option<StateSnapshot.Workspace> {
+    for workspace in snapshot.workspaces {
+        if workspace.id == id {
+            return .Some(workspace.clone())
+        }
+    }
+    .None
+}
+
+priv fn StateSuite.execute_state(
+    mut runtime: WorkspaceRuntime,
+    move outputs: Option<DisplayOutputs>,
+) -> Option<StateSnapshot> needs { Backend } {
+    match runtime.execute(.State { outputs: move outputs }) {
+        .Some(.State { snapshot }) => move snapshot
+        _ => .None
+    }
+}
+
+test "state_snapshot: to_json_str matches exact v1 schema and null fields" {
+    let populated = StateSnapshot {
+        focused: .Some(StateSnapshot.Focused {
+            window_id: 412u32
+            bundle_id: .Some("com.mitchellh.ghostty")
+            workspace: .Some("2")
+            display: .Some("main")
+        })
+        displays: [
+            StateSnapshot.Display {
+                id: "main"
+                name: "Built-in Retina Display"
+                workspace: "2"
+                fullscreen_layout: false
+            },
+        ]
+        workspaces: [
+            StateSnapshot.Workspace {
+                id: "2"
+                display: "main"
+                visible: true
+                fullscreen_layout: false
+                windows: [
+                    StateSnapshot.Window {
+                        id: 412u32
+                        bundle_id: .Some("com.mitchellh.ghostty")
+                        floating: false
+                        pinned: false
+                    },
+                ]
+            },
+        ]
+    }
+    let encoded = populated.to_json_str("automatic")
+    assert !encoded.contains("\n")
+    assert encoded == "{\"version\":1,\"mode\":\"automatic\",\"focused\":{\"window_id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"workspace\":\"2\",\"display\":\"main\"},\"displays\":[{\"id\":\"main\",\"name\":\"Built-in Retina Display\",\"workspace\":\"2\",\"fullscreen_layout\":false}],\"workspaces\":[{\"id\":\"2\",\"display\":\"main\",\"visible\":true,\"fullscreen_layout\":false,\"windows\":[{\"id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"floating\":false,\"pinned\":false}]}]}"
+
+    let with_nulls = StateSnapshot {
+        focused: .Some(StateSnapshot.Focused {
+            window_id: 9u32
+            bundle_id: .None
+            workspace: .None
+            display: .None
+        })
+        displays: []
+        workspaces: [
+            StateSnapshot.Workspace {
+                id: "A"
+                display: "secondary"
+                visible: false
+                fullscreen_layout: true
+                windows: [
+                    StateSnapshot.Window {
+                        id: 9u32
+                        bundle_id: .None
+                        floating: true
+                        pinned: true
+                    },
+                ]
+            },
+        ]
+    }
+    assert with_nulls.to_json_str("paused")
+        == "{\"version\":1,\"mode\":\"paused\",\"focused\":{\"window_id\":9,\"bundle_id\":null,\"workspace\":null,\"display\":null},\"displays\":[],\"workspaces\":[{\"id\":\"A\",\"display\":\"secondary\",\"visible\":false,\"fullscreen_layout\":true,\"windows\":[{\"id\":9,\"bundle_id\":null,\"floating\":true,\"pinned\":true}]}]}"
+
+    let unfocused = StateSnapshot {
+        focused: .None
+        displays: []
+        workspaces: []
+    }
+    assert unfocused.to_json_str("restoring")
+        == "{\"version\":1,\"mode\":\"restoring\",\"focused\":null,\"displays\":[],\"workspaces\":[]}"
+}
+
+test "state_snapshot: covers multi-display, hidden, empty, float, pin, monocle, and privacy" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_id = outputs.displays()[0].id.clone()
+        let secondary_id = outputs.displays()[1].id.clone()
+        let main_frame = outputs.displays()[0].frame
+        let secondary_frame = outputs.displays()[1].frame
+
+        let app_a = test_app(11)
+        let app_b = test_app(22)
+        let win_tiled = test_window_for(app_a, 101u32)
+        let win_float = test_window_for(app_a, 102u32)
+        let win_second = test_window_for(app_b, 201u32)
+        let secret_title = "TOP_SECRET_STATE_TITLE_621"
+        let secret_document = "file:///private/TOP_SECRET_STATE_DOC_621.md"
+
+        let frame_a = test_rect(main_frame.x + 20, main_frame.y + 20, 400, 300)
+        let frame_b = test_rect(main_frame.x + 440, main_frame.y + 20, 400, 300)
+        let frame_c = test_rect(secondary_frame.x + 20, secondary_frame.y + 20, 400, 300)
+
+        let obs = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app_a
+                        bundle_id: "com.example.alpha"
+                    }
+                    focused: .Some(win_tiled)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: win_tiled
+                            frame: frame_a
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                        spaceman.ObservedWindow {
+                            id: win_float
+                            frame: frame_b
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                    ]
+                },
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app_b
+                        bundle_id: "com.example.beta"
+                    }
+                    focused: .Some(win_second)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: win_second
+                            frame: frame_c
+                            resizable: true
+                            title: .Some(secret_title.clone())
+                            document: .Some(secret_document.clone())
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(win_tiled, frame_a)
+        Backend.TestControl.set_frame(win_float, frame_b)
+        Backend.TestControl.set_frame(win_second, frame_c)
+        Backend.TestControl.set_focused(.Some(win_tiled))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let runtime = test_runtime()
+        // Before any outputs are known, `.State { outputs: .None }` returns `.None`.
+        assert StateSuite.execute_state(mut runtime, .None).is_none()
+
+        assert test_run_action(mut runtime, .Retile, outputs.clone()) is .Ok(_)
+
+        // Toggle fullscreen (monocle) on workspace 1 while `win_tiled` is focused.
+        assert test_run_action(mut runtime, .ToggleFullscreenLayout, outputs.clone()) is .Ok(_)
+
+        // Float and pin `win_float` on workspace 1.
+        Backend.TestControl.set_focused(.Some(win_float))
+        assert test_run_action(mut runtime, .ToggleFloat, outputs.clone()) is .Ok(_)
+        assert test_run_action(mut runtime, .TogglePin, outputs.clone()) is .Ok(_)
+
+        let .Some(initial) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert initial.displays.len() == 2
+        assert initial.displays[0].id == main_id
+        assert initial.displays[0].workspace == "1"
+        assert initial.displays[0].fullscreen_layout
+        assert initial.displays[1].id == secondary_id
+        assert initial.displays[1].workspace == "6"
+        assert !initial.displays[1].fullscreen_layout
+
+        assert initial.focused == .Some(StateSnapshot.Focused {
+            window_id: 102u32
+            bundle_id: .Some("com.example.alpha")
+            workspace: .Some("1")
+            display: .Some(main_id.clone())
+        })
+
+        // All 10 default enabled workspaces are present, including empty ones.
+        assert initial.workspaces.len() == 10
+        let .Some(ws1) = StateSuite.find_workspace(initial, "1") else {
+            assert false
+            return
+        }
+        assert ws1.visible
+        assert ws1.fullscreen_layout
+        assert ws1.windows == [
+            StateSnapshot.Window {
+                id: 101u32
+                bundle_id: .Some("com.example.alpha")
+                floating: false
+                pinned: false
+            },
+            StateSnapshot.Window {
+                id: 102u32
+                bundle_id: .Some("com.example.alpha")
+                floating: true
+                pinned: true
+            },
+        ]
+        let .Some(ws3) = StateSuite.find_workspace(initial, "3") else {
+            assert false
+            return
+        }
+        assert !ws3.visible
+        assert ws3.display == main_id
+        assert ws3.windows.is_empty()
+
+        let .Some(ws6) = StateSuite.find_workspace(initial, "6") else {
+            assert false
+            return
+        }
+        assert ws6.visible
+        assert ws6.display == secondary_id
+        assert ws6.windows.len() == 1
+        assert ws6.windows[0].id == 201u32
+        assert ws6.windows[0].bundle_id == .Some("com.example.beta")
+
+        // Privacy sentinel: neither title nor document enters JSON or std.Show.
+        let json = initial.to_json_str("automatic")
+        let shown = "$initial"
+        assert !json.contains(secret_title)
+        assert !json.contains(secret_document)
+        assert !shown.contains(secret_title)
+        assert !shown.contains(secret_document)
+
+        // Unpin `win_float`, focus `win_second` on visible workspace 6, and switch main to empty
+        // workspace 2: workspace 1 becomes hidden/parked and still lists both windows, and
+        // `focused` is `.None` while the empty workspace choice stands over `win_second`.
+        assert test_run_action(mut runtime, .TogglePin, outputs.clone()) is .Ok(_)
+        Backend.TestControl.set_focused(.Some(win_second))
+        Backend.TestControl.set_frontmost(.Some(app_b))
+        assert test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        ) is .Ok(_)
+
+        // Falling back to known outputs when `outputs` is `.None`.
+        let .Some(after_switch) = StateSuite.execute_state(mut runtime, .None) else {
+            assert false
+            return
+        }
+        assert after_switch.focused.is_none()
+        assert after_switch.displays[0].workspace == "2"
+        assert !after_switch.displays[0].fullscreen_layout
+
+        let .Some(hidden_ws1) = StateSuite.find_workspace(after_switch, "1") else {
+            assert false
+            return
+        }
+        assert !hidden_ws1.visible
+        assert hidden_ws1.fullscreen_layout
+        assert hidden_ws1.windows.len() == 2
+        assert !hidden_ws1.windows[0].floating
+        assert hidden_ws1.windows[1].floating
+        assert !hidden_ws1.windows[1].pinned
+
+        let .Some(visible_ws2) = StateSuite.find_workspace(after_switch, "2") else {
+            assert false
+            return
+        }
+        assert visible_ws2.visible
+        assert visible_ws2.windows.is_empty()
+
+        // If Accessibility still reports a parked window on hidden workspace 1, focused is null.
+        Backend.TestControl.set_focused(.Some(win_tiled))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        let .Some(while_parked_focused) = StateSuite.execute_state(mut runtime, .None) else {
+            assert false
+            return
+        }
+        assert while_parked_focused.focused.is_none()
+    }
+}

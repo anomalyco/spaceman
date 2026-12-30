@@ -11,11 +11,18 @@ pub const MAX_REQUEST_BYTES: u64 = 4 * 1024
 /// `spaceman ctl status`.
 pub const MAX_CONCURRENT_CLIENTS: u64 = 4
 
+/// Maximum simultaneous `spaceman ctl subscribe` streaming connections in their own pool.
+pub const MAX_SUBSCRIBERS: u64 = 16
+
 /// Timeout in milliseconds for reading a request line (and flushing a response on the server).
 pub const REQUEST_READ_TIMEOUT_MS: u64 = 250
 
 /// Timeout in milliseconds for the agent to answer a parsed control command.
 pub const RESPONSE_TIMEOUT_MS: u64 = 5_000
+
+/// Timeout in milliseconds for a subscriber socket stalled mid-write with zero forward progress.
+/// Idle subscribers never expire.
+pub const SUBSCRIBER_WRITE_TIMEOUT_MS: u64 = 5_000
 
 /// Default per-phase client send and receive timeout in milliseconds.
 pub const CLIENT_TIMEOUT_MS: u64 = 6_000
@@ -24,13 +31,14 @@ pub const CLIENT_TIMEOUT_MS: u64 = 6_000
 pub const SOCKET_FILE: str = "control.sock"
 
 /// Exact command-grammar summary returned on unrecognized control commands.
-pub const COMMAND_USAGE: str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
+pub const COMMAND_USAGE: str = "status|state|subscribe|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
 
 priv const NANOS_PER_MILLI: u64 = 1_000_000
 priv const OWNER_ONLY_FILE_MODE: u32 = 0o600u32
 priv const OWNER_ONLY_DIR_MODE: u32 = 0o700u32
 priv const BUSY_MESSAGE: str = "Spaceman control server is busy; retry shortly"
 priv const BUSY_RESPONSE: str = "error\nSpaceman control server is busy; retry shortly\n"
+priv const SUBSCRIBERS_FULL_MESSAGE: str = "Spaceman control server has too many subscribers; retry shortly"
 priv const READ_TIMEOUT_MESSAGE: str = "failed to read control command: timed out"
 priv const RESPONSE_TIMEOUT_MESSAGE: str = "Spaceman did not respond to the control command"
 
@@ -115,6 +123,8 @@ priv fn usage_error() -> Error {
 
 priv fn parse_single_command(verb: str) -> spaceman.ControlCommand fails { Error } {
     if verb == "status" { return .Status }
+    if verb == "state" { return .State }
+    if verb == "subscribe" { return .Subscribe }
     if verb == "debug" { return .Debug }
     if verb == "settings" { return .Settings }
     if verb == "open-settings" { return .App(.OpenSettings) }
@@ -324,7 +334,7 @@ pub fn parse_response(response: str) -> str fails { Error } {
     if response.starts_with("error\n") {
         let body: view str = response[6..response.len()]
         let message = spaceman.trimmed_unicode_end(body.to_owned())
-        let kind: Error.Kind = if message == BUSY_MESSAGE {
+        let kind: Error.Kind = if message == BUSY_MESSAGE || message == SUBSCRIBERS_FULL_MESSAGE {
             .Busy
         } else if message == READ_TIMEOUT_MESSAGE || message == RESPONSE_TIMEOUT_MESSAGE {
             .Timeout
