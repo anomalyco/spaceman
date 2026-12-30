@@ -159,9 +159,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// on a visible workspace can make macOS hand focus to a parked sibling of
     /// the same app on a hidden workspace; so can closing it (#876), which the
     /// window server proves by no longer listing it (no snapshot proves
-    /// nothing closed). Guard that departure so focus-follow keeps the display
-    /// on the current workspace and focuses another visible window there when
-    /// one is available.
+    /// nothing closed), or its app does while the closing animation is still
+    /// on screen (#1065). Guard that departure so focus-follow keeps the
+    /// display on the current workspace and focuses another visible window
+    /// there when one is available.
     pub(in crate::app) fn guard_set_aside_sibling_focus(
         &mut self,
         focused: Option<&crate::PhysicalWindowId>,
@@ -186,9 +187,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return false;
         }
-        let closed =
+        let unlisted =
             server_snapshot.is_some_and(|frames| !frames.contains_key(&previous.window_id));
-        if !closed && !self.backend.confirms_set_aside(&previous) {
+        let set_aside = !unlisted && self.backend.confirms_set_aside(&previous);
+        let closed = unlisted || (!set_aside && self.is_closing_on_screen(&previous));
+        if !closed && !set_aside {
             return false;
         }
         // A window no observation ever listed is transient chrome such as a
@@ -258,6 +261,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         true
+    }
+
+    /// Whether `window` is playing its closing animation: its app answers that
+    /// it no longer has it while the window server still shows it on screen
+    /// (#1065). An app that does not answer proves nothing, and neither does a
+    /// window off screen, which may only be on another desktop.
+    fn is_closing_on_screen(&mut self, window: &crate::PhysicalWindowId) -> bool {
+        self.backend
+            .onscreen_window_frames()
+            .is_some_and(|frames| frames.contains_key(&window.window_id))
+            && self.backend.frame(window) == Err(macos::WindowAccessError::Gone)
     }
 
     /// Notes whether `observation` lists the shown focus (and a guarded
