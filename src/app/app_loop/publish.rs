@@ -148,23 +148,9 @@ impl MainThreadAgent {
         if accessibility_poll {
             self.last_accessibility_poll = Instant::now();
         }
-        self.ui_dirty = false;
-        let was_trusted = self.accessibility;
         let trusted = macos::accessibility_trusted();
-        self.accessibility = trusted;
-        if trusted != was_trusted {
-            self.sync_ghost_displays();
-        }
-        status_item::set_accessibility(trusted);
-        if trusted && !was_trusted {
-            clear_accessibility_required_error(&mut self.last_error);
-            let guide_was_active = permission_guide::active();
-            permission_guide::close();
-            if self.accessibility_requested || guide_was_active {
-                self.accessibility_requested = false;
-                self.return_from_settings.note_granted(Instant::now());
-            }
-        }
+        self.set_accessibility(trusted);
+        self.ui_dirty = false;
         if self.awaiting_accessibility
             && trusted
             && !self.automatic
@@ -189,6 +175,28 @@ impl MainThreadAgent {
         }
         self.publish_ui(config_changed);
         self.poll_return_from_settings();
+    }
+
+    /// Records the latest Accessibility trust reading and runs the side effects
+    /// of a trust change so no caller can silently swallow a grant transition.
+    pub(super) fn set_accessibility(&mut self, trusted: bool) {
+        let was_trusted = self.accessibility;
+        self.accessibility = trusted;
+        if trusted != was_trusted {
+            self.ui_dirty = true;
+            self.sync_ghost_displays();
+        }
+        status_item::set_accessibility(trusted);
+        if trusted && !was_trusted {
+            clear_accessibility_required_error(&mut self.last_error);
+            let guide_was_active = permission_guide::active();
+            permission_guide::close();
+            if self.accessibility_requested || guide_was_active {
+                self.accessibility_requested = false;
+                self.return_from_settings.note_granted(Instant::now());
+            }
+            self.events.reset_retry_backoff();
+        }
     }
 
     fn poll_return_from_settings(&mut self) {

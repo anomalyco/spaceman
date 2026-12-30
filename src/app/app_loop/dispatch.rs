@@ -1,4 +1,5 @@
 use std::sync::{
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
 };
@@ -65,6 +66,7 @@ pub(in crate::app) enum WorkerLifecycle {
 
 pub(in crate::app) struct WorkerDispatch {
     commands: Sender<WorkerCommand>,
+    cancelled: Arc<AtomicBool>,
     lifecycle: WorkerLifecycle,
     /// Terminal flag set once the worker channel disconnects or rejects a send;
     /// prevents resuming a dead worker into a silent zombie.
@@ -72,12 +74,21 @@ pub(in crate::app) struct WorkerDispatch {
 }
 
 impl WorkerDispatch {
-    pub(in crate::app) const fn new(commands: Sender<WorkerCommand>) -> Self {
+    pub(in crate::app) const fn with_cancelled(
+        commands: Sender<WorkerCommand>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             commands,
+            cancelled,
             lifecycle: WorkerLifecycle::Idle,
             gone: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn new(commands: Sender<WorkerCommand>) -> Self {
+        Self::with_cancelled(commands, Arc::new(AtomicBool::new(false)))
     }
 
     #[cfg(test)]
@@ -185,6 +196,12 @@ impl WorkerDispatch {
             self.lifecycle
         );
         let interruptible = command.interruptible();
+        // Clear any stale cancellation before sending while idle so a cancel
+        // issued right after `send` (before the worker wakes from `recv`) is
+        // never overwritten. Never clear while busy or for `Stop`.
+        if !self.is_busy() && !matches!(command, WorkerCommand::Stop) {
+            self.cancelled.store(false, Ordering::Release);
+        }
         if self.commands.send(command).is_err() {
             self.lifecycle = WorkerLifecycle::Idle;
             self.gone = true;
@@ -257,6 +274,9 @@ impl WorkerDispatch {
             RestoreKind::Restore => WorkerCommand::RestoreAll(outputs),
             RestoreKind::Undo => WorkerCommand::UndoArrangement(outputs),
         };
+        if !self.is_busy() {
+            self.cancelled.store(false, Ordering::Release);
+        }
         let sent = self.commands.send(command).is_ok();
         if sent {
             self.lifecycle = WorkerLifecycle::Restoring { kind, again: None };
@@ -442,5 +462,39 @@ mod tests {
         let mut dispatch2 = WorkerDispatch::new(tx2);
         assert!(!dispatch2.send(WorkerCommand::Stop));
         assert!(dispatch2.is_gone());
+    }
+
+    #[test]
+    fn clears_cancelled_before_idle_send_but_not_while_busy_or_for_stop() {
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let mut dispatch = WorkerDispatch::with_cancelled(tx, Arc::clone(&cancelled));
+
+        // Sending an ordinary command while idle clears a stale cancellation.
+        assert!(dispatch.send(WorkerCommand::Debug(None)));
+        assert!(!cancelled.load(Ordering::Acquire));
+
+        // A cancellation issued after send (before recv) stays set, and neither
+        // queueing a restore behind the busy command nor calling stop clears it.
+        cancelled.store(true, Ordering::Release);
+        dispatch.request_restore(RestoreKind::Restore);
+        assert!(cancelled.load(Ordering::Acquire));
+        dispatch.stop();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Debug(None))));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Stop)));
+        assert!(cancelled.load(Ordering::Acquire));
+
+        // Once the in-flight command finishes, starting the pending restore clears it.
+        dispatch.finish_command();
+        assert_eq!(dispatch.start_pending_restore(), Some(true));
+        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RestoreAll(_))));
+        dispatch.finish_restore();
+
+        // Even while idle, sending `Stop` never clears `cancelled`.
+        cancelled.store(true, Ordering::Release);
+        assert!(dispatch.send(WorkerCommand::Stop));
+        assert!(cancelled.load(Ordering::Acquire));
     }
 }

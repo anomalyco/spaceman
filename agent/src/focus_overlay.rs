@@ -15,15 +15,15 @@ use std::{
 };
 
 use rune::{
-    Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, Spring, Tx, el,
+    Color, Cx, Display, DisplayEvent, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Spring, Tx, el,
 };
 use spaceman::{
     app::{UiFocusBorder, UiFocusCues},
     macos::CLICK_THROUGH_OVERLAY_LEVEL,
 };
 
-use crate::overlay::{self, DIM_PANEL_NAMES, DISPLAY_CHECK, PanelAction, REVEAL_FADE};
+use crate::overlay::{self, DIM_PANEL_NAMES, PanelAction, REVEAL_FADE};
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS` and `drag_overlay::RADIUS`).
 pub const RADIUS: f32 = 12.0;
@@ -44,11 +44,20 @@ struct BorderState {
     display: Option<u32>,
     visible: bool,
     reduce_motion: bool,
-    topology_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+    recheck_topology: Option<Arc<dyn Fn() + Send + Sync>>,
     watch_topology: bool,
 }
 
 impl BorderState {
+    fn recheck_if_watching(&self) {
+        if !self.watch_topology {
+            return;
+        }
+        if let Some(check) = self.recheck_topology.clone() {
+            check();
+        }
+    }
+
     fn apply(
         &mut self,
         next: Option<(UiFocusBorder, u32)>,
@@ -206,7 +215,7 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> FocusOverlayDriver {
         .macos_level(CLICK_THROUGH_OVERLAY_LEVEL as isize)
         .animate_reveal()
         .release_gpu_when_hidden()
-        .poll(topology_poll);
+        .on_displays(on_displays);
     let border = app.overlay(border_spec, BorderState::default());
 
     let dims: Vec<OverlayHandle<DimState>> = DIM_PANEL_NAMES
@@ -236,9 +245,9 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> FocusOverlayDriver {
             last_connected: HashMap::new(),
         })),
     };
-    let poll_driver = driver.clone();
+    let topology_driver = driver.clone();
     border.update(move |state, _| {
-        state.topology_poll = Some(Arc::new(move || poll_driver.recheck_topology()));
+        state.recheck_topology = Some(Arc::new(move || topology_driver.recheck_topology()));
     });
     driver
 }
@@ -285,16 +294,12 @@ impl FocusOverlayDriver {
         });
         let border_handle = self.border.clone();
         self.border.update_if(move |state, tx| {
-            let was_watching = state.watch_topology;
             let action = state.apply(
                 next_border,
                 &border_connected,
                 reduce_motion,
                 watch_topology,
             );
-            if watch_topology && (!was_watching || action != PanelAction::Noop) {
-                tx.wake_after(DISPLAY_CHECK);
-            }
             match action {
                 PanelAction::Noop => false,
                 PanelAction::Show {
@@ -408,17 +413,13 @@ impl FocusOverlayDriver {
     }
 }
 
-fn topology_poll(state: &mut BorderState, _clock: f64, tx: &mut Tx) -> bool {
-    if !state.watch_topology {
-        return false;
-    }
-    if let Some(check) = state.topology_poll.clone() {
-        check();
-    }
-    if state.watch_topology {
-        tx.wake_after(DISPLAY_CHECK);
-    }
-    false
+fn on_displays(
+    state: &mut BorderState,
+    _event: &DisplayEvent,
+    _displays: &[Display],
+    _tx: &mut Tx,
+) {
+    state.recheck_if_watching();
 }
 
 fn border_view(state: &BorderState, cx: &mut Cx<BorderState>) -> El {
@@ -617,5 +618,27 @@ mod tests {
             state.apply(None, &[1, 2], false),
             PanelAction::Hide { instant: true }
         );
+    }
+
+    #[test]
+    fn border_state_rechecks_topology_only_while_watching() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut state = BorderState {
+            recheck_topology: Some(Arc::new(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..BorderState::default()
+        };
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        state.watch_topology = true;
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        state.watch_topology = false;
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

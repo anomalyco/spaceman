@@ -208,6 +208,7 @@ impl MainThreadAgent {
                 }),
             }
         {
+            self.retile_in_flight = true;
             self.last_refresh = Instant::now();
             if self
                 .observation_recheck
@@ -225,7 +226,10 @@ impl MainThreadAgent {
         self.dispatch_pending_input_with(&mut outputs);
     }
 
-    fn dispatch_pending_input_with(&mut self, tick_outputs: &mut Option<macos::DisplayOutputs>) {
+    pub(super) fn dispatch_pending_input_with(
+        &mut self,
+        tick_outputs: &mut Option<macos::DisplayOutputs>,
+    ) {
         if self.worker.is_busy() || (self.pending_inputs.is_empty() && !self.retile_before_input) {
             return;
         }
@@ -266,7 +270,6 @@ impl MainThreadAgent {
             // runs after a retile binds the arriving desktop's windows (#770, #777).
             self.retile_before_input = true;
         } else if self.retile_before_input {
-            self.cancelled.store(false, Ordering::Release);
             let sent = match tick_outputs.take() {
                 Some(outputs) => self
                     .worker
@@ -276,12 +279,15 @@ impl MainThreadAgent {
                 }),
             };
             if sent {
-                self.retile_before_input = false;
+                // Keep `retile_before_input` armed until the retile finishes
+                // without being cancelled, so held focused input never runs
+                // against unbound windows after a cancelled #770 retile.
+                self.retile_in_flight = true;
                 self.last_refresh = Instant::now();
             }
         } else if let Some(input) = self.pending_inputs.front().cloned() {
-            self.cancelled.store(false, Ordering::Release);
             let is_gesture = matches!(input, QueuedInput::Gesture(_));
+            let is_retile = matches!(input, QueuedInput::Action(WorkerAction::Retile));
             let switch = switch_target(&input);
             let hover = match &input {
                 QueuedInput::Action(WorkerAction::FocusHovered { point, .. }) => Some(*point),
@@ -297,6 +303,7 @@ impl MainThreadAgent {
             };
             if sent {
                 self.worker_gesture_in_flight = is_gesture;
+                self.retile_in_flight = is_retile;
                 self.switch_in_flight = switch;
                 if let Some(point) = hover {
                     self.hover.dispatched(point);
@@ -311,12 +318,15 @@ impl MainThreadAgent {
     #[must_use]
     pub fn timer_tolerance(&self) -> Duration {
         let now = Instant::now();
+        let paused_inaccessible_backoff = self.exit_intent.is_none()
+            && !self.worker.is_busy()
+            && self.worker.is_restoring()
+            && self.inaccessible_restore_backoff > RESTORE_RETRY_INTERVAL;
         let restore_or_exit = self.worker.is_busy()
-            || self.worker.is_restoring_or_pending()
+            || (self.worker.is_restoring_or_pending() && !paused_inaccessible_backoff)
             || self.exit_intent.is_some()
             || self.pending_restart.is_some()
-            || self.pending_quit.is_some()
-            || self.next_restore_retry.is_some();
+            || self.pending_quit.is_some();
         let automatic_interactive = self.automatic && {
             let overlay = self.input.overlay_hold();
             !self.pending_inputs.is_empty()

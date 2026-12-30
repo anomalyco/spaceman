@@ -211,6 +211,8 @@ struct FakeBackend {
     displays_asleep: bool,
     /// The lock screen is frontmost.
     screen_locked: bool,
+    /// Clears `screen_locked` after the next `set_restore_frame` write.
+    unlock_on_restore: bool,
     /// When three or four fingers last touched the trackpad.
     space_gesture_at: Option<Instant>,
     /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
@@ -501,6 +503,9 @@ impl WorkspaceBackend for FakeBackend {
         target: crate::Rect,
     ) -> macos::ApplyOutcome {
         let outcome = self.set_position(window, target);
+        if std::mem::take(&mut self.unlock_on_restore) {
+            self.screen_locked = false;
+        }
         if outcome == macos::ApplyOutcome::Applied {
             let server = if self.frozen_server_frames {
                 None

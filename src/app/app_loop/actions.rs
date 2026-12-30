@@ -19,7 +19,7 @@ impl MainThreadAgent {
             return;
         }
         let trusted = macos::accessibility_trusted();
-        self.accessibility = trusted;
+        self.set_accessibility(trusted);
         if !trusted {
             self.setup.note_pending_manual_start(manual);
             self.awaiting_accessibility = true;
@@ -57,11 +57,14 @@ impl MainThreadAgent {
         if let Err(error) = self.input.start() {
             self.last_error = Some(error.clone());
             self.ui_dirty = true;
+            self.next_restore_retry = None;
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
             self.worker.request_restore(RestoreKind::Restore);
             status_item::set_status(&error);
             return;
         }
         self.automatic = true;
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
         self.listen_for_input();
         self.sync_option_click_guard();
         self.cancelled.store(false, Ordering::Release);
@@ -71,6 +74,17 @@ impl MainThreadAgent {
         let status = automatic_started_status(&mut self.last_error, self.scope.automatic_status());
         status_item::set_status(status);
         self.queue_arrangement();
+    }
+
+    pub(super) fn pause_and_restore(&mut self) {
+        self.awaiting_accessibility = false;
+        self.builtin_display.on_manual_pause();
+        self.stop_automatic_and_restore(RestoreKind::Restore);
+        status_item::set_status(if self.worker.is_busy() {
+            "Paused"
+        } else {
+            "Paused · worker unavailable"
+        });
     }
 
     fn resume_ending_pause_retries(&mut self) {
@@ -115,14 +129,7 @@ impl MainThreadAgent {
             }
             match action {
                 Action::Ui(UiAction::ToggleAutomatic) if self.automatic => {
-                    self.awaiting_accessibility = false;
-                    self.builtin_display.on_manual_pause();
-                    self.stop_automatic_and_restore(RestoreKind::Restore);
-                    status_item::set_status(if self.worker.is_busy() {
-                        "Paused"
-                    } else {
-                        "Paused · worker unavailable"
-                    });
+                    self.pause_and_restore();
                 }
                 Action::Ui(UiAction::ToggleAutomatic)
                     if self.worker.is_restoring_or_pending()
@@ -337,7 +344,10 @@ impl MainThreadAgent {
                     debug_assert!(false, "worker UiActions convert to Action::Worker via From");
                 }
                 Action::Worker(action) => {
+                    let swipe_allowed =
+                        self.trackpad_swipe || !matches!(action, WorkerAction::Swipe(..));
                     if self.automatic
+                        && swipe_allowed
                         && crate::app::input::admits_action(&action, self.swipe_fingers, || {
                             (
                                 macos::mouse_down(),

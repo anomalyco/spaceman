@@ -47,6 +47,14 @@ fn reopen_notice(ui: &Ui) -> Option<&str> {
         .filter(|error| error.starts_with(UPDATE_REOPEN_PREFIX))
 }
 
+fn notice_detail<'a>(ui: &'a Ui, update: &UiUpdateStatus) -> Option<&'a str> {
+    match update {
+        UiUpdateStatus::NeedsReopen { .. } => reopen_notice(ui),
+        UiUpdateStatus::Ready { .. } | UiUpdateStatus::Failed => install_failure(ui),
+        _ => None,
+    }
+}
+
 /// An update that wants something from the user: what it is, and what happens next.
 #[derive(Debug, PartialEq, Eq)]
 struct Notice {
@@ -60,7 +68,9 @@ fn notice(status: &UiUpdateStatus, install_error: Option<&str>) -> Option<Notice
     let (title, detail) = match status {
         UiUpdateStatus::Ready { version } => (
             format!("Spaceman {version} is ready"),
-            "Windows are restored before it restarts".to_owned(),
+            install_error
+                .unwrap_or("Windows are restored before it restarts")
+                .to_owned(),
         ),
         UiUpdateStatus::Switch { channel, version } => (
             format!("Spaceman {version} is on {}", channel_label(channel)),
@@ -251,16 +261,13 @@ pub fn sidebar(ui: &Ui, p: Paint) -> El {
 pub fn section(ui: &Ui, p: Paint) -> El {
     let update = status(ui);
     let mut rows = Vec::new();
-    let detail = match &update {
-        UiUpdateStatus::NeedsReopen { .. } => reopen_notice(ui),
-        UiUpdateStatus::Failed => install_failure(ui),
-        _ => None,
-    };
+    let detail = notice_detail(ui, &update);
     if let Some(notice) = notice(&update, detail) {
-        let color = if matches!(
-            update,
-            UiUpdateStatus::Failed | UiUpdateStatus::NeedsReopen { .. }
-        ) {
+        let color = if detail.is_some()
+            || matches!(
+                update,
+                UiUpdateStatus::Failed | UiUpdateStatus::NeedsReopen { .. }
+            ) {
             p.warning()
         } else {
             p.muted()
@@ -552,5 +559,28 @@ mod tests {
         assert_eq!(reopen_notice(&ui), Some(detail.as_str()));
         SidebarPress::ShowDetails.run(&mut ui);
         assert_eq!(ui.pane, Pane::General);
+    }
+
+    #[test]
+    fn ready_update_shows_install_error_when_present() {
+        let status = UiUpdateStatus::Ready {
+            version: "0.3.4".into(),
+        };
+        assert_eq!(
+            notice(&status, None).map(|notice| notice.detail).as_deref(),
+            Some("Windows are restored before it restarts")
+        );
+
+        let reason = format!("{UPDATE_FAILED_PREFIX}windows did not finish restoring");
+        assert_eq!(
+            notice(&status, Some(&reason)).map(|notice| notice.detail),
+            Some(reason.clone())
+        );
+
+        let ui = update_ui(Pane::General, status.clone(), Some(&reason));
+        assert_eq!(notice_detail(&ui, &status), Some(reason.as_str()));
+
+        let unrelated = update_ui(Pane::General, status.clone(), Some("hotkey conflict"));
+        assert_eq!(notice_detail(&unrelated, &status), None);
     }
 }

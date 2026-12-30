@@ -162,7 +162,7 @@ impl MainThreadAgent {
 
     /// Opens the Arrange preview board when the user manually resumes after skipping setup.
     pub(super) fn resume_via_arrange_preview(&mut self) {
-        self.accessibility = macos::accessibility_trusted();
+        self.set_accessibility(macos::accessibility_trusted());
         self.awaiting_accessibility = !self.accessibility;
         self.startup_tiling.open_arrange_preview();
         status_item::set_status(self.paused_status());

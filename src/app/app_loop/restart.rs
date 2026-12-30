@@ -7,8 +7,9 @@
 //! armed until unlock and quit right as the user returns. Cancelling after
 //! [`RESTART_RESTORE_DEADLINE`] (45 s) returns Spaceman to normal operation
 //! before the installer's wait expires. Install & restart (`ExitIntent::Update`) uses the
-//! same deadline: an update never swaps the bundle and relaunches while a window is still
-//! parked, so a stalled restore cancels the update and Spaceman keeps running.
+//! same deadline: an update never swaps the bundle and relaunches while a reachable window
+//! is still parked (inaccessible ones stay saved in `parked-windows.json` for the next
+//! launch), so a stalled restore cancels the update and Spaceman keeps running.
 
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,8 @@ impl MainThreadAgent {
     }
 
     pub(super) fn finish_cancelled_restore(&mut self) {
+        self.next_restore_retry = None;
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
         self.worker.finish_restore();
         self.ui_dirty = true;
         if !self.pending_automatic_start {

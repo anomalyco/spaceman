@@ -26,8 +26,8 @@ use std::{
 };
 
 use rune::{
-    Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlayPlacement, OverlaySpec, Tx, el,
+    Cx, Display, DisplayEvent, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Tx, el,
 };
 use spaceman::{
     Rect, WorkspaceId,
@@ -42,7 +42,7 @@ pub(crate) use stage::{GhostPreview, multi_scene, single_scene, stage};
 use crate::{
     apps,
     hud::Icons,
-    overlay::{self, DISPLAY_CHECK, GHOST_PANEL_NAMES, PanelAction, REVEAL_FADE},
+    overlay::{self, GHOST_PANEL_NAMES, PanelAction, REVEAL_FADE},
 };
 
 /// What a reserved ghost slot is waiting on. Title-free by construction.
@@ -215,11 +215,20 @@ struct PanelState {
     names: HashMap<String, String>,
     visible: bool,
     reduce_motion: bool,
-    topology_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+    recheck_topology: Option<Arc<dyn Fn() + Send + Sync>>,
     watch_topology: bool,
 }
 
 impl PanelState {
+    fn recheck_if_watching(&self) {
+        if !self.watch_topology {
+            return;
+        }
+        if let Some(check) = self.recheck_topology.clone() {
+            check();
+        }
+    }
+
     fn apply(
         &mut self,
         next: Option<(GhostDisplay, u32, Icons, HashMap<String, String>)>,
@@ -316,7 +325,7 @@ pub fn install<S: 'static>(
                 .animate_reveal()
                 .release_gpu_when_hidden();
             if index == 0 {
-                spec = spec.poll(topology_poll);
+                spec = spec.on_displays(on_displays);
             }
             app.overlay(spec, PanelState::default())
         })
@@ -334,9 +343,9 @@ pub fn install<S: 'static>(
         })),
     };
     if let Some(first) = first {
-        let poll_driver = driver.clone();
+        let topology_driver = driver.clone();
         first.update(move |state, _| {
-            state.topology_poll = Some(Arc::new(move || poll_driver.recheck_topology()));
+            state.recheck_topology = Some(Arc::new(move || topology_driver.recheck_topology()));
         });
     }
     driver
@@ -445,11 +454,7 @@ impl GhostOverlayDriver {
             let panel_connected = connected_ids.clone();
             let watch = index == 0 && watch_topology;
             handle.update_if(move |state, tx| {
-                let was_watching = state.watch_topology;
                 let action = state.apply(payload, &panel_connected, reduce_motion, watch);
-                if watch && (!was_watching || action != PanelAction::Noop) {
-                    tx.wake_after(DISPLAY_CHECK);
-                }
                 match action {
                     PanelAction::Noop => false,
                     PanelAction::Show {
@@ -502,17 +507,8 @@ impl GhostOverlayDriver {
     }
 }
 
-fn topology_poll(state: &mut PanelState, _clock: f64, tx: &mut Tx) -> bool {
-    if !state.watch_topology {
-        return false;
-    }
-    if let Some(check) = state.topology_poll.clone() {
-        check();
-    }
-    if state.watch_topology {
-        tx.wake_after(DISPLAY_CHECK);
-    }
-    false
+fn on_displays(state: &mut PanelState, _event: &DisplayEvent, _displays: &[Display], _tx: &mut Tx) {
+    state.recheck_if_watching();
 }
 
 fn panel_view(state: &PanelState, cx: &mut Cx<PanelState>) -> El {
@@ -742,5 +738,27 @@ mod tests {
             PanelAction::Hide { instant: true }
         );
         assert!(state.content.is_none());
+    }
+
+    #[test]
+    fn panel_state_rechecks_topology_only_while_watching() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut state = PanelState {
+            recheck_topology: Some(Arc::new(move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..PanelState::default()
+        };
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        state.watch_topology = true;
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        state.watch_topology = false;
+        state.recheck_if_watching();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

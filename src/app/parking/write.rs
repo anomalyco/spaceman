@@ -161,7 +161,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Read where parking `window` hides it and which recovery frame that
-    /// records, writing nothing. `Ok(None)`: there is nothing to hide (the
+    /// records, writing nothing except updating the durable recovery frame when
+    /// relocating an already-parked, unreachable window. `Ok(None)`: there is nothing to hide (the
     /// window stays on screen everywhere, or is already off screen by its
     /// app's own doing, or already parked and out of Accessibility's reach
     /// while the window server lists it, #844). `server_frames`, one
@@ -186,6 +187,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             Err(macos::WindowAccessError::Gone)
                 if self.parked.contains_key(window) && !self.confirm_gone(window) =>
             {
+                if let Some(original) = self.parked.get(window).copied() {
+                    let displays = outputs.frames().collect::<Vec<_>>();
+                    let recovery = Self::relocated_recovery(original, relocate, &displays);
+                    if recovery != original && !self.record_recovery(window, recovery) {
+                        return Err(macos::ApplyOutcome::Unavailable);
+                    }
+                }
                 log_event!("park skip: {:?} already parked and unreachable", window);
                 return Ok(None);
             }
@@ -227,17 +235,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             frame
         };
         let original = self.parked.get(window).copied().unwrap_or(recovery_frame);
-        let recovery = match relocate {
-            Relocate::At(remembered) => remembered,
-            Relocate::Across(from, to)
-                if from != to
-                    && (from.contains_center(original)
-                        || Self::display_for_frame(original, &displays) == Some(from)) =>
-            {
-                super::super::move_workspace::translate_frame_to_output(original, from, to)
-            }
-            _ => original,
-        };
+        let recovery = Self::relocated_recovery(original, relocate, &displays);
         // Park off the display the window currently occupies (falling back to
         // `output` when already off-screen) so macOS does not clamp a
         // cross-display write back on-screen. Use the window's current size so
@@ -262,6 +260,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             recovery,
             parked,
         }))
+    }
+
+    fn relocated_recovery(
+        original: crate::Rect,
+        relocate: Relocate,
+        displays: &[crate::Rect],
+    ) -> crate::Rect {
+        match relocate {
+            Relocate::At(remembered) => remembered,
+            Relocate::Across(from, to)
+                if from != to
+                    && (from.contains_center(original)
+                        || Self::display_for_frame(original, displays) == Some(from)) =>
+            {
+                super::super::move_workspace::translate_frame_to_output(original, from, to)
+            }
+            _ => original,
+        }
     }
 
     /// Move a planned window off screen. Its recovery frame must already be

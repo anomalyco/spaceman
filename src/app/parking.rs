@@ -270,7 +270,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let frame = match self.backend.frame(&window) {
                 Ok(frame) => {
-                    self.inaccessible_since.remove(&window);
+                    self.clear_inaccessible(&window);
                     frame
                 }
                 Err(macos::WindowAccessError::Gone) => {

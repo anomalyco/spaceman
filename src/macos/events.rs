@@ -20,7 +20,7 @@ use objc2_app_kit::{
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
-    NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillPowerOffNotification,
 };
 use objc2_application_services::{AXError, AXObserver, AXUIElement};
 use objc2_core_foundation::{
@@ -74,6 +74,10 @@ struct EventInvalidation {
     frontmost_changed: AtomicBool,
     /// The AX thread should re-read the running applications now.
     sweep_requested: AtomicBool,
+    /// The AX thread should clear observer retry backoff before sweeping.
+    reset_retries: AtomicBool,
+    /// `NSWorkspace` announced system shutdown, restart, or logout.
+    power_off: AtomicBool,
 }
 
 impl EventInvalidation {
@@ -195,6 +199,11 @@ impl WindowEventMonitor {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Whether `NSWorkspace` posted `NSWorkspaceWillPowerOffNotification` since the last call.
+    pub fn take_power_off(&self) -> bool {
+        self.invalidation.power_off.swap(false, Ordering::AcqRel)
+    }
+
     pub fn invalidate(&self) {
         self.invalidation.invalidate();
     }
@@ -206,6 +215,15 @@ impl WindowEventMonitor {
             .sweep_requested
             .store(true, Ordering::Release);
         self.waker.wake();
+    }
+
+    /// Clears observer registration retry backoff on the AX thread and re-runs
+    /// application registration immediately. Safe no-op on `inert()`.
+    pub fn reset_retry_backoff(&self) {
+        self.invalidation
+            .reset_retries
+            .store(true, Ordering::Release);
+        self.refresh_applications();
     }
 }
 
@@ -259,7 +277,7 @@ fn observe_workspace(
         let activate = RcBlock::new(move |_: NonNull<NSNotification>| {
             activated.frontmost_changed.store(true, Ordering::Release);
         });
-        let mut observers = Vec::with_capacity(7);
+        let mut observers = Vec::with_capacity(8);
         // SAFETY: AppKit's notification name constants are immutable statics.
         observers.push(observe(
             unsafe { NSWorkspaceDidActivateApplicationNotification },
@@ -286,6 +304,20 @@ fn observe_workspace(
         observers.push(observe(
             unsafe { NSWorkspaceScreensDidWakeNotification },
             screens_woke,
+        ));
+        // Shutdown, restart, and logout post before apps finish quitting so the
+        // runtime can restore/rescue parked windows before a modal stalls (#963).
+        let power_off_invalidation = Arc::clone(invalidation);
+        let power_off = RcBlock::new(move |_: NonNull<NSNotification>| {
+            power_off_invalidation
+                .power_off
+                .store(true, Ordering::Release);
+            power_off_invalidation.invalidate();
+        });
+        // SAFETY: Same as above.
+        observers.push(observe(
+            unsafe { NSWorkspaceWillPowerOffNotification },
+            power_off,
         ));
         // ⌘H posts no window notification (unlike ⌘M's `AXWindowMiniaturized`), so without
         // these the siblings waited for the fallback refresh before re-filling the hole.
@@ -354,7 +386,14 @@ fn run_event_loop(
                 return false;
             }
             let now = Instant::now();
-            if invalidation.sweep_requested.swap(false, Ordering::AcqRel) || now >= next_sweep {
+            let reset_retries = invalidation.reset_retries.swap(false, Ordering::AcqRel);
+            if reset_retries {
+                subscriptions.reset_retry_backoff();
+            }
+            if invalidation.sweep_requested.swap(false, Ordering::AcqRel)
+                || reset_retries
+                || now >= next_sweep
+            {
                 let applications = running_application_instances();
                 if subscriptions.sync(applications, &mut register, release, stopped) {
                     invalidation.dirty.store(true, Ordering::Release);
@@ -498,6 +537,10 @@ impl<R> Subscriptions<R> {
             self.retries
                 .insert(app.clone(), Retry::after(previous, now));
         }
+    }
+
+    fn reset_retry_backoff(&mut self) {
+        self.retries.clear();
     }
 
     fn next_retry(&self) -> Option<Instant> {
@@ -847,5 +890,55 @@ mod schedule_tests {
             now + TITLE_REFRESH_INTERVAL / 2
         ));
         assert!(title_refresh_due(Some(now), now + TITLE_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn reset_retry_backoff_retries_failed_observers_immediately_and_resets_delay() {
+        let stopped = AtomicBool::new(false);
+        let mut subscriptions = Subscriptions::<i32>::default();
+        let mut attempts = Vec::new();
+        let mut allow_two = false;
+        let mut register = |app: &AppInstanceId| {
+            attempts.push(app.pid);
+            (app.pid != 2 || allow_two).then_some(app.pid)
+        };
+        subscriptions.sync(vec![app(1), app(2)], &mut register, drop, &stopped);
+        let first_retry = subscriptions.next_retry().expect("pid 2 queued for retry");
+        subscriptions.retry_due(first_retry, &mut register, &stopped);
+        assert_eq!(
+            subscriptions.retries[&app(2)].delay,
+            REGISTRATION_RETRY_MIN * 2
+        );
+
+        subscriptions.reset_retry_backoff();
+        assert_eq!(subscriptions.next_retry(), None);
+        // Immediate sweep retries pid 2 without re-registering live pid 1, and
+        // a fresh failure starts back at REGISTRATION_RETRY_MIN.
+        subscriptions.sync(vec![app(1), app(2)], &mut register, drop, &stopped);
+        assert_eq!(subscriptions.retries[&app(2)].delay, REGISTRATION_RETRY_MIN);
+        attempts.sort_unstable();
+        assert_eq!(attempts, [1, 2, 2, 2]);
+
+        allow_two = true;
+        subscriptions.reset_retry_backoff();
+        let mut register_ok = |app: &AppInstanceId| (app.pid != 2 || allow_two).then_some(app.pid);
+        subscriptions.sync(vec![app(1), app(2)], &mut register_ok, drop, &stopped);
+        assert_eq!(subscriptions.next_retry(), None);
+        assert!(subscriptions.active.contains_key(&app(2)));
+    }
+
+    #[test]
+    fn inert_monitor_reports_no_power_off_and_reset_is_noop() {
+        let monitor = WindowEventMonitor::inert();
+        assert!(!monitor.take_power_off());
+        monitor.reset_retry_backoff();
+        assert!(!monitor.take_power_off());
+
+        monitor
+            .invalidation
+            .power_off
+            .store(true, Ordering::Release);
+        assert!(monitor.take_power_off());
+        assert!(!monitor.take_power_off());
     }
 }

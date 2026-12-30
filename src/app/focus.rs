@@ -34,6 +34,12 @@ pub(super) const SIBLING_HANDOFF: Duration = Duration::from_millis(1500);
 /// How long after a failed focus follow a macOS Space change may still explain it.
 pub(super) const FAILED_FOLLOW_RETRY_WINDOW: Duration = Duration::from_secs(3);
 
+/// Whether `pid` belongs to Spaceman's own process (such as its Settings window),
+/// which is neutral for [`DepartureGuard`] tracking.
+pub(super) fn is_own_process(pid: i32) -> bool {
+    u32::try_from(pid).is_ok_and(|pid| pid == std::process::id())
+}
+
 /// Focus Spaceman just requested, until Accessibility reports it.
 #[derive(Clone, Debug)]
 pub(super) struct FocusRequest {
@@ -405,8 +411,37 @@ impl FocusTracker {
         self.guard().and_then(|guard| guard.window.as_ref())
     }
 
-    /// Guards the focus left behind, keeping any request in flight.
-    pub(super) fn guard_departure(&mut self, guard: DepartureGuard) {
+    /// Guards the focus left behind, keeping any request in flight. Spaceman's
+    /// own process is neutral and never overwrites an existing guarded window or
+    /// app with its own PID.
+    pub(super) fn guard_departure(&mut self, mut guard: DepartureGuard) {
+        let own_window = guard
+            .window
+            .as_ref()
+            .is_some_and(|window| is_own_process(window.app.pid));
+        let own_app = guard
+            .app
+            .as_ref()
+            .is_some_and(|app| is_own_process(app.pid));
+        if own_window || own_app {
+            let prior = self.guard().cloned();
+            if own_window || guard.window.is_none() {
+                guard.window = prior.as_ref().and_then(|prior| prior.window.clone());
+            }
+            if own_app || guard.app.is_none() {
+                guard.app = prior.as_ref().and_then(|prior| prior.app.clone());
+            }
+            if let Some(prior) = prior
+                && guard.window == prior.window
+                && guard.app == prior.app
+            {
+                guard.departed = guard.departed.or(prior.departed);
+                guard.modal_rescue_pending |= prior.modal_rescue_pending;
+            }
+            if guard.window.is_none() && guard.app.is_none() && !guard.modal_rescue_pending {
+                return;
+            }
+        }
         match &mut self.phase {
             FocusPhase::InFlight { departure, .. } => *departure = Some(guard),
             phase => {
@@ -462,6 +497,12 @@ impl FocusTracker {
         frontmost: Option<&AppInstanceId>,
         focused_is_frontmost: bool,
     ) -> bool {
+        if frontmost.is_some_and(|app| is_own_process(app.pid))
+            || (focused_is_frontmost
+                && focused.is_some_and(|window| is_own_process(window.app.pid)))
+        {
+            return true;
+        }
         if focused.is_some() && self.explains(now, focused) {
             return true;
         }

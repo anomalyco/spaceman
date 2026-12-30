@@ -2,8 +2,9 @@
 //! `Spaceman.app` (same volume) into `.Spaceman-update-<version>`; the bundle in
 //! it must be `anomaly.spaceman`, satisfy Anomaly's notarized Developer ID
 //! requirement (`app/update-requirement.txt`) and carry team `5NZ4Q7NXJ4`.
-//! After Spaceman has restored every parked window, the two bundles swap in one
-//! step (`renamex_np` with `RENAME_SWAP`) and the new one opens once this process
+//! After Spaceman has restored every reachable parked window (inaccessible ones
+//! stay saved in `parked-windows.json` for the next launch), the two bundles swap
+//! in one step (`renamex_np` with `RENAME_SWAP`) and the new one opens once this process
 //! exits (or, at a quit, at the next launch). The old bundle waits in the
 //! staging folder until the next launch removes it. A read-only or translocated
 //! location never stages an update; it is offered as a download instead.
@@ -19,8 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const BUNDLE_ID: &str = "anomaly.spaceman";
 const TEAM_ID: &str = "5NZ4Q7NXJ4";
 const REQUIREMENT: &str = include_str!("../../app/update-requirement.txt");
-/// Only folders with this exact prefix beside the bundle are ever removed.
+/// Staging folder prefix created by this updater beside the bundle.
 const PREFIX: &str = ".Spaceman-update-";
+/// Lowercase staging folder prefix written by Blood Spaceman beta builds;
+/// also cleaned up by [`remove_beside`].
+const LOWERCASE_PREFIX: &str = ".spaceman-update-";
 const APP: &str = "Spaceman.app";
 /// The executable whose hash identifies an installed build (`super::receipt`).
 pub(super) const EXECUTABLE: &str = "Contents/MacOS/spaceman-agent";
@@ -202,8 +206,28 @@ fn resolve_symlink_within(
     current.starts_with(root).then_some(current)
 }
 
-/// Checks the bundle's code signature against `requirement`, its identifier, and its
-/// signing team before anything runs from it.
+/// Parses a 1-, 2-, or 3-part numeric macOS version (`"26"`, `"14.0"`, `"15.2.1"`).
+fn parse_os_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let parse = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let mut parts = raw.split('.');
+    let major = parse(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(part) => parse(part)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(part) => parse(part)?,
+        None => 0,
+    };
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+/// Checks the bundle's code signature against `requirement`, its identifier, its
+/// minimum macOS version, and its signing team before anything runs from it.
 fn verify_bundle(bundle: &Path, requirement: &str, team: Option<&str>) -> Result<(), String> {
     verify_bundle_with(bundle, requirement, team, &mut |program, args| {
         Command::new(program)
@@ -239,17 +263,48 @@ fn verify_bundle_with(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
+    let plist = bundle.join("Contents/Info.plist");
     let output = run(
         "/usr/libexec/PlistBuddy",
         &[
             "-c".into(),
             "Print :CFBundleIdentifier".into(),
-            bundle.join("Contents/Info.plist").into(),
+            plist.clone().into(),
         ],
     )
     .map_err(|error| format!("couldn't run PlistBuddy: {error}"))?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != BUNDLE_ID {
         return Err(format!("the update is not {BUNDLE_ID}"));
+    }
+    let output = run(
+        "/usr/libexec/PlistBuddy",
+        &[
+            "-c".into(),
+            "Print :LSMinimumSystemVersion".into(),
+            plist.into(),
+        ],
+    )
+    .map_err(|error| format!("couldn't run PlistBuddy: {error}"))?;
+    if !output.status.success() {
+        return Err("the update is missing LSMinimumSystemVersion".into());
+    }
+    let required_raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let Some(required) = parse_os_version(&required_raw) else {
+        return Err("the update has an invalid LSMinimumSystemVersion".into());
+    };
+    let output = run("/usr/bin/sw_vers", &["-productVersion".into()])
+        .map_err(|error| format!("couldn't run sw_vers: {error}"))?;
+    let host_raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let host = output
+        .status
+        .success()
+        .then(|| parse_os_version(&host_raw))
+        .flatten()
+        .ok_or("couldn't determine this Mac's macOS version")?;
+    if required > host {
+        return Err(format!(
+            "the update requires macOS {required_raw}, and this Mac is running macOS {host_raw}"
+        ));
     }
     if let Some(team) = team {
         let output = run(
@@ -282,7 +337,8 @@ pub(super) enum InstallError {
 
 /// Checks the staged bundle once more and swaps it in; with `relaunch`, opens
 /// it once this process has exited, else it starts at the next launch (a
-/// quit). Called only after every parked window is restored.
+/// quit). Called only after every reachable parked window is restored;
+/// inaccessible ones stay saved in `parked-windows.json` for the next launch.
 pub(super) fn install(staged: &Staged, relaunch: bool) -> Result<(), InstallError> {
     install_with(
         staged,
@@ -372,7 +428,9 @@ pub(super) fn remove_beside(bundle: &Path, keep: Option<&Path>) {
         let name = entry.file_name();
         let path = entry.path();
         if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && name.to_str().is_some_and(|name| name.starts_with(PREFIX))
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with(PREFIX) || name.starts_with(LOWERCASE_PREFIX))
             && Some(name.as_os_str()) != keep
             && running.as_deref() != Some(path.as_path())
         {
@@ -404,6 +462,7 @@ mod tests {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
                  <key>CFBundleIdentifier</key><string>{identifier}</string>\
                  <key>CFBundleExecutable</key><string>spaceman-agent</string>\
+                 <key>LSMinimumSystemVersion</key><string>14.0</string>\
                  </dict></plist>"
             ),
         )
@@ -465,9 +524,19 @@ mod tests {
         calls
             .borrow_mut()
             .push(format!("{program} {}", first.unwrap_or_default()));
+        let stdout = if program == "/usr/bin/sw_vers" {
+            "15.0"
+        } else if args
+            .get(1)
+            .is_some_and(|arg| arg == "Print :LSMinimumSystemVersion")
+        {
+            "14.0"
+        } else {
+            BUNDLE_ID
+        };
         Ok(Output {
             status: std::process::ExitStatus::from_raw(code << 8),
-            stdout: BUNDLE_ID.as_bytes().to_vec(),
+            stdout: stdout.as_bytes().to_vec(),
             stderr: format!("TeamIdentifier={TEAM_ID}").into_bytes(),
         })
     }
@@ -485,6 +554,8 @@ mod tests {
             [
                 "/usr/bin/codesign --verify",
                 "/usr/libexec/PlistBuddy -c",
+                "/usr/libexec/PlistBuddy -c",
+                "/usr/bin/sw_vers -productVersion",
                 "/usr/bin/codesign --display",
             ]
         );
@@ -734,6 +805,104 @@ mod tests {
         symlink(&real_outside, sym_staging.join(APP)).unwrap();
         assert!(verify_confined(&sym_staging, &sym_staging.join(APP)).is_err());
 
+        drop(fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn minimum_system_version_is_checked_against_host_macos() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let check = |min_os: Option<&str>, host_os: Option<&str>| {
+            verify_bundle_with(
+                Path::new("/nonexistent/Spaceman.app"),
+                REQUIREMENT,
+                Some(TEAM_ID),
+                &mut |program, args| {
+                    let (code, stdout) = if program == "/usr/bin/sw_vers" {
+                        match host_os {
+                            Some(version) => (0, version),
+                            None => (1, ""),
+                        }
+                    } else if args
+                        .get(1)
+                        .is_some_and(|arg| arg == "Print :LSMinimumSystemVersion")
+                    {
+                        match min_os {
+                            Some(version) => (0, version),
+                            None => (1, ""),
+                        }
+                    } else {
+                        (0, BUNDLE_ID)
+                    };
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(code << 8),
+                        stdout: stdout.as_bytes().to_vec(),
+                        stderr: format!("TeamIdentifier={TEAM_ID}").into_bytes(),
+                    })
+                },
+            )
+        };
+
+        assert_eq!(check(Some("14.0"), Some("14.0.0")), Ok(()));
+        assert_eq!(check(Some("14.0"), Some("15.2.1")), Ok(()));
+        assert_eq!(check(Some("26"), Some("26.0")), Ok(()));
+        assert_eq!(check(Some("26"), Some("26.0.1")), Ok(()));
+
+        assert_eq!(
+            check(Some("26.1"), Some("26.0.1")),
+            Err("the update requires macOS 26.1, and this Mac is running macOS 26.0.1".into())
+        );
+        assert_eq!(
+            check(Some("27"), Some("26.4")),
+            Err("the update requires macOS 27, and this Mac is running macOS 26.4".into())
+        );
+
+        let missing = check(None, Some("26.0")).unwrap_err();
+        assert!(missing.contains("LSMinimumSystemVersion"), "{missing}");
+        for invalid in ["", "14.", "14.x", "+14.0", "14.0.0.1", "14.0-beta"] {
+            let error = check(Some(invalid), Some("26.0")).unwrap_err();
+            assert!(
+                error.contains("LSMinimumSystemVersion"),
+                "{invalid}: {error}"
+            );
+        }
+        assert!(check(Some("14.0"), None).is_err());
+        assert!(check(Some("14.0"), Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn remove_beside_cleans_lowercase_staging_dirs_with_same_guards() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary("lowercase-cleanup");
+        let installed = root.join(APP);
+        fs::create_dir_all(&installed).unwrap();
+
+        let stale = root.join(format!("{LOWERCASE_PREFIX}0.4.0-1"));
+        fs::create_dir_all(stale.join(APP)).unwrap();
+        let kept = root.join(format!("{LOWERCASE_PREFIX}0.4.0-2"));
+        let kept_app = kept.join(APP);
+        fs::create_dir_all(&kept_app).unwrap();
+        let target = root.join("KeepTarget");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join(format!("{LOWERCASE_PREFIX}link"));
+        symlink(&target, &link).unwrap();
+        let file = root.join(format!("{LOWERCASE_PREFIX}file"));
+        fs::write(&file, b"x").unwrap();
+
+        remove_beside(&installed, Some(&kept_app));
+        assert!(!stale.exists(), "lowercase staging dir is removed");
+        assert!(kept.exists(), "kept lowercase staging dir stays");
+        assert!(fs::symlink_metadata(&link).is_ok(), "symlink stays");
+        assert!(target.exists(), "symlink target stays");
+        assert!(file.is_file(), "regular file stays");
+
+        // Running from inside a lowercase staging dir keeps it too.
+        remove_beside(&kept_app, None);
+        assert!(kept_app.exists());
+
+        remove_beside(&installed, None);
+        assert!(!kept.exists());
         drop(fs::remove_dir_all(root));
     }
 }

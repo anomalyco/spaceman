@@ -980,3 +980,18 @@ fn missing_window_server_snapshot_does_not_overwrite_settled_memory() {
     assert_eq!(rt.memory.memory.get(BUNDLE).unwrap().windows.len(), 2);
     assert!(rt.backend.window_memory.is_none());
 }
+
+#[test]
+fn first_window_route_rule_still_recalls_second_tiled_window() {
+    let (first, second) = (relaunched(10), relaunched(11));
+    let config = Config::parse(&format!(
+        "version = 1\n[[rules]]\nbundle_id = '{BUNDLE}'\naction = 'route'\nworkspace = 2"
+    ))
+    .unwrap();
+    let windows = [(first.clone(), frame(50)), (second.clone(), frame(500))];
+    let mut runtime = runtime_with_config(backend_with(&windows), config);
+    runtime.restore_window_memory(memory(&[(2, frame(50)), (3, frame(500))]));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(runtime.workspaces.workspace_of(&first), Some(workspace(2)));
+    assert_eq!(runtime.workspaces.workspace_of(&second), Some(workspace(3)));
+}

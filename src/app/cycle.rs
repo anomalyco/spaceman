@@ -16,9 +16,13 @@ pub(super) use moved_tab::DepartedTile;
 #[cfg(test)]
 pub(super) use moved_tab::MOVED_TAB_SETTLE;
 pub(super) use omission::Omission;
+pub(super) use readback::{
+    APPLY_ATTEMPT_LIMIT, AppliedFrame, UnavailableRetry, record_apply_attempt,
+};
 #[cfg(test)]
-pub(super) use readback::ASYNC_BOUNCE_SETTLE;
-pub(super) use readback::{APPLY_ATTEMPT_LIMIT, AppliedFrame, record_apply_attempt};
+pub(super) use readback::{
+    ASYNC_BOUNCE_SETTLE, UNAVAILABLE_RETRY_BASE, UNAVAILABLE_RETRY_MAX, unavailable_retry_delay,
+};
 pub(super) use relist::SettledOmission;
 pub(super) use space_return::DepartedSpaces;
 #[cfg(test)]
@@ -93,7 +97,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // report a focus request in flight explains is no focus change at all:
         // it must neither switch a display nor rewrite history (#399).
         self.retry_follow_after_space_change();
-        if focused_is_frontmost && let Some(reported) = focused.as_ref() {
+        if focused_is_frontmost
+            && let Some(reported) = focused.as_ref()
+            && !super::focus::is_own_process(reported.app.pid)
+        {
             self.reclaim_from_sibling(reported, &visible);
         }
         let mut suppressed = self.focus.holds_back(
@@ -379,6 +386,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
         let missing_frontmost_window = frontmost.clone().filter(|app| {
+            if super::focus::is_own_process(app.pid) {
+                return false;
+            }
             let windows = &affinity_policy.windows;
             match focused.as_ref().filter(|window| &window.app == app) {
                 Some(window) => !windows.contains_key(window),
@@ -623,6 +633,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let target = placement.frame;
                 let state = &mut self.frame_state[workspace.index()];
                 if observed.approximately_equals(target, settings.frame_tolerance) {
+                    state.unavailable_retry.remove(window);
                     let settling = state
                         .applied
                         .get(window)
@@ -632,20 +643,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     }
                     continue;
                 }
-                if state
-                    .constrained
-                    .get(window)
-                    .is_some_and(|(constrained_target, _)| *constrained_target != target)
-                {
-                    state.constrained.remove(window);
-                }
-                if state
-                    .apply_attempts
-                    .get(window)
-                    .is_some_and(|(attempted_target, _)| *attempted_target != target)
-                {
-                    state.apply_attempts.remove(window);
-                }
+                state.clear_stale_target(window, target);
                 // A window that kept its size but left this display was moved
                 // there, not refused its frame: the next write brings it back (#392).
                 let moved_away = observed.width.abs_diff(target.width)
@@ -701,6 +699,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 return false;
             }
+            if let Some(retry) = state.unavailable_retry.get(window)
+                && retry.target == placement.frame
+                && now < retry.retry_at
+            {
+                *close_recheck = [*close_recheck, Some(retry.retry_at)]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                return false;
+            }
             !state
                 .constrained
                 .get(window)
@@ -724,6 +732,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             *failed += self
                 .refit_minimum_sizes(workspace, output, results, cancelled)
                 .map_or(initially_failed, |status| status.failed);
+            if let Some(next) = self.frame_state[workspace.index()].next_unavailable_retry(now) {
+                *close_recheck = [*close_recheck, Some(next)].into_iter().flatten().min();
+            }
         }
         Ok(())
     }

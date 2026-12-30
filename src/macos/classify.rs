@@ -2,6 +2,8 @@
 //! tiles, from a dialog, settings window, browser popup, or panel, which
 //! floats, and from a transient chrome popup, which is ignored.
 
+use objc2_application_services::AXError;
+
 /// The `AXSubrole` of an `AXWindow` that [`super::observe_window`] considers.
 /// Other subroles (`AXUnknown`, `AXDesktop`, `Quick Look`, missing subroles) are
 /// transient chrome, tooltips, menus, or desktop surfaces and are ignored.
@@ -300,6 +302,58 @@ pub(crate) fn is_rescuable_offscreen_dialog(traits: OffscreenDialogTraits) -> bo
     }
 }
 
+/// Whether the app's own `AXFocusedWindow` (already verified to be a non-minimized,
+/// non-fullscreen, movable `AXWindow` of at least `MIN_TILE_EXTENT` on both axes) has a layer and
+/// `AXSubrole` eligible for off-screen modal rescue (#963).
+///
+/// Unlike [`is_rescuable_offscreen_dialog`] (kept for non-focused `AXWindows` scans), this allows
+/// `AXUnknown`, a missing subrole, and buttonless Swing/JBR-style `AXDialog`, `AXFloatingWindow`,
+/// and `AXStandardWindow` dialogs without `AXCloseButton`/`AXModal`/`AXDefaultButton`, while still
+/// rejecting tooltips, help tags, popovers, and desktop surfaces.
+pub(crate) fn is_rescuable_focused_offscreen_window(layer: i64, subrole: Option<&str>) -> bool {
+    if !matches!(layer, 0 | 3 | 8) {
+        return false;
+    }
+    match subrole {
+        None | Some("" | "AXUnknown") => true,
+        Some(subrole) => WindowSubrole::parse(subrole).is_some(),
+    }
+}
+
+/// Whether an `AXWindows` / `AXFocusedWindow` element whose `_AXUIElementGetWindow` call failed can
+/// be skipped without marking the entire application `Unavailable` (#998).
+///
+/// Transient errors (`CannotComplete`, `APIDisabled`, `Failure` on role/subrole) and non-minimized
+/// `AXWindow` + `AXStandardWindow` elements stay `Unavailable` so incomplete observations never
+/// prove absence.
+pub(super) fn should_skip_missing_window_id(
+    wid_error: AXError,
+    role: Result<&str, AXError>,
+    subrole: Result<&str, AXError>,
+    minimized: Result<bool, AXError>,
+) -> bool {
+    if wid_error == AXError::InvalidUIElement {
+        return true;
+    }
+    if matches!(wid_error, AXError::CannotComplete | AXError::APIDisabled) {
+        return false;
+    }
+    match role {
+        Ok("AXWindow") => {}
+        Ok(_)
+        | Err(AXError::InvalidUIElement | AXError::NoValue | AXError::AttributeUnsupported) => {
+            return true;
+        }
+        Err(_) => return false,
+    }
+    match subrole {
+        Ok("AXStandardWindow") => minimized == Ok(true),
+        Ok(_)
+        | Err(AXError::InvalidUIElement | AXError::NoValue | AXError::AttributeUnsupported) => true,
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod modal_rescue_tests {
     use super::*;
@@ -471,5 +525,38 @@ mod modal_rescue_tests {
                 ..DialogHint::default()
             },
         }));
+    }
+
+    #[test]
+    fn focused_offscreen_window_allows_unknown_missing_and_dialog_subroles_only() {
+        for layer in [0, 3, 8] {
+            for subrole in [
+                None,
+                Some(""),
+                Some("AXUnknown"),
+                Some("AXStandardWindow"),
+                Some("AXDialog"),
+                Some("AXSystemDialog"),
+                Some("AXFloatingWindow"),
+                Some("AXSystemFloatingWindow"),
+            ] {
+                assert!(
+                    is_rescuable_focused_offscreen_window(layer, subrole),
+                    "expected layer={layer} subrole={subrole:?} to be rescuable when focused"
+                );
+            }
+            for rejected in ["AXTooltip", "AXHelpTag", "AXPopover", "AXDesktop"] {
+                assert!(
+                    !is_rescuable_focused_offscreen_window(layer, Some(rejected)),
+                    "expected layer={layer} subrole={rejected} to be rejected"
+                );
+            }
+        }
+        for layer in [-1, 1, 4, 20, 25, 101] {
+            assert!(!is_rescuable_focused_offscreen_window(
+                layer,
+                Some("AXDialog")
+            ));
+        }
     }
 }

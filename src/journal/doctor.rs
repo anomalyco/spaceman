@@ -148,13 +148,17 @@ impl<'a> Summary<'a> {
         }
         for ((kind, _), began) in &open {
             let kind = summary.anomalies.entry(*kind).or_default();
+            let elapsed = now_ms.saturating_sub(*began);
             kind.open += 1;
-            kind.longest_ms = kind.longest_ms.max(now_ms.saturating_sub(*began));
+            kind.total_ms = kind.total_ms.saturating_add(elapsed);
+            kind.longest_ms = kind.longest_ms.max(elapsed);
         }
         if let Some(began) = secure_input_since {
             let held = &mut summary.secure_input_held;
+            let elapsed = now_ms.saturating_sub(began);
             held.open += 1;
-            held.longest_ms = held.longest_ms.max(now_ms.saturating_sub(began));
+            held.total_ms = held.total_ms.saturating_add(elapsed);
+            held.longest_ms = held.longest_ms.max(elapsed);
         }
         summary
     }

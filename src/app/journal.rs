@@ -44,6 +44,9 @@ pub(super) struct JournalState {
     last_snapshot: Option<Instant>,
     pub(super) last_check: Option<Instant>,
     pub(super) observation: Option<crate::NativeObservation>,
+    /// Parked windows left behind by the previous `RestoreAll` when every
+    /// remaining failure was cross-Space inaccessible, suppressing repeat spam (#968).
+    last_restore_all_inaccessible: Option<HashSet<crate::PhysicalWindowId>>,
     tracker: AnomalyTracker,
 }
 
@@ -93,6 +96,28 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             requested,
             failed,
         });
+    }
+
+    /// Journals a `RestoreAll` pass, skipping repeated passes where nothing was
+    /// restored or newly failed and the exact same already-inaccessible set
+    /// remains parked (#968).
+    pub(super) fn journal_restore_all(
+        &mut self,
+        requested: usize,
+        failed: usize,
+        inaccessible: usize,
+        all_previously_inaccessible: bool,
+    ) {
+        let current = (failed == 0 && inaccessible > 0)
+            .then(|| self.parked.keys().cloned().collect::<HashSet<_>>());
+        let unchanged = current.is_some()
+            && inaccessible == requested
+            && all_previously_inaccessible
+            && self.journal.last_restore_all_inaccessible == current;
+        self.journal.last_restore_all_inaccessible = current;
+        if !unchanged {
+            self.journal_restore("restore all", requested, failed + inaccessible);
+        }
     }
 
     /// The user noticed something wrong. Mark the moment with a full snapshot

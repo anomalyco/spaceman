@@ -394,21 +394,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Whether `frame` is a genuine off-screen unmanaged window (not tiny chrome, not in a menu
-    /// bar or Dock strip, not partially visible on screen, and not already at `center_on`).
+    /// bar or Dock strip, not meaningfully visible on screen, and not already at `center_on`).
     pub(in crate::app) fn is_offscreen_modal_geometry(
         frame: crate::Rect,
         screens: &[crate::Rect],
         display: crate::Rect,
     ) -> bool {
-        if frame.width < crate::layout_tree::MIN_TILE_EXTENT
-            || frame.height < crate::layout_tree::MIN_TILE_EXTENT
-            || screens.iter().any(|s| s.contains_center(frame))
-            || crate::geometry::shows_wider_than(frame, screens, 2)
-        {
-            return false;
-        }
         let target = crate::geometry::center_on(frame, display);
-        target.x != frame.x || target.y != frame.y
+        is_offscreen_modal_bounds(frame, screens) && (target.x != frame.x || target.y != frame.y)
     }
 
     /// Detects and validates a frontmost focused unmanaged window sitting completely off every
@@ -442,25 +435,33 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return None;
         }
-        let (frame, _layer) = self.backend.modal_window_frame(window)?;
+        let Some((frame, layer)) = self.backend.modal_window_frame(window) else {
+            log_reject(window, None, "no-modal-layer-entry");
+            return None;
+        };
         let screens = outputs.screens();
-        if frame.width < crate::layout_tree::MIN_TILE_EXTENT
-            || frame.height < crate::layout_tree::MIN_TILE_EXTENT
-            || screens.iter().any(|s| s.contains_center(frame))
-            || crate::geometry::shows_wider_than(frame, &screens, 2)
-        {
+        if !is_offscreen_modal_bounds(frame, &screens) {
+            if !screens.iter().any(|s| s.contains_center(frame)) {
+                log_reject(window, Some((layer, frame)), "bounds");
+            }
             if self.focus.guarded_window() == Some(window) {
                 self.focus.clear_modal_rescue_pending();
             }
             return None;
         }
-        let rescuable = match self.backend.is_rescuable_offscreen_window(window) {
-            Ok(true) if self.config.has_ignore_rules() => self
-                .stale_window_ignored(window, frame)
-                .map(|ignored| !ignored),
-            Ok(rescuable) => Some(rescuable),
-            Err(_) => None,
+        let (rescuable, reason) = match self.backend.is_rescuable_offscreen_window(window) {
+            Ok(true) if self.config.has_ignore_rules() => (
+                self.stale_window_ignored(window, frame)
+                    .map(|ignored| !ignored),
+                "ignore-rule",
+            ),
+            Ok(rescuable) => (Some(rescuable), "not-rescuable"),
+            Err(macos::WindowAccessError::Gone) => (None, "ax-gone"),
+            Err(macos::WindowAccessError::Unavailable) => (None, "ax-unavailable"),
         };
+        if rescuable != Some(true) {
+            log_reject(window, Some((layer, frame)), reason);
+        }
         match rescuable {
             Some(true) => {}
             Some(false) => {
@@ -573,11 +574,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let target = crate::geometry::center_on(frame, target_display);
         let outcome = self.backend.set_position(window, target);
         log_event!(
-            "rescue off-screen dialog {:?} from {:?} to {:?} ({:?})",
-            window,
-            frame,
-            target,
-            outcome
+            "rescue off-screen dialog {window:?} from {frame:?} to {target:?} ({outcome:?})"
         );
         // Record the attempt regardless of outcome so `restore_visible` does not wait out
         // a second AX timeout or double-count `failed` for the same window in the same cycle.
@@ -685,10 +682,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         DepartureFilter::None => true,
                     }
                     && apps.contains_key(&candidate.window.app)
-                    && candidate.frame.width >= crate::layout_tree::MIN_TILE_EXTENT
-                    && candidate.frame.height >= crate::layout_tree::MIN_TILE_EXTENT
-                    && !screens.iter().any(|s| s.contains_center(candidate.frame))
-                    && !crate::geometry::shows_wider_than(candidate.frame, &screens, 2)
+                    && is_offscreen_modal_bounds(candidate.frame, &screens)
             })
             .collect();
         if candidates.is_empty() {
@@ -755,12 +749,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let outcome = self.backend.set_position(&window, target);
             already_rescued.insert(window.window_id);
             log_event!(
-                "rescue off-screen dialog {:?} (layer {}) from {:?} to {:?} ({:?})",
-                window,
-                candidate.layer,
-                frame,
-                target,
-                outcome
+                "rescue off-screen dialog {window:?} (layer {}) from {frame:?} to {target:?} ({outcome:?})",
+                candidate.layer
             );
             match outcome {
                 macos::ApplyOutcome::Applied | macos::ApplyOutcome::Constrained => {
@@ -777,5 +767,104 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         failed
+    }
+}
+
+/// Requires `>= MIN_TILE_EXTENT` on both axes and neither center nor `> 16 px` overlap on both
+/// axes of any screen, catching dialogs clamped to a thin bottom/top or side strip (#963).
+fn is_offscreen_modal_bounds(frame: crate::Rect, screens: &[crate::Rect]) -> bool {
+    const MIN_STRIP: i64 = 16;
+    frame.width.min(frame.height) >= crate::layout_tree::MIN_TILE_EXTENT
+        && !screens.iter().any(|s| {
+            let (w, h) = crate::geometry::overlap(frame, *s);
+            s.contains_center(frame) || (w > MIN_STRIP && h > MIN_STRIP)
+        })
+}
+
+fn log_reject(w: &crate::PhysicalWindowId, at: Option<(i64, crate::Rect)>, reason: &str) {
+    thread_local!(static SEEN: std::cell::RefCell<HashSet<u32>> = Default::default());
+    if SEEN.with_borrow_mut(|seen| {
+        if seen.len() >= 256 && !seen.contains(&w.window_id) {
+            seen.clear();
+        }
+        seen.insert(w.window_id)
+    }) {
+        log_event!("skip off-screen focused dialog {w:?} {at:?}: reason={reason}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_offscreen_modal_bounds;
+    use crate::Rect;
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn offscreen_modal_bounds_requires_meaningful_overlap_on_both_axes() {
+        let screens = [rect(0, 0, 1000, 800)];
+        // Completely off-screen and parked-corner 1px slivers are off-screen.
+        assert!(is_offscreen_modal_bounds(
+            rect(1200, 900, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(999, 799, 300, 150),
+            &screens
+        ));
+        // Thin 1px, 2px, and 10px bottom/top/side strips are still unreadable and rescued (#963).
+        assert!(is_offscreen_modal_bounds(
+            rect(300, 799, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(300, 798, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(300, 790, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(300, 784, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(990, 200, 300, 150),
+            &screens
+        ));
+        assert!(is_offscreen_modal_bounds(
+            rect(300, -140, 300, 150),
+            &screens
+        ));
+        // Overlap > 16px on both axes (or center on screen) counts as visible.
+        assert!(!is_offscreen_modal_bounds(
+            rect(300, 783, 300, 150),
+            &screens
+        ));
+        assert!(!is_offscreen_modal_bounds(
+            rect(900, 100, 400, 300),
+            &screens
+        ));
+        assert!(!is_offscreen_modal_bounds(
+            rect(100, 100, 300, 150),
+            &screens
+        ));
+        // Tiny chrome (< MIN_TILE_EXTENT) is never treated as a rescuable modal.
+        assert!(!is_offscreen_modal_bounds(
+            rect(1200, 900, 49, 150),
+            &screens
+        ));
+        assert!(!is_offscreen_modal_bounds(
+            rect(1200, 900, 300, 49),
+            &screens
+        ));
     }
 }

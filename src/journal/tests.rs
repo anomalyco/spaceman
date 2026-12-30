@@ -144,12 +144,11 @@ fn still_open_anomaly_keeps_the_time_before_it_was_journaled() {
     let open = Summary::new(&lines, 0, now);
     let stats = &open.anomalies[&AnomalyKind::Misplaced];
     assert_eq!((stats.count, stats.open), (1, 1));
+    assert_eq!(stats.total_ms, 4_000);
     assert_eq!(stats.longest_ms, 4_000);
-    assert!(
-        summarize(&lines, 0, now, 0).contains("longest      4s"),
-        "{}",
-        summarize(&lines, 0, now, 0)
-    );
+    let open_report = summarize(&lines, 0, now, 0);
+    assert!(open_report.contains("total      4s"), "{open_report}");
+    assert!(open_report.contains("longest      4s"), "{open_report}");
 
     // Ending it at that same instant gives the identical longest duration.
     lines.extend(
@@ -161,6 +160,7 @@ fn still_open_anomaly_keeps_the_time_before_it_was_journaled() {
     let closed = Summary::new(&lines, 0, now);
     let stats = &closed.anomalies[&AnomalyKind::Misplaced];
     assert_eq!((stats.count, stats.open), (1, 0));
+    assert_eq!(stats.total_ms, 4_000);
     assert_eq!(stats.longest_ms, 4_000);
 }
 
@@ -637,9 +637,86 @@ fn an_unended_secure_input_episode_counts_as_still_held() {
         "Ghostty",
         Some(1_500),
     )];
+    let summary = Summary::new(&lines, 0, 31_000);
+    assert_eq!(summary.secure_input_held.longest_ms, 31_000);
+    assert_eq!(summary.secure_input_held.total_ms, 31_000);
     let report = summarize(&lines, 0, 31_000, 0);
     assert!(
         report.contains("longest 31s, still held (Ghostty (1))"),
         "{report}"
     );
+}
+
+#[test]
+fn anomaly_tracker_backfills_empty_bundle_id_before_end() {
+    let mut tracker = AnomalyTracker::default();
+    let start = Instant::now();
+    let mut blank = anomaly(AnomalyKind::Misplaced, 42);
+    blank.bundle_id.clear();
+
+    assert!(tracker.update(start, vec![blank.clone()]).is_empty());
+    let began = tracker.update(start + ANOMALY_SETTLE, vec![blank]);
+    assert!(matches!(
+        began.as_slice(),
+        [JournalEvent::Anomaly {
+            state: AnomalyState::Begin,
+            anomaly,
+            ..
+        }] if anomaly.bundle_id.is_empty()
+    ));
+
+    // A later observation supplies the real bundle ID while the anomaly is active.
+    let mut known = anomaly(AnomalyKind::Misplaced, 42);
+    known.bundle_id = "com.example.Resolved".into();
+    assert!(
+        tracker
+            .update(start + ANOMALY_SETTLE + Duration::from_secs(1), vec![known])
+            .is_empty()
+    );
+
+    let ended = tracker.update(start + ANOMALY_SETTLE + Duration::from_secs(2), Vec::new());
+    assert!(matches!(
+        ended.as_slice(),
+        [JournalEvent::Anomaly {
+            state: AnomalyState::End,
+            anomaly,
+            ..
+        }] if anomaly.bundle_id == "com.example.Resolved"
+    ));
+}
+
+#[test]
+fn read_skips_invalid_utf8_line_and_continues() {
+    let directory = std::env::temp_dir().join(format!(
+        "spaceman-journal-utf8-{}-{}",
+        std::process::id(),
+        unix_millis()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(JOURNAL_FILE);
+    let first = serde_json::to_vec(&JournalLine {
+        t: 10,
+        event: JournalEvent::Stop,
+    })
+    .unwrap();
+    let second = serde_json::to_vec(&JournalLine {
+        t: 20,
+        event: JournalEvent::Stop,
+    })
+    .unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&first);
+    raw.push(b'\n');
+    raw.extend_from_slice(&[0xff, 0xfe, b'x', b'\n']);
+    raw.extend_from_slice(&second);
+    raw.push(b'\n');
+    std::fs::write(&path, raw).unwrap();
+
+    let (lines, skipped) = read(&[&path]).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(
+        lines.iter().map(|line| line.t).collect::<Vec<_>>(),
+        vec![10, 20]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
