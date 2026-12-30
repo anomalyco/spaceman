@@ -16,7 +16,7 @@ export const pairs = {
   build: { blood: 15.7, rust: 63.1, unit: "s", digits: 1, win: "faster" },
 }
 
-// The current Rust dev build (0.0.0-dev-448), for context in the footnotes.
+// The unstripped Rust dev build measured on 2026-12-29 (0.0.0-dev-448), for context in the footnotes.
 export const dev = { bundle: 71.2, binary: 65.6, zip: 29.1, libs: 29, deps: 171, build: 22.4 }
 
 export const checks = {

@@ -92,9 +92,14 @@ CARGO_TARGET_DIR="$root/target" \
 # command only on the final app executables before they are signed.
 for executable in spaceman-agent spaceman; do
   path="$root/target/release/$executable"
+  stripped="$path.stripped"
   patched="$path.deployment-target"
+  # Strip with Apple's strip before vtool and signing; rustc 1.100.0's bundled
+  # rust-objcopy aborts on aarch64-apple-darwin (missing libLLVM.dylib rpath).
+  /usr/bin/strip -o "$stripped" "$path"
   /usr/bin/vtool -set-build-version macos "$deployment_target" "$sdk_version" \
-    -replace -output "$patched" "$path"
+    -replace -output "$patched" "$stripped"
+  /bin/rm -f "$stripped"
   /bin/chmod 755 "$patched"
   /bin/mv "$patched" "$path"
 done
