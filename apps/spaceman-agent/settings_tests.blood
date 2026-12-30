@@ -1005,3 +1005,36 @@ test "settings_action_set_update_channel_beta_marker_and_rollback" {
         std.sync.Shared.release_mutex(move shared)
     }
 }
+
+test "settings_action_set_shortcut_option_key_persists_and_omits_default" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-option-key")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let _ = handle_settings_action(shared, paths, .SetShortcutOptionKey { option_key: .Right })
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+        let after_right = spaceman.store.load_config_at(paths.config)?
+        assert after_right.shortcuts().option_key == .Right
+
+        let _ = handle_settings_action(shared, paths, .SetShortcutOptionKey { option_key: .Both })
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+        let source = spaceman.store.read_config_source_at(paths.config)?.get()?
+        assert !source.contains("option_key")
+        let after_both = spaceman.store.load_config_at(paths.config)?
+        assert after_both.shortcuts().option_key == .Both
+    }
+}

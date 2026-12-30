@@ -67,7 +67,7 @@ pub struct FakeLoopHostState {
     priv swipe_configs: Vec<SwipeMonitorConfig>
     priv swipe_error: Option<str>
     priv swipe_healthy: bool
-    priv option_click_states: Vec<spaceman.ToggleState>
+    priv option_click_states: Vec<(spaceman.ToggleState, spaceman.OptionKey)>
     priv option_click_error: Option<str>
     priv command_tab_guard_calls: Vec<CommandTabArm>
     priv command_tab_guard_result: std.Result<CommandTabGuardStatus, str>
@@ -493,9 +493,12 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         state.with_mutex { s => s.swipe_healthy }
     }
 
-    fn set_option_click_guard(next: spaceman.ToggleState) fails { LoopHost.Error } {
+    fn set_option_click_guard(
+        next: spaceman.ToggleState,
+        option_key: spaceman.OptionKey,
+    ) fails { LoopHost.Error } {
         let failure = state.with_mutex { mut s =>
-            s.option_click_states.push(next)
+            s.option_click_states.push((next, option_key))
             s.option_click_error.clone()
         }
         if move failure is .Some(message) {

@@ -409,6 +409,24 @@ priv fn supervisor_option_down(
     }
 }
 
+/// A registered sided-Option shortcut arrived with neither left nor right device flag set (for
+/// example, stripped by a key remapper). Reported at most once a minute.
+priv fn supervisor_unknown_option_side(
+    mut supervisor: InputSupervisor,
+    now: std.time.Instant,
+) needs { InputPort } {
+    let interval = std.time.millis(TAP_REPORT_INTERVAL_MS)
+    if supervisor.last_unknown_option_side is .Some(last) {
+        if elapsed_since(last, now) < interval {
+            return
+        }
+    }
+    supervisor.last_unknown_option_side = .Some(now)
+    InputPort.log(
+        "hotkeys: ignored Option shortcut without left/right device flags (a key remapper may strip them); set [shortcuts] option_key = \"both\" if shortcuts stop firing",
+    )
+}
+
 /// macOS turned the key tap off; it is already back on. Reported at most once a minute.
 priv fn supervisor_tap_disabled(
     mut supervisor: InputSupervisor,

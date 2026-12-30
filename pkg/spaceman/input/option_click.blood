@@ -56,6 +56,8 @@ pub struct HitWindow {
 pub struct OptionClickContext {
     pub enabled: bool = true
     pub option_held: bool = false
+    pub option_key: OptionKey = .Both
+    pub option_side: OptionSide = .Unknown
     pub point: (i32, i32)
     pub frontmost_pid: Option<i32> = .None
     pub self_pid: i32
@@ -83,6 +85,9 @@ pub fn is_system_chrome(owner_name: Option<str>, bundle_id: Option<str>) -> bool
 /// Whether to strip `kCGEventFlagMaskAlternate` from a `LeftMouseDown` event.
 pub fn OptionClickContext.should_strip_option(context: OptionClickContext) -> bool {
     if !context.enabled || !context.option_held {
+        return false
+    }
+    if !(context.option_key is .Both) && !context.option_key.matches(context.option_side) {
         return false
     }
     let (px, py) = context.point

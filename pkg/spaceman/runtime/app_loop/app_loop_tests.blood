@@ -3232,6 +3232,39 @@ test "app_loop: ToggleAutomatic during setup_tour_open opens arrange while ctl r
     }
 }
 
+test "app_loop: changing option_key while option-click guard is active re-syncs the guard" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let initial = LoopHost.TestControl.snapshot_host().option_click_states
+        assert initial.len() == 1
+        assert initial[0] == (.On, .Both)
+
+        let left = spaceman.Shortcuts { option_key: .Left, ..spaceman.Shortcuts.default() }
+        agent_apply_shortcuts(mut agent, left)
+        let after_left = LoopHost.TestControl.snapshot_host().option_click_states
+        assert after_left.len() == 2
+        assert after_left[1] == (.On, .Left)
+
+        // Same option_key does not emit a redundant guard update.
+        let left_same = spaceman.Shortcuts { option_key: .Left, ..spaceman.Shortcuts.default() }
+        agent_apply_shortcuts(mut agent, left_same)
+        assert LoopHost.TestControl.snapshot_host().option_click_states.len() == 2
+
+        // Turning option_click_keep_visible off disables with .Both.
+        let disabled = spaceman.Shortcuts {
+            option_key: .Right
+            option_click_keep_visible: false
+            ..spaceman.Shortcuts.default()
+        }
+        agent_apply_shortcuts(mut agent, disabled)
+        let after_off = LoopHost.TestControl.snapshot_host().option_click_states
+        assert after_off.len() == 3
+        assert after_off[2] == (.Off, .Both)
+    }
+}
+
 priv fn AppLoopSuite.sample_state(workspace: str) -> StateSnapshot {
     StateSnapshot {
         focused: .None

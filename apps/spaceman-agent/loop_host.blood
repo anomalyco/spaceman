@@ -1002,12 +1002,13 @@ priv fn ingest_host_events(
                 has_fast_action = true
             }
             .Key { event: key_event } => {
-                if key_event is .OptionChord { key_code, modifiers } {
+                if key_event is .OptionChord { key_code, modifiers, option_side } {
                     let dispatch = handle_onboarding_option_chord(
                         state,
                         paths,
                         key_code,
                         modifiers,
+                        option_side,
                     )
                     if !(dispatch.sound is .None) {
                         spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
@@ -1951,9 +1952,10 @@ pub layer LoopHost.Live(
 
     fn set_option_click_guard(
         toggle: spaceman.ToggleState,
+        option_key: spaceman.OptionKey,
     ) fails { spaceman.runtime.LoopHost.Error } {
         try {
-            spaceman.macos.Host.set_option_click_guard(toggle)?
+            spaceman.macos.Host.set_option_click_guard(toggle, option_key)?
         } catch {
             error => fail error.to_loop_host_error(.Input)
         }

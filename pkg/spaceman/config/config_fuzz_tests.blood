@@ -183,7 +183,7 @@ priv fn ConfigFuzz.pick_modifier(mut tape: std.Tape) -> spaceman.Modifiers {
 
 priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -> Edit {
     let revision = source_revision(source)
-    match tape.pick(23) {
+    match tape.pick(24) {
         0 => .SetHud { state: ConfigFuzz.pick_toggle(mut tape) }
         1 => .SetHudMode { mode: CONFIG_FUZZ_HUD_MODES[tape.pick(3)] }
         2 => .SetHudPosition { position: if tape.bool() { .Bottom } else { .Top } }
@@ -264,6 +264,13 @@ priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -
                 _ => .Some(.Dev)
             }
         }
+        22 => .SetShortcutOptionKey {
+            option_key: match tape.pick(3) {
+                0 => .Both
+                1 => .Left
+                _ => .Right
+            }
+        }
         _ => .ResetShortcuts
     }
 }
@@ -291,6 +298,7 @@ priv fn ConfigFuzz.must_succeed(edit: Edit) -> bool {
         | .SetSwipeMode
         | .SetSwipeThreshold
         | .SetLab
+        | .SetShortcutOptionKey
         | .ResetShortcuts => true
         .SetSpacing { spacing } => spacing.inner <= 48
             && (spacing.single_window_max_width == 0 || spacing.single_window_max_width >= 320)
@@ -483,6 +491,8 @@ priv fn ConfigFuzz.check_postcondition(
         .SetSwipeThreshold { threshold } => after.trackpad_swipe_threshold() == threshold
         .SetLab { feature, state } => after.labs().is_enabled(feature) == state.is_on()
         .SetShortcutModifier { modifier } => after.shortcuts().modifier == modifier
+        .SetShortcutOptionKey { option_key } => after.shortcuts().option_key == option_key
+            && (!(option_key is .Both) || !after_source.contains("option_key"))
         .SetShortcut { command, chord, active_named } =>
             ConfigFuzz.check_shortcut(after, command, chord, active_named.view_of())
         .ResetShortcuts => {
@@ -490,6 +500,7 @@ priv fn ConfigFuzz.check_postcondition(
             !has_custom_shortcuts(after_source)
                 && shortcuts.defaults
                 && shortcuts.modifier == spaceman.Modifiers.OPTION
+                && shortcuts.option_key == .Both
                 && shortcuts.bindings.is_empty()
         }
     }

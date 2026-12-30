@@ -69,6 +69,7 @@ priv service InputPort.TestControl {
     fn unknown_unregisters() -> u64
     fn is_listening() -> bool
     fn logged(needle: str) -> bool
+    fn logged_count(needle: str) -> u64
     fn journal_events() -> Vec<JournalEvent>
     fn toasts() -> Vec<str>
     fn menu_lines() -> Vec<Option<str>>
@@ -240,6 +241,18 @@ priv layer InputPort.Memory: InputPort, InputPort.TestControl {
             } else {
                 false
             }
+        }
+    }
+
+    fn logged_count(needle: str) -> u64 {
+        state.with_mutex { s =>
+            let count: u64 = 0
+            for line in s.logs {
+                if line.contains(needle) {
+                    count += 1
+                }
+            }
+            count
         }
     }
 
@@ -1204,5 +1217,166 @@ test "the overlay chord shows when held alone and hides on a hotkey" {
         assert input.tick(sample_supervisor_at(later, 400), .Paused) == .None
         assert input.tick(sample_supervisor_at(later, 1_000), .Paused) == .None
         sample_supervisor_assert_clean_registrations([1u64])
+    }
+}
+
+test "sided option_key filters delivery watch, unknown-side warnings, and secure input toasts" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let left_shortcuts = Shortcuts { option_key: .Left, ..Shortcuts.default() }
+        let input = sample_supervisor_started(left_shortcuts)?
+
+        // Right Option and both-held Option are ignored (no false DeliveryWatch heal).
+        let _ = input.key(
+            start,
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Right },
+        )
+        let _ = input.key(
+            sample_supervisor_at(start, 10),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Both },
+        )
+        assert input.heal(sample_supervisor_at(start, 1_000)) == .None
+        assert InputPort.TestControl.registrations() == 1
+
+        // Unknown side on a registered shortcut warns once per 60 s and does not heal.
+        let warn_needle = "ignored Option shortcut without left/right device flags"
+        let _ = input.key(
+            sample_supervisor_at(start, 2_000),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Unknown },
+        )
+        assert InputPort.TestControl.logged_count(warn_needle) == 1
+        let _ = input.key(
+            sample_supervisor_at(start, 30_000),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Unknown },
+        )
+        let _ = input.key(
+            sample_supervisor_at(start, 61_999),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Unknown },
+        )
+        assert InputPort.TestControl.logged_count(warn_needle) == 1
+        assert input.heal(sample_supervisor_at(start, 62_800)) == .None
+        let _ = input.key(
+            sample_supervisor_at(start, 62_000),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Unknown },
+        )
+        assert InputPort.TestControl.logged_count(warn_needle) == 2
+
+        // Matching side leaked to the passive tap still triggers DeliveryWatch healing.
+        let _ = input.key(
+            sample_supervisor_at(start, 70_000),
+            .OptionChord { key_code: SUPERVISOR_KEY_1, modifiers: OPTION_KEY, option_side: .Left },
+        )
+        let healed = input.heal(sample_supervisor_at(start, 70_750)).get()?
+        assert healed.upkeep == .Registered
+        assert healed.run == sample_supervisor_workspace(1)?
+        assert InputPort.TestControl.registrations() == 2
+
+        // Secure Input toast ignores Right Option and fires for Left Option.
+        InputPort.TestControl.set_secure_input(.Active)
+        InputPort.TestControl.set_holder(sample_supervisor_holder("1Password"))
+        let _ = input.key(
+            sample_supervisor_at(start, 80_000),
+            .OptionDown { modifiers: OPTION_KEY, option_side: .Right },
+        )
+        let _ = input.key(
+            sample_supervisor_at(start, 80_010),
+            .OptionDown { modifiers: OPTION_KEY, option_side: .Both },
+        )
+        assert InputPort.TestControl.toasts().is_empty()
+        let _ = input.key(
+            sample_supervisor_at(start, 80_020),
+            .OptionDown { modifiers: OPTION_KEY, option_side: .Left },
+        )
+        assert InputPort.TestControl.toasts().len() == 1
+        sample_supervisor_assert_clean_registrations([2u64])
+    }
+}
+
+test "sided option_key keeps ctrl+alt on either side, gates overlay, and rolls back failed reinstall" {
+    provide { InputPort.Memory } {
+        let start = sample_supervisor_start_instant()
+        let left_alt = Shortcuts { option_key: .Left, ..Shortcuts.default() }
+        let input = sample_supervisor_started(left_alt)?
+        input.set_overlay_lab(.Enabled)
+
+        // Overlay ignores Right Option+Shift, Both, and Unknown when option_key = left.
+        let wrong_sides: [OptionSide; 3] = [.Right, .Both, .Unknown]
+        let offset: u64 = 0
+        for side in wrong_sides {
+            InputPort.TestControl.set_pointer(InputPort.PointerModifiers {
+                modifiers: Modifiers.OPTION.with_shift()
+                mouse: .Up
+                option_side: side
+            })
+            assert input.tick(sample_supervisor_at(start, offset), .Active) == .None
+            assert input.tick(sample_supervisor_at(start, offset + 200), .Active) == .None
+            offset += 1_000
+        }
+
+        // Left Option+Shift opens the overlay.
+        InputPort.TestControl.set_pointer(InputPort.PointerModifiers {
+            modifiers: Modifiers.OPTION.with_shift()
+            mouse: .Up
+            option_side: .Left
+        })
+        assert input.tick(sample_supervisor_at(start, 5_000), .Active) == .None
+        assert input.tick(sample_supervisor_at(start, 5_060), .Active) == .Some(.Warm)
+        assert input.tick(sample_supervisor_at(start, 5_150), .Active) == .Some(.Show)
+
+        // Release and switch to ctrl+alt (still option_key = left): either side works for both
+        // overlay and DeliveryWatch.
+        InputPort.TestControl.set_pointer(InputPort.PointerModifiers {
+            modifiers: Modifiers.default()
+            mouse: .Up
+            option_side: .None
+        })
+        let _ = input.tick(sample_supervisor_at(start, 5_200), .Active)
+        let ctrl_alt_mods = Modifiers { control: true, option: true }
+        let ctrl_alt = Shortcuts {
+            modifier: ctrl_alt_mods
+            option_key: .Left
+            ..Shortcuts.default()
+        }
+        assert input.set_shortcuts(ctrl_alt) == .Applied
+        InputPort.TestControl.set_pointer(InputPort.PointerModifiers {
+            modifiers: ctrl_alt_mods.with_shift()
+            mouse: .Up
+            option_side: .Right
+        })
+        assert input.tick(sample_supervisor_at(start, 6_000), .Active) == .None
+        assert input.tick(sample_supervisor_at(start, 6_060), .Active) == .Some(.Warm)
+        assert input.tick(sample_supervisor_at(start, 6_150), .Active) == .Some(.Show)
+
+        let _ = input.key(
+            sample_supervisor_at(start, 7_000),
+            .OptionChord {
+                key_code: SUPERVISOR_KEY_1
+                modifiers: CONTROL_KEY | OPTION_KEY
+                option_side: .Right
+            },
+        )
+        let healed = input.heal(sample_supervisor_at(start, 7_750)).get()?
+        assert healed.upkeep == .Registered
+
+        // Changing option_key alone reinstalls, and a failed registration rolls back cleanly.
+        let before = InputPort.TestControl.registrations()
+        let right_ctrl_alt = Shortcuts {
+            modifier: ctrl_alt_mods
+            option_key: .Right
+            ..Shortcuts.default()
+        }
+        assert input.set_shortcuts(right_ctrl_alt) == .Applied
+        assert input.shortcuts().option_key == .Right
+        assert InputPort.TestControl.registrations() == before + 1
+
+        InputPort.TestControl.set_fail_registrations(1)
+        let back_left = Shortcuts {
+            modifier: ctrl_alt_mods
+            option_key: .Left
+            ..Shortcuts.default()
+        }
+        assert input.set_shortcuts(back_left) is .Rejected
+        assert input.shortcuts().option_key == .Right
+        assert input.state() == .Normal
     }
 }

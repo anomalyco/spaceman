@@ -878,6 +878,7 @@ priv fn preview_settings_base_snapshot() -> spaceman.macos.SettingsWindow.Snapsh
         }
         rules_revision: 1u64
         shortcut_modifier: "alt"
+        shortcut_option_key: .Both
         active_workspaces: [preview_ws(1u8), preview_ws(7u8)]
         displays: preview_settings_displays()
         workspaces: preview_settings_workspaces(shortcuts)

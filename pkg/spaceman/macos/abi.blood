@@ -186,6 +186,56 @@ priv const SM_KEY_SUB_COMMAND_UP: u8 = 2u8
 priv const SM_KEY_SUB_TAP_DISABLED_TIMEOUT: u8 = 3u8
 priv const SM_KEY_SUB_TAP_DISABLED_USER: u8 = 4u8
 
+// `[shortcuts] option_key` wire values.
+priv const SM_OPTION_KEY_BOTH: u8 = 0u8
+priv const SM_OPTION_KEY_LEFT: u8 = 1u8
+priv const SM_OPTION_KEY_RIGHT: u8 = 2u8
+
+// Physical Option side wire values (in `SM_EVENT_KEY`).
+priv const SM_OPTION_SIDE_NONE: u8 = 0u8
+priv const SM_OPTION_SIDE_LEFT: u8 = 1u8
+priv const SM_OPTION_SIDE_RIGHT: u8 = 2u8
+priv const SM_OPTION_SIDE_BOTH: u8 = 3u8
+priv const SM_OPTION_SIDE_UNKNOWN: u8 = 4u8
+
+// Extra bits returned by `spaceman_mac_held_modifiers()` alongside Carbon modifier bits.
+priv const SM_HELD_OPTION_LEFT: u32 = 1u32 << 16
+priv const SM_HELD_OPTION_RIGHT: u32 = 1u32 << 17
+
+priv fn option_key_to_wire(key: spaceman.OptionKey) -> u8 {
+    match key {
+        .Both => SM_OPTION_KEY_BOTH
+        .Left => SM_OPTION_KEY_LEFT
+        .Right => SM_OPTION_KEY_RIGHT
+    }
+}
+
+priv fn option_key_from_wire(raw: u8) -> Option<spaceman.OptionKey> {
+    if raw == SM_OPTION_KEY_BOTH { .Some(.Both) }
+    else if raw == SM_OPTION_KEY_LEFT { .Some(.Left) }
+    else if raw == SM_OPTION_KEY_RIGHT { .Some(.Right) }
+    else { .None }
+}
+
+priv fn option_side_to_wire(side: spaceman.OptionSide) -> u8 {
+    match side {
+        .None => SM_OPTION_SIDE_NONE
+        .Left => SM_OPTION_SIDE_LEFT
+        .Right => SM_OPTION_SIDE_RIGHT
+        .Both => SM_OPTION_SIDE_BOTH
+        .Unknown => SM_OPTION_SIDE_UNKNOWN
+    }
+}
+
+priv fn option_side_from_wire(raw: u8) -> Option<spaceman.OptionSide> {
+    if raw == SM_OPTION_SIDE_NONE { .Some(.None) }
+    else if raw == SM_OPTION_SIDE_LEFT { .Some(.Left) }
+    else if raw == SM_OPTION_SIDE_RIGHT { .Some(.Right) }
+    else if raw == SM_OPTION_SIDE_BOTH { .Some(.Both) }
+    else if raw == SM_OPTION_SIDE_UNKNOWN { .Some(.Unknown) }
+    else { .None }
+}
+
 // Touch report flags.
 priv const SM_TOUCH_FLAG_LIFTED: u8 = 1u8 << 0
 priv const SM_TOUCH_FLAG_BUTTON_DOWN: u8 = 1u8 << 1
@@ -389,6 +439,7 @@ priv const SM_SETTINGS_CMD_DOWNLOAD_UPDATE: u8 = 38u8
 priv const SM_SETTINGS_CMD_SET_UPDATE_CHANNEL: u8 = 39u8
 priv const SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH: u8 = 40u8
 priv const SM_SETTINGS_CMD_RUN_SETUP: u8 = 41u8
+priv const SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY: u8 = 42u8
 
 // Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding).
 
@@ -640,6 +691,7 @@ pub extern service MainNative {
     // 3. Hotkeys, keyboard layout, and input taps
     priv fn hotkeys_replace(
         specs: [SmHotkeySpec],
+        option_key: u8,
         mut statuses: [i32],
         mut out_generation: u64,
     ) -> i32 = "spaceman_mac_hotkeys_replace"
@@ -651,7 +703,7 @@ pub extern service MainNative {
         mut out_len: u64,
     ) -> i32 = "spaceman_mac_keyboard_layout"
     priv fn keys_set_enabled(enabled: u8) -> i32 = "spaceman_mac_keys_set_enabled"
-    priv fn option_click_set_enabled(enabled: u8) -> i32 = "spaceman_mac_option_click_set_enabled"
+    priv fn option_click_set_enabled(enabled: u8, option_key: u8) -> i32 = "spaceman_mac_option_click_set_enabled"
     priv fn swipes_configure(config: SmSwipeConfig) -> i32 = "spaceman_mac_swipes_configure"
     priv fn swipes_is_healthy() -> u8 = "spaceman_mac_swipes_is_healthy"
     priv fn swipes_note(kind: u8, at_sec: f64) = "spaceman_mac_swipes_note"

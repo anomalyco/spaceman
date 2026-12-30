@@ -173,6 +173,8 @@ priv fn native_encode_option_click(context: spaceman.OptionClickContext) -> Vec<
     let out = Vec.with_capacity_u8(128u64)
     wire_write_u8(mut out, if context.enabled { 1u8 } else { 0u8 })
     wire_write_u8(mut out, if context.option_held { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, option_key_to_wire(context.option_key))
+    wire_write_u8(mut out, option_side_to_wire(context.option_side))
     wire_write_i32(mut out, context.point.0)
     wire_write_i32(mut out, context.point.1)
     match context.frontmost_pid {
@@ -590,7 +592,7 @@ test "native non-Darwin input and platform guards return Unsupported" {
             .Err(err) => assert err.kind == .Unsupported
             .Ok(()) => assert false
         }
-        match try Host.set_option_click_guard(.On) {
+        match try Host.set_option_click_guard(.On, .Both) {
             .Err(err) => assert err.kind == .Unsupported
             .Ok(()) => assert false
         }
@@ -850,9 +852,42 @@ test "native option_click predicate matches OptionClickContext across all combin
         }
         native_assert_option_click_parity(empty_windows)
 
-        // Malformed payload is rejected with 0xFF.
+        // Sided option_key x option_side differential parity.
+        let opt_keys: [spaceman.OptionKey; 3] = [.Both, .Left, .Right]
+        let opt_sides: [spaceman.OptionSide; 5] = [.None, .Left, .Right, .Both, .Unknown]
+        for opt_key in opt_keys {
+            for opt_side in opt_sides {
+                let sided = spaceman.OptionClickContext {
+                    enabled: true
+                    option_held: true
+                    option_key: opt_key
+                    option_side: opt_side
+                    point: (200, 200)
+                    frontmost_pid: .Some(100)
+                    self_pid
+                    menu_bar_strips: []
+                    windows: [
+                        spaceman.HitWindow {
+                            owner_pid: 200
+                            layer: 0
+                            alpha: 1.0
+                            frame: full
+                            ignores_mouse_events: false
+                            owner_name: .None
+                            bundle_id: .None
+                        },
+                    ]
+                }
+                native_assert_option_click_parity(sided)
+            }
+        }
+
+        // Malformed payload and out-of-range option_key/option_side are rejected with 0xFF.
         let truncated: [u8; 3] = [1u8, 1u8, 0u8]
         assert TestNative.test_should_strip_option(truncated) == 0xFFu8
+        let valid_empty = native_encode_option_click(empty_windows)
+        assert TestNative.test_should_strip_option(native_with_byte(valid_empty, 2u64, 3u8)) == 0xFFu8
+        assert TestNative.test_should_strip_option(native_with_byte(valid_empty, 3u64, 5u8)) == 0xFFu8
     }
 }
 
@@ -2324,6 +2359,7 @@ priv struct NativeSettingsOffsets {
     priv stamped_channel_at: u64
     priv update_version_tag_at: u64
     priv update_end_at: u64
+    priv shortcut_option_key_at: u64
     priv active_count_at: u64
     priv display_count_at: u64
     priv ws_count_at: u64
@@ -2381,6 +2417,8 @@ priv fn native_settings_locate_offsets(
     }
     let _ = wire_read_u64(bytes, mut cursor)? // rules_revision
     let _ = wire_read_str(bytes, mut cursor)? // shortcut_modifier
+    let shortcut_option_key_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)? // shortcut_option_key
     let _ = wire_read_optional_str(bytes, mut cursor)? // running_modifier
     let _ = wire_read_optional_str(bytes, mut cursor)? // secure_input_label
     let _ = wire_read_u8(bytes, mut cursor)? // secure_input_pauses
@@ -2497,6 +2535,7 @@ priv fn native_settings_locate_offsets(
         stamped_channel_at
         update_version_tag_at
         update_end_at
+        shortcut_option_key_at
         active_count_at
         display_count_at
         ws_count_at
@@ -2576,6 +2615,14 @@ test "native settings decode rejects semantic, utf8, cap, and activity-flag viol
             native_with_byte(open_bytes, offsets.float_ws_at, 1u8),
             mut counts,
         ) == SM_ERR_INVALID
+
+        // shortcut_option_key must be 0..=2.
+        for bad_option_key in [3u8, 255u8] {
+            assert TestNative.test_settings_decode(
+                native_with_byte(open_bytes, offsets.shortcut_option_key_at, bad_option_key),
+                mut counts,
+            ) == SM_ERR_INVALID
+        }
 
         // swipe_fingers (2, 5) and swipe_threshold (2, 41).
         for bad_fingers in [2u8, 5u8] {
@@ -4573,8 +4620,216 @@ test "native option_click strip_option_flag matches oracle" {
         assert (NativePureParity.strip_option_flag(cg_alternate) & cg_alternate) == 0u64
         let stripped_command = NativePureParity.strip_option_flag(cg_alternate | cg_command)
         assert stripped_command == cg_command
-        let all = cg_alternate | cg_command | cg_shift | cg_control
+        let nx_lalt: u64 = 0x0000_0020u64
+        let nx_ralt: u64 = 0x0000_0040u64
+        let all = cg_alternate | nx_lalt | nx_ralt | cg_command | cg_shift | cg_control
         assert NativePureParity.strip_option_flag(all) == (cg_command | cg_shift | cg_control)
+    }
+}
+
+priv fn NativePureParity.option_side(flags: u64) -> u8 needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return 0u8
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(4u8, flags, 0u64, "", mut scratch, mut value) == SM_OK
+        value.to_u8()
+    }
+}
+
+priv fn NativePureParity.option_key_matches(option_key: u8, side: u8) -> bool needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(
+            5u8, option_key.to_u64(), side.to_u64(), "", mut scratch, mut value,
+        ) == SM_OK
+        value == 1u64
+    }
+}
+
+priv fn NativePureParity.is_sided_option_chord(modifiers: u32) -> bool needs { TestNative } {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let value: u64 = 0u64
+        assert TestNative.test_input_pure(
+            6u8, modifiers.to_u64(), 0u64, "", mut scratch, mut value,
+        ) == SM_OK
+        value == 1u64
+    }
+}
+
+priv fn NativePureParity.hotkey_tap_decide(
+    option_key: spaceman.OptionKey,
+    entries: [(u32, u32, u32)],
+    steps: [(u32, u64, u8)],
+) -> Vec<(u8, u32)> needs { TestNative } {
+    let results = Vec.with_capacity<(u8, u32)>(steps.len())
+    if !(std.os.target() is .MacOs) {
+        return results
+    }
+    let payload = Vec.with_capacity_u8(9u64 + entries.len() * 12u64 + steps.len() * 13u64)
+    wire_write_u8(mut payload, option_key_to_wire(option_key))
+    wire_write_u32(mut payload, entries.len().to_u32())
+    for entry in entries {
+        wire_write_u32(mut payload, entry.0)
+        wire_write_u32(mut payload, entry.1)
+        wire_write_u32(mut payload, entry.2)
+    }
+    wire_write_u32(mut payload, steps.len().to_u32())
+    for step in steps {
+        wire_write_u32(mut payload, step.0)
+        wire_write_u64(mut payload, step.1)
+        wire_write_u8(mut payload, step.2)
+    }
+    provide { std.mem.Arena } {
+        let need = std.num.max(steps.len() * 5u64, 1u64)
+        let buffer: [u8] = std.slice.new<u8>(need, 0u8)
+        let written: u64 = 0u64
+        assert TestNative.test_input_pure(7u8, 0u64, 0u64, payload, mut buffer, mut written) == SM_OK
+        assert written == steps.len() * 5u64
+        let cursor = wire_cursor_new()
+        for _ in 0..steps.len() {
+            let .Ok(decision) = (try wire_read_u8(buffer, mut cursor)) else {
+                assert false
+                return results
+            }
+            let .Ok(id) = (try wire_read_u32(buffer, mut cursor)) else {
+                assert false
+                return results
+            }
+            results.push((decision, id))
+        }
+    }
+    results
+}
+
+test "native sided option helpers and hotkey tap decision match Blood spec" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let cg_caps: u64 = 0x0001_0000u64
+        let cg_shift: u64 = 0x0002_0000u64
+        let cg_control: u64 = 0x0004_0000u64
+        let cg_alt: u64 = 0x0008_0000u64
+        let cg_cmd: u64 = 0x0010_0000u64
+        let cg_numpad: u64 = 0x0020_0000u64
+        let cg_fn: u64 = 0x0080_0000u64
+        let nx_lalt: u64 = 0x0000_0020u64
+        let nx_ralt: u64 = 0x0000_0040u64
+
+        assert NativePureParity.option_side(0u64) == SM_OPTION_SIDE_NONE
+        assert NativePureParity.option_side(nx_lalt) == SM_OPTION_SIDE_NONE
+        assert NativePureParity.option_side(cg_alt | nx_lalt) == SM_OPTION_SIDE_LEFT
+        assert NativePureParity.option_side(cg_alt | nx_ralt) == SM_OPTION_SIDE_RIGHT
+        assert NativePureParity.option_side(cg_alt | nx_lalt | nx_ralt) == SM_OPTION_SIDE_BOTH
+        assert NativePureParity.option_side(cg_alt) == SM_OPTION_SIDE_UNKNOWN
+
+        let keys: [spaceman.OptionKey; 3] = [.Both, .Left, .Right]
+        let sides: [spaceman.OptionSide; 5] = [.None, .Left, .Right, .Both, .Unknown]
+        for key in keys {
+            for side in sides {
+                assert NativePureParity.option_key_matches(
+                    option_key_to_wire(key),
+                    option_side_to_wire(side),
+                ) == key.matches(side)
+            }
+        }
+        assert !NativePureParity.option_key_matches(3u8, SM_OPTION_SIDE_LEFT)
+
+        let mod_masks: [u32; 7] = [
+            0u32,
+            spaceman.SHIFT_KEY,
+            spaceman.OPTION_KEY,
+            spaceman.OPTION_KEY | spaceman.SHIFT_KEY,
+            spaceman.CONTROL_KEY | spaceman.OPTION_KEY,
+            spaceman.COMMAND_KEY | spaceman.OPTION_KEY,
+            spaceman.CONTROL_KEY | spaceman.OPTION_KEY | spaceman.COMMAND_KEY,
+        ]
+        for mask in mod_masks {
+            assert NativePureParity.is_sided_option_chord(mask)
+                == spaceman.uses_sided_option_tap(.Left, mask)
+        }
+
+        // sm_hotkey_tap_decide sequence (option_key = Left)
+        let key_up: u8 = 0x01u8
+        let repeat: u8 = 0x02u8
+        let secure: u8 = 0x04u8
+        let reset: u8 = 0x08u8
+        let pass: u8 = 0u8
+        let swallow: u8 = 1u8
+        let fire: u8 = 2u8
+
+        let entries: [(u32, u32, u32); 3] = [
+            (7u32, 18u32, spaceman.OPTION_KEY),
+            (9u32, 18u32, spaceman.OPTION_KEY | spaceman.SHIFT_KEY),
+            (11u32, 0x7Bu32, spaceman.OPTION_KEY), // Left arrow (bit index 123, second u64 word)
+        ]
+        let steps: [(u32, u64, u8); 17] = [
+            // 0: Left Option+1 -> FIRE(7)
+            (18u32, cg_alt | nx_lalt, 0u8),
+            // 1: Autorepeat while held -> SWALLOW
+            (18u32, cg_alt | nx_lalt, repeat),
+            // 2: Early Option release autorepeat -> still SWALLOW (no stray '1')
+            (18u32, 0u64, repeat),
+            // 3: keyUp after Option released -> SWALLOW and clears bit
+            (18u32, 0u64, key_up),
+            // 4: Second keyUp -> PASS
+            (18u32, 0u64, key_up),
+            // 5: Right Option+1 -> PASS
+            (18u32, cg_alt | nx_ralt, 0u8),
+            // 6: Both Option+1 -> PASS
+            (18u32, cg_alt | nx_lalt | nx_ralt, 0u8),
+            // 7: Unknown side Option+1 -> PASS
+            (18u32, cg_alt, 0u8),
+            // 8: No Option -> PASS
+            (18u32, 0u64, 0u8),
+            // 9: Ctrl+Alt+1 -> PASS (stays on Carbon)
+            (18u32, cg_control | cg_alt | nx_lalt, 0u8),
+            // 10: Cmd+Alt+1 -> PASS (stays on Carbon)
+            (18u32, cg_cmd | cg_alt | nx_lalt, 0u8),
+            // 11: Secure Input active -> PASS (and does not set swallowed bit)
+            (18u32, cg_alt | cg_shift | nx_lalt, secure),
+            // 12: keyUp after Secure Input pass -> PASS
+            (18u32, 0u64, key_up),
+            // 13: Left arrow with Fn + NumericPad + CapsLock + Left Option -> FIRE(11)
+            (0x7Bu32, cg_alt | nx_lalt | cg_fn | cg_numpad | cg_caps, reset),
+            // 14: Plain keyDown delivered to app, then Left Option pressed mid-hold ->
+            // autorepeat is swallowed, but the matching keyUp still passes through.
+            (18u32, 0u64, reset),
+            (18u32, cg_alt | nx_lalt, repeat),
+            (18u32, 0u64, key_up),
+        ]
+        let got = NativePureParity.hotkey_tap_decide(.Left, entries, steps)
+        let expected: Vec<(u8, u32)> = [
+            (fire, 7u32),
+            (swallow, 0u32),
+            (swallow, 0u32),
+            (swallow, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (pass, 0u32),
+            (fire, 11u32),
+            (pass, 0u32),
+            (swallow, 0u32),
+            (pass, 0u32),
+        ]
+        assert got == expected
     }
 }
 

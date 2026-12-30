@@ -83,6 +83,19 @@ pub fn modifiers_from_carbon(bits: u32) -> spaceman.Modifiers {
     }
 }
 
+/// Decodes which physical Option key(s) are held from `spaceman_mac_held_modifiers()` bits.
+pub fn option_side_from_held(bits: u32) -> spaceman.OptionSide {
+    if (bits & spaceman.OPTION_KEY) == 0 {
+        return .None
+    }
+    let left = (bits & SM_HELD_OPTION_LEFT) != 0
+    let right = (bits & SM_HELD_OPTION_RIGHT) != 0
+    if left && right { .Both }
+    else if left { .Left }
+    else if right { .Right }
+    else { .Unknown }
+}
+
 /// Thread-safe macOS observation, window-write, focus, tab, session, and wakeup service.
 pub shareable service Platform {
     // Runtime, wakeup, cancellation, and system info
@@ -1009,13 +1022,15 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
                 mouse: .Up
             }
         }
-        let mods = modifiers_from_carbon(WorkerNative.held_modifiers())
+        let held = WorkerNative.held_modifiers()
+        let mods = modifiers_from_carbon(held)
+        let option_side = option_side_from_held(held)
         let mouse: spaceman.MouseButton = if WorkerNative.mouse_buttons() != 0 {
             .Down
         } else {
             .Up
         }
-        spaceman.InputPort.PointerModifiers { modifiers: mods, mouse }
+        spaceman.InputPort.PointerModifiers { modifiers: mods, mouse, option_side }
     }
 
     fn recent_input() -> Option<spaceman.runtime.RecentInput> {

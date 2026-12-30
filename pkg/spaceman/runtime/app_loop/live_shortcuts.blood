@@ -24,16 +24,29 @@ priv fn agent_sync_option_click_guard(mut agent: AppLoop) needs { LoopHost } {
     let want = agent.automatic
         && agent.input.shortcuts().option_click_keep_visible
         && agent.exit_intent.is_none()
+    let want_key = agent.input.shortcuts().option_key
     match (want, agent.option_click_active) {
-        (true, false) => match try LoopHost.set_option_click_guard(.On) {
-            .Ok(()) => agent.option_click_active = true
+        (true, false) => match try LoopHost.set_option_click_guard(.On, want_key) {
+            .Ok(()) => {
+                agent.option_click_active = true
+                agent.option_click_key = want_key
+            }
             .Err(error) => LoopHost.log("option-click guard unavailable: ${error.message}")
         }
+        (true, true) => {
+            if agent.option_click_key != want_key {
+                match try LoopHost.set_option_click_guard(.On, want_key) {
+                    .Ok(()) => agent.option_click_key = want_key
+                    .Err(error) => LoopHost.log("option-click guard unavailable: ${error.message}")
+                }
+            }
+        }
         (false, true) => {
-            match try LoopHost.set_option_click_guard(.Off) {
+            match try LoopHost.set_option_click_guard(.Off, .Both) {
                 .Ok(()) | .Err(_) => {}
             }
             agent.option_click_active = false
+            agent.option_click_key = .Both
         }
         _ => {}
     }
@@ -58,6 +71,7 @@ priv fn agent_hold_hotkeys(
     let now = LoopHost.now()
     agent.last_tick_now = now
     let upkeep = agent.input.hold(now, request)
+    agent_sync_option_click_guard(mut agent)
     agent_apply_input_upkeep(mut agent, move upkeep)
     agent_sync_command_tab(mut agent)
 }

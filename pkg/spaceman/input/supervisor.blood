@@ -57,6 +57,7 @@ impl std.Show for InputPort.Error {
 pub struct InputPort.PointerModifiers {
     pub modifiers: Modifiers
     pub mouse: MouseButton = .Up
+    pub option_side: OptionSide = .Unknown
 }
 
 /// Everything the input supervisor reads from or does to the system.
@@ -184,6 +185,8 @@ pub struct InputSupervisor {
     /// The menu bar line on show.
     priv menu_line: Option<str>
     priv taps: TapReports
+    /// When a sided-Option shortcut without left/right device flags was last logged.
+    priv last_unknown_option_side: Option<std.time.Instant>
     /// `[labs] window_overlay`, and whether its chord is held long enough to show it.
     priv overlay_lab: OverlayLab
     priv overlay: OverlayHold
@@ -206,6 +209,7 @@ pub fn InputSupervisor.new(
         secure: SecureInputWatch.new()
         menu_line: .None
         taps: tap_reports_new()
+        last_unknown_option_side: .None
         overlay_lab
         overlay: OverlayHold.new()
     }
@@ -342,17 +346,31 @@ pub fn InputSupervisor.key(
     event: KeyEvent,
 ) -> Option<OverlayHold.Change> needs { InputPort } {
     match event {
-        .OptionChord { key_code, modifiers } => {
+        .OptionChord { key_code, modifiers, option_side } => {
             let overlay = InputSupervisor.interrupt_overlay(mut supervisor, now)
-            if !(supervisor.secure.is_active() && pauses_under_secure_input(modifiers)) {
+            let option_key = supervisor.shortcuts.option_key
+            if uses_sided_option_tap(option_key, modifiers) {
+                if option_side is .Unknown {
+                    if InputSupervisor.hotkey_id_for(supervisor, key_code, modifiers).is_some() {
+                        supervisor_unknown_option_side(mut supervisor, now)
+                    }
+                } else if option_key.matches(option_side) && !supervisor.secure.is_active() {
+                    if InputSupervisor.hotkey_id_for(supervisor, key_code, modifiers) is .Some(id) {
+                        delivery_watch_pressed(mut supervisor.delivery, id, now)
+                    }
+                }
+            } else if !(supervisor.secure.is_active() && pauses_under_secure_input(modifiers)) {
                 if InputSupervisor.hotkey_id_for(supervisor, key_code, modifiers) is .Some(id) {
                     delivery_watch_pressed(mut supervisor.delivery, id, now)
                 }
             }
             overlay
         }
-        .OptionDown { modifiers } => {
-            supervisor_option_down(mut supervisor, now, modifiers)
+        .OptionDown { modifiers, option_side } => {
+            let option_key = supervisor.shortcuts.option_key
+            if !(uses_sided_option_tap(option_key, modifiers) && !option_key.matches(option_side)) {
+                supervisor_option_down(mut supervisor, now, modifiers)
+            }
             .None
         }
         // The Command+Tab switcher's event, handled beside the supervisor.
@@ -485,7 +503,19 @@ priv fn InputSupervisor.sample_overlay(
     let pointer = InputPort.modifiers()
     // The built-in Move shortcuts' chord: the base modifier with Shift.
     let chord = supervisor.shortcuts.modifier.with_shift()
-    supervisor.overlay.sample(now, gate, chord, pointer.modifiers, pointer.mouse)
+    let option_key = supervisor.shortcuts.option_key
+    let held = if !(option_key is .Both)
+        && chord.option
+        && !chord.control
+        && !chord.command
+        && pointer.modifiers.option
+        && !option_key.matches(pointer.option_side)
+    {
+        Modifiers { option: false, ..pointer.modifiers }
+    } else {
+        pointer.modifiers
+    }
+    supervisor.overlay.sample(now, gate, chord, held, pointer.mouse)
 }
 
 /// A key press or hotkey: the overlay's chord was part of a shortcut.

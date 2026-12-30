@@ -222,6 +222,7 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
     m.maxHeight = sm_read_i32_ok(&r, &ok);
     m.rulesRevision = sm_read_u64_ok(&r, &ok);
     m.shortcutModifier = sm_read_nsstring_ok(&r, &ok);
+    m.shortcutOptionKey = sm_settings_read_max(&r, &ok, (uint8_t)SM_OPTION_KEY_RIGHT);
     m.runningModifier = sm_read_opt_nsstring_ok(&r, &ok);
     m.secureInputLabel = sm_read_opt_nsstring_ok(&r, &ok);
     m.secureInputPauses = sm_settings_read_bool(&r, &ok);
@@ -521,6 +522,7 @@ static const SmSearchSpec kSmSearchSpecs[] = {
     { 3, "rules-floating", "Floating apps", "Rules", "float pin ignore rules floating" },
     { 3, "rules-defaults", "Floating by default", "Rules", "default float tile pin utilities" },
     { 4, "hotkeys", "Workspace shortcuts", "Shortcuts", "modifier option hyper keys hotkeys keybindings control" },
+    { 4, "option-key", "Option key", "Shortcuts", "left right both option alt altgr accents symbols option_key" },
     { 4, "reset-shortcuts", "Reset shortcuts", "Shortcuts", "defaults custom bindings reset" },
     { 4, "trackpad-swipe", "Workspace swipe", "Trackpad", "trackpad gesture fingers swipe" },
     { 4, "swipe-distance", "Swipe distance", "Trackpad", "trackpad threshold distance sensitivity" },

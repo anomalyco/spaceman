@@ -214,7 +214,7 @@ extern "C" {
 #define SM_EVENT_MAX_PAYLOAD      4096u
 
 #define SM_EVENT_HOTKEY           1u  /* u32 id (dense 0-based registered index) */
-#define SM_EVENT_KEY              2u  /* u8 sub, u32 key_code, u32 modifiers */
+#define SM_EVENT_KEY              2u  /* u8 sub, u32 key_code, u32 modifiers, u8 option_side */
 #define SM_EVENT_TOUCH_REPORT     3u  /* f64 at_sec, i32 ptr_x, i32 ptr_y, u8 flags, u8 began, u8 count (<=16), { f64 x, f64 y, u64 id_hash }[] */
 #define SM_EVENT_STATUS_ACTION    4u  /* u8 cmd, u8 ws_raw */
 #define SM_EVENT_OPEN_URL         5u  /* str url */
@@ -263,6 +263,22 @@ extern "C" {
 #define SM_KEY_SUB_COMMAND_UP           2u
 #define SM_KEY_SUB_TAP_DISABLED_TIMEOUT 3u
 #define SM_KEY_SUB_TAP_DISABLED_USER    4u
+
+/* `[shortcuts] option_key` values. */
+#define SM_OPTION_KEY_BOTH              0u
+#define SM_OPTION_KEY_LEFT              1u
+#define SM_OPTION_KEY_RIGHT             2u
+
+/* Physical Option side values (in `SM_EVENT_KEY`). */
+#define SM_OPTION_SIDE_NONE             0u
+#define SM_OPTION_SIDE_LEFT             1u
+#define SM_OPTION_SIDE_RIGHT            2u
+#define SM_OPTION_SIDE_BOTH             3u
+#define SM_OPTION_SIDE_UNKNOWN          4u
+
+/* Extra bits returned by `spaceman_mac_held_modifiers()` alongside Carbon modifier bits. */
+#define SM_HELD_OPTION_LEFT             (1u << 16)
+#define SM_HELD_OPTION_RIGHT            (1u << 17)
 
 /* `SM_EVENT_TOUCH_REPORT` flags. */
 #define SM_TOUCH_FLAG_LIFTED           (1u << 0)
@@ -479,6 +495,7 @@ extern "C" {
 #define SM_SETTINGS_CMD_SET_UPDATE_CHANNEL     39u /* u8 channel (1=Beta,2=Stable,3=Dev) */
 #define SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH  40u /* str sha256 (displayed switch offer digest) */
 #define SM_SETTINGS_CMD_RUN_SETUP              41u /* (none) */
+#define SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY 42u /* u8 option_key (0=Both,1=Left,2=Right) */
 
 /* `SM_WIRE_ONBOARDING` conflict kinds and live-only sound cues. */
 #define SM_ONBOARDING_CONFLICT_STAGE_MANAGER   0u
@@ -677,6 +694,7 @@ void spaceman_mac_events_invalidate(void);
  * a strictly increasing non-zero handle for `spaceman_mac_hotkeys_unregister`. */
 int32_t spaceman_mac_hotkeys_replace(
     const SmHotkeySpec *specs, uint64_t specs_len,
+    uint8_t option_key,
     int32_t *statuses, uint64_t statuses_cap,
     uint64_t *out_generation
 );
@@ -687,7 +705,7 @@ int32_t spaceman_mac_keyboard_layout(
     uint8_t *out, uint64_t out_cap, uint64_t *out_len
 );
 int32_t spaceman_mac_keys_set_enabled(uint8_t enabled);
-int32_t spaceman_mac_option_click_set_enabled(uint8_t enabled);
+int32_t spaceman_mac_option_click_set_enabled(uint8_t enabled, uint8_t option_key);
 int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config);
 uint8_t spaceman_mac_swipes_is_healthy(void);
 void spaceman_mac_swipes_note(uint8_t kind, double at_sec);

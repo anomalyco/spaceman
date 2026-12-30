@@ -346,6 +346,7 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, assign) int32_t maxHeight;
 @property(nonatomic, assign) uint64_t rulesRevision;
 @property(nonatomic, copy) NSString *shortcutModifier;
+@property(nonatomic, assign) uint8_t shortcutOptionKey;
 @property(nonatomic, copy) NSString *runningModifier;
 @property(nonatomic, copy) NSString *secureInputLabel;
 @property(nonatomic, assign) BOOL secureInputPauses;

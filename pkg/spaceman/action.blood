@@ -46,10 +46,11 @@ pub struct SecureInputHolder {
 /// Events reported by the passive keyboard tap.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum KeyEvent {
-    /// A non-repeat key press with Option held: virtual key code and Carbon modifier bits.
-    OptionChord { key_code: u32, modifiers: u32 }
-    /// Option went down, with the Carbon modifier bits held alongside it.
-    OptionDown { modifiers: u32 }
+    /// A non-repeat key press with Option held: virtual key code, Carbon modifier bits, and
+    /// which physical Option key(s) the event reported.
+    OptionChord { key_code: u32, modifiers: u32, option_side: OptionSide = .Unknown }
+    /// Option went down, with the Carbon modifier bits and physical Option side held.
+    OptionDown { modifiers: u32, option_side: OptionSide = .Unknown }
     /// Command came up.
     CommandUp
     /// macOS disabled the passive tap (already re-enabled by the tap handler).

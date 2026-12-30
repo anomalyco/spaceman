@@ -188,6 +188,13 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
 - **Transient `.Unavailable` frame-write backoff:** `ApplyOutcome.Unavailable` backs off
   exponentially (`250ms..8000ms`) instead of counting toward `constrained`, so slow-starting apps
   are never permanently frozen.
+- **Left/right Option key split (`#476`):** `[shortcuts] option_key = "both" | "left" | "right"`
+  (plus a Settings > Shortcuts picker). Default `"both"` is omitted from `config.toml` and keeps
+  every shortcut on Carbon; `"left"` or `"right"` moves plain `Option` and `Option+Shift` chords to
+  an active `CGEventTap` (skipping the Option-layer punctuation exclusion so the other Option key
+  types normally) while `ctrl+alt` and `cmd+alt` chords stay on Carbon for Secure Event Input and
+  conflict reporting. Opted-in users downgrading to Rust `0.3.11` must remove the `option_key` line
+  from `[shortcuts]` (or click Reset to defaults before downgrading).
 - **Own-process focus neutrality, resumed-restart guard, and activation-hold filtering:** Spaceman's
   own PID (such as Settings) leaves `DepartureGuard`, `ResumedFocusGuard`, `shown_focus`, and
   empty-desktop click tracking untouched, so closing Settings on an empty workspace does not snap

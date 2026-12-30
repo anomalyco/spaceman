@@ -120,6 +120,8 @@ pub struct AppLoop {
     priv swipe_install_failed: bool
     /// Whether the active Option-click event tap is currently installed.
     priv option_click_active: bool
+    /// The `[shortcuts] option_key` last pushed to the active Option-click event tap.
+    priv option_click_key: spaceman.OptionKey
     /// The updater revision last shown.
     priv update_revision: u64
     /// Tiling was on when Install & restart began, so a failed install resumes it.
@@ -302,6 +304,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         swipe_health_at: now
         swipe_install_failed: false
         option_click_active: false
+        option_click_key: .Both
         update_revision: 0
         resume_after_update: false
         pending_automatic_start: false

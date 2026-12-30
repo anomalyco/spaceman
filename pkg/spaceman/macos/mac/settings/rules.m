@@ -979,6 +979,29 @@ static void sm_build_modifier_card(SmSettingsPaneView *v) {
             SmSettingsInkWarning, 0.0);
     }
 
+    {
+        NSArray<NSString *> *optLabels = @[ @"Both", @"Left", @"Right" ];
+        NSInteger optKey = (NSInteger)m.shortcutOptionKey;
+        NSInteger shownOpt = (NSInteger)llround([v optimisticValueForKey:@"shortcuts.option_key" fallback:(double)optKey]);
+        NSString *optSub = @"Either ⌥ works for ⌥ and ⌥⇧ shortcuts";
+        if (shownOpt == (NSInteger)SM_OPTION_KEY_LEFT) {
+            optSub = @"Left ⌥ for ⌥ and ⌥⇧ · right ⌥ types normally";
+        } else if (shownOpt == (NSInteger)SM_OPTION_KEY_RIGHT) {
+            optSub = @"Right ⌥ for ⌥ and ⌥⇧ · left ⌥ types normally";
+        }
+        NSRect optRow = sm_b_row(v, SM_DS_DESC_ROW_H);
+        sm_b_row_text(v, optRow, @"option", @"Option key", optSub, SmSettingsInkSecondary,
+            sm_settings_segmented_w(optLabels, SmSettingsSegmentRegular) + 12.0);
+        sm_b_segmented(v, optRow, @"shortcuts.option_key", optLabels, optKey, ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+            SM_SETTINGS_UNUSED(pv);
+            if (index < 0 || index > (NSInteger)SM_OPTION_KEY_RIGHT) {
+                return NO;
+            }
+            return sm_settings_emit_u8((uint8_t)SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY, (uint8_t)index) ? YES : NO;
+        });
+        sm_b_anchor(v, @"option-key", optRow);
+    }
+
     if (m.secureInputLabel.length > 0) {
         BOOL pauses = m.secureInputPauses;
         NSRect row = sm_b_row(v, SM_DS_DESC_ROW_H);

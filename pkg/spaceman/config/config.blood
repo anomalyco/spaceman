@@ -567,6 +567,8 @@ priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails
             raw.defaults = decode_toml_bool(entry.value, "shortcuts.defaults")?
         } else if key == "modifier" {
             raw.modifier = .Some(decode_toml_str(entry.value, "shortcuts.modifier")?)
+        } else if key == "option_key" {
+            raw.option_key = .Some(decode_toml_str(entry.value, "shortcuts.option_key")?)
         } else if key == "option_click_keep_visible" {
             raw.option_click_keep_visible =
                 decode_toml_bool(entry.value, "shortcuts.option_click_keep_visible")?
@@ -584,7 +586,7 @@ priv fn decode_toml_shortcuts(value: toml.Value) -> spaceman.Shortcuts.Raw fails
                 raw.bindings.insert(chord.clone(), move command)
             }
         } else {
-            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `defaults`, `modifier`, `option_click_keep_visible`, `bindings`" }
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `defaults`, `modifier`, `option_key`, `option_click_keep_visible`, `bindings`" }
         }
     }
     raw
