@@ -2858,6 +2858,76 @@ test "switching: refuted gone on park keeps ownership and confirmed gone retires
     }
 }
 
+test "switching: ordered-out unparked float and tile do not block leaving workspace" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let original = test_frame(100)
+
+        // A resident app that closes (orders out) a floating window keeps it in
+        // OptionAll while omitting it from AX and the on-screen window list.
+        // Switching away must retire it cleanly instead of rolling back.
+        let closed_float = test_window(86)
+        fake_update_state { mut s =>
+            s.server_frames.insert(closed_float, original)
+            let _ = s.ordered_out.insert(closed_float.window_id)
+        }
+        let rt_float = test_runtime()
+        rt_float.workspaces.own_floating(closed_float, one)
+        let _ = SwitchingSuite.switch_ok(mut rt_float, two, outputs.clone())
+        assert rt_float.workspaces.active_for(.Main) == .Some(two)
+        assert rt_float.workspaces.floating_workspace_of(closed_float) == .None
+        assert !park_table_contains(rt_float.parked, closed_float)
+        assert !rt_float.inaccessible_since.contains(closed_float)
+
+        // An ordered-out unparked tile (closed while its app stays running)
+        // likewise retires on switch-away and lets switching back succeed.
+        Backend.TestControl.reset_state()
+        let closed_tile = test_window(87)
+        fake_update_state { mut s =>
+            s.server_frames.insert(closed_tile, original)
+            let _ = s.ordered_out.insert(closed_tile.window_id)
+        }
+        let rt_tile = test_runtime()
+        test_bind(mut rt_tile, one, closed_tile)
+        let _ = SwitchingSuite.switch_ok(mut rt_tile, two, outputs.clone())
+        assert rt_tile.workspaces.workspace_of(closed_tile) == .None
+        let _ = SwitchingSuite.switch_ok(mut rt_tile, one, outputs.clone())
+        assert rt_tile.workspaces.active_for(.Main) == .Some(one)
+
+        // A minimized/hidden (set-aside) unparked float is skipped without
+        // blocking the switch and keeps its float ownership.
+        Backend.TestControl.reset_state()
+        let hidden_float = test_window(88)
+        fake_update_state { mut s =>
+            s.server_frames.insert(hidden_float, original)
+            let _ = s.ordered_out.insert(hidden_float.window_id)
+            let _ = s.set_aside.insert(hidden_float)
+        }
+        let rt_hidden = test_runtime()
+        rt_hidden.workspaces.own_floating(hidden_float, one)
+        let _ = SwitchingSuite.switch_ok(mut rt_hidden, two, outputs.clone())
+        assert rt_hidden.workspaces.active_for(.Main) == .Some(two)
+        assert rt_hidden.workspaces.floating_workspace_of(hidden_float) == .Some(one)
+        assert !park_table_contains(rt_hidden.parked, hidden_float)
+
+        // While the screen is locked, an ordered-out snapshot must not retire
+        // an unparked window.
+        Backend.TestControl.reset_state()
+        let locked_win = test_window(89)
+        fake_update_state { mut s =>
+            s.server_frames.insert(locked_win, original)
+            let _ = s.ordered_out.insert(locked_win.window_id)
+            s.screen_locked = true
+        }
+        let rt_locked = test_runtime()
+        test_bind(mut rt_locked, one, locked_win)
+        assert SwitchingSuite.switch_result(mut rt_locked, two, outputs) is .Err(_)
+        assert rt_locked.workspaces.workspace_of(locked_win) == .Some(one)
+    }
+}
+
 test "switching: moving still-parked pinned float across displays relocates recovery frame" {
     provide { Backend.Memory } {
         let outputs = test_outputs()

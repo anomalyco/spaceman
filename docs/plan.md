@@ -316,7 +316,10 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   asleep, locked, or unreadable, and cleared on unrefuted `.Unavailable` when `Backend.frame`
   succeeds.
 - **Confirmed-gone park retirement:** `plan_park`, `write_park`, and rollback confirm `.Gone` before
-  retiring a window via `retire_confirmed_gone_window`.
+  retiring a window via `retire_confirmed_gone_window`; for an unparked window still listed in
+  `OptionAll` while awake and unlocked, a readable on-screen snapshot omitting it skips parking when
+  set aside or already marked off-desktop (floats) and retires ordered-out closed windows as
+  `.Gone` instead of blocking workspace switches for `INACCESSIBLE_GRACE_SECS`.
 - **`restore_visible` Space-change bypass:** `restore_visible` bypasses its throttle across a Space
   change and schedules `close_recheck` to settle promptly.
 - **Dual-display pinned-float workspace resolution:** cycle, layout, and fullscreen resolve a
