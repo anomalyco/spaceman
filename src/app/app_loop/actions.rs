@@ -11,6 +11,7 @@ impl MainThreadAgent {
     /// Hotkeys may already be registered while a first-run setup tour holds
     /// tiling, so an installed set is kept rather than registered twice.
     pub(super) fn start_automatic(&mut self, manual: bool) {
+        self.clear_manual_pause();
         if self.worker.is_gone() {
             self.awaiting_accessibility = false;
             let _ = self.setup.take_pending_manual_start();
@@ -93,9 +94,10 @@ impl MainThreadAgent {
             &mut self.next_restore_retry,
             self.exit_intent.is_some(),
         );
-        // An explicit start also ends a first-run tour's hold.
+        // An explicit start also ends a first-run tour's hold and any manual pause.
+        self.clear_manual_pause();
         self.startup_tiling.setup_finished();
-        crate::config::clear_paused_after_skip();
+        self.clear_paused_after_skip();
         self.start_automatic(true);
         if let Some(previous) = saved_retry
             && !self.automatic
@@ -129,6 +131,7 @@ impl MainThreadAgent {
             }
             match action {
                 Action::Ui(UiAction::ToggleAutomatic) if self.automatic => {
+                    self.manually_paused = true;
                     self.pause_and_restore();
                 }
                 Action::Ui(UiAction::ToggleAutomatic)
@@ -158,8 +161,9 @@ impl MainThreadAgent {
                 Action::ResumeAutomatic => {}
                 Action::Ui(UiAction::FinishSetup) => {
                     let manual = self.startup_tiling.paused_after_skip();
+                    self.clear_manual_pause();
                     self.startup_tiling.setup_finished();
-                    crate::config::clear_paused_after_skip();
+                    self.clear_paused_after_skip();
                     if !self.automatic {
                         if self.worker.is_restoring_or_pending() {
                             // The normal gate starts tiling once restoration ends; leave any

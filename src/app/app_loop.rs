@@ -54,6 +54,8 @@ pub(super) struct AppLoopInit {
     pub(super) setup_tour_open: bool,
     /// The user skipped or dismissed setup before arranging, keeping launches paused.
     pub(super) paused_after_skip: bool,
+    /// The user manually paused tiling before `Install & restart` into this version.
+    pub(super) paused_after_update: bool,
     pub(super) controls: Receiver<ControlRequest>,
     pub(super) control_server: control::Server,
     pub(super) bridge: UiBridge,
@@ -78,6 +80,15 @@ pub struct MainThreadAgent {
     input: input::Input,
     accessibility: bool,
     automatic: bool,
+    /// Whether the user explicitly paused tiling (or carried a manual pause across
+    /// `Install & restart`), so another `Install & restart` stays paused.
+    manually_paused: bool,
+    /// Whether this session wrote `paused-after-update` (such as on `NeedsReopen`),
+    /// so resuming removes it without touching disk on ordinary resumes.
+    paused_after_update_recorded: bool,
+    /// Application Support directory for pause markers, or `None` when unavailable
+    /// (and by default in headless unit tests).
+    marker_dir: Option<std::path::PathBuf>,
     hud: bool,
     /// Whether workspace swipes are enabled (`Config::trackpad_swipe`).
     trackpad_swipe: bool,
@@ -182,10 +193,16 @@ impl MainThreadAgent {
             .then(macos::display_topology)
             .flatten();
         let startup_tiling = TilingStartup::new(init.setup_tour_open, init.paused_after_skip);
-        let start_auto_paused = trusted
-            && !startup_tiling.prevents_startup()
-            && builtin_display
-                .should_start_auto_paused(settings.pause_on_builtin_display, initial_topology);
+        let startup_pause = setup::StartupPause::decide(
+            trusted,
+            startup_tiling,
+            init.paused_after_update,
+            settings.pause_on_builtin_display,
+            initial_topology,
+            &mut builtin_display,
+        );
+        let start_paused_after_update = startup_pause.paused_after_update;
+        let start_auto_paused = startup_pause.auto_paused_for_builtin;
         let port = input::CarbonPort::new(
             init.actions_sender.clone(),
             Arc::clone(&init.hotkey_wake),
@@ -199,13 +216,12 @@ impl MainThreadAgent {
         );
         let hotkey_error = if !trusted {
             Some(permission_guide::required_error())
-        } else if start_auto_paused || (init.paused_after_skip && !init.setup_tour_open) {
+        } else if !startup_pause.start_hotkeys {
             None
         } else {
             input.start().err()
         };
-        let automatic =
-            input.has_shortcuts() && !startup_tiling.prevents_startup() && !start_auto_paused;
+        let automatic = startup_pause.automatic(input.has_shortcuts(), startup_tiling);
         let mut worker = WorkerDispatch::with_cancelled(init.commands, Arc::clone(&init.cancelled));
         let mut retile_in_flight = false;
 
@@ -241,6 +257,12 @@ impl MainThreadAgent {
             input,
             accessibility: trusted,
             automatic,
+            manually_paused: start_paused_after_update,
+            paused_after_update_recorded: false,
+            marker_dir: crate::config::application_support_path(
+                crate::config::PAUSED_AFTER_UPDATE_FILE,
+            )
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
             hud: settings.hud,
             trackpad_swipe: settings.trackpad_swipe,
             swipe_fingers: settings.swipe_fingers,
@@ -319,6 +341,8 @@ impl MainThreadAgent {
             agent
                 .bridge
                 .publish_toast(UiHudToast::paused(builtin_display::TOAST_PAUSED));
+        } else if start_paused_after_update {
+            log_event!("staying paused at startup: paused before update");
         }
         agent.publish_ui(false);
         agent
@@ -754,7 +778,7 @@ mod tests {
 
     use super::*;
 
-    fn test_agent() -> (
+    pub(super) fn test_agent() -> (
         MainThreadAgent,
         Sender<Action>,
         Sender<WorkerResult>,
@@ -802,6 +826,9 @@ mod tests {
             input,
             accessibility: true,
             automatic: false,
+            manually_paused: false,
+            paused_after_update_recorded: false,
+            marker_dir: None,
             hud: false,
             trackpad_swipe: false,
             swipe_fingers: Fingers::default(),

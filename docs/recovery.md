@@ -23,8 +23,12 @@ restart, or shutdown) retries for up to 15 seconds and then exits, keeping any u
 `parked-windows.json` for the next launch (exiting immediately if the worker thread is gone), so a
 completed quit alone does not prove every window returned; run `pause` first when confirmation
 matters. `spaceman ctl restart` and in-app `Install & restart` cancel after 45 seconds and keep
-running rather than swapping the app bundle with windows still parked. Never kill `spaceman-agent`
-while the menu reports `Restoring windows` unless it is genuinely stuck.
+running rather than swapping the app bundle with windows still parked. If automatic tiling was
+manually paused before `Install & restart`, the relaunched version stays paused until you choose
+`Resume Tiling` (or run `spaceman ctl resume`); normal quit, logout, crash, reboot, and
+`spaceman ctl restart` still start tiling automatically when Accessibility and hotkeys are
+available. Never kill `spaceman-agent` while the menu reports `Restoring windows` unless it is
+genuinely stuck.
 
 Unplugged target displays fall back to `main`, and arrival is confirmed by window-server position so
 size-clamping apps still finish restoring. Parked windows that Accessibility cannot currently reach

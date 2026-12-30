@@ -66,7 +66,9 @@ windows, such as those on another macOS Space or hidden background tabs, stay sa
 `parked-windows.json` for the next launch rather than blocking updates or quit; `Install & restart`
 cancels after 45 s if reachable windows cannot finish restoring), re-verifies the staged bundle,
 atomically swaps via `renamex_np(RENAME_SWAP)`, relaunches on `Install & restart`, and cleans up
-the old bundle on the next launch.
+the old bundle on the next launch. When automatic tiling was manually paused, `Install & restart`
+also writes a one-shot, version-stamped `paused-after-update` marker so the relaunched release stays
+paused until `Resume Tiling` (normal quit with a staged update does not).
 
 ### 3. Legacy Sparkle appcast
 

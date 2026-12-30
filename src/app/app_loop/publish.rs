@@ -151,30 +151,46 @@ impl MainThreadAgent {
         let trusted = macos::accessibility_trusted();
         self.set_accessibility(trusted);
         self.ui_dirty = false;
-        if self.awaiting_accessibility
-            && trusted
-            && !self.automatic
-            && !self.worker.is_restoring_or_pending()
-            && self.exit_intent.is_none()
-        {
-            match self.startup_tiling.accessibility_granted() {
-                TilingStart::Now => {
-                    self.awaiting_accessibility = false;
-                    let manual = self.setup.take_pending_manual_start();
-                    self.start_automatic(manual);
-                }
-                TilingStart::AfterSetup => {
-                    status_item::set_status("Setup in progress · tiling starts when you finish");
-                }
-                TilingStart::PausedAfterSkip => {
-                    self.awaiting_accessibility = false;
-                    let _ = self.setup.take_pending_manual_start();
-                    status_item::set_status(self.paused_status());
-                }
-            }
+        if let Some(manual) = self.take_accessibility_start(trusted) {
+            self.start_automatic(manual);
         }
         self.publish_ui(config_changed);
         self.poll_return_from_settings();
+    }
+
+    /// Resolves a pending Accessibility (or deferred-restore) start once trust
+    /// is observed, returning `Some(manual)` when `start_automatic` should run.
+    pub(super) fn take_accessibility_start(&mut self, trusted: bool) -> Option<bool> {
+        if !self.awaiting_accessibility
+            || !trusted
+            || self.automatic
+            || self.worker.is_restoring_or_pending()
+            || self.exit_intent.is_some()
+        {
+            return None;
+        }
+        match self.startup_tiling.accessibility_granted() {
+            TilingStart::Now if self.manually_paused => {
+                self.awaiting_accessibility = false;
+                let _ = self.setup.take_pending_manual_start();
+                status_item::set_status(self.paused_status());
+                None
+            }
+            TilingStart::Now => {
+                self.awaiting_accessibility = false;
+                Some(self.setup.take_pending_manual_start())
+            }
+            TilingStart::AfterSetup => {
+                status_item::set_status("Setup in progress · tiling starts when you finish");
+                None
+            }
+            TilingStart::PausedAfterSkip => {
+                self.awaiting_accessibility = false;
+                let _ = self.setup.take_pending_manual_start();
+                status_item::set_status(self.paused_status());
+                None
+            }
+        }
     }
 
     /// Records the latest Accessibility trust reading and runs the side effects

@@ -70,7 +70,9 @@ Accessibility permission in System Settings › Privacy & Security, preview or a
 workspace layout for your open windows, and start tiling with `Arrange & start` (choosing `Skip`
 starts tiling right away without moving your open windows across workspaces; closing the tour
 window early keeps Spaceman paused across launches until you resume). Once
-Accessibility permission and global shortcuts are available, automatic tiling starts at launch.
+Accessibility permission and global shortcuts are available, automatic tiling starts at launch
+(except right after `Install & restart` while manually paused, which stays paused until you choose
+`Resume Tiling`).
 
 | Shortcut | Action |
 | --- | --- |

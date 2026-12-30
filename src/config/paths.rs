@@ -68,6 +68,8 @@ pub fn application_support_path(file: &str) -> Option<PathBuf> {
 }
 
 pub const PAUSED_AFTER_SKIP_FILE: &str = "paused-after-skip";
+pub const PAUSED_AFTER_UPDATE_FILE: &str = "paused-after-update";
+const PAUSED_AFTER_UPDATE_MAX_BYTES: usize = 128;
 
 #[cfg(test)]
 pub(crate) const FIRST_RUN_STATE_MARKERS: [&str; 8] = FIRST_RUN_MARKERS;
@@ -123,6 +125,79 @@ pub fn clear_paused_after_skip() {
 
 pub fn clear_paused_after_skip_at(directory: &Path) {
     drop(std::fs::remove_file(directory.join(PAUSED_AFTER_SKIP_FILE)));
+}
+
+/// Consumes the one-shot `paused-after-update` marker written before `Install & restart`,
+/// returning `true` only when it is a regular file stamped with `build_version`.
+#[must_use]
+pub fn take_paused_after_update(build_version: &str) -> bool {
+    application_support_path(PAUSED_AFTER_UPDATE_FILE)
+        .and_then(|path| {
+            path.parent()
+                .map(|directory| take_paused_after_update_at(directory, build_version))
+        })
+        .unwrap_or(false)
+}
+
+#[must_use]
+pub fn take_paused_after_update_at(directory: &Path, build_version: &str) -> bool {
+    let path = directory.join(PAUSED_AFTER_UPDATE_FILE);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        drop(std::fs::remove_file(&path));
+        return false;
+    }
+    if !file_type.is_file() {
+        return false;
+    }
+    // Allow one extra byte for the trailing newline written by record_paused_after_update_at.
+    let bytes = (metadata.len() <= (PAUSED_AFTER_UPDATE_MAX_BYTES + 1) as u64)
+        .then(|| std::fs::read(&path).ok())
+        .flatten();
+    drop(std::fs::remove_file(&path));
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let expected = text.trim_ascii();
+    !expected.is_empty()
+        && expected.len() <= PAUSED_AFTER_UPDATE_MAX_BYTES
+        && expected == build_version
+}
+
+/// Atomically writes the one-shot `paused-after-update` marker for `version` (mode `0600`).
+pub fn record_paused_after_update_at(directory: &Path, version: &str) -> Result<(), String> {
+    let trimmed = version.trim_ascii();
+    if trimmed.is_empty() {
+        return Err("version must not be empty".into());
+    }
+    if trimmed.len() > PAUSED_AFTER_UPDATE_MAX_BYTES {
+        return Err(format!(
+            "version exceeds {PAUSED_AFTER_UPDATE_MAX_BYTES} bytes"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("version must not contain whitespace or control characters".into());
+    }
+    let mut bytes = Vec::with_capacity(trimmed.len() + 1);
+    bytes.extend_from_slice(trimmed.as_bytes());
+    bytes.push(b'\n');
+    crate::state_file::write_atomic_owner_only(&directory.join(PAUSED_AFTER_UPDATE_FILE), &bytes)
+        .map_err(|error| error.to_string())
+}
+
+pub fn clear_paused_after_update_at(directory: &Path) {
+    drop(std::fs::remove_file(
+        directory.join(PAUSED_AFTER_UPDATE_FILE),
+    ));
 }
 
 const FIRST_RUN_CTRL_ALT_CONFIG: &str =
@@ -209,5 +284,168 @@ mod tests {
             absolutize_env_path("relative/only".into(), || None),
             PathBuf::from("relative/only")
         );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "spaceman-paths-{label}-{}-{}-{}",
+                std::process::id(),
+                now().as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[test]
+    fn paused_after_update_is_not_a_first_run_marker() {
+        assert_eq!(FIRST_RUN_MARKERS.len(), 8);
+        assert!(!FIRST_RUN_MARKERS.contains(&PAUSED_AFTER_UPDATE_FILE));
+    }
+
+    #[test]
+    fn paused_after_update_round_trips_owner_only_and_consumes_once() {
+        let dir = TempDir::new("round-trip");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+
+        record_paused_after_update_at(&dir.0, " 0.3.12\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0.3.12\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "paused-after-update must be mode 0600");
+        }
+
+        assert!(take_paused_after_update_at(&dir.0, "0.3.12"));
+        assert!(!marker.exists());
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+
+        for version in ["0.0.0-dev-458", "0.4.0-beta.2", "0.3.12"] {
+            record_paused_after_update_at(&dir.0, version).unwrap();
+            assert!(take_paused_after_update_at(&dir.0, version));
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn paused_after_update_mismatched_version_deletes_stale_marker() {
+        let dir = TempDir::new("mismatch");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+        record_paused_after_update_at(&dir.0, "0.3.11").unwrap();
+
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn paused_after_update_rejects_invalid_versions_without_writing() {
+        let dir = TempDir::new("invalid");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+        let oversized = "a".repeat(PAUSED_AFTER_UPDATE_MAX_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "\n\t",
+            "0.3.12 beta",
+            "0.3.12\t1",
+            "0.3.12\n0.3.13",
+            "0.3.12\r1",
+            "0.3.12\0",
+            "0.3.12\u{0007}",
+            "0.3.12\u{00A0}1",
+            oversized.as_str(),
+        ] {
+            assert!(
+                record_paused_after_update_at(&dir.0, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+            assert!(std::fs::symlink_metadata(&marker).is_err());
+        }
+    }
+
+    #[test]
+    fn paused_after_update_take_handles_empty_invalid_utf8_and_oversized_files() {
+        let dir = TempDir::new("malformed");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+
+        for bytes in [
+            b"".as_slice(),
+            b"   \n".as_slice(),
+            b"\xff\xfe\n".as_slice(),
+        ] {
+            std::fs::write(&marker, bytes).unwrap();
+            assert!(!take_paused_after_update_at(&dir.0, ""));
+            assert!(!marker.exists());
+        }
+
+        // 128-byte version plus trailing newline is 129 bytes on disk and round-trips.
+        let fits = "v".repeat(PAUSED_AFTER_UPDATE_MAX_BYTES);
+        record_paused_after_update_at(&dir.0, &fits).unwrap();
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().len(),
+            (PAUSED_AFTER_UPDATE_MAX_BYTES + 1) as u64
+        );
+        assert!(take_paused_after_update_at(&dir.0, &fits));
+        assert!(!marker.exists());
+
+        // A 129-byte version without a trailing newline is rejected and removed.
+        let over_version = "v".repeat(PAUSED_AFTER_UPDATE_MAX_BYTES + 1);
+        std::fs::write(&marker, over_version.as_bytes()).unwrap();
+        assert!(!take_paused_after_update_at(&dir.0, &over_version));
+        assert!(!marker.exists());
+
+        // A file larger than 129 bytes is not read and is still removed.
+        let too_big = "v".repeat(PAUSED_AFTER_UPDATE_MAX_BYTES + 2);
+        std::fs::write(&marker, too_big.as_bytes()).unwrap();
+        assert!(!take_paused_after_update_at(&dir.0, &too_big));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paused_after_update_take_removes_symlink_without_following_and_keeps_directory() {
+        let dir = TempDir::new("special");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+        let target = dir.0.join("target");
+        std::fs::write(&target, b"0.3.12\n").unwrap();
+
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "0.3.12\n");
+
+        std::os::unix::fs::symlink(dir.0.join("missing"), &marker).unwrap();
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+
+        std::fs::create_dir(&marker).unwrap();
+        assert!(!take_paused_after_update_at(&dir.0, "0.3.12"));
+        assert!(std::fs::symlink_metadata(&marker).unwrap().is_dir());
+    }
+
+    #[test]
+    fn paused_after_update_clear_is_idempotent() {
+        let dir = TempDir::new("clear");
+        let marker = dir.0.join(PAUSED_AFTER_UPDATE_FILE);
+        clear_paused_after_update_at(&dir.0);
+        record_paused_after_update_at(&dir.0, "0.3.12").unwrap();
+        assert!(marker.is_file());
+        clear_paused_after_update_at(&dir.0);
+        assert!(!marker.exists());
+        clear_paused_after_update_at(&dir.0);
     }
 }
