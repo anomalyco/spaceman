@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # deploy-site.sh <dev|production> <dir>: deploys the site Worker from a
-# verified artifact (<dir>, holding worker.ts and dist/ from Deploy's build
+# verified artifact (<dir>, holding worker.js and dist/ from Deploy's build
 # job) with the wrangler CLI pinned in wrangler/package-lock.json, which the
 # workflow installs (npm ci --ignore-scripts) before the token is in reach.
 #
@@ -11,6 +11,8 @@
 # can write Workers on the account, and a binding grants the Worker access to
 # its resource. Any config or unexpected file in the artifact is refused;
 # changing Worker settings, routes, or bindings means changing this script.
+# Only the AWS credentials step needs the runner's OIDC credentials.
+unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 2 ] || die "Usage: deploy-site.sh <dev|production> <dir>"
@@ -34,18 +36,18 @@ esac
 src=$(cd "$2" && pwd)
 release=$(cd "$(dirname "$0")" && pwd)
 
-# Only worker.ts and dist/ (plus SHA256SUMS from upload); nothing else is
+# Only worker.js and dist/ (plus SHA256SUMS from upload); nothing else is
 # accepted or copied to where wrangler runs.
 unexpected=$(cd "$src" && find . ! -type d ! -type f -o -type f ! -path ./SHA256SUMS \
-  ! -path ./worker.ts \
+  ! -path ./worker.js \
   ! -path './dist/*')
-[ -z "$unexpected" ] || die "Unexpected files in the site artifact: $unexpected"
-[ -f "$src/worker.ts" ] || die "Missing worker.ts in the site artifact"
+[ -z "$unexpected" ] || die "Unexpected files in the site artifact"
+[ -f "$src/worker.js" ] || die "Missing worker.js in the site artifact"
 [ -f "$src/dist/index.html" ] || die "Missing dist/index.html in the site artifact"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$src/worker.ts" "$work/worker.ts"
+cp "$src/worker.js" "$work/worker.js"
 cp -R "$src/dist" "$work/dist"
 
 jq -n \
@@ -55,7 +57,9 @@ jq -n \
   '{
     name: $name,
     account_id: $account_id,
-    main: "./worker.ts",
+    main: "./worker.js",
+    find_additional_modules: false,
+    upload_source_maps: false,
     compatibility_date: "2026-08-05",
     compatibility_flags: ["global_fetch_strictly_public"],
     workers_dev: false,
@@ -74,4 +78,5 @@ jq -n \
 wrangler="$release/wrangler/node_modules/.bin/wrangler"
 [ -x "$wrangler" ] || die "Install the pinned wrangler CLI first: npm ci --ignore-scripts in .github/release/wrangler"
 cd "$work" || exit 1
-WRANGLER_SEND_METRICS=false "$wrangler" deploy --config "$work/wrangler.jsonc"
+# Upload the verified bytes. Never resolve imports on the deployment runner.
+WRANGLER_SEND_METRICS=false "$wrangler" deploy --no-bundle --no-autoconfig --config "$work/wrangler.jsonc"
