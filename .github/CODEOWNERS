@@ -1,2 +1,2 @@
-# Release workflows and their scripts hold the release credentials; changing them needs Dax.
-/.github/ @thdxr
+# Release workflows and their scripts hold the release credentials; changing them needs Dax or Kit.
+/.github/ @thdxr @kitlangton
