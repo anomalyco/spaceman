@@ -252,15 +252,24 @@ static void sm_settings_draw_line(
         drawX += align == SmSettingsAlignCenter ? spare / 2.0 : spare;
     }
     CGFloat px = sm_settings_pixel(ctx);
-    /* SaveGState does not save the text matrix (which also holds the text position). */
-    CGAffineTransform savedTextMatrix = CGContextGetTextMatrix(ctx);
-    CGContextSaveGState(ctx);
-    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-    sm_draw_set_fill(ctx, color);
-    CGContextSetTextPosition(ctx, drawX, round((cy + font.capHeight / 2.0) / px) * px);
-    CTLineDraw(line, ctx);
-    CGContextRestoreGState(ctx);
-    CGContextSetTextMatrix(ctx, savedTextMatrix);
+    CGFloat baseline = round((cy + font.capHeight / 2.0) / px) * px;
+    sm_draw_text_run(ctx, ^CGRect{
+        CGFloat ascent, descent;
+        CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
+        ascent = fmax(ascent, font.ascender);
+        descent = fmax(descent, -font.descender);
+        return CGRectMake(drawX, baseline - ascent, width, ascent + descent);
+    }, ^(CGContextRef target) {
+        /* SaveGState does not save the text matrix (which also holds the text position). */
+        CGAffineTransform savedTextMatrix = CGContextGetTextMatrix(target);
+        CGContextSaveGState(target);
+        CGContextSetTextMatrix(target, CGAffineTransformMakeScale(1.0, -1.0));
+        sm_draw_set_fill(target, color);
+        CGContextSetTextPosition(target, drawX, baseline);
+        CTLineDraw(line, target);
+        CGContextRestoreGState(target);
+        CGContextSetTextMatrix(target, savedTextMatrix);
+    });
     CFRelease(line);
 }
 
@@ -313,23 +322,30 @@ void sm_settings_text_ink_centered(CGContextRef ctx, NSString *s, NSFont *font, 
     if (line == NULL) {
         return;
     }
-    CGContextSaveGState(ctx);
-    /* CoreGraphics does not save the text matrix inside the graphics state. */
-    CGAffineTransform prevMatrix = CGContextGetTextMatrix(ctx);
-    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-    CGRect ink = CTLineGetImageBounds(line, ctx);
-    if (CGRectIsNull(ink) || !(ink.size.width > 0.0) || !(ink.size.height > 0.0)) {
-        double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-        ink = CGRectMake(0.0, 0.0, (CGFloat)width, font.capHeight);
-    }
-    CGFloat baseline = center.y + (ink.origin.y + ink.size.height / 2.0);
-    CGFloat textX = center.x - (ink.origin.x + ink.size.width / 2.0);
-    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-    sm_draw_set_fill(ctx, color);
-    CGContextSetTextPosition(ctx, textX, baseline);
-    CTLineDraw(line, ctx);
-    CGContextSetTextMatrix(ctx, prevMatrix);
-    CGContextRestoreGState(ctx);
+    sm_draw_text_run(ctx, ^CGRect{
+        CGFloat ascent, descent;
+        CGFloat w = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
+        CGFloat h = fmax(ascent, font.ascender) + fmax(descent, -font.descender);
+        return CGRectMake(center.x - w / 2.0, center.y - h / 2.0, w, h);
+    }, ^(CGContextRef target) {
+        CGContextSaveGState(target);
+        /* CoreGraphics does not save the text matrix inside the graphics state. */
+        CGAffineTransform prevMatrix = CGContextGetTextMatrix(target);
+        CGContextSetTextMatrix(target, CGAffineTransformIdentity);
+        CGRect ink = CTLineGetImageBounds(line, target);
+        if (CGRectIsNull(ink) || !(ink.size.width > 0.0) || !(ink.size.height > 0.0)) {
+            double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+            ink = CGRectMake(0.0, 0.0, (CGFloat)width, font.capHeight);
+        }
+        CGFloat baseline = center.y + (ink.origin.y + ink.size.height / 2.0);
+        CGFloat textX = center.x - (ink.origin.x + ink.size.width / 2.0);
+        CGContextSetTextMatrix(target, CGAffineTransformMakeScale(1.0, -1.0));
+        sm_draw_set_fill(target, color);
+        CGContextSetTextPosition(target, textX, baseline);
+        CTLineDraw(line, target);
+        CGContextSetTextMatrix(target, prevMatrix);
+        CGContextRestoreGState(target);
+    });
     CFRelease(line);
 }
 
@@ -815,7 +831,7 @@ void sm_settings_draw_bundle_icon(CGContextRef ctx, NSString *bundle_id, NSRect 
         return;
     }
     NSString *initial = [[name substringWithRange:[name rangeOfComposedCharacterSequenceAtIndex:0]] uppercaseString];
-    NSFont *font = sm_settings_font(fmax(body.size.width * 0.50, 7.0), NSFontWeightSemibold);
+    NSFont *font = sm_settings_font(sm_draw_font_size(fmax(body.size.width * 0.50, 7.0)), NSFontWeightSemibold);
     SmDrawColor ink = sm_draw_mix(light ? sm_draw_rgb(0x3A3A40, 1.0) : sm_draw_rgb(0xF2F2F4, 1.0), tint, 0.35);
     sm_settings_text_ink_centered(ctx, initial, font, sm_settings_alpha(ink, alpha), NSMakePoint(NSMidX(body), NSMidY(body)));
 }

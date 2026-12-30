@@ -306,6 +306,9 @@ SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
     uint32_t scale, uint32_t width_pt, uint32_t height_pt,
     uint32_t *out_info, uint64_t out_info_cap
 );
+/* Offscreen layer checks: shadow stretch, implicit actions, display and resize.
+ * Creates a deferred panel on the main thread, never orders it onscreen. */
+SM_TEST_HOOK uint32_t spaceman_mac_test_wo_layers(void);
 /* Pure SM_WIRE_GHOST_OVERLAY decode hook (creates zero windows and touches no NSApp).
  * Requires out_cap >= 4 when out_counts != NULL. On SM_OK writes:
  *   [0]=reduced, [1]=display_count, [2]=total_slots, [3]=single_slots.

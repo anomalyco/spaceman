@@ -82,8 +82,8 @@
     if (self.target.kind == SM_SWITCHER_DROP_TARGET_NONE) {
         return NO;
     }
-    uint8_t toWs = self.selection.workspace;
-    uint8_t placement = SM_SWITCHER_PLACEMENT_TILED;
+    uint8_t toWs;
+    uint8_t placement;
     if (self.target.kind == SM_SWITCHER_DROP_TARGET_DESK) {
         toWs = self.target.workspace;
         placement = SM_SWITCHER_PLACEMENT_TILED;
@@ -1036,7 +1036,7 @@ static void sm_sw_draw_icon(
         return;
     }
     NSString *initial = [fallback substringWithRange:[fallback rangeOfComposedCharacterSequenceAtIndex:0]];
-    NSFont *font = [NSFont systemFontOfSize:fmax(bs * 0.56, 7.0) weight:NSFontWeightSemibold];
+    NSFont *font = [NSFont systemFontOfSize:sm_draw_font_size(fmax(bs * 0.56, 7.0)) weight:NSFontWeightSemibold];
     CGFloat tw = sm_draw_text_width(initial, font);
     sm_draw_text(
         initial,

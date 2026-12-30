@@ -7,6 +7,7 @@
 #pragma once
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -98,8 +99,26 @@ void sm_draw_image_flipped(CGContextRef ctx, CGImageRef image, CGRect dst);
 void sm_draw_erase_edge(CGContextRef ctx, CGRect strip, bool leading);
 
 #ifdef __OBJC__
+/* A shadow raster with fixed margins and an optional stretchable center. The center
+ * is specified in flipped points on input and normalized for an unflipped CALayer on output. */
+@interface SmDrawShadow : NSObject
+@property(nonatomic, readonly) CGImageRef image;
+@property(nonatomic, readonly) uint32_t scale;
+@property(nonatomic, readonly) CGRect contentsCenter;
+- (instancetype)initWithBitmap:(CGContextRef)bitmap scale:(uint32_t)scale center:(CGRect)center;
+- (void)drawInContext:(CGContextRef)ctx rect:(CGRect)rect;
+@end
+
 NSColor *sm_draw_nscolor(SmDrawColor c);
 CGFloat sm_draw_text_width(NSString *s, NSFont *font);
+
+/* Only measure the run when a fractional device transform requires a scratch bitmap.
+ * Both blocks use the original flipped point coordinates. */
+void sm_draw_text_run(CGContextRef ctx, CGRect (^bounds)(void), void (^draw)(CGContextRef));
+
+static inline CGFloat sm_draw_font_size(CGFloat size) {
+    return round(size * 2.0) * 0.5;
+}
 
 /* Draws `s` vertically centered in a line box `[box_top, box_top + box_h]` (flipped context). */
 void sm_draw_text(NSString *s, NSFont *font, SmDrawColor color, CGFloat x, CGFloat box_top, CGFloat box_h);

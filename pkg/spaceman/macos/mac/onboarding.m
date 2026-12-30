@@ -623,8 +623,11 @@ static void sm_ob_draw_wrapped_centered(
         NSParagraphStyleAttributeName: ps,
     };
     NSRect box = NSMakeRect(cx - max_w / 2.0, top_y, max_w, line_h * 4.0);
-    [text drawWithRect:box options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
-            attributes:attrs context:nil];
+    sm_draw_text_run(NULL, ^CGRect{ return box; }, ^(CGContextRef unused) {
+        (void)unused;
+        [text drawWithRect:box options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                attributes:attrs context:nil];
+    });
 }
 
 static NSDictionary *sm_ob_wrapped_left_attrs(NSFont *font, SmDrawColor color, CGFloat line_h) {
@@ -1437,11 +1440,18 @@ static CGFloat sm_ob_lerp(CGFloat a, CGFloat b, CGFloat k) {
         if (titleH <= titleLineH + 0.5) {
             sm_settings_text(listName, titleFont, pal.label_primary, NSMakeRect(tx, top, tw, titleLineH), SmSettingsAlignLeft);
         } else {
-            [listName drawWithRect:NSMakeRect(tx, top, tw, titleH + 2.0) options:opts attributes:titleAttrs context:nil];
+            NSRect box = NSMakeRect(tx, top, tw, titleH + 2.0);
+            sm_draw_text_run(ctx, ^CGRect{ return box; }, ^(CGContextRef unused) {
+                (void)unused;
+                [listName drawWithRect:box options:opts attributes:titleAttrs context:nil];
+            });
         }
         if (descH > 0.0) {
-            [desc drawWithRect:NSMakeRect(tx, top + titleH + textGap, tw, descH + 2.0)
-                       options:opts attributes:descAttrs context:nil];
+            NSRect box = NSMakeRect(tx, top + titleH + textGap, tw, descH + 2.0);
+            sm_draw_text_run(ctx, ^CGRect{ return box; }, ^(CGContextRef unused) {
+                (void)unused;
+                [desc drawWithRect:box options:opts attributes:descAttrs context:nil];
+            });
         }
     } else {
         sm_settings_text_block(card, tx, tw, listName, NSFontWeightMedium, pal.label_primary, desc, descInk);
@@ -1517,6 +1527,7 @@ static CGFloat sm_ob_lerp(CGFloat a, CGFloat b, CGFloat k) {
     y += 32.0 + headingGap;
 
     SmObCardGeom geoms[SM_ONBOARDING_MAX_WORKSPACES];
+    memset(geoms, 0, sizeof(geoms));
     NSRect strip = NSZeroRect;
     (void)sm_ob_board_layout(m.workspaces, boardX, y, fit, geoms, &strip, &captionH, &stripGap);
     self.stripDropRect = NSMakeRect(strip.origin.x, strip.origin.y - stripGap / 2.0,
@@ -1756,7 +1767,7 @@ static CGFloat sm_ob_lerp(CGFloat a, CGFloat b, CGFloat k) {
     BOOL ready = m.promptKind == SM_ONBOARDING_PROMPT_READY;
     BOOL learned = m.promptKind == SM_ONBOARDING_PROMPT_LESSON_LEARNED;
     CGFloat rightEdge = NSMaxX(prompt) - SM_OB_PROMPT_INSET;
-    CGFloat keysLeft = rightEdge;
+    CGFloat keysLeft;
     if (ready) {
         NSRect seal = NSMakeRect(rightEdge - SM_OB_SEAL, NSMidY(prompt) - SM_OB_SEAL / 2.0, SM_OB_SEAL, SM_OB_SEAL);
         sm_settings_glow(ctx, seal, SM_OB_SEAL / 2.0, 0.0, 8.0, sm_settings_alpha(pal.status_ok, 0.35), scale);

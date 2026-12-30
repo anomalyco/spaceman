@@ -388,6 +388,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
 @implementation SmFocusOverlayController {
     SmFocusCuesPayload *_desired;
+    NSArray<NSData *> *_missingDims;
 
     NSPanel *_borderPanel;
     SmFocusBorderView *_borderView;
@@ -511,18 +512,17 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     }
 }
 
-- (void)handleScreenParametersChanged {
-    if (!sm_is_main_thread()) {
-        return;
-    }
-    sm_displays_invalidate_uuid_cache();
-    [self checkDisplaysConnected];
-}
-
-- (void)checkDisplaysConnected {
-    if (_borderPanel != nil && _borderHasDisplay
-        && sm_screen_for_display_id(_borderDisplayId) == nil) {
-        [self releaseBorderNow];
+- (BOOL)updateConnectedPanels {
+    BOOL changed = NO;
+    if (_borderPanel != nil && _borderHasDisplay) {
+        NSScreen *screen = sm_screen_for_display_id(_borderDisplayId);
+        if (screen == nil) {
+            [self releaseBorderNow];
+            changed = YES;
+        } else if (fabs(_borderScale - MAX(1.0, screen.backingScaleFactor)) >= 0.01
+                   || fabs(_borderPrimaryHeight - sm_primary_screen_height()) >= 0.01) {
+            changed = YES;
+        }
     }
     for (uint32_t i = 0; i < SM_OVERLAY_POOL; i++) {
         SmFocusDimSlot *slot = _dims[i];
@@ -532,14 +532,46 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         NSScreen *screen = sm_screen_for_display_id(slot->displayId);
         if (screen == nil) {
             [slot releasePanel];
-        } else {
-            (void)[slot fitToScreen:screen];
+            changed = YES;
+        } else if ([slot fitToScreen:screen]) {
+            changed = YES;
         }
     }
+    return changed;
+}
+
+- (void)handleScreenParametersChanged {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    sm_displays_invalidate_uuid_cache();
+    [self updateConnectedPanels];
     if (_desired != nil) {
         [self applyPayload:_desired snapOnAppear:YES];
     } else {
         [self syncDisconnectWatch];
+    }
+}
+
+- (void)checkDisplaysConnected {
+    BOOL changed = [self updateConnectedPanels];
+    if (_desired == nil) {
+        if (changed) {
+            [self syncDisconnectWatch];
+        }
+        return;
+    }
+    CGDirectDisplayID target;
+    if (changed || (!_borderVisible && sm_focus_payload_wants_border(_desired)
+        && sm_focus_screen_for_uuid(_desired.borderDisplayId, &target) != nil)) {
+        [self applyPayload:_desired snapOnAppear:YES];
+        return;
+    }
+    for (NSData *uuid in _missingDims) {
+        if (sm_focus_screen_for_uuid(uuid, &target) != nil) {
+            [self applyPayload:_desired snapOnAppear:YES];
+            return;
+        }
     }
 }
 
@@ -724,6 +756,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     CGDirectDisplayID wanted[SM_OVERLAY_POOL];
     NSScreen *wantedScreens[SM_OVERLAY_POOL];
     uint32_t wantedCount = 0u;
+    NSMutableArray<NSData *> *missing = nil;
 
     for (NSData *idBytes in payload.dimmedDisplays) {
         if (wantedCount >= SM_OVERLAY_POOL || idBytes.length == 0) {
@@ -732,6 +765,10 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         CGDirectDisplayID nativeId = 0;
         NSScreen *screen = sm_focus_screen_for_uuid(idBytes, &nativeId);
         if (screen == nil) {
+            if (missing == nil) {
+                missing = [NSMutableArray array];
+            }
+            [missing addObject:idBytes];
             continue;
         }
         BOOL dup = NO;
@@ -748,6 +785,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         wantedScreens[wantedCount] = screen;
         wantedCount++;
     }
+
+    _missingDims = missing;
 
     /* Stable slot assignment: keep already-assigned displays on their existing slot. */
     int32_t slotToWanted[SM_OVERLAY_POOL];

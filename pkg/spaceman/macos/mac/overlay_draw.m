@@ -142,6 +142,101 @@ void sm_draw_image_flipped(CGContextRef ctx, CGImageRef image, CGRect dst) {
     CGContextRestoreGState(ctx);
 }
 
+@implementation SmDrawShadow {
+    CGImageRef _slices[3][3];
+    CGFloat _x[4], _y[4];
+    int _cols, _rows;
+}
+
+- (instancetype)initWithBitmap:(CGContextRef)bitmap scale:(uint32_t)scale center:(CGRect)center {
+    self = [super init];
+    if (self == nil || bitmap == NULL || scale == 0) {
+        return nil;
+    }
+    _image = CGBitmapContextCreateImage(bitmap);
+    if (_image == NULL) {
+        return nil;
+    }
+    _scale = scale;
+    CGFloat width = (CGFloat)CGImageGetWidth(_image) / scale;
+    CGFloat height = (CGFloat)CGImageGetHeight(_image) / scale;
+    if (CGRectIsEmpty(center)) {
+        _contentsCenter = CGRectMake(0, 0, 1, 1);
+        return self;
+    }
+    _contentsCenter = CGRectMake(center.origin.x / width, (height - CGRectGetMaxY(center)) / height,
+                                 center.size.width / width, center.size.height / height);
+    _cols = center.size.width == width ? 1 : 3;
+    _rows = center.size.height == height ? 1 : 3;
+    _x[1] = CGRectGetMinX(center);
+    _x[2] = CGRectGetMaxX(center);
+    _x[_cols] = width;
+    _y[1] = CGRectGetMinY(center);
+    _y[2] = CGRectGetMaxY(center);
+    _y[_rows] = height;
+    for (int j = 0; j < _rows; j++) {
+        for (int i = 0; i < _cols; i++) {
+            CGRect tile = CGRectMake(_x[i] * scale, _y[j] * scale,
+                                     (_x[i + 1] - _x[i]) * scale, (_y[j + 1] - _y[j]) * scale);
+            /* Include a point of the flat strip for interpolation at each join. */
+            tile = CGRectIntersection(CGRectInset(tile, -(CGFloat)scale, -(CGFloat)scale),
+                                      CGRectMake(0, 0, width * scale, height * scale));
+            _slices[j][i] = CGImageCreateWithImageInRect(_image, tile);
+            if (_slices[j][i] == NULL) {
+                return nil;
+            }
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    for (int j = 0; j < _rows; j++) {
+        for (int i = 0; i < _cols; i++) {
+            CGImageRelease(_slices[j][i]);
+        }
+    }
+    CGImageRelease(_image);
+}
+
+- (void)drawInContext:(CGContextRef)ctx rect:(CGRect)rect {
+    if (_rows == 0) {
+        sm_draw_image_flipped(ctx, _image, rect);
+        return;
+    }
+    /* Use the same device pixel boundary on both sides of every join, even during a pose. */
+    CGContextSaveGState(ctx);
+    CGContextSetShouldAntialias(ctx, false);
+    CGFloat dx = rect.size.width - _x[_cols];
+    CGFloat dy = rect.size.height - _y[_rows];
+    for (int j = 0; j < _rows; j++) {
+        for (int i = 0; i < _cols; i++) {
+            CGRect dst = CGRectMake(rect.origin.x + _x[i] + (i == 2 ? dx : 0),
+                                    rect.origin.y + _y[j] + (j == 2 ? dy : 0),
+                                    _x[i + 1] - _x[i] + (i == 1 ? dx : 0),
+                                    _y[j + 1] - _y[j] + (j == 1 ? dy : 0));
+            CGContextSaveGState(ctx);
+            CGRect device = CGContextConvertRectToDeviceSpace(ctx, dst);
+            CGFloat x = round(CGRectGetMinX(device));
+            CGFloat y = round(CGRectGetMinY(device));
+            CGRect clip = CGRectMake(x, y, round(CGRectGetMaxX(device)) - x, round(CGRectGetMaxY(device)) - y);
+            if (clip.size.width <= 0.002 || clip.size.height <= 0.002) {
+                CGContextRestoreGState(ctx);
+                continue;
+            }
+            /* Quartz rounds a non-antialiased clip outward. Allow for roundoff on the
+             * inverse transform or adjacent slices can both paint the same pixel. */
+            CGContextClipToRect(ctx, CGContextConvertRectToUserSpace(ctx, CGRectInset(clip, 0.001, 0.001)));
+            CGRect padded = CGRectIntersection(CGRectInset(dst, -1.0, -1.0), rect);
+            sm_draw_image_flipped(ctx, _slices[j][i], padded);
+            CGContextRestoreGState(ctx);
+        }
+    }
+    CGContextRestoreGState(ctx);
+}
+
+@end
+
 static CGGradientRef sm_draw_fade_gradient(void) {
     static CGGradientRef gradient = NULL;
     static dispatch_once_t once;
@@ -177,14 +272,80 @@ CGFloat sm_draw_text_width(NSString *s, NSFont *font) {
     return [s sizeWithAttributes:@{ NSFontAttributeName: font }].width;
 }
 
+/* CoreGraphics retains glyph strikes keyed by the device transform. Keep spring scales
+ * out of that cache; integral backing scales (including subpixel translations) draw as is. */
+void sm_draw_text_run(CGContextRef ctx, CGRect (^bounds)(void), void (^draw)(CGContextRef)) {
+    if (ctx == NULL) {
+        ctx = NSGraphicsContext.currentContext.CGContext;
+    }
+    if (ctx == NULL) {
+        return;
+    }
+    CGAffineTransform t = CGContextGetUserSpaceToDeviceSpaceTransform(ctx);
+    CGFloat a = fabs(t.a);
+    CGFloat rounded = round(a);
+    if (fabs(t.b) <= 1e-5 && fabs(t.c) <= 1e-5 && fabs(a - rounded) <= 1e-6
+        && fabs(fabs(t.d) - a) <= 1e-6 && rounded >= 1.0 && rounded <= 4.0) {
+        draw(ctx);
+        return;
+    }
+
+    CGFloat device = fmax(hypot(t.a, t.b), hypot(t.c, t.d));
+    uint32_t scale = (uint32_t)fmin(4.0, fmax(1.0, ceil(device)));
+    CGRect box = CGRectInset(bounds(), -2.0, -2.0);
+    box = CGRectIntersection(box, CGRectInset(CGContextGetClipBoundingBox(ctx), -2.0, -2.0));
+    if (CGRectIsEmpty(box)) {
+        return;
+    }
+    CGFloat w = ceil(box.size.width * scale);
+    CGFloat h = ceil(box.size.height * scale);
+    if (!(w > 0.0 && h > 0.0 && w <= 2048.0 && h <= 512.0)) {
+        draw(ctx);
+        return;
+    }
+    CGContextRef bm = sm_draw_create_shadow_bitmap(NULL, (size_t)w, (size_t)h, scale);
+    if (bm == NULL) {
+        draw(ctx);
+        return;
+    }
+    CGContextTranslateCTM(bm, -box.origin.x, -box.origin.y);
+    CGContextSetShouldSmoothFonts(bm, false);
+    @autoreleasepool {
+        NSGraphicsContext *previous = NSGraphicsContext.currentContext;
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:bm flipped:YES];
+        draw(bm);
+        NSGraphicsContext.currentContext = previous;
+    }
+    CGImageRef image = CGBitmapContextCreateImage(bm);
+    CGContextRelease(bm);
+    if (image == NULL) {
+        draw(ctx);
+        return;
+    }
+    CGContextSaveGState(ctx);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextTranslateCTM(ctx, box.origin.x, box.origin.y + h / scale);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, w / scale, h / scale), image);
+    CGContextRestoreGState(ctx);
+    CGImageRelease(image);
+}
+
 void sm_draw_text(NSString *s, NSFont *font, SmDrawColor color, CGFloat x, CGFloat box_top, CGFloat box_h) {
     if (s.length == 0 || font == nil || !(color.a > 0.0005)) {
         return;
     }
     CGFloat natural = font.ascender - font.descender;
     CGFloat top = box_top + (box_h - natural) / 2.0;
-    [s drawAtPoint:NSMakePoint(x, top)
-        withAttributes:@{ NSFontAttributeName: font, NSForegroundColorAttributeName: sm_draw_nscolor(color) }];
+    sm_draw_text_run(NULL, ^CGRect{
+        NSSize size = [s sizeWithAttributes:@{ NSFontAttributeName: font }];
+        CGFloat height = fmax(size.height, natural + fmax(font.leading, 0.0));
+        return CGRectMake(x, top, size.width, ceil(height) + 2.0);
+    }, ^(CGContextRef unused) {
+        (void)unused;
+        [s drawAtPoint:NSMakePoint(x, top)
+            withAttributes:@{ NSFontAttributeName: font, NSForegroundColorAttributeName: sm_draw_nscolor(color) }];
+    });
 }
 
 void sm_draw_text_truncated(
@@ -207,14 +368,18 @@ void sm_draw_text_truncated(
     CGFloat natural = font.ascender - font.descender;
     CGFloat lineH = ceil(natural + fmax(font.leading, 0.0)) + 2.0;
     CGFloat top = box_top + (box_h - natural) / 2.0;
-    [s drawWithRect:NSMakeRect(x, top, max_w, lineH)
-            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
-         attributes:@{
-             NSFontAttributeName: font,
-             NSForegroundColorAttributeName: sm_draw_nscolor(color),
-             NSParagraphStyleAttributeName: truncStyle,
-         }
-            context:nil];
+    CGRect box = CGRectMake(x, top, max_w, lineH);
+    sm_draw_text_run(NULL, ^CGRect{ return box; }, ^(CGContextRef unused) {
+        (void)unused;
+        [s drawWithRect:box
+                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+             attributes:@{
+                 NSFontAttributeName: font,
+                 NSForegroundColorAttributeName: sm_draw_nscolor(color),
+                 NSParagraphStyleAttributeName: truncStyle,
+             }
+                context:nil];
+    });
 }
 
 void sm_draw_app_icon(
@@ -241,7 +406,7 @@ void sm_draw_app_icon(
         return;
     }
     NSString *initial = [fallback_name substringWithRange:[fallback_name rangeOfComposedCharacterSequenceAtIndex:0]];
-    NSFont *font = [NSFont systemFontOfSize:fmax(size * fallback.font_ratio, fallback.font_min)
+    NSFont *font = [NSFont systemFontOfSize:sm_draw_font_size(fmax(size * fallback.font_ratio, fallback.font_min))
                                      weight:NSFontWeightSemibold];
     SmDrawColor ink = fallback.ink;
     ink.a *= alpha;
