@@ -1234,6 +1234,23 @@ test "parking: repark_drifted_window escalation matches edge-straddling window a
         ).is_none()
         assert ParkingSuite.count_logs("re-park escalation") == 1
 
+        // Even after the settle grace expires repeatedly, an unmatched window logs only once (#1056).
+        for _ in 0..5 {
+            Backend.TestControl.advance(spaceman.duration_from_secs(3))
+            assert repark_drifted_window(
+                mut runtime,
+                win,
+                original,
+                main,
+                context,
+                server_frames,
+                no_visible.view_of(),
+            ).is_none()
+        }
+        assert ParkingSuite.count_logs("re-park escalation") == 1
+        assert park_table_get(runtime.parked, win) == .Some(original)
+        assert runtime.workspaces.workspace_of(win) == .Some(two)
+
         // Once settled, a visible workspace overlapping the edge honors the reappearance.
         Backend.TestControl.advance(spaceman.duration_from_secs(10))
         let visible = visible_workspaces(runtime, outputs)

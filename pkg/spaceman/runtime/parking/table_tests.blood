@@ -101,3 +101,34 @@ test "park_table: a second heal within the window exempts and a late one does no
     park_table_forget_heals(mut table, window)
     assert park_table_is_exempt(table, window)
 }
+
+test "park_table: an escalation is noted once per run of undone reparks" {
+    let limit: u8 = 2u8
+    let start = ParkTableSuite.start()
+    let table = park_table_default()
+    let window = test_window(1)
+    let _ = park_table_insert(mut table, window, ParkTableSuite.frame(), .None)
+
+    assert !park_table_note_escalation(mut table, window, limit)
+    park_table_repark_applied(mut table, window, start)
+    assert !park_table_note_escalation(mut table, window, limit)
+    park_table_repark_applied(mut table, window, start)
+    assert park_table_note_escalation(mut table, window, limit)
+    assert !park_table_note_escalation(mut table, window, limit)
+    assert park_table_reparks(table, window) >= limit
+
+    // Staying parked past the settle grace resets the count so a future run logs once again.
+    park_table_stayed_parked(mut table, window, ParkTableSuite.after_secs(start, PARK_SETTLE_GRACE_SECS))
+    assert park_table_reparks(table, window) == 0u8
+    park_table_repark_applied(mut table, window, start)
+    park_table_repark_applied(mut table, window, start)
+    assert park_table_note_escalation(mut table, window, limit)
+    assert !park_table_note_escalation(mut table, window, limit)
+
+    // A display change also resets the count.
+    let _ = park_table_displays_changed(mut table)
+    park_table_repark_applied(mut table, window, start)
+    park_table_repark_applied(mut table, window, start)
+    assert park_table_note_escalation(mut table, window, limit)
+    assert !park_table_note_escalation(mut table, window, limit)
+}
