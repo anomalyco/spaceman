@@ -759,6 +759,9 @@ impl PreparedAgent {
                 trusted,
                 setup_tour_open,
                 paused_after_skip: crate::config::paused_after_skip(),
+                paused_after_update: crate::config::take_paused_after_update(
+                    crate::updater::build_version(),
+                ),
                 controls: self.controls,
                 control_server: self.control_server,
                 bridge: self.bridge,

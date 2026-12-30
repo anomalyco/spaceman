@@ -81,6 +81,51 @@ impl TilingStartup {
     }
 }
 
+/// Pure startup pause decision computed before hotkeys are registered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StartupPause {
+    pub(super) paused_after_update: bool,
+    pub(super) auto_paused_for_builtin: bool,
+    pub(super) start_hotkeys: bool,
+}
+
+impl StartupPause {
+    pub(super) fn decide(
+        trusted: bool,
+        startup_tiling: TilingStartup,
+        paused_after_update: bool,
+        pause_on_builtin_display: bool,
+        initial_topology: Option<macos::DisplayTopology>,
+        builtin_display: &mut builtin_display::BuiltinDisplayPolicy,
+    ) -> Self {
+        let start_paused_after_update = paused_after_update && !startup_tiling.prevents_startup();
+        let start_auto_paused = trusted
+            && !startup_tiling.prevents_startup()
+            && !start_paused_after_update
+            && builtin_display.should_start_auto_paused(pause_on_builtin_display, initial_topology);
+        let start_hotkeys = trusted
+            && !start_auto_paused
+            && !start_paused_after_update
+            && !(startup_tiling.paused_after_skip() && !startup_tiling.held());
+        Self {
+            paused_after_update: start_paused_after_update,
+            auto_paused_for_builtin: start_auto_paused,
+            start_hotkeys,
+        }
+    }
+
+    pub(super) const fn automatic(
+        self,
+        has_shortcuts: bool,
+        startup_tiling: TilingStartup,
+    ) -> bool {
+        has_shortcuts
+            && !startup_tiling.prevents_startup()
+            && !self.auto_paused_for_builtin
+            && !self.paused_after_update
+    }
+}
+
 /// What the setup tour has asked for and the worker has not taken yet.
 #[derive(Default)]
 pub(in crate::app) struct SetupRequests {
@@ -134,19 +179,37 @@ impl MainThreadAgent {
         }
     }
 
+    pub(super) fn record_paused_after_skip(&self) {
+        if let Some(directory) = self.marker_dir.as_deref()
+            && let Err(error) = crate::config::record_paused_after_skip_at(directory)
+        {
+            log_event!(
+                "could not record {}: {error}",
+                crate::config::PAUSED_AFTER_SKIP_FILE
+            );
+        }
+    }
+
+    pub(super) fn clear_paused_after_skip(&self) {
+        if let Some(directory) = self.marker_dir.as_deref() {
+            crate::config::clear_paused_after_skip_at(directory);
+        }
+    }
+
     /// Ends a first-run tour's hold without starting tiling: windows stay where they are,
     /// persisted across launches until the user resumes and confirms their arrangement.
     pub(super) fn skip_setup(&mut self) {
+        self.clear_manual_pause();
         self.setup.arrangement = None;
         self.setup.pending_manual_start = false;
         if self.automatic {
             self.startup_tiling.setup_finished();
-            crate::config::clear_paused_after_skip();
+            self.clear_paused_after_skip();
             self.ui_dirty = true;
             return;
         }
         self.startup_tiling.mark_skipped();
-        crate::config::record_paused_after_skip();
+        self.record_paused_after_skip();
         if self.accessibility {
             clear_accessibility_required_error(&mut self.last_error);
         }
@@ -178,9 +241,10 @@ impl MainThreadAgent {
     /// Starts tiling, as finishing the tour does, with `arrangement` applied first.
     pub(super) fn arrange(&mut self, arrangement: Arrangement) {
         let manual = self.startup_tiling.paused_after_skip();
+        self.clear_manual_pause();
         self.setup.arrangement = Some(arrangement);
         self.startup_tiling.setup_finished();
-        crate::config::clear_paused_after_skip();
+        self.clear_paused_after_skip();
         if self.automatic {
             self.queue_arrangement();
         } else if self.worker.is_restoring_or_pending() {
@@ -206,6 +270,7 @@ impl MainThreadAgent {
         self.setup.arrangement = None;
         self.setup.pending_manual_start = false;
         self.awaiting_accessibility = false;
+        self.manually_paused = !self.startup_tiling.prevents_startup();
         self.stop_automatic_and_restore(RestoreKind::Undo);
         status_item::set_status(if self.worker.is_busy() {
             "Paused"
