@@ -29,6 +29,12 @@ priv enum ReportedWindowSuite.Departure {
 }
 
 @derive(Copy, Eq)
+priv enum ReportedWindowSuite.CloseMode {
+    Immediate
+    Animating
+}
+
+@derive(Copy, Eq)
 priv enum ReportedWindowSuite.PinMode {
     Pinned
     Unpinned
@@ -2371,48 +2377,151 @@ test "reported: minimizing_the_lone_tile_still_stays_on_its_workspace" {
     }
 }
 
+priv fn ReportedWindowSuite.setup_sibling_close_rig(
+    a1: spaceman.PhysicalWindowId,
+    a2: spaceman.PhysicalWindowId,
+    b1: spaceman.PhysicalWindowId,
+) -> WorkspaceRuntime needs { Backend, Backend.TestControl } {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+    fake_update_state { mut s =>
+        s.frames.insert(a1, test_frame(50))
+        s.frames.insert(b1, test_frame(500))
+        s.frames.insert(a2, test_main_parked_frame(test_frame(50)))
+        s.focused = .Some(a1)
+        s.frontmost = .Some(a1.app)
+        s.observation = .Some(ReportedWindowSuite.observation([
+            ReportedWindowSuite.app_observation(
+                "com.example.AppA",
+                a1.app,
+                .Some(a1),
+                [(a1, test_frame(50))],
+            ),
+            ReportedWindowSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, test_frame(500))],
+            ),
+        ]))
+    }
+    let runtime = test_runtime_with_parked([(a2, test_frame(50))])
+    test_bind(mut runtime, ws1, a1)
+    test_bind(mut runtime, ws1, b1)
+    test_bind(mut runtime, ws2, a2)
+
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+    runtime
+}
+
+priv fn ReportedWindowSuite.assert_closing_tile_stays_on_workspace(
+    mode: ReportedWindowSuite.CloseMode,
+) needs { Backend, Backend.TestControl } {
+    let a1 = ReportedWindowSuite.app_window(1, 10)
+    let a2 = ReportedWindowSuite.app_window(1, 11)
+    let b1 = ReportedWindowSuite.app_window(2, 20)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+    let runtime = ReportedWindowSuite.setup_sibling_close_rig(a1, a2, b1)
+
+    // User closes A1; macOS shifts app focus to parked sibling A2.
+    let a1_frame = test_frame_of(a1)
+    let b1_frame = test_frame_of(b1)
+    let scaled_a1 = test_rect(
+        a1_frame.x + 13,
+        a1_frame.y + 14,
+        a1_frame.width - 26,
+        a1_frame.height - 28,
+    )
+    fake_update_state { mut s =>
+        let _ = s.frames.remove(a1)
+        match mode {
+            .Immediate => {
+                let _ = s.server_frames.remove(a1)
+            }
+            .Animating => {
+                // Closing animation remains listed on screen in WindowServer while AX drops A1.
+                s.server_frames.insert(a1, scaled_a1)
+            }
+        }
+        s.focused = .Some(a2)
+        s.frontmost = .Some(a2.app)
+        s.observation = .Some(ReportedWindowSuite.observation([
+            ReportedWindowSuite.app_observation(
+                "com.example.AppB",
+                b1.app,
+                .None,
+                [(b1, b1_frame)],
+            ),
+        ]))
+    }
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+    assert !is_workspace_visible(runtime, ws2, test_outputs())
+    assert !park_table_app_recently_set_aside(mut runtime.parked, a1.app, Backend.now())
+    assert runtime.workspaces.workspace_of(a2) == .Some(ws2)
+    assert park_table_contains(runtime.parked, a2)
+    assert test_focused() == .Some(b1)
+
+    match mode {
+        .Immediate => {
+            assert runtime.workspaces.workspace_of(a1) == .None
+        }
+        .Animating => {
+            assert runtime.workspaces.workspace_of(a1) == .Some(ws1)
+            // Once the closing animation leaves WindowServer, the next cycle retires A1.
+            fake_update_state { mut s =>
+                let _ = s.server_frames.remove(a1)
+            }
+            let _ = test_cycle_ok(mut runtime, test_outputs())
+            assert is_workspace_visible(runtime, ws1, test_outputs())
+            assert runtime.workspaces.workspace_of(a1) == .None
+            assert runtime.workspaces.workspace_of(a2) == .Some(ws2)
+            assert park_table_contains(runtime.parked, a2)
+            assert test_focused() == .Some(b1)
+        }
+    }
+
+    // An explicit later activation of A2 still reveals workspace 2.
+    Backend.TestControl.set_focused(.Some(b1))
+    Backend.TestControl.set_frontmost(.Some(b1.app))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert is_workspace_visible(runtime, ws1, test_outputs())
+
+    Backend.TestControl.set_focused(.Some(a2))
+    Backend.TestControl.set_frontmost(.Some(a2.app))
+    let _ = test_cycle_ok(mut runtime, test_outputs())
+    assert is_workspace_visible(runtime, ws2, test_outputs())
+}
+
 test "reported: closing_focused_tile_does_not_switch_to_parked_siblings_workspace" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.assert_closing_tile_stays_on_workspace(.Immediate)
+    }
+}
+
+test "reported: closing_focused_tile_still_animating_does_not_switch_to_parked_sibling" {
+    provide { Backend.Memory } {
+        ReportedWindowSuite.assert_closing_tile_stays_on_workspace(.Animating)
+    }
+}
+
+test "reported: offscreen_ordered_out_tile_still_in_server_frames_follows_parked_sibling" {
     provide { Backend.Memory } {
         let a1 = ReportedWindowSuite.app_window(1, 10)
         let a2 = ReportedWindowSuite.app_window(1, 11)
         let b1 = ReportedWindowSuite.app_window(2, 20)
-        let ws1 = spaceman.WorkspaceId.one()
         let ws2 = test_ws(2)
+        let runtime = ReportedWindowSuite.setup_sibling_close_rig(a1, a2, b1)
 
-        fake_update_state { mut s =>
-            s.frames.insert(a1, test_frame(50))
-            s.frames.insert(b1, test_frame(500))
-            s.frames.insert(a2, test_main_parked_frame(test_frame(50)))
-            s.focused = .Some(a1)
-            s.frontmost = .Some(a1.app)
-            s.observation = .Some(ReportedWindowSuite.observation([
-                ReportedWindowSuite.app_observation(
-                    "com.example.AppA",
-                    a1.app,
-                    .Some(a1),
-                    [(a1, test_frame(50))],
-                ),
-                ReportedWindowSuite.app_observation(
-                    "com.example.AppB",
-                    b1.app,
-                    .None,
-                    [(b1, test_frame(500))],
-                ),
-            ]))
-        }
-        let runtime = test_runtime_with_parked([(a2, test_frame(50))])
-        test_bind(mut runtime, ws1, a1)
-        test_bind(mut runtime, ws1, b1)
-        test_bind(mut runtime, ws2, a2)
-
-        let _ = test_cycle_ok(mut runtime, test_outputs())
-        assert is_workspace_visible(runtime, ws1, test_outputs())
-
-        // User closes A1; macOS shifts app focus to parked sibling A2.
+        let a1_frame = test_frame_of(a1)
         let b1_frame = test_frame_of(b1)
         fake_update_state { mut s =>
             let _ = s.frames.remove(a1)
-            let _ = s.server_frames.remove(a1)
+            s.server_frames.insert(a1, a1_frame)
+            let _ = s.ordered_out.insert(a1.window_id)
             s.focused = .Some(a2)
             s.frontmost = .Some(a2.app)
             s.observation = .Some(ReportedWindowSuite.observation([
@@ -2424,25 +2533,196 @@ test "reported: closing_focused_tile_does_not_switch_to_parked_siblings_workspac
                 ),
             ]))
         }
-        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert (try Backend.frame(a1)) is .Err(.Gone)
 
-        assert is_workspace_visible(runtime, ws1, test_outputs())
-        assert !is_workspace_visible(runtime, ws2, test_outputs())
-        assert runtime.workspaces.workspace_of(a1) == .None
-        assert runtime.workspaces.workspace_of(a2) == .Some(ws2)
-        assert park_table_contains(runtime.parked, a2)
-        assert test_focused() == .Some(b1)
-
-        // An explicit later activation of A2 still reveals workspace 2.
-        Backend.TestControl.set_focused(.Some(b1))
-        Backend.TestControl.set_frontmost(.Some(b1.app))
-        let _ = test_cycle_ok(mut runtime, test_outputs())
-        assert is_workspace_visible(runtime, ws1, test_outputs())
-
-        Backend.TestControl.set_focused(.Some(a2))
-        Backend.TestControl.set_frontmost(.Some(a2.app))
         let _ = test_cycle_ok(mut runtime, test_outputs())
         assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert !park_table_contains(runtime.parked, a2)
+    }
+}
+
+test "reported: onscreen_tile_of_unanswering_app_is_not_treated_as_closing" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let b1 = ReportedWindowSuite.app_window(2, 20)
+        let ws2 = test_ws(2)
+        let outputs = test_outputs()
+        let runtime = ReportedWindowSuite.setup_sibling_close_rig(a1, a2, b1)
+
+        let a1_frame = test_frame_of(a1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            s.server_frames.insert(a1, a1_frame)
+            let _ = s.unanswering.insert(a1.app)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+        }
+        assert (try Backend.frame(a1)) is .Err(.Unavailable)
+        let .Some(snapshot) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        let snapshot_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(snapshot)
+        let visible = visible_workspaces(runtime, outputs)
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(a2),
+            .Some(a2.app),
+            ws2,
+            visible.view_of(),
+            outputs,
+            snapshot_view,
+        )
+        assert focus_tracker_guard(runtime.focus).is_none()
+        assert test_focused() == .Some(a2)
+    }
+}
+
+test "reported: missing_or_empty_server_snapshot_does_not_treat_onscreen_gone_tile_as_closing" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let b1 = ReportedWindowSuite.app_window(2, 20)
+        let ws2 = test_ws(2)
+        let outputs = test_outputs()
+        let runtime = ReportedWindowSuite.setup_sibling_close_rig(a1, a2, b1)
+
+        let a1_frame = test_frame_of(a1)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            s.server_frames.insert(a1, a1_frame)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+        }
+        assert (try Backend.frame(a1)) is .Err(.Gone)
+        let .Some(onscreen) = Backend.onscreen_window_frames() else {
+            assert false
+            return
+        }
+        assert onscreen.contains(a1.window_id)
+
+        let visible = visible_workspaces(runtime, outputs)
+        let empty = std.BTreeMap.new<u32, spaceman.Rect>()
+        let empty_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(empty)
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(a2),
+            .Some(a2.app),
+            ws2,
+            visible.view_of(),
+            outputs,
+            .None,
+        )
+        assert !guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(a2),
+            .Some(a2.app),
+            ws2,
+            visible.view_of(),
+            outputs,
+            empty_view,
+        )
+        assert focus_tracker_guard(runtime.focus).is_none()
+    }
+}
+
+test "reported: closing_tile_vanishing_between_snapshot_and_onscreen_read_is_guarded" {
+    provide { Backend.Memory } {
+        let a1 = ReportedWindowSuite.app_window(1, 10)
+        let a2 = ReportedWindowSuite.app_window(1, 11)
+        let b1 = ReportedWindowSuite.app_window(2, 20)
+        let ws2 = test_ws(2)
+        let outputs = test_outputs()
+        let runtime = ReportedWindowSuite.setup_sibling_close_rig(a1, a2, b1)
+
+        let .Some(stale_snapshot) = Backend.window_server_frames() else {
+            assert false
+            return
+        }
+        assert stale_snapshot.contains(a1.window_id)
+
+        // Closing animation finishes and leaves WindowServer before `onscreen_window_frames()`.
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(a1)
+            let _ = s.server_frames.remove(a1)
+            s.focused = .Some(a2)
+            s.frontmost = .Some(a2.app)
+        }
+        let stale_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(stale_snapshot)
+        let visible = visible_workspaces(runtime, outputs)
+        assert guard_set_aside_sibling_focus(
+            mut runtime,
+            .Some(a2),
+            .Some(a2.app),
+            ws2,
+            visible.view_of(),
+            outputs,
+            stale_view,
+        )
+        assert !park_table_app_recently_set_aside(mut runtime.parked, a1.app, Backend.now())
+        assert test_focused() == .Some(b1)
+    }
+}
+
+test "reported: closing_unobserved_popup_still_animating_holds_none_and_follows_pick" {
+    provide { Backend.Memory } {
+        let personal = ReportedWindowSuite.app_window(1, 11)
+        let menu = ReportedWindowSuite.app_window(1, 99)
+        let editor = ReportedWindowSuite.app_window(2, 20)
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let parked = test_main_parked_frame(test_frame(50))
+
+        fake_update_state { mut s =>
+            s.frames.insert(editor, test_frame(50))
+            s.frames.insert(personal, parked)
+            s.server_frames.insert(menu, test_frame(60))
+            s.focused = .Some(menu)
+            s.frontmost = .Some(menu.app)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.google.Chrome",
+                    personal.app,
+                    .None,
+                    [(personal, parked)],
+                ),
+            ]))
+        }
+        let runtime = test_runtime_with_parked([(personal, test_frame(50))])
+        test_bind(mut runtime, ws1, editor)
+        test_bind(mut runtime, ws2, personal)
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((menu, ws1))
+        assert !focus_tracker_was_listed(runtime.focus, menu)
+        assert (try Backend.frame(menu)) is .Err(.Gone)
+
+        // Menu is still listed on screen in WindowServer while closing with no focused window yet.
+        fake_update_state { mut s =>
+            s.focused = .None
+            s.calls.clear()
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws1, test_outputs())
+        assert park_table_contains(runtime.parked, personal)
+        assert Backend.TestControl.recorded_calls().is_empty()
+
+        // Once the chosen sibling is reported while the menu is still animating, follow it (#970).
+        fake_update_state { mut s =>
+            s.focused = .Some(personal)
+            s.observation = .Some(ReportedWindowSuite.observation([
+                ReportedWindowSuite.app_observation(
+                    "com.google.Chrome",
+                    personal.app,
+                    .Some(personal),
+                    [(personal, parked)],
+                ),
+            ]))
+        }
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert is_workspace_visible(runtime, ws2, test_outputs())
+        assert !park_table_contains(runtime.parked, personal)
     }
 }
 
