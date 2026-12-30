@@ -510,7 +510,12 @@ priv fn MoveWindowOutcome.run(
                 apply_cross_display_drop(mut engine, window, drop_target)
             }
         }
-        if drop.is_some() && target_is_active {
+        if (drop.is_some() && target_is_active)
+            || (!target_is_active
+                && runtime.config.has_display_gaps()
+                && outputs.spacing_for(runtime.config, window_output)
+                    != outputs.spacing_for(runtime.config, target_output))
+        {
             let _ = runtime.exact_spacing_workspaces.insert(target)
         }
         departed_spaces_forget_active_return(mut runtime.space_transition.departed_layouts, source)

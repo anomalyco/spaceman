@@ -270,10 +270,28 @@ priv fn encode_stopped_line(cycles: u64, revision: u64) -> str {
     w.finish()
 }
 
-/// The probes tile like the agent: with `config.toml`'s spacing, or none when it cannot be read.
-priv fn configured_spacing() -> spaceman.Spacing needs { std.sys.Env, std.sys.Fs } {
+/// Resolves `config`'s spacing for `output`, querying attached displays only when per-display
+/// gap overrides are configured.
+priv fn resolve_config_spacing(
+    config: spaceman.config.Config,
+    output: spaceman.Rect,
+) -> spaceman.Spacing needs { spaceman.macos.Host } {
+    if !config.has_display_gaps() {
+        return config.spacing()
+    }
+    match try spaceman.macos.Host.outputs() {
+        .Ok(outputs) => outputs.spacing_for(config, output)
+        .Err(_) => config.spacing()
+    }
+}
+
+/// The probes tile like the agent: with `config.toml`'s spacing for `output`, or none when it
+/// cannot be read.
+priv fn configured_spacing_for(
+    output: spaceman.Rect,
+) -> spaceman.Spacing needs { std.sys.Env, std.sys.Fs, spaceman.macos.Host } {
     match try spaceman.store.load_config() {
-        .Ok(config) => config.spacing()
+        .Ok(config) => resolve_config_spacing(config, output)
         .Err(_) => spaceman.Spacing.none()
     }
 }
@@ -450,7 +468,7 @@ priv fn run_retile(
         .Err(error) => fail Error { message: snapshot_error_message(error) }
     }
     let settings = base_settings
-        .with_spacing(configured_spacing())
+        .with_spacing(configured_spacing_for(base_settings.output))
         .with_layout(configured_layout())
     validate_retile_observation(observation, mode)?
     let engine = spaceman.Engine.default()
@@ -511,7 +529,7 @@ priv fn run_watch(
                 .Err(error) => fail Error { message: snapshot_error_message(error) }
             }
         }
-        settings.spacing = configured_spacing()
+        settings.spacing = configured_spacing_for(settings.output)
         settings.layout = configured_layout()
         if initial_window_id is .Some(window_id) {
             let active_scope = match scope.take() {
@@ -574,8 +592,11 @@ priv fn run_persistent(
 
     let engine = spaceman.Engine.default()
     let known_apps = std.BTreeMap.new<spaceman.AppInstanceId, str>()
-    let spacing = configured_spacing()
-    let layout = configured_layout()
+    let loaded_config = (try spaceman.store.load_config()).ok()
+    let layout = match loaded_config {
+        .Some(config) => config.layout()
+        .None => spaceman.LayoutMode.default()
+    }
     let completed_cycles: u64 = 0
 
     while !spaceman.macos.Host.stop_requested() {
@@ -601,7 +622,10 @@ priv fn run_persistent(
             break
         }
         append_absent_applications(mut observation, mut known_apps)
-        settings.spacing = spacing
+        settings.spacing = match loaded_config {
+            .Some(config) => resolve_config_spacing(config, settings.output)
+            .None => spaceman.Spacing.none()
+        }
         settings.layout = layout
         let reconciliation = match try engine.accept(ticket, observation, settings) {
             .Ok(result) => result

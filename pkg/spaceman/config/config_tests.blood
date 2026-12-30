@@ -841,3 +841,95 @@ test "parse_toml populates Error.Kind.Parse with line and column" {
         assert error.column.is_some()
     }
 }
+
+test "per-display gaps parse selectors, inline tables, and omit empty overrides" {
+    assert !Config.default().has_display_gaps()
+    let empty_tables = Config.parse(
+        "version = 1\n[settings.displays.secondary]\n[settings.displays.main.gaps]\n",
+    )?
+    assert !empty_tables.has_display_gaps()
+    assert empty_tables.display_gaps_for(.Main) == .None
+    assert empty_tables.display_gaps_for(.Secondary) == .None
+
+    let source = "version = 1\n[settings.gaps]\ntop = 5\n\n[settings.displays.main.gaps]\ninner = 6\ntop = 0\n\n[settings.displays.secondary]\ngaps = { top = 40, outer = 12 }\n\n[settings.displays.\"Built-in Retina.Display\".gaps]\nbottom = 16\nleft = 4\nright = 8\n\n[settings.displays.\"37D8832A-2D66-02CA-B9F7-8F30A301B230\".gaps]\ntop = 128\ninner = 48\n"
+    let config = Config.parse(source)?
+    assert config.has_display_gaps()
+    assert config.spacing() == spaceman.Spacing { top: 5 }
+    assert config.display_gaps_for(.Main) == .Some(spaceman.Spacing.Gaps {
+        inner: .Some(6)
+        top: .Some(0)
+    })
+    assert config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps {
+        outer: .Some(12)
+        top: .Some(40)
+    })
+    assert config.display_gaps_for(.Preferred("Built-in Retina.Display")) == .Some(spaceman.Spacing.Gaps {
+        bottom: .Some(16)
+        left: .Some(4)
+        right: .Some(8)
+    })
+    assert config.display_gaps_for(.Preferred("37D8832A-2D66-02CA-B9F7-8F30A301B230")) == .Some(spaceman.Spacing.Gaps {
+        inner: .Some(48)
+        top: .Some(128)
+    })
+    assert config.display_gaps_for(.Preferred("Missing")) == .None
+}
+
+test "per-display gaps reject invalid selectors, types, unknown fields, and out-of-range values" {
+    let cases: [(str, str); 11] = [
+        (
+            "[settings.displays.\"\".gaps]\ntop = 10",
+            "settings.displays selector cannot be empty",
+        ),
+        (
+            "[settings.displays.\"   \\t  \".gaps]\ntop = 10",
+            "settings.displays selector cannot be empty",
+        ),
+        (
+            "[settings]\ndisplays = true",
+            "invalid type for `settings.displays`: expected a table, got boolean",
+        ),
+        (
+            "[settings.displays]\nsecondary = 10",
+            "invalid type for `settings.displays.secondary`: expected a table, got integer",
+        ),
+        (
+            "[settings.displays.secondary]\ngaps = []",
+            "invalid type for `settings.displays.secondary.gaps`: expected a table, got array",
+        ),
+        (
+            "[settings.displays.secondary]\nlayout = \"columns\"",
+            "unknown field `layout`, expected `gaps`",
+        ),
+        (
+            "[settings.displays.secondary.gaps]\nbogus = 1",
+            "unknown field `bogus`, expected one of `inner`, `outer`, `top`, `bottom`, `left`, `right`",
+        ),
+        (
+            "[settings.displays.secondary.gaps]\ninner = 49",
+            "settings.displays.secondary.gaps.inner must be between 0 and 48 px, got 49",
+        ),
+        (
+            "[settings.displays.secondary.gaps]\ntop = 129",
+            "settings.displays.secondary.gaps.top must be between 0 and 128 px, got 129",
+        ),
+        (
+            "[settings.displays.secondary.gaps]\ntop = -1",
+            "settings.displays.secondary.gaps.top must be between 0 and 128 px, got -1",
+        ),
+        (
+            "[settings.displays.secondary.gaps]\nouter = 129",
+            "settings.displays.secondary.gaps.outer must be between 0 and 128 px, got 129",
+        ),
+    ]
+    for (body, expected) in cases {
+        let result = try Config.parse("version = 1\n$body\n")
+        assert result.err() == .Some(Error { kind: .Invalid, message: expected.clone() })
+    }
+
+    let unknown_setting = try Config.parse("version = 1\n[settings]\nbogus_key = true\n")
+    assert unknown_setting.is_err()
+    if unknown_setting.err() is .Some(error) {
+        assert error.message.contains("`gaps`, `displays`")
+    }
+}

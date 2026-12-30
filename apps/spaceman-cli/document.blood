@@ -13,7 +13,7 @@ pub enum EditChange {
 @derive(Eq, Show)
 pub struct ConfigDocument {
     pub version: u32 = 1
-    pub settings: SettingsDocument = SettingsDocument {}
+    pub settings: SettingsDocument
     /// `[labs]`: the Lab switches, edited by `spaceman config set|reset labs.<key>`.
     pub labs: Option<spaceman.config.LabsDocument> = .None
     pub rules: Vec<RuleDocument> = []
@@ -24,12 +24,14 @@ pub struct ConfigDocument {
 
 /// Returns the default version-1 empty configuration document.
 pub fn ConfigDocument.default() -> ConfigDocument {
-    ConfigDocument {}
+    ConfigDocument {
+        settings: SettingsDocument.default()
+    }
 }
 
 impl std.Default for ConfigDocument {
     fn default() -> ConfigDocument {
-        ConfigDocument {}
+        ConfigDocument.default()
     }
 }
 
@@ -121,6 +123,30 @@ pub fn GapsDocument.is_empty(gaps: GapsDocument) -> bool {
         && gaps.right.is_none()
 }
 
+/// Writes `gaps` as a JSON object, omitting unset keys.
+pub fn GapsDocument.write_json(gaps: GapsDocument, mut w: std.json.Writer) {
+    w.object { w =>
+        if gaps.inner is .Some(value) {
+            w.field_i64("inner", value)
+        }
+        if gaps.outer is .Some(value) {
+            w.field_i64("outer", value)
+        }
+        if gaps.top is .Some(value) {
+            w.field_i64("top", value)
+        }
+        if gaps.bottom is .Some(value) {
+            w.field_i64("bottom", value)
+        }
+        if gaps.left is .Some(value) {
+            w.field_i64("left", value)
+        }
+        if gaps.right is .Some(value) {
+            w.field_i64("right", value)
+        }
+    }
+}
+
 /// Sparse `[settings]` table as written: only the keys the file sets.
 @derive(Eq, Show)
 pub struct SettingsDocument {
@@ -142,11 +168,20 @@ pub struct SettingsDocument {
     pub single_window_max_height: Option<i64> = .None
     pub workspace_order: Option<Vec<spaceman.WorkspaceId>> = .None
     pub gaps: GapsDocument = GapsDocument {}
+    /// `[settings.displays.<selector>.gaps]`, carried through untouched by CLI edits.
+    pub displays: std.BTreeMap<str, GapsDocument>
+}
+
+/// Returns an empty `[settings]` document.
+pub fn SettingsDocument.default() -> SettingsDocument {
+    SettingsDocument {
+        displays: std.BTreeMap.new()
+    }
 }
 
 impl std.Default for SettingsDocument {
     fn default() -> SettingsDocument {
-        SettingsDocument {}
+        SettingsDocument.default()
     }
 }
 
@@ -172,7 +207,7 @@ priv fn SettingsDocument.has_direct_fields(settings: SettingsDocument) -> bool {
 
 /// Whether every setting and gap key is unset.
 pub fn SettingsDocument.is_empty(settings: SettingsDocument) -> bool {
-    !settings.has_direct_fields() && settings.gaps.is_empty()
+    !settings.has_direct_fields() && settings.gaps.is_empty() && settings.displays.is_empty()
 }
 
 priv fn SettingsDocument.spacing_raw(
@@ -454,6 +489,7 @@ pub struct EffectiveSettings {
     pub single_window_max_height: i32
     pub workspace_order: Vec<spaceman.WorkspaceId>
     pub gaps: EffectiveGaps
+    pub displays: std.BTreeMap<str, GapsDocument>
 }
 
 /// Writes `settings` as a JSON object in exact oracle field order.
@@ -482,6 +518,19 @@ pub fn EffectiveSettings.write_json(settings: EffectiveSettings, mut w: std.json
         })
         w.key("gaps")
         settings.gaps.write_json(mut w)
+        if !settings.displays.is_empty() {
+            let entries = settings.displays.entries_cloned()
+            w.field_object("displays", { w =>
+                for entry in entries {
+                    let selector = entry.0
+                    let gaps = entry.1
+                    w.field_object(selector, { w =>
+                        w.key("gaps")
+                        gaps.write_json(mut w)
+                    })
+                }
+            })
+        }
     }
 }
 
@@ -644,6 +693,7 @@ pub fn ConfigDocument.effective_settings(doc: ConfigDocument) -> EffectiveSettin
             left: spacing.left
             right: spacing.right
         }
+        displays: doc.settings.displays.clone()
     }
 }
 
@@ -1028,31 +1078,66 @@ priv fn decode_document_workspace_id(
     }
 }
 
-priv fn GapsDocument.from_toml(value: toml.Value) -> GapsDocument fails { Error } {
+priv fn GapsDocument.from_toml(value: toml.Value, prefix: str) -> GapsDocument fails { Error } {
     let .Table(entries) = value else {
         let kind = document_toml_kind(value)
-        fail Error { message: "invalid type for `settings.gaps`: expected a table, got $kind" }
+        fail Error { message: "invalid type for `$prefix`: expected a table, got $kind" }
     }
     let gaps = GapsDocument {}
     for entry in entries {
         let key = entry.key
         if key == "inner" {
-            gaps.inner = .Some(decode_document_i64(entry.value, "settings.gaps.inner")?)
+            gaps.inner = .Some(decode_document_i64(entry.value, "$prefix.inner")?)
         } else if key == "outer" {
-            gaps.outer = .Some(decode_document_i64(entry.value, "settings.gaps.outer")?)
+            gaps.outer = .Some(decode_document_i64(entry.value, "$prefix.outer")?)
         } else if key == "top" {
-            gaps.top = .Some(decode_document_i64(entry.value, "settings.gaps.top")?)
+            gaps.top = .Some(decode_document_i64(entry.value, "$prefix.top")?)
         } else if key == "bottom" {
-            gaps.bottom = .Some(decode_document_i64(entry.value, "settings.gaps.bottom")?)
+            gaps.bottom = .Some(decode_document_i64(entry.value, "$prefix.bottom")?)
         } else if key == "left" {
-            gaps.left = .Some(decode_document_i64(entry.value, "settings.gaps.left")?)
+            gaps.left = .Some(decode_document_i64(entry.value, "$prefix.left")?)
         } else if key == "right" {
-            gaps.right = .Some(decode_document_i64(entry.value, "settings.gaps.right")?)
+            gaps.right = .Some(decode_document_i64(entry.value, "$prefix.right")?)
         } else {
-            fail Error { message: "unknown field `$key` in settings.gaps" }
+            fail Error { message: "unknown field `$key` in $prefix" }
         }
     }
     gaps
+}
+
+priv fn decode_document_display_gaps(
+    value: toml.Value,
+) -> std.BTreeMap<str, GapsDocument> fails { Error } {
+    let .Table(entries) = value else {
+        let kind = document_toml_kind(value)
+        fail Error { message: "invalid type for `settings.displays`: expected a table, got $kind" }
+    }
+    let out = std.BTreeMap.new<str, GapsDocument>()
+    for entry in entries {
+        let selector = entry.key
+        if spaceman.trimmed_unicode(selector).is_empty() {
+            fail Error { message: "settings.displays selector cannot be empty" }
+        }
+        let .Table(fields) = entry.value else {
+            let kind = document_toml_kind(entry.value)
+            fail Error {
+                message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
+            }
+        }
+        let gaps = GapsDocument {}
+        for field in fields {
+            let key = field.key
+            if key == "gaps" {
+                gaps = GapsDocument.from_toml(field.value, "settings.displays.$selector.gaps")?
+            } else {
+                fail Error { message: "unknown field `$key` in settings.displays.$selector" }
+            }
+        }
+        if !gaps.is_empty() {
+            out.insert(selector.clone(), move gaps)
+        }
+    }
+    out
 }
 
 priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails { Error } {
@@ -1060,7 +1145,7 @@ priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails 
         let kind = document_toml_kind(value)
         fail Error { message: "invalid type for `settings`: expected a table, got $kind" }
     }
-    let settings = SettingsDocument {}
+    let settings = SettingsDocument.default()
     for entry in entries {
         let key = entry.key
         if key == "hud" {
@@ -1136,7 +1221,9 @@ priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails 
             }
             settings.workspace_order = .Some(move order)
         } else if key == "gaps" {
-            settings.gaps = GapsDocument.from_toml(entry.value)?
+            settings.gaps = GapsDocument.from_toml(entry.value, "settings.gaps")?
+        } else if key == "displays" {
+            settings.displays = decode_document_display_gaps(entry.value)?
         } else {
             fail Error { message: "unknown field `$key` in settings" }
         }
@@ -1263,7 +1350,7 @@ priv fn ConfigDocument.from_toml(value: toml.Value) -> ConfigDocument fails { Er
         fail Error { message: "invalid type for config root: expected a table, got $kind" }
     }
     let version: Option<u32> = .None
-    let settings = SettingsDocument {}
+    let settings = SettingsDocument.default()
     let labs: Option<spaceman.config.LabsDocument> = .None
     let rules: Vec<RuleDocument> = []
     let workspaces: Vec<WorkspaceDocument> = []
@@ -1558,14 +1645,27 @@ priv fn append_settings_toml(mut out: str, settings: SettingsDocument) {
             out.push("workspace_order = $rendered\n")
         }
     }
-    if !settings.gaps.is_empty() {
-        out.push("\n[settings.gaps]\n")
-        append_toml_i64_option(mut out, "inner", settings.gaps.inner)
-        append_toml_i64_option(mut out, "outer", settings.gaps.outer)
-        append_toml_i64_option(mut out, "top", settings.gaps.top)
-        append_toml_i64_option(mut out, "bottom", settings.gaps.bottom)
-        append_toml_i64_option(mut out, "left", settings.gaps.left)
-        append_toml_i64_option(mut out, "right", settings.gaps.right)
+    append_gaps_toml(mut out, "settings.gaps", settings.gaps)
+    append_display_gaps_toml(mut out, settings.displays)
+}
+
+priv fn append_gaps_toml(mut out: str, header: str, gaps: GapsDocument) {
+    if gaps.is_empty() {
+        return
+    }
+    out.push("\n[$header]\n")
+    append_toml_i64_option(mut out, "inner", gaps.inner)
+    append_toml_i64_option(mut out, "outer", gaps.outer)
+    append_toml_i64_option(mut out, "top", gaps.top)
+    append_toml_i64_option(mut out, "bottom", gaps.bottom)
+    append_toml_i64_option(mut out, "left", gaps.left)
+    append_toml_i64_option(mut out, "right", gaps.right)
+}
+
+priv fn append_display_gaps_toml(mut out: str, displays: std.BTreeMap<str, GapsDocument>) {
+    for entry in displays.entries_cloned() {
+        let key = spaceman.config.format_toml_key(entry.0)
+        append_gaps_toml(mut out, "settings.displays.$key.gaps", entry.1)
     }
 }
 
@@ -1596,6 +1696,7 @@ priv fn append_effective_settings_toml(mut out: str, settings: EffectiveSettings
     out.push("bottom = ${settings.gaps.bottom}\n")
     out.push("left = ${settings.gaps.left}\n")
     out.push("right = ${settings.gaps.right}\n")
+    append_display_gaps_toml(mut out, settings.displays)
 }
 
 priv fn append_labs_toml(mut out: str, labs: spaceman.config.LabsDocument) {

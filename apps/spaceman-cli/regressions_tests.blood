@@ -684,3 +684,78 @@ test "cli_errors_escape_control_and_invisible_scalars_like_rust_debug" {
         assert require_stderr(bad_rule)?.contains("no rules found for bundle_id $expected")
     }
 }
+
+test "config_edits_and_show_preserve_per_display_gaps_and_omit_when_absent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-cli-display-gaps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cfg")
+        let path = std.path.join(dir, "config.toml")
+
+        let uuid = "37D8832A-2D66-02CA-B9F7-8F30A301B230"
+        let quoted_name = "Desk \"27\" Display.1"
+        let source = "version = 1\n[settings.gaps]\ntop = 5\n\n[settings.displays.secondary.gaps]\ntop = 40\n\n[settings.displays.\"Built-in Retina Display\".gaps]\ntop = 0\ninner = 6\n\n[settings.displays.\"Desk \\\"27\\\" Display.1\".gaps]\nouter = 12\nbottom = 0\n\n[settings.displays.\"$uuid\".gaps]\nleft = 10\nright = 14\n"
+        write_test_config(dir, path, source)?
+
+        let set_hud = run_command_at(path, "config", ["set", "hud", "false"])?
+        assert set_hud.exit_code == 0
+        let set_top = run_command_at(path, "config", ["set", "gaps.top", "8"])?
+        assert set_top.exit_code == 0
+        let reset_top = run_command_at(path, "config", ["reset", "gaps.top"])?
+        assert reset_top.exit_code == 0
+        let add_rule = run_command_at(path, "rules", ["add", "--app", "com.example.App", "--float"])?
+        assert add_rule.exit_code == 0
+
+        let saved = std.sys.Fs.read_text(path)?
+        let parsed = spaceman.config.Config.parse(saved)?
+        assert !parsed.hud()
+        assert parsed.spacing() == spaceman.Spacing.none()
+        assert parsed.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+        assert parsed.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+            inner: .Some(6)
+            top: .Some(0)
+        })
+        assert parsed.display_gaps_for(.Preferred(quoted_name.clone())) == .Some(spaceman.Spacing.Gaps {
+            outer: .Some(12)
+            bottom: .Some(0)
+        })
+        assert parsed.display_gaps_for(.Preferred(uuid.clone())) == .Some(spaceman.Spacing.Gaps {
+            left: .Some(10)
+            right: .Some(14)
+        })
+
+        let show_toml = require_stdout(run_command_at(path, "config", ["show"])?)?
+        let reparsed = spaceman.config.Config.parse(show_toml)?
+        assert reparsed.display_gaps() == parsed.display_gaps()
+
+        let show_json = parse_stdout_json(run_command_at(path, "config", ["show", "--json"])?)?
+        let displays_json = show_json.get("settings")?.get("displays")?
+        assert displays_json.get("secondary")?.get("gaps")?.get("top")?.as_i64() == .Some(40)
+        assert displays_json.get("Built-in Retina Display")?.get("gaps")?.get("top")?.as_i64() == .Some(0)
+        assert displays_json.get(quoted_name)?.get("gaps")?.get("outer")?.as_i64() == .Some(12)
+        assert displays_json.get(uuid)?.get("gaps")?.get("right")?.as_i64() == .Some(14)
+
+        // Control: config without [settings.displays] omits `displays` from TOML and JSON.
+        let plain_dir = std.path.join(tmp.path(), "plain")
+        let plain_path = std.path.join(plain_dir, "config.toml")
+        write_test_config(plain_dir, plain_path, "version = 1\n[settings]\nhud = false\n")?
+        let plain_set = run_command_at(plain_path, "config", ["set", "gaps.top", "4"])?
+        assert plain_set.exit_code == 0
+        assert !std.sys.Fs.read_text(plain_path)?.contains("displays")
+        let plain_toml = require_stdout(run_command_at(plain_path, "config", ["show"])?)?
+        assert !plain_toml.contains("displays")
+        let plain_json = parse_stdout_json(run_command_at(plain_path, "config", ["show", "--json"])?)?
+        let plain_settings = plain_json.get("settings")?
+        assert (try plain_settings.get("displays")).is_err()
+
+        // Inline displays = { ... } round-trips cleanly through CLI edits.
+        let inline_dir = std.path.join(tmp.path(), "inline")
+        let inline_path = std.path.join(inline_dir, "config.toml")
+        write_test_config(inline_dir, inline_path, "version = 1\n[settings]\ndisplays = { main = { gaps = { top = 40 } } }\n")?
+        let inline_set = run_command_at(inline_path, "config", ["set", "hud", "false"])?
+        assert inline_set.exit_code == 0
+        let inline_parsed = spaceman.config.Config.parse(std.sys.Fs.read_text(inline_path)?)?
+        assert !inline_parsed.hud()
+        assert inline_parsed.display_gaps_for(.Main) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    }
+}

@@ -311,6 +311,12 @@ priv fn move_workspace_to_display(
 
     // Phase 2: lay out moved_workspace on the target display (beneath any
     // displaced workspace) and relocate its on-screen floating windows.
+    if runtime.config.has_display_gaps()
+        && outputs.spacing_for(runtime.config, source_output)
+            != outputs.spacing_for(runtime.config, target_output)
+    {
+        let _ = runtime.exact_spacing_workspaces.insert(moved_workspace)
+    }
     let moved_layout = layout_workspace(mut runtime, moved_workspace, target_output)
     if runtime_is_cancelled(runtime) || moved_layout.blocked {
         if !runtime_is_cancelled(runtime) {

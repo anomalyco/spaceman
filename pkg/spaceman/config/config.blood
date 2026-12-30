@@ -92,6 +92,7 @@ pub struct Config {
     priv workspace_launches: Vec<WorkspaceLaunchSpan>
     priv launch_bundles: Vec<str>
     priv workspace_order: Vec<spaceman.WorkspaceId>
+    priv display_gaps: std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps>
     priv shortcuts: spaceman.Shortcuts
 }
 
@@ -104,6 +105,7 @@ pub fn Config.default() -> Config {
         workspace_launches: []
         launch_bundles: []
         workspace_order: []
+        display_gaps: std.BTreeMap.new()
         shortcuts: spaceman.Shortcuts.default()
     }
 }
@@ -164,6 +166,7 @@ priv struct RawSettings {
     priv single_window_max_height: i64 = 0
     priv workspace_order: Vec<spaceman.WorkspaceId> = []
     priv gaps: RawGaps = RawGaps {}
+    priv displays: Vec<(str, RawGaps)> = []
 }
 
 /// `[settings.gaps]`, read wide so out-of-range values get a clear message.
@@ -289,31 +292,63 @@ priv fn decode_toml_workspace_id(
     }
 }
 
-priv fn RawGaps.from_toml(value: toml.Value) -> RawGaps fails { Error } {
+priv fn RawGaps.from_toml(value: toml.Value, prefix: str) -> RawGaps fails { Error } {
     let .Table(entries) = value else {
         let kind = config_toml_kind(value)
-        fail Error { kind: .Invalid, message: "invalid type for `settings.gaps`: expected a table, got $kind" }
+        fail Error { kind: .Invalid, message: "invalid type for `$prefix`: expected a table, got $kind" }
     }
     let gaps = RawGaps {}
     for entry in entries {
         let key = entry.key
         if key == "inner" {
-            gaps.inner = .Some(decode_toml_i64(entry.value, "settings.gaps.inner")?)
+            gaps.inner = .Some(decode_toml_i64(entry.value, "$prefix.inner")?)
         } else if key == "outer" {
-            gaps.outer = .Some(decode_toml_i64(entry.value, "settings.gaps.outer")?)
+            gaps.outer = .Some(decode_toml_i64(entry.value, "$prefix.outer")?)
         } else if key == "top" {
-            gaps.top = .Some(decode_toml_i64(entry.value, "settings.gaps.top")?)
+            gaps.top = .Some(decode_toml_i64(entry.value, "$prefix.top")?)
         } else if key == "bottom" {
-            gaps.bottom = .Some(decode_toml_i64(entry.value, "settings.gaps.bottom")?)
+            gaps.bottom = .Some(decode_toml_i64(entry.value, "$prefix.bottom")?)
         } else if key == "left" {
-            gaps.left = .Some(decode_toml_i64(entry.value, "settings.gaps.left")?)
+            gaps.left = .Some(decode_toml_i64(entry.value, "$prefix.left")?)
         } else if key == "right" {
-            gaps.right = .Some(decode_toml_i64(entry.value, "settings.gaps.right")?)
+            gaps.right = .Some(decode_toml_i64(entry.value, "$prefix.right")?)
         } else {
             fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `inner`, `outer`, `top`, `bottom`, `left`, `right`" }
         }
     }
     gaps
+}
+
+priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails { Error } {
+    let .Table(entries) = value else {
+        let kind = config_toml_kind(value)
+        fail Error { kind: .Invalid, message: "invalid type for `settings.displays`: expected a table, got $kind" }
+    }
+    let out = Vec.with_capacity<(str, RawGaps)>(entries.len())
+    for entry in entries {
+        let selector = entry.key
+        if spaceman.trimmed_unicode(selector).is_empty() {
+            fail Error { kind: .Invalid, message: "settings.displays selector cannot be empty" }
+        }
+        let .Table(fields) = entry.value else {
+            let kind = config_toml_kind(entry.value)
+            fail Error {
+                kind: .Invalid
+                message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
+            }
+        }
+        let gaps = RawGaps {}
+        for field in fields {
+            let key = field.key
+            if key == "gaps" {
+                gaps = RawGaps.from_toml(field.value, "settings.displays.$selector.gaps")?
+            } else {
+                fail Error { kind: .Invalid, message: "unknown field `$key`, expected `gaps`" }
+            }
+        }
+        out.push((selector.clone(), move gaps))
+    }
+    out
 }
 
 priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } {
@@ -409,9 +444,11 @@ priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } 
             }
             settings.workspace_order = move order
         } else if key == "gaps" {
-            settings.gaps = RawGaps.from_toml(entry.value)?
+            settings.gaps = RawGaps.from_toml(entry.value, "settings.gaps")?
+        } else if key == "displays" {
+            settings.displays = decode_toml_display_gaps(entry.value)?
         } else {
-            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`" }
+            fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`, `displays`" }
         }
     }
     settings
@@ -448,6 +485,65 @@ priv fn RawSettings.spacing(raw: RawSettings) -> spaceman.Spacing fails { Error 
         key.set(mut spacing, resolved)
     }
     spacing
+}
+
+priv fn RawGaps.rewrite_prefix(message: str, prefix: str) -> str {
+    match try std.text.strip_prefix(message, "settings.gaps.") {
+        .Ok(rest) => "$prefix.$rest"
+        .Err(_) => message.clone()
+    }
+}
+
+priv fn RawGaps.check_key(
+    key: spaceman.Spacing.Key,
+    value: Option<i64>,
+    prefix: str,
+) -> Option<i32> fails { Error } {
+    let .Some(raw) = value else { return .None }
+    try {
+        .Some(key.check(raw)?)
+    } catch {
+        spaceman.Spacing.Error { message } => fail Error {
+            kind: .Invalid
+            message: RawGaps.rewrite_prefix(message, prefix)
+        }
+    }
+}
+
+priv fn RawGaps.to_gaps(raw: RawGaps, prefix: str) -> spaceman.Spacing.Gaps fails { Error } {
+    let outer: Option<i32> = match raw.outer {
+        .Some(value) => try {
+            .Some(spaceman.Spacing.check_outer(value)?)
+        } catch {
+            spaceman.Spacing.Error { message } => fail Error {
+                kind: .Invalid
+                message: RawGaps.rewrite_prefix(message, prefix)
+            }
+        }
+        .None => .None
+    }
+    spaceman.Spacing.Gaps {
+        inner: RawGaps.check_key(.Inner, raw.inner, prefix)?
+        outer
+        top: RawGaps.check_key(.Top, raw.top, prefix)?
+        bottom: RawGaps.check_key(.Bottom, raw.bottom, prefix)?
+        left: RawGaps.check_key(.Left, raw.left, prefix)?
+        right: RawGaps.check_key(.Right, raw.right, prefix)?
+    }
+}
+
+priv fn RawSettings.display_gaps(
+    raw: RawSettings,
+) -> std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps> fails { Error } {
+    let out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.Spacing.Gaps>()
+    for entry in raw.displays {
+        let selector = entry.0
+        let gaps = entry.1.to_gaps("settings.displays.$selector.gaps")?
+        if !gaps.is_empty() {
+            out.insert(spaceman.DisplaySelector.parse(selector), gaps)
+        }
+    }
+    out
 }
 
 priv fn RawSettings.swipe_fingers(
@@ -831,6 +927,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
     let swipe_fingers = raw.settings.swipe_fingers(legacy_fingers)?
     let swipe_threshold = raw.settings.swipe_threshold()?
     let spacing = raw.settings.spacing()?
+    let display_gaps = raw.settings.display_gaps()?
     Config {
         settings: AppSettings {
             hud: raw.settings.hud
@@ -856,6 +953,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
         workspace_launches: move workspace_launches
         launch_bundles: move launch_bundles
         workspace_order: move raw.settings.workspace_order
+        display_gaps: move display_gaps
         shortcuts: move shortcuts
     }
 }
@@ -1002,6 +1100,26 @@ pub fn Config.ordered_workspaces(config: Config) -> Vec<spaceman.WorkspaceId> {
 /// Gaps between tiles, outer screen padding, and the lone-window width/height caps.
 pub fn Config.spacing(config: Config) -> spaceman.Spacing {
     config.settings.spacing
+}
+
+/// Whether any non-empty `[settings.displays.<selector>.gaps]` override is configured.
+pub fn Config.has_display_gaps(config: Config) -> bool {
+    !config.display_gaps.is_empty()
+}
+
+/// Non-empty per-display gap overrides keyed by parsed `DisplaySelector`.
+pub fn Config.display_gaps(
+    config: Config,
+) -> view std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps> {
+    config.display_gaps
+}
+
+/// The configured gap override for `selector`, if any.
+pub fn Config.display_gaps_for(
+    config: Config,
+    selector: spaceman.DisplaySelector,
+) -> Option<spaceman.Spacing.Gaps> {
+    config.display_gaps.get_cloned(selector)
 }
 
 priv fn Config.matching_rule_index(

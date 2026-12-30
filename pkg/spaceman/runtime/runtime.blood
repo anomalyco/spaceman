@@ -137,7 +137,7 @@ pub fn WorkspaceRuntime.new(
     }
     let persisted_workspace_state = workspaces.state()
     let exact_spacing_workspaces = std.BTreeSet.new<spaceman.WorkspaceId>()
-    if !config.spacing().is_none() {
+    if !config.spacing().is_none() || config.has_display_gaps() {
         for workspace in spaceman.WorkspaceId.all_slots() {
             let _ = exact_spacing_workspaces.insert(workspace)
         }
@@ -250,10 +250,10 @@ pub fn WorkspaceRuntime.replace_config(
     mut runtime: WorkspaceRuntime,
     move config: spaceman.config.Config,
 ) needs { Backend } {
-    if config.spacing() != runtime.config.spacing() {
-        for workspace in spaceman.WorkspaceId.all_slots() {
-            let _ = runtime.exact_spacing_workspaces.insert(workspace)
-        }
+    if config.spacing() != runtime.config.spacing()
+        || config.display_gaps() != runtime.config.display_gaps()
+    {
+        mark_all_exact_spacing(mut runtime)
     }
     let known: Option<DisplayOutputs> = match display_watch_known_outputs(runtime.displays) {
         .Some(outputs) => .Some(outputs.to_owned())
@@ -301,6 +301,20 @@ pub fn WorkspaceRuntime.replace_config(
     if known is .Some(outputs) {
         sync_display_pools(mut runtime, outputs)
         carry_floats_to_new_homes(mut runtime, homes_before.view_of(), outputs)
+        if runtime.config.has_display_gaps() {
+            let slots = spaceman.WorkspaceId.all_slots()
+            for i in 0..slots.len() {
+                let workspace = slots[i]
+                let after = output_for(runtime.workspaces, workspace, outputs)
+                if i < homes_before.len()
+                    && homes_before[i] != after
+                    && outputs.spacing_for(runtime.config, homes_before[i])
+                        != outputs.spacing_for(runtime.config, after)
+                {
+                    let _ = runtime.exact_spacing_workspaces.insert(workspace)
+                }
+            }
+        }
     }
 }
 

@@ -27,6 +27,31 @@ pub struct Spacing {
     pub single_window_max_height: i32 = 0
 }
 
+/// Sparse per-display gap override from `[settings.displays.<selector>.gaps]`.
+@derive(Copy, Eq, Show)
+pub struct Spacing.Gaps {
+    pub inner: Option<i32> = .None
+    pub outer: Option<i32> = .None
+    pub top: Option<i32> = .None
+    pub bottom: Option<i32> = .None
+    pub left: Option<i32> = .None
+    pub right: Option<i32> = .None
+}
+
+impl std.Default for Spacing.Gaps {
+    fn default() -> Spacing.Gaps { Spacing.Gaps {} }
+}
+
+/// Whether every gap override field is unset.
+pub fn Spacing.Gaps.is_empty(gaps: Spacing.Gaps) -> bool {
+    gaps.inner.is_none()
+        && gaps.outer.is_none()
+        && gaps.top.is_none()
+        && gaps.bottom.is_none()
+        && gaps.left.is_none()
+        && gaps.right.is_none()
+}
+
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum Spacing.Key {
     Inner
@@ -195,6 +220,32 @@ pub fn Spacing.with_edges(spacing: Spacing, padding: i32) -> Spacing {
         right: padding
         ..spacing
     }
+}
+
+/// Layers `gaps` onto `spacing`: `inner` replaces the inner gap, `outer` sets all four edges,
+/// and each explicit edge overrides both `spacing` and `outer` (including `0`). Single-window
+/// width and height caps stay unchanged.
+pub fn Spacing.with_gaps(spacing: Spacing, gaps: Spacing.Gaps) -> Spacing {
+    let out = match gaps.outer {
+        .Some(outer) => spacing.with_edges(outer)
+        .None => spacing
+    }
+    if gaps.inner is .Some(inner) {
+        out.inner = inner
+    }
+    if gaps.top is .Some(top) {
+        out.top = top
+    }
+    if gaps.bottom is .Some(bottom) {
+        out.bottom = bottom
+    }
+    if gaps.left is .Some(left) {
+        out.left = left
+    }
+    if gaps.right is .Some(right) {
+        out.right = right
+    }
+    out
 }
 
 pub fn Spacing.uniform_edges(spacing: Spacing) -> Option<i32> {

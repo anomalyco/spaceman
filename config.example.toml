@@ -65,6 +65,16 @@ outer = 0
 # left = 0
 # right = 0
 
+# Optional per-display gap overrides. Selectors match `[[workspaces]] monitor`: "main",
+# "secondary" (the first non-main display), an exact display name, or a UUID from
+# `spaceman displays` (quote names with spaces or dots). Overrides layer from least to most
+# specific (global -> role -> name -> UUID), and an explicit 0 overrides a non-zero value.
+# [settings.displays.secondary.gaps]
+# top = 40
+#
+# [settings.displays."Built-in Retina Display".gaps]
+# top = 0
+
 # Rules are optional, ordered, and first-match wins. Every matcher present in a
 # rule must match: bundle_id and title exactly, title_contains as a
 # case-insensitive part of the title. Valid actions are "float", "pin",

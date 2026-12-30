@@ -205,6 +205,14 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   types normally) while `ctrl+alt` and `cmd+alt` chords stay on Carbon for Secure Event Input and
   conflict reporting. Opted-in users downgrading to Rust `0.3.11` must remove the `option_key` line
   from `[shortcuts]` (or click Reset to defaults before downgrading).
+- **Per-display gap overrides and 64 pt edge sliders (`#1058`):** adds config-only
+  `[settings.displays.<selector>.gaps]` overrides (reusing `DisplaySelector`: `main`, `secondary`
+  for the first non-main display, exact display name, or UUID from `spaceman displays`), layered
+  global -> role -> name -> UUID with explicit `0` overriding inherited and `outer` values, and
+  raises Settings > Layout screen-edge sliders (`Screen edges`, `Top`, `Bottom`, `Left`, `Right`)
+  from `32` to `64` pt (`Between windows` stays `32` pt; `config.toml` still accepts up to `48`
+  inner and `128` edge). Opted-in users downgrading to Rust `0.3.11` must remove any
+  `[settings.displays...]` tables from `config.toml`.
 - **Own-process focus neutrality, resumed-restart guard, and activation-hold filtering:** Spaceman's
   own PID (such as Settings) leaves `DepartureGuard`, `ResumedFocusGuard`, `shown_focus`, and
   empty-desktop click tracking untouched, so closing Settings on an empty workspace does not snap

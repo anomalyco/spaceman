@@ -298,11 +298,11 @@ priv fn undo_window_arrangement(
     mut runtime: WorkspaceRuntime,
     outputs: Option<view DisplayOutputs>,
 ) -> WorkerResult needs { Backend } {
-    abandon_gesture(mut runtime, outputs)
     if outputs is .Some(known) {
         let known_outputs = known.to_owned()
         runtime_note_outputs(mut runtime, known_outputs)
     }
+    abandon_gesture(mut runtime, outputs)
     let previous = std.mem.replace(mut runtime.arranging, arrange_state_default())
     let windows = previous.undo.entries_cloned()
     // A parked window comes back straight to where it was, not to its tile.
