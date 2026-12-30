@@ -198,6 +198,17 @@ fn minimizing_the_lone_tile_still_stays_on_its_workspace() {
 /// same way; the window server no longer listing it proves the close.
 #[test]
 fn closing_focused_tile_does_not_switch_to_parked_siblings_workspace() {
+    closing_focused_tile_stays_on_its_workspace(false);
+}
+
+/// #1065: macOS hands focus on while the closed tile's animation is still on
+/// screen, so the window server lists it though its app no longer does.
+#[test]
+fn closing_animation_of_focused_tile_does_not_switch_to_parked_siblings_workspace() {
+    closing_focused_tile_stays_on_its_workspace(true);
+}
+
+fn closing_focused_tile_stays_on_its_workspace(animates: bool) {
     let a1 = app_win(1, 10);
     let a2 = app_win(1, 11);
     let b1 = app_win(2, 20);
@@ -234,8 +245,11 @@ fn closing_focused_tile_does_not_switch_to_parked_siblings_workspace() {
 
     // User closes A1 (⌘W); macOS shifts app focus to parked sibling A2.
     let b1_frame = rt.backend.frames[&b1];
-    rt.backend.frames.remove(&a1);
+    let a1_frame = rt.backend.frames.remove(&a1).unwrap();
     rt.backend.server_frames.remove(&a1);
+    if animates {
+        rt.backend.server_frames.insert(a1.clone(), a1_frame);
+    }
     rt.backend.focused = Some(a2.clone());
     rt.backend.frontmost = Some(a2.app.clone());
     rt.backend.observation = Some(crate::NativeObservation {
@@ -251,6 +265,12 @@ fn closing_focused_tile_does_not_switch_to_parked_siblings_workspace() {
 
     rt.cycle(outputs(), &cancelled).unwrap();
 
+    if animates {
+        assert!(rt.is_visible(ws1, &outputs()));
+        assert_eq!(rt.backend.focused.as_ref(), Some(&b1));
+        rt.backend.server_frames.remove(&a1);
+        rt.cycle(outputs(), &cancelled).unwrap();
+    }
     assert!(rt.is_visible(ws1, &outputs()));
     assert!(!rt.is_visible(ws2, &outputs()));
     assert_eq!(rt.workspaces.workspace_of(&a1), None);
@@ -265,6 +285,49 @@ fn closing_focused_tile_does_not_switch_to_parked_siblings_workspace() {
     assert!(rt.is_visible(ws1, &outputs()));
     rt.backend.focused = Some(a2.clone());
     rt.backend.frontmost = Some(a2.app.clone());
+    rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(rt.is_visible(ws2, &outputs()));
+}
+
+/// A window off screen may only be on another macOS desktop, where its app does
+/// not list it either: that is no close, so the parked sibling is followed.
+#[test]
+fn focused_tile_on_another_desktop_does_not_hold_back_its_parked_sibling() {
+    let a1 = app_win(1, 10);
+    let a2 = app_win(1, 11);
+    let ws1 = WorkspaceId::ONE;
+    let ws2 = WorkspaceId::TWO;
+    let backend = FakeBackend {
+        frames: [
+            (a1.clone(), frame(50)),
+            (a2.clone(), main_parked_frame(frame(50))),
+        ]
+        .into(),
+        focused: Some(a1.clone()),
+        frontmost: Some(a1.app.clone()),
+        observation: Some(crate::NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: vec![app_obs(
+                "com.example.AppA",
+                Some(&a1),
+                &[(&a1, frame(50))],
+                &a1.app,
+            )],
+        }),
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime_with_parked(backend, [(a2.clone(), frame(50))]);
+    bind(&mut rt, ws1, &a1);
+    bind(&mut rt, ws2, &a2);
+    let cancelled = AtomicBool::new(false);
+    rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(rt.is_visible(ws1, &outputs()));
+
+    let a1_frame = rt.backend.frames.remove(&a1).unwrap();
+    rt.backend.server_frames.insert(a1.clone(), a1_frame);
+    rt.backend.ordered_out.insert(a1.window_id);
+    rt.backend.focused = Some(a2.clone());
     rt.cycle(outputs(), &cancelled).unwrap();
     assert!(rt.is_visible(ws2, &outputs()));
 }
