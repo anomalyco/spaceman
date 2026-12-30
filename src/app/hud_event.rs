@@ -21,16 +21,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && !self.parked.contains_key(window)
             })
             .map(|(window, workspace)| {
-                let workspace = if self.stays_on_screen(window) {
+                if self.stays_on_screen(window) {
                     *workspace
                 } else {
                     self.workspaces
                         .workspace_of_any(window)
                         .unwrap_or(*workspace)
-                };
-                self.visible_workspace_for_display(workspace, visible, outputs)
+                }
             })
-            .or(self.focus.history().current);
+            .or(self.focus.history().current)
+            .map(|workspace| self.visible_workspace_for_display(workspace, visible, outputs));
         let sections: Vec<_> = outputs
             .ordered()
             .into_iter()
@@ -63,6 +63,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             sections
                 .iter()
                 .position(|(_, current, _)| focused.is_some() && *current == focused)
+                .or_else(|| {
+                    let display_id = &outputs.resolve(self.workspaces.assignment(focused?)).id;
+                    sections
+                        .iter()
+                        .position(|(display, _, _)| display.id == *display_id)
+                })
                 .or_else(|| {
                     sections
                         .iter()

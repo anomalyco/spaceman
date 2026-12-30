@@ -31,6 +31,7 @@ fn checked(path: &str) -> bool {
         || path.starts_with("src/window_overlay")
         || path.starts_with("src/drag_overlay")
         || path.starts_with("src/focus_overlay")
+        || path.starts_with("src/ghost_overlay")
         || path == "src/overlay.rs"
         || path.starts_with("src/switcher")
         || path == "src/panes/layout/preview.rs"
@@ -67,10 +68,83 @@ fn code_lines(text: &str) -> Vec<&str> {
                 None => break,
             }
         }
-        code.push(line.split("//").next().unwrap_or(""));
+        code.push(strip_line_comment(line));
         index += 1;
     }
     code
+}
+
+fn skip_quoted(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_raw_string(bytes: &[u8], mut index: usize, hashes: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && bytes
+                .get(index + 1..index + 1 + hashes)
+                .is_some_and(|tail| tail.iter().all(|&byte| byte == b'#'))
+        {
+            return index + 1 + hashes;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// Returns `line` up to the first `//` line comment outside string or character literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+            b'b' if bytes.get(i + 1) == Some(&b'"') && (i == 0 || !ident(bytes[i - 1])) => {
+                i = skip_quoted(bytes, i + 2);
+            }
+            b'r' | b'b' if i == 0 || !ident(bytes[i - 1]) => {
+                let start = if bytes[i] == b'r' {
+                    i + 1
+                } else if bytes.get(i + 1) == Some(&b'r') {
+                    i + 2
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let mut hashes = 0;
+                while bytes.get(start + hashes) == Some(&b'#') {
+                    hashes += 1;
+                }
+                if bytes.get(start + hashes) == Some(&b'"') {
+                    i = skip_raw_string(bytes, start + hashes + 1, hashes);
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => i = skip_quoted(bytes, i + 1),
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i = (i + 3).min(bytes.len());
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    }
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    line
 }
 
 fn ident(byte: u8) -> bool {
@@ -314,6 +388,7 @@ fn view(p: Paint) -> El {
     for skipped in [
         "src/onboarding/desk.rs",
         "src/hud/pill.rs",
+        "src/ghost_overlay.rs",
         "src/switcher/cards.rs",
         "src/playground.rs",
         "src/panes/layout/preview.rs",
@@ -357,4 +432,17 @@ fn ceilings_only_go_down() {
     assert!(tightened(&counts, &BTreeMap::new()).is_err());
     let text = tightened(&counts, &loose).expect("lowering is allowed");
     assert_eq!(parse_ceilings(&text), exact);
+}
+
+#[test]
+fn double_slash_inside_string_literals_does_not_hide_trailing_violations() {
+    let sample = r##"
+fn view() -> El {
+    let _url = "https://example.com"; row().gap(10.0) // .gap(11.0)
+    let _raw = r#"spaceman://settings/rules"#; row().radius(6.0)
+    let _escaped = "a\"//b"; row().gap(13.0)
+    let _quote_char = '"'; // .gap(15.0)
+}
+"##;
+    assert_eq!(violations("src/view.rs", sample), 3);
 }

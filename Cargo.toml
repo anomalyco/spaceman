@@ -63,6 +63,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSTextAttachment",
   "NSTouch",
   "NSView",
+  "NSWindow",
   "NSWorkspace",
 ] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = [
@@ -144,16 +145,3 @@ unwrap_used = "warn"
 
 [lints]
 workspace = true
-
-# Rune ships patched copies of these crates in its vendor/ folder and expects every app that
-# builds it to apply them: a dependency's [patch] does not reach the workspace that depends on it.
-# Keep the rev in step with the rune crates in agent/Cargo.toml.
-[patch.crates-io]
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }

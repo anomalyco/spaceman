@@ -19,7 +19,7 @@ impl MainThreadAgent {
             return;
         }
         let trusted = macos::accessibility_trusted();
-        self.accessibility = trusted;
+        self.set_accessibility(trusted);
         if !trusted {
             self.setup.note_pending_manual_start(manual);
             self.awaiting_accessibility = true;
@@ -57,11 +57,14 @@ impl MainThreadAgent {
         if let Err(error) = self.input.start() {
             self.last_error = Some(error.clone());
             self.ui_dirty = true;
+            self.next_restore_retry = None;
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
             self.worker.request_restore(RestoreKind::Restore);
             status_item::set_status(&error);
             return;
         }
         self.automatic = true;
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
         self.listen_for_input();
         self.sync_option_click_guard();
         self.cancelled.store(false, Ordering::Release);
@@ -71,6 +74,34 @@ impl MainThreadAgent {
         let status = automatic_started_status(&mut self.last_error, self.scope.automatic_status());
         status_item::set_status(status);
         self.queue_arrangement();
+    }
+
+    pub(super) fn pause_and_restore(&mut self) {
+        self.awaiting_accessibility = false;
+        self.builtin_display.on_manual_pause();
+        self.stop_automatic_and_restore(RestoreKind::Restore);
+        status_item::set_status(if self.worker.is_busy() {
+            "Paused"
+        } else {
+            "Paused · worker unavailable"
+        });
+    }
+
+    fn resume_ending_pause_retries(&mut self) {
+        let saved_retry = controls::end_pause_retries(
+            &mut self.worker,
+            &mut self.next_restore_retry,
+            self.exit_intent.is_some(),
+        );
+        // An explicit start also ends a first-run tour's hold.
+        self.startup_tiling.setup_finished();
+        crate::config::clear_paused_after_skip();
+        self.start_automatic(true);
+        if let Some(previous) = saved_retry
+            && !self.automatic
+        {
+            controls::rearm_pause_retries(&mut self.worker, &mut self.next_restore_retry, previous);
+        }
     }
 
     pub(super) fn drain_actions(&mut self) {
@@ -98,16 +129,13 @@ impl MainThreadAgent {
             }
             match action {
                 Action::Ui(UiAction::ToggleAutomatic) if self.automatic => {
-                    self.awaiting_accessibility = false;
-                    self.builtin_display.on_manual_pause();
-                    self.stop_automatic_and_restore(RestoreKind::Restore);
-                    status_item::set_status(if self.worker.is_busy() {
-                        "Paused"
-                    } else {
-                        "Paused · worker unavailable"
-                    });
+                    self.pause_and_restore();
                 }
-                Action::Ui(UiAction::ToggleAutomatic) if self.worker.is_restoring_or_pending() => {
+                Action::Ui(UiAction::ToggleAutomatic)
+                    if self.worker.is_restoring_or_pending()
+                        && (self.startup_tiling.paused_after_skip()
+                            || !self.worker.is_pause_retry_due()) =>
+                {
                     status_item::set_status("Restoring windows...");
                 }
                 Action::Ui(UiAction::ToggleAutomatic)
@@ -116,18 +144,16 @@ impl MainThreadAgent {
                     self.resume_via_arrange_preview();
                 }
                 Action::Ui(UiAction::ToggleAutomatic) => {
-                    // An explicit start also ends a first-run tour's hold.
-                    self.startup_tiling.setup_finished();
-                    crate::config::clear_paused_after_skip();
-                    self.start_automatic(true);
+                    self.resume_ending_pause_retries();
                 }
-                Action::ResumeAutomatic if self.worker.is_restoring_or_pending() => {
+                Action::ResumeAutomatic
+                    if self.worker.is_restoring_or_pending()
+                        && !self.worker.is_pause_retry_due() =>
+                {
                     status_item::set_status("Restoring windows...");
                 }
                 Action::ResumeAutomatic if !self.automatic => {
-                    self.startup_tiling.setup_finished();
-                    crate::config::clear_paused_after_skip();
-                    self.start_automatic(true);
+                    self.resume_ending_pause_retries();
                 }
                 Action::ResumeAutomatic => {}
                 Action::Ui(UiAction::FinishSetup) => {
@@ -318,7 +344,10 @@ impl MainThreadAgent {
                     debug_assert!(false, "worker UiActions convert to Action::Worker via From");
                 }
                 Action::Worker(action) => {
+                    let swipe_allowed =
+                        self.trackpad_swipe || !matches!(action, WorkerAction::Swipe(..));
                     if self.automatic
+                        && swipe_allowed
                         && crate::app::input::admits_action(&action, self.swipe_fingers, || {
                             (
                                 macos::mouse_down(),

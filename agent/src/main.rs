@@ -14,6 +14,7 @@ mod deep_link;
 mod design_tokens;
 mod drag_overlay;
 mod focus_overlay;
+mod ghost_overlay;
 #[cfg(target_os = "macos")]
 mod host;
 mod hud;
@@ -70,12 +71,15 @@ pub struct Ui {
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
     drag_overlay: Option<drag_overlay::DragOverlayDriver>,
     focus_overlay: Option<focus_overlay::FocusOverlayDriver>,
+    ghost_overlay: Option<ghost_overlay::GhostOverlayDriver>,
     switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
     /// The window overlay's Playground stage.
     pub overlay_preview: Option<window_overlay::OverlayPreview>,
     /// The Desk Switcher's Playground stage.
     pub switcher_preview: Option<switcher::SwitcherPreview>,
+    /// The Ghost Slots overlay's Playground stage.
+    pub ghost_preview: Option<ghost_overlay::GhostPreview>,
     frame_remembered: bool,
     undo_seq: u64,
     pub tour: Option<onboarding::Tour>,
@@ -110,6 +114,8 @@ pub struct Ui {
     pub(crate) per_edge: Option<bool>,
     /// Settings › Shortcuts' recorder.
     pub(crate) shortcut_capture: panes::shortcuts::Capture,
+    /// When `Capture::Saved` was first observed on Rune's clock.
+    pub(crate) shortcut_saved_at: Option<f64>,
     /// Scenes render fixed data and ignore the live agent and file.
     pub(crate) fixture: bool,
 }
@@ -130,10 +136,12 @@ impl Ui {
             window_overlay: None,
             drag_overlay: None,
             focus_overlay: None,
+            ghost_overlay: None,
             switcher_driver: None,
             hud_preview: None,
             overlay_preview: None,
             switcher_preview: None,
+            ghost_preview: None,
             frame_remembered: false,
             undo_seq: 0,
             tour: None,
@@ -153,6 +161,7 @@ impl Ui {
             spacing_draft: None,
             per_edge: None,
             shortcut_capture: panes::shortcuts::Capture::Idle,
+            shortcut_saved_at: None,
             fixture: false,
         }
     }
@@ -190,9 +199,14 @@ impl Ui {
         self.sheet = None;
     }
 
-    pub fn start_tour(&mut self) {
+    fn clear_transient(&mut self) {
         (self.sheet, self.menu, self.drag) = (None, None, None);
+        panes::shortcuts::recorder::cancel(self);
         self.flush_pending_reload();
+    }
+
+    pub fn start_tour(&mut self) {
+        self.clear_transient();
         if self.tour.as_ref().is_some_and(|tour| !tour.flow.manual()) {
             onboarding::sync_now(self);
         } else if !self.fixture && spaceman::config::paused_after_skip() {
@@ -206,10 +220,9 @@ impl Ui {
     /// Opens the Arrange preview board when resuming from a post-skip pause, keeping any
     /// already-open non-manual Arrange preview intact so tile edits are preserved.
     pub fn open_arrange_preview(&mut self) {
-        (self.sheet, self.menu, self.drag) = (None, None, None);
+        self.clear_transient();
         (self.hud_preview, self.overlay_preview) = (None, None);
-        self.switcher_preview = None;
-        self.flush_pending_reload();
+        (self.switcher_preview, self.ghost_preview) = (None, None);
         let keep_existing = self.tour.as_ref().is_some_and(|tour| {
             !tour.flow.manual() && tour.flow.step() == onboarding::Step::Arrange
         });
@@ -230,10 +243,7 @@ impl Ui {
 
     pub fn select_pane(&mut self, pane: Pane) {
         self.pane = pane;
-        self.menu = None;
-        self.sheet = None;
-        self.drag = None;
-        self.flush_pending_reload();
+        self.clear_transient();
         self.highlight_lab = None;
         self.highlight_feature = None;
         if pane == Pane::Workspaces {
@@ -396,7 +406,7 @@ impl Ui {
             }
         }
         for workspace in spaceman::WorkspaceId::all() {
-            if let Some(bundle_id) = self.doc.launch(workspace) {
+            for bundle_id in self.doc.launches(workspace) {
                 self.apps.get(&bundle_id);
             }
         }
@@ -500,6 +510,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
         ui.frame_remembered = rune_mac::remember_frame("Spaceman");
     }
     let mut changed = onboarding::poll(ui, tx);
+    changed |= panes::shortcuts::recorder::poll(ui, clock, tx);
     changed |= panes::workspaces::poll_displays(ui, clock);
     changed |= map::poll_default_floats(ui, clock);
     changed |= ui.activity.poll(
@@ -507,14 +518,15 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             && ui.tour.is_none()
             && ui.hud_preview.is_none()
             && ui.overlay_preview.is_none()
-            && ui.switcher_preview.is_none(),
+            && ui.switcher_preview.is_none()
+            && ui.ghost_preview.is_none(),
         ui.fixture,
     );
     let Some(bridge) = ui.bridge.clone() else {
         return changed;
     };
-    let news = bridge.take_news();
-    if let Some(mut snapshot) = news.snapshot {
+    let mut news = bridge.take_news();
+    if let Some(mut snapshot) = news.snapshot.take() {
         onboarding::filter_agent_snapshot(ui, &mut snapshot);
         if let Some(driver) = &ui.hud_driver {
             driver.set_enabled(snapshot.hud);
@@ -525,50 +537,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             changed |= onboarding::poll(ui, tx);
         }
     }
-    if let (Some(switcher_state), Some(driver)) = (news.switcher, &ui.switcher_driver) {
-        if switcher_state.open
-            && let Some(hud) = &ui.hud_driver
-        {
-            hud.dismiss();
-        }
-        driver.apply(switcher_state);
-    }
-    let switcher_open = ui
-        .switcher_driver
-        .as_ref()
-        .is_some_and(switcher::SwitcherDriver::is_open);
-    if !switcher_open
-        && let Some(hud_scrub) = news.hud_scrub
-        && let Some(driver) = &ui.hud_driver
-    {
-        driver.scrub(hud_scrub);
-    }
-    if !switcher_open
-        && let Some(hud_event) = news.hud
-        && let Some(driver) = &ui.hud_driver
-    {
-        driver.trigger(hud_event);
-    }
-    if let Some(toast) = news.toast
-        && let Some(driver) = &ui.hud_driver
-    {
-        driver.trigger_toast(toast);
-    }
-    if let Some(overlay) = news.window_overlay
-        && let Some(driver) = &ui.window_overlay
-    {
-        driver.apply(overlay);
-    }
-    if let Some(drag_outline) = news.drag_outline
-        && let Some(driver) = &ui.drag_overlay
-    {
-        driver.apply(drag_outline);
-    }
-    if let Some(focus_cues) = news.focus_cues
-        && let Some(driver) = &ui.focus_overlay
-    {
-        driver.apply(focus_cues);
-    }
+    overlay::apply_news(ui, &mut news);
     if let Some(inventory) = news.inventory {
         changed |= onboarding::inventory(ui, inventory);
     }
@@ -621,10 +590,7 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_close(ui: &mut Ui, _tx: &mut Tx) {
-    ui.drag = None;
-    ui.menu = None;
-    ui.sheet = None;
-    ui.flush_pending_reload();
+    ui.clear_transient();
     // Closing the setup window dismisses the tour. A first-run tour closed before
     // Arrange & start or Skip leaves the windows where they are, paused (`onboarding::finish`).
     onboarding::dismiss(ui);
@@ -642,29 +608,28 @@ fn on_reopen(ui: &mut Ui, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
 }
 
 fn spec() -> AppSpec<Ui> {
-    AppSpec {
-        title: "Spaceman",
-        size: controls::WINDOW.size,
-        min_size: Some(controls::WINDOW.min),
-        init: playground::blank_fixture,
-        view: view::view,
-        scenes: playground::scenes(),
-        fonts: rune_theme_opencode::FONTS,
-        families: rune_theme_opencode::FAMILIES,
-        setup: Some(setup),
-        poll: Some(poll),
-        on_key: Some(on_key),
-    }
+    let mut spec = AppSpec::new(
+        "Spaceman",
+        controls::WINDOW.size,
+        playground::blank_fixture,
+        view::view,
+    );
+    spec.min_size = Some(controls::WINDOW.min);
+    spec.scenes = playground::scenes();
+    spec.fonts = rune_theme_opencode::FONTS;
+    spec.families = rune_theme_opencode::FAMILIES;
+    spec.setup = Some(setup);
+    spec.poll = Some(poll);
+    spec.on_key = Some(on_key);
+    spec
 }
 
 /// Settings resizes freely, but never below `WINDOW.min`: a titlebar double click or a
 /// dragged edge can then make the window bigger, while every row keeps fitting.
 fn window_options() -> rune::WindowOptions {
-    rune::WindowOptions {
-        min_size: Some(controls::WINDOW.min),
-        resizable: true,
-        ..Default::default()
-    }
+    rune::WindowOptions::default()
+        .min_size(controls::WINDOW.min)
+        .resizable(true)
 }
 
 fn base_app() -> rune::App<Ui> {
@@ -726,6 +691,7 @@ pub(crate) fn live_app(
     let overlay = window_overlay::install(&mut app, &send, shared_apps.clone());
     let drag_overlay = drag_overlay::install(&mut app);
     let focus_overlay = focus_overlay::install(&mut app);
+    let ghost_overlay = ghost_overlay::install(&mut app, shared_apps.clone());
     let switcher_bridge = hud_bridge.clone();
     let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
         switcher::SwitcherAction::Hover(selection) => {
@@ -761,6 +727,7 @@ pub(crate) fn live_app(
         ui.window_overlay = Some(overlay);
         ui.drag_overlay = Some(drag_overlay);
         ui.focus_overlay = Some(focus_overlay);
+        ui.ghost_overlay = Some(ghost_overlay);
         ui.switcher_driver = Some(switcher_driver);
         false
     });
@@ -946,5 +913,29 @@ mod tests {
         assert!(!ui.doc.labs().activity && !ui.doc.labs().scratchpad);
         ui.edit(|doc| doc.set_lab(LabFeature::WindowOverlay, false));
         assert!(!ui.doc.labs().window_overlay);
+    }
+
+    #[test]
+    fn switching_panes_and_closing_settings_cancel_shortcut_capture() {
+        let mut ui = playground::blank_fixture();
+        ui.select_pane(Pane::Shortcuts);
+        panes::shortcuts::recorder::begin(&mut ui, "focus-left");
+        assert_eq!(ui.shortcut_capture.listening(), Some("focus-left"));
+
+        ui.select_pane(Pane::General);
+        assert_eq!(ui.shortcut_capture, panes::shortcuts::Capture::Idle);
+
+        panes::shortcuts::recorder::begin(&mut ui, "float");
+        assert_eq!(ui.shortcut_capture.listening(), Some("float"));
+        let mut tx = Tx::default();
+        on_close(&mut ui, &mut tx);
+        assert_eq!(ui.shortcut_capture, panes::shortcuts::Capture::Idle);
+        assert_eq!(ui.shortcut_saved_at, None);
+
+        ui.shortcut_capture = panes::shortcuts::Capture::Saved { action: "float" };
+        ui.shortcut_saved_at = Some(1.0);
+        ui.select_pane(Pane::Rules);
+        assert_eq!(ui.shortcut_capture, panes::shortcuts::Capture::Idle);
+        assert_eq!(ui.shortcut_saved_at, None);
     }
 }

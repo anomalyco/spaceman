@@ -12,6 +12,12 @@ pub(in crate::app) const ASYNC_BOUNCE_SETTLE: Duration = Duration::from_millis(5
 /// each cycle), preventing infinite resize-fight flicker loops.
 pub(in crate::app) const APPLY_ATTEMPT_LIMIT: u8 = 3;
 
+/// Initial retry cooldown after a transient `ApplyOutcome::Unavailable` (such as
+/// `kAXErrorCannotComplete` during app startup), doubling per consecutive failure
+/// on the same target up to `UNAVAILABLE_RETRY_MAX`.
+pub(in crate::app) const UNAVAILABLE_RETRY_BASE: Duration = Duration::from_millis(250);
+pub(in crate::app) const UNAVAILABLE_RETRY_MAX: Duration = Duration::from_secs(8);
+
 /// Points within which a clamped frame's edge meets a display's edge.
 const DISPLAY_EDGE_TOLERANCE: i32 = 2;
 
@@ -19,6 +25,13 @@ const DISPLAY_EDGE_TOLERANCE: i32 = 2;
 pub(in crate::app) struct AppliedFrame {
     pub(in crate::app) target: crate::Rect,
     pub(in crate::app) at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::app) struct UnavailableRetry {
+    pub(in crate::app) target: crate::Rect,
+    pub(in crate::app) attempts: u8,
+    pub(in crate::app) retry_at: Instant,
 }
 
 impl AppliedFrame {
@@ -39,10 +52,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let constrained = &mut state.constrained;
         let applied = &mut state.applied;
         let attempts = &mut state.apply_attempts;
+        let unavailable = &mut state.unavailable_retry;
         for result in results {
             match (result.outcome, result.actual) {
                 (macos::ApplyOutcome::Constrained, Some(actual)) => {
                     applied.remove(&result.window);
+                    unavailable.remove(&result.window);
                     if !clamped_to_departed_display(displays, result.target, actual) {
                         constrained.insert(result.window.clone(), (result.target, actual));
                     }
@@ -50,6 +65,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 (macos::ApplyOutcome::Applied, _) => {
                     constrained.remove(&result.window);
+                    unavailable.remove(&result.window);
                     if attempts
                         .get(&result.window)
                         .is_some_and(|(target, _)| *target != result.target)
@@ -68,12 +84,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     applied.remove(&result.window);
                     constrained.remove(&result.window);
                     attempts.remove(&result.window);
+                    unavailable.remove(&result.window);
                 }
                 (macos::ApplyOutcome::Deferred, _) => {
                     applied.remove(&result.window);
                 }
-                _ => {
+                (macos::ApplyOutcome::Unavailable, _) => {
                     applied.remove(&result.window);
+                    record_unavailable_retry(unavailable, &result.window, result.target, now);
+                }
+                (macos::ApplyOutcome::Constrained, None) => {
+                    applied.remove(&result.window);
+                    unavailable.remove(&result.window);
                     record_apply_attempt(attempts, workspace, &result.window, result.target);
                 }
             }
@@ -124,4 +146,33 @@ pub(in crate::app) fn record_apply_attempt(
             APPLY_ATTEMPT_LIMIT
         );
     }
+}
+
+pub(in crate::app) fn unavailable_retry_delay(attempts: u8) -> Duration {
+    let shift = u32::from(attempts.saturating_sub(1)).min(16);
+    UNAVAILABLE_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(UNAVAILABLE_RETRY_MAX)
+}
+
+fn record_unavailable_retry(
+    retries: &mut HashMap<crate::PhysicalWindowId, UnavailableRetry>,
+    window: &crate::PhysicalWindowId,
+    target: crate::Rect,
+    now: Instant,
+) {
+    let previous = retries
+        .get(window)
+        .filter(|existing| existing.target == target)
+        .map_or(0, |existing| existing.attempts);
+    let attempts = previous.saturating_add(1);
+    let retry_at = now + unavailable_retry_delay(attempts);
+    retries.insert(
+        window.clone(),
+        UnavailableRetry {
+            target,
+            attempts,
+            retry_at,
+        },
+    );
 }

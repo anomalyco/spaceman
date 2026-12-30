@@ -75,11 +75,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// parked window is due a re-park against them.
     pub(super) fn note_outputs(&mut self, outputs: &macos::DisplayOutputs) {
         let first_seen = self.displays.known.is_none();
-        let changed = self
-            .displays
-            .known
-            .as_ref()
-            .is_some_and(|known| !known.frames().eq(outputs.frames()));
+        let changed = self.displays.known.as_ref().is_some_and(|known| {
+            !known
+                .displays()
+                .iter()
+                .map(|display| (&display.id, display.frame))
+                .eq(outputs
+                    .displays()
+                    .iter()
+                    .map(|display| (&display.id, display.frame)))
+        });
         if changed {
             // Keep what went away: a window still sitting there, on no remaining
             // display, was stranded by the change rather than hidden by its app.
@@ -259,6 +264,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// (the app is briefly inaccessible) stays due and is retried next time.
     pub(super) fn follow_displays(&mut self, outputs: &macos::DisplayOutputs) {
         self.note_outputs(outputs);
+        if self.backend.displays_asleep() || self.backend.screen_locked() {
+            return;
+        }
         let due: Vec<_> = self.parked.awaiting_display().cloned().collect();
         if due.is_empty() {
             return;
@@ -596,8 +604,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Pure recovery target for a parked window entering a live workspace.
     ///
-    /// When a parked float's recorded display is unplugged (or absent after
-    /// restart and off every connected display), or when an oversized float's
+    /// When a parked window's recorded display is unplugged (or absent after
+    /// restart and off every connected display), or when an oversized window's
     /// center lies outside every connected display, clamps onto its owning
     /// workspace's current display (`output_for`) without mutating `self.parked`
     /// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and
@@ -608,7 +616,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
     ) -> Option<crate::Rect> {
         self.recovery_target_with(window, Some(outputs), |outputs| {
-            self.workspaces.floating_workspace_of(window).map_or_else(
+            self.workspaces.workspace_of_any(window).map_or_else(
                 || outputs.main().frame,
                 |owner| output_for(&self.workspaces, owner, outputs),
             )

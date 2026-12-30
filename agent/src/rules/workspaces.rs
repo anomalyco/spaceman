@@ -2,7 +2,7 @@
 //! display assignments (`monitor`) and switch-triggered app launches (`launch`).
 
 use spaceman::WorkspaceId;
-use toml_edit::{ArrayOfTables, InlineTable, Item, Table, TableLike, Value, value};
+use toml_edit::{Array, ArrayOfTables, InlineTable, Item, Table, TableLike, Value, value};
 
 use super::{
     Doc, Place, push_inline_table, set_table_item, string, table_workspace, workspace_value,
@@ -14,9 +14,34 @@ impl Doc {
         self.workspace_field(workspace, "monitor")
     }
 
-    /// The bundle ID `workspace` launches on switch when closed (`launch = "..."`), if set.
+    /// Every bundle ID `workspace` launches on switch when closed (`launch = "..."` or `[...] `).
+    pub fn launches(&self, workspace: WorkspaceId) -> Vec<String> {
+        let item = match self.doc.get("workspaces") {
+            Some(Item::ArrayOfTables(tables)) => tables
+                .iter()
+                .find(|table| table_workspace(*table) == Some(workspace))
+                .and_then(|table| table.get("launch")),
+            Some(Item::Value(Value::Array(entries))) => entries
+                .iter()
+                .filter_map(Value::as_inline_table)
+                .find(|table| table_workspace(*table) == Some(workspace))
+                .and_then(|table| TableLike::get(table, "launch")),
+            _ => None,
+        };
+        match item.and_then(Item::as_value) {
+            Some(Value::String(bundle_id)) => vec![bundle_id.value().clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The primary bundle ID `workspace` launches on switch when closed, if set.
     pub fn launch(&self, workspace: WorkspaceId) -> Option<String> {
-        self.workspace_field(workspace, "launch")
+        self.launches(workspace).into_iter().next()
     }
 
     fn workspace_field(&self, workspace: WorkspaceId, key: &str) -> Option<String> {
@@ -80,22 +105,48 @@ impl Doc {
         let has_launch = self.launch(workspace).is_some();
         let keep_named =
             workspace.letter().is_some() && !self.has_workspace_route(workspace) && !has_launch;
-        self.edit_workspace_field(workspace, "monitor", monitor, has_launch, keep_named);
+        self.edit_workspace_field(
+            workspace,
+            "monitor",
+            monitor.map(Value::from),
+            has_launch,
+            keep_named,
+        );
     }
 
-    /// Sets or clears the bundle ID `workspace` launches on switch when closed.
+    /// Sets or clears the single bundle ID `workspace` launches on switch when closed.
     pub fn set_launch(&mut self, workspace: WorkspaceId, launch: Option<&str>) {
+        match launch {
+            Some(bundle_id) => self.set_launches(workspace, &[bundle_id.to_owned()]),
+            None => self.set_launches(workspace, &[]),
+        }
+    }
+
+    /// Sets or clears the ordered bundle IDs `workspace` launches on switch when closed,
+    /// writing a plain string when `launches.len() == 1` and a TOML array for two or more.
+    pub fn set_launches(&mut self, workspace: WorkspaceId, launches: &[String]) {
         let has_monitor = self.monitor(workspace).is_some();
         let keep_named =
             workspace.letter().is_some() && !self.has_workspace_route(workspace) && !has_monitor;
-        self.edit_workspace_field(workspace, "launch", launch, has_monitor, keep_named);
+        let next = match launches {
+            [] => None,
+            [only] => Some(Value::from(only.as_str())),
+            many => {
+                let mut array = Array::new();
+                for bundle_id in many {
+                    array.push(bundle_id.as_str());
+                }
+                Some(Value::Array(array))
+            }
+        };
+        self.edit_workspace_field(workspace, "launch", next, has_monitor, keep_named);
     }
 
     fn edit_workspace_field(
         &mut self,
         workspace: WorkspaceId,
         field: &str,
-        next_value: Option<&str>,
+        next_value: Option<Value>,
         has_other_field: bool,
         keep_named_on_main: bool,
     ) {
@@ -142,7 +193,7 @@ impl Doc {
                 (None, Some(val)) => {
                     let mut table = InlineTable::new();
                     TableLike::insert(&mut table, "workspace", workspace_value(workspace));
-                    table.insert(field, Value::from(val));
+                    table.insert(field, val);
                     push_inline_table(entries, table);
                     None
                 }

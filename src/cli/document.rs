@@ -10,7 +10,7 @@ use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
         Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows,
-        UpdateChannel, config_path, lock_config, write_config_atomic,
+        UpdateChannel, WorkspaceLaunch, config_path, lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
     swipe::{Fingers, SwipeThreshold},
@@ -182,10 +182,18 @@ impl SettingsDoc {
 
     /// The spacing the file asks for, every unset key at its fallback.
     pub(crate) fn effective_spacing(&self) -> Spacing {
-        let mut doc = self.clone();
         let mut spacing = Spacing::NONE;
         for key in SpacingKey::ALL {
-            let value = match *doc.spacing_slot(key) {
+            let raw = match key {
+                SpacingKey::Inner => self.gaps.inner,
+                SpacingKey::Top => self.gaps.top,
+                SpacingKey::Bottom => self.gaps.bottom,
+                SpacingKey::Left => self.gaps.left,
+                SpacingKey::Right => self.gaps.right,
+                SpacingKey::SingleWindowMaxWidth => self.single_window_max_width,
+                SpacingKey::SingleWindowMaxHeight => self.single_window_max_height,
+            };
+            let value = match raw {
                 Some(value) => i32::try_from(value).unwrap_or(0),
                 None => key.fallback(self.outer()),
             };
@@ -302,7 +310,7 @@ pub(crate) struct WorkspaceDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch: Option<String>,
+    pub launch: Option<WorkspaceLaunch>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -559,11 +567,11 @@ impl ConfigDoc {
             .and_then(|entry| entry.monitor.as_deref())
     }
 
-    pub(crate) fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+    pub(crate) fn workspace_launch_spec(&self, workspace: WorkspaceId) -> Option<&WorkspaceLaunch> {
         self.workspaces
             .iter()
             .find(|entry| entry.workspace == workspace)
-            .and_then(|entry| entry.launch.as_deref())
+            .and_then(|entry| entry.launch.as_ref())
     }
 
     pub(crate) fn active_workspaces(&self) -> Vec<WorkspaceId> {

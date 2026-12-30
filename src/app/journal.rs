@@ -44,6 +44,9 @@ pub(super) struct JournalState {
     last_snapshot: Option<Instant>,
     pub(super) last_check: Option<Instant>,
     pub(super) observation: Option<crate::NativeObservation>,
+    /// Parked windows left behind by the previous `RestoreAll` when every
+    /// remaining failure was cross-Space inaccessible, suppressing repeat spam (#968).
+    last_restore_all_inaccessible: Option<HashSet<crate::PhysicalWindowId>>,
     tracker: AnomalyTracker,
 }
 
@@ -95,6 +98,28 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         });
     }
 
+    /// Journals a `RestoreAll` pass, skipping repeated passes where nothing was
+    /// restored or newly failed and the exact same already-inaccessible set
+    /// remains parked (#968).
+    pub(super) fn journal_restore_all(
+        &mut self,
+        requested: usize,
+        failed: usize,
+        inaccessible: usize,
+        all_previously_inaccessible: bool,
+    ) {
+        let current = (failed == 0 && inaccessible > 0)
+            .then(|| self.parked.keys().cloned().collect::<HashSet<_>>());
+        let unchanged = current.is_some()
+            && inaccessible == requested
+            && all_previously_inaccessible
+            && self.journal.last_restore_all_inaccessible == current;
+        self.journal.last_restore_all_inaccessible = current;
+        if !unchanged {
+            self.journal_restore("restore all", requested, failed + inaccessible);
+        }
+    }
+
     /// The user noticed something wrong. Mark the moment with a full snapshot
     /// of what the screen held when the mark was accepted, even if a busy
     /// switch settled since (#715); the arrangement check that follows every
@@ -138,15 +163,40 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Compare the model with the window server and journal what changed.
     pub(super) fn check_arrangement(&mut self, outputs: &macos::DisplayOutputs) {
+        // Behind the lock screen, while displays sleep, or while Mission Control,
+        // App Exposé, or a macOS Space slide is active, WindowServer reports scaled
+        // thumbnails or transition frames that Spaceman intentionally holds off on.
+        if self.backend.displays_asleep()
+            || self.backend.screen_locked()
+            || self.space_transition_until().is_some()
+        {
+            self.journal.tracker.clear_pending();
+            return;
+        }
         if self.journal.last_check.is_some_and(|checked| {
             self.backend.now().saturating_duration_since(checked) < JOURNAL_CHECK_INTERVAL
         }) {
+            return;
+        }
+        let mc_clear = self
+            .cycle_cues_cache
+            .as_ref()
+            .is_some_and(|cache| cache.mission_control_clear);
+        if !mc_clear && self.backend.mission_control_active(outputs) {
+            self.journal.tracker.clear_pending();
             return;
         }
         let Some(server_frames) = self.backend.window_server_frames() else {
             return;
         };
         let now = self.backend.now();
+        if self.journal.last_check.is_some_and(|checked| {
+            now.saturating_duration_since(checked) > crate::journal::ANOMALY_SETTLE
+        }) {
+            // An unchecked gap (such as sleep or a locked screen with no cycles)
+            // must not let a pre-gap transient fire immediately on the first wake check.
+            self.journal.tracker.clear_pending();
+        }
         self.journal.last_check = Some(now);
         let visible = self.visible_workspaces(outputs);
         let windows = self.arranged_windows(&server_frames);

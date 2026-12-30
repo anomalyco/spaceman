@@ -83,10 +83,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let is_shown =
             |workspace: WorkspaceId| visible.iter().any(|shown| shown.workspace == workspace);
         let now = self.backend.now();
-        let (target, late) = match self.focus.sibling_target(now, reported) {
-            Some(target) => (target, false),
+        let (target, late) = match self
+            .focus
+            .sibling_target(now, reported)
+            .and_then(|target| Some((target, self.focus.in_flight(now)?.issued_at)))
+        {
+            Some((target, issued_at)) if !self.input_since_or(now, issued_at, false) => {
+                (target, false)
+            }
+            Some(_) => return,
             None => match self.focus.late_sibling_target(now, reported) {
-                Some((target, issued_at)) if !self.input_since(now, issued_at) => (target, true),
+                Some((target, issued_at)) if !self.input_since_or(now, issued_at, true) => {
+                    (target, true)
+                }
                 _ => return,
             },
         };
@@ -134,11 +143,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let _: bool = self.backend.focus_window(&target);
     }
 
-    /// Whether the user pressed a key or clicked since `since`. With no
-    /// reading it may have been, so a late report is followed as before.
-    fn input_since(&mut self, now: Instant, since: Instant) -> bool {
+    /// Whether the user pressed a key or clicked since `since`. When the
+    /// backend has no reading, `when_unknown` applies (`false` while a request
+    /// is still in flight so backends without input timing still guard #534/#591,
+    /// `true` for a late handoff after `FOCUS_SETTLE` so it is followed).
+    fn input_since_or(&mut self, now: Instant, since: Instant, when_unknown: bool) -> bool {
         let Some(input) = self.backend.recent_input() else {
-            return true;
+            return when_unknown;
         };
         let elapsed = now.saturating_duration_since(since).as_secs_f64();
         input.key_down.min(input.mouse_down) < elapsed
@@ -178,6 +189,23 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let closed =
             server_snapshot.is_some_and(|frames| !frames.contains_key(&previous.window_id));
         if !closed && !self.backend.confirms_set_aside(&previous) {
+            return false;
+        }
+        // A window no observation ever listed is transient chrome such as a
+        // profile or account menu: it closes because the user picked an entry,
+        // and the focus that follows is theirs (#970). With no focused window
+        // there is no concrete destination yet, so stay put, quietly since this
+        // repeats every cycle, until a focused window is reported.
+        if closed && !self.focus.was_listed(&previous) {
+            if focused.is_none() {
+                return true;
+            }
+            log_event!(
+                "focus follow: unobserved {:?} closed on workspace {}; following {:?}",
+                previous,
+                previous_workspace,
+                focused
+            );
             return false;
         }
         // A closed window comes back from no unhide, so only a set-aside one
@@ -230,6 +258,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         true
+    }
+
+    /// Notes whether `observation` lists the shown focus (and a guarded
+    /// departure) as a window. An app whose observation is incomplete proves
+    /// nothing, so its windows count as listed and stay guarded as before.
+    pub(in crate::app) fn note_listed_focus(&mut self, observation: &crate::NativeObservation) {
+        self.focus.note_listed_focus(|window| {
+            observation
+                .applications
+                .iter()
+                .find(|app| app.app_id() == &window.app)
+                .is_none_or(|app| match app {
+                    crate::AppObservation::Complete { windows, .. } => {
+                        windows.iter().any(|observed| observed.id == *window)
+                    }
+                    _ => true,
+                })
+        });
     }
 
     /// Records `window` as the live shown focus on the workspace currently

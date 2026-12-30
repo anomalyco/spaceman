@@ -1,7 +1,8 @@
 //! Bounded restoration before a quit or an AppKit termination.
 //!
 //! Quitting (`⌘Q`, `spaceman ctl quit`, a signal) and AppKit termination (logout, restart,
-//! shutdown) restore every parked window first. Restoration can stall: while the screen is
+//! shutdown) restore every reachable parked window first (inaccessible ones stay saved in
+//! `parked-windows.json` for the next launch). Restoration can stall: while the screen is
 //! locked Accessibility reports every window gone, and an app may clamp or refuse the move.
 //! Without a bound the 1 s retry runs forever and the Mac can't log out. After
 //! [`QUIT_RESTORE_DEADLINE`] Spaceman stops retrying and exits anyway. Nothing is lost: a
@@ -139,7 +140,9 @@ impl MainThreadAgent {
     }
 
     /// Quitting with an update ready installs it for the next launch. Called
-    /// only once every parked window is restored; a failure never holds the quit.
+    /// only once every reachable parked window is restored (inaccessible ones
+    /// stay saved in `parked-windows.json` for the next launch); a failure
+    /// never holds the quit.
     pub(super) fn install_update_on_quit(&self) {
         match self.updater.install_on_quit() {
             Some(Ok(version)) => log_event!("update {version} installed; it starts next launch"),
@@ -150,9 +153,144 @@ impl MainThreadAgent {
 
     /// The update couldn't be installed after windows were restored: stay
     /// running and resume tiling as it was.
-    pub(super) fn update_failed(&mut self, error: &str) {
+    pub(super) fn update_failed(&mut self, error: &str, inaccessible: usize) {
         log_event!("update install failed: {error}");
-        self.finish_update_without_exit(format!("{UPDATE_FAILED_PREFIX}{error}"), true);
+        self.finish_update_without_exit(
+            format!("{UPDATE_FAILED_PREFIX}{error}"),
+            true,
+            inaccessible,
+        );
+    }
+
+    /// Handles a completed `WorkerResult::Restored` for exits, paused
+    /// inaccessible-only backoff (#968), and full restoration.
+    pub(super) fn handle_restored(
+        &mut self,
+        failed: usize,
+        inaccessible: usize,
+    ) -> Option<TickOutcome> {
+        if self.worker.is_cancelling_restore() {
+            self.finish_cancelled_restore();
+            return None;
+        }
+        if failed > 0 {
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+            self.worker.defer_restore_retry();
+            self.next_restore_retry = Some(Instant::now() + RESTORE_RETRY_INTERVAL);
+            status_item::set_status(&format!("Restoring windows · {failed} failed"));
+            return None;
+        }
+        if let Some(intent) = self.exit_intent {
+            if inaccessible > 0 {
+                log_event!(
+                    "{inaccessible} inaccessible parked window(s) remain saved in parked-windows.json for the next launch"
+                );
+            }
+            self.next_restore_retry = None;
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+            return match intent {
+                // Every reachable parked window is back on screen: only now may
+                // the bundle be swapped and Spaceman relaunch into it.
+                ExitIntent::Update => match self.updater.install() {
+                    Ok(crate::updater::InstallOutcome::Installed(version)) => {
+                        log_event!("update {version} installed; relaunching");
+                        self.worker.stop();
+                        termination::allow_next();
+                        Some(TickOutcome::Quit)
+                    }
+                    Ok(crate::updater::InstallOutcome::NeedsReopen { version, error }) => {
+                        log_event!("update {version} installed; manual reopen required: {error}");
+                        let message = format!(
+                            "{UPDATE_REOPEN_PREFIX}Spaceman {version} is installed; quit and reopen Spaceman ({error})"
+                        );
+                        self.finish_update_without_exit(message, false, inaccessible);
+                        None
+                    }
+                    Err(error) => {
+                        self.update_failed(&error, inaccessible);
+                        None
+                    }
+                },
+                // Every reachable parked window is back: a ready update may now
+                // be swapped in for the next launch.
+                ExitIntent::Terminate => {
+                    self.install_update_on_quit();
+                    self.worker.stop();
+                    Some(TickOutcome::TerminateAppKit)
+                }
+                ExitIntent::Quit | ExitIntent::Restart => {
+                    self.install_update_on_quit();
+                    self.worker.stop();
+                    termination::allow_next();
+                    Some(TickOutcome::Quit)
+                }
+            };
+        }
+        if inaccessible > 0 {
+            let delay = self.inaccessible_restore_backoff;
+            self.inaccessible_restore_backoff =
+                delay.saturating_mul(2).min(INACCESSIBLE_RESTORE_RETRY_MAX);
+            self.worker.defer_restore_retry();
+            self.next_restore_retry = Some(Instant::now() + delay);
+            let status = self.paused_status();
+            if status == "Paused" {
+                status_item::set_status(&format!("Paused · {inaccessible} waiting to restore"));
+            } else {
+                status_item::set_status(status);
+            }
+            self.ui_dirty = true;
+            return None;
+        }
+        self.next_restore_retry = None;
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+        self.worker.finish_restore();
+        status_item::set_status(self.paused_status());
+        self.ui_dirty = true;
+        None
+    }
+
+    /// Resets the paused inaccessible-restore backoff and pulls the next retry
+    /// forward to at most `RESTORE_RETRY_INTERVAL` from `now`.
+    pub(super) fn reset_inaccessible_restore_backoff(&mut self, now: Instant) {
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+        let prompt = now + RESTORE_RETRY_INTERVAL;
+        self.next_restore_retry = Some(
+            self.next_restore_retry
+                .map_or(prompt, |retry| retry.min(prompt)),
+        );
+    }
+
+    /// While paused in an inaccessible-only restore backoff, a macOS Space
+    /// switch or frontmost-app change may have exposed the waiting window.
+    pub(super) fn maybe_reset_inaccessible_restore_backoff(&mut self) {
+        if !self.automatic
+            && self.exit_intent.is_none()
+            && self.worker.is_restoring()
+            && !self.worker.is_busy()
+            && self.inaccessible_restore_backoff > RESTORE_RETRY_INTERVAL
+            && (macos::take_active_space_changed() || self.events.take_frontmost_changed())
+        {
+            self.reset_inaccessible_restore_backoff(Instant::now());
+        }
+    }
+
+    /// Pauses tiling and starts restoring parked windows when macOS posts
+    /// `NSWorkspaceWillPowerOffNotification` (#963). Leaves `exit_intent` unset
+    /// so Spaceman stays alive if the user cancels shutdown; if shutdown
+    /// continues, `applicationShouldTerminate:` exits normally.
+    pub(super) fn handle_power_off(&mut self) {
+        log_event!("system power-off requested; pausing to restore parked windows");
+        if self.exit_intent.is_some() {
+            return;
+        }
+        self.pending_automatic_start = false;
+        if self.automatic || (self.worker.is_restoring() && !self.worker.is_busy()) {
+            self.pause_and_restore();
+        } else if self.worker.is_restoring() {
+            self.awaiting_accessibility = false;
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+            self.next_restore_retry = Some(Instant::now());
+        }
     }
 }
 

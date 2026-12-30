@@ -1,5 +1,6 @@
 use super::*;
 
+mod inaccessible;
 mod modal_rescue;
 mod restore;
 mod salvage;
@@ -269,7 +270,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let frame = match self.backend.frame(&window) {
                 Ok(frame) => {
-                    self.inaccessible_since.remove(&window);
+                    self.clear_inaccessible(&window);
                     frame
                 }
                 Err(macos::WindowAccessError::Gone) => {
@@ -370,6 +371,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
 
         let mut restored = Vec::new();
+        let mut gone_windows = Vec::new();
         let mut applied_parks = Vec::new();
         for (workspace, window, frame, target, from) in candidates {
             let record = self.parked.record(&window).cloned();
@@ -393,7 +395,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 macos::ApplyOutcome::Gone => {
                     restored.extend(self.parked.remove(&window).map(|r| (window.clone(), r)));
-                    self.forget_window(workspace, &window);
+                    gone_windows.push((workspace, window));
                 }
                 _ => {
                     *failed += 1;
@@ -407,6 +409,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.record_parked_app_dialogs(all_departing, &applied_parks);
         self.persist_removals_or_rollback(restored);
+        for (workspace, window) in gone_windows {
+            if !self.parked.contains_key(&window) {
+                self.forget_window(workspace, &window);
+            }
+        }
         fullscreen_hud
     }
 
@@ -430,6 +437,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // Only a window that STAYED parked past the settle grace ends a
             // fight; right after a re-park write the app may still undo it.
             self.parked.stayed_parked(window, now);
+            return None;
+        }
+        if self.backend.displays_asleep() || self.backend.screen_locked() {
             return None;
         }
         // A stale readback right after a park still shows where the window was when the
@@ -491,15 +501,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             context.screens,
             server,
         );
+        let outcome = self.backend.set_parked_position(window, target);
         log_event!(
-            "re-park: {:?} drifted back on-screen to {:?}",
+            "re-park: {:?} drifted back on-screen to {:?} ({:?})",
             window,
-            server
+            server,
+            outcome
         );
-        if matches!(
-            self.backend.set_parked_position(window, target),
-            macos::ApplyOutcome::Applied
-        ) {
+        if outcome == macos::ApplyOutcome::Applied {
             // Bulk or post-hide unhides (#787) re-park cleanly without counting
             // toward re-park escalation or a parking exemption.
             if unhide_return {
@@ -511,6 +520,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.parked.repark_applied(window, now);
             }
             self.omitted_windows.remove(window);
+        } else {
+            // Throttle retries of a failed re-park without incrementing `reparks`
+            // so a temporarily inaccessible or clamping app does not hammer AX
+            // and spam the log every cycle.
+            self.parked.park_issued(window, self.backend.now());
         }
         None
     }

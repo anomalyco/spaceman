@@ -355,9 +355,11 @@ fn quitting_installs_a_ready_update_for_the_next_launch() {
     assert!(updater.install_on_quit().is_none());
     assert!(updater.shared.lock().adopt(staged("0.3.4", 'b')).is_some());
 
-    // A swap that fails leaves Spaceman as it was, and the quit goes on.
+    // A swap that fails leaves Spaceman and its previous receipt untouched.
     let updater = Updater::with_phase(Phase::Idle);
-    assert_eq!(updater.shared.lock().adopt(staged("0.3.3", 'a')), None);
+    let mut failed = staged("0.3.4", 'b');
+    failed.executable = "f".repeat(64);
+    assert_eq!(updater.shared.lock().adopt(failed), None);
     let error = updater
         .apply_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
             Err(bundle::InstallError::BeforeSwap("read-only".into()))
@@ -365,6 +367,11 @@ fn quitting_installs_a_ready_update_for_the_next_launch() {
         .unwrap_err();
     assert_eq!(error, "read-only");
     assert_eq!(updater.status(), UiUpdateStatus::Failed);
+    assert_eq!(
+        receipt_for(&updates, &"e".repeat(64)).unwrap().version,
+        "0.3.3"
+    );
+    assert_eq!(receipt_for(&updates, &"f".repeat(64)), None);
     drop(std::fs::remove_dir_all(updates));
 }
 
@@ -474,6 +481,11 @@ fn relaunch_spawn_failure_after_swap_keeps_backup_and_marks_installed() {
     assert_eq!(err, "swap refused");
     assert!(!failed_staging.exists());
     assert_eq!(updater.status(), UiUpdateStatus::Failed);
+    assert_eq!(
+        receipt_for(&updates, &"e".repeat(64)).unwrap().version,
+        "0.3.3"
+    );
+    assert_eq!(receipt_for(&updates, &"f".repeat(64)), None);
     drop(std::fs::remove_dir_all(updates));
 }
 

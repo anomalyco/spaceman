@@ -161,13 +161,12 @@ pub fn bordering_accepted(
 fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
-    let width = (a.x + a.width).min(b.x + b.width) - x;
-    let height = (a.y + a.height).min(b.y + b.height) - y;
+    let (width, height) = crate::geometry::overlap(a, b);
     (width > 0 && height > 0).then_some(Rect {
         x,
         y,
-        width,
-        height,
+        width: width.min(i64::from(i32::MAX)) as i32,
+        height: height.min(i64::from(i32::MAX)) as i32,
     })
 }
 
@@ -892,5 +891,37 @@ mod tests {
             "diagonal".parse::<Direction>(),
             Err("invalid direction \"diagonal\"".into())
         );
+    }
+
+    #[test]
+    fn intersection_handles_extreme_i32_frames_without_overflow() {
+        let a = Rect {
+            x: i32::MAX - 10,
+            y: i32::MAX - 20,
+            width: 100,
+            height: 80,
+        };
+        let b = Rect {
+            x: i32::MAX - 5,
+            y: i32::MAX - 15,
+            width: 100,
+            height: 80,
+        };
+        assert_eq!(
+            intersection(a, b),
+            Some(Rect {
+                x: i32::MAX - 5,
+                y: i32::MAX - 15,
+                width: 95,
+                height: 75,
+            })
+        );
+        let far_left = Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: 50,
+            height: 50,
+        };
+        assert_eq!(intersection(far_left, a), None);
     }
 }

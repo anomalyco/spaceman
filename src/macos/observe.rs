@@ -2,6 +2,7 @@
 //! normal-level (`kCGNormalWindowLevel`) `AXWindow` as tiled, floating, or ignored.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
@@ -17,13 +18,13 @@ use super::{
     LOCK_SCREEN_BUNDLE_ID, app_instance_with_pid,
     apply::{cache_managed_window, prune_managed_app},
     ax::{
-        application_element, attribute, cf_array_items, is_non_standard_window_element,
-        is_settable, optional_bool_attribute, physical_window_id, set_ax_timeout,
+        application_element, attribute, cf_array_items, optional_bool_attribute,
+        physical_window_id, physical_window_id_result, set_ax_timeout, sheet_parent,
     },
     classify::{
         DialogHint, OffscreenDialogTraits, TitleBar, TitleButton, WindowSubrole, is_chromium_popup,
-        is_dialog, is_file_panel_identifier, is_ignored, is_rescuable_offscreen_dialog,
-        needs_zoom_button,
+        is_dialog, is_file_panel_identifier, is_ignored, is_rescuable_focused_offscreen_window,
+        is_rescuable_offscreen_dialog, needs_zoom_button, should_skip_missing_window_id,
     },
     is_own_application,
     window_attributes::{WindowAttribute, WindowAttributes},
@@ -31,7 +32,25 @@ use super::{
 
 pub(super) enum WindowObservation {
     Observed(ObservedWindow),
+    /// Ignored because the window reports `AXFullScreen = true`.
+    FullScreen,
     Ignored,
+}
+
+thread_local! {
+    /// Apps that exposed at least one `AXFullScreen = true` window in the most recent
+    /// completed snapshot on this thread (including uncached HTML5 video fullscreen windows,
+    /// #1000). Replaced atomically per completed snapshot so cancelled reads keep prior state.
+    static OBSERVED_FULLSCREEN_APPS: RefCell<HashSet<crate::AppInstanceId>> =
+        RefCell::new(HashSet::new());
+}
+
+pub(super) fn set_observed_fullscreen_apps(apps: HashSet<crate::AppInstanceId>) {
+    OBSERVED_FULLSCREEN_APPS.with(|slot| *slot.borrow_mut() = apps);
+}
+
+pub(super) fn app_observed_native_fullscreen(app: &crate::AppInstanceId) -> bool {
+    OBSERVED_FULLSCREEN_APPS.with(|slot| slot.borrow().contains(app))
 }
 
 const MAX_LOGGED_OBSERVE_DIAGNOSTICS: usize = 256;
@@ -68,6 +87,16 @@ pub(super) fn is_transient_ax_error(error: AXError) -> bool {
     matches!(error, AXError::CannotComplete | AXError::APIDisabled)
 }
 
+/// Aborts before `is_settable("AXPosition")` when reading the frame already hit a transient
+/// Accessibility failure (e.g. hung-app `CannotComplete` timeout), avoiding a second timeout.
+fn frame_before_settable(result: Result<Option<Rect>, AXError>) -> Result<Option<Rect>, AXError> {
+    match result {
+        Ok(frame) => Ok(frame),
+        Err(error) if is_transient_ax_error(error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 fn loggable_ignored_frame(attributes: &WindowAttributes<'_>, output: Rect) -> bool {
     if attributes
         .optional_bool(WindowAttribute::Minimized)
@@ -102,61 +131,187 @@ fn log_observe_once(app: &crate::AppInstanceId, bundle_id: &str, kind: &str, det
     }
 }
 
+/// Logs once per `(AppInstanceId, layer)` (bounded by `ObserveDiagnosticLog`'s 256-entry cap) when
+/// a `Regular` app has no on-screen layer-0 window yet owns a visible-alpha, `>= MIN_TILE_EXTENT`
+/// on-screen window on a non-zero layer (#897).
+pub(super) fn log_non_zero_layer_only(
+    application: &NSRunningApplication,
+    pid: i32,
+    layers: &HashSet<i64>,
+) {
+    if pid <= 0
+        || pid == std::process::id() as i32
+        || is_own_application(application)
+        || application.isHidden()
+        || application.activationPolicy() != NSApplicationActivationPolicy::Regular
+    {
+        return;
+    }
+    let bundle_id = application_bundle_id(application);
+    if bundle_id == LOCK_SCREEN_BUNDLE_ID {
+        return;
+    }
+    let id = app_instance_with_pid(application, pid);
+    for &layer in layers {
+        log_observe_once(
+            &id,
+            &bundle_id,
+            "non-zero-layer",
+            &format!("no on-screen layer-0 window; visible window on layer={layer}"),
+        );
+    }
+}
+
+fn format_ax_token_result(result: Option<&Result<String, AXError>>) -> String {
+    match result {
+        Some(Ok(value)) => sanitize_ax_token(value),
+        Some(Err(error)) => format!("{error:?}"),
+        None => "unread".to_owned(),
+    }
+}
+
+/// Returns `Ok(())` when an element lacking a `CGWindowID` may be skipped, or `Err(detail)` with a
+/// title-free diagnostic string when the app must stay `Unavailable` (#998).
+fn check_missing_window_id(window: &AXUIElement, wid_error: AXError) -> Result<(), String> {
+    if wid_error == AXError::InvalidUIElement {
+        return Ok(());
+    }
+    if is_transient_ax_error(wid_error) {
+        return Err(format!(
+            "physical window ID unavailable (error={wid_error:?}, AXRole=unread, AXSubrole=unread)"
+        ));
+    }
+    let role = attribute::<CFString>(window, "AXRole").map(|value| value.to_string());
+    let subrole = if matches!(role.as_deref(), Ok("AXWindow")) {
+        Some(attribute::<CFString>(window, "AXSubrole").map(|value| value.to_string()))
+    } else {
+        None
+    };
+    let minimized = if matches!(
+        subrole.as_ref().map(|r| r.as_deref()),
+        Some(Ok("AXStandardWindow"))
+    ) {
+        optional_bool_attribute(window, "AXMinimized")
+    } else {
+        Ok(false)
+    };
+    let subrole_ref = subrole
+        .as_ref()
+        .map_or(Err(AXError::Failure), |r| r.as_deref().map_err(|&e| e));
+    if should_skip_missing_window_id(
+        wid_error,
+        role.as_deref().map_err(|&e| e),
+        subrole_ref,
+        minimized,
+    ) {
+        return Ok(());
+    }
+    Err(format!(
+        "physical window ID unavailable (error={wid_error:?}, AXRole={}, AXSubrole={})",
+        format_ax_token_result(Some(&role)),
+        format_ax_token_result(subrole.as_ref()),
+    ))
+}
+
 /// Whether an off-screen unmanaged `AXUIElement` is a genuine movable, visible, non-ignored
 /// window (such as a modal exit dialog) rather than a minimized/fullscreen window or buttonless
 /// hidden popup (like Emacs `posframe` / `corfu`).
 pub(super) fn is_rescuable_window_element(
+    id: &PhysicalWindowId,
     bundle_id: &str,
     accessory: bool,
     layer: i64,
+    is_focused: bool,
     window: &AXUIElement,
 ) -> Result<bool, AXError> {
+    let log_reject = |reason: &str| {
+        if is_focused {
+            log_observe_once(
+                &id.app,
+                bundle_id,
+                "modal-reject",
+                &format!("wid={} layer={layer} {reason}", id.window_id),
+            );
+        }
+    };
+    let reject_err = |label: &str, error: AXError| -> Result<bool, AXError> {
+        log_reject(&format!("{label}={error:?}"));
+        if is_transient_ax_error(error) {
+            Err(error)
+        } else {
+            Ok(false)
+        }
+    };
     let attributes = WindowAttributes::read(window);
     let role = match attributes.get::<CFString>(WindowAttribute::Role) {
         Ok(role) => role,
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => return Ok(false),
+        Err(error) => return reject_err("AXRole", error),
     };
     if *role != *CFString::from_static_str("AXWindow") {
+        log_reject(&format!("AXRole={}", sanitize_ax_token(&role.to_string())));
         return Ok(false);
     }
-    let subrole = match attributes.get::<CFString>(WindowAttribute::Subrole) {
-        Ok(subrole) => match WindowSubrole::parse(&subrole.to_string()) {
-            Some(subrole) => subrole,
-            None => return Ok(false),
-        },
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => return Ok(false),
+    let raw_subrole = match attributes.get::<CFString>(WindowAttribute::Subrole) {
+        Ok(subrole) => Some(subrole.to_string()),
+        Err(error) if is_transient_ax_error(error) => return reject_err("AXSubrole", error),
+        Err(_) => None,
     };
-    let minimized = match attributes.optional_bool(WindowAttribute::Minimized) {
-        Ok(value) => value,
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => false,
+    let parsed_subrole = raw_subrole.as_deref().and_then(WindowSubrole::parse);
+    if is_focused {
+        if !is_rescuable_focused_offscreen_window(layer, raw_subrole.as_deref()) {
+            let label = raw_subrole
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), sanitize_ax_token);
+            log_reject(&format!("AXSubrole={label}"));
+            return Ok(false);
+        }
+    } else if parsed_subrole.is_none() {
+        return Ok(false);
+    }
+    let read_flag = |attr, label| match attributes.optional_bool(attr) {
+        Ok(value) => Ok(value),
+        Err(error) if is_transient_ax_error(error) => {
+            log_reject(&format!("{label}={error:?}"));
+            Err(error)
+        }
+        Err(_) => Ok(false),
     };
-    let fullscreen_native = match attributes.optional_bool(WindowAttribute::FullScreen) {
-        Ok(value) => value,
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => false,
-    };
-    let position_settable = match is_settable(window, "AXPosition") {
-        Ok(value) => value,
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => return Ok(false),
-    };
-    if minimized || fullscreen_native || !position_settable {
+    let minimized = read_flag(WindowAttribute::Minimized, "AXMinimized")?;
+    let fullscreen_native = read_flag(WindowAttribute::FullScreen, "AXFullScreen")?;
+    if minimized || fullscreen_native {
+        log_reject(&format!(
+            "minimized={minimized} fullscreen={fullscreen_native}"
+        ));
         return Ok(false);
     }
     let frame = match attributes.frame_result() {
         Ok(Some(frame)) => frame,
-        Ok(None) => return Ok(false),
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => return Ok(false),
+        Ok(None) => {
+            log_reject("frame=none");
+            return Ok(false);
+        }
+        Err(error) => return reject_err("frame", error),
     };
     if frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
         || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
     {
+        log_reject(&format!("tiny frame={frame:?}"));
         return Ok(false);
     }
+    match attributes.is_settable("AXPosition") {
+        Ok(true) => {}
+        Ok(false) => {
+            log_reject(&format!("AXPosition not settable frame={frame:?}"));
+            return Ok(false);
+        }
+        Err(error) => return reject_err("AXPosition", error),
+    }
+    if is_focused {
+        return Ok(true);
+    }
+    let Some(subrole) = parsed_subrole else {
+        return Ok(false);
+    };
     let document = optional_attr::<CFString>(&attributes, WindowAttribute::Document)?
         .and_then(|document| crate::window_memory::normalize_document(&document.to_string()))
         .map(std::sync::Arc::from);
@@ -233,6 +388,7 @@ pub(super) fn observe_application(
     onscreen: &HashMap<CGWindowID, i64>,
     output: Rect,
     screen_locked: bool,
+    fullscreen_apps: &mut HashSet<crate::AppInstanceId>,
 ) -> Option<AppObservation> {
     if pid <= 0
         || pid == std::process::id() as i32
@@ -279,13 +435,12 @@ pub(super) fn observe_application(
     let focused_id = focused_element
         .as_ref()
         .and_then(|window| physical_window_id(&id, window));
-    let focused = focused_id
-        .clone()
-        .filter(|window| onscreen.contains_key(&window.window_id));
+    let mut focused_listed = false;
     let mut observed = Vec::new();
     let mut current_windows = HashSet::new();
     let mut skipped_without_wid = 0usize;
     let mut matched_onscreen_layer0 = false;
+    let mut saw_fullscreen = false;
     let elements = focused_element
         .as_deref()
         .into_iter()
@@ -293,15 +448,24 @@ pub(super) fn observe_application(
         .chain(cf_array_items::<AXUIElement>(&windows).map(|window| (window, None)));
     for (window, known_id) in elements {
         set_ax_timeout(window);
-        let Some(window_id) = known_id.or_else(|| physical_window_id(&id, window)) else {
-            if is_non_standard_window_element(window) {
-                skipped_without_wid += 1;
-                continue;
-            }
-            let error = "physical window ID unavailable".to_owned();
-            log_observe_once(&id, &bundle_id, "unavailable", &error);
-            return Some(AppObservation::Unavailable { app: id, error });
+        let listed = known_id.is_none();
+        let window_id = match known_id {
+            Some(window_id) => window_id,
+            None => match physical_window_id_result(&id, window) {
+                Ok(window_id) => window_id,
+                Err(wid_error) => match check_missing_window_id(window, wid_error) {
+                    Ok(()) => {
+                        skipped_without_wid += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        log_observe_once(&id, &bundle_id, "unavailable", &error);
+                        return Some(AppObservation::Unavailable { app: id, error });
+                    }
+                },
+            },
         };
+        focused_listed |= listed && focused_id.as_ref() == Some(&window_id);
         if !current_windows.insert(window_id.clone()) {
             continue;
         }
@@ -315,6 +479,9 @@ pub(super) fn observe_application(
                 cache_managed_window(&observation.id, window);
                 observed.push(observation);
             }
+            Ok(WindowObservation::FullScreen) => {
+                saw_fullscreen = true;
+            }
             Ok(WindowObservation::Ignored) => {}
             Err(error) => {
                 log_observe_once(&id, &bundle_id, "unavailable", &error);
@@ -323,20 +490,32 @@ pub(super) fn observe_application(
         }
     }
     prune_managed_app(&id, &current_windows);
+    // Only a focused element missing from `AXWindows` (a sheet or modal panel) can be a sheet, so
+    // the common case skips the extra `AXRole` read.
+    let focused_id = if focused_listed {
+        focused_id
+    } else {
+        focused_element
+            .as_deref()
+            .and_then(sheet_parent)
+            .and_then(|parent| physical_window_id(&id, &parent))
+            .or(focused_id)
+    };
+    let focused = focused_id.filter(|window| onscreen.contains_key(&window.window_id));
 
-    if regular
-        && observed.is_empty()
-        && !matched_onscreen_layer0
-        && onscreen.values().any(|&layer| layer == 0)
-    {
-        let detail = if windows.count() == 0 && focused_element.is_none() {
+    let cg_layer0 = onscreen.values().filter(|&&layer| layer == 0).count();
+    if regular && observed.is_empty() && !matched_onscreen_layer0 && cg_layer0 > 0 {
+        let ax_count = windows.count();
+        let detail = if ax_count == 0 && focused_element.is_none() {
             "AXWindows empty (0 entries) while CG reports layer-0 window(s)".to_owned()
         } else if skipped_without_wid > 0 {
             format!(
                 "AXWindows had {skipped_without_wid} non-standard element(s) without CGWindowID while CG reports layer-0 window(s)"
             )
         } else {
-            "AXWindows listed no on-screen CG layer-0 window".to_owned()
+            format!(
+                "AXWindows listed no on-screen CG layer-0 window (AXWindows={ax_count}, cg_layer0={cg_layer0})"
+            )
         };
         log_observe_once(&id, &bundle_id, "ignored", &detail);
     }
@@ -347,6 +526,9 @@ pub(super) fn observe_application(
         return Some(AppObservation::Unavailable { app: id, error });
     }
 
+    if saw_fullscreen {
+        fullscreen_apps.insert(id.clone());
+    }
     Some(AppObservation::Complete {
         app: ObservedApplication { id, bundle_id },
         focused,
@@ -427,13 +609,19 @@ pub(super) fn observe_window(
     if attributes
         .optional_bool(WindowAttribute::Minimized)
         .map_err(|error| format!("AXMinimized: {error:?}"))?
-        || attributes
-            .optional_bool(WindowAttribute::FullScreen)
-            .map_err(|error| format!("AXFullScreen: {error:?}"))?
     {
         return Ok(WindowObservation::Ignored);
     }
-    let frame = attributes.frame();
+    if attributes
+        .optional_bool(WindowAttribute::FullScreen)
+        .map_err(|error| format!("AXFullScreen: {error:?}"))?
+    {
+        return Ok(WindowObservation::FullScreen);
+    }
+    let frame = match frame_before_settable(attributes.frame_result()) {
+        Ok(frame) => frame,
+        Err(error) => return Err(format!("AX frame: {error:?}")),
+    };
     if let Some(frame) = frame
         && (frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
             || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
@@ -441,7 +629,8 @@ pub(super) fn observe_window(
     {
         return Ok(WindowObservation::Ignored);
     }
-    if !is_settable(window, "AXPosition")
+    if !attributes
+        .is_settable("AXPosition")
         .map_err(|error| format!("AXPosition settable: {error:?}"))?
     {
         if regular && frame.is_some() {
@@ -517,7 +706,9 @@ pub(super) fn observe_window(
     }
     let dialog = is_dialog(accessory, subrole, modal, bar, hint);
     let resizable = !dialog
-        && is_settable(window, "AXSize").map_err(|error| format!("AXSize settable: {error:?}"))?;
+        && attributes
+            .is_settable("AXSize")
+            .map_err(|error| format!("AXSize settable: {error:?}"))?;
     let title = attributes
         .get::<CFString>(WindowAttribute::Title)
         .ok()
@@ -616,6 +807,31 @@ mod tests {
     }
 
     #[test]
+    fn frame_before_settable_propagates_transient_errors_and_defers_missing_frames() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(frame_before_settable(Ok(Some(rect))), Ok(Some(rect)));
+        assert_eq!(frame_before_settable(Ok(None)), Ok(None));
+        assert_eq!(
+            frame_before_settable(Err(AXError::CannotComplete)),
+            Err(AXError::CannotComplete)
+        );
+        assert_eq!(
+            frame_before_settable(Err(AXError::APIDisabled)),
+            Err(AXError::APIDisabled)
+        );
+        assert_eq!(frame_before_settable(Err(AXError::NoValue)), Ok(None));
+        assert_eq!(
+            frame_before_settable(Err(AXError::AttributeUnsupported)),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn sanitize_ax_token_strips_control_chars_and_caps_length() {
         assert_eq!(
             sanitize_ax_token("AXUnknown\nInjected\rLine"),
@@ -659,5 +875,95 @@ mod tests {
         };
         assert!(log.record_once(&overflow, "unavailable", "AXWindows: CannotComplete"));
         assert_eq!(log.seen.len(), 1);
+    }
+
+    #[test]
+    fn missing_window_id_skips_stale_missing_role_subrole_and_minimized_only() {
+        // InvalidUIElement is always skipped.
+        assert!(should_skip_missing_window_id(
+            AXError::InvalidUIElement,
+            Err(AXError::Failure),
+            Err(AXError::Failure),
+            Ok(false),
+        ));
+        // Non-transient missing AXRole or AXSubrole is skipped (matching observe_window).
+        for missing in [
+            AXError::NoValue,
+            AXError::AttributeUnsupported,
+            AXError::InvalidUIElement,
+        ] {
+            assert!(should_skip_missing_window_id(
+                AXError::Failure,
+                Err(missing),
+                Err(AXError::Failure),
+                Ok(false),
+            ));
+            assert!(should_skip_missing_window_id(
+                AXError::Failure,
+                Ok("AXWindow"),
+                Err(missing),
+                Ok(false),
+            ));
+        }
+        // Non-window and non-standard subroles (e.g. Finder desktop) stay skipped even on Failure.
+        assert!(should_skip_missing_window_id(
+            AXError::Failure,
+            Ok("AXScrollArea"),
+            Err(AXError::Failure),
+            Ok(false),
+        ));
+        assert!(should_skip_missing_window_id(
+            AXError::Failure,
+            Ok("AXWindow"),
+            Ok("AXDesktop"),
+            Ok(false),
+        ));
+        // Minimized standard window without a CGWindowID is skipped.
+        assert!(should_skip_missing_window_id(
+            AXError::Failure,
+            Ok("AXWindow"),
+            Ok("AXStandardWindow"),
+            Ok(true),
+        ));
+        // Non-minimized or unreadable standard window stays Unavailable.
+        assert!(!should_skip_missing_window_id(
+            AXError::Failure,
+            Ok("AXWindow"),
+            Ok("AXStandardWindow"),
+            Ok(false),
+        ));
+        assert!(!should_skip_missing_window_id(
+            AXError::Failure,
+            Ok("AXWindow"),
+            Ok("AXStandardWindow"),
+            Err(AXError::CannotComplete),
+        ));
+        // Transient _AXUIElementGetWindow or role/subrole errors stay Unavailable.
+        for transient in [AXError::CannotComplete, AXError::APIDisabled] {
+            assert!(!should_skip_missing_window_id(
+                transient,
+                Ok("AXScrollArea"),
+                Ok("AXDesktop"),
+                Ok(true),
+            ));
+            assert!(!should_skip_missing_window_id(
+                AXError::NoValue,
+                Err(transient),
+                Ok("AXDesktop"),
+                Ok(false),
+            ));
+            assert!(!should_skip_missing_window_id(
+                AXError::NoValue,
+                Ok("AXWindow"),
+                Err(transient),
+                Ok(false),
+            ));
+        }
+        assert!(!should_skip_missing_window_id(
+            AXError::NoValue,
+            Ok("AXWindow"),
+            Err(AXError::Failure),
+            Ok(false),
+        ));
     }
 }

@@ -344,12 +344,11 @@ action = "float"
     act(&mut rt, WorkerAction::SwitchWorkspace(ws(10)));
     rt.pending_launches.insert(
         "com.example.launchfloat".into(),
-        crate::app::switching::PendingLaunch {
-            workspace: ws(9),
-            launched_at: rt.backend.now(),
-            satisfied: false,
-            claimant: None,
-        },
+        crate::app::switching::PendingLaunch::unreserved(
+            "com.example.LaunchFloat",
+            ws(9),
+            rt.backend.now(),
+        ),
     );
     let launched = id(53);
     let opened = inset(CENTER);
@@ -421,12 +420,11 @@ action = "float"
             act(&mut rt, WorkerAction::SwitchWorkspace(ws(10)));
             rt.pending_launches.insert(
                 "com.example.launchfloat".into(),
-                crate::app::switching::PendingLaunch {
-                    workspace: ws(9),
-                    launched_at: rt.backend.now(),
-                    satisfied: false,
-                    claimant: None,
-                },
+                crate::app::switching::PendingLaunch::unreserved(
+                    "com.example.LaunchFloat",
+                    ws(9),
+                    rt.backend.now(),
+                ),
             );
             let claimant = id(53);
             let sibling = crate::PhysicalWindowId {
@@ -692,12 +690,11 @@ fn pending_launch_satisfied_by_claimant_closed_sibling_and_title_route() {
         act(&mut rt, WorkerAction::SwitchWorkspace(ws(10)));
         rt.pending_launches.insert(
             "com.example.launchfloat".into(),
-            crate::app::switching::PendingLaunch {
-                workspace: ws(9),
-                launched_at: rt.backend.now(),
-                satisfied: false,
-                claimant: None,
-            },
+            crate::app::switching::PendingLaunch::unreserved(
+                "com.example.LaunchFloat",
+                ws(9),
+                rt.backend.now(),
+            ),
         );
         let claimant = id(53);
         let sibling = crate::PhysicalWindowId {
@@ -792,12 +789,11 @@ fn pending_launch_satisfied_by_claimant_closed_sibling_and_title_route() {
     act(&mut rt, WorkerAction::SwitchWorkspace(ws(10)));
     rt.pending_launches.insert(
         "com.example.titlefloat".into(),
-        crate::app::switching::PendingLaunch {
-            workspace: ws(9),
-            launched_at: rt.backend.now(),
-            satisfied: false,
-            claimant: None,
-        },
+        crate::app::switching::PendingLaunch::unreserved(
+            "com.example.TitleFloat",
+            ws(9),
+            rt.backend.now(),
+        ),
     );
     let win = id(55);
     let opened = inset(CENTER);

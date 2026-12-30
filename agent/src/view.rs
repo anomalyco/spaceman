@@ -6,7 +6,7 @@ use rune::{Anim, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use crate::{
     Pane, Ui,
     controls::{self, METRICS, Paint, WINDOW},
-    hud, onboarding, panes, switcher, window_overlay,
+    ghost_overlay, hud, onboarding, panes, switcher, window_overlay,
 };
 
 /// The traffic lights sit over the sidebar, so the navigation starts below them.
@@ -71,6 +71,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             cx.is_reduced_motion(),
         ));
     }
+    if let Some(preview) = &ui.ghost_preview {
+        layer.push(ghost_overlay::stage(preview, p, cx.is_reduced_motion()));
+    }
     rune_kit::root(window, layer)
 }
 
@@ -112,7 +115,7 @@ fn nav_slot(p: Paint, pane: Pane, on: bool) -> El {
                 ui.switch_pane(pane, tx);
             }
         })
-        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
         .child(nav_item(p, pane, on))
 }
 
@@ -128,7 +131,7 @@ fn nav_item(p: Paint, pane: Pane, on: bool) -> El {
         .center_y()
         .radius(p.k.radius.sm)
         .press(c.pressed)
-        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
         .child(
             el().key("hover")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

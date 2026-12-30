@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="32%" r="72%">
+      <stop offset="0%" stop-color="#220408"/>
+      <stop offset="100%" stop-color="#080102"/>
+    </radialGradient>
+    <linearGradient id="tiles" gradientUnits="userSpaceOnUse" x1="0" y1="16.5" x2="0" y2="47.5">
+      <stop offset="0%" stop-color="#ff2e46"/>
+      <stop offset="100%" stop-color="#9e081a"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="#ff1e38" stroke-opacity="0.22" stroke-width="1.5"/>
+  <g fill="url(#tiles)">
+    <rect x="11.875" y="16.875" width="23.375" height="30.25" rx="4.75"/>
+    <rect x="36.875" y="16.875" width="15.25" height="14.3125" rx="3.875"/>
+    <rect x="36.875" y="32.8125" width="15.25" height="14.3125" rx="3.875"/>
+  </g>
+</svg>

@@ -359,7 +359,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref(),
+            status.missing_frontmost_window.as_deref(),
         )
         .unwrap();
     }
@@ -377,7 +377,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref()
+            status.missing_frontmost_window.as_deref()
         )
         .is_none()
     );
@@ -935,4 +935,55 @@ fn delayed_async_bounce_after_matching_ticks_freezes_and_clears_on_target_change
         runtime.backend.now() - cycle::ASYNC_BOUNCE_SETTLE;
     runtime.cycle(outputs, &cancelled).unwrap();
     assert!(!runtime.frame_state[ws].applied.contains_key(&mini));
+}
+
+#[test]
+fn transient_unavailable_backs_off_without_freezing_tile() {
+    let slow = window(10);
+    let mut runtime = runtime(FakeBackend {
+        frames: HashMap::from([(slow.clone(), frame(50))]),
+        observation: Some(observation(&slow, frame(50))),
+        managed_outcome: Some(macos::ApplyOutcome::Unavailable),
+        ..FakeBackend::default()
+    });
+    let outputs = outputs();
+    let cancelled = AtomicBool::new(false);
+    let ws = WorkspaceId::ONE.index();
+
+    assert_eq!(
+        cycle::unavailable_retry_delay(1),
+        cycle::UNAVAILABLE_RETRY_BASE
+    );
+    assert_eq!(
+        cycle::unavailable_retry_delay(10),
+        cycle::UNAVAILABLE_RETRY_MAX
+    );
+
+    for attempt in 1..=cycle::APPLY_ATTEMPT_LIMIT + 1 {
+        let status = runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        let delay = cycle::unavailable_retry_delay(attempt);
+        assert_eq!(runtime.backend.observed_apply_count, usize::from(attempt));
+        assert_eq!(status.close_recheck, Some(runtime.backend.now() + delay));
+        assert!(!runtime.frame_state[ws].apply_attempts.contains_key(&slow));
+        assert!(!runtime.frame_state[ws].constrained.contains_key(&slow));
+
+        // Still inside the backoff window: skipped without a write.
+        runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        assert_eq!(runtime.backend.observed_apply_count, usize::from(attempt));
+        runtime.backend.advance(delay);
+    }
+
+    runtime.backend.managed_outcome = None;
+    runtime.cycle(outputs.clone(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.backend.observed_apply_count,
+        usize::from(cycle::APPLY_ATTEMPT_LIMIT + 2)
+    );
+    assert_eq!(runtime.backend.frames[&slow], outputs.main().frame);
+    assert!(
+        !runtime.frame_state[ws]
+            .unavailable_retry
+            .contains_key(&slow)
+    );
+    assert!(!runtime.frame_state[ws].constrained.contains_key(&slow));
 }

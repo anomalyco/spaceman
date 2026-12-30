@@ -340,4 +340,7 @@ pub(crate) const SCENES: &[Scene] = &[
             agent.secure_input = Some(UiSecureInput::App("1Password".into()));
         }
     }),
+    // Ghost Slots desktop compositions: multi-slot dwindle beside a live window, and single-app launch.
+    ("ghost-slots", crate::ghost_overlay::multi_scene),
+    ("ghost-slots-single", crate::ghost_overlay::single_scene),
 ];

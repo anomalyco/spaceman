@@ -1,11 +1,13 @@
 mod affinity;
 mod deck;
+mod float_liveness;
 mod float_tab;
 mod fullscreen_return;
 mod hidden_tab;
 mod moved_tab;
 mod omission;
 mod readback;
+mod relist;
 mod routing;
 mod space_return;
 mod tab_handoff;
@@ -14,9 +16,14 @@ pub(super) use moved_tab::DepartedTile;
 #[cfg(test)]
 pub(super) use moved_tab::MOVED_TAB_SETTLE;
 pub(super) use omission::Omission;
+pub(super) use readback::{
+    APPLY_ATTEMPT_LIMIT, AppliedFrame, UnavailableRetry, record_apply_attempt,
+};
 #[cfg(test)]
-pub(super) use readback::ASYNC_BOUNCE_SETTLE;
-pub(super) use readback::{APPLY_ATTEMPT_LIMIT, AppliedFrame, record_apply_attempt};
+pub(super) use readback::{
+    ASYNC_BOUNCE_SETTLE, UNAVAILABLE_RETRY_BASE, UNAVAILABLE_RETRY_MAX, unavailable_retry_delay,
+};
+pub(super) use relist::SettledOmission;
 pub(super) use space_return::DepartedSpaces;
 #[cfg(test)]
 pub(super) use tab_handoff::TAB_HANDOFF_SETTLE;
@@ -39,6 +46,7 @@ struct ReconcileDisplayContext<'a> {
     pre_focus: Option<&'a crate::PhysicalWindowId>,
     server_frames: Option<&'a HashMap<u32, crate::Rect>>,
     onscreen_frames: Option<&'a HashMap<u32, crate::Rect>>,
+    window_owners: &'a mut omission::WindowOwnersCache,
     cancelled: &'a AtomicBool,
     failed: &'a mut usize,
     close_recheck: &'a mut Option<Instant>,
@@ -89,7 +97,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // report a focus request in flight explains is no focus change at all:
         // it must neither switch a display nor rewrite history (#399).
         self.retry_follow_after_space_change();
-        if focused_is_frontmost && let Some(reported) = focused.as_ref() {
+        if focused_is_frontmost
+            && let Some(reported) = focused.as_ref()
+            && !super::focus::is_own_process(reported.app.pid)
+        {
             self.reclaim_from_sibling(reported, &visible);
         }
         let mut suppressed = self.focus.holds_back(
@@ -274,12 +285,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err("Recovery pending for observed unowned parked window(s)".into());
             }
         }
+        self.note_listed_focus(&observation);
+        let mut window_owners = omission::WindowOwnersCache::new();
         let mut affinity_policy = self.freeze_window_affinities(
             &observation,
             &visible,
             &outputs,
             server_snapshot.as_ref(),
             &parked_before,
+            &mut window_owners,
         )?;
         self.route_before_reconcile(
             &mut affinity_policy,
@@ -311,6 +325,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     pre_focus: pre_focus.as_ref(),
                     server_frames: server_snapshot.as_ref(),
                     onscreen_frames: onscreen_snapshot.as_ref(),
+                    window_owners: &mut window_owners,
                     cancelled,
                     failed: &mut failed,
                     close_recheck: &mut close_recheck,
@@ -371,6 +386,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
         let missing_frontmost_window = frontmost.clone().filter(|app| {
+            if super::focus::is_own_process(app.pid) {
+                return false;
+            }
             let windows = &affinity_policy.windows;
             match focused.as_ref().filter(|window| &window.app == app) {
                 Some(window) => !windows.contains_key(window),
@@ -399,8 +417,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 &outputs,
             ));
         }
-        status.close_recheck = close_recheck;
-        status.missing_frontmost_window = missing_frontmost_window;
+        status.close_recheck = [status.close_recheck, close_recheck]
+            .into_iter()
+            .flatten()
+            .min();
+        status.missing_frontmost_window = missing_frontmost_window.map(Box::new);
         self.settle_tab_detach(status, &outputs, cancelled)
     }
 
@@ -426,6 +447,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             pre_focus,
             server_frames,
             onscreen_frames,
+            window_owners,
             cancelled,
             failed,
             close_recheck,
@@ -442,78 +464,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.invalidate();
             engine.begin_cycle()
         };
-        let mut scoped_observation = observation.clone();
-        scoped_observation.cycle = ticket.cycle;
+        let mut scoped_observation = self.scope_observation_for_display(
+            observation,
+            ticket.cycle,
+            workspace,
+            screen,
+            affinity_policy,
+        );
         let mut settings = self.layout_settings(output);
-        for app in &mut scoped_observation.applications {
-            // An app with a native tab held mid-handoff keeps its tiles and focus history
-            // until the handoff settles (#706).
-            if let crate::AppObservation::Complete { app: observed, .. } = app
-                && let Some(held) = affinity_policy.held_apps.get(&observed.id).cloned()
-            {
-                *app = crate::AppObservation::Unavailable {
-                    app: held,
-                    error: "native tab handoff settling".into(),
-                };
-                continue;
-            }
-            if let crate::AppObservation::Complete {
-                app: _,
-                focused,
-                windows,
-            } = app
-            {
-                windows.retain(|window| {
-                    let affinity = affinity_policy
-                        .windows
-                        .get(&window.id)
-                        .copied()
-                        .unwrap_or(FrozenWindowAffinity::CurrentDisplay);
-                    match affinity {
-                        FrozenWindowAffinity::Owned(owner)
-                        | FrozenWindowAffinity::PendingReplacement(owner) => owner == workspace,
-                        FrozenWindowAffinity::AmbiguousReplacement
-                        | FrozenWindowAffinity::Floating
-                        | FrozenWindowAffinity::Ignored => false,
-                        FrozenWindowAffinity::FocusedEmptyDisplay(target) => target == workspace,
-                        FrozenWindowAffinity::Inferred(target)
-                            if affinity_policy.visible_workspaces.contains(&target) =>
-                        {
-                            target == workspace
-                        }
-                        FrozenWindowAffinity::ExplicitRoute(_)
-                        | FrozenWindowAffinity::DetachedTab(_)
-                        | FrozenWindowAffinity::Inferred(_)
-                        | FrozenWindowAffinity::CurrentDisplay => {
-                            screen.contains_center(window.frame)
-                                && self
-                                    .workspaces
-                                    .workspace_of(&window.id)
-                                    .is_none_or(|owner| owner == workspace)
-                        }
-                    }
-                });
-                if focused
-                    .as_ref()
-                    .is_some_and(|focused| !windows.iter().any(|window| &window.id == focused))
-                {
-                    *focused = None;
-                }
-            }
-        }
-        self.guard_omitted_windows(
+        self.guard_omitted_windows_with_cache(
             workspace,
             &mut scoped_observation,
             server_frames,
             onscreen_frames,
             close_recheck,
+            window_owners,
         );
+        let observed_frames = live::observed_frames(&scoped_observation);
         let apps_with_window_server_evidence = self.apps_with_window_server_evidence(
             workspace,
             &scoped_observation,
+            &observed_frames,
             server_frames,
             onscreen_frames,
             close_recheck,
+            window_owners,
         );
         live::add_absent_applications_with(
             &mut scoped_observation,
@@ -638,7 +613,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let workspaces = &self.workspaces;
         self.minimum_sizes
             .retain(|window, _| workspaces.workspace_of(window).is_some());
-        let observed_frames = live::observed_frames(&scoped_observation);
+        self.claim_and_sync_ghost_stage(workspace, settings.canvas());
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);
@@ -658,6 +633,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let target = placement.frame;
                 let state = &mut self.frame_state[workspace.index()];
                 if observed.approximately_equals(target, settings.frame_tolerance) {
+                    state.unavailable_retry.remove(window);
                     let settling = state
                         .applied
                         .get(window)
@@ -667,20 +643,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     }
                     continue;
                 }
-                if state
-                    .constrained
-                    .get(window)
-                    .is_some_and(|(constrained_target, _)| *constrained_target != target)
-                {
-                    state.constrained.remove(window);
-                }
-                if state
-                    .apply_attempts
-                    .get(window)
-                    .is_some_and(|(attempted_target, _)| *attempted_target != target)
-                {
-                    state.apply_attempts.remove(window);
-                }
+                state.clear_stale_target(window, target);
                 // A window that kept its size but left this display was moved
                 // there, not refused its frame: the next write brings it back (#392).
                 let moved_away = observed.width.abs_diff(target.width)
@@ -736,6 +699,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 return false;
             }
+            if let Some(retry) = state.unavailable_retry.get(window)
+                && retry.target == placement.frame
+                && now < retry.retry_at
+            {
+                *close_recheck = [*close_recheck, Some(retry.retry_at)]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                return false;
+            }
             !state
                 .constrained
                 .get(window)
@@ -759,6 +732,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             *failed += self
                 .refit_minimum_sizes(workspace, output, results, cancelled)
                 .map_or(initially_failed, |status| status.failed);
+            if let Some(next) = self.frame_state[workspace.index()].next_unavailable_retry(now) {
+                *close_recheck = [*close_recheck, Some(next)].into_iter().flatten().min();
+            }
         }
         Ok(())
     }

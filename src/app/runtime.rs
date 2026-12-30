@@ -1,12 +1,15 @@
 use super::*;
 
 mod debug;
+mod outputs;
 mod per_display;
 mod status;
 pub(super) use debug::RuntimeDebug;
+use outputs::selector_available;
+pub(super) use outputs::{failed_results, output_for};
 
 pub(super) struct CycleStatus {
-    pub(super) missing_frontmost_window: Option<AppInstanceId>,
+    pub(super) missing_frontmost_window: Option<Box<AppInstanceId>>,
     pub(super) close_recheck: Option<Instant>,
     pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
@@ -18,11 +21,16 @@ pub(super) struct CycleStatus {
     pub(super) window_overlay: Option<Box<UiWindowOverlay>>,
     /// Drop-slot outline for an active tile drag preview, if any.
     pub(super) drag_outline: Option<UiDragOutline>,
+    /// Reserved Ghost Slots on currently visible managed displays.
+    pub(super) ghost_displays: Box<[UiGhostDisplay]>,
 }
 
 pub(super) struct LayoutStatus {
     pub(super) failed: usize,
     pub(super) blocked: bool,
+    /// Some placement got no result: the layout was cut short.
+    pub(super) cut_short: bool,
+    pub(super) gone: Vec<crate::PhysicalWindowId>,
     pub(super) unavailable: Vec<crate::PhysicalWindowId>,
 }
 
@@ -53,9 +61,9 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// sibling of the same app remained visible or restoring), keyed to that parked parent so
     /// background modal rescue never yanks a parked window's departing child dialog (#894).
     pub(super) parked_app_dialogs: HashMap<u32, crate::PhysicalWindowId>,
-    /// Bound windows omitted from the AX snapshot but still listed by CG,
-    /// with their settling and close-recheck state.
+    /// Bound windows AX omits while CG still lists them, with settling and close-recheck state.
     pub(super) omitted_windows: HashMap<crate::PhysicalWindowId, cycle::Omission>,
+    pub(super) settled_omissions: HashMap<crate::PhysicalWindowId, cycle::SettledOmission>,
     /// Incoming native tabs held from a route mid-handoff, and since when (#706).
     pub(super) tab_handoffs: HashMap<crate::PhysicalWindowId, Instant>,
     /// Tiles just moved to another workspace, by the tab they took, and where they were (#759).
@@ -63,6 +71,10 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// Owned windows Accessibility reports gone while the window server still
     /// lists them, and when that began.
     pub(super) inaccessible_since: HashMap<crate::PhysicalWindowId, Instant>,
+    /// When each `inaccessible_since` window was last checked; a longer gap restarts its grace.
+    pub(super) inaccessible_checked: HashMap<crate::PhysicalWindowId, Instant>,
+    /// Consecutive refuted restore writes per `inaccessible_since` window (#968).
+    pub(super) inaccessible_restore_failures: HashMap<crate::PhysicalWindowId, u32>,
     /// Smallest width and height each window has refused to shrink below.
     pub(super) minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     /// Where each window last floated, for Toggle Float to restore instead of
@@ -103,6 +115,7 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) space_transition: space_transition::SpaceTransitionState,
     /// Workspace-switch launches awaiting their initial window or debounce expiry.
     pub(super) pending_launches: HashMap<String, switching::PendingLaunch>,
+    pub(super) next_launch_seq: u64,
     /// Transient per-cycle snapshot reused by `focus_cues` in `published_status`
     /// so steady-state cycles avoid duplicate CG window-list and MC queries.
     pub(super) cycle_cues_cache: Option<CycleCuesCache>,
@@ -226,6 +239,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     };
                     for state in &mut self.frame_state {
                         state.apply_attempts.remove(window);
+                        state.unavailable_retry.remove(window);
                     }
                     // Gestures never move the pointer: their moves run as passive.
                     match gesture {
@@ -257,15 +271,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // Pausing mid-drag discards the gesture and its previews (#387, #389).
                 self.abandon_gesture(outputs.as_ref(), cancelled);
                 let requested = self.parked.len();
+                let all_inaccessible = requested > 0
+                    && self
+                        .parked
+                        .keys()
+                        .all(|window| self.inaccessible_since.contains_key(window));
                 // Restored scratchpad windows are ordinary windows when tiling resumes.
                 self.clear_scratchpad();
+                self.clear_all_pending_launches();
                 self.space_transition.departed_layouts.clear();
-                let failed = self.restore_all();
-                self.journal_restore("restore all", requested, failed);
+                let (failed, inaccessible) = self.restore_all_outcome();
+                self.journal_restore_all(requested, failed, inaccessible, all_inaccessible);
                 // Pause, quit and restart all restore first; the layout they
                 // resume from must be on disk before the process can exit.
                 self.flush_workspace_state();
-                return Some(self.restored(failed));
+                return Some(self.restored_with(failed, inaccessible));
             }
             WorkerCommand::UndoArrangement(outputs) => {
                 return Some(self.undo_arrangement(outputs.as_ref(), cancelled));
@@ -313,14 +333,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     for r in self.visible_workspaces(&outputs) {
                         if self.scope.manages_selector(&r.selector)
                             && self.exact_spacing_workspaces.contains(&r.workspace)
-                            && !self.workspaces.windows(r.workspace).is_empty()
                         {
-                            self.cycle_cues_cache = None;
-                            status.failed += self
-                                .layout_workspace(r.workspace, r.output, cancelled)
-                                .failed;
+                            if !self.workspaces.windows(r.workspace).is_empty() {
+                                self.cycle_cues_cache = None;
+                                status.failed += self
+                                    .layout_workspace(r.workspace, r.output, cancelled)
+                                    .failed;
+                            } else {
+                                self.exact_spacing_workspaces.remove(&r.workspace);
+                            }
                         }
                     }
+                    status.ghost_displays = self
+                        .ghost_displays(&self.visible_workspaces(&outputs))
+                        .into_boxed_slice();
                 }
                 Ok(status)
             }
@@ -473,9 +499,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             recently_restored_apps: HashMap::new(),
             parked_app_dialogs: HashMap::new(),
             omitted_windows: HashMap::new(),
+            settled_omissions: HashMap::new(),
             tab_handoffs: HashMap::new(),
             departed_tiles: HashMap::new(),
             inaccessible_since: HashMap::new(),
+            inaccessible_checked: HashMap::new(),
+            inaccessible_restore_failures: HashMap::new(),
             minimum_sizes: HashMap::new(),
             float_frames: HashMap::new(),
             unmovable_stale: super::stale_parked::UnmovableStale::default(),
@@ -496,6 +525,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             arranging: super::arrange::ArrangeState::default(),
             space_transition: space_transition::SpaceTransitionState::default(),
             pending_launches: HashMap::new(),
+            next_launch_seq: 1,
             cycle_cues_cache: None,
         }
     }
@@ -571,11 +601,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.memory
             .bundles
             .get(app)
+            .filter(|bundle| !bundle.is_empty())
             .or_else(|| {
                 self.known_apps
                     .iter()
-                    .find_map(|apps| apps.get(app))
-                    .filter(|bundle| !bundle.is_empty())
+                    .find_map(|apps| apps.get(app).filter(|bundle| !bundle.is_empty()))
             })
             .map(String::as_str)
     }
@@ -690,6 +720,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if dragged.is_none() && self.exact_spacing_workspaces.contains(&workspace) {
             settings.frame_tolerance = 0;
         }
+        self.claim_and_sync_ghost_stage(workspace, settings.canvas());
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);
@@ -700,10 +731,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.record_placement_target(placement.slot, placement.frame);
         }
         self.project_deck(workspace, &mut placements, &settings);
-        let attempts = &mut self.frame_state[workspace.index()].apply_attempts;
+        let state = &mut self.frame_state[workspace.index()];
         for placement in &placements {
             if let Some(window) = placement.window.as_ref() {
-                attempts.remove(window);
+                state.apply_attempts.remove(window);
+                state.unavailable_retry.remove(window);
             }
         }
         let results = match dragged {
@@ -717,30 +749,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Managed layout runs without a fresh observation; the next cycle validates readback.
         self.record_results(workspace, &results);
         self.retire_laid_out(&results);
-        let failed = failed_results(&results);
         let expected = placements.iter().filter(|p| p.window.is_some()).count();
-        // Deferred means a drag is in progress and layout retries next cycle;
-        // it must not be treated as a failure that rolls back a switch.
-        let blocked = results.len() != expected
-            || results.iter().any(|result| {
-                matches!(
-                    result.outcome,
-                    macos::ApplyOutcome::Gone | macos::ApplyOutcome::Unavailable
-                )
-            });
-        let unavailable = results
-            .iter()
-            .filter(|result| result.outcome == macos::ApplyOutcome::Unavailable)
-            .map(|result| result.window.clone())
-            .collect();
-        (
-            LayoutStatus {
-                failed,
-                blocked,
-                unavailable,
-            },
-            results,
-        )
+        (LayoutStatus::from_results(&results, expected), results)
     }
 
     pub(super) fn forget_window(
@@ -765,7 +775,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.frame_state[workspace.index()].remove_window(window);
         self.omitted_windows.remove(window);
         self.parked.forget_heals(window);
-        self.inaccessible_since.remove(window);
+        self.clear_inaccessible(window);
         self.minimum_sizes.remove(window);
         self.float_frames.remove(window);
         self.space_transition.departed_layouts.forget_window(window);
@@ -795,23 +805,4 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.persisted_workspace_state = state;
         Ok(())
     }
-}
-
-pub(super) fn output_for(
-    workspaces: &Workspaces,
-    workspace: WorkspaceId,
-    outputs: &macos::DisplayOutputs,
-) -> crate::Rect {
-    outputs.resolve(workspaces.assignment(workspace)).frame
-}
-
-fn selector_available(selector: &DisplaySelector, outputs: &macos::DisplayOutputs) -> bool {
-    outputs.resolve_exact(selector).is_some()
-}
-
-pub(super) fn failed_results(results: &[macos::ApplyResult]) -> usize {
-    results
-        .iter()
-        .filter(|r| r.outcome != macos::ApplyOutcome::Applied)
-        .count()
 }

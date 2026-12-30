@@ -340,7 +340,7 @@ fn pause_reports_debug_without_the_restored_floats_recovery_frame() {
     let parked = runtime.debug_state(&outputs());
     assert!(!debug_parked_frame(&parked, &floated).is_null());
 
-    let Some(WorkerResult::Restored { failed: 0 }) =
+    let Some(WorkerResult::Restored { failed: 0, .. }) =
         runtime.execute(WorkerCommand::RestoreAll(Some(outputs())), &cancelled)
     else {
         panic!("expected a successful restore");

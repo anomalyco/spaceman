@@ -17,6 +17,7 @@ use super::{
         resolve_config_path, to_json_pretty,
     },
     help,
+    workspaces::split_json_flag,
 };
 
 #[derive(Serialize)]
@@ -329,27 +330,6 @@ pub(crate) fn run(executable: &str, args: &[&str], path_override: Option<&Path>)
         Ok(output) => Outcome::ok(output),
         Err(error) => Outcome::err(error),
     }
-}
-
-fn split_json_flag<'a>(args: &[&'a str]) -> Result<(bool, Vec<&'a str>), String> {
-    let mut json = false;
-    let mut positional = Vec::new();
-    let mut after_double_dash = false;
-    for &arg in args {
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if !after_double_dash && arg == "--json" {
-            json = true;
-            continue;
-        }
-        if !after_double_dash && arg.starts_with('-') {
-            return Err(format!("unknown option: {arg}"));
-        }
-        positional.push(arg);
-    }
-    Ok((json, positional))
 }
 
 fn run_path(args: &[&str], path_override: Option<&Path>) -> Result<String, String> {

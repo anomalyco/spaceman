@@ -46,7 +46,8 @@ ln -sf "/Applications/Spaceman.app/Contents/MacOS/spaceman" "$HOME/.local/bin/sp
 ```
 
 Release builds update themselves from Anomaly's release service when you choose `Install & restart`
-or quit, restoring every parked window before swapping the app bundle.
+or quit, restoring every reachable parked window before swapping the app bundle (inaccessible ones
+stay saved in `parked-windows.json` for the next launch).
 
 ### Build From Source
 

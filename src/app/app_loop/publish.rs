@@ -11,6 +11,32 @@ impl MainThreadAgent {
         }
     }
 
+    pub(super) fn set_ghost_displays(&mut self, displays: Vec<UiGhostDisplay>) {
+        self.latest_ghost_displays = displays;
+        self.sync_ghost_displays();
+    }
+
+    pub(super) fn clear_ghost_displays(&mut self) {
+        self.latest_ghost_displays.clear();
+        self.sync_ghost_displays();
+    }
+
+    pub(super) fn sync_ghost_displays(&mut self) {
+        let suppressed = !self.automatic
+            || !self.accessibility
+            || self.exit_intent.is_some()
+            || self.command_tab_open();
+        let effective = if suppressed {
+            Vec::new()
+        } else {
+            self.latest_ghost_displays.clone()
+        };
+        if self.last_ghost_displays != effective {
+            self.last_ghost_displays.clone_from(&effective);
+            self.bridge.publish_ghost_displays(effective);
+        }
+    }
+
     pub(super) fn clear_focus_cues(&mut self) {
         self.latest_focus_cues = UiFocusCues::default();
         self.sync_focus_cues();
@@ -122,20 +148,9 @@ impl MainThreadAgent {
         if accessibility_poll {
             self.last_accessibility_poll = Instant::now();
         }
-        self.ui_dirty = false;
-        let was_trusted = self.accessibility;
         let trusted = macos::accessibility_trusted();
-        self.accessibility = trusted;
-        status_item::set_accessibility(trusted);
-        if trusted && !was_trusted {
-            clear_accessibility_required_error(&mut self.last_error);
-            let guide_was_active = permission_guide::active();
-            permission_guide::close();
-            if self.accessibility_requested || guide_was_active {
-                self.accessibility_requested = false;
-                self.return_from_settings.note_granted(Instant::now());
-            }
-        }
+        self.set_accessibility(trusted);
+        self.ui_dirty = false;
         if self.awaiting_accessibility
             && trusted
             && !self.automatic
@@ -160,6 +175,28 @@ impl MainThreadAgent {
         }
         self.publish_ui(config_changed);
         self.poll_return_from_settings();
+    }
+
+    /// Records the latest Accessibility trust reading and runs the side effects
+    /// of a trust change so no caller can silently swallow a grant transition.
+    pub(super) fn set_accessibility(&mut self, trusted: bool) {
+        let was_trusted = self.accessibility;
+        self.accessibility = trusted;
+        if trusted != was_trusted {
+            self.ui_dirty = true;
+            self.sync_ghost_displays();
+        }
+        status_item::set_accessibility(trusted);
+        if trusted && !was_trusted {
+            clear_accessibility_required_error(&mut self.last_error);
+            let guide_was_active = permission_guide::active();
+            permission_guide::close();
+            if self.accessibility_requested || guide_was_active {
+                self.accessibility_requested = false;
+                self.return_from_settings.note_granted(Instant::now());
+            }
+            self.events.reset_retry_backoff();
+        }
     }
 
     fn poll_return_from_settings(&mut self) {

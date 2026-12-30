@@ -391,12 +391,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return None;
         };
         let target_ws = self.workspace_for_display(base, &target_display.id, &outputs);
-        let was_monocle = self.workspaces.deck(source_ws).is_monocle();
         let windows = self.workspaces.windows(source_ws);
+        if windows.is_empty() {
+            return Some(Ok(self.status(0, &outputs)));
+        }
+        let was_monocle = self.workspaces.deck(source_ws).is_monocle();
+        let target_deck_before = self.workspaces.deck(target_ws);
+        let source_intent_before = self.workspaces.focus_intent(source_ws);
+        let target_intent_before = self.workspaces.focus_intent(target_ws);
+        let previous_target_ws = visible
+            .iter()
+            .find(|resolved| resolved.display_id == target_display.id)
+            .map(|resolved| resolved.workspace)
+            .filter(|&ws| ws != target_ws);
         let focused_on_source = focused_window.filter(|window| windows.contains(window));
         let mut failed = 0;
         // Switch the target display to target_ws first so outgoing windows move directly on-screen
         // without parking and unparking.
+        let mut switched_target = false;
         if !self.is_visible(target_ws, &outputs) {
             match self.switch_with(
                 target_ws,
@@ -405,20 +417,45 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 RepeatSwitch::KeepFocus,
                 CommandOrigin::Passive,
             ) {
-                Ok(switched) => failed += switched.failed,
+                Ok(switched) => {
+                    failed += switched.failed;
+                    switched_target = true;
+                }
                 Err(error) => return Some(Err(error)),
             }
         }
+        let mut moved_windows = Vec::with_capacity(windows.len());
         for window in &windows {
             match self.move_window(window.clone(), target_ws, outputs.clone(), cancelled) {
-                Ok(moved) => failed += moved.failed,
-                Err(error) => return Some(Err(error)),
+                Ok(moved) => {
+                    failed += moved.failed;
+                    if self.workspaces.workspace_of_any(window) == Some(target_ws) {
+                        moved_windows.push(window.clone());
+                    }
+                }
+                Err(error) => {
+                    if self.workspaces.workspace_of_any(window) == Some(target_ws) {
+                        moved_windows.push(window.clone());
+                    }
+                    self.rollback_per_display_move(
+                        source_ws,
+                        target_ws,
+                        target_frame,
+                        &moved_windows,
+                        switched_target.then_some(previous_target_ws).flatten(),
+                        target_deck_before,
+                        source_intent_before,
+                        target_intent_before,
+                        &outputs,
+                    );
+                    return Some(Err(error));
+                }
             }
         }
         if let Some(focused) = &focused_on_source {
             self.workspaces.remember_focus(target_ws, focused);
         }
-        if was_monocle && !windows.is_empty() {
+        if was_monocle {
             self.workspaces
                 .set_deck(target_ws, crate::workspace::DeckMode::Monocle);
             failed += self
@@ -433,7 +470,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             CommandOrigin::Explicit,
         ) {
             Ok(switched) => switched,
-            Err(error) => return Some(Err(error)),
+            Err(error) => {
+                self.rollback_per_display_move(
+                    source_ws,
+                    target_ws,
+                    target_frame,
+                    &moved_windows,
+                    switched_target.then_some(previous_target_ws).flatten(),
+                    target_deck_before,
+                    source_intent_before,
+                    target_intent_before,
+                    &outputs,
+                );
+                return Some(Err(error));
+            }
         };
         status.failed += failed;
         let had_choice = self.focus.empty_choice().is_some();
@@ -443,6 +493,51 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
         }
         Some(Ok(status))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_per_display_move(
+        &mut self,
+        source_ws: WorkspaceId,
+        target_ws: WorkspaceId,
+        target_frame: crate::Rect,
+        moved_windows: &[crate::PhysicalWindowId],
+        previous_target_ws: Option<WorkspaceId>,
+        target_deck_before: crate::workspace::DeckMode,
+        source_intent_before: crate::workspace::FocusIntent,
+        target_intent_before: crate::workspace::FocusIntent,
+        outputs: &macos::DisplayOutputs,
+    ) {
+        let no_cancel = AtomicBool::new(false);
+        self.guard_reported_focus();
+        for window in moved_windows {
+            if self.workspaces.workspace_of_any(window) == Some(target_ws)
+                && let Err(error) =
+                    self.move_window(window.clone(), source_ws, outputs.clone(), &no_cancel)
+            {
+                log_event!("per-display move rollback failed for {window:?}: {error}");
+            }
+        }
+        if self.workspaces.deck(target_ws) != target_deck_before {
+            self.workspaces.set_deck(target_ws, target_deck_before);
+            drop(self.layout_workspace(target_ws, target_frame, &no_cancel));
+        }
+        self.workspaces
+            .restore_focus_intent(source_ws, source_intent_before);
+        self.workspaces
+            .restore_focus_intent(target_ws, target_intent_before);
+        if let Some(previous) = previous_target_ws
+            && let Err(error) = self.switch_with(
+                previous,
+                outputs.clone(),
+                &no_cancel,
+                RepeatSwitch::KeepFocus,
+                CommandOrigin::Passive,
+            )
+        {
+            log_event!("per-display move rollback switch to {previous} failed: {error}");
+        }
+        drop(self.persist_workspace_state_if_changed());
     }
 
     /// Returns `Some((empty_workspace, optional_app))` when an empty display holds focus intent

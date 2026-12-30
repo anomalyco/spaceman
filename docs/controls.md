@@ -32,6 +32,8 @@ With `[labs] swipe_scrub = true` (`Interactive swipe picker` in Settings › Lab
 Workspace HUD on that display and glides its marker continuously with your fingers (using your swipe
 threshold as half a step, or stepping discretely under Reduce Motion): reversing moves back,
 returning to the starting workspace cancels, and lifting elsewhere switches straight there.
+While tiling runs, Spaceman checks its trackpad listener every 5 s and reinstalls it if macOS has
+disabled or dropped it (for example across sleep), so swipes recover without relaunching.
 
 Every shortcut can be rebound, unbound (`"none"`), or moved to another base modifier (`⌥`, `⌃⌥`, or
 `⌃⌥⌘`) in Settings › Shortcuts or `[shortcuts]` in `config.toml`; `[shortcuts.bindings]` claims
@@ -45,7 +47,7 @@ chords first, enabled named workspace letters win over overlapping built-in lett
 Spaceman remembers each workspace's last-focused window (tile or float, keeping the last tile as a
 fallback) and focuses only that window so sibling windows of the same app on other displays stay
 behind whatever covers them. Pressing an already-focused workspace's switch shortcut again cycles
-its tiles in stable order (if focus is on another display, the first press brings focus back and the
+its live windows in stable order (tiles, then floats, wrapping) (if focus is on another display, the first press brings focus back and the
 second cycles); clicking an active workspace in the menu bar or HUD keeps current focus. Choosing an
 empty workspace makes it the target for subsequent commands until another window takes focus.
 **Last used window** (`focus recent`, unbound by default) toggles focus between the two most
@@ -54,7 +56,9 @@ switches workspaces; a closed window falls through to the next most recent live 
 Externally activating a window on a hidden workspace (via the Dock, notifications, or native
 `⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch. Closing,
 minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its workspace shown
-even when macOS hands focus to another window of the same app on a hidden workspace.
+even when macOS hands focus to another window of the same app on a hidden workspace. Picking an
+entry in an app's own popup menu (such as Chrome's profile menu) that focuses one of its windows on
+a hidden workspace still switches there.
 `Option+Shift+Tab` (`ctl move-workspace`) moves the focused workspace to another display, promotes
 the source display's previous workspace, parks the displaced target workspace, preserves Fullscreen
 Layout and focus, and persists the monitor assignment. When `per_display_workspaces = true`, it
@@ -86,7 +90,8 @@ dropped frame.
 **Reflow, sizing, and pointer drags:** Minimizing (`⌘M`) or hiding (`⌘H`) reflows siblings
 immediately (macOS native fullscreen retires the slot after 2 s; on exit the window returns to the
 workspace it left, even if another workspace is showing by then, and to its previous split position
-beside the same neighbors), and
+beside the same neighbors; the app's other windows that left the layout with it come back the same
+way), and
 returning to another macOS Space restores saved splits, weights, Fullscreen Layout, and focus when
 the same live windows remain. `Option+Shift+H/J/K/L` swaps or nests tiles and crosses onto adjacent
 displays. When a window refuses its assigned size, Spaceman expands that tile to its minimum and
@@ -106,7 +111,23 @@ retiles between per-app reads (`Input queue full; command was not queued` reject
 returns non-zero to `spaceman ctl`; pause, quit, or hotkey loss clears the queue). Pointer tracking
 reads window-server geometry without main-thread Accessibility calls. Workspace switches reveal
 incoming parked windows before hiding outgoing ones; if window-server confirmation times out, the
-switch rolls back and re-parks pending incoming windows.
+switch rolls back and re-parks pending incoming windows. A floating window whose app does not answer
+in time does not hold the switch back: the switch goes ahead, the float keeps its recovery entry and
+workspace, and it is retried at most once a second while that workspace shows. On the workspace
+being left, such a float can stay on screen until its app answers, and is then hidden. A tile whose
+app does not answer still rolls the switch back; so does a parked tile Accessibility cannot reach while
+the window server still lists it, unless another of the workspace's tiles came back, in which case
+the switch goes ahead with a gap and keeps the tile's recovery entry (a later complete refresh
+without the off-screen window retires its slot to close the gap while recovery stays saved and
+retries until the window is reachable or dropped by the window server). A tile that restores and
+then drops out of Accessibility before layout (a window opening beside it took it as a background
+native tab) does not roll the switch back either while another of the workspace's tiles was laid
+out (the same holds if it closed); it keeps its slot until a later refresh rebinds it to the
+replacing tab or retires it, and the switch does not focus it. When switching to a workspace configured with `[[workspaces]] launch` (single bundle
+ID or ordered array), closed tiled apps reserve in-memory layout slots and show non-activating
+click-through Ghost Slots on that display until each window binds (or the 15 s launch timeout
+reclaims the space), so faster apps land directly in their final split frames without shifting as
+slower apps finish starting.
 
 ## Send Tab to Workspace
 

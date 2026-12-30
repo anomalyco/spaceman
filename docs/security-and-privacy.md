@@ -6,11 +6,12 @@ Spaceman uses macOS Accessibility permission to enumerate eligible windows, read
 title, `AXDocument` path, position, and size, inspect focus, and focus, move, or resize them,
 alongside Core Graphics window lists, display topology, input-source tables, and pointer state.
 
-While tiling runs, two session event taps are active (and removed while paused):
+While tiling runs, the following session event taps are active (and removed while paused):
 
-- **Trackpad swipe tap:** watches 3- and 4-finger horizontal swipes and suppresses matching app
-  `ScrollWheel` / momentum events unless `trackpad_swipe_suppress_scroll = false` or
-  `trackpad_swipe = false`.
+- **Trackpad swipe taps:** watch 3- and 4-finger horizontal swipes through a listen-only tap on
+  gesture and pointer events (so Touch Bar touches pass untouched), plus a separate active tap on
+  `ScrollWheel` alone that suppresses matching app scroll / momentum events unless
+  `trackpad_swipe_suppress_scroll = false` or `trackpad_swipe = false`.
 - **Option key tap (listen-only):** reads only virtual key codes and modifier flags when `Option` is
   pressed (never typed characters, nothing stored) to detect undelivered shortcuts and check
   `IsSecureEventInputEnabled()` / IORegistry console-user PID so Spaceman can name an app holding

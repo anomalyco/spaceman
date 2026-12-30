@@ -7,12 +7,13 @@
 use std::time::Duration;
 
 use rune::{
-    Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, Spring, SpringPair, Transition, Tx, el,
+    Color, Cx, Display, DisplayEvent, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Spring, SpringPair, Transition,
+    Tx, el,
 };
 use spaceman::app::UiDragOutline;
 
-use crate::overlay::{self, DISPLAY_CHECK, PanelAction, REVEAL_FADE};
+use crate::overlay::{self, PanelAction, REVEAL_FADE};
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS`).
 pub const RADIUS: f32 = 12.0;
@@ -139,7 +140,7 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> DragOverlayDriver {
         .macos_level(spaceman::macos::CLICK_THROUGH_OVERLAY_LEVEL as isize)
         .animate_reveal()
         .release_gpu_when_hidden()
-        .poll(overlay_poll);
+        .on_displays(on_displays);
     let handle = app.overlay(spec, OverlayState::default());
     let inner = handle.clone();
     handle.update(move |state, _| {
@@ -174,7 +175,6 @@ impl DragOverlayDriver {
                         tx.instant();
                     }
                     handle.fade_in(REVEAL_FADE);
-                    tx.wake_after(DISPLAY_CHECK);
                     true
                 }
                 PanelAction::Update {
@@ -189,7 +189,6 @@ impl DragOverlayDriver {
                     if instant {
                         tx.instant();
                     }
-                    tx.wake_after(DISPLAY_CHECK);
                     true
                 }
                 PanelAction::Hide { instant } => {
@@ -203,17 +202,20 @@ impl DragOverlayDriver {
     }
 }
 
-fn overlay_poll(state: &mut OverlayState, _clock: f64, tx: &mut Tx) -> bool {
-    if state.dismiss_if_disconnected(overlay::display_ids().into_values()) {
-        if let Some(handle) = &state.handle {
-            handle.hide();
-        }
-        return false;
+fn on_displays(
+    state: &mut OverlayState,
+    _event: &DisplayEvent,
+    _displays: &[Display],
+    _tx: &mut Tx,
+) {
+    if !state.visible || state.display.is_none() {
+        return;
     }
-    if state.visible && state.display.is_some() {
-        tx.wake_after(DISPLAY_CHECK);
+    if state.dismiss_if_disconnected(overlay::display_ids().into_values())
+        && let Some(handle) = &state.handle
+    {
+        handle.hide();
     }
-    false
 }
 
 fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {

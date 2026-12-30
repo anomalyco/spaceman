@@ -84,7 +84,7 @@ action = "tile"                       # tiles an app Spaceman floats by default
 [[workspaces]]
 workspace = 9                         # 1 through 10 or "A" through "Z"; unique
 monitor = "main"                      # optional when launch is set
-launch = "com.tinyspeck.slackmacgap"  # optional when monitor is set; macOS bundle ID
+launch = "com.tinyspeck.slackmacgap"  # optional when monitor is set; bundle ID or ["a.b", "c.d"]
 ```
 
 Each rule requires at least one of `bundle_id`, `title`, or `title_contains`, and every matcher
@@ -314,9 +314,10 @@ dim_inactive_displays = false # subtle dark wash over inactive displays
 - `focus_follows_mouse`: focuses a visible tile after the pointer moves onto it and rests for ~150
   ms without a click, so passing across tiles toward the menu bar or leaving a stationary pointer
   after a keyboard switch never steals focus. Floats, the Scratchpad, unmanaged windows, open menus,
-  held mouse buttons, Space slides, Mission Control / App Exposé / Show Desktop, the menu bar, the
-  Dock, the Workspace HUD, Settings, and warps performed by `settings.mouse_follows_focus` do not
-  trigger hover focus (until the pointer moves again).
+  held mouse buttons, Mission Control / App Exposé / Show Desktop, the menu bar, the Dock, the
+  Workspace HUD, Settings, and warps performed by `settings.mouse_follows_focus` do not trigger
+  hover focus (until the pointer moves again). A pointer resting on a tile during a Space slide
+  focuses it once the slide settles. Only the newest rest counts while Spaceman is busy.
 - `window_overlay`: holding `[shortcuts] modifier` + `Shift` (`Option+Shift` by default) dims the
   window under the pointer and opens a non-activating action card on it (see
   [Controls › Window Overlay](controls.md#window-overlay-lab)).
@@ -355,6 +356,10 @@ entries by exact `AXDocument` path, exact or fuzzy normalized title, frame withi
 8 px, and finally creation order. Apps that reopen windows at Spaceman's 1-pixel corner parking spot
 have those windows cascaded back onto the display first so recall and tiling can adopt them.
 
+Placements are not recorded while tiling is paused. If Spaceman starts (after an update, for example)
+with open windows that already fill the display as tiles, and the workspace has no saved layout of two
+or more tiles, those windows stay where they are instead of returning to older remembered tiles.
+
 ## Display Assignments and Launch on Switch
 
 By default, workspaces `1`–`5` use `main` and `6`–`10` use `secondary`. Setting
@@ -373,17 +378,26 @@ accepts `"main"`, `"secondary"` (first non-main display), or an exact display UU
 `main` and reclaim their workspace lane on reconnect; Settings › Workspaces preserves unplugged UUID
 assignments under `Disconnected displays`.
 
-`[[workspaces]] launch` takes a macOS bundle ID (`monitor` is optional):
+`[[workspaces]] launch` takes either a single macOS bundle ID (`launch = "com.tinyspeck.slackmacgap"`)
+or an ordered, duplicate-free array of bundle IDs
+(`launch = ["com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser"]`; `monitor` is optional):
 
 ```sh
 spaceman workspaces launch 2 com.tinyspeck.slackmacgap
+spaceman workspaces launch 3 com.mitchellh.ghostty com.apple.Notes com.brave.Browser
 spaceman workspaces launch 2 --clear
 ```
 
-Switching to that workspace focuses its live window there (repeating cycles tiles), launches the app
-via `open -b` (debounced for 1.5 s) and routes its initial window onto that workspace (ahead of any
-bundle-level `route` rule) when the app has no live windows on any workspace or in the Scratchpad, or
-switches without opening a duplicate window when the app already has a window elsewhere.
+Switching to that workspace focuses any configured app already live there (repeating cycles tiles),
+and for each configured app with no live windows on any workspace or in the Scratchpad launches it
+via `open -b` (debounced per app for 1.5 s) and routes its initial window onto that workspace (ahead
+of any bundle-level `route` rule, for up to 15 s). While tiled launch apps are starting up, Spaceman
+reserves their exact target slots in memory and draws non-activating, click-through **Ghost Slots**
+(showing only the app icon, display name, and `Launching…` — never window titles or paths) on the
+visible workspace: fast apps land straight into their final frames without reflowing when slower
+siblings arrive (even out of order), floating apps leave no empty tile holes, and unlaunched slots
+expire cleanly after 15 s without ever writing placeholders to `workspace-state.json` or
+`parked-windows.json`.
 
 Named workspaces `A`–`Z` are opt-in (enabled when referenced by a `route` rule or `[[workspaces]]`
 entry, defaulting to `main`, and retained while persisted state still references them). Enabled

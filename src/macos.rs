@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::CFArray;
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGMouseButton,
     CGWindowListOption,
@@ -41,8 +41,9 @@ pub use apply::{
     warp_pointer, window_rule_probe,
 };
 pub use ax::{
-    CLICK_THROUGH_OVERLAY_LEVEL, hover_window_at, mission_control_active, onscreen_window_frames,
-    onscreen_window_order, window_server_frame, window_server_frames, windows_at_point,
+    CLICK_THROUGH_OVERLAY_LEVEL, GHOST_OVERLAY_LEVEL, hover_window_at, mission_control_active,
+    onscreen_window_frames, onscreen_window_order, window_server_frame, window_server_frames,
+    windows_at_point,
 };
 #[cfg(feature = "motion")]
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};
@@ -67,7 +68,7 @@ pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 use apply::evict_managed_app;
 use ax::{
     application_element, attribute, modal_window_server_entry, modal_window_server_windows,
-    onscreen_windows, physical_window_id, window_server_windows,
+    onscreen_windows_snapshot, physical_window_id, window_server_windows,
 };
 use displays::main_output;
 use observe::{WindowObservation, application_bundle_id, observe_application, observe_window};
@@ -188,16 +189,25 @@ fn snapshot_in_output_while(
         if !accessibility_trusted() {
             return Err(SnapshotError::AccessibilityPermissionRequired);
         }
-        let onscreen = onscreen_windows().ok_or(SnapshotError::WindowListUnavailable)?;
+        let snapshot = onscreen_windows_snapshot().ok_or(SnapshotError::WindowListUnavailable)?;
+        let onscreen = snapshot.windows;
+        let non_zero_layers = snapshot.non_zero_layers;
 
         let running = NSWorkspace::sharedWorkspace().runningApplications();
         let screen_locked = is_screen_locked();
         let mut observed_pids = HashSet::new();
         let mut applications = Vec::new();
+        let mut fullscreen_apps = HashSet::new();
         for index in 0..running.count() {
             let application = running.objectAtIndex(index);
             let pid = application.processIdentifier();
-            let Some(windows) = onscreen.get(&pid) else {
+            let windows = onscreen.get(&pid);
+            if !windows.is_some_and(|windows| windows.values().any(|&layer| layer == 0))
+                && let Some(layers) = non_zero_layers.get(&pid)
+            {
+                observe::log_non_zero_layer_only(&application, pid, layers);
+            }
+            let Some(windows) = windows else {
                 continue;
             };
             if !keep_going() {
@@ -210,6 +220,7 @@ fn snapshot_in_output_while(
                 windows,
                 output,
                 screen_locked,
+                &mut fullscreen_apps,
             ));
         }
         let mut extra_pids: Vec<_> = onscreen
@@ -225,13 +236,26 @@ fn snapshot_in_output_while(
             if let Some(application) =
                 NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                 && let Some(windows) = onscreen.get(&pid)
-                && let Some(observed) =
-                    observe_application(&application, pid, windows, output, screen_locked)
             {
-                applications.push(observed);
+                if !windows.values().any(|&layer| layer == 0)
+                    && let Some(layers) = non_zero_layers.get(&pid)
+                {
+                    observe::log_non_zero_layer_only(&application, pid, layers);
+                }
+                if let Some(observed) = observe_application(
+                    &application,
+                    pid,
+                    windows,
+                    output,
+                    screen_locked,
+                    &mut fullscreen_apps,
+                ) {
+                    applications.push(observed);
+                }
             }
         }
 
+        observe::set_observed_fullscreen_apps(fullscreen_apps);
         Ok((
             NativeObservation {
                 cycle,
@@ -288,7 +312,20 @@ pub fn focused_window() -> Option<PhysicalWindowId> {
     let id = frontmost_application()?;
     let element = application_element(id.pid);
     let focused = attribute::<AXUIElement>(&element, "AXFocusedWindow").ok()?;
+    let focused = ax::sheet_parent(&focused).unwrap_or(focused);
     physical_window_id(&id, &focused)
+}
+
+/// Whether the frontmost app's focused element is Finder's desktop, which has no
+/// window ID: a click on a desktop item focuses it (#991).
+#[must_use]
+pub fn frontmost_focus_is_desktop() -> bool {
+    let Some(id) = frontmost_application() else {
+        return false;
+    };
+    let element = application_element(id.pid);
+    attribute::<AXUIElement>(&element, "AXFocusedWindow")
+        .is_ok_and(|focused| ax::is_desktop_element(&focused))
 }
 
 #[must_use]
@@ -311,11 +348,53 @@ fn is_lock_screen(application: &NSRunningApplication) -> bool {
         .is_some_and(|bundle| &*bundle == ns_string!("com.apple.loginwindow"))
 }
 
-fn is_screen_locked() -> bool {
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> *const CFDictionary;
+}
+
+/// Reads `kCGSSessionOnConsoleKey` and `CGSSessionScreenIsLocked` from
+/// `CGSessionCopyCurrentDictionary`. An off-console (fast-user-switched)
+/// session counts as locked. Returns `None` when the dictionary cannot be read
+/// so callers fail closed.
+fn cg_session_screen_is_locked() -> Option<bool> {
+    // SAFETY: `CGSessionCopyCurrentDictionary` takes no arguments and follows the Core Foundation
+    // Copy rule, returning either null or a +1 retained `CFDictionaryRef`.
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    let raw = std::ptr::NonNull::new(raw.cast_mut())?;
+    // SAFETY: `raw` is non-null and +1 retained by `CGSessionCopyCurrentDictionary`.
+    let session = unsafe { CFRetained::from_raw(raw) };
+    let on_console_key = CFString::from_static_str("kCGSSessionOnConsoleKey");
+    if session_dict_bool(&session, &on_console_key) == Some(false) {
+        return Some(true);
+    }
+    let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+    Some(session_dict_bool(&session, &key).unwrap_or(false))
+}
+
+fn session_dict_bool(session: &CFDictionary, key: &CFString) -> Option<bool> {
+    if let Some(flag) = ax::dictionary_value::<CFBoolean>(session, key) {
+        return Some(flag.value());
+    }
+    ax::dictionary_value::<CFNumber>(session, key)
+        .and_then(CFNumber::as_i64)
+        .map(|value| value != 0)
+}
+
+fn screen_locked_from(loginwindow_frontmost: bool, session_locked: Option<bool>) -> bool {
+    loginwindow_frontmost && session_locked.unwrap_or(true)
+}
+
+/// Whether the screen is locked. `loginwindow` also becomes frontmost for the
+/// `Apple -> Shut Down` / restart / logout confirmation prompt while unlocked (#963),
+/// so consult `CGSessionCopyCurrentDictionary` and fail closed when it returns null.
+#[must_use]
+pub fn is_screen_locked() -> bool {
     autoreleasepool(|_| {
-        NSWorkspace::sharedWorkspace()
+        let loginwindow_frontmost = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
-            .is_some_and(|app| is_lock_screen(&app))
+            .is_some_and(|app| is_lock_screen(&app));
+        loginwindow_frontmost && screen_locked_from(true, cg_session_screen_is_locked())
     })
 }
 
@@ -324,11 +403,25 @@ pub fn mouse_down() -> bool {
     CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left)
 }
 
-/// The modifier keys held now, from the event system's state: no Accessibility, cheap enough
-/// for every main-thread tick.
+/// The modifier keys held now, combining the HID hardware state and the login session state:
+/// no Accessibility, cheap enough for every main-thread tick. Combining both keeps physical keys
+/// held even if a session-level `CGEventTap` (such as `OptionClickGuard`) strips `Option` from
+/// a cross-app `LeftMouseDown` (#930), while still observing software-injected modifiers from
+/// Screen Sharing, Universal Control, or automation tools.
 #[must_use]
 pub fn held_modifiers() -> crate::shortcuts::Modifiers {
-    let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+    modifiers_from_flags(
+        CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState),
+        CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
+    )
+}
+
+#[must_use]
+const fn modifiers_from_flags(
+    hid: CGEventFlags,
+    session: CGEventFlags,
+) -> crate::shortcuts::Modifiers {
+    let flags = CGEventFlags(hid.0 | session.0);
     crate::shortcuts::Modifiers {
         command: flags.contains(CGEventFlags::MaskCommand),
         control: flags.contains(CGEventFlags::MaskControl),
@@ -420,10 +513,31 @@ fn same_launch(observed: u64, recorded: u64) -> bool {
             && observed.abs_diff(recorded) <= LAUNCH_TIME_TOLERANCE_MS)
 }
 
+/// Whether the recorded launch of the app is still running. `LaunchServices` briefly reports
+/// no app at all as running whenever another app registers or exits (#1014), so its "no" only
+/// counts when the kernel has no live process from that launch either.
 pub(super) fn process_incarnation_matches(id: &AppInstanceId) -> bool {
-    autoreleasepool(|_| running_application(id).is_some())
+    autoreleasepool(|_| running_application(id).is_some()) || kernel_incarnation_matches(id)
 }
 
+/// Whether the kernel has a live process `id.pid` started by the recorded launch.
+fn kernel_incarnation_matches(id: &AppInstanceId) -> bool {
+    process_start_time(id.pid)
+        .is_some_and(|started| kernel_start_matches_launch(started, id.launched_at))
+}
+
+/// How long after the recorded launch its process may have been started by the kernel.
+/// `launchDate` is stamped when the launch is requested, which can precede the process by over
+/// a second (#1014); a process that reused the pid starts long after the original exited.
+const KERNEL_START_LAG_MS: u64 = 10_000;
+
+/// Whether a process the kernel started at `started` ms is the launch recorded at `recorded` ms.
+fn kernel_start_matches_launch(started: u64, recorded: u64) -> bool {
+    same_launch(started, recorded)
+        || (recorded != 0 && started > recorded && started - recorded <= KERNEL_START_LAG_MS)
+}
+
+/// Whether the app is still running; when it is not, its cached Accessibility handles go.
 #[must_use]
 pub fn is_process_incarnation_running(id: &AppInstanceId) -> bool {
     let running = process_incarnation_matches(id);
@@ -560,6 +674,10 @@ pub(super) fn launch_time(application: &NSRunningApplication, pid: i32) -> u64 {
     )
 }
 
+/// `SZOMB` from `<sys/proc.h>`: the process has exited and awaits collection by its parent.
+const ZOMBIE_PROCESS_STATUS: u32 = 5;
+
+/// The kernel start time, in ms since the epoch, of the live process `pid`.
 pub(super) fn process_start_time(pid: i32) -> Option<u64> {
     if pid <= 0 {
         return None;
@@ -582,6 +700,10 @@ pub(super) fn process_start_time(pid: i32) -> Option<u64> {
     }
     // SAFETY: the kernel filled the whole struct.
     let info = unsafe { info.assume_init() };
+    // An exited process its parent has not reaped yet is still listed, as a zombie.
+    if info.pbi_status == ZOMBIE_PROCESS_STATUS {
+        return None;
+    }
     let millis = info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000;
     (millis > 0).then_some(millis)
 }
@@ -608,13 +730,39 @@ pub(crate) fn confirms_no_windows(id: &AppInstanceId) -> bool {
 /// minimized (⌘M). Its ordered-out surface then proves it left the layout,
 /// unlike a snapshot that merely omitted it.
 pub(crate) fn confirms_set_aside(window: &PhysicalWindowId) -> bool {
-    running_application(&window.app).is_some_and(|application| {
-        application.isHidden() || apply::cached_window_is_minimized(window)
-    })
+    match running_application(&window.app) {
+        Some(application) => application.isHidden() || apply::cached_window_is_minimized(window),
+        // During a `LaunchServices` gap (#1014) the hidden flag is unknown; minimized is not.
+        None => {
+            kernel_incarnation_matches(&window.app) && apply::cached_window_is_minimized(window)
+        }
+    }
 }
 
 /// The window is in macOS native fullscreen, on its own Space. Observation
 /// skips such a window, so its tile leaves the layout until it exits (#740).
 pub(crate) fn confirms_native_fullscreen(window: &PhysicalWindowId) -> bool {
-    running_application(&window.app).is_some() && apply::cached_window_is_fullscreen(window)
+    process_incarnation_matches(&window.app) && apply::cached_window_is_fullscreen(window)
+}
+
+/// True when `app` is running and has any window in macOS native fullscreen, either
+/// observed during the latest snapshot (covering uncached HTML5 video fullscreen windows,
+/// #1000) or via a cached handle.
+pub(crate) fn confirms_app_native_fullscreen(app: &AppInstanceId) -> bool {
+    process_incarnation_matches(app)
+        && (observe::app_observed_native_fullscreen(app) || apply::cached_app_has_fullscreen(app))
+}
+
+#[cfg(test)]
+mod screen_lock_tests {
+    use super::screen_locked_from;
+
+    #[test]
+    fn screen_lock_requires_locked_session_and_fails_closed_when_unreadable() {
+        assert!(!screen_locked_from(false, Some(true)));
+        assert!(!screen_locked_from(false, None));
+        assert!(!screen_locked_from(true, Some(false)));
+        assert!(screen_locked_from(true, Some(true)));
+        assert!(screen_locked_from(true, None));
+    }
 }

@@ -23,6 +23,7 @@ mod focus_follows_mouse;
 mod focus_recent;
 mod fullscreen;
 mod gestures;
+mod ghost_slots;
 mod journal;
 mod launch_switch;
 mod layout;
@@ -50,6 +51,7 @@ mod restart_recall;
 mod rules;
 mod scratchpad;
 mod settle_grace;
+mod settled_omission;
 mod shutdown_modal_rescue;
 mod space_transitions;
 mod spacing;
@@ -128,6 +130,8 @@ struct FakeBackend {
     frozen_server_frames: bool,
     focused: Option<crate::PhysicalWindowId>,
     frontmost: Option<AppInstanceId>,
+    /// The frontmost app's focus is Finder's desktop (a desktop item selected).
+    focus_on_desktop: bool,
     observation: Option<crate::NativeObservation>,
     persisted: HashMap<crate::PhysicalWindowId, crate::Rect>,
     calls: Vec<BackendCall>,
@@ -141,6 +145,8 @@ struct FakeBackend {
     fail_persist: bool,
     frame_outcome: Option<macos::WindowAccessError>,
     managed_outcome: Option<macos::ApplyOutcome>,
+    /// Windows managed writes report gone (Accessibility cannot find them).
+    managed_gone: HashSet<crate::PhysicalWindowId>,
     /// Fails position writes with this outcome (an app briefly inaccessible).
     position_outcome: Option<macos::ApplyOutcome>,
     /// Apps not answering Accessibility (a hung main thread). Like the real adapter, their
@@ -203,6 +209,10 @@ struct FakeBackend {
     multi_tab_windows: HashSet<crate::PhysicalWindowId>,
     /// Every display is asleep (closed lid, background wake).
     displays_asleep: bool,
+    /// The lock screen is frontmost.
+    screen_locked: bool,
+    /// Clears `screen_locked` after the next `set_restore_frame` write.
+    unlock_on_restore: bool,
     /// When three or four fingers last touched the trackpad.
     space_gesture_at: Option<Instant>,
     /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
@@ -328,6 +338,12 @@ impl WorkspaceBackend for FakeBackend {
     fn confirms_native_fullscreen(&mut self, window: &crate::PhysicalWindowId) -> bool {
         self.native_fullscreen_probes.push(window.clone());
         self.native_fullscreen.contains(window)
+    }
+
+    fn confirms_app_native_fullscreen(&mut self, app: &AppInstanceId) -> bool {
+        self.native_fullscreen
+            .iter()
+            .any(|window| &window.app == app)
     }
 
     fn modal_window_candidates(&mut self) -> Option<Vec<macos::ModalWindowCandidate>> {
@@ -487,6 +503,9 @@ impl WorkspaceBackend for FakeBackend {
         target: crate::Rect,
     ) -> macos::ApplyOutcome {
         let outcome = self.set_position(window, target);
+        if std::mem::take(&mut self.unlock_on_restore) {
+            self.screen_locked = false;
+        }
         if outcome == macos::ApplyOutcome::Applied {
             let server = if self.frozen_server_frames {
                 None
@@ -577,6 +596,10 @@ impl WorkspaceBackend for FakeBackend {
         self.frontmost.clone()
     }
 
+    fn frontmost_focus_is_desktop(&mut self) -> bool {
+        self.focus_on_desktop
+    }
+
     fn recent_input(&mut self) -> Option<macos::RecentInput> {
         self.recent_input
     }
@@ -593,8 +616,12 @@ impl WorkspaceBackend for FakeBackend {
         self.tracks_all_window_ids
     }
 
-    fn displays_asleep(&mut self) -> bool {
+    fn displays_asleep(&self) -> bool {
         self.displays_asleep
+    }
+
+    fn screen_locked(&self) -> bool {
+        self.screen_locked
     }
 
     fn space_gesture_at(&mut self) -> Option<Instant> {
@@ -724,6 +751,9 @@ impl WorkspaceBackend for FakeBackend {
                 self.calls
                     .push(BackendCall::Apply(window.clone(), placement.frame));
                 let mut outcome = self.managed_outcome.unwrap_or(macos::ApplyOutcome::Applied);
+                if self.managed_gone.contains(&window) {
+                    outcome = macos::ApplyOutcome::Gone;
+                }
                 if let Some(&width) = self.minimum_widths.get(&window)
                     && self.managed_outcome.is_none()
                     && placement.frame.width < width

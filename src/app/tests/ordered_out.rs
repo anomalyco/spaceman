@@ -718,6 +718,218 @@ fn leaving_native_fullscreen_returns_to_the_workspace_it_left() {
     assert!(runtime.parked.contains_key(&browser));
 }
 
+/// One app's complete observation listing `windows`.
+fn one_app(
+    bundle_id: &str,
+    windows: &[(&crate::PhysicalWindowId, crate::Rect)],
+) -> crate::NativeObservation {
+    crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: windows[0].0.app.clone(),
+                bundle_id: bundle_id.into(),
+            },
+            focused: None,
+            windows: windows
+                .iter()
+                .map(|(id, frame)| crate::ObservedWindow {
+                    id: (*id).clone(),
+                    frame: *frame,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                })
+                .collect(),
+        }],
+    }
+}
+
+/// #952: a routed browser has a second window tiled beside the one that
+/// goes into native fullscreen, so its route rule no longer applies to the
+/// returning window. A switch to another workspace lands as it leaves
+/// fullscreen; it still goes back to the workspace it left.
+#[test]
+fn a_routed_window_leaving_native_fullscreen_returns_to_the_workspace_it_left() {
+    let config = Config::parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.Browser'\naction = 'route'\nworkspace = 1",
+    )
+    .unwrap();
+    let fullscreen = app_window(10, 1, 100);
+    let other = app_window(10, 1, 101);
+    let (left, right, full) = (column(0, 1280), column(1280, 1280), column(0, 2560));
+    let mut runtime = runtime_with_config(
+        FakeBackend {
+            focused: Some(fullscreen.clone()),
+            frames: [(fullscreen.clone(), left), (other.clone(), right)].into(),
+            observation: Some(one_app(
+                "com.example.Browser",
+                &[(&fullscreen, left), (&other, right)],
+            )),
+            ..FakeBackend::default()
+        },
+        config,
+    );
+    bind(&mut runtime, WorkspaceId::ONE, &fullscreen);
+    bind(&mut runtime, WorkspaceId::ONE, &other);
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+
+    // It enters native fullscreen and stays there past the settle.
+    runtime.backend.frames.remove(&fullscreen);
+    runtime
+        .backend
+        .server_frames
+        .insert(fullscreen.clone(), full);
+    runtime.backend.native_fullscreen.insert(fullscreen.clone());
+    runtime.backend.focused = None;
+    runtime.backend.observation = Some(one_app("com.example.Browser", &[(&other, right)]));
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+    runtime.backend.advance(OMISSION_SETTLE * 2);
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+    assert_eq!(runtime.workspaces.workspace_of(&fullscreen), None);
+    assert_eq!(
+        runtime.workspaces.workspace_of(&other),
+        Some(WorkspaceId::ONE)
+    );
+
+    let two = WorkspaceId::new(2).unwrap();
+    runtime.switch(two, studio_display(), &cancelled).unwrap();
+    runtime.backend.native_fullscreen.remove(&fullscreen);
+    runtime.backend.server_frames.remove(&fullscreen);
+    runtime.backend.frames.insert(fullscreen.clone(), full);
+    let other_frame = runtime.backend.frames[&other];
+    runtime.backend.observation = Some(one_app(
+        "com.example.Browser",
+        &[(&fullscreen, full), (&other, other_frame)],
+    ));
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+
+    assert_eq!(
+        runtime.workspaces.workspace_of(&fullscreen),
+        Some(WorkspaceId::ONE)
+    );
+    assert!(runtime.parked.contains_key(&fullscreen));
+}
+
+/// #955: a browser's two tiles on workspace 1; one goes into native
+/// fullscreen while the other is left off screen on the desktop it moved off
+/// (or, with `minimized`, is minimized). Both stay away past the settle, then
+/// workspace 2 is switched to and both are shown again.
+fn sibling_of_native_fullscreen_returns(
+    minimized: bool,
+) -> (
+    WorkspaceRuntime<FakeBackend>,
+    crate::PhysicalWindowId,
+    crate::PhysicalWindowId,
+) {
+    let fullscreen = app_window(10, 1, 100);
+    let sibling = app_window(10, 1, 101);
+    let (left, right, full) = (column(0, 1280), column(1280, 1280), column(0, 2560));
+    let mut runtime = runtime(FakeBackend {
+        focused: Some(fullscreen.clone()),
+        frames: [(fullscreen.clone(), left), (sibling.clone(), right)].into(),
+        observation: Some(one_app(
+            "com.example.Browser",
+            &[(&fullscreen, left), (&sibling, right)],
+        )),
+        ..FakeBackend::default()
+    });
+    bind(&mut runtime, WorkspaceId::ONE, &fullscreen);
+    bind(&mut runtime, WorkspaceId::ONE, &sibling);
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+
+    runtime.backend.frames.remove(&fullscreen);
+    runtime
+        .backend
+        .server_frames
+        .insert(fullscreen.clone(), full);
+    runtime.backend.native_fullscreen.insert(fullscreen.clone());
+    let sibling_frame = runtime.backend.frames.remove(&sibling).unwrap();
+    runtime
+        .backend
+        .server_frames
+        .insert(sibling.clone(), sibling_frame);
+    runtime.backend.ordered_out.insert(sibling.window_id);
+    if minimized {
+        runtime.backend.set_aside.insert(sibling.clone());
+    }
+    runtime.backend.focused = None;
+    runtime.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: fullscreen.app.clone(),
+                bundle_id: "com.example.Browser".into(),
+            },
+            focused: None,
+            windows: Vec::new(),
+        }],
+    });
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+    runtime.backend.advance(OMISSION_SETTLE * 2);
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+    assert_eq!(runtime.workspaces.workspace_of(&fullscreen), None);
+    assert_eq!(runtime.workspaces.workspace_of(&sibling), None);
+
+    let two = WorkspaceId::new(2).unwrap();
+    runtime.switch(two, studio_display(), &cancelled).unwrap();
+    runtime.backend.native_fullscreen.remove(&fullscreen);
+    runtime.backend.set_aside.remove(&sibling);
+    runtime.backend.server_frames.remove(&fullscreen);
+    runtime.backend.server_frames.remove(&sibling);
+    runtime.backend.ordered_out.remove(&sibling.window_id);
+    runtime.backend.frames.insert(fullscreen.clone(), full);
+    runtime
+        .backend
+        .frames
+        .insert(sibling.clone(), sibling_frame);
+    runtime.backend.observation = Some(one_app(
+        "com.example.Browser",
+        &[(&fullscreen, full), (&sibling, sibling_frame)],
+    ));
+    runtime.cycle(studio_display(), &cancelled).unwrap();
+    (runtime, fullscreen, sibling)
+}
+
+/// #955: the browser's other window, released with the one that went into
+/// native fullscreen, goes back to the workspace it left with it, not to
+/// the workspace showing when fullscreen ends.
+#[test]
+fn a_sibling_released_with_a_native_fullscreen_window_returns_to_its_workspace() {
+    let (runtime, fullscreen, sibling) = sibling_of_native_fullscreen_returns(false);
+
+    assert_eq!(
+        runtime.workspaces.workspace_of(&fullscreen),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(
+        runtime.workspaces.workspace_of(&sibling),
+        Some(WorkspaceId::ONE)
+    );
+}
+
+/// #955: a sibling minimized while the other window is in native fullscreen
+/// is not part of that move; un-minimized on another workspace, it stays
+/// there instead of being sent back and parked out of sight.
+#[test]
+fn a_minimized_sibling_of_a_native_fullscreen_window_is_not_sent_back() {
+    let (runtime, fullscreen, sibling) = sibling_of_native_fullscreen_returns(true);
+
+    assert_eq!(
+        runtime.workspaces.workspace_of(&fullscreen),
+        Some(WorkspaceId::ONE)
+    );
+    assert_ne!(
+        runtime.workspaces.workspace_of(&sibling),
+        Some(WorkspaceId::ONE)
+    );
+    assert!(!runtime.parked.contains_key(&sibling));
+}
+
 /// #874: an unavailable app's tiles are held this cycle, so their windows are
 /// not asked whether they are in native fullscreen (each ask is an
 /// Accessibility query a hung app can stall).

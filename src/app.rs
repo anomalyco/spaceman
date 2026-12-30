@@ -72,9 +72,10 @@ pub use app_loop::{MainThreadAgent, TickOutcome};
 pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
-    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiHudDisplay,
-    UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile, UiHudToast, UiHudWorkspace,
-    UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus, UiWindowOverlayNews, hud_preview_rect,
+    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiGhostDisplay,
+    UiGhostSlot, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile,
+    UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus,
+    UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
     UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,
@@ -143,6 +144,7 @@ const FRONTMOST_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 const APPLICATION_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const ACCESSIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RESTORE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const INACCESSIBLE_RESTORE_RETRY_MAX: Duration = Duration::from_secs(32);
 const APPLICATION_ACTIVATION_SETTLE: Duration = Duration::from_millis(50);
 /// How long after macOS changes the active Space background cycles hold
 /// layout: the desktop and fullscreen slides finish well within it.
@@ -589,6 +591,7 @@ enum WorkerResult {
     },
     Restored {
         failed: usize,
+        inaccessible: usize,
     },
     Inventory(Box<crate::onboarding_plan::Inventory>),
     Debug(Option<Box<RuntimeDebug>>),
@@ -699,7 +702,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
 
 impl PreparedAgent {
     /// Installs main-thread AppKit hooks (termination gate, status item, updater,
-    /// AX event monitor) once winit's `NSApplication` delegate is active.
+    /// AX event monitor) once the host's `NSApplication` delegate is active.
     /// `setup_tour_open` holds automatic tiling until the first-run setup tour
     /// finishes, so a new install is never retiled behind the setup window.
     pub fn start_main_thread(

@@ -400,6 +400,7 @@ impl Workspaces {
         &mut self.engines[workspace.index()]
     }
 
+    #[cfg(test)]
     pub fn move_window(
         &mut self,
         window: &PhysicalWindowId,
@@ -585,6 +586,7 @@ impl Workspaces {
         })
     }
 
+    #[cfg(test)]
     pub fn forget_window(&mut self, workspace: WorkspaceId, window: &PhysicalWindowId) {
         self.forget_window_with(
             workspace,
@@ -701,6 +703,12 @@ impl Workspaces {
 
     pub(super) fn has_slot(&self, workspace: WorkspaceId, slot: crate::SlotId) -> bool {
         self.engine(workspace).model().slot(slot).is_some()
+    }
+
+    pub(crate) fn clear_ghost_stages(&mut self) {
+        for engine in &mut self.engines {
+            engine.clear_ghost_stage();
+        }
     }
 
     pub(crate) fn inactive_windows_except(

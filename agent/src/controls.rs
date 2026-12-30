@@ -295,9 +295,14 @@ pub fn toggle_row(
     on: bool,
     flip: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    let switch = Switch::new(on).build(p.k).key("switch").focusable(false);
+    let switch = Switch::new(on)
+        .build(p.k)
+        .key("switch")
+        .focusable(false)
+        .a11y_hidden();
     setting_row(p, key, title, description, switch)
         .role("toggle")
+        .checked(on)
         .focusable(true)
         .on_press(flip)
 }
@@ -362,7 +367,7 @@ pub fn button_enabled(
     };
     let el = Button::new(label)
         .variant(variant)
-        .on_press_tx(press)
+        .on_press(press)
         .disabled(!enabled)
         .control_size(ControlSize::Large)
         .build(p.k)
@@ -406,7 +411,7 @@ pub fn forward_button_enabled(
                 .child(icon(&glyphs::ARROW_RIGHT, 16.0).key("arrow").color(ink))
         });
     if enabled {
-        btn.on_press_tx(press)
+        btn.on_press(press)
             .build(p.k)
             .px(BUTTON_PX)
             .radius(p.k.radius.md)
@@ -437,7 +442,7 @@ pub fn quiet_button(
 ) -> El {
     Button::new(label)
         .variant(ButtonVariant::GhostMuted)
-        .on_press_tx(press)
+        .on_press(press)
         .control_size(ControlSize::Large)
         .build(p.k)
         .px(8.0)

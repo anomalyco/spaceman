@@ -174,11 +174,20 @@ fn hover_skips_full_display_dock_backdrop_and_transparent_overlays() {
         display,
         Some("Spaceman"),
     );
+    let ghost_overlay = stacked(
+        own,
+        98,
+        crate::macos::GHOST_OVERLAY_LEVEL,
+        1.0,
+        display,
+        Some("Spaceman"),
+    );
     assert_eq!(
         hover_target(
             &[
                 transparent.clone(),
                 focus_overlay,
+                ghost_overlay,
                 dock_backdrop.clone(),
                 tile_front.clone(),
                 tile_back.clone(),

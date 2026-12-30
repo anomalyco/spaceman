@@ -376,6 +376,12 @@ pub struct AnomalyTracker {
 }
 
 impl AnomalyTracker {
+    /// Drops unsettled pending anomalies so a brief transient before display sleep
+    /// or screen lock cannot bridge the lock period and fire immediately on unlock.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn update(&mut self, now: Instant, current: Vec<Anomaly>) -> Vec<JournalEvent> {
         let mut events = Vec::new();
         let mut present = BTreeMap::new();
@@ -394,7 +400,10 @@ impl AnomalyTracker {
         }
         self.pending.retain(|key, _| present.contains_key(key));
         for (key, anomaly) in present {
-            if self.active.contains_key(&key) {
+            if let Some((active, _)) = self.active.get_mut(&key) {
+                if active.bundle_id.is_empty() && !anomaly.bundle_id.is_empty() {
+                    active.bundle_id = anomaly.bundle_id;
+                }
                 continue;
             }
             let first_seen = *self.pending.entry(key).or_insert(now);
@@ -473,6 +482,7 @@ pub fn default_paths() -> Option<(PathBuf, PathBuf)> {
 pub fn read(paths: &[impl AsRef<Path>]) -> Result<(Vec<JournalLine>, usize), String> {
     let mut lines = Vec::new();
     let mut skipped = 0;
+    let mut buf = Vec::new();
     for path in paths {
         let path = path.as_ref();
         let file = match std::fs::File::open(path) {
@@ -480,12 +490,23 @@ pub fn read(paths: &[impl AsRef<Path>]) -> Result<(Vec<JournalLine>, usize), Str
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
         };
-        for line in std::io::BufReader::new(file).lines() {
-            let line = line.map_err(|error| format!("failed to read journal: {error}"))?;
-            if line.trim().is_empty() {
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            buf.clear();
+            let bytes = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|error| format!("failed to read journal: {error}"))?;
+            if bytes == 0 {
+                break;
+            }
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                skipped += 1;
+                continue;
+            };
+            if text.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str(&line) {
+            match serde_json::from_str(text) {
                 Ok(line) => lines.push(line),
                 Err(_) => skipped += 1,
             }

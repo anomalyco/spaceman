@@ -527,3 +527,113 @@ fn cross_space_orphan_unthrottles_on_space_arrival_and_recovers_if_observed_earl
     assert_eq!(rt2.workspaces.workspace_of(&orphan2), None);
     assert_eq!(rt2.parked.get(&orphan2), Some(&normal));
 }
+
+#[test]
+fn retire_confirmed_gone_window_keeps_ownership_when_persist_fails() {
+    let gone = window(91);
+    let saved = frame(120);
+    let backend = FakeBackend {
+        fail_persist: true,
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime_with_parked(backend, HashMap::from([(gone.clone(), saved)]));
+    bind(&mut rt, WorkspaceId::TWO, &gone);
+
+    assert!(!rt.retire_confirmed_gone_window(WorkspaceId::TWO, &gone));
+    assert_eq!(rt.parked.get(&gone), Some(&saved));
+    assert_eq!(rt.workspaces.workspace_of(&gone), Some(WorkspaceId::TWO));
+
+    rt.backend.fail_persist = false;
+    assert!(rt.retire_confirmed_gone_window(WorkspaceId::TWO, &gone));
+    assert!(!rt.parked.contains_key(&gone));
+    assert_eq!(rt.workspaces.workspace_of(&gone), None);
+}
+
+#[test]
+fn write_park_double_failure_keeps_parked_aligned_with_disk() {
+    let win = window(92);
+    let original = frame(100);
+    let translated = frame(1100);
+    let outs = outputs();
+    let backend = FakeBackend {
+        frames: HashMap::from([(win.clone(), original)]),
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime(backend);
+    rt.note_outputs(&outs);
+    let plan = rt
+        .plan_park(
+            &win,
+            outs.main().frame,
+            crate::app::parking::Relocate::At(translated),
+            &outs,
+            None,
+        )
+        .unwrap()
+        .expect("on-screen window should produce a park plan");
+    assert!(rt.record_recovery(&win, plan.recovery));
+    assert_eq!(rt.backend.persisted.get(&win), Some(&translated));
+
+    rt.backend.calls.clear();
+    rt.backend.position_outcome = Some(macos::ApplyOutcome::Unavailable);
+    rt.backend.fail_persist = true;
+    assert_eq!(rt.write_park(plan), macos::ApplyOutcome::Unavailable);
+    assert_eq!(
+        rt.parked.get(&win),
+        rt.backend.persisted.get(&win),
+        "in-memory parked map must match what remains durably on disk"
+    );
+    assert_eq!(rt.parked.get(&win), Some(&translated));
+    assert!(
+        rt.backend
+            .calls
+            .iter()
+            .any(|call| matches!(call, BackendCall::SetPosition(w, rect) if w == &win && *rect == original)),
+        "failed unparked write must still attempt physical restore to original frame"
+    );
+}
+
+#[test]
+fn restore_visible_batches_window_server_frames_lookup() {
+    let windows = [window(93), window(94), window(95)];
+    let targets = [frame(50), frame(250), frame(450)];
+    let mut backend = FakeBackend::default();
+    let mut parked = HashMap::new();
+    for (win, target) in windows.iter().zip(targets) {
+        backend
+            .frames
+            .insert(win.clone(), main_parked_frame(target));
+        parked.insert(win.clone(), target);
+    }
+    let mut rt = runtime_with_parked(backend, parked);
+    for win in &windows {
+        bind(&mut rt, WorkspaceId::ONE, win);
+    }
+    let outs = outputs();
+    let visible = rt.visible_workspaces(&outs);
+    let mut rescued = HashSet::new();
+    let mut failed = 0;
+    rt.backend.server_frames_calls = 0;
+    rt.backend.calls.clear();
+
+    rt.restore_visible(
+        &visible,
+        &outs,
+        &mut rescued,
+        &AtomicBool::new(false),
+        &mut failed,
+    );
+
+    assert_eq!(failed, 0);
+    for win in &windows {
+        assert!(!rt.parked.contains_key(win));
+    }
+    assert_eq!(rt.backend.server_frames_calls, 1);
+    let persist_calls = rt
+        .backend
+        .calls
+        .iter()
+        .filter(|call| matches!(call, BackendCall::Persist))
+        .count();
+    assert_eq!(persist_calls, 1);
+}

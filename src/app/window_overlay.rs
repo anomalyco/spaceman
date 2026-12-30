@@ -207,7 +207,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // AXWindow still exists. Only fresh on-screen evidence can produce a card.
         let frames = self.backend.onscreen_window_frames().unwrap_or_default();
         // Read after the frames: a window missing here has left the screen since.
-        let stacking = self.backend.onscreen_window_order().unwrap_or_default();
+        let stacking = if frames.is_empty() {
+            Vec::new()
+        } else {
+            self.backend.onscreen_window_order().unwrap_or_default()
+        };
         let focused = self.backend.focused_window();
         let displays = visible
             .iter()

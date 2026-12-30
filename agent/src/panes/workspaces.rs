@@ -147,9 +147,31 @@ impl Ui {
     pub fn set_workspace_launch(&mut self, workspace: WorkspaceId, bundle_id: Option<&str>) {
         self.menu = None;
         let bundle_id = bundle_id.map(str::to_owned);
-        if self.doc.launch(workspace) != bundle_id {
+        let target: Vec<String> = bundle_id.iter().cloned().collect();
+        if self.doc.launches(workspace) != target {
             self.edit(move |doc| doc.set_launch(workspace, bundle_id.as_deref()));
         }
+    }
+
+    /// Toggles `bundle_id` in `workspace`'s ordered launch list so selecting or unchecking an app
+    /// in a multi-app launch menu never silently drops the other configured apps.
+    pub fn toggle_workspace_launch(&mut self, workspace: WorkspaceId, bundle_id: &str) {
+        self.menu = None;
+        let mut next = self.doc.launches(workspace);
+        if let Some(pos) = next
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(bundle_id))
+        {
+            next.remove(pos);
+        } else {
+            next.push(bundle_id.to_owned());
+        }
+        if !next.is_empty()
+            && spaceman::config::WorkspaceLaunch::try_new(workspace, next.clone()).is_err()
+        {
+            return;
+        }
+        self.edit(move |doc| doc.set_launches(workspace, &next));
     }
 }
 
@@ -289,8 +311,8 @@ fn per_display_workspace_row(
     workspace: WorkspaceId,
     layer: &mut Vec<El>,
 ) -> El {
-    let launch = ui.doc.launch(workspace);
-    let launch_el = launch_control(ui, p, workspace, launch.as_deref(), false, layer);
+    let launches = ui.doc.launches(workspace);
+    let launch_el = launch_control(ui, p, workspace, &launches, false, layer);
     let title = row_title(shortcuts, workspace);
     controls::setting_row(
         p,
@@ -390,13 +412,9 @@ fn app_display_name(ui: &Ui, bundle_id: &str) -> String {
         .map_or_else(|| apps::fallback_name(bundle_id), |app| app.name.clone())
 }
 
-/// Apps offered in `workspace`'s Launch menu: its current launch app (if any), apps routed
+/// Apps offered in `workspace`'s Launch menu: its current launch apps (if any), apps routed
 /// here by `[[rules]]`, and running apps, deduplicated.
-fn launch_candidates(
-    ui: &Ui,
-    workspace: WorkspaceId,
-    current: Option<&str>,
-) -> Vec<(String, String)> {
+fn launch_candidates(ui: &Ui, workspace: WorkspaceId, current: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut push = |bundle_id: &str, preferred_name: Option<&str>| {
         if spaceman::config::validate_bundle_id(bundle_id).is_err()
@@ -411,7 +429,7 @@ fn launch_candidates(
             .unwrap_or_else(|| app_display_name(ui, bundle_id));
         out.push((bundle_id.to_owned(), name));
     };
-    if let Some(bundle_id) = current {
+    for bundle_id in current {
         push(bundle_id, None);
     }
     for rule in ui.doc.rules() {
@@ -427,25 +445,39 @@ fn launch_candidates(
     out
 }
 
+fn launch_summary(ui: &Ui, current: &[String]) -> Option<(String, String)> {
+    let first = current.first()?;
+    let first_name = app_display_name(ui, first);
+    if current.len() == 1 {
+        return Some((first_name.clone(), first_name));
+    }
+    let all = current
+        .iter()
+        .map(|id| app_display_name(ui, id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((format!("{first_name} +{}", current.len() - 1), all))
+}
+
 fn launch_control(
     ui: &Ui,
     p: Paint,
     workspace: WorkspaceId,
-    current: Option<&str>,
+    current: &[String],
     compact: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let c = &p.k.c;
     let open = ui.menu == Some(Menu::Launch(workspace));
-    let trigger = match current {
-        Some(bundle_id) => {
+    let trigger = match (current.first(), launch_summary(ui, current)) {
+        (Some(bundle_id), Some((chip_label, full_names))) => {
             let app = ui.apps.cached(bundle_id);
             let name = app_display_name(ui, bundle_id);
             let mut chip = row()
                 .key("launch")
                 .role("button")
-                .label(format!("Launch on switch: {name}"))
-                .help(format!("Opens {name} when switching here if closed"))
+                .label(format!("Launch on switch: {full_names}"))
+                .help(format!("Opens {full_names} when switching here if closed"))
                 .h(METRICS.row_h_compact)
                 .px(if compact { 6.0 } else { 8.0 })
                 .gap(if compact { 4.0 } else { 6.0 })
@@ -460,7 +492,7 @@ fn launch_control(
                 .child(controls::icon_or_initial(p, app, &name, METRICS.icon));
             if !compact {
                 chip = chip.child(
-                    text(name)
+                    text(chip_label)
                         .key("launch-name")
                         .font(p.row_title())
                         .color(p.text())
@@ -470,7 +502,7 @@ fn launch_control(
             }
             chip.child(rune::icon(p.k.glyph.chevron_down, CHEVRON).color(c.icon_muted))
         }
-        None if compact => {
+        _ if compact => {
             let mut button = row()
                 .key("launch")
                 .role("button")
@@ -490,7 +522,7 @@ fn launch_control(
             }
             button
         }
-        None => {
+        _ => {
             let mut button = row()
                 .key("launch")
                 .role("button")
@@ -529,7 +561,7 @@ fn launch_control(
     if open {
         menu = menu.item(
             MenuItem::new("None")
-                .checked(current.is_none())
+                .checked(current.is_empty())
                 .on_select(move |ui: &mut Ui| ui.set_workspace_launch(workspace, None)),
         );
         let candidates = launch_candidates(ui, workspace, current);
@@ -538,12 +570,14 @@ fn launch_control(
             menu = menu.item(MenuItem::new("No apps are running").disabled(true));
         }
         for (bundle_id, name) in candidates {
-            let checked = current.is_some_and(|active| active.eq_ignore_ascii_case(&bundle_id));
+            let checked = current
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(&bundle_id));
             let lead =
                 controls::icon_or_initial(p, ui.apps.cached(&bundle_id), &name, METRICS.icon);
             menu = menu.item(MenuItem::new(name).lead(lead).checked(checked).on_select(
                 move |ui: &mut Ui| {
-                    ui.set_workspace_launch(workspace, Some(&bundle_id));
+                    ui.toggle_workspace_launch(workspace, &bundle_id);
                 },
             ));
         }
@@ -576,13 +610,12 @@ fn monitor_row(
         })
         .build(p.k)
         .key("monitor");
-    let launch = ui.doc.launch(workspace);
+    let launches = ui.doc.launches(workspace);
     let compact = choices.len() > 2 || selected >= choices.len();
-    let compact_name = launch
-        .as_deref()
-        .filter(|_| compact)
-        .map(|bundle_id| app_display_name(ui, bundle_id));
-    let launch_el = launch_control(ui, p, workspace, launch.as_deref(), compact, layer);
+    let compact_name = compact
+        .then(|| launch_summary(ui, &launches).map(|(_, full)| full))
+        .flatten();
+    let launch_el = launch_control(ui, p, workspace, &launches, compact, layer);
     let title = row_title(shortcuts, workspace);
     let description = full_row_description(choices, workspace, effective, compact_name.as_deref())
         .map(|copy| (copy, p.muted()));

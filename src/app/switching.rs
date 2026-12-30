@@ -1,21 +1,14 @@
 use super::*;
 
-const REVEAL_SETTLE_LIMIT: Duration = Duration::from_millis(300);
-/// Poll interval while waiting for incoming windows to arrive. Each poll
-/// reads the on-screen window list from the window server, which is busy
-/// moving those same windows; polling every few frames keeps the wait short
-/// without competing with the moves (#628).
-const REVEAL_POLL_INTERVAL: Duration = Duration::from_millis(8);
-/// How long a pending reveal waits before the restore write is re-issued.
-const REVEAL_REWRITE_INTERVAL: Duration = Duration::from_millis(100);
-
 use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 
 mod batch;
+mod ghost;
 mod launch;
 pub(in crate::app) use launch::CachedServerFrames;
 mod moves;
 mod repeat;
+mod reveal;
 mod steps;
 mod target;
 
@@ -86,10 +79,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 if self.holds_empty_choice(reported.as_ref()) {
                     None
                 } else {
-                    self.resolve_focus(reported)
+                    self.resolve_focus(reported.clone())
                 }
             } else {
-                reported
+                reported.clone()
             };
             // A repeat press of the shortcut for the workspace already up and
             // focused walks its tiles. With focus somewhere else (another
@@ -125,9 +118,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let frontmost = self.backend.frontmost_application();
             // A tile of this workspace that already has focus keeps it; only
-            // focus elsewhere moves to the remembered tile.
-            let outcome =
-                self.focus_workspace_entry(workspace, &windows, focused, frontmost, true, &outputs);
+            // focus elsewhere moves to the remembered tile. Pass the raw report
+            // so a repeat press while focus is in flight keeps the departure
+            // guard on the stale window Accessibility reports.
+            let outcome = self
+                .focus_workspace_entry(workspace, &windows, reported, frontmost, true, &outputs);
             self.follow_pointer_for_workspace(origin, workspace, output, outcome, &outputs);
             // Selecting a workspace that is already up still moves focus there
             // when it lives on another display, so it belongs in the history.
@@ -191,7 +186,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.forget_window(workspace, window);
         }
         let restored = reveal.done;
-        incoming.retain(|window| !reveal.unreachable.contains(window));
+        incoming
+            .retain(|window| !reveal.unreachable.contains(window) && !reveal.gone.contains(window));
         match reveal.stopped {
             None => {}
             Some(BatchStop::Cancelled) => {
@@ -216,7 +212,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 );
             }
         }
-        if !self.wait_for_reveal(&incoming, &outputs, cancelled) {
+        // Floats whose app is too slow to answer go ahead without blocking
+        // the switch (#1023); they keep their recovery frames, the cycles
+        // retry them while this workspace shows, and a rollback parks them.
+        let mut late_floats: Vec<_> = reveal
+            .unreachable
+            .iter()
+            .filter(|window| restored.contains(window))
+            .cloned()
+            .collect();
+        let reveal_failed = !self.wait_for_reveal(&incoming, &outputs, cancelled)
+            && !self.let_late_floats_arrive(&mut incoming, &mut late_floats, cancelled);
+        if reveal_failed {
             let pending: Vec<_> = incoming
                 .iter()
                 .filter(|w| self.parked.contains_key(w))
@@ -240,21 +247,46 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .into());
         }
         let set_aside_floats = self.release_set_aside(workspace, &mut incoming);
+        let revealed: Vec<_> = incoming.iter().chain(&late_floats).cloned().collect();
         let layout = self.layout_workspace(workspace, output, cancelled);
         if cancelled.load(Ordering::Acquire) {
             log_event!("switch cancelled while laying out incoming windows");
-            self.rollback_switch(Vec::new(), &incoming, &incoming_originals, output, &outputs);
+            self.rollback_switch(Vec::new(), &revealed, &incoming_originals, output, &outputs);
             return Err(WorkerError::Cancelled);
         }
-        if layout.blocked {
-            log_event!("switch rollback: workspace {workspace} layout blocked");
+        // A tile the restore skipped because Accessibility cannot reach it while
+        // the window server still lists it (#844) no longer locks its workspace
+        // once another of its tiles came back (#1025). The switch keeps its place
+        // and recovery frame (it may be on another macOS desktop); a later
+        // complete observation without the ordered-out window retires the slot to
+        // close the gap while keeping the recovery frame until it is reachable
+        // again or the window server drops it. Alone, it still rolls back.
+        // A tile can also restore and then drop out of Accessibility before
+        // layout, when a window opening beside it takes it as a background
+        // native tab (#1031) or it closes. It keeps its slot until a later
+        // refresh rebinds it to the replacing tab or retires it, so what lets
+        // the switch go ahead is a tile that was laid out.
+        let a_tile_was_laid_out = !layout.cut_short
+            && layout.unavailable.is_empty()
+            && incoming.iter().any(|w| {
+                self.workspaces.workspace_of(w) == Some(workspace) && !layout.gone.contains(w)
+            });
+        if layout.blocked && a_tile_was_laid_out {
+            log_event!("switch: workspace {workspace} goes ahead without missing tiles");
+        } else if layout.blocked {
+            log_event!(
+                "switch rollback: workspace {workspace} layout blocked (cut_short={}, gone={:?}, unavailable={:?})",
+                layout.cut_short,
+                layout.gone,
+                layout.unavailable,
+            );
             let exclude: Vec<_> = reveal
                 .gone
                 .iter()
                 .chain(&set_aside_floats)
                 .cloned()
                 .collect();
-            self.rollback_switch(Vec::new(), &incoming, &incoming_originals, output, &outputs);
+            self.rollback_switch(Vec::new(), &revealed, &incoming_originals, output, &outputs);
             self.rescue_blocking_modals(
                 &layout.unavailable,
                 Some(&incoming),
@@ -278,12 +310,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             None => {}
             Some(BatchStop::Cancelled) => {
                 log_event!("switch cancelled while parking outgoing windows");
-                self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
+                self.rollback_switch(parks.done, &revealed, &incoming_originals, output, &outputs);
                 return Err(WorkerError::Cancelled);
             }
             Some(BatchStop::Window(window, outcome)) => {
                 log_event!("switch rollback: could not park {window:?} ({outcome:?})");
-                self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
+                self.rollback_switch(parks.done, &revealed, &incoming_originals, output, &outputs);
                 self.rescue_blocking_modals(
                     &[],
                     None,
@@ -310,7 +342,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Re-read incoming windows after reveal/layout so a tile retired as Gone
         // during restore is never chosen over a surviving tile (#308).
         let mut live_incoming = self.workspaces.windows(workspace);
-        live_incoming.retain(|w| !set_aside_floats.contains(w) && !reveal.unreachable.contains(w));
+        live_incoming.retain(|w| {
+            !set_aside_floats.contains(w)
+                && !reveal.unreachable.contains(w)
+                && !layout.gone.contains(w)
+                && !late_floats.contains(w)
+        });
         self.record_parked_app_dialogs(departing_dialogs, &parks.done);
         let (rescued_dialogs, rescue_failed) = self.rescue_switch_modals(
             &parks.done,
@@ -388,8 +425,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             })
             .or_else(|| windows.first().cloned());
         let guard = self.focus.guard().cloned().unwrap_or_default();
-        let stale_window = focused.or(guard.window);
-        let stale_app = frontmost.or(guard.app);
+        let left_window = focused.clone().or_else(|| guard.window.clone());
+        let stale_window = focused
+            .filter(|window| !super::focus::is_own_process(window.app.pid))
+            .or(guard.window);
+        let stale_app = frontmost
+            .filter(|app| !super::focus::is_own_process(app.pid))
+            .or(guard.app);
         let outcome = if let Some(window) = workspace_focus {
             let focused = if reported_inside {
                 // Focus is already here; nothing lags behind a request.
@@ -400,7 +442,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 accepted
             } else {
-                self.request_focus(&window, [stale_window.clone()])
+                self.request_focus(&window, [left_window])
             };
             if focused {
                 self.note_requested_shown_focus(&window, workspace, outputs);
@@ -486,93 +528,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.note_set_aside_tiles(workspace, released);
         }
         floats
-    }
-
-    /// Bounded wait until every incoming window's restore is confirmed by the
-    /// window server (pending restores keep their recovery frames). Slow
-    /// applications apply moves asynchronously; hiding the outgoing workspace
-    /// before they arrive would flash the bare desktop. Polling is
-    /// confirmation-only and starts immediately, so apps that move
-    /// synchronously finish without a sleep; the restore write is re-issued
-    /// only for windows that still have not arrived after
-    /// [`REVEAL_REWRITE_INTERVAL`].
-    pub(super) fn wait_for_reveal(
-        &mut self,
-        incoming: &[crate::PhysicalWindowId],
-        outputs: &macos::DisplayOutputs,
-        cancelled: &AtomicBool,
-    ) -> bool {
-        let started = self.backend.now();
-        let mut last_rewrite = started;
-        loop {
-            let pending: Vec<_> = incoming
-                .iter()
-                .filter(|window| self.parked.contains_key(window))
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                return !cancelled.load(Ordering::Acquire);
-            }
-            if self.backend.now().saturating_duration_since(started) >= REVEAL_SETTLE_LIMIT
-                || cancelled.load(Ordering::Acquire)
-            {
-                log_event!(
-                    "reveal interrupted: {} window(s) still arriving; keeping outgoing workspace",
-                    pending.len()
-                );
-                return false;
-            }
-            let Some(frames) = self.reveal_frames(&pending) else {
-                self.backend.pause(REVEAL_POLL_INTERVAL);
-                continue;
-            };
-            let mut removed =
-                self.confirm_restored_from_frames(&pending, Some(&frames), outputs, false);
-            let now = self.backend.now();
-            if now.saturating_duration_since(last_rewrite) >= REVEAL_REWRITE_INTERVAL {
-                last_rewrite = now;
-                for window in &pending {
-                    let (Some(record), Some(target)) = (
-                        self.parked.record(window).cloned(),
-                        self.incoming_recovery_target(window, outputs),
-                    ) else {
-                        continue;
-                    };
-                    if matches!(
-                        self.write_recovery_frame(window, target),
-                        macos::ApplyOutcome::Gone
-                    ) {
-                        removed.push((window.clone(), record));
-                    }
-                }
-            }
-            self.persist_removals_or_rollback(removed);
-            if incoming
-                .iter()
-                .any(|window| self.parked.contains_key(window))
-            {
-                self.backend.pause(REVEAL_POLL_INTERVAL);
-            }
-        }
-    }
-
-    /// Window-server frames to confirm pending reveals against. A revealed
-    /// window is on screen, so the on-screen list (about 5x cheaper than the
-    /// full one) settles every window it contains; the full list is read only
-    /// when a pending window is missing from it (another Space, ordered out),
-    /// so such windows confirm exactly as before.
-    fn reveal_frames(
-        &mut self,
-        pending: &[crate::PhysicalWindowId],
-    ) -> Option<HashMap<u32, crate::Rect>> {
-        if let Some(frames) = self.backend.onscreen_window_frames()
-            && pending
-                .iter()
-                .all(|window| frames.contains_key(&window.window_id))
-        {
-            return Some(frames);
-        }
-        self.backend.window_server_frames()
     }
 
     /// Park the window furthest back first. Hiding the front window first

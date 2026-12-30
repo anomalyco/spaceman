@@ -68,6 +68,9 @@ pub(super) fn slider(p: Paint, key: &str, label: &str, value: i32, channel: Chan
         .key(key)
         .role("slider")
         .label(label)
+        .a11y_value(format!("{value} px"))
+        .range_value(f64::from(value), 0.0, f64::from(channel.max.max(value)))
+        .range_step(1.0)
         .size(WIDTH, HEIGHT)
         .on_drag(move |ui: &mut Ui, drag: &mut Drag, tx: &mut Tx| {
             let base = current(ui);

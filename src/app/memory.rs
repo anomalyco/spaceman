@@ -85,6 +85,12 @@ pub(super) struct MemoryState {
 }
 
 impl MemoryState {
+    /// Whether Spaceman started recently enough to recall apps it sees for the first time.
+    pub(super) fn in_startup(&self, now: Instant) -> bool {
+        self.started_at
+            .is_some_and(|started| now.saturating_duration_since(started) < RECALL_WINDOW)
+    }
+
     /// The last title observed for `window`, kept while it is parked.
     pub(super) fn last_title(&self, window: &crate::PhysicalWindowId) -> Option<&str> {
         self.identities
@@ -436,11 +442,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return;
         }
         let now = self.backend.now();
-        let startup = first_seen
-            && self
-                .memory
-                .started_at
-                .is_some_and(|started| now.saturating_duration_since(started) < RECALL_WINDOW);
+        let startup = first_seen && self.memory.in_startup(now);
         let returning = self.memory.memory.returns(&app.bundle_id);
         let restoring = self.restores_arrangement(&app.bundle_id, presented);
         if !(startup || returning || restoring || self.relaunched(app))

@@ -198,6 +198,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  - Respects SPACEMAN_CONFIG and SPACEMAN_APPLICATION_SUPPORT.",
         "  - Every write is validated against version-1 schema and replaced atomically.",
         "  - 'reset' removes a key, and any table it empties, back to its default.",
+        "  - settings.workspace_order is file-only (edit in config.toml; visible in 'config show').",
     ]
     .join("\n")
 }
@@ -242,13 +243,13 @@ pub(crate) fn workspaces_help(executable: &str) -> String {
         &format!(
             "  {executable} workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]"
         ),
-        &format!("  {executable} workspaces launch <ws> (<bundle-id> | --clear) [--json]"),
+        &format!("  {executable} workspaces launch <ws> (<bundle-id>... | --clear) [--json]"),
         &format!("  {executable} workspaces clear <ws> [--json]"),
         "",
         "Notes:",
         "  - Workspaces 1-5 default to 'main'; workspaces 6-10 default to 'secondary'.",
         "  - Named workspaces A-Z are opt-in and default to 'main'.",
-        "  - 'launch' opens <bundle-id> when switching to <ws> if the app has no open windows.",
+        "  - 'launch' opens one or more <bundle-id>s when switching to <ws> if closed.",
         "  - Use 'spaceman displays' to inspect display names and UUIDs.",
     ]
     .join("\n")
@@ -282,7 +283,7 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  move-app <bundle-id> <ws>  Move an application's windows to a workspace",
         "",
         "Windows & layout:",
-        "  focus <left|down|up|right|next|prev>",
+        "  focus <left|down|up|right|next|prev|recent>",
         "                             Move focus by direction or cycle through the workspace's windows",
         "  move-direction <left|down|up|right>",
         "                             Reorder the focused window in a direction",
@@ -312,4 +313,15 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  restart | quit             Restore parked windows and exit the agent (does not relaunch)",
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_focus_recent_and_file_only_workspace_order() {
+        assert!(ctl_help("spaceman").contains("focus <left|down|up|right|next|prev|recent>"));
+        assert!(config_help("spaceman").contains("settings.workspace_order"));
+    }
 }

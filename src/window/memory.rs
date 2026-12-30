@@ -83,6 +83,11 @@ pub struct RememberedSplit {
     pub before: Vec<RememberedBranch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<RememberedBranch>,
+    /// Whether the split's axis was chosen automatically (Dwindle), so a
+    /// recalled split keeps re-orienting when its area expands. Older records
+    /// omit it and restore as manually set splits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_axis: bool,
 }
 
 /// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
@@ -358,6 +363,11 @@ impl WindowMemory {
                 .returning
                 .iter()
                 .find(|candidate| !self.apps.contains_key(*candidate))
+                .or_else(|| {
+                    self.returning.iter().min_by_key(|candidate| {
+                        self.apps.get(*candidate).map_or(0, |app| app.updated_at)
+                    })
+                })
                 .cloned()
             else {
                 return false;
@@ -426,6 +436,58 @@ impl WindowMemory {
             self.returning.remove(&oldest);
         }
         true
+    }
+
+    /// Serialize this memory to JSON bounded by `max_bytes`, dropping any
+    /// single oversized app entry and then evicting the least-recently-updated
+    /// application entries (and, only if still over the cap, `returning` marks)
+    /// from a copy until it fits. Writes that already fit return the first
+    /// serialization without cloning.
+    pub fn to_json_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, serde_json::Error> {
+        // `{"apps":{:}}` is 12 bytes of framing around a single app entry.
+        const SINGLE_ENTRY_FRAMING: usize = 12;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+        let mut trimmed = self.clone();
+        let mut oversized = Vec::new();
+        for (bundle_id, app) in &trimmed.apps {
+            let entry_len = serde_json::to_vec(bundle_id)?.len()
+                + serde_json::to_vec(app)?.len()
+                + SINGLE_ENTRY_FRAMING;
+            if entry_len > max_bytes {
+                oversized.push(bundle_id.clone());
+            }
+        }
+        if !oversized.is_empty() {
+            for bundle_id in oversized {
+                trimmed.apps.remove(&bundle_id);
+            }
+            let bytes = serde_json::to_vec(&trimmed)?;
+            if bytes.len() <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+        while let Some(oldest) = trimmed
+            .apps
+            .iter()
+            .min_by_key(|(_, app)| app.updated_at)
+            .map(|(bundle_id, _)| bundle_id.clone())
+        {
+            trimmed.apps.remove(&oldest);
+            let bytes = serde_json::to_vec(&trimmed)?;
+            if bytes.len() <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+        while trimmed.returning.pop_first().is_some() {
+            let bytes = serde_json::to_vec(&trimmed)?;
+            if bytes.len() <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+        serde_json::to_vec(&trimmed)
     }
 }
 
@@ -1123,6 +1185,7 @@ mod tests {
                     share_bps: 3_000,
                     bundles: vec!["com.example.Sidebar".into()],
                 }],
+                auto_axis: false,
             }],
         };
         let mut memory = WindowMemory::default();
@@ -1319,5 +1382,114 @@ mod tests {
             ),
         ];
         assert_eq!(assign(&remembered, &same_origin), vec![(30, 1), (40, 0)]);
+    }
+
+    #[test]
+    fn mark_returning_evicts_oldest_updated_at_when_full_and_all_recorded() {
+        let mut memory = WindowMemory::default();
+        let placement = RememberedWindow {
+            workspace: WorkspaceId::ONE,
+            frame: Rect {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            },
+            floating: false,
+            tile: None,
+            document: None,
+            title: None,
+        };
+        for i in 0..MAX_APPS {
+            let bundle = format!("com.example.app{i:03}");
+            // Give app007 the smallest timestamp so eviction proves updated_at order, not lexical.
+            let ts = if i == 7 { 1 } else { (i as u64) + 100 };
+            assert!(memory.record(&bundle, vec![placement.clone()], ts));
+            assert!(memory.mark_returning(&bundle));
+        }
+        assert!(memory.returns("com.example.app007"));
+        assert!(memory.mark_returning("com.example.fresh"));
+        assert!(memory.returns("com.example.fresh"));
+        assert!(!memory.returns("com.example.app007"));
+        assert_eq!(memory.returning.len(), MAX_APPS);
+        memory.validate().unwrap();
+    }
+
+    #[test]
+    fn to_json_bounded_evicts_oversized_then_oldest_then_returning() {
+        let small = RememberedWindow {
+            workspace: WorkspaceId::ONE,
+            frame: Rect {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            },
+            floating: false,
+            tile: None,
+            document: None,
+            title: None,
+        };
+        let mut memory = WindowMemory::default();
+        assert!(memory.record("com.example.aaa", vec![small.clone()], 30));
+        assert!(memory.record("com.example.bbb", vec![small.clone()], 10));
+        assert!(memory.record("com.example.ccc", vec![small.clone()], 20));
+        assert!(memory.mark_returning("com.example.bbb"));
+        assert!(memory.mark_returning("com.example.aaa"));
+
+        // Fast path returns the exact serialization when already within budget.
+        let full = serde_json::to_vec(&memory).unwrap();
+        assert_eq!(memory.to_json_bounded(full.len()).unwrap(), full);
+
+        // A single oversized app (even with the newest timestamp) is dropped before
+        // evicting unrelated older apps that fit.
+        let huge_branch = RememberedBranch {
+            share_bps: 5_000,
+            bundles: (0..MAX_BRANCH_BUNDLES)
+                .map(|i| format!("com.example.sibling.{i:02}.{}", "x".repeat(40)))
+                .collect(),
+        };
+        let huge = RememberedWindow {
+            tile: Some(RememberedTile {
+                splits: vec![RememberedSplit {
+                    axis: Axis::Horizontal,
+                    share_bps: 5_000,
+                    before: vec![huge_branch],
+                    after: Vec::new(),
+                    auto_axis: false,
+                }],
+            }),
+            ..small
+        };
+        let mut with_huge = memory.clone();
+        assert!(with_huge.record("com.example.huge", vec![huge], 999));
+        let capped = with_huge.to_json_bounded(full.len()).unwrap();
+        assert!(capped.len() <= full.len());
+        let decoded: WindowMemory = serde_json::from_slice(&capped).unwrap();
+        decoded.validate().unwrap();
+        assert!(decoded.get("com.example.huge").is_none());
+        assert!(decoded.get("com.example.bbb").is_some());
+
+        // Tightening below `full.len()` evicts the oldest updated_at (bbb), not lexical (aaa),
+        // while keeping `returning` marks intact.
+        let without_oldest = memory.to_json_bounded(full.len() - 1).unwrap();
+        assert!(without_oldest.len() < full.len());
+        let decoded: WindowMemory = serde_json::from_slice(&without_oldest).unwrap();
+        decoded.validate().unwrap();
+        assert!(decoded.get("com.example.bbb").is_none());
+        assert!(decoded.get("com.example.ccc").is_some());
+        assert!(decoded.get("com.example.aaa").is_some());
+        assert!(decoded.returns("com.example.bbb"));
+        assert!(decoded.returns("com.example.aaa"));
+
+        // When even an empty `apps` map plus `returning` exceeds the cap, `returning` is trimmed.
+        let empty_len = serde_json::to_vec(&WindowMemory::default()).unwrap().len();
+        let minimal = memory.to_json_bounded(empty_len).unwrap();
+        assert_eq!(minimal.len(), empty_len);
+        let decoded: WindowMemory = serde_json::from_slice(&minimal).unwrap();
+        decoded.validate().unwrap();
+        assert!(decoded.is_empty());
+        assert!(!decoded.returns("com.example.aaa"));
+        assert!(!decoded.returns("com.example.bbb"));
     }
 }

@@ -362,6 +362,7 @@ impl MainThreadAgent {
         if outcome.changed {
             self.publish_switcher_state();
             self.sync_focus_cues();
+            self.sync_ghost_displays();
         }
         match outcome.command {
             Some(SwitcherCommand::Switch { workspace, target }) => {

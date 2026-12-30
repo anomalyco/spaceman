@@ -303,6 +303,11 @@ fn pre_report_saved_layout_expires_when_no_space_change_is_reported() {
     let early = rig.rt.cycle(displays.clone(), &cancelled).unwrap();
     assert!(early.space_hold_until.is_none());
     assert_eq!(rig.rt.backend.frames[&rig.b1], FULL_LEFT);
+    assert!(
+        rig.rt
+            .has_active_space_return(WorkspaceId::ONE, Some("builtin")),
+        "pre-report hold must report an active space return"
+    );
 
     // Advance past PRE_REPORT_HOLD (4 s) without any Space-change report.
     for _ in 0..4 {
@@ -324,6 +329,12 @@ fn pre_report_saved_layout_expires_when_no_space_change_is_reported() {
         ]));
         rig.rt.cycle(displays.clone(), &cancelled).unwrap();
     }
+
+    assert!(
+        !rig.rt
+            .has_active_space_return(WorkspaceId::ONE, Some("builtin")),
+        "pre-report hold must expire at PRE_REPORT_HOLD"
+    );
 
     // A later Space-change report keeps the post-expiry layout rather than
     // reviving a stale snapshot.

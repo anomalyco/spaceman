@@ -250,3 +250,148 @@ fn missing_neighbors_fall_back_so_caller_splits_the_focused_tile() {
     ]);
     assert!(!unrelated.insert_remembered(SlotId(4), &rex_tile, &unrelated_bundles));
 }
+
+#[test]
+fn a_same_app_pair_returning_together_keeps_its_order() {
+    // Two Brave windows side by side; the right one went into native
+    // fullscreen, then both left and came back in one change (#947).
+    let output = Rect {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+    };
+    let bundles = HashMap::from([
+        (SlotId(1), "com.brave.Browser"),
+        (SlotId(2), "com.brave.Browser"),
+    ]);
+    let original = LayoutTree {
+        root: Node::Split {
+            axis: Axis::Horizontal,
+            auto_axis: true,
+            children: vec![
+                Child {
+                    weight: 1,
+                    node: Node::Leaf(SlotId(1)),
+                },
+                Child {
+                    weight: 1,
+                    node: Node::Leaf(SlotId(2)),
+                },
+            ],
+        },
+    };
+    let expected: HashMap<SlotId, Rect> = original.placements(output).into_iter().collect();
+    let right_tile = original.remember_tile(SlotId(2), &bundles).unwrap();
+
+    // Only the fullscreen window has a remembered place, and it is listed first.
+    let returning = [slot(2), slot(1)];
+    let recalled = HashMap::from([(SlotId(2), &right_tile)]);
+    let mut tree = LayoutTree::default();
+    assert!(tree.sync_shown_with_recalled(
+        Axis::Horizontal,
+        &returning,
+        None,
+        LayoutMode::Dwindle,
+        output,
+        None,
+        &recalled,
+        &bundles,
+    ));
+    tree.validate(&returning).unwrap();
+    let restored: HashMap<SlotId, Rect> = tree.placements(output).into_iter().collect();
+    for (&id, &want) in &expected {
+        assert!(
+            restored[&id].approximately_equals(want, 1),
+            "slot={id:?} got={:?} want={want:?}",
+            restored[&id]
+        );
+    }
+}
+
+type Placements = Vec<(SlotId, Rect)>;
+
+/// Recalls C into `[A | (B over C)]`, closes A, and returns B and C's frames.
+fn recall_then_close_left(inner_auto: bool) -> (Placements, Placements) {
+    let output = Rect {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1410,
+    };
+    let mode = LayoutMode::Dwindle;
+    let bundles = HashMap::from([
+        (SlotId(1), "com.example.A"),
+        (SlotId(2), "com.example.B"),
+        (SlotId(3), "com.example.C"),
+    ]);
+    let leaf = |id| Child {
+        weight: 1,
+        node: Node::Leaf(SlotId(id)),
+    };
+    let original = LayoutTree {
+        root: Node::Split {
+            axis: Axis::Horizontal,
+            auto_axis: true,
+            children: vec![
+                leaf(1),
+                Child {
+                    weight: 1,
+                    node: Node::Split {
+                        axis: Axis::Vertical,
+                        auto_axis: inner_auto,
+                        children: vec![leaf(2), leaf(3)],
+                    },
+                },
+            ],
+        },
+    };
+    let remembered = original.remember_tile(SlotId(3), &bundles).unwrap();
+    let mut control = original.clone();
+    control.sync_near(
+        Axis::Horizontal,
+        &[slot(2), slot(3)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
+
+    let mut recalled = original.clone();
+    recalled.sync_near(
+        Axis::Horizontal,
+        &[slot(1), slot(2)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
+    assert!(recalled.sync_shown_with_recalled(
+        Axis::Horizontal,
+        &[slot(1), slot(2), slot(3)],
+        Some(SlotId(2)),
+        mode,
+        output,
+        None,
+        &HashMap::from([(SlotId(3), &remembered)]),
+        &bundles,
+    ));
+    assert_eq!(recalled.placements(output), original.placements(output));
+    recalled.sync_near(
+        Axis::Horizontal,
+        &[slot(2), slot(3)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
+    (control.placements(output), recalled.placements(output))
+}
+
+#[test]
+fn recalled_splits_keep_their_automatic_or_manual_origin() {
+    let (control, recalled) = recall_then_close_left(true);
+    assert_eq!(recalled, control);
+    assert_eq!(recalled[1].1.y, 0, "auto split re-orients into columns");
+
+    let (control, recalled) = recall_then_close_left(false);
+    assert_eq!(recalled, control);
+    assert_eq!(recalled[1].1.x, 0, "manual split stays as rows");
+}

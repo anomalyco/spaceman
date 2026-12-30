@@ -7,14 +7,16 @@ use super::{
     apply::{group_placements_by_app, position_matches},
     ax::{
         EXPOSE_DOCK_LAYER, EXPOSE_SHIELD_LAYER, StackedWindow, WindowServerWindow, hover_target,
-        is_expose_overlay_surface, should_ignore_missing_window_id, windows_reaching_point,
+        is_desktop_role, is_expose_overlay_surface, is_sheet_role, should_ignore_missing_window_id,
+        windows_reaching_point,
     },
     classify::{
         DialogHint, TitleBar, TitleButton, WindowSubrole, is_chromium_popup, is_dialog,
         is_file_panel_identifier, is_ignored, needs_zoom_button,
     },
     events::running_application_instances,
-    frontmost_application, is_process_incarnation_running, process_start_time, same_launch,
+    frontmost_application, is_process_incarnation_running, process_incarnation_matches,
+    process_start_time, same_launch,
 };
 
 /// Title bars measured on macOS 27.2 with `AXFullScreenButton`, `AXZoomButton`
@@ -37,6 +39,29 @@ fn launch_times_match_within_the_clock_tolerance() {
     assert!(!same_launch(0, 100));
     assert!(!same_launch(100, 0));
     assert!(same_launch(0, 0));
+}
+
+/// `LaunchServices` briefly reports no app as running whenever another app registers or exits
+/// (#1014). This test binary has no `LaunchServices` record, so it stands in for an app asked
+/// about during such a gap: only the kernel can still vouch for it.
+#[test]
+fn a_live_process_unknown_to_launch_services_is_still_running() {
+    let pid = std::process::id() as i32;
+    let started = process_start_time(pid).unwrap();
+    let running = |launched_at| {
+        let app = AppInstanceId { pid, launched_at };
+        let matches = process_incarnation_matches(&app);
+        assert_eq!(matches, is_process_incarnation_running(&app));
+        matches
+    };
+
+    assert!(running(started));
+    // `launchDate` is stamped when the launch is requested, before the process starts.
+    assert!(running(started - 1_400));
+    // A process that reused the pid started long after the recorded launch, never before it.
+    assert!(!running(started - 60_000));
+    assert!(!running(started + 1_000));
+    assert!(!running(0));
 }
 
 #[test]
@@ -791,6 +816,24 @@ fn missing_window_id_skips_non_standard_elements_like_finders_desktop() {
 }
 
 #[test]
+fn finders_desktop_is_recognized_as_the_desktop() {
+    // #991: selecting a desktop item makes this Finder's focused element.
+    assert!(is_desktop_role(Some("AXScrollArea"), Some("AXDesktop")));
+    assert!(!is_desktop_role(Some("AXWindow"), Some("AXStandardWindow")));
+    assert!(!is_desktop_role(Some("AXScrollArea"), None));
+    assert!(!is_desktop_role(None, None));
+}
+
+#[test]
+fn only_sheets_resolve_to_their_parent_window() {
+    // #1017: a focused sheet stands in for the window it is attached to.
+    assert!(is_sheet_role(Some("AXSheet")));
+    assert!(!is_sheet_role(Some("AXWindow")));
+    assert!(!is_sheet_role(Some("AXScrollArea")));
+    assert!(!is_sheet_role(None));
+}
+
+#[test]
 fn any_held_mouse_button_counts_as_down() {
     use objc2_core_graphics::CGMouseButton;
     // #422: the right (or middle) button held blocks a pointer warp like the left.
@@ -802,6 +845,41 @@ fn any_held_mouse_button_counts_as_down() {
     ] {
         assert!(any_button_down(|button| button == held));
     }
+}
+
+#[test]
+fn held_modifiers_combines_hid_and_session_flags() {
+    use super::modifiers_from_flags;
+    use objc2_core_graphics::CGEventFlags;
+    let empty = CGEventFlags(0);
+    let none = crate::shortcuts::Modifiers {
+        command: false,
+        control: false,
+        option: false,
+        shift: false,
+    };
+    assert_eq!(modifiers_from_flags(empty, empty), none);
+
+    // Physical Option+Shift survives Option being stripped from CombinedSessionState (#930).
+    let hid = CGEventFlags::MaskAlternate | CGEventFlags::MaskShift;
+    let session = CGEventFlags::MaskShift;
+    assert_eq!(
+        modifiers_from_flags(hid, session),
+        crate::shortcuts::Modifiers {
+            option: true,
+            shift: true,
+            ..none
+        }
+    );
+
+    // Software-injected Command (Screen Sharing, Universal Control) still reads as held.
+    assert_eq!(
+        modifiers_from_flags(empty, CGEventFlags::MaskCommand),
+        crate::shortcuts::Modifiers {
+            command: true,
+            ..none
+        }
+    );
 }
 
 mod hover;

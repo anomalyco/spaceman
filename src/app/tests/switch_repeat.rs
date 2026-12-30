@@ -210,10 +210,10 @@ fn a_single_window_workspace_stays_put_on_a_repeat_press() {
     }
 }
 
-/// A floating window of the workspace can hold focus but has no place in the
-/// tile order, so a repeat press steps onto the remembered tile.
+/// Repeat presses walk the same live ring as Option+backtick: tiles in stable
+/// order, then owned floats, wrapping back to the first tile.
 #[test]
-fn a_repeat_press_from_a_float_lands_on_the_remembered_tile() {
+fn repeat_presses_cycle_through_tiles_and_floats_wrapping() {
     let two = WorkspaceId::new(2).unwrap();
     let first = window(10);
     let second = window(20);
@@ -230,10 +230,69 @@ fn a_repeat_press_from_a_float_lands_on_the_remembered_tile() {
     press(&mut runtime, WorkerAction::SwitchWorkspace(two));
     assert_eq!(runtime.backend.focused, Some(first.clone()));
 
-    runtime.workspaces.remember_focus(two, &second);
-    runtime.backend.focused = Some(floating);
     press(&mut runtime, WorkerAction::SwitchWorkspace(two));
     assert_eq!(runtime.backend.focused, Some(second));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(floating));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first));
+}
+
+/// With a single tiled window (including under Fullscreen Layout) and a float on
+/// the same workspace, repeat presses toggle back and forth instead of burying
+/// the float behind the tile.
+#[test]
+fn repeat_press_toggles_between_lone_fullscreen_tile_and_float() {
+    let four = WorkspaceId::new(4).unwrap();
+    let tile = window(10);
+    let floating = window(20);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(tile.clone(), frame(50));
+    backend.frames.insert(floating.clone(), frame(300));
+    let mut runtime = runtime(backend);
+    bind(&mut runtime, four, &tile);
+    runtime.workspaces.own_floating(floating.clone(), four);
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(tile.clone()));
+    press(&mut runtime, WorkerAction::ToggleFullscreenLayout);
+    assert!(runtime.workspaces.deck(four).is_monocle());
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(floating.clone()));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(tile));
+}
+
+/// Repeat presses skip minimized or hidden (set-aside) windows instead of
+/// bringing them back.
+#[test]
+fn repeat_press_skips_set_aside_windows() {
+    let two = WorkspaceId::new(2).unwrap();
+    let first = window(10);
+    let minimized = window(20);
+    let floating = window(30);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(first.clone(), frame(50));
+    backend.frames.insert(minimized.clone(), frame(300));
+    backend.frames.insert(floating.clone(), frame(600));
+    backend.set_aside.insert(minimized.clone());
+    backend.ordered_out.insert(minimized.window_id);
+    let mut runtime = runtime(backend);
+    bind(&mut runtime, two, &first);
+    bind(&mut runtime, two, &minimized);
+    runtime.workspaces.own_floating(floating.clone(), two);
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first.clone()));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(floating));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first));
 }
 
 /// Cycling is an explicit keyboard focus move, so it warps the pointer onto the
@@ -657,4 +716,131 @@ fn switch_to_hidden_workspace_focuses_survivor_when_first_tile_closed_while_park
     assert_eq!(focus_calls(&rt), vec![30]);
     assert_eq!(rt.backend.focused, Some(survivor));
     assert_eq!(rt.workspaces.windows(two).len(), 1);
+}
+
+#[test]
+fn own_process_settings_focus_does_not_clear_or_overwrite_departure_guard() {
+    let app_a = distinct_window(10);
+    let own_pid = i32::try_from(std::process::id()).unwrap();
+    let settings = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: own_pid,
+            launched_at: 1,
+        },
+        window_id: 900,
+    };
+    let mut rt = runtime(FakeBackend {
+        frames: HashMap::from([(app_a.clone(), frame(50))]),
+        focused: Some(app_a.clone()),
+        frontmost: Some(app_a.app.clone()),
+        observation: Some(observation_for("com.example.AppA", &app_a, frame(50))),
+        ..FakeBackend::default()
+    });
+    bind(&mut rt, WorkspaceId::ONE, &app_a);
+    let cancelled = AtomicBool::new(false);
+
+    // Switch from workspace 1 (App A) to empty workspace 2.
+    rt.switch(WorkspaceId::TWO, outputs(), &cancelled).unwrap();
+    assert_eq!(rt.focus.guarded_window(), Some(&app_a));
+
+    // Focus Spaceman's own Settings window and run a cycle: guard stays armed on App A.
+    report_focus(&mut rt, &settings);
+    let status = rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(status.missing_frontmost_window.is_none());
+    assert_eq!(rt.focus.guarded_window(), Some(&app_a));
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::TWO)
+    );
+
+    // Closing Settings returns focus to parked App A: must stay on workspace 2.
+    report_focus(&mut rt, &app_a);
+    rt.cycle(outputs(), &cancelled).unwrap();
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::TWO)
+    );
+
+    // Switching while Settings is frontmost preserves App A in the departure guard.
+    report_focus(&mut rt, &settings);
+    rt.switch(WorkspaceId::THREE, outputs(), &cancelled)
+        .unwrap();
+    assert_eq!(rt.focus.guarded_window(), Some(&app_a));
+    assert_eq!(
+        rt.focus.guard().and_then(|guard| guard.app.as_ref()),
+        Some(&app_a.app)
+    );
+}
+
+#[test]
+fn repeat_press_on_single_window_workspace_keeps_departure_guard_for_stale_report() {
+    let departed = distinct_window(10);
+    let target = distinct_window(20);
+    let mut obs = observation_for("com.example.Departed", &departed, frame(50));
+    obs.applications
+        .extend(observation_for("com.example.Target", &target, frame(100)).applications);
+    let mut rt = runtime(FakeBackend {
+        frames: HashMap::from([(departed.clone(), frame(50)), (target.clone(), frame(100))]),
+        focused: Some(departed.clone()),
+        frontmost: Some(departed.app.clone()),
+        observation: Some(obs),
+        ..FakeBackend::default()
+    });
+    bind(&mut rt, WorkspaceId::ONE, &departed);
+    bind(&mut rt, WorkspaceId::TWO, &target);
+
+    press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    assert_eq!(rt.focus.guarded_window(), Some(&departed));
+
+    // Rapid repeat press while AX still reports the departed window must keep the guard.
+    report_focus(&mut rt, &departed);
+    press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    assert_eq!(rt.focus.guarded_window(), Some(&departed));
+
+    // Even after the focus request settles, a stale report of the departed window stays guarded.
+    rt.focus.age_request(FOCUS_SETTLE);
+    report_focus(&mut rt, &departed);
+    rt.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::TWO)
+    );
+}
+
+#[test]
+fn switching_while_settings_is_frontmost_keeps_focus_request_alive() {
+    let app_a = distinct_window(10);
+    let app_b = distinct_window(20);
+    let own_pid = i32::try_from(std::process::id()).unwrap();
+    let settings = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: own_pid,
+            launched_at: 1,
+        },
+        window_id: 901,
+    };
+    let mut rt = runtime(FakeBackend {
+        frames: HashMap::from([(app_a.clone(), frame(50)), (app_b.clone(), frame(100))]),
+        focused: Some(app_a.clone()),
+        frontmost: Some(app_a.app.clone()),
+        ..FakeBackend::default()
+    });
+    bind(&mut rt, WorkspaceId::ONE, &app_a);
+    bind(&mut rt, WorkspaceId::TWO, &app_b);
+    let cancelled = AtomicBool::new(false);
+
+    // Leave App A for empty workspace 3 so the departure guard holds App A.
+    rt.switch(WorkspaceId::THREE, outputs(), &cancelled)
+        .unwrap();
+    assert_eq!(rt.focus.guarded_window(), Some(&app_a));
+
+    // Switch to workspace 2 while Settings is frontmost: the departure guard
+    // stays on App A, and a lagging AX report of Settings keeps the request live.
+    report_focus(&mut rt, &settings);
+    rt.switch(WorkspaceId::TWO, outputs(), &cancelled).unwrap();
+    assert_eq!(rt.focus.guarded_window(), Some(&app_a));
+
+    let now = rt.backend.now();
+    assert_eq!(rt.focus.resolve(now, Some(settings)), Some(app_b));
+    assert!(rt.focus.in_flight(now).is_some());
 }

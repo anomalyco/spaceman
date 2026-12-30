@@ -66,18 +66,39 @@ pub(super) fn window_frame(window: &AXUIElement) -> Option<Rect> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct OnscreenWindows {
+    pub(super) windows: HashMap<i32, HashMap<CGWindowID, i64>>,
+    /// Non-zero layers with a visible-alpha, `>= MIN_TILE_EXTENT` window per PID (#897 log only).
+    pub(super) non_zero_layers: HashMap<i32, std::collections::HashSet<i64>>,
+}
+
 pub(super) fn onscreen_windows() -> Option<HashMap<i32, HashMap<CGWindowID, i64>>> {
+    onscreen_windows_snapshot().map(|snapshot| snapshot.windows)
+}
+
+pub(super) fn onscreen_windows_snapshot() -> Option<OnscreenWindows> {
     let list = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
     )?;
-    let mut windows = HashMap::<i32, HashMap<CGWindowID, i64>>::new();
+    let mut out = OnscreenWindows::default();
+    let min = crate::layout_tree::MIN_TILE_EXTENT;
     for entry in cf_array_items::<CFDictionary>(&list) {
-        if let Some((pid, id, layer)) = window_server_identity(entry) {
-            windows.entry(pid).or_default().insert(id, layer);
+        let Some((pid, id, layer)) = window_server_entry(entry) else {
+            continue;
+        };
+        if matches!(layer, 0 | 3) {
+            out.windows.entry(pid).or_default().insert(id, layer);
+        }
+        if layer != 0
+            && is_visible_alpha(window_server_alpha(entry))
+            && window_server_bounds(entry).is_some_and(|f| f.width >= min && f.height >= min)
+        {
+            out.non_zero_layers.entry(pid).or_default().insert(layer);
         }
     }
-    Some(windows)
+    Some(out)
 }
 
 /// The window server's authoritative frame for a window. Accessibility frame
@@ -104,6 +125,13 @@ pub(super) const EXPOSE_SHIELD_LAYER: i64 = 19;
 /// Dock (20), Spotlight (23), Menu Bar (24), Workspace HUD / Window Overlay (25), and Desk
 /// Switcher (26), and is skipped by `hover_target` so Focus follows mouse passes through.
 pub const CLICK_THROUGH_OVERLAY_LEVEL: i64 = 4;
+
+/// macOS window level for Ghost Slots launch-reservation wells: `NSNormalWindowLevel (0) - 1`.
+/// Sits above desktop wallpaper and icons while staying strictly below every normal (0) and
+/// floating (3) app window, newly launched windows during AX settle/fade-out, focus/drag cues (4),
+/// Dock (20), Spotlight (23), Menu Bar (24), Workspace HUD (25), and Desk Switcher (26), and is
+/// skipped by `hover_target` so Focus follows mouse passes through.
+pub const GHOST_OVERLAY_LEVEL: i64 = -1;
 
 /// `kCGDockWindowLevel`: the Dock window sits at layer 20.
 const DOCK_LAYER: i64 = 20;
@@ -261,7 +289,12 @@ fn skip_hover_overlay(window: &StackedWindow<'_>, own_pid: i32) -> bool {
     if !is_visible_alpha(window.alpha) {
         return true;
     }
-    if window.pid == own_pid && window.layer == CLICK_THROUGH_OVERLAY_LEVEL {
+    if window.pid == own_pid
+        && matches!(
+            window.layer,
+            CLICK_THROUGH_OVERLAY_LEVEL | GHOST_OVERLAY_LEVEL
+        )
+    {
         return true;
     }
     window.layer == DOCK_LAYER
@@ -581,6 +614,13 @@ pub(super) fn physical_window_id(
     app: &AppInstanceId,
     element: &AXUIElement,
 ) -> Option<PhysicalWindowId> {
+    physical_window_id_result(app, element).ok()
+}
+
+pub(super) fn physical_window_id_result(
+    app: &AppInstanceId,
+    element: &AXUIElement,
+) -> Result<PhysicalWindowId, AXError> {
     static FUNCTION: OnceLock<Option<WindowIdFunction>> = OnceLock::new();
     let function = FUNCTION
         .get_or_init(|| {
@@ -596,14 +636,19 @@ pub(super) fn physical_window_id(
             // SAFETY: `_AXUIElementGetWindow` has C signature `(AXUIElementRef, CGWindowID*) -> AXError`.
             Some(unsafe { std::mem::transmute::<*mut libc::c_void, WindowIdFunction>(symbol) })
         })
-        .as_ref()?;
+        .as_ref()
+        .ok_or(AXError::Failure)?;
     let mut window_id = 0;
     // SAFETY: `element` is a live `AXUIElement` and `window_id` is a valid out-pointer.
     let error = unsafe { function(element, &mut window_id) };
-    (error == AXError::Success && window_id != 0).then(|| PhysicalWindowId {
-        app: app.clone(),
-        window_id,
-    })
+    match error {
+        AXError::Success if window_id == 0 => Err(AXError::NoValue),
+        AXError::Success => Ok(PhysicalWindowId {
+            app: app.clone(),
+            window_id,
+        }),
+        err => Err(err),
+    }
 }
 
 pub(super) fn should_ignore_missing_window_id(role: Option<&str>, subrole: Option<&str>) -> bool {
@@ -628,6 +673,42 @@ pub(super) fn is_non_standard_window_element(element: &AXUIElement) -> bool {
         .ok()
         .map(|value| value.to_string());
     should_ignore_missing_window_id(role.as_deref(), subrole.as_deref())
+}
+
+/// Whether an Accessibility role/subrole pair names Finder's desktop (`AXDesktop`).
+pub(super) fn is_desktop_role(role: Option<&str>, subrole: Option<&str>) -> bool {
+    role == Some("AXDesktop") || subrole == Some("AXDesktop")
+}
+
+/// Whether an Accessibility role names a sheet, which macOS attaches to another window.
+pub(super) fn is_sheet_role(role: Option<&str>) -> bool {
+    role == Some("AXSheet")
+}
+
+/// The window `element` is attached to when it is a sheet, else `None`. A sheet (such as
+/// Chrome's "Allow remote debugging?") becomes the app's `AXFocusedWindow` with a window ID of
+/// its own that no workspace owns; its parent is the window a workspace owns (#1017).
+pub(super) fn sheet_parent(element: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
+    set_ax_timeout(element);
+    let role = attribute::<CFString>(element, "AXRole").ok()?.to_string();
+    if !is_sheet_role(Some(&role)) {
+        return None;
+    }
+    let parent = attribute::<AXUIElement>(element, "AXWindow").ok()?;
+    set_ax_timeout(&parent);
+    Some(parent)
+}
+
+/// Whether `element` is Finder's desktop: selecting a desktop item makes it Finder's
+/// `AXFocusedWindow`, which has no `CGWindowID` (#991).
+pub(super) fn is_desktop_element(element: &AXUIElement) -> bool {
+    let role = attribute::<CFString>(element, "AXRole")
+        .ok()
+        .map(|value| value.to_string());
+    let subrole = attribute::<CFString>(element, "AXSubrole")
+        .ok()
+        .map(|value| value.to_string());
+    is_desktop_role(role.as_deref(), subrole.as_deref())
 }
 
 pub(super) fn is_settable(element: &AXUIElement, name: &'static str) -> Result<bool, AXError> {

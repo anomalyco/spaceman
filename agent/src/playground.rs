@@ -94,6 +94,7 @@ pub(crate) fn reset_fixture(ui: &mut Ui, pane: Pane) {
     ui.hud_preview = None;
     ui.overlay_preview = None;
     ui.switcher_preview = None;
+    ui.ghost_preview = None;
     ui.spacing_draft = None;
     ui.per_edge = None;
     ui.displays = panes::workspaces::fixture_pair();
@@ -138,6 +139,9 @@ fn group(ui: &Ui) -> (usize, &'static str) {
     }
     if ui.switcher_preview.is_some() {
         return (Pane::ALL.len() + 3, "Switcher");
+    }
+    if ui.ghost_preview.is_some() {
+        return (Pane::ALL.len() + 4, "Ghost slots");
     }
     let rank = Pane::ALL
         .iter()
@@ -216,6 +220,8 @@ mod tests {
             "Switcher/switcher-multi-display",
             "Switcher/switcher-floats",
             "Switcher/switcher-current-only",
+            "Ghost slots/ghost-slots",
+            "Ghost slots/ghost-slots-single",
         ] {
             assert!(
                 grouped.contains(&expected),
