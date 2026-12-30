@@ -52,8 +52,10 @@ pub fn is_rescuable_offscreen_window(id: &PhysicalWindowId) -> Result<bool, Wind
             Ok(focused) => {
                 set_ax_timeout(&focused);
                 if physical_window_id(&id.app, &focused).as_ref() == Some(id) {
-                    return is_rescuable_window_element(&bundle_id, accessory, layer, &focused)
-                        .map_err(|_| WindowAccessError::Unavailable);
+                    return is_rescuable_window_element(
+                        id, &bundle_id, accessory, layer, true, &focused,
+                    )
+                    .map_err(|_| WindowAccessError::Unavailable);
                 }
             }
             Err(AXError::APIDisabled) => return Err(WindowAccessError::Unavailable),
@@ -75,8 +77,10 @@ pub fn is_rescuable_offscreen_window(id: &PhysicalWindowId) -> Result<bool, Wind
         for window in cf_array_items::<AXUIElement>(&windows) {
             set_ax_timeout(window);
             if physical_window_id(&id.app, window).as_ref() == Some(id) {
-                return is_rescuable_window_element(&bundle_id, accessory, layer, window)
-                    .map_err(|_| WindowAccessError::Unavailable);
+                return is_rescuable_window_element(
+                    id, &bundle_id, accessory, layer, false, window,
+                )
+                .map_err(|_| WindowAccessError::Unavailable);
             }
         }
         if focused_transient_error {
@@ -91,6 +95,7 @@ pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
         let started = Instant::now();
         window_frame(window).ok_or_else(|| Attempt::failed_read(started))
     })
+    .map_err(WindowAccessError::from)
 }
 mod managed;
 mod single_window;
@@ -325,7 +330,10 @@ pub fn set_restore_frame(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
             if actual.width == target.width && actual.height == target.height {
                 return Write::Read(result, Some(actual));
             }
-            let _: AXError = set_size(window, target);
+            let started = Instant::now();
+            if unanswered(set_size(window, target), started) {
+                return Write::Unanswered;
+            }
             let started = Instant::now();
             match window_frame(window) {
                 Some(actual) if !actual.position_approximately_equals(target, 1) => {
@@ -389,7 +397,14 @@ fn write_window(
         drop(animations);
         let (result, actual) = match written {
             Write::Unanswered => return Err(Attempt::Unanswered),
-            Write::Sent(result) => (result, window_frame(window)),
+            Write::Sent(result) => {
+                let started = Instant::now();
+                let actual = window_frame(window);
+                if actual.is_none() && Attempt::failed_read(started) == Attempt::Unanswered {
+                    return Err(Attempt::Unanswered);
+                }
+                (result, actual)
+            }
             Write::Read(result, actual) => (result, actual),
         };
         if actual.is_some_and(|actual| confirmed(actual, target)) {
@@ -401,8 +416,8 @@ fn write_window(
         }
     }) {
         Ok(()) => ApplyOutcome::Applied,
-        Err(WindowAccessError::Gone) => ApplyOutcome::Gone,
-        Err(WindowAccessError::Unavailable) => ApplyOutcome::Unavailable,
+        Err(Attempt::Gone) => ApplyOutcome::Gone,
+        Err(Attempt::Unavailable | Attempt::Unanswered) => ApplyOutcome::Unavailable,
     }
 }
 
@@ -620,26 +635,25 @@ fn with_managed_window_result<T>(
     mut operation: impl FnMut(&AXUIElement) -> Result<T, WindowAccessError>,
 ) -> Result<T, WindowAccessError> {
     with_managed_window_attempt(id, |window| operation(window).map_err(Attempt::from))
+        .map_err(WindowAccessError::from)
 }
 
 fn with_managed_window_attempt<T>(
     id: &PhysicalWindowId,
     mut operation: impl FnMut(&AXUIElement) -> Result<T, Attempt>,
-) -> Result<T, WindowAccessError> {
+) -> Result<T, Attempt> {
     let cached = MANAGED_WINDOWS.with(|windows| windows.borrow().get(id).cloned());
     if let Some(window) = &cached {
         match operation(window) {
             Ok(value) => return Ok(value),
-            // The app sat out the timeout on its cached handle; its
-            // `AXWindows` would too, and an app that does not answer keeps
-            // that handle anyway (#722, #899).
-            Err(Attempt::Unanswered) => return Err(WindowAccessError::Unavailable),
+            // The app sat out the timeout on its cached handle; its `AXWindows` would too, and an
+            // app that does not answer keeps that handle anyway (#722, #899).
+            Err(Attempt::Unanswered) => return Err(Attempt::Unanswered),
             Err(Attempt::Gone | Attempt::Unavailable) => {}
         }
     }
     // Resolve the window afresh once before reporting it unavailable or gone.
-    let mut access = |window: &AXUIElement| operation(window).map_err(WindowAccessError::from);
-    let (lookup, result) = resolve_managed_window(id, &mut access);
+    let (lookup, result) = resolve_managed_window(id, &mut operation);
     if cached.is_some() && !keeps_failed_handle(lookup) && result.is_err() {
         evict_managed_window(id);
     }
@@ -648,13 +662,14 @@ fn with_managed_window_attempt<T>(
 
 fn resolve_managed_window<T>(
     id: &PhysicalWindowId,
-    operation: &mut impl FnMut(&AXUIElement) -> Result<T, WindowAccessError>,
-) -> (WindowLookup, Result<T, WindowAccessError>) {
+    operation: &mut impl FnMut(&AXUIElement) -> Result<T, Attempt>,
+) -> (WindowLookup, Result<T, Attempt>) {
     if !process_incarnation_matches(&id.app) {
         evict_managed_app(&id.app);
-        return (WindowLookup::Missing, Err(WindowAccessError::Gone));
+        return (WindowLookup::Missing, Err(Attempt::Gone));
     }
     let app = application_element(id.app.pid);
+    let started = Instant::now();
     match attribute::<CFArray>(&app, "AXWindows") {
         Ok(windows) => {
             for window in cf_array_items::<AXUIElement>(&windows) {
@@ -668,16 +683,12 @@ fn resolve_managed_window<T>(
                 }
             }
         }
-        Err(AXError::InvalidUIElement) => {
-            return (WindowLookup::Missing, Err(WindowAccessError::Gone));
-        }
+        Err(AXError::InvalidUIElement) => return (WindowLookup::Missing, Err(Attempt::Gone)),
         Err(AXError::NoValue | AXError::AttributeUnsupported) => {}
-        Err(_) => {
-            return (
-                WindowLookup::Unanswered,
-                Err(WindowAccessError::Unavailable),
-            );
+        Err(error) if unanswered(error, started) => {
+            return (WindowLookup::Unanswered, Err(Attempt::Unanswered));
         }
+        Err(_) => return (WindowLookup::Unanswered, Err(Attempt::Unavailable)),
     }
     // Modal panels (e.g. AppKit `runModalForWindow:`) can appear in `AXFocusedWindow`
     // while omitted from `AXWindows`. Only treat a transient error as `Unanswered` if AX is
@@ -699,14 +710,16 @@ fn resolve_managed_window<T>(
                 || unanswered(error, focused_started)
                 || (is_transient_ax_error(error) && modal_window_server_entry(id).is_some()) =>
         {
-            return (
-                WindowLookup::Unanswered,
-                Err(WindowAccessError::Unavailable),
-            );
+            let err = if unanswered(error, focused_started) {
+                Attempt::Unanswered
+            } else {
+                Attempt::Unavailable
+            };
+            return (WindowLookup::Unanswered, Err(err));
         }
         Err(_) => {}
     }
-    (WindowLookup::Missing, Err(WindowAccessError::Gone))
+    (WindowLookup::Missing, Err(Attempt::Gone))
 }
 
 /// Reads `AXMinimized` from the cached handle only, with a short timeout, so

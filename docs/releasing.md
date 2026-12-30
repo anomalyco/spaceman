@@ -61,10 +61,12 @@ first; read-only/translocated installs offer `Download` instead), Spaceman downl
 and verifies `codesign --verify --deep --strict` against `app/update-requirement.txt`
 (`anomaly.spaceman`, `TeamIdentifier=5NZ4Q7NXJ4`) before reading `Info.plist`.
 
-Choosing `Install & restart` or quitting restores all parked windows first (cancelling after 45 s on
-`Install & restart` if restoration cannot finish), re-verifies the staged bundle, atomically swaps
-via `renamex_np(RENAME_SWAP)`, relaunches on `Install & restart`, and cleans up the old bundle on
-the next launch.
+Choosing `Install & restart` or quitting restores reachable parked windows first (unreachable
+windows, such as those on another macOS Space or hidden background tabs, stay saved in
+`parked-windows.json` for the next launch rather than blocking updates or quit; `Install & restart`
+cancels after 45 s if reachable windows cannot finish restoring), re-verifies the staged bundle,
+atomically swaps via `renamex_np(RENAME_SWAP)`, relaunches on `Install & restart`, and cleans up
+the old bundle on the next launch.
 
 ### 3. Legacy Sparkle appcast
 

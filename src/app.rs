@@ -144,6 +144,7 @@ const FRONTMOST_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 const APPLICATION_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const ACCESSIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RESTORE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const INACCESSIBLE_RESTORE_RETRY_MAX: Duration = Duration::from_secs(32);
 const APPLICATION_ACTIVATION_SETTLE: Duration = Duration::from_millis(50);
 /// How long after macOS changes the active Space background cycles hold
 /// layout: the desktop and fullscreen slides finish well within it.
@@ -590,6 +591,7 @@ enum WorkerResult {
     },
     Restored {
         failed: usize,
+        inaccessible: usize,
     },
     Inventory(Box<crate::onboarding_plan::Inventory>),
     Debug(Option<Box<RuntimeDebug>>),

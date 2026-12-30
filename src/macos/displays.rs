@@ -148,10 +148,17 @@ impl DisplayOutputs {
     pub fn selector_for(&self, display: &DisplayOutput) -> DisplaySelector {
         if display.is_main {
             DisplaySelector::Main
-        } else if self
-            .secondary()
-            .is_some_and(|secondary| secondary.id == display.id)
-        {
+        } else if self.secondary().is_some_and(|secondary| {
+            if self
+                .displays
+                .iter()
+                .any(|candidate| std::ptr::eq(candidate, display))
+            {
+                std::ptr::eq(secondary, display)
+            } else {
+                secondary == display
+            }
+        }) {
             DisplaySelector::Secondary
         } else {
             DisplaySelector::Preferred(display.id.clone())
@@ -579,6 +586,48 @@ mod tests {
             .map(|display| outputs.selector_for(display).as_str().to_owned())
             .collect();
         assert_eq!(selectors, ["main", "secondary", "studio-b"]);
+    }
+
+    #[test]
+    fn selector_for_distinguishes_duplicate_display_ids() {
+        let outputs = DisplayOutputs::new(vec![
+            display("built-in", "Built-in", 0, true),
+            display("dup-id", "External", 100, false),
+            display("dup-id", "External", 200, false),
+        ])
+        .unwrap();
+        let selectors: Vec<String> = outputs
+            .displays()
+            .iter()
+            .map(|display| outputs.selector_for(display).as_str().to_owned())
+            .collect();
+        assert_eq!(selectors, ["main", "secondary", "dup-id"]);
+
+        let cloned_second = outputs.displays()[1].clone();
+        let cloned_third = outputs.displays()[2].clone();
+        assert_eq!(
+            outputs.selector_for(&cloned_second),
+            DisplaySelector::Secondary
+        );
+        assert_eq!(
+            outputs.selector_for(&cloned_third),
+            DisplaySelector::Preferred("dup-id".into())
+        );
+
+        let identical = DisplayOutputs::new(vec![
+            display("built-in", "Built-in", 0, true),
+            display("dup-id", "External", 100, false),
+            display("dup-id", "External", 100, false),
+        ])
+        .unwrap();
+        assert_eq!(
+            identical.selector_for(&identical.displays()[1]),
+            DisplaySelector::Secondary
+        );
+        assert_eq!(
+            identical.selector_for(&identical.displays()[2]),
+            DisplaySelector::Preferred("dup-id".into())
+        );
     }
 
     #[test]

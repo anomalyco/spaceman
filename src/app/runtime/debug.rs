@@ -45,7 +45,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// The result of a restore. `spaceman ctl debug` requests live debug state
     /// on demand via `WorkerCommand::Debug`.
     pub(in crate::app) const fn restored(&self, failed: usize) -> WorkerResult {
-        WorkerResult::Restored { failed }
+        self.restored_with(failed, 0)
+    }
+
+    pub(in crate::app) const fn restored_with(
+        &self,
+        failed: usize,
+        inaccessible: usize,
+    ) -> WorkerResult {
+        WorkerResult::Restored {
+            failed,
+            inaccessible,
+        }
     }
 
     pub(in crate::app) fn debug_state(&mut self, outputs: &macos::DisplayOutputs) -> RuntimeDebug {

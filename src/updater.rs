@@ -318,7 +318,8 @@ impl Updater {
     }
 
     /// Swaps in the staged update and schedules its launch for when this
-    /// process exits. Call only once every parked window has been restored.
+    /// process exits. Call only once every reachable parked window has been
+    /// restored (any inaccessible entries remain in `parked-windows.json`).
     pub(crate) fn install(&self) -> Result<InstallOutcome, String> {
         self.apply_for(configured_channel(), updates_dir(), |staged| {
             bundle::install(staged, true)
@@ -327,7 +328,8 @@ impl Updater {
 
     /// Quitting with an update ready installs it for the next launch, as
     /// Install & restart does but without relaunching. Call only once every
-    /// parked window has been restored. `None` when no update was ready.
+    /// reachable parked window has been restored (any inaccessible entries
+    /// remain in `parked-windows.json`). `None` when no update was ready.
     pub(crate) fn install_on_quit(&self) -> Option<Result<String, String>> {
         self.install_on_quit_for(configured_channel(), updates_dir(), |staged| {
             bundle::install(staged, false)

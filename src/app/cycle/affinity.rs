@@ -508,6 +508,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         &mut holds.recheck,
                     ) {
                         held
+                    } else if let Some(placement) = recalled.as_ref().filter(|placement| {
+                        self.workspaces.is_enabled(placement.workspace)
+                            && self
+                                .scope
+                                .manages_selector(self.workspaces.assignment(placement.workspace))
+                    }) {
+                        // A default first-window route rule only claims the first tiled window;
+                        // subsequent tiled windows already matched by recall return to their
+                        // remembered workspace.
+                        app_owns_window = true;
+                        app_owns_tiled = true;
+                        FrozenWindowAffinity::Inferred(placement.workspace)
                     } else if let Some(empty_ws) = self.adopt_on_focused_empty(
                         empty_adoption.as_ref(),
                         on_managed_display,

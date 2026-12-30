@@ -36,8 +36,12 @@ use serde::{Deserialize, Serialize};
 pub(crate) const WATCHDOG_FLAG: &str = "--symbolic-hotkey-watchdog";
 const MARKER_FILE: &str = "command-tab.json";
 /// The byte the guard writes down the watchdog's pipe just before it turns `⌘Tab` off. Only a
-/// watchdog that read it turns `⌘Tab` back on at end of file.
+/// watchdog that read it (without a later [`DISARM`]) turns `⌘Tab` back on at end of file.
 pub(crate) const ACTIVATE: u8 = b'1';
+/// The byte the guard writes down the watchdog's pipe after it has successfully turned `⌘Tab`
+/// back on, so the exiting watchdog does not restore again at end of file and clobber a rapid
+/// re-arm.
+pub(crate) const DISARM: u8 = b'd';
 
 /// Turns the Dock's `⌘Tab` and `⌘⇧Tab` on or off.
 pub(crate) trait CommandTabSwitch {
@@ -82,24 +86,33 @@ pub(crate) fn remove_marker_of(path: &Path, watchdog_pid: u32) {
     }
 }
 
-/// Reads `pipe` until end of file, then runs `restore` once if [`ACTIVATE`] came down it, and
-/// says whether it did. A pipe that closes without it (the guard never turned `⌘Tab` off) leaves
+/// Reads `pipe` until end of file, then runs `restore` once if [`ACTIVATE`] came down it without
+/// a later [`DISARM`], and says whether it did. A pipe that closes without [`ACTIVATE`] (the
+/// guard never turned `⌘Tab` off) or after [`DISARM`] (the guard already restored `⌘Tab`) leaves
 /// `⌘Tab` as it is, whoever set it.
 pub(crate) fn watch_until_eof(mut pipe: impl Read, restore: impl FnOnce()) -> bool {
     let mut buffer = [0_u8; 64];
-    let mut activated = false;
+    let mut armed = false;
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => activated |= buffer[..read].contains(&ACTIVATE),
+            Ok(read) => {
+                for &byte in &buffer[..read] {
+                    match byte {
+                        ACTIVATE => armed = true,
+                        DISARM => armed = false,
+                        _ => {}
+                    }
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
-    if activated {
+    if armed {
         restore();
     }
-    activated
+    armed
 }
 
 /// Turns `⌘Tab` back on when a record (readable or not) says Spaceman left it off. Returns the
@@ -256,21 +269,39 @@ impl<S: CommandTabSwitch> SymbolicHotKeyGuard<S> {
         self.watchdog.as_ref().map_or(0, Child::id)
     }
 
-    /// Turns `⌘Tab` back on if this turned it off, forgets the record, and lets the watchdog go.
+    /// Turns `⌘Tab` back on if this turned it off, forgets the record and disarms the watchdog
+    /// once restored, and lets the watchdog go. A failed restore keeps the record and leaves the
+    /// watchdog armed so it (or the next launch) can recover `⌘Tab`.
     fn release(&mut self) {
         if self.pipe.is_none() {
             // Released already, when arming failed.
             return;
         }
-        if self.off
-            && let Err(error) = self.switch.set_enabled(true)
-        {
-            // The watchdog tries again as its pipe closes below.
-            log(&format!(
-                "command tab: could not turn native ⌘Tab back on: {error}"
-            ));
+        let restored = if self.off {
+            match self.switch.set_enabled(true) {
+                Ok(()) => true,
+                Err(error) => {
+                    // Keep the marker and leave the watchdog armed to retry on end of file.
+                    log(&format!(
+                        "command tab: could not turn native ⌘Tab back on: {error}"
+                    ));
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if restored {
+            remove_marker_of(&self.marker, self.watchdog_pid());
+            if self.off
+                && let Some(pipe) = self.pipe.as_mut()
+                && let Err(error) = pipe.write_all(&[DISARM]).and_then(|()| pipe.flush())
+            {
+                log(&format!(
+                    "command tab: could not disarm the ⌘Tab watchdog: {error}"
+                ));
+            }
         }
-        remove_marker_of(&self.marker, self.watchdog_pid());
         drop(self.pipe.take());
         if let Some(mut child) = self.watchdog.take() {
             // It exits within a millisecond of end of file; reap it off the main thread.
@@ -307,12 +338,13 @@ mod tests {
 
     use super::*;
 
-    /// Records every `set_enabled`; `fail_off` refuses to turn ⌘Tab off, and `already_off`
-    /// reads it as off, as when AltTab turned it off first.
+    /// Records every `set_enabled`; `fail_off` refuses to turn ⌘Tab off, `fail_on` refuses to
+    /// turn it back on, and `already_off` reads it as off, as when AltTab turned it off first.
     #[derive(Clone, Default)]
     struct FakeSwitch {
         calls: Arc<Mutex<Vec<bool>>>,
         fail_off: bool,
+        fail_on: bool,
         already_off: bool,
     }
 
@@ -325,7 +357,7 @@ mod tests {
     impl CommandTabSwitch for FakeSwitch {
         fn set_enabled(&self, enabled: bool) -> Result<(), String> {
             self.calls.lock().unwrap().push(enabled);
-            if self.fail_off && !enabled {
+            if (self.fail_off && !enabled) || (self.fail_on && enabled) {
                 return Err("refused".into());
             }
             Ok(())
@@ -515,13 +547,65 @@ mod tests {
                 .unwrap();
         assert_eq!(take_over(&mut guard), Ok(true));
         assert_eq!(switch.calls(), vec![false]);
-        drop(guard);
+        // Simulate an abrupt exit (crash or SIGKILL): the pipe closes without `release()` running.
+        drop(guard.pipe.take());
+        let mut child = guard.watchdog.take().unwrap();
         let written = piped(&log);
+        drop(child.wait());
         assert_eq!(written, vec![ACTIVATE]);
         // What the real watchdog does with those bytes at end of file.
         let mut restored = 0;
         assert!(watch_until_eof(&written[..], || restored += 1));
         assert_eq!(restored, 1);
+        assert!(marker.exists());
+        assert_eq!(switch.calls(), vec![false]);
+    }
+
+    #[test]
+    fn a_successful_restore_removes_the_marker_and_disarms_the_watchdog() {
+        let marker = scratch("disarmed");
+        let log = marker.with_file_name("pipe.log");
+        let switch = FakeSwitch::default();
+        let mut guard =
+            SymbolicHotKeyGuard::arm(switch.clone(), recording_watchdog(&log), marker.clone())
+                .unwrap();
+        assert_eq!(take_over(&mut guard), Ok(true));
+        drop(guard);
+        let written = piped(&log);
+        assert_eq!(written, vec![ACTIVATE, DISARM]);
+        let mut restored = 0;
+        assert!(!watch_until_eof(&written[..], || restored += 1));
+        assert_eq!(restored, 0);
+        assert!(!marker.exists());
+        assert_eq!(switch.calls(), vec![false, true]);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_marker_and_leaves_the_watchdog_armed() {
+        let marker = scratch("restore-failed");
+        let log = marker.with_file_name("pipe.log");
+        let switch = FakeSwitch {
+            fail_on: true,
+            ..FakeSwitch::default()
+        };
+        let mut guard =
+            SymbolicHotKeyGuard::arm(switch.clone(), recording_watchdog(&log), marker.clone())
+                .unwrap();
+        assert_eq!(take_over(&mut guard), Ok(true));
+        let watchdog_pid = guard.watchdog_pid();
+        drop(guard);
+        let written = piped(&log);
+        assert_eq!(written, vec![ACTIVATE]);
+        let mut restored = 0;
+        assert!(watch_until_eof(&written[..], || restored += 1));
+        assert_eq!(restored, 1);
+        assert_eq!(
+            read_marker(&marker),
+            Some(Marker {
+                agent_pid: std::process::id(),
+                watchdog_pid,
+            })
+        );
         assert_eq!(switch.calls(), vec![false, true]);
     }
 

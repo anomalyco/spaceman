@@ -35,15 +35,30 @@ pub fn modified() -> Option<std::time::SystemTime> {
     std::fs::metadata(config_path()?).ok()?.modified().ok()
 }
 
+fn absolutize_env_path(
+    value: std::ffi::OsString,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    let path = PathBuf::from(value);
+    if !path.as_os_str().is_empty()
+        && path.is_relative()
+        && let Some(cwd) = cwd()
+    {
+        return cwd.join(path);
+    }
+    path
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(|value| absolutize_env_path(value, || std::env::current_dir().ok()))
+}
+
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("SPACEMAN_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| application_support_path("config.toml"))
+    env_path("SPACEMAN_CONFIG").or_else(|| application_support_path("config.toml"))
 }
 
 pub fn application_support_path(file: &str) -> Option<PathBuf> {
-    std::env::var_os("SPACEMAN_APPLICATION_SUPPORT")
-        .map(PathBuf::from)
+    env_path("SPACEMAN_APPLICATION_SUPPORT")
         .or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -165,4 +180,34 @@ pub fn load_path(path: &Path) -> Result<Config, String> {
 
 pub(super) fn parse_path(path: &Path, source: &str) -> Result<Config, String> {
     Config::parse(source).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutize_env_path_joins_non_empty_relative_paths_without_folding() {
+        let cwd = PathBuf::from("/work/spaceman");
+        assert_eq!(
+            absolutize_env_path("state/support".into(), || Some(cwd.clone())),
+            PathBuf::from("/work/spaceman/state/support")
+        );
+        assert_eq!(
+            absolutize_env_path("../missing/config.toml".into(), || Some(cwd.clone())),
+            PathBuf::from("/work/spaceman/../missing/config.toml")
+        );
+        assert_eq!(
+            absolutize_env_path("/abs/config.toml".into(), || panic!("cwd not needed")),
+            PathBuf::from("/abs/config.toml")
+        );
+        assert_eq!(
+            absolutize_env_path("".into(), || panic!("cwd not needed")),
+            PathBuf::new()
+        );
+        assert_eq!(
+            absolutize_env_path("relative/only".into(), || None),
+            PathBuf::from("relative/only")
+        );
+    }
 }

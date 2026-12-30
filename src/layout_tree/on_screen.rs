@@ -1,6 +1,6 @@
 //! Reading a layout back from windows that already fill the display.
 
-use super::{Child, LayoutTree, MIN_TILE_EXTENT, Node, extent, leading, longer_axis, trailing};
+use super::{Child, LayoutTree, MIN_TILE_EXTENT, Node, extent, leading, longer_axis};
 use crate::{Axis, Rect, SlotId};
 
 /// How far an edge may sit from its cell's: apps that size in character cells
@@ -58,7 +58,7 @@ fn split_along(region: Rect, axis: Axis, mut cells: Vec<(SlotId, Rect)>) -> Opti
             Some(_) => groups.push((start, vec![(slot, cell)])),
             None => groups.push((leading(region, axis), vec![(slot, cell)])),
         }
-        reached = reached.max(trailing(cell, axis));
+        reached = reached.max(trailing(cell, axis)?);
     }
     if groups.len() < 2 {
         return None;
@@ -67,13 +67,13 @@ fn split_along(region: Rect, axis: Axis, mut cells: Vec<(SlotId, Rect)>) -> Opti
         .iter()
         .skip(1)
         .map(|(start, _)| *start)
-        .chain([trailing(region, axis)])
+        .chain([trailing(region, axis)?])
         .collect();
     let children = groups
         .into_iter()
         .zip(ends)
         .map(|((start, group), end)| {
-            let length = end - start;
+            let length = end.checked_sub(start)?;
             if length < MIN_TILE_EXTENT {
                 return None;
             }
@@ -102,10 +102,84 @@ fn split_along(region: Rect, axis: Axis, mut cells: Vec<(SlotId, Rect)>) -> Opti
     })
 }
 
+fn trailing(frame: Rect, axis: Axis) -> Option<i32> {
+    leading(frame, axis).checked_add(extent(frame, axis))
+}
+
 fn fills(cell: Rect, region: Rect) -> bool {
+    let tolerance = EDGE_TOLERANCE.unsigned_abs();
     [Axis::Horizontal, Axis::Vertical].into_iter().all(|axis| {
-        leading(cell, axis).abs_diff(leading(region, axis)) <= EDGE_TOLERANCE.unsigned_abs()
-            && trailing(cell, axis).abs_diff(trailing(region, axis))
-                <= EDGE_TOLERANCE.unsigned_abs()
+        let (Some(cell_end), Some(region_end)) = (trailing(cell, axis), trailing(region, axis))
+        else {
+            return false;
+        };
+        leading(cell, axis).abs_diff(leading(region, axis)) <= tolerance
+            && cell_end.abs_diff(region_end) <= tolerance
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_coordinates_do_not_overflow() {
+        let canvas = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        let overflowing = Rect {
+            x: i32::MAX - 10,
+            y: 0,
+            width: 500,
+            height: 800,
+        };
+        let normal = Rect {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 800,
+        };
+        assert!(
+            LayoutTree::from_cells(canvas, &[(SlotId(1), normal), (SlotId(2), overflowing)])
+                .is_none()
+        );
+        assert!(
+            LayoutTree::from_cells(overflowing, &[(SlotId(1), normal), (SlotId(2), normal)])
+                .is_none()
+        );
+
+        // `end - start` would overflow i32 across extreme negative and positive seams.
+        let wide_canvas = Rect {
+            x: i32::MIN,
+            y: 0,
+            width: 100,
+            height: 800,
+        };
+        let far_right = Rect {
+            x: i32::MAX - 100,
+            y: 0,
+            width: 50,
+            height: 800,
+        };
+        assert!(
+            LayoutTree::from_cells(
+                wide_canvas,
+                &[(SlotId(1), wide_canvas), (SlotId(2), far_right)]
+            )
+            .is_none()
+        );
+
+        let right = Rect {
+            x: 500,
+            y: 0,
+            width: 500,
+            height: 800,
+        };
+        let tree = LayoutTree::from_cells(canvas, &[(SlotId(1), normal), (SlotId(2), right)])
+            .expect("valid two-column layout");
+        assert!(!tree.shows_cells(canvas, &[(SlotId(1), overflowing)]));
+    }
 }

@@ -39,11 +39,9 @@ pub(super) fn spawn_worker(
             runtime
         });
         while let Ok(command) = commands.recv() {
-            // Every command starts uncancelled: a cancellation aimed at previous
-            // work must never abort a freshly dispatched command. Background
-            // cycles and previews remain interruptible; explicit user
-            // commands are atomic once native writes begin.
-            cancelled.store(false, Ordering::Release);
+            // `WorkerDispatch` clears `cancelled` right before sending each
+            // command while idle; clearing it here after `recv()` would erase
+            // a cancellation issued between `send()` and worker wakeup.
             let stamp = crate::config::modified();
             if stamp != config_stamp {
                 config_stamp = stamp;

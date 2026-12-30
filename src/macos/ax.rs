@@ -66,18 +66,39 @@ pub(super) fn window_frame(window: &AXUIElement) -> Option<Rect> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct OnscreenWindows {
+    pub(super) windows: HashMap<i32, HashMap<CGWindowID, i64>>,
+    /// Non-zero layers with a visible-alpha, `>= MIN_TILE_EXTENT` window per PID (#897 log only).
+    pub(super) non_zero_layers: HashMap<i32, std::collections::HashSet<i64>>,
+}
+
 pub(super) fn onscreen_windows() -> Option<HashMap<i32, HashMap<CGWindowID, i64>>> {
+    onscreen_windows_snapshot().map(|snapshot| snapshot.windows)
+}
+
+pub(super) fn onscreen_windows_snapshot() -> Option<OnscreenWindows> {
     let list = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
     )?;
-    let mut windows = HashMap::<i32, HashMap<CGWindowID, i64>>::new();
+    let mut out = OnscreenWindows::default();
+    let min = crate::layout_tree::MIN_TILE_EXTENT;
     for entry in cf_array_items::<CFDictionary>(&list) {
-        if let Some((pid, id, layer)) = window_server_identity(entry) {
-            windows.entry(pid).or_default().insert(id, layer);
+        let Some((pid, id, layer)) = window_server_entry(entry) else {
+            continue;
+        };
+        if matches!(layer, 0 | 3) {
+            out.windows.entry(pid).or_default().insert(id, layer);
+        }
+        if layer != 0
+            && is_visible_alpha(window_server_alpha(entry))
+            && window_server_bounds(entry).is_some_and(|f| f.width >= min && f.height >= min)
+        {
+            out.non_zero_layers.entry(pid).or_default().insert(layer);
         }
     }
-    Some(windows)
+    Some(out)
 }
 
 /// The window server's authoritative frame for a window. Accessibility frame
@@ -593,6 +614,13 @@ pub(super) fn physical_window_id(
     app: &AppInstanceId,
     element: &AXUIElement,
 ) -> Option<PhysicalWindowId> {
+    physical_window_id_result(app, element).ok()
+}
+
+pub(super) fn physical_window_id_result(
+    app: &AppInstanceId,
+    element: &AXUIElement,
+) -> Result<PhysicalWindowId, AXError> {
     static FUNCTION: OnceLock<Option<WindowIdFunction>> = OnceLock::new();
     let function = FUNCTION
         .get_or_init(|| {
@@ -608,14 +636,19 @@ pub(super) fn physical_window_id(
             // SAFETY: `_AXUIElementGetWindow` has C signature `(AXUIElementRef, CGWindowID*) -> AXError`.
             Some(unsafe { std::mem::transmute::<*mut libc::c_void, WindowIdFunction>(symbol) })
         })
-        .as_ref()?;
+        .as_ref()
+        .ok_or(AXError::Failure)?;
     let mut window_id = 0;
     // SAFETY: `element` is a live `AXUIElement` and `window_id` is a valid out-pointer.
     let error = unsafe { function(element, &mut window_id) };
-    (error == AXError::Success && window_id != 0).then(|| PhysicalWindowId {
-        app: app.clone(),
-        window_id,
-    })
+    match error {
+        AXError::Success if window_id == 0 => Err(AXError::NoValue),
+        AXError::Success => Ok(PhysicalWindowId {
+            app: app.clone(),
+            window_id,
+        }),
+        err => Err(err),
+    }
 }
 
 pub(super) fn should_ignore_missing_window_id(role: Option<&str>, subrole: Option<&str>) -> bool {

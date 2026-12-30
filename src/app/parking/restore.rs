@@ -1,4 +1,5 @@
 use super::super::*;
+use super::inaccessible::GoneCheck;
 use super::{ParkRecord, RESTORE_CONFIRM_TOLERANCE};
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -64,6 +65,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 )
                 .collect();
             let displays: Vec<_> = outputs.frames().collect();
+            let space_changed_at = self.backend.active_space_changed_at();
+            let space_gesture_at = self.backend.space_gesture_at();
             let mut to_confirm: Vec<(crate::PhysicalWindowId, crate::Rect)> = Vec::new();
             let mut retired: Vec<(crate::PhysicalWindowId, ParkRecord)> = Vec::new();
             for window in windows {
@@ -74,9 +77,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     continue;
                 }
                 let now = self.backend.now();
-                let retry_throttled = self.parked.last_write(&window).is_some_and(|attempted_at| {
-                    now.saturating_duration_since(attempted_at) < RESTORE_RETRY_INTERVAL
-                });
+                let retry_throttled =
+                    self.restore_retry_throttled(&window, now, space_changed_at, space_gesture_at);
                 if let Some(target) = self.parked.summon_destination(&window) {
                     let summon_display = crate::geometry::display_for_frame(target, &displays, 1)
                         .unwrap_or_else(|| outputs.main().frame);
@@ -171,6 +173,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     pub(in crate::app) fn restore_all(&mut self) -> usize {
+        let (failed, inaccessible) = self.restore_all_outcome();
+        failed + inaccessible
+    }
+
+    /// Restores every parked window and returns `(failed, inaccessible)`.
+    /// `inaccessible` counts still-parked windows whose write on this pass got
+    /// a `Gone` refuted by a readable WindowServer while displays stayed awake
+    /// and unlocked before and after; all other failures stay in `failed` (#968).
+    pub(in crate::app) fn restore_all_outcome(&mut self) -> (usize, usize) {
         self.prune_recently_restored_apps();
         let parked: Vec<_> = self.parked.keys().cloned().collect();
         let known_outputs = self.displays.known_outputs().cloned();
@@ -195,7 +206,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
-        let (mut failed, eligible) = self.restore_windows_reporting(&parked, false);
+        let session_before = !self.backend.displays_asleep() && !self.backend.screen_locked();
+        let mut refuted_listed = HashSet::new();
+        let (still_parked, eligible) =
+            self.restore_windows_batch(&parked, false, &mut refuted_listed);
+        let session_after = !self.backend.displays_asleep() && !self.backend.screen_locked();
+        let session_available = session_before && session_after;
+        let inaccessible = if session_available {
+            parked
+                .iter()
+                .filter(|window| {
+                    self.parked.contains_key(window)
+                        && self.inaccessible_since.contains_key(window)
+                        && refuted_listed.contains(*window)
+                })
+                .count()
+        } else {
+            0
+        };
+        let mut failed = still_parked.saturating_sub(inaccessible);
         for window in &eligible {
             if let Some(&display) = candidate_displays.get(window) {
                 restored_apps.entry(window.app.clone()).or_insert(display);
@@ -218,7 +247,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             failed += modal_failed;
         }
-        failed
+        (failed, inaccessible)
     }
 
     /// Restores parked windows not owned by any workspace or the Scratchpad.
@@ -245,13 +274,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .filter(|window| {
                 !self.inaccessible_since.contains_key(*window)
-                    || !self.parked.last_write(window).is_some_and(|attempted_at| {
-                        let space_moved = space_changed_at.is_some_and(|at| at >= attempted_at)
-                            || space_gesture_at.is_some_and(|at| at >= attempted_at);
-                        !space_moved
-                            && now.saturating_duration_since(attempted_at)
-                                < super::RESTORE_RETRY_INTERVAL
-                    })
+                    || !self.restore_retry_throttled(
+                        window,
+                        now,
+                        space_changed_at,
+                        space_gesture_at,
+                    )
             })
             .cloned()
             .collect();
@@ -364,7 +392,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         for window in &observed_orphans {
-            self.inaccessible_since.remove(window);
+            self.clear_inaccessible(window);
         }
         let (_, eligible_windows) = self.restore_windows_reporting(&observed_orphans, true);
         if let Some(outputs) = known_outputs
@@ -409,13 +437,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows: &[crate::PhysicalWindowId],
         skip_set_aside: bool,
     ) -> (usize, Vec<crate::PhysicalWindowId>) {
+        self.restore_windows_batch(windows, skip_set_aside, &mut HashSet::new())
+    }
+
+    fn restore_windows_batch(
+        &mut self,
+        windows: &[crate::PhysicalWindowId],
+        skip_set_aside: bool,
+        refuted_listed: &mut HashSet<crate::PhysicalWindowId>,
+    ) -> (usize, Vec<crate::PhysicalWindowId>) {
         let mut restored = Vec::new();
         let mut eligible = Vec::new();
         for window in windows {
             let Some(record) = self.parked.record(window).cloned() else {
                 continue;
             };
-            let outcome = self.restore_window_uncommitted(window);
+            let (outcome, listed) = self.restore_window_uncommitted(window);
+            if listed {
+                refuted_listed.insert(window.clone());
+            }
             if (!skip_set_aside || !self.backend.confirms_set_aside(window))
                 && (matches!(outcome, macos::ApplyOutcome::Applied)
                     || (matches!(outcome, macos::ApplyOutcome::Unavailable)
@@ -523,7 +563,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: crate::Rect,
     ) -> macos::ApplyOutcome {
         let record = self.parked.record(window).cloned();
-        let outcome = self.restore_window_to_uncommitted(window, target);
+        let outcome = self.restore_window_to_uncommitted(window, target).0;
         if !self.parked.contains_key(window) {
             self.persist_removals_or_rollback(record.map(|record| (window.clone(), record)));
         }
@@ -533,9 +573,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(super) fn restore_window_uncommitted(
         &mut self,
         window: &crate::PhysicalWindowId,
-    ) -> macos::ApplyOutcome {
+    ) -> (macos::ApplyOutcome, bool) {
         let Some(target) = self.recovery_target(window) else {
-            return macos::ApplyOutcome::Applied;
+            return (macos::ApplyOutcome::Applied, false);
         };
         self.restore_window_to_uncommitted(window, target)
     }
@@ -544,8 +584,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         window: &crate::PhysicalWindowId,
         target: crate::Rect,
-    ) -> macos::ApplyOutcome {
-        let outcome = self.write_recovery_frame(window, target);
+    ) -> (macos::ApplyOutcome, bool) {
+        let raw = self.backend.set_restore_frame(window, target);
+        let (outcome, gone_check) = self.settle_restore_write(window, target, raw);
         if let macos::ApplyOutcome::Applied = outcome {
             // Accessibility read-back is optimistic for apps that apply
             // moves asynchronously. Keep the recovery frame until the
@@ -554,7 +595,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let actual = self.backend.window_server_frame(window);
             let _ = self.confirm_restored_window(window, target, actual, true);
         }
-        outcome
+        (outcome, gone_check == Some(GoneCheck::Listed))
     }
 
     /// Confirms that `window`'s window-server frame `actual` has arrived at its
@@ -645,7 +686,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: crate::Rect,
     ) -> (macos::ApplyOutcome, bool) {
         let outcome = self.backend.set_restore_frame(window, target);
-        self.settle_restore_write(window, target, outcome)
+        let (outcome, gone_check) = self.settle_restore_write(window, target, outcome);
+        let refuted = matches!(gone_check, Some(GoneCheck::Listed | GoneCheck::Unreadable));
+        (outcome, refuted)
     }
 
     fn settle_restore_write(
@@ -653,14 +696,23 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: &crate::PhysicalWindowId,
         target: crate::Rect,
         mut outcome: macos::ApplyOutcome,
-    ) -> (macos::ApplyOutcome, bool) {
-        log_event!("restore: {:?} to {:?} ({:?})", window, target, outcome);
-        if outcome != macos::ApplyOutcome::Gone {
-            self.inaccessible_since.remove(window);
+    ) -> (macos::ApplyOutcome, Option<GoneCheck>) {
+        let raw_outcome = outcome;
+        let was_inaccessible = self.inaccessible_since.contains_key(window);
+        if matches!(
+            outcome,
+            macos::ApplyOutcome::Applied | macos::ApplyOutcome::Constrained
+        ) {
+            self.clear_inaccessible(window);
         }
         // Accessibility reports a window it cannot resolve as gone; only the
         // window server or the process exiting may retire its recovery frame.
-        let refuted = outcome == macos::ApplyOutcome::Gone && !self.confirm_gone(window);
+        let gone_check =
+            (outcome == macos::ApplyOutcome::Gone).then(|| self.confirm_gone_outcome(window, None));
+        let refuted = matches!(gone_check, Some(GoneCheck::Listed | GoneCheck::Unreadable));
+        if !(was_inaccessible && refuted) {
+            log_event!("restore: {:?} to {:?} ({:?})", window, target, raw_outcome);
+        }
         if refuted {
             outcome = macos::ApplyOutcome::Unavailable;
         }
@@ -672,20 +724,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             macos::ApplyOutcome::Gone => drop(self.commit_unparked(window)),
             // Record the attempt so the cycles' retries of a window the window
             // server still lists honour the retry throttle instead of writing
-            // to it every cycle (#844).
-            _ if refuted => self.parked.restore_written(window, self.backend.now()),
-            // A float a switch went ahead without because its app does not
-            // answer (#1023) is still restoring: each retry waits out the
-            // Accessibility timeout, so keep the retry interval for it too.
+            // to it every cycle (#844), backing off across repeats (#968).
+            _ if refuted => {
+                self.parked.restore_written(window, self.backend.now());
+                self.note_inaccessible_restore_failure(window, was_inaccessible);
+            }
+            // Keep the retry throttle armed for an already-inaccessible window
+            // reporting Unavailable, and for a float a switch went ahead
+            // without because its app does not answer (#1023).
             macos::ApplyOutcome::Unavailable
-                if self.parked.is_restoring(window)
-                    && self.workspaces.floating_workspace_of(window).is_some() =>
+                if self.inaccessible_since.contains_key(window)
+                    || (self.parked.is_restoring(window)
+                        && self.workspaces.floating_workspace_of(window).is_some()) =>
             {
                 self.parked.restore_written(window, self.backend.now());
             }
             _ => {}
         }
-        (outcome, refuted)
+        (outcome, gone_check)
     }
 
     /// A layout placed these windows on screen. Any still recorded as parked (a
@@ -711,7 +767,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         window: &crate::PhysicalWindowId,
     ) -> Option<ParkRecord> {
-        self.inaccessible_since.remove(window);
+        self.clear_inaccessible(window);
         self.parked.remove(window)
     }
 

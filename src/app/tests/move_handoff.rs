@@ -330,3 +330,93 @@ fn move_focused_in_fullscreen_layout_updates_remembered_focus_to_remaining_tile(
     assert_eq!(rt.backend.focused.as_ref(), Some(&first));
     assert_eq!(rt.workspaces.preferred_focus(WorkspaceId::ONE), Some(first));
 }
+
+#[test]
+fn move_focused_follow_stops_when_window_is_retired() {
+    let gone = app_window(1, 10);
+    let existing = app_window(2, 20);
+    let mut backend = FakeBackend {
+        focused: Some(gone.clone()),
+        frontmost: Some(gone.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(existing.clone(), frame(100));
+    let mut rt = runtime(backend);
+    bind(&mut rt, WorkspaceId::ONE, &gone);
+    bind(&mut rt, WorkspaceId::TWO, &existing);
+    rt.workspaces.remember_focus(WorkspaceId::TWO, &existing);
+
+    rt.move_focused_follow(WorkspaceId::TWO, outputs(), &AtomicBool::new(false))
+        .unwrap();
+
+    assert_eq!(rt.workspaces.workspace_of(&gone), None);
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(
+        rt.workspaces.preferred_focus(WorkspaceId::TWO),
+        Some(existing)
+    );
+    assert_eq!(rt.workspaces.preferred_float_focus(WorkspaceId::TWO), None);
+}
+
+#[test]
+fn move_focused_follow_hands_off_focus_when_switch_fails() {
+    let first = app_window(1, 10);
+    let second = app_window(2, 20);
+    let mut backend = FakeBackend {
+        focused: Some(second.clone()),
+        frontmost: Some(second.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(first.clone(), frame(0));
+    backend.frames.insert(second.clone(), frame(500));
+    backend.refuses_parking.insert(first.clone());
+    let mut rt = runtime(backend);
+    bind(&mut rt, WorkspaceId::ONE, &first);
+    bind(&mut rt, WorkspaceId::ONE, &second);
+
+    let result = rt.move_focused_follow(WorkspaceId::TWO, outputs(), &AtomicBool::new(false));
+    assert!(result.is_err());
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(rt.workspaces.workspace_of(&second), Some(WorkspaceId::TWO));
+    assert!(rt.parked.contains_key(&second));
+    assert_eq!(rt.backend.focused.as_ref(), Some(&first));
+}
+
+#[test]
+fn move_window_unparks_and_clears_departed_tile_when_slot_is_unresolved() {
+    let seven = WorkspaceId::new(7).unwrap();
+    for target in [WorkspaceId::TWO, seven] {
+        let old = app_window(1, 10);
+        let candidate = app_window(1, 11);
+        let original = frame(50);
+        let mut backend = FakeBackend::default();
+        backend.frames.insert(old.clone(), original);
+        let mut rt = runtime(backend);
+        rt.workspaces
+            .engine_mut(WorkspaceId::ONE)
+            .insert_slot(Slot {
+                id: SlotId(1),
+                binding: BindingState::Unresolved {
+                    previous: old.clone(),
+                    candidates: vec![candidate],
+                    since: 0,
+                },
+            });
+        rt.workspaces
+            .engine_mut(WorkspaceId::ONE)
+            .record_placement_target(SlotId(1), original);
+
+        let result = rt.move_window(old.clone(), target, outputs(), &AtomicBool::new(false));
+        assert!(result.is_err());
+        assert!(!rt.parked.contains_key(&old));
+        assert_eq!(rt.backend.frames[&old], original);
+        assert!(!rt.departed_tiles.contains_key(&old));
+        assert_eq!(rt.workspaces.workspace_of(&old), Some(WorkspaceId::ONE));
+    }
+}

@@ -1,7 +1,10 @@
 use super::*;
 
 enum MoveWindowOutcome {
-    Moved(CycleStatus),
+    Moved {
+        status: CycleStatus,
+        source: WorkspaceId,
+    },
     Retired(CycleStatus),
 }
 
@@ -38,26 +41,52 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let window = self
             .current_focus()
             .ok_or("Focused window is unavailable")?;
+        let frontmost_before = self.backend.frontmost_application();
         let was_visible = self.is_visible(target, &outputs);
-        let moved = self.move_window_with_focus(
+        let (moved, source) = match self.move_window_outcome(
             window.clone(),
             target,
             false,
+            None,
             outputs.clone(),
             cancelled,
             CommandOrigin::Explicit,
-        )?;
+        )? {
+            MoveWindowOutcome::Moved { status, source } => (status, source),
+            MoveWindowOutcome::Retired(status) => return Ok(status),
+        };
         if was_visible {
             return Ok(moved);
         }
         self.workspaces.remember_focus(target, &window);
-        let mut switched = self.switch_with(
+        let mut switched = match self.switch_with(
             target,
-            outputs,
+            outputs.clone(),
             cancelled,
             RepeatSwitch::KeepFocus,
             CommandOrigin::Explicit,
-        )?;
+        ) {
+            Ok(status) => status,
+            Err(error) => {
+                if source != target
+                    && !self.stays_on_screen(&window)
+                    && self.is_visible(source, &outputs)
+                    && !self.is_visible(target, &outputs)
+                {
+                    self.handoff_focus_after_park(
+                        source,
+                        &window,
+                        frontmost_before,
+                        &outputs,
+                        CommandOrigin::Explicit,
+                    );
+                }
+                if let Err(persist_error) = self.persist_workspace_state_if_changed() {
+                    log_event!("move-follow: could not persist workspace state: {persist_error}");
+                }
+                return Err(error);
+            }
+        };
         switched.failed += moved.failed;
         Ok(switched)
     }
@@ -137,7 +166,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             };
             match outcome {
-                MoveWindowOutcome::Moved(mut moved) => {
+                MoveWindowOutcome::Moved {
+                    status: mut moved, ..
+                } => {
                     moved.failed += status.map_or(retired_failed, |earlier| earlier.failed);
                     retired_failed = 0;
                     status = Some(moved);
@@ -251,7 +282,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             cancelled,
             CommandOrigin::Passive,
         )? {
-            MoveWindowOutcome::Moved(status) | MoveWindowOutcome::Retired(status) => Ok(status),
+            MoveWindowOutcome::Moved { status, .. } | MoveWindowOutcome::Retired(status) => {
+                Ok(status)
+            }
         }
     }
 
@@ -293,7 +326,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             cancelled,
             origin,
         )? {
-            MoveWindowOutcome::Moved(status) | MoveWindowOutcome::Retired(status) => Ok(status),
+            MoveWindowOutcome::Moved { status, .. } | MoveWindowOutcome::Retired(status) => {
+                Ok(status)
+            }
         }
     }
 
@@ -318,7 +353,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .ok_or("Window is not managed by Spaceman")?
         };
         if source == target {
-            return Ok(MoveWindowOutcome::Moved(self.status(0, &outputs)));
+            return Ok(MoveWindowOutcome::Moved {
+                status: self.status(0, &outputs),
+                source,
+            });
         }
         let reported = self.backend.focused_window();
         let was_direct_focus = self.effective_focus(reported.clone()).as_ref() == Some(&window);
@@ -329,13 +367,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let source_output = output_for(&self.workspaces, source, &outputs);
         let target_output = output_for(&self.workspaces, target, &outputs);
-        let window_output = if is_floating {
-            self.window_display_output(&window, &outputs)
-                .unwrap_or(source_output)
-        } else {
-            source_output
-        };
+        let window_output = self
+            .window_display_output(&window, &outputs)
+            .unwrap_or(source_output);
         let target_is_active = self.is_visible(target, &outputs);
+        let was_parked_before = self.parked.contains_key(&window);
+        let recovery_before = self.parked.get(&window).copied();
+        let frame_before =
+            (!target_is_active && !was_parked_before && window_output != target_output)
+                .then(|| {
+                    self.backend
+                        .window_server_frame(&window)
+                        .or_else(|| self.backend.frame(&window).ok())
+                })
+                .flatten();
         if !target_is_active {
             let parked = if window_output == target_output {
                 self.park_window(&window, target_output, &outputs)
@@ -365,7 +410,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.note_departed_tile(&window, source);
             let source_canvas = self.layout_settings(source_output).canvas();
             let target_canvas = self.layout_settings(target_output).canvas();
-            self.workspaces
+            if self
+                .workspaces
                 .move_window_with(
                     &window,
                     target,
@@ -373,7 +419,23 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     source_canvas,
                     target_canvas,
                 )
-                .ok_or("Window could not be moved")?;
+                .is_none()
+            {
+                self.departed_tiles.remove(&window);
+                if !target_is_active {
+                    let revert_to = recovery_before.or(frame_before);
+                    if (was_parked_before || self.parked.contains_key(&window))
+                        && let Some(original) = revert_to
+                        && self.parked.get(&window) != Some(&original)
+                    {
+                        let _: bool = self.record_recovery(&window, original);
+                    }
+                    if !was_parked_before && self.parked.contains_key(&window) {
+                        let _ = self.restore_incoming_window(&window, &outputs);
+                    }
+                }
+                return Err("Window could not be moved".into());
+            }
             if let Some(ref drop) = drop
                 && !self.workspaces.deck(target).is_monocle()
             {
@@ -448,7 +510,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if target_is_active {
             let was_parked = self.parked.contains_key(&window);
             if was_parked {
-                if is_floating && let Some(&recovery) = self.parked.get(&window) {
+                if (is_floating || !self.stays_on_screen(&window))
+                    && let Some(&recovery) = self.parked.get(&window)
+                {
                     let displays: Vec<_> = outputs.frames().collect();
                     let recovery_output =
                         Self::display_for_frame(recovery, &displays).unwrap_or(source_output);
@@ -525,7 +589,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.persist_workspace_state_if_changed()?;
         let mut status = self.status(failed, &outputs);
         status.hud = Some(self.hud_for(target, UiHudKind::Moved, None, &outputs));
-        Ok(MoveWindowOutcome::Moved(status))
+        Ok(MoveWindowOutcome::Moved { status, source })
     }
 
     /// Hands keyboard focus to a remaining visible window on `source` after

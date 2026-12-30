@@ -69,7 +69,7 @@ impl MainThreadAgent {
                 })
                 .to_string()),
                 ControlCommand::Settings => {
-                    self.accessibility = macos::accessibility_trusted();
+                    self.set_accessibility(macos::accessibility_trusted());
                     Ok(self.snapshot().to_settings_json().to_string())
                 }
                 ControlCommand::App(ref action) => self.queue_action(action.clone(), "queued"),
@@ -93,11 +93,16 @@ impl MainThreadAgent {
                 ControlCommand::Pause if self.automatic => {
                     self.queue_action(Action::Ui(UiAction::ToggleAutomatic), "pause queued")
                 }
-                ControlCommand::Pause => retry_paused_restore(
-                    &mut self.worker,
-                    &mut self.next_restore_retry,
-                    self.exit_intent.is_some(),
-                ),
+                ControlCommand::Pause => {
+                    if self.exit_intent.is_none() {
+                        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+                    }
+                    retry_paused_restore(
+                        &mut self.worker,
+                        &mut self.next_restore_retry,
+                        self.exit_intent.is_some(),
+                    )
+                }
                 ControlCommand::Resume if self.exit_intent.is_some() => {
                     Err("Spaceman agent is stopping".into())
                 }

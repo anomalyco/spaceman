@@ -163,8 +163,9 @@ pub(crate) fn install_panic_hook() {
 
 /// `spaceman-agent --symbolic-hotkey-watchdog`: waits, at no CPU, for the agent's end of the
 /// pipe on standard input to close (a clean exit, a crash or `kill -9` alike), then turns the
-/// Dock's `⌘Tab` and `⌘⇧Tab` back on, but only when the agent armed it first: a pipe closed
-/// before Spaceman turned them off, or while another app had them off, restores nothing.
+/// Dock's `⌘Tab` and `⌘⇧Tab` back on, but only when the agent armed it without later disarming
+/// it: a pipe closed before Spaceman turned them off, while another app had them off, or after
+/// the agent already restored them, restores nothing.
 pub fn run_watchdog() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
         // SAFETY: ignoring a signal installs no handler code. The watchdog must outlive the
@@ -181,8 +182,9 @@ pub fn run_watchdog() {
         );
     }
     symbolic_guard::watch_until_eof(std::io::stdin().lock(), || {
-        drop(set_command_tab_enabled(true));
-        if let Some(marker) = symbolic_guard::marker_path() {
+        if set_command_tab_enabled(true).is_ok()
+            && let Some(marker) = symbolic_guard::marker_path()
+        {
             symbolic_guard::remove_marker_of(&marker, std::process::id());
         }
     });

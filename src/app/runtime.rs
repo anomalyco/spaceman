@@ -73,6 +73,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) inaccessible_since: HashMap<crate::PhysicalWindowId, Instant>,
     /// When each `inaccessible_since` window was last checked; a longer gap restarts its grace.
     pub(super) inaccessible_checked: HashMap<crate::PhysicalWindowId, Instant>,
+    /// Consecutive refuted restore writes per `inaccessible_since` window (#968).
+    pub(super) inaccessible_restore_failures: HashMap<crate::PhysicalWindowId, u32>,
     /// Smallest width and height each window has refused to shrink below.
     pub(super) minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     /// Where each window last floated, for Toggle Float to restore instead of
@@ -237,6 +239,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     };
                     for state in &mut self.frame_state {
                         state.apply_attempts.remove(window);
+                        state.unavailable_retry.remove(window);
                     }
                     // Gestures never move the pointer: their moves run as passive.
                     match gesture {
@@ -268,16 +271,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // Pausing mid-drag discards the gesture and its previews (#387, #389).
                 self.abandon_gesture(outputs.as_ref(), cancelled);
                 let requested = self.parked.len();
+                let all_inaccessible = requested > 0
+                    && self
+                        .parked
+                        .keys()
+                        .all(|window| self.inaccessible_since.contains_key(window));
                 // Restored scratchpad windows are ordinary windows when tiling resumes.
                 self.clear_scratchpad();
                 self.clear_all_pending_launches();
                 self.space_transition.departed_layouts.clear();
-                let failed = self.restore_all();
-                self.journal_restore("restore all", requested, failed);
+                let (failed, inaccessible) = self.restore_all_outcome();
+                self.journal_restore_all(requested, failed, inaccessible, all_inaccessible);
                 // Pause, quit and restart all restore first; the layout they
                 // resume from must be on disk before the process can exit.
                 self.flush_workspace_state();
-                return Some(self.restored(failed));
+                return Some(self.restored_with(failed, inaccessible));
             }
             WorkerCommand::UndoArrangement(outputs) => {
                 return Some(self.undo_arrangement(outputs.as_ref(), cancelled));
@@ -496,6 +504,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             departed_tiles: HashMap::new(),
             inaccessible_since: HashMap::new(),
             inaccessible_checked: HashMap::new(),
+            inaccessible_restore_failures: HashMap::new(),
             minimum_sizes: HashMap::new(),
             float_frames: HashMap::new(),
             unmovable_stale: super::stale_parked::UnmovableStale::default(),
@@ -592,11 +601,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.memory
             .bundles
             .get(app)
+            .filter(|bundle| !bundle.is_empty())
             .or_else(|| {
                 self.known_apps
                     .iter()
-                    .find_map(|apps| apps.get(app))
-                    .filter(|bundle| !bundle.is_empty())
+                    .find_map(|apps| apps.get(app).filter(|bundle| !bundle.is_empty()))
             })
             .map(String::as_str)
     }
@@ -722,10 +731,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.record_placement_target(placement.slot, placement.frame);
         }
         self.project_deck(workspace, &mut placements, &settings);
-        let attempts = &mut self.frame_state[workspace.index()].apply_attempts;
+        let state = &mut self.frame_state[workspace.index()];
         for placement in &placements {
             if let Some(window) = placement.window.as_ref() {
-                attempts.remove(window);
+                state.apply_attempts.remove(window);
+                state.unavailable_retry.remove(window);
             }
         }
         let results = match dragged {
@@ -765,7 +775,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.frame_state[workspace.index()].remove_window(window);
         self.omitted_windows.remove(window);
         self.parked.forget_heals(window);
-        self.inaccessible_since.remove(window);
+        self.clear_inaccessible(window);
         self.minimum_sizes.remove(window);
         self.float_frames.remove(window);
         self.space_transition.departed_layouts.forget_window(window);

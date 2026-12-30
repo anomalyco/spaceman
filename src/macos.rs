@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::CFArray;
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGMouseButton,
     CGWindowListOption,
@@ -68,7 +68,7 @@ pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 use apply::evict_managed_app;
 use ax::{
     application_element, attribute, modal_window_server_entry, modal_window_server_windows,
-    onscreen_windows, physical_window_id, window_server_windows,
+    onscreen_windows_snapshot, physical_window_id, window_server_windows,
 };
 use displays::main_output;
 use observe::{WindowObservation, application_bundle_id, observe_application, observe_window};
@@ -189,7 +189,9 @@ fn snapshot_in_output_while(
         if !accessibility_trusted() {
             return Err(SnapshotError::AccessibilityPermissionRequired);
         }
-        let onscreen = onscreen_windows().ok_or(SnapshotError::WindowListUnavailable)?;
+        let snapshot = onscreen_windows_snapshot().ok_or(SnapshotError::WindowListUnavailable)?;
+        let onscreen = snapshot.windows;
+        let non_zero_layers = snapshot.non_zero_layers;
 
         let running = NSWorkspace::sharedWorkspace().runningApplications();
         let screen_locked = is_screen_locked();
@@ -199,7 +201,13 @@ fn snapshot_in_output_while(
         for index in 0..running.count() {
             let application = running.objectAtIndex(index);
             let pid = application.processIdentifier();
-            let Some(windows) = onscreen.get(&pid) else {
+            let windows = onscreen.get(&pid);
+            if !windows.is_some_and(|windows| windows.values().any(|&layer| layer == 0))
+                && let Some(layers) = non_zero_layers.get(&pid)
+            {
+                observe::log_non_zero_layer_only(&application, pid, layers);
+            }
+            let Some(windows) = windows else {
                 continue;
             };
             if !keep_going() {
@@ -228,16 +236,22 @@ fn snapshot_in_output_while(
             if let Some(application) =
                 NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                 && let Some(windows) = onscreen.get(&pid)
-                && let Some(observed) = observe_application(
+            {
+                if !windows.values().any(|&layer| layer == 0)
+                    && let Some(layers) = non_zero_layers.get(&pid)
+                {
+                    observe::log_non_zero_layer_only(&application, pid, layers);
+                }
+                if let Some(observed) = observe_application(
                     &application,
                     pid,
                     windows,
                     output,
                     screen_locked,
                     &mut fullscreen_apps,
-                )
-            {
-                applications.push(observed);
+                ) {
+                    applications.push(observed);
+                }
             }
         }
 
@@ -334,13 +348,53 @@ fn is_lock_screen(application: &NSRunningApplication) -> bool {
         .is_some_and(|bundle| &*bundle == ns_string!("com.apple.loginwindow"))
 }
 
-/// Whether the lock screen (`loginwindow`) is the frontmost application.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> *const CFDictionary;
+}
+
+/// Reads `kCGSSessionOnConsoleKey` and `CGSSessionScreenIsLocked` from
+/// `CGSessionCopyCurrentDictionary`. An off-console (fast-user-switched)
+/// session counts as locked. Returns `None` when the dictionary cannot be read
+/// so callers fail closed.
+fn cg_session_screen_is_locked() -> Option<bool> {
+    // SAFETY: `CGSessionCopyCurrentDictionary` takes no arguments and follows the Core Foundation
+    // Copy rule, returning either null or a +1 retained `CFDictionaryRef`.
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    let raw = std::ptr::NonNull::new(raw.cast_mut())?;
+    // SAFETY: `raw` is non-null and +1 retained by `CGSessionCopyCurrentDictionary`.
+    let session = unsafe { CFRetained::from_raw(raw) };
+    let on_console_key = CFString::from_static_str("kCGSSessionOnConsoleKey");
+    if session_dict_bool(&session, &on_console_key) == Some(false) {
+        return Some(true);
+    }
+    let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+    Some(session_dict_bool(&session, &key).unwrap_or(false))
+}
+
+fn session_dict_bool(session: &CFDictionary, key: &CFString) -> Option<bool> {
+    if let Some(flag) = ax::dictionary_value::<CFBoolean>(session, key) {
+        return Some(flag.value());
+    }
+    ax::dictionary_value::<CFNumber>(session, key)
+        .and_then(CFNumber::as_i64)
+        .map(|value| value != 0)
+}
+
+fn screen_locked_from(loginwindow_frontmost: bool, session_locked: Option<bool>) -> bool {
+    loginwindow_frontmost && session_locked.unwrap_or(true)
+}
+
+/// Whether the screen is locked. `loginwindow` also becomes frontmost for the
+/// `Apple -> Shut Down` / restart / logout confirmation prompt while unlocked (#963),
+/// so consult `CGSessionCopyCurrentDictionary` and fail closed when it returns null.
 #[must_use]
 pub fn is_screen_locked() -> bool {
     autoreleasepool(|_| {
-        NSWorkspace::sharedWorkspace()
+        let loginwindow_frontmost = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
-            .is_some_and(|app| is_lock_screen(&app))
+            .is_some_and(|app| is_lock_screen(&app));
+        loginwindow_frontmost && screen_locked_from(true, cg_session_screen_is_locked())
     })
 }
 
@@ -697,4 +751,18 @@ pub(crate) fn confirms_native_fullscreen(window: &PhysicalWindowId) -> bool {
 pub(crate) fn confirms_app_native_fullscreen(app: &AppInstanceId) -> bool {
     process_incarnation_matches(app)
         && (observe::app_observed_native_fullscreen(app) || apply::cached_app_has_fullscreen(app))
+}
+
+#[cfg(test)]
+mod screen_lock_tests {
+    use super::screen_locked_from;
+
+    #[test]
+    fn screen_lock_requires_locked_session_and_fails_closed_when_unreadable() {
+        assert!(!screen_locked_from(false, Some(true)));
+        assert!(!screen_locked_from(false, None));
+        assert!(!screen_locked_from(true, Some(false)));
+        assert!(screen_locked_from(true, Some(true)));
+        assert!(screen_locked_from(true, None));
+    }
 }

@@ -567,7 +567,13 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         &mut self,
         memory: &crate::window_memory::WindowMemory,
     ) -> Result<(), String> {
-        self.write_later(window_memory_path(), memory, "window memory", true)
+        let path = window_memory_path().ok_or("HOME is unavailable")?;
+        let max_bytes = usize::try_from(MAX_WINDOW_MEMORY_BYTES).unwrap_or(usize::MAX);
+        let bytes = memory
+            .to_json_bounded(max_bytes)
+            .map_err(|error| format!("failed to serialize window memory state: {error}"))?;
+        self.writer.write_owner_only(path, bytes, "window memory");
+        Ok(())
     }
 
     fn persist_workspace_monitor(

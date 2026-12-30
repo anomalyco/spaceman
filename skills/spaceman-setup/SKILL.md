@@ -57,7 +57,7 @@ and later System Settings refuses dragged app tiles: click the Privacy & Securit
 use the list's `+` button to add Spaceman. Never tell someone to drag Spaceman into that list, and
 never float a drag guide over System Settings there.
 
-Source, issues and releases: <https://github.com/anomalyco/spaceman>.
+Source and issues: <https://github.com/anomalyco/spaceman>.
 
 ## Verify
 

@@ -79,10 +79,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 if self.holds_empty_choice(reported.as_ref()) {
                     None
                 } else {
-                    self.resolve_focus(reported)
+                    self.resolve_focus(reported.clone())
                 }
             } else {
-                reported
+                reported.clone()
             };
             // A repeat press of the shortcut for the workspace already up and
             // focused walks its tiles. With focus somewhere else (another
@@ -118,9 +118,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let frontmost = self.backend.frontmost_application();
             // A tile of this workspace that already has focus keeps it; only
-            // focus elsewhere moves to the remembered tile.
-            let outcome =
-                self.focus_workspace_entry(workspace, &windows, focused, frontmost, true, &outputs);
+            // focus elsewhere moves to the remembered tile. Pass the raw report
+            // so a repeat press while focus is in flight keeps the departure
+            // guard on the stale window Accessibility reports.
+            let outcome = self
+                .focus_workspace_entry(workspace, &windows, reported, frontmost, true, &outputs);
             self.follow_pointer_for_workspace(origin, workspace, output, outcome, &outputs);
             // Selecting a workspace that is already up still moves focus there
             // when it lives on another display, so it belongs in the history.
@@ -423,8 +425,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             })
             .or_else(|| windows.first().cloned());
         let guard = self.focus.guard().cloned().unwrap_or_default();
-        let stale_window = focused.or(guard.window);
-        let stale_app = frontmost.or(guard.app);
+        let left_window = focused.clone().or_else(|| guard.window.clone());
+        let stale_window = focused
+            .filter(|window| !super::focus::is_own_process(window.app.pid))
+            .or(guard.window);
+        let stale_app = frontmost
+            .filter(|app| !super::focus::is_own_process(app.pid))
+            .or(guard.app);
         let outcome = if let Some(window) = workspace_focus {
             let focused = if reported_inside {
                 // Focus is already here; nothing lags behind a request.
@@ -435,7 +442,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 accepted
             } else {
-                self.request_focus(&window, [stale_window.clone()])
+                self.request_focus(&window, [left_window])
             };
             if focused {
                 self.note_requested_shown_focus(&window, workspace, outputs);

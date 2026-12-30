@@ -120,6 +120,8 @@ pub struct MainThreadAgent {
     pending_restart: Option<restart::PendingRestart>,
     pending_quit: Option<exit::PendingQuit>,
     next_restore_retry: Option<Instant>,
+    /// Next delay for paused retries when only inaccessible parked windows remain (#968).
+    inaccessible_restore_backoff: Duration,
     active_workspaces: Vec<WorkspaceId>,
     last_error: Option<String>,
     debug_requests: controls::DebugRequests,
@@ -128,6 +130,8 @@ pub struct MainThreadAgent {
     pending_inputs: InputQueue,
     /// A command waited out a Space slide's layout hold; retile before it runs (#770).
     retile_before_input: bool,
+    /// Whether the command currently executing on the worker is `WorkerAction::Retile`.
+    retile_in_flight: bool,
     space_hold_until: Option<Instant>,
     gesture_tracker: GestureTracker,
     last_refresh: Instant,
@@ -202,12 +206,13 @@ impl MainThreadAgent {
         };
         let automatic =
             input.has_shortcuts() && !startup_tiling.prevents_startup() && !start_auto_paused;
-        let mut worker = WorkerDispatch::new(init.commands);
+        let mut worker = WorkerDispatch::with_cancelled(init.commands, Arc::clone(&init.cancelled));
+        let mut retile_in_flight = false;
 
         status_item::set_automatic(automatic);
         if automatic {
             status_item::set_status("Automatic tiling enabled");
-            worker
+            retile_in_flight = worker
                 .send_with_outputs(|outputs| WorkerCommand::Action(WorkerAction::Retile, outputs));
         } else {
             status_item::set_status(match hotkey_error.as_deref() {
@@ -270,6 +275,7 @@ impl MainThreadAgent {
             pending_restart: None,
             pending_quit: None,
             next_restore_retry: None,
+            inaccessible_restore_backoff: RESTORE_RETRY_INTERVAL,
             active_workspaces: init.scope.initial_workspaces().to_vec(),
             last_error: hotkey_error,
             debug_requests: controls::DebugRequests::default(),
@@ -277,6 +283,7 @@ impl MainThreadAgent {
             last_expose_active: false,
             pending_inputs: InputQueue::default(),
             retile_before_input: false,
+            retile_in_flight,
             space_hold_until: None,
             gesture_tracker: GestureTracker::default(),
             last_refresh: initial_refresh,
@@ -338,6 +345,9 @@ impl MainThreadAgent {
             return outcome;
         }
         self.drain_actions();
+        if self.events.take_power_off() {
+            self.handle_power_off();
+        }
         if self.automatic {
             self.dispatch_pending_input();
         }
@@ -352,6 +362,8 @@ impl MainThreadAgent {
                 Err(TryRecvError::Disconnected) => {
                     self.release_hotkeys();
                     self.pending_inputs.clear();
+                    self.retile_before_input = false;
+                    self.retile_in_flight = false;
                     self.gesture_tracker.clear();
                     self.worker_gesture_in_flight = false;
                     self.switch_in_flight = None;
@@ -370,6 +382,7 @@ impl MainThreadAgent {
                     self.pending_restart = None;
                     self.pending_automatic_start = false;
                     self.next_restore_retry = None;
+                    self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
                     self.fail_pending_debug("Worker stopped unexpectedly");
                     self.ui_dirty = true;
                     if self.exit_intent.is_some() {
@@ -388,6 +401,7 @@ impl MainThreadAgent {
                 } if self.automatic => {
                     self.worker.finish_command();
                     self.worker_gesture_in_flight = false;
+                    let was_retile = std::mem::take(&mut self.retile_in_flight);
                     let switch = self.switch_in_flight.take();
                     self.hover.finished(
                         result
@@ -426,7 +440,11 @@ impl MainThreadAgent {
                         result.as_ref().map(|status| status.failed),
                     );
                     let now = Instant::now();
-                    if matches!(&result, Err(WorkerError::Cancelled)) {
+                    let is_cancelled = matches!(&result, Err(WorkerError::Cancelled));
+                    if was_retile && (!is_cancelled || self.pending_inputs.is_empty()) {
+                        self.retile_before_input = false;
+                    }
+                    if is_cancelled {
                         self.cancelled_retry_until = Some(now + CANCELLED_CYCLE_RETRY);
                     }
                     let cancelled_retry = cancelled_cycle_recheck(now, self.cancelled_retry_until);
@@ -439,7 +457,15 @@ impl MainThreadAgent {
                         .min();
                     let live_drag = self.gesture_tracker.has_drop_preview() && macos::mouse_down();
                     if let Ok(status) = &result {
-                        self.space_hold_until = status.space_hold_until;
+                        // Only `Retile` evaluates the active Space-slide hold; non-retile
+                        // commands report `None` and must not wipe an active hold.
+                        self.space_hold_until = if was_retile {
+                            status.space_hold_until
+                        } else {
+                            self.space_hold_until
+                                .max(status.space_hold_until)
+                                .filter(|&until| now < until)
+                        };
                         let opening = opening_recheck(
                             Instant::now(),
                             self.opening_until,
@@ -482,6 +508,7 @@ impl MainThreadAgent {
                 WorkerResult::Status { result, .. } => {
                     self.worker.finish_command();
                     self.worker_gesture_in_flight = false;
+                    self.retile_in_flight = false;
                     self.switch_in_flight = None;
                     self.hover.finished(None);
                     self.set_drag_outline(None);
@@ -497,68 +524,24 @@ impl MainThreadAgent {
                     self.worker.finish_command();
                     self.respond_pending_debug(debug.as_deref());
                 }
-                WorkerResult::Restored { .. } if self.worker.is_cancelling_restore() => {
-                    self.finish_cancelled_restore();
-                }
-                // Every parked window is back on screen: only now may the
-                // bundle be swapped and Spaceman relaunch into it.
-                WorkerResult::Restored { failed: 0, .. }
-                    if self.exit_intent == Some(ExitIntent::Update) =>
-                {
-                    match self.updater.install() {
-                        Ok(crate::updater::InstallOutcome::Installed(version)) => {
-                            log_event!("update {version} installed; relaunching");
-                            self.worker.stop();
-                            termination::allow_next();
-                            return Some(TickOutcome::Quit);
-                        }
-                        Ok(crate::updater::InstallOutcome::NeedsReopen { version, error }) => {
-                            log_event!(
-                                "update {version} installed; manual reopen required: {error}"
-                            );
-                            let message = format!(
-                                "{UPDATE_REOPEN_PREFIX}Spaceman {version} is installed; quit and reopen Spaceman ({error})"
-                            );
-                            self.finish_update_without_exit(message, false);
-                        }
-                        Err(error) => self.update_failed(&error),
+                WorkerResult::Restored {
+                    failed,
+                    inaccessible,
+                } => {
+                    if let Some(outcome) = self.handle_restored(failed, inaccessible) {
+                        return Some(outcome);
                     }
-                }
-                // Every parked window is back: a ready update may now be
-                // swapped in for the next launch.
-                WorkerResult::Restored { failed: 0, .. }
-                    if self.exit_intent == Some(ExitIntent::Terminate) =>
-                {
-                    self.install_update_on_quit();
-                    self.worker.stop();
-                    return Some(TickOutcome::TerminateAppKit);
-                }
-                WorkerResult::Restored { failed: 0, .. } if self.exit_intent.is_some() => {
-                    self.install_update_on_quit();
-                    self.worker.stop();
-                    termination::allow_next();
-                    return Some(TickOutcome::Quit);
-                }
-                WorkerResult::Restored { failed: 0, .. } => {
-                    self.worker.finish_restore();
-                    status_item::set_status(self.paused_status());
-                    self.ui_dirty = true;
                 }
                 WorkerResult::Inventory(inventory) => {
                     self.worker.finish_command();
                     self.bridge.publish_inventory(*inventory);
                 }
-                WorkerResult::Restored { failed, .. } => {
-                    self.worker.defer_restore_retry();
-                    self.next_restore_retry = Some(Instant::now() + RESTORE_RETRY_INTERVAL);
-                    status_item::set_status(&format!("Restoring windows · {failed} failed"));
-                }
             }
-            if let Some(sent) = self.worker.start_pending_restore()
-                && !sent
-                && self.exit_intent.is_some()
-            {
-                self.cancel_unavailable_exit();
+            if let Some(sent) = self.worker.start_pending_restore() {
+                self.next_restore_retry = None;
+                if !sent && self.exit_intent.is_some() {
+                    self.cancel_unavailable_exit();
+                }
             }
         }
     }
@@ -578,10 +561,14 @@ impl MainThreadAgent {
 
         self.drain_controls();
         self.drain_actions();
+        if self.events.take_power_off() {
+            self.handle_power_off();
+        }
         self.tick_input();
         self.tick_command_tab();
         self.tick_scrub();
 
+        self.maybe_reset_inaccessible_restore_backoff();
         if self.worker.is_restoring()
             && !self.worker.is_busy()
             && self
@@ -651,6 +638,7 @@ impl MainThreadAgent {
         self.sync_command_tab();
         self.pending_inputs.clear();
         self.retile_before_input = false;
+        self.retile_in_flight = false;
         self.space_hold_until = None;
         self.gesture_tracker.clear();
         self.worker_gesture_in_flight = false;
@@ -662,18 +650,37 @@ impl MainThreadAgent {
         if self.exit_intent.is_some() {
             self.fail_pending_debug("Spaceman agent is stopping");
         }
+        self.next_restore_retry = None;
+        self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
         self.ui_dirty = true;
         self.worker.request_restore(kind);
         status_item::set_automatic(false);
     }
 
-    /// Leaves `ExitIntent::Update` without exiting after parked windows have
-    /// restored, recording `message` and optionally resuming automatic tiling.
-    pub(super) fn finish_update_without_exit(&mut self, message: String, resume: bool) {
-        self.worker.finish_restore();
+    /// Leaves `ExitIntent::Update` without exiting after reachable parked
+    /// windows have restored, recording `message` and optionally resuming
+    /// automatic tiling. When staying paused with inaccessible windows left,
+    /// keeps the restore retry scheduled instead of dropping to idle.
+    pub(super) fn finish_update_without_exit(
+        &mut self,
+        message: String,
+        resume: bool,
+        inaccessible: usize,
+    ) {
         self.exit_intent = None;
         self.pending_restart = None;
         let should_resume = std::mem::take(&mut self.resume_after_update) && resume;
+        if inaccessible > 0 && !should_resume {
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL
+                .saturating_mul(2)
+                .min(INACCESSIBLE_RESTORE_RETRY_MAX);
+            self.worker.defer_restore_retry();
+            self.next_restore_retry = Some(Instant::now() + RESTORE_RETRY_INTERVAL);
+        } else {
+            self.next_restore_retry = None;
+            self.inaccessible_restore_backoff = RESTORE_RETRY_INTERVAL;
+            self.worker.finish_restore();
+        }
         self.last_error = Some(message.clone());
         self.ui_dirty = true;
         status_item::set_status(&message);
@@ -770,14 +777,15 @@ mod tests {
             crate::shortcuts::Shortcuts::default(),
             false,
         );
+        let cancelled = Arc::new(AtomicBool::new(false));
         let now = Instant::now();
         let agent = MainThreadAgent {
             actions,
             actions_sender,
             hotkey_wake,
-            worker: WorkerDispatch::new(commands_tx),
+            worker: WorkerDispatch::with_cancelled(commands_tx, Arc::clone(&cancelled)),
             results,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled,
             scope: ManagementScope::Both,
             events: macos::WindowEventMonitor::inert(),
             controls,
@@ -828,6 +836,7 @@ mod tests {
             pending_restart: None,
             pending_quit: None,
             next_restore_retry: None,
+            inaccessible_restore_backoff: RESTORE_RETRY_INTERVAL,
             active_workspaces: Vec::new(),
             last_error: None,
             debug_requests: controls::DebugRequests::default(),
@@ -835,6 +844,7 @@ mod tests {
             last_expose_active: false,
             pending_inputs: InputQueue::default(),
             retile_before_input: false,
+            retile_in_flight: false,
             space_hold_until: None,
             gesture_tracker: GestureTracker::default(),
             last_refresh: now,
@@ -879,7 +889,10 @@ mod tests {
 
             actions_tx.send(Action::Terminate).unwrap();
             results_tx
-                .send(WorkerResult::Restored { failed: 0 })
+                .send(WorkerResult::Restored {
+                    failed: 0,
+                    inaccessible: 0,
+                })
                 .unwrap();
 
             let outcome = if use_fast_path {
@@ -928,7 +941,7 @@ mod tests {
         let reopen = format!(
             "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
         );
-        agent.finish_update_without_exit(reopen.clone(), false);
+        agent.finish_update_without_exit(reopen.clone(), false, 0);
         assert_eq!(agent.exit_intent, None);
         assert_eq!(agent.pending_restart, None);
         assert!(!agent.resume_after_update);
@@ -944,7 +957,7 @@ mod tests {
         agent.exit_intent = Some(ExitIntent::Update);
         agent.resume_after_update = true;
         agent.worker.request_restore(RestoreKind::Restore);
-        agent.update_failed("swap refused");
+        agent.update_failed("swap refused", 0);
         assert!(agent.pending_automatic_start);
         assert_eq!(
             agent.last_error.as_deref(),
@@ -952,6 +965,58 @@ mod tests {
         );
         agent.clear_update_failed_error();
         assert_eq!(agent.last_error, None);
+    }
+
+    #[test]
+    fn finish_update_without_exit_keeps_retry_when_paused_with_inaccessible_windows() {
+        // NeedsReopen does not resume tiling even when it was active before the update.
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.resume_after_update = true;
+        agent.worker.request_restore(RestoreKind::Restore);
+        let before = Instant::now();
+        agent.finish_update_without_exit(
+            format!("{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman"),
+            false,
+            2,
+        );
+        let after = Instant::now();
+        assert_eq!(agent.exit_intent, None);
+        assert!(!agent.pending_automatic_start);
+        assert!(agent.worker.is_pause_retry_due());
+        assert_eq!(
+            agent.inaccessible_restore_backoff,
+            RESTORE_RETRY_INTERVAL * 2
+        );
+        let retry = agent.next_restore_retry.expect("retry scheduled");
+        assert!(
+            retry >= before + RESTORE_RETRY_INTERVAL && retry <= after + RESTORE_RETRY_INTERVAL
+        );
+
+        // Failed update when already paused beforehand also keeps retrying inaccessible windows.
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.resume_after_update = false;
+        agent.worker.request_restore(RestoreKind::Restore);
+        let before = Instant::now();
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 0,
+                inaccessible: 1,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        let after = Instant::now();
+        assert_eq!(agent.exit_intent, None);
+        assert!(!agent.pending_automatic_start);
+        assert!(agent.worker.is_pause_retry_due());
+        assert_eq!(
+            agent.inaccessible_restore_backoff,
+            RESTORE_RETRY_INTERVAL * 2
+        );
+        let retry = agent.next_restore_retry.expect("retry scheduled");
+        assert!(
+            retry >= before + RESTORE_RETRY_INTERVAL && retry <= after + RESTORE_RETRY_INTERVAL
+        );
     }
 
     #[test]
@@ -1078,5 +1143,419 @@ mod tests {
         drop(agent.bridge.take_news());
         agent.stop_automatic_and_restore(RestoreKind::Restore);
         assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+    }
+
+    fn test_outputs() -> macos::DisplayOutputs {
+        macos::DisplayOutputs::new(vec![macos::DisplayOutput {
+            id: "main-id".into(),
+            name: "Main".into(),
+            frame: crate::Rect {
+                width: 1280,
+                height: 800,
+                ..crate::Rect::default()
+            },
+            is_main: true,
+        }])
+        .expect("valid test display")
+    }
+
+    fn empty_cycle_status() -> CycleStatus {
+        CycleStatus {
+            missing_frontmost_window: None,
+            close_recheck: None,
+            space_hold_until: None,
+            active: vec![WorkspaceId::TWO],
+            layouts: Box::new([]),
+            menu: Box::new([]),
+            failed: 0,
+            hud: None,
+            window_overlay: None,
+            drag_outline: None,
+            ghost_displays: Box::new([]),
+        }
+    }
+
+    #[test]
+    fn restored_with_inaccessible_windows_still_completes_exit_intents() {
+        for (intent, expected) in [
+            (ExitIntent::Quit, TickOutcome::Quit),
+            (ExitIntent::Restart, TickOutcome::Quit),
+            (ExitIntent::Terminate, TickOutcome::TerminateAppKit),
+        ] {
+            let (mut agent, _actions_tx, results_tx, commands_rx) = test_agent();
+            agent.exit_intent = Some(intent);
+            agent.next_restore_retry = Some(Instant::now() + Duration::from_secs(10));
+            agent.inaccessible_restore_backoff = Duration::from_secs(16);
+            agent.worker.request_restore(RestoreKind::Restore);
+            let _ = commands_rx.try_recv().unwrap();
+
+            results_tx
+                .send(WorkerResult::Restored {
+                    failed: 0,
+                    inaccessible: 2,
+                })
+                .unwrap();
+            assert_eq!(agent.drain_results(), Some(expected), "intent={intent:?}");
+            assert_eq!(agent.next_restore_retry, None);
+            assert_eq!(agent.inaccessible_restore_backoff, RESTORE_RETRY_INTERVAL);
+            assert!(matches!(commands_rx.try_recv(), Ok(WorkerCommand::Stop)));
+        }
+
+        // Update with no staged bundle fails cleanly, clears retry state, and resumes tiling.
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.resume_after_update = true;
+        agent.next_restore_retry = Some(Instant::now() + Duration::from_secs(10));
+        agent.worker.request_restore(RestoreKind::Restore);
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 0,
+                inaccessible: 1,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        assert_eq!(agent.exit_intent, None);
+        assert_eq!(agent.next_restore_retry, None);
+        assert!(agent.pending_automatic_start);
+        assert!(!agent.worker.is_restoring_or_pending());
+    }
+
+    #[test]
+    fn paused_inaccessible_restore_backs_off_and_clears_retry_on_completion() {
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        let expected_secs = [1u64, 2, 4, 8, 16, 32, 32];
+        for secs in expected_secs {
+            agent.worker.request_restore(RestoreKind::Restore);
+            let before = Instant::now();
+            results_tx
+                .send(WorkerResult::Restored {
+                    failed: 0,
+                    inaccessible: 1,
+                })
+                .unwrap();
+            assert_eq!(agent.drain_results(), None);
+            let after = Instant::now();
+            let retry = agent.next_restore_retry.expect("retry scheduled");
+            let delay = Duration::from_secs(secs);
+            assert!(retry >= before + delay && retry <= after + delay);
+            assert!(agent.worker.is_pause_retry_due());
+            assert_eq!(agent.timer_tolerance(), Duration::from_micros(12_500));
+        }
+
+        // Space/activation reset pulls the 32s retry forward and resets backoff to 1s.
+        let now = Instant::now();
+        agent.reset_inaccessible_restore_backoff(now);
+        assert_eq!(agent.inaccessible_restore_backoff, RESTORE_RETRY_INTERVAL);
+        assert_eq!(agent.next_restore_retry, Some(now + RESTORE_RETRY_INTERVAL));
+
+        // A real restore failure resets backoff to 1s and keeps 0 ms timer tolerance.
+        agent.inaccessible_restore_backoff = Duration::from_secs(16);
+        agent.worker.request_restore(RestoreKind::Restore);
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 1,
+                inaccessible: 1,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        assert_eq!(agent.inaccessible_restore_backoff, RESTORE_RETRY_INTERVAL);
+        assert_eq!(agent.timer_tolerance(), Duration::ZERO);
+
+        // Coalesced pending restore clears `next_restore_retry` as soon as it starts.
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.worker.request_restore(RestoreKind::Restore);
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 1,
+                inaccessible: 0,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        assert!(agent.worker.is_busy());
+        assert_eq!(agent.next_restore_retry, None);
+
+        // Full completion clears any stale `next_restore_retry` and resets backoff.
+        agent.next_restore_retry = Some(Instant::now() + Duration::from_secs(5));
+        agent.inaccessible_restore_backoff = Duration::from_secs(8);
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 0,
+                inaccessible: 0,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        assert_eq!(agent.next_restore_retry, None);
+        assert_eq!(agent.inaccessible_restore_backoff, RESTORE_RETRY_INTERVAL);
+        assert!(!agent.worker.is_restoring_or_pending());
+
+        // Cancelling an in-flight restore also clears `next_restore_retry`.
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.worker.cancel_restore();
+        agent.next_restore_retry = Some(Instant::now() + Duration::from_secs(5));
+        results_tx
+            .send(WorkerResult::Restored {
+                failed: 1,
+                inaccessible: 0,
+            })
+            .unwrap();
+        assert_eq!(agent.drain_results(), None);
+        assert_eq!(agent.next_restore_retry, None);
+        assert!(!agent.worker.is_restoring_or_pending());
+    }
+
+    #[test]
+    fn cancelled_retile_before_input_stays_armed_until_retile_completes() {
+        let (mut agent, _actions_tx, results_tx, commands_rx) = test_agent();
+        agent.automatic = true;
+        agent
+            .pending_inputs
+            .push(QueuedInput::Action(WorkerAction::SwitchWorkspace(
+                WorkspaceId::TWO,
+            )))
+            .unwrap();
+        agent.retile_before_input = true;
+
+        // Dispatch sends Retile without clearing `retile_before_input`, and does not double-send.
+        agent.dispatch_pending_input_with(&mut Some(test_outputs()));
+        assert!(matches!(
+            commands_rx.try_recv(),
+            Ok(WorkerCommand::Action(WorkerAction::Retile, _))
+        ));
+        assert!(agent.retile_before_input);
+        assert!(agent.retile_in_flight);
+        agent.dispatch_pending_input_with(&mut Some(test_outputs()));
+        assert!(commands_rx.try_recv().is_err());
+
+        // Cancellation keeps `retile_before_input` armed so held input waits for another retile.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Cancelled),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert!(agent.retile_before_input);
+        assert!(!agent.retile_in_flight);
+        assert!(!agent.pending_inputs.is_empty());
+
+        // Retrying sends Retile again; completion releases the held input.
+        agent.dispatch_pending_input_with(&mut Some(test_outputs()));
+        assert!(matches!(
+            commands_rx.try_recv(),
+            Ok(WorkerCommand::Action(WorkerAction::Retile, _))
+        ));
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_cycle_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert!(!agent.retile_before_input);
+        assert!(!agent.retile_in_flight);
+
+        agent.dispatch_pending_input_with(&mut Some(test_outputs()));
+        assert!(matches!(
+            commands_rx.try_recv(),
+            Ok(WorkerCommand::Action(
+                WorkerAction::SwitchWorkspace(WorkspaceId::TWO),
+                _
+            ))
+        ));
+        assert!(agent.pending_inputs.is_empty());
+
+        // A non-cancelled error also clears `retile_before_input` so input cannot starve.
+        agent.worker.finish_command();
+        agent
+            .pending_inputs
+            .push(QueuedInput::Action(WorkerAction::CycleFocus))
+            .unwrap();
+        agent.retile_before_input = true;
+        agent.retile_in_flight = true;
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Message("ax unavailable".into())),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert!(!agent.retile_before_input);
+    }
+
+    #[test]
+    fn non_retile_status_preserves_active_space_hold_until_and_retile_clears_it() {
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        agent.automatic = true;
+        let hold = Instant::now() + Duration::from_secs(5);
+        agent.space_hold_until = Some(hold);
+
+        // Non-retile returning `None` preserves the active hold.
+        agent.retile_in_flight = false;
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_cycle_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.space_hold_until, Some(hold));
+
+        // Non-retile returning a later hold extends it.
+        let later = hold + Duration::from_secs(5);
+        let mut extended = empty_cycle_status();
+        extended.space_hold_until = Some(later);
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(extended),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.space_hold_until, Some(later));
+
+        // Completed Retile clears the hold to `None`.
+        agent.retile_in_flight = true;
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_cycle_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.space_hold_until, None);
+
+        // Non-retile drops an already-expired hold.
+        agent.space_hold_until = Some(Instant::now() - Duration::from_secs(1));
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_cycle_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.space_hold_until, None);
+    }
+
+    #[test]
+    fn set_accessibility_runs_grant_transition_once() {
+        let (mut agent, _actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.automatic = true;
+        agent.accessibility = false;
+        agent.accessibility_requested = true;
+        agent.last_error = Some(permission_guide::required_error());
+        agent.ui_dirty = false;
+        let sample = vec![UiGhostDisplay {
+            display_id: "main-id".into(),
+            screen: crate::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+            workspace: Some(WorkspaceId::TWO),
+            slots: Vec::new(),
+        }];
+        agent.latest_ghost_displays = sample.clone();
+        drop(agent.bridge.take_news());
+
+        agent.set_accessibility(true);
+        assert!(agent.accessibility);
+        assert!(agent.ui_dirty);
+        assert_eq!(agent.last_error, None);
+        assert!(!agent.accessibility_requested);
+        assert!(agent.return_from_settings.is_pending());
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(sample));
+
+        // Repeat `true` is not a fresh grant transition.
+        agent.ui_dirty = false;
+        agent.set_accessibility(true);
+        assert!(!agent.ui_dirty);
+    }
+
+    #[test]
+    fn disabled_trackpad_swipe_ignores_step_without_queueing_or_cancelling_retile() {
+        let (mut agent, actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.automatic = true;
+        agent.trackpad_swipe = false;
+        agent.swipe_fingers = Fingers::Three;
+
+        let t0 = Instant::now();
+        assert_eq!(agent.hover.observe(Some((10, 10)), t0), None);
+        let moved = t0 + Duration::from_millis(10);
+        assert_eq!(agent.hover.observe(Some((20, 20)), moved), None);
+
+        assert!(
+            agent
+                .worker
+                .send(WorkerCommand::Action(WorkerAction::Retile, test_outputs()))
+        );
+        actions_tx
+            .send(Action::Worker(WorkerAction::Swipe(
+                crate::swipe::Swipe::Left,
+                Fingers::Three,
+                (100, 200),
+            )))
+            .unwrap();
+        agent.drain_actions();
+
+        assert!(agent.pending_inputs.is_empty());
+        assert!(!agent.cancelled.load(Ordering::Acquire));
+        assert_eq!(
+            agent
+                .hover
+                .observe(Some((20, 20)), moved + hover::HOVER_DELAY),
+            Some((20, 20))
+        );
+    }
+
+    #[test]
+    fn power_off_pauses_and_restores_without_setting_exit_intent() {
+        // Automatic -> pauses and sends RestoreAll, leaving exit_intent unset.
+        let (mut agent, _actions_tx, _results_tx, commands_rx) = test_agent();
+        agent.automatic = true;
+        agent.handle_power_off();
+        assert!(!agent.automatic);
+        assert_eq!(agent.exit_intent, None);
+        assert!(matches!(
+            commands_rx.try_recv(),
+            Ok(WorkerCommand::RestoreAll(_))
+        ));
+
+        // Already paused and restored -> does not send another RestoreAll.
+        agent.worker.finish_restore();
+        agent.pending_automatic_start = true;
+        agent.handle_power_off();
+        assert!(!agent.pending_automatic_start);
+        assert_eq!(agent.exit_intent, None);
+        assert!(commands_rx.try_recv().is_err());
+
+        // Paused in retry backoff -> retries immediately and resets backoff.
+        agent.worker.request_restore(RestoreKind::Restore);
+        let _ = commands_rx.try_recv().unwrap();
+        agent.worker.defer_restore_retry();
+        agent.inaccessible_restore_backoff = Duration::from_secs(16);
+        agent.next_restore_retry = Some(Instant::now() + Duration::from_secs(16));
+        agent.handle_power_off();
+        assert_eq!(agent.exit_intent, None);
+        assert_eq!(agent.next_restore_retry, None);
+        assert_eq!(agent.inaccessible_restore_backoff, RESTORE_RETRY_INTERVAL);
+        assert!(matches!(
+            commands_rx.try_recv(),
+            Ok(WorkerCommand::RestoreAll(_))
+        ));
+
+        // Already exiting -> leaves exit_intent alone and sends nothing extra.
+        agent.worker.finish_restore();
+        agent.exit_intent = Some(ExitIntent::Quit);
+        agent.handle_power_off();
+        assert_eq!(agent.exit_intent, Some(ExitIntent::Quit));
+        assert!(commands_rx.try_recv().is_err());
     }
 }
