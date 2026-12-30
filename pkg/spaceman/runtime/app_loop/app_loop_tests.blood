@@ -3435,3 +3435,455 @@ test "app_loop: ctl subscribe coalesces, dedupes, streams mode changes, and clea
         assert LoopHost.TestControl.take_published_control_states() == [paused_json]
     }
 }
+
+priv fn AppLoopSuite.stage_update(
+    move result: std.Result<InstallOutcome, str>,
+) needs { LoopHost.TestControl } {
+    let state = LoopHost.TestControl.snapshot_host()
+    state.update_ready = true
+    state.update_install_result = move result
+    LoopHost.TestControl.replace_host(move state)
+}
+
+priv fn AppLoopSuite.settle_initial_automatic(
+    mut agent: AppLoop,
+) needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let pending = LoopHost.TestControl.take_worker_commands()
+    while !pending.is_empty() {
+        for _ in pending {
+            LoopHost.TestControl.push_worker_result(
+                app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+            )
+        }
+        assert agent.tick() == .Continue
+        pending = LoopHost.TestControl.take_worker_commands()
+    }
+}
+
+priv fn AppLoopSuite.finish_restore(
+    mut agent: AppLoop,
+) -> TickOutcome needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let _ = LoopHost.TestControl.take_worker_commands()
+    LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+    agent.tick()
+}
+
+priv fn AppLoopSuite.has_log(expected: str) -> bool needs { LoopHost.TestControl } {
+    for line in LoopHost.TestControl.recorded_logs() {
+        if line == expected {
+            return true
+        }
+    }
+    false
+}
+
+test "app_loop_paused_after_update_manual_pause_records_and_relaunch_stays_paused_across_two_updates" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        assert agent.automatic
+        assert !agent.manually_paused
+        AppLoopSuite.settle_initial_automatic(mut agent)
+
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded
+            == ["0.4.0-beta.2"]
+    }
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        init.build_version = "0.4.0-beta.2"
+        let agent = AppLoop.new(move init)
+
+        let initial_commands = LoopHost.TestControl.take_worker_commands()
+        assert initial_commands.len() == 1
+        assert initial_commands[0] is .RestoreAll
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert !agent.input.has_shortcuts()
+        assert AppLoopInputPort.TestControl.live_count() == 0
+        assert !AppLoopInputPort.TestControl.is_listening()
+
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.status_automatic == .Off
+        assert host.status_text == .Some("Paused")
+        assert host.toasts.is_empty()
+        assert !host.snapshots.is_empty()
+        let (latest_snapshot, _) = host.snapshots[host.snapshots.len() - 1]
+        assert !latest_snapshot.automatic
+        assert AppLoopSuite.has_log("staying paused at startup: paused before update")
+
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert LoopHost.TestControl.current_status_text() == .Some("Paused")
+
+        // New window / event invalidation and elapsed time must not start tiling.
+        AppLoopSuite.update_host { mut s =>
+            s.events_dirty = true
+            s.window_created = true
+        }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(10))
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // A second Install & restart without resuming records the second version.
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.3" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded
+            == ["0.4.0-beta.3"]
+    }
+}
+
+test "app_loop_paused_after_update_toggle_automatic_resumes_directly_without_arrange" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert agent.automatic
+        assert !agent.manually_paused
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.opened_arrange == 0
+        assert host.paused_after_update_cleared == 1
+    }
+}
+
+test "app_loop_paused_after_update_non_manual_pauses_do_not_record" {
+    // Automatic tiling.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        AppLoopSuite.settle_initial_automatic(mut agent)
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+
+    // Auto-paused on built-in display.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        AppLoopSuite.update_host { mut s => s.topology = .Some(AppLoopSuite.builtin_only()) }
+        let init = app_loop_test_init()
+        init.settings.pause_on_builtin_display = true
+        let agent = AppLoop.new(move init)
+        assert !agent.automatic
+        assert agent.builtin_display.auto_paused_for_builtin
+        assert !agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+
+    // Hotkey registration failure at startup.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        AppLoopInputPort.TestControl.set_fail_registrations(1)
+        let agent = AppLoop.new(app_loop_test_init())
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+
+    // Paused after skipping setup tour.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_skip = true
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+
+    // Setup tour open.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.setup_tour_open = true
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+}
+
+test "app_loop_paused_after_update_on_builtin_only_does_not_auto_pause_or_auto_resume" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        AppLoopSuite.update_host { mut s => s.topology = .Some(AppLoopSuite.builtin_only()) }
+        let init = app_loop_test_init()
+        init.settings.pause_on_builtin_display = true
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert !agent.builtin_display.auto_paused_for_builtin
+        assert LoopHost.TestControl.current_status_text() == .Some("Paused")
+        assert LoopHost.TestControl.snapshot_host().toasts.is_empty()
+
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        AppLoopSuite.update_host { mut s => s.topology = .Some(AppLoopSuite.docked()) }
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(1))
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert LoopHost.TestControl.current_status_text() == .Some("Paused")
+        assert LoopHost.TestControl.snapshot_host().toasts.is_empty()
+    }
+}
+
+test "app_loop_paused_after_update_untrusted_stays_paused_until_explicit_resume" {
+    // Granting Accessibility without resuming keeps tiling paused and updates status to "Paused".
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        LoopHost.TestControl.set_trusted(.Off)
+        let init = app_loop_test_init()
+        init.trusted = false
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert agent.awaiting_accessibility
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        LoopHost.TestControl.set_trusted(.On)
+        LoopHost.TestControl.advance_clock(
+            spaceman.duration_from_secs(APPLICATION_REFRESH_INTERVAL_SECS + 1),
+        )
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert !agent.awaiting_accessibility
+        assert LoopHost.TestControl.current_status_text() == .Some("Paused")
+    }
+
+    // Explicit resume while untrusted clears manual pause and starts tiling once granted.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        LoopHost.TestControl.set_trusted(.Off)
+        let init = app_loop_test_init()
+        init.trusted = false
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert agent.awaiting_accessibility
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_cleared == 1
+
+        LoopHost.TestControl.set_trusted(.On)
+        LoopHost.TestControl.advance_clock(
+            spaceman.duration_from_secs(APPLICATION_REFRESH_INTERVAL_SECS + 1),
+        )
+        assert agent.tick() == .Continue
+        assert agent.automatic
+    }
+}
+
+test "app_loop_paused_after_update_finish_setup_and_arrange_deferred_behind_restore_start_tiling" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        // Initial RestoreAll is still in flight.
+        LoopHost.TestControl.push_action(.Ui { action: .FinishSetup })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert agent.awaiting_accessibility
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_cleared == 1
+
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert agent.automatic
+    }
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        LoopHost.TestControl.push_action(.Ui {
+            action: .Arrange { arrangement: spaceman.OnboardingPlan.Arrangement {} }
+        })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert !agent.manually_paused
+        assert agent.awaiting_accessibility
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_cleared == 1
+
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert agent.automatic
+    }
+}
+
+test "app_loop_paused_after_update_install_error_preserves_manual_pause_for_retry" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        AppLoopSuite.stage_update(.Err("disk full"))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        let after_err = LoopHost.TestControl.snapshot_host()
+        assert after_err.paused_after_update_recorded.is_empty()
+        assert after_err.paused_after_update_cleared == 1
+
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded
+            == ["0.4.0-beta.2"]
+    }
+}
+
+test "app_loop_paused_after_update_needs_reopen_records_and_resume_clears" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        AppLoopSuite.stage_update(.Ok(.NeedsReopen {
+            version: "0.4.0-beta.2"
+            error: "relaunch skipped"
+        }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded
+            == ["0.4.0-beta.2"]
+
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert agent.automatic
+        assert !agent.manually_paused
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_cleared == 1
+    }
+
+    // NeedsReopen from automatic stays paused without setting manually_paused or recording.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        AppLoopSuite.settle_initial_automatic(mut agent)
+        AppLoopSuite.stage_update(.Ok(.NeedsReopen {
+            version: "0.4.0-beta.2"
+            error: "relaunch skipped"
+        }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+        assert !agent.automatic
+        assert !agent.manually_paused
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.paused_after_update_recorded.is_empty()
+        assert host.paused_after_update_cleared == 1
+    }
+}
+
+test "app_loop_paused_after_update_quit_and_terminate_superseding_update_do_not_record" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        LoopHost.TestControl.push_action(.Ui { action: .Quit })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded.is_empty()
+    }
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.paused_after_update = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+
+        LoopHost.TestControl.push_action(.Terminate)
+        assert AppLoopSuite.finish_restore(mut agent) == .TerminateAppKit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded.is_empty()
+    }
+}
+
+test "app_loop_paused_after_update_undo_arrangement_tracks_manual_pause_unless_setup_holds" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        AppLoopSuite.settle_initial_automatic(mut agent)
+
+        LoopHost.TestControl.push_action(.Ui { action: .UndoArrangement })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert agent.manually_paused
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        LoopHost.TestControl.push_action(.Ui { action: .InstallUpdate })
+        assert agent.tick() == .Continue
+        assert AppLoopSuite.finish_restore(mut agent) == .Quit
+        assert LoopHost.TestControl.snapshot_host().paused_after_update_recorded
+            == ["0.4.0-beta.2"]
+    }
+
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.setup_tour_open = true
+        let agent = AppLoop.new(move init)
+        assert AppLoopSuite.finish_restore(mut agent) == .Continue
+
+        LoopHost.TestControl.push_action(.Ui { action: .UndoArrangement })
+        assert agent.tick() == .Continue
+        assert !agent.manually_paused
+    }
+}

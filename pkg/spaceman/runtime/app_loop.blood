@@ -29,6 +29,10 @@ pub struct AppLoop {
     priv input: spaceman.InputSupervisor
     priv accessibility: bool
     priv automatic: bool
+    /// True only when the user explicitly paused tiling (or relaunched from a manual pause across
+    /// Install & restart), excluding untrusted, setup-tour, post-skip, built-in auto-pause, hotkey
+    /// failure, worker disconnect, and `NeedsReopen` from automatic.
+    priv manually_paused: bool
     priv hud: bool
     /// Whether workspace swipes are enabled (`Config.trackpad_swipe`).
     priv trackpad_swipe: bool
@@ -138,6 +142,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     let trusted = init.trusted
     let setup_tour_open = init.setup_tour_open
     let paused_after_skip = init.paused_after_skip
+    let paused_after_update = init.paused_after_update
     let config_stamp = init.config_stamp
     let hotkey_workspaces = move init.hotkey_workspaces
     let settings = move init.settings
@@ -164,9 +169,12 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         setup_tour_open
         paused_after_skip
     })
+    let start_paused_after_update =
+        paused_after_update && !tiling_startup_prevents_startup(startup_tiling)
     let pause_state: spaceman.ToggleState = if pause_on_builtin { .On } else { .Off }
     let start_auto_paused = trusted
         && !tiling_startup_prevents_startup(startup_tiling)
+        && !start_paused_after_update
         && builtin_display_should_start_auto_paused(
             mut builtin_display,
             pause_state,
@@ -176,7 +184,10 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     let input = spaceman.InputSupervisor.new(move hotkey_workspaces, move shortcuts, overlay_lab)
     let hotkey_error: Option<str> = if !trusted {
         .Some(LoopHost.permission_required_error())
-    } else if start_auto_paused || (paused_after_skip && !setup_tour_open) {
+    } else if start_auto_paused
+        || start_paused_after_update
+        || (paused_after_skip && !setup_tour_open)
+    {
         .None
     } else {
         match try input.start() {
@@ -187,6 +198,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     let automatic = input.has_shortcuts()
         && !tiling_startup_prevents_startup(startup_tiling)
         && !start_auto_paused
+        && !start_paused_after_update
     let worker = worker_dispatch_new()
     let initial_retile: InFlightRetile = .None
 
@@ -231,6 +243,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         input: move input
         accessibility: trusted
         automatic
+        manually_paused: start_paused_after_update
         hud
         trackpad_swipe
         swipe_fingers
@@ -318,6 +331,8 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     } else if start_auto_paused {
         LoopHost.log("auto-paused tiling at startup: built-in display only")
         LoopHost.publish_toast(UiHudEvent.Toast.paused(TOAST_PAUSED))
+    } else if start_paused_after_update {
+        LoopHost.log("staying paused at startup: paused before update")
     }
     agent_publish_ui(agent, .Unchanged)
     agent
@@ -593,12 +608,14 @@ priv fn agent_drain_results(
                         // swapped and Spaceman relaunch into it.
                         match try LoopHost.updater_install() {
                             .Ok(.Installed { version }) => {
+                                agent_sync_paused_after_update(agent, version)
                                 LoopHost.log("update $version installed; relaunching")
                                 worker_dispatch_stop()
                                 LoopHost.allow_next_termination()
                                 return .Some(.Quit)
                             }
                             .Ok(.NeedsReopen { version, error }) => {
+                                agent_sync_paused_after_update(agent, version)
                                 LoopHost.log(
                                     "update $version installed; manual reopen required: $error",
                                 )
@@ -606,7 +623,10 @@ priv fn agent_drain_results(
                                     "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
                                 agent_finish_update_without_exit(mut agent, message, .StayPaused)
                             }
-                            .Err(error) => agent_update_failed(mut agent, error.message)
+                            .Err(error) => {
+                                LoopHost.clear_paused_after_update()
+                                agent_update_failed(mut agent, error.message)
+                            }
                         }
                     } else if agent.exit_intent == .Some(.Terminate) {
                         LoopHost.updater_install_on_quit()
@@ -850,6 +870,20 @@ priv fn agent_stop_automatic_and_restore(
 ) needs { LoopHost, spaceman.InputPort } {
     agent_stop_automatic(mut agent)
     worker_dispatch_request_restore(mut agent.worker, kind)
+}
+
+priv fn agent_clear_manual_pause(mut agent: AppLoop) needs { LoopHost } {
+    if std.mem.replace(mut agent.manually_paused, false) {
+        LoopHost.clear_paused_after_update()
+    }
+}
+
+priv fn agent_sync_paused_after_update(agent: AppLoop, version: str) needs { LoopHost } {
+    if agent.manually_paused && !tiling_startup_prevents_startup(agent.startup_tiling) {
+        LoopHost.record_paused_after_update(version)
+    } else {
+        LoopHost.clear_paused_after_update()
+    }
 }
 
 /// Leaves `ExitIntent.Update` without exiting after parked windows have restored, recording

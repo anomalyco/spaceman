@@ -712,6 +712,8 @@ priv fn run_agent_with_log(
         build_version: build_version.clone()
         pid
     }
+    let paused_after_update =
+        spaceman.store.take_paused_after_update_at(paths.support_dir, build_version)
     let loop_init = spaceman.runtime.AppLoopInit {
         scope: management_scope
         hotkey_workspaces: move hotkey_workspaces
@@ -720,6 +722,7 @@ priv fn run_agent_with_log(
         trusted
         setup_tour_open: initial_step.is_some()
         paused_after_skip
+        paused_after_update
         launch_status: move launch_status
         build_version: build_version.clone()
     }
