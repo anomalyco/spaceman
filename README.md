@@ -1,6 +1,6 @@
 # Blood Spaceman
 
-Clean-sheet rewrite of Spaceman in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) with
+Clean-sheet rewrite of Spaceman in [Blood](https://github.com/anomalyco/blood) (`v0.0.27`) with
 native AppKit and Accessibility (AX) integration for macOS 15+ on Apple silicon.
 
 > **This is the `blood` branch (beta).** Looking for Rust Spaceman? See the
@@ -22,7 +22,7 @@ upstream fixes through `#1042` (`0b2df7cf`).
 Requires Xcode 26+ (for compiling `AppIcon.icon`).
 
 ```sh
-# 1. Download and SHA-256-verify Blood v0.0.26 into .toolchain/blood-0.0.26/
+# 1. Download and SHA-256-verify Blood v0.0.27 into .toolchain/blood-0.0.27/
 scripts/install-toolchain.sh
 
 # 2. Build the isolated dev bundle (out/SpacemanDev.app, ad-hoc signed by default)
@@ -56,7 +56,7 @@ SPACEMAN_ORACLE=/path/to/oracle/spaceman scripts/check.sh all
 ## Workspace Layout
 
 `workspace.blood` defines 10 members (6 `spaceman*` packages, 1 vendored `release` package, and 3
-apps) pinned to `toolchain: "0.0.26"`, with 6 locked dependencies from `anomalyco/blood` `v0.0.26`
+apps) pinned to `toolchain: "0.0.27"`, with 6 locked dependencies from `anomalyco/blood` `v0.0.27`
 in `package.lock` (`diff`, `regex`, `semver`, `toml`, plus `test_only` `verify` and `zip`).
 
 ### Packages
@@ -72,7 +72,7 @@ in `package.lock` (`diff`, `regex`, `semver`, `toml`, plus `test_only` `verify` 
 | `release` | `vendor/release` | `[.Clock, .Fs, .Process, .Random]` | Vendored zero-FFI Release v1 client (manifest/decision, archive/ZIP audit, `codesign` verification, atomic `std.sys.Fs.exchange` promotion; `test_caps: [.Env]`). |
 
 `spaceman.control` declares `.Net` solely because `std.sys.Unix` and `std.sys.Net.shutdown_write`
-require `Cap.Net` in Blood `v0.0.26` (see `docs/blood-gaps.md`).
+require `Cap.Net` in Blood `v0.0.27` (see `docs/blood-gaps.md`).
 
 ### Apps and Support Files
 
@@ -206,8 +206,8 @@ Intentional additions and visual polish over the oracle:
 
 ## Scripts
 
-- `scripts/install-toolchain.sh`: downloads and SHA-256-verifies Blood `v0.0.26` into
-  `.toolchain/blood-0.0.26/` for macOS `arm64`, Linux `x86_64`, and Linux `arm64` (`--force`,
+- `scripts/install-toolchain.sh`: downloads and SHA-256-verifies Blood `v0.0.27` into
+  `.toolchain/blood-0.0.27/` for macOS `arm64`, Linux `x86_64`, and Linux `arm64` (`--force`,
   `--tarball`, `--print-bin`).
 - `scripts/check.sh`: portable runner (`all | check | canon | lint | test | build | parity`). Runs
   `blood check`, `spaceman-dev canon .`, `blood lint --json pkg apps` filtered by
@@ -236,13 +236,13 @@ Intentional additions and visual polish over the oracle:
 
 ## Docs
 
-- `AGENTS.md`: contributor guide, Blood `v0.0.26` canon, invariants, and verification commands.
+- `AGENTS.md`: contributor guide, Blood `v0.0.27` canon, invariants, and verification commands.
 - `SECURITY.md`: security policy and vulnerability reporting.
 - `docs/plan.md`: exact oracle LOC/feature/macOS API map, phased rewrite plan, and intentional
   post-oracle alignments and divergences.
 - `docs/interface.md`: package boundaries, capability budget, service seams, linear parking
   contract, `SMW1` wire format, and dev-bundle isolation.
-- `docs/blood-gaps.md`: verified `anomalyco/blood` `v0.0.26` language, `std`, `pkg`, and toolchain
+- `docs/blood-gaps.md`: verified `anomalyco/blood` `v0.0.27` language, `std`, `pkg`, and toolchain
   gaps and dispositions.
 - `vendor/release/README.md`: vendored Release v1 client provenance, API, and usage.
 

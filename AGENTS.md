@@ -1,6 +1,6 @@
 # Blood Spaceman Contributor Guide
 
-Clean-sheet rewrite of Spaceman in idiomatic Blood `v0.0.26`, living on the `blood` branch of
+Clean-sheet rewrite of Spaceman in idiomatic Blood `v0.0.27`, living on the `blood` branch of
 `anomalyco/spaceman`. The Rust version lives on `dev`. Open pull requests against `blood`; changes
 under `.github/` require `@thdxr` review (see `.github/CODEOWNERS`).
 
@@ -12,9 +12,9 @@ under `.github/` require `@thdxr` review (see `.github/CODEOWNERS`).
 - Treat the Rust oracle as strictly read-only. Never weaken an oracle expectation to pass.
 - See `docs/plan.md` for the feature/LOC/API inventory and phased milestones, `docs/interface.md`
   for package and capability boundaries, and `docs/blood-gaps.md` for verified `anomalyco/blood`
-  `v0.0.26` gaps.
+  `v0.0.27` gaps.
 
-## Blood Canon (`v0.0.26`)
+## Blood Canon (`v0.0.27`)
 
 Follow `anomalyco/blood`'s `docs/style.md`, `docs/invariants.md`, and `docs/blood-defaults.md` (zero shims, zero
 `@deprecated`, one canonical name per concept). `blood-lint.json` enables
@@ -22,7 +22,7 @@ Follow `anomalyco/blood`'s `docs/style.md`, `docs/invariants.md`, and `docs/bloo
 `scripts/canon-check.sh`.
 
 - **Visibility:** explicit `pub` or `priv` on every top-level item and every struct field (bare
-  still parses as `pub` in `v0.0.26`). Cross-package `priv` field reads are refused.
+  still parses as `pub` in `v0.0.27`). Cross-package `priv` field reads are refused.
 - **Surface syntax:** leading-dot enum variants, bare match variants when ignoring all fields (omit `{ .. }`),
   brace closures (no `|x|`), arrow types (`A -> B`),
   `for ... else`, `xs.len()` (never field `.len`), `key: value` attributes, no `let mut`, no
@@ -85,7 +85,7 @@ Follow `anomalyco/blood`'s `docs/style.md`, `docs/invariants.md`, and `docs/bloo
 
 ## Verification
 
-- Install the pinned, SHA-256-verified Blood `v0.0.26` toolchain into `.toolchain/blood-0.0.26/`
+- Install the pinned, SHA-256-verified Blood `v0.0.27` toolchain into `.toolchain/blood-0.0.27/`
   with `scripts/install-toolchain.sh`.
 - Run workspace checks, canon, lint (`0` findings), tests, builds, and CLI smoke via
   `scripts/check.sh [all | check | canon | lint | test | build | parity]` (`all` and `parity`

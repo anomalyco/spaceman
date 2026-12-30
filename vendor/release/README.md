@@ -6,7 +6,7 @@ Verifies updates using HTTPS, strict manifest validation, exact file size and co
 
 ## Installation
 
-This package is vendored as the `vendor/release` workspace member (Blood `v0.0.26`), copied from `anomalyco/hex@blood` at `4034ce36ac59cabcc638181e0b49d09a65dc9ec2` and patched locally onto pure `std.sys.Fs` (zero `ffi:`), `std.BTreeSet`, `pkg/semver`, and channel-bound `Download` matching. Depend on it from a workspace package's `package.blood` (no `allow_ffi` needed):
+This package is vendored as the `vendor/release` workspace member (Blood `v0.0.27`), copied from `anomalyco/hex@blood` at `4034ce36ac59cabcc638181e0b49d09a65dc9ec2` and patched locally onto pure `std.sys.Fs` (zero `ffi:`), `std.BTreeSet`, `pkg/semver`, and channel-bound `Download` matching. Depend on it from a workspace package's `package.blood` (no `allow_ffi` needed):
 
 ```blood
 Package {
@@ -110,7 +110,7 @@ For `apply_when_idle(mut stage, release.IDLE_GAP_NS)`, provide a custom `release
 
 ## Verification
 
-From the repository root with Blood `v0.0.26` installed (for example via `scripts/install-toolchain.sh`):
+From the repository root with Blood `v0.0.27` installed (for example via `scripts/install-toolchain.sh`):
 
 ```sh
 blood test vendor/release
