@@ -373,6 +373,21 @@ impl ParkTable {
         self.records.get(window).map_or(0, ParkRecord::reparks)
     }
 
+    /// Note that the app undid all `limit` re-parks. True only the first time: the count moves
+    /// past `limit`, so whatever resets the count also lets the next escalation be reported.
+    pub(in crate::app) fn note_escalation(&mut self, window: &PhysicalWindowId, limit: u8) -> bool {
+        if let Some(ParkRecord {
+            phase: ParkPhase::Resting { reparks } | ParkPhase::Settling { reparks, .. },
+            ..
+        }) = self.records.get_mut(window)
+            && *reparks == limit
+        {
+            *reparks = limit.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
     /// The displays changed: every parked window is due a re-park against them, and earlier
     /// undone re-parks no longer count. Returns whether one was already due.
     pub(in crate::app) fn displays_changed(&mut self) -> bool {
@@ -518,6 +533,28 @@ mod tests {
         table.repark_applied(&w, start);
         assert!(!table.displays_changed());
         assert_eq!(table.reparks(&w), 0);
+    }
+
+    #[test]
+    fn an_escalation_is_noted_once_per_run_of_undone_reparks() {
+        const LIMIT: u8 = 2;
+        let start = Instant::now();
+        let mut table = ParkTable::default();
+        let w = window(1);
+        let undo_reparks = |table: &mut ParkTable| {
+            table.repark_applied(&w, start);
+            assert!(!table.note_escalation(&w, LIMIT), "below the limit");
+            table.repark_applied(&w, start);
+            assert!(table.note_escalation(&w, LIMIT));
+            assert!(!table.note_escalation(&w, LIMIT), "already noted");
+            assert!(table.reparks(&w) >= LIMIT, "re-parking must not resume");
+        };
+        table.insert(w.clone(), frame(), None);
+        undo_reparks(&mut table);
+        table.stayed_parked(&w, start + PARK_SETTLE_GRACE);
+        undo_reparks(&mut table);
+        table.displays_changed();
+        undo_reparks(&mut table);
     }
 
     #[test]

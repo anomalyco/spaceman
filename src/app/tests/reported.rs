@@ -75,6 +75,7 @@ mod slow_float_departure;
 mod slow_float_switch;
 mod space_return_layout;
 mod step_dragged_pin;
+mod strip_keeps_escalating;
 mod tall_float_round_trip;
 mod unhide_multi_window_app;
 mod verify_drag_gap_reload;

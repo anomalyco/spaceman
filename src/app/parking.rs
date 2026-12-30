@@ -481,12 +481,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !unhide_return && self.parked.reparks(window) >= REPARK_ATTEMPT_LIMIT {
             // The app undoes every park. Fighting on would flicker forever;
             // honor the reappearance instead (re-home, then exempt it from
-            // parking if it keeps happening).
-            log_event!(
-                "re-park escalation: {:?} will not stay parked after {} attempts",
-                window,
-                REPARK_ATTEMPT_LIMIT
-            );
+            // parking if it keeps happening). A window that keeps only a strip on
+            // screen (iPhone Mirroring) is centered on no display, so it stays
+            // parked and returns here every cycle; log it once.
+            if self.parked.note_escalation(window, REPARK_ATTEMPT_LIMIT) {
+                log_event!(
+                    "re-park escalation: {:?} will not stay parked after {} attempts",
+                    window,
+                    REPARK_ATTEMPT_LIMIT
+                );
+            }
             return context
                 .visible
                 .iter()
