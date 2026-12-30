@@ -178,6 +178,10 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   via `Spacing.untile`), `Engine.accept` keeps the recalled tree if it already shows those cells
   (`layout_shows_cells`) and otherwise adopts the on-screen tree, syncing any missing,
   not-yet-retired saved slot beside it and clearing `fit`.
+- **Upstream `57be2d0c` (`#1057`, fixing `#1056`):** `park_table_note_escalation` moves a parked
+  window's consecutive undone re-park count one past `REPARK_ATTEMPT_LIMIT` so `re-park escalation`
+  is logged once per run of undone re-parks (reset when the window stays parked or displays change),
+  even after the 2 s settle grace expires on an unmatched window or a failed unpark commit.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).

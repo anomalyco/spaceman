@@ -251,10 +251,14 @@ priv fn repark_drifted_window(
     if !unhide_return && park_table_reparks(runtime.parked, window) >= REPARK_ATTEMPT_LIMIT {
         // The app undoes every park. Fighting on would flicker forever; honor
         // the reappearance instead (re-home, then exempt it from parking if it
-        // keeps happening).
-        Backend.log(
-            "re-park escalation: $window will not stay parked after $REPARK_ATTEMPT_LIMIT attempts",
-        )
+        // keeps happening). Log once per run of undone re-parks so a window
+        // that stays unmatched across settle-grace windows cannot spam the log
+        // (#1056 / #1057).
+        if park_table_note_escalation(mut runtime.parked, window, REPARK_ATTEMPT_LIMIT) {
+            Backend.log(
+                "re-park escalation: $window will not stay parked after $REPARK_ATTEMPT_LIMIT attempts",
+            )
+        }
         let visible_outputs = std.Vec.with_capacity<spaceman.Rect>(visible.len())
         for resolved in visible {
             visible_outputs.push(resolved.output)

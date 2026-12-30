@@ -432,6 +432,36 @@ priv fn park_table_reparks(table: ParkTable, window: spaceman.PhysicalWindowId) 
     }
 }
 
+/// Notes that the app undid all `limit` re-parks in a row. Returns `true` only the first time:
+/// the count moves one past `limit`, so anything that resets the count (staying parked or a
+/// display change) also lets the next escalation be logged.
+priv fn park_table_note_escalation(
+    mut table: ParkTable,
+    window: spaceman.PhysicalWindowId,
+    limit: u8,
+) -> bool {
+    let .Some(record) = table.records.remove(window) else {
+        return false
+    }
+    let noted = match record.phase {
+        .Resting { reparks } if reparks == limit => {
+            record.phase = .Resting { reparks: std.u8.saturating_add(limit, 1u8) }
+            true
+        }
+        .Settling { issued_at, reparks, from } if reparks == limit => {
+            record.phase = .Settling {
+                issued_at
+                reparks: std.u8.saturating_add(limit, 1u8)
+                from
+            }
+            true
+        }
+        .Resting | .Settling | .Restoring => false
+    }
+    table.records.insert(window, move record)
+    noted
+}
+
 /// The displays changed: every parked window is due a re-park against them, and earlier undone
 /// re-parks no longer count. Returns whether one was already due.
 priv fn park_table_displays_changed(mut table: ParkTable) -> bool {
