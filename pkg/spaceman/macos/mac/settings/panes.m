@@ -551,9 +551,11 @@ static void sm_settings_build_general(SmSettingsPaneView *v) {
 /* Layout                                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* Slider reach for every gap (oracle `SLIDER_MAX`); `config.toml` takes more (48 between
- * windows, 128 at an edge) and the rows show such values as out of range. */
+/* Slider reach: 32 pt between windows (oracle `SLIDER_MAX`) and 64 pt at screen edges;
+ * `config.toml` takes more (48 between windows, 128 at an edge) and the rows show such
+ * values as out of range. */
 #define SM_LAYOUT_GAP_MAX 32
+#define SM_LAYOUT_EDGE_GAP_MAX 64
 
 typedef NS_ENUM(NSInteger, SmSpacingField) {
     SmSpacingInner = 0,
@@ -646,8 +648,8 @@ static SmSettingsCommitBlock sm_spacing_commit_block(SmSpacingField field) {
     };
 }
 
-static SmSettingsSliderRange sm_gap_range(int32_t value, BOOL mixed) {
-    SmSettingsSliderRange r = { value, 0, SM_LAYOUT_GAP_MAX, 1, 0, SmSettingsSliderPoints, mixed };
+static SmSettingsSliderRange sm_gap_range(int32_t value, int32_t max_value, BOOL mixed) {
+    SmSettingsSliderRange r = { value, 0, max_value, 1, 0, SmSettingsSliderPoints, mixed };
     return r;
 }
 
@@ -980,7 +982,7 @@ static void sm_settings_build_layout(SmSettingsPaneView *v) {
     sm_b_end_card(v);
 
     sm_b_begin_card(v, @"Window gaps");
-    SmSettingsSliderRange innerRange = sm_gap_range(m.gapInner, NO);
+    SmSettingsSliderRange innerRange = sm_gap_range(m.gapInner, SM_LAYOUT_GAP_MAX, NO);
     NSRect innerRow = sm_b_row(v, sm_slider_row_h(innerRange, nil));
     sm_b_slider_row(v, innerRow, @"gap.inner", @"rectangle.split.2x1", @"Between windows", nil,
         innerRange, sm_spacing_commit_block(SmSpacingInner));
@@ -991,7 +993,7 @@ static void sm_settings_build_layout(SmSettingsPaneView *v) {
     BOOL open = choice != nil ? choice.boolValue : !uniform;
     NSString *edgeDetail = uniform ? nil
         : [NSString stringWithFormat:@"Top %d · Bottom %d · Left %d · Right %d", m.gapTop, m.gapBottom, m.gapLeft, m.gapRight];
-    SmSettingsSliderRange edgeRange = sm_gap_range(m.gapTop, !uniform);
+    SmSettingsSliderRange edgeRange = sm_gap_range(m.gapTop, SM_LAYOUT_EDGE_GAP_MAX, !uniform);
     BOOL edgeOutOfRange = v.drafts[@"slider.gap.edges"] == nil && sm_slider_out_of_range(edgeRange);
     NSRect edgeRow = sm_b_row(v, sm_slider_row_h(edgeRange, edgeDetail));
     sm_b_slider_row(v, edgeRow, @"gap.edges", @"rectangle.dashed", @"Screen edges", edgeDetail,
@@ -1003,7 +1005,7 @@ static void sm_settings_build_layout(SmSettingsPaneView *v) {
     CGFloat heights[4];
     CGFloat blockH = 0.0;
     for (NSUInteger i = 0; i < 4; i++) {
-        heights[i] = sm_slider_row_h(sm_gap_range(values[i], NO), nil);
+        heights[i] = sm_slider_row_h(sm_gap_range(values[i], SM_LAYOUT_EDGE_GAP_MAX, NO), nil);
         blockH += heights[i];
     }
     NSRect block = sm_b_disclose_begin(v, @"dis.layout.edges", open, blockH);
@@ -1021,7 +1023,8 @@ static void sm_settings_build_layout(SmSettingsPaneView *v) {
                     sm_settings_hairline(ctx, er.origin.x + inset, er.origin.y, er.size.width - inset - SM_DS_ROW_PX, pv.pal.row_sep);
                 }];
             }
-            sm_b_slider_row(v, er, keys[i], symbols[i], titles[i], nil, sm_gap_range(values[i], NO),
+            sm_b_slider_row(v, er, keys[i], symbols[i], titles[i], nil,
+                sm_gap_range(values[i], SM_LAYOUT_EDGE_GAP_MAX, NO),
                 sm_spacing_commit_block(fields[i]));
             y += heights[i];
         }

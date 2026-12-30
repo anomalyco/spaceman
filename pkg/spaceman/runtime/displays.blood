@@ -35,10 +35,77 @@ priv fn display_watch_lost_displays(watch: DisplayWatch) -> [spaceman.Rect] {
     watch.lost.view_of()
 }
 
+/// Resolves spacing for `display` by layering global -> role -> exact name -> exact ID (UUID).
+priv fn spacing_for_display(
+    config: spaceman.config.Config,
+    outputs: DisplayOutputs,
+    display: DisplayOutput,
+) -> spaceman.Spacing {
+    let spacing = config.spacing()
+    if !config.has_display_gaps() {
+        return spacing
+    }
+    let role: Option<spaceman.DisplaySelector> = if display.is_main {
+        .Some(.Main)
+    } else if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+        .Some(.Secondary)
+    } else {
+        .None
+    }
+    if role is .Some(selector) {
+        if config.display_gaps_for(selector) is .Some(gaps) {
+            spacing = spacing.with_gaps(gaps)
+        }
+    }
+    if !display.name.is_empty() {
+        if config.display_gaps_for(.Preferred(display.name.clone())) is .Some(gaps) {
+            spacing = spacing.with_gaps(gaps)
+        }
+    }
+    if !display.id.is_empty() && display.id != display.name {
+        if config.display_gaps_for(.Preferred(display.id.clone())) is .Some(gaps) {
+            spacing = spacing.with_gaps(gaps)
+        }
+    }
+    spacing
+}
+
+/// Resolves spacing for the display in `outputs` whose frame equals `output`, or global spacing.
+/// Layers global -> role (`main` / first non-main `secondary`) -> exact name -> exact ID (UUID).
+pub fn DisplayOutputs.spacing_for(
+    outputs: DisplayOutputs,
+    config: spaceman.config.Config,
+    output: spaceman.Rect,
+) -> spaceman.Spacing {
+    if config.has_display_gaps() {
+        for display in outputs.displays() {
+            if display.frame == output {
+                return spacing_for_display(config, outputs, display)
+            }
+        }
+    }
+    config.spacing()
+}
+
+/// Marks every workspace slot as needing a zero-tolerance layout pass after a spacing change.
+priv fn mark_all_exact_spacing(mut runtime: WorkspaceRuntime) {
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        let _ = runtime.exact_spacing_workspaces.insert(workspace)
+    }
+}
+
 /// How tiles fill `output`: its frame with the configured gaps, padding, width cap and layout.
 priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spaceman.Settings {
+    let spacing = if runtime.config.has_display_gaps() {
+        match runtime.displays.known {
+            .Some(outputs) => outputs.spacing_for(runtime.config, output)
+            .None => runtime.config.spacing()
+        }
+    } else {
+        runtime.config.spacing()
+    }
     spaceman.Settings.for_output(output)
-        .with_spacing(runtime.config.spacing())
+        .with_spacing(spacing)
         .with_layout(runtime.config.layout())
 }
 
@@ -92,6 +159,11 @@ priv fn runtime_note_outputs(
         }
         .None => false
     }
+    let display_gaps_changed = runtime.config.has_display_gaps()
+        && match runtime.displays.known {
+            .Some(known) => !std.slice.eq(known.displays(), outputs.displays())
+            .None => false
+        }
     if changed {
         // Keep what went away: a window still sitting there, on no remaining
         // display, was stranded by the change rather than hidden by its app.
@@ -140,6 +212,9 @@ priv fn runtime_note_outputs(
         }
     }
     runtime.displays.known = .Some(outputs.clone())
+    if display_gaps_changed {
+        mark_all_exact_spacing(mut runtime)
+    }
     if first_seen || changed || runtime.config.per_display_workspaces() {
         sync_display_pools(mut runtime, outputs)
     }

@@ -2479,3 +2479,243 @@ test "layout: focused pinned float commands act on the display showing the pin" 
         assert runtime.workspaces.engine(one).root_axis() == one_axis
     }
 }
+
+test "layout: per-display gaps apply different top gaps on main and secondary" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_win = test_window(10)
+        let sec_win = test_window(20)
+        let config = test_parse_config(
+            "version = 1\n[settings.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 40\n",
+        )
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.frames.insert(main_win, test_rect(0, 0, 1000, 800))
+            s.frames.insert(sec_win, test_rect(1000, 0, 1000, 800))
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+        runtime.workspaces.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), main_win))
+        }
+        runtime.workspaces.with_engine(test_ws(6)) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(2), sec_win))
+        }
+
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), outputs.displays()[0].frame)
+        let _ = layout_workspace(mut runtime, test_ws(6), outputs.displays()[1].frame)
+
+        let main_frame = test_frame_of(main_win)
+        let sec_frame = test_frame_of(sec_win)
+        assert main_frame == test_rect(0, 5, 1000, 795)
+        assert sec_frame == test_rect(1000, 40, 1000, 760)
+        assert sec_frame.y - main_frame.y == 35
+    }
+}
+
+test "layout: per-display gaps match secondary only on first non-main and layer precedence" {
+    provide { Backend.Memory } {
+        let outputs = test_three_outputs()
+        let config = test_parse_config(
+            "version = 1\n[settings]\nsingle_window_max_width = 900\n[settings.gaps]\ninner = 4\ntop = 5\nbottom = 6\nleft = 7\nright = 8\n[settings.displays.secondary.gaps]\nouter = 20\ntop = 40\n[settings.displays.Secondary.gaps]\nleft = 11\nbottom = 0\n[settings.displays.secondary-id.gaps]\ntop = 0\ninner = 10\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+
+        // Main inherits global gaps.
+        assert layout_settings(runtime, outputs.displays()[0].frame).spacing == spaceman.Spacing {
+            inner: 4
+            top: 5
+            bottom: 6
+            left: 7
+            right: 8
+            single_window_max_width: 900
+            single_window_max_height: 0
+        }
+        // Secondary layers global -> role (outer=20, top=40) -> name (left=11, bottom=0) -> UUID (top=0, inner=10).
+        assert layout_settings(runtime, outputs.displays()[1].frame).spacing == spaceman.Spacing {
+            inner: 10
+            top: 0
+            bottom: 0
+            left: 11
+            right: 20
+            single_window_max_width: 900
+            single_window_max_height: 0
+        }
+        // Third display does NOT match `secondary`; it keeps global gaps.
+        assert layout_settings(runtime, outputs.displays()[2].frame).spacing == spaceman.Spacing {
+            inner: 4
+            top: 5
+            bottom: 6
+            left: 7
+            right: 8
+            single_window_max_width: 900
+            single_window_max_height: 0
+        }
+
+        // Third display accepts its own name and UUID overrides (UUID beats name).
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[settings.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 40\n[settings.displays.Projector.gaps]\ntop = 15\nbottom = 12\n[settings.displays.third-id.gaps]\ntop = 25\n",
+        ))
+        assert layout_settings(runtime, outputs.displays()[2].frame).spacing == spaceman.Spacing {
+            top: 25
+            bottom: 12
+        }
+    }
+}
+
+test "layout: per-display gaps replace_config and role swap trigger exact spacing within tolerance" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_win = test_window(10)
+        let sec_win = test_window(20)
+        let initial = test_parse_config(
+            "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 5\n",
+        )
+        // Unknown display frame falls back to global spacing via the shared resolver.
+        assert outputs.spacing_for(initial, test_rect(5000, 0, 800, 600)) == spaceman.Spacing.none()
+        assert outputs.spacing_for(initial, outputs.displays()[0].frame) == spaceman.Spacing { top: 5 }
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.frames.insert(main_win, test_rect(0, 5, 1000, 795))
+            s.frames.insert(sec_win, test_rect(1000, 5, 1000, 795))
+        }
+        let runtime = test_runtime_with_config(move initial)
+        // Startup with only display_gaps (global spacing is none) still seeds exact spacing.
+        assert runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
+        runtime.note_outputs(outputs)
+        runtime.workspaces.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), main_win))
+        }
+        runtime.workspaces.with_engine(test_ws(6)) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(2), sec_win))
+        }
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), outputs.displays()[0].frame)
+        let _ = layout_workspace(mut runtime, test_ws(6), outputs.displays()[1].frame)
+        assert !runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
+        assert !runtime.exact_spacing_workspaces.contains(test_ws(6))
+
+        // Changing only display_gaps by 2 pt (within DEFAULT_FRAME_TOLERANCE = 2) marks exact spacing and moves the tile.
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n[settings.displays.replacement-id.gaps]\ntop = 7\n",
+        ))
+        assert runtime.exact_spacing_workspaces.contains(test_ws(6))
+        let _ = layout_workspace(mut runtime, test_ws(6), outputs.displays()[1].frame)
+        assert test_frame_of(sec_win) == test_rect(1000, 7, 1000, 793)
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), outputs.displays()[0].frame)
+        assert !runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
+        assert !runtime.exact_spacing_workspaces.contains(test_ws(6))
+
+        // Swapping is_main with identical frames re-seeds exact spacing and updates both tiles (2 pt diff).
+        let swapped = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: false
+            },
+            DisplayOutput {
+                id: "secondary-id"
+                name: "Secondary"
+                frame: test_rect(1000, 0, 1000, 800)
+                is_main: true
+            },
+        ])
+        runtime.note_outputs(swapped)
+        assert runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
+        assert runtime.exact_spacing_workspaces.contains(test_ws(6))
+        let _ = layout_workspace(mut runtime, spaceman.WorkspaceId.one(), swapped.displays()[0].frame)
+        let _ = layout_workspace(mut runtime, test_ws(6), swapped.displays()[1].frame)
+        assert test_frame_of(main_win) == test_rect(0, 7, 1000, 793)
+        assert test_frame_of(sec_win) == test_rect(1000, 5, 1000, 795)
+
+        // Replacing a display with a new ID at the same frame re-seeds exact spacing (2 pt diff: 5 -> 7).
+        let replaced = test_outputs_from([
+            DisplayOutput {
+                id: "main-id"
+                name: "Main"
+                frame: test_rect(0, 0, 1000, 800)
+                is_main: false
+            },
+            DisplayOutput {
+                id: "replacement-id"
+                name: "Secondary"
+                frame: test_rect(1000, 0, 1000, 800)
+                is_main: true
+            },
+        ])
+        runtime.note_outputs(replaced)
+        assert runtime.exact_spacing_workspaces.contains(test_ws(6))
+        let _ = layout_workspace(mut runtime, test_ws(6), replaced.displays()[1].frame)
+        assert test_frame_of(sec_win) == test_rect(1000, 7, 1000, 793)
+    }
+}
+
+test "layout: move_workspace applies target display gaps including a 2 pt difference" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let win = test_window(10)
+        let config = test_parse_config(
+            "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n",
+        )
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.focused = .Some(win)
+            s.frontmost = .Some(win.app)
+            s.frames.insert(win, test_rect(0, 5, 1000, 795))
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+        runtime.workspaces.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), win))
+        }
+        runtime.exact_spacing_workspaces.clear()
+
+        // Pre-place the window within 2 pt of the target frame on secondary so tolerance would skip it
+        // unless move_workspace_to_display marks exact spacing.
+        Backend.TestControl.set_frame(win, test_rect(1000, 5, 1000, 795))
+        let status = LayoutSuite.run_action(
+            mut runtime,
+            .MoveWorkspaceToDisplay(.Selector(.Secondary)),
+            outputs,
+        )
+        assert status.failed == 0
+        assert test_frame_of(win) == test_rect(1000, 7, 1000, 793)
+    }
+}
+
+test "layout: per-display gaps mark exact spacing on hidden cross-display move and monitor reassignment" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let win = test_window(10)
+        let config = test_parse_config(
+            "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\"\n[[workspaces]]\nworkspace = 7\nmonitor = \"secondary\"\n",
+        )
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.focused = .Some(win)
+            s.frontmost = .Some(win.app)
+            s.frames.insert(win, test_rect(0, 5, 1000, 795))
+        }
+        let runtime = test_runtime_with_config(move config)
+        runtime.note_outputs(outputs)
+        assert !is_workspace_visible(runtime, test_ws(7), outputs)
+        runtime.workspaces.with_engine(spaceman.WorkspaceId.one()) { engine =>
+            engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId.new(1), win))
+        }
+        runtime.exact_spacing_workspaces.clear()
+
+        // Moving a tile from main (ws 1) to hidden ws 7 on secondary marks ws 7 for exact spacing.
+        let moved = LayoutSuite.run_action(mut runtime, .MoveFocused(test_ws(7)), outputs)
+        assert moved.failed == 0
+        assert runtime.exact_spacing_workspaces.contains(test_ws(7))
+
+        // Reassigning hidden ws 7 back to main without changing display_gaps also marks ws 7 exact.
+        runtime.exact_spacing_workspaces.clear()
+        runtime.replace_config(test_parse_config(
+            "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\"\n[[workspaces]]\nworkspace = 7\nmonitor = \"main\"\n",
+        ))
+        assert runtime.exact_spacing_workspaces.contains(test_ws(7))
+        assert !runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
+    }
+}

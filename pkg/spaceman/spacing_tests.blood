@@ -361,3 +361,66 @@ test "resize to sets the window frame through gaps" {
     assert tiles[0].1.x == settings.usable().x
     assert sample_spacing_right(tiles[2].1) == sample_spacing_right(settings.usable())
 }
+
+test "spacing gaps layers inner, outer, and explicit zero edges while keeping single caps" {
+    let empty = Spacing.Gaps {}
+    assert empty.is_empty()
+    assert !(Spacing.Gaps { top: .Some(0) }).is_empty()
+    assert !(Spacing.Gaps { inner: .Some(0) }).is_empty()
+    assert !(Spacing.Gaps { outer: .Some(0) }).is_empty()
+
+    let base = Spacing {
+        inner: 8
+        top: 5
+        bottom: 6
+        left: 7
+        right: 9
+        single_window_max_width: 1600
+        single_window_max_height: 1000
+    }
+    assert base.with_gaps(empty) == base
+
+    let partial = base.with_gaps(Spacing.Gaps {
+        inner: .Some(12)
+        top: .Some(40)
+        left: .Some(0)
+    })
+    assert partial == Spacing {
+        inner: 12
+        top: 40
+        bottom: 6
+        left: 0
+        right: 9
+        single_window_max_width: 1600
+        single_window_max_height: 1000
+    }
+
+    let with_outer = base.with_gaps(Spacing.Gaps {
+        outer: .Some(20)
+        top: .Some(0)
+        right: .Some(32)
+    })
+    assert with_outer == Spacing {
+        inner: 8
+        top: 0
+        bottom: 20
+        left: 20
+        right: 32
+        single_window_max_width: 1600
+        single_window_max_height: 1000
+    }
+
+    let zero_all = base.with_gaps(Spacing.Gaps {
+        inner: .Some(0)
+        outer: .Some(0)
+    })
+    assert zero_all == Spacing {
+        inner: 0
+        top: 0
+        bottom: 0
+        left: 0
+        right: 0
+        single_window_max_width: 1600
+        single_window_max_height: 1000
+    }
+}

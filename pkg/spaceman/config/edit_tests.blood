@@ -546,6 +546,68 @@ test "spacing edits respect existing gaps.outer, validate bounds, and prune empt
     assert invalid is .Err(_)
 }
 
+test "spacing and hud edits preserve per-display gap overrides" {
+    let source = "version = 1\n\n[settings]\nhud = true\n\n[settings.displays.secondary.gaps]\ntop = 40\n\n[settings.displays.\"Built-in Retina Display\".gaps]\ntop = 0\ninner = 6\n"
+    let with_gaps = apply_edit(source, .SetSpacing {
+        spacing: spaceman.Spacing { inner: 8, top: 5 }
+    })?
+    assert with_gaps.config.spacing() == spaceman.Spacing { inner: 8, top: 5 }
+    assert with_gaps.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    assert with_gaps.config.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+        inner: .Some(6)
+        top: .Some(0)
+    })
+
+    let cleared = apply_edit(with_gaps.source, .SetSpacing {
+        spacing: spaceman.Spacing.none()
+    })?
+    assert cleared.config.spacing() == spaceman.Spacing.none()
+    assert !cleared.source.contains("[settings.gaps]")
+    assert cleared.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    assert cleared.config.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+        inner: .Some(6)
+        top: .Some(0)
+    })
+
+    let hud_off = apply_edit(cleared.source, .SetHud { state: .Off })?
+    assert !hud_off.config.hud()
+    assert hud_off.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    assert hud_off.config.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+        inner: .Some(6)
+        top: .Some(0)
+    })
+
+    // Also when there is no explicit [settings] header, clearing [settings.gaps] keeps overrides.
+    let no_header = "version = 1\n\n[settings.gaps]\ntop = 10\n\n[settings.displays.secondary.gaps]\ntop = 40\n\n[settings.displays.\"Built-in Retina Display\".gaps]\ntop = 0\n"
+    let no_header_cleared = apply_edit(no_header, .SetSpacing {
+        spacing: spaceman.Spacing.none()
+    })?
+    assert !no_header_cleared.source.contains("[settings.gaps]")
+    assert no_header_cleared.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    assert no_header_cleared.config.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+        top: .Some(0)
+    })
+
+    // SetHud when only [settings.displays.*] tables exist (no [settings] header).
+    let displays_only_hud = apply_edit(no_header_cleared.source, .SetHud { state: .Off })?
+    assert !displays_only_hud.config.hud()
+    assert displays_only_hud.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    assert displays_only_hud.config.display_gaps_for(.Preferred("Built-in Retina Display")) == .Some(spaceman.Spacing.Gaps {
+        top: .Some(0)
+    })
+
+    // Inline displays = { ... } survives spacing and HUD edits.
+    let inline_source = "version = 1\n\n[settings]\ndisplays = { secondary = { gaps = { top = 40 } } }\n"
+    let inline_spaced = apply_edit(inline_source, .SetSpacing {
+        spacing: spaceman.Spacing { top: 5 }
+    })?
+    assert inline_spaced.config.spacing() == spaceman.Spacing { top: 5 }
+    assert inline_spaced.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+    let inline_hud = apply_edit(inline_spaced.source, .SetHud { state: .Off })?
+    assert !inline_hud.config.hud()
+    assert inline_hud.config.display_gaps_for(.Secondary) == .Some(spaceman.Spacing.Gaps { top: .Some(40) })
+}
+
 test "toggle workspace launch handles string, array, monitor preservation, and sole named workspace" {
     let ws2 = spaceman.WorkspaceId.two()
     let one = apply_edit("version = 1\n", .ToggleWorkspaceLaunch {
