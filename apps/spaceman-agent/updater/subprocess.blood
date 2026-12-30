@@ -573,6 +573,7 @@ priv fn run_internal_update_stage_with(
         .Some(channel) => channel.to_str()
         .None => config.channel.clone()
     }
+    let leaving_beta = (args.home_channel is .Some(.Beta)) && config.channel != "beta"
     if args.confirmed_sha256.is_some() && home_channel == config.channel {
         let _ = emit_updater_event(.Error {
             message: "channel switch confirmation is only valid for cross-channel updates"
@@ -714,6 +715,13 @@ priv fn run_internal_update_stage_with(
     }
     match try release.apply(mut stage) {
         .Ok(.Applied) => {
+            if leaving_beta {
+                if clear_beta_channel_override(args.updates_dir) is .Err(clear_message) {
+                    std.sys.Stdio.eprintln(
+                        "updater beta-channel-override cleanup failed: $clear_message",
+                    )
+                }
+            }
             finish_stage_cleanup(move stage, args.updates_dir, stage_dir)
             let _ = emit_updater_event(.Applied { version })
             0u8

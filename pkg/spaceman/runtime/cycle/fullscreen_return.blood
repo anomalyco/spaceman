@@ -86,7 +86,7 @@ priv fn accept_scoped_observation(
     scoped_observation: spaceman.NativeObservation,
     settings: spaceman.Settings,
     move non_tab_windows: std.BTreeSet<spaceman.PhysicalWindowId>,
-) -> spaceman.Reconciliation fails { Error } {
+) -> spaceman.Reconciliation needs { Backend } fails { Error } {
     let recalled_tiles = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.RememberedTile>()
     for app_observation in scoped_observation.applications {
         if app_observation is .Complete { windows, .. } {
@@ -106,8 +106,30 @@ priv fn accept_scoped_observation(
             }
         }
     }
+    // Memory stops updating while tiling is paused, so at startup windows that
+    // already fill the display are a newer layout than the one it holds (#1041).
+    let keep_on_screen: spaceman.Engine.OnScreenLayout = .Ignore
+    if memory_in_startup(runtime.memory, Backend.now()) {
+        for app_observation in scoped_observation.applications {
+            if app_observation is .Complete { windows, .. } {
+                for window in windows {
+                    if memory_recalled(runtime.memory, window.id) is .Some(recalled)
+                        && recalled.workspace == workspace
+                        && !recalled.floating
+                    {
+                        keep_on_screen = .Keep
+                        break
+                    }
+                }
+            }
+            if keep_on_screen == .Keep {
+                break
+            }
+        }
+    }
     let outcome: std.Result<spaceman.Reconciliation, spaceman.StaleCycle> =
         runtime.workspaces.with_engine(workspace) { engine =>
+            engine.set_keep_on_screen(keep_on_screen)
             engine.set_non_tab_windows(non_tab_windows.clone())
             engine.set_recalled_tiles(recalled_tiles.clone(), known_bundles.clone())
             try engine.accept(ticket, scoped_observation, settings)

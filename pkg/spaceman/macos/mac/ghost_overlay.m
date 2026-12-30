@@ -17,6 +17,7 @@
  */
 #include "internal.h"
 #include "overlay_panel.h"
+#include "overlay_draw.h"
 #include "spaceman_mac_test.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -782,7 +783,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
     if (!_hasRealIcon && iconSize > 0.0) {
         _fallbackLayer.cornerRadius = MAX(4.0, round(iconSize * 0.225));
         _fallbackLayer.borderWidth = 1.0 / MAX(1.0, _scale);
-        CGFloat initFontSize = MAX(9.0, iconSize * 0.42);
+        CGFloat initFontSize = sm_draw_font_size(MAX(9.0, iconSize * 0.42));
         NSFont *initFont = [NSFont systemFontOfSize:initFontSize weight:NSFontWeightSemibold];
         NSAttributedString *initAttr = [[NSAttributedString alloc]
             initWithString:sm_ghost_initial(_displayName)

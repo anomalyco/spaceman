@@ -51,6 +51,7 @@ pub struct Engine {
     priv evidence: Reconciliation.Evidence
     priv recalled_tiles: std.BTreeMap<PhysicalWindowId, RememberedTile>
     priv known_bundles: std.BTreeMap<AppInstanceId, str>
+    priv keep_on_screen: Engine.OnScreenLayout
     priv revision: u64
     priv next_cycle: u64
     priv pending: Option<CycleTicket>
@@ -67,6 +68,7 @@ pub fn Engine.default() -> Engine {
         evidence: Reconciliation.Evidence.default()
         recalled_tiles: std.BTreeMap.new()
         known_bundles: std.BTreeMap.new()
+        keep_on_screen: .Ignore
         revision: 0
         next_cycle: 0
         pending: .None
@@ -348,6 +350,12 @@ pub fn Engine.accept(
             }
         }
     }
+    let keep_on_screen = std.mem.replace(mut engine.keep_on_screen, .Ignore)
+    let on_screen: Option<(LayoutTree, Vec<(SlotId, Rect)>)> = if keep_on_screen == .Keep {
+        engine_on_screen_layout(engine, observation, result.model.workspace.slots, settings)
+    } else {
+        .None
+    }
     let shown = engine_shown_fit_tree(engine.fit)
     let axis = engine.layout.root_axis()
     let focus = engine.insertion_focus
@@ -364,6 +372,7 @@ pub fn Engine.accept(
         engine.fit = .None
         engine.insertion_focus = engine_filter_focus(engine.insertion_focus, result.model)
     }
+    engine_adopt_on_screen_layout(mut engine, move on_screen, result.model.workspace.slots, settings)
     result.placements = engine_placements_for_display(engine, result.model, settings)
     engine.evidence.record(observation, result)
     engine.model = result.model.clone()

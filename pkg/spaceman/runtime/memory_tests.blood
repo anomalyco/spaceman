@@ -4,7 +4,7 @@
 /// Oracle sources (under `src/app/tests/`):
 /// - `memory.rs` (23 tests)
 /// - `restart_recall.rs` (11 tests)
-/// - `relaunch_layout.rs` (8 tests)
+/// - `relaunch_layout.rs` (9 tests, including upstream #1042)
 /// - `journal.rs` (9 tests)
 /// - `residency.rs` (3 recall and routing residency tests)
 namespace spaceman.runtime
@@ -1919,7 +1919,7 @@ test "memory: an ignored window at a parking spot is judged once" {
 }
 
 // ---------------------------------------------------------------------------
-// relaunch_layout.rs (8 tests)
+// relaunch_layout.rs (9 tests, including upstream #1042)
 // ---------------------------------------------------------------------------
 
 test "memory: main window and sidebar restore 70/30 split ratio after relaunch" {
@@ -2464,6 +2464,47 @@ test "memory: overlong neighbor bundle id is ignored so window memory stays vali
             return
         }
         assert saved.windows[0].tile.is_none()
+    }
+}
+
+/// #1041: tiling was off while the windows were rearranged, so memory held an older layout
+/// when an update relaunched Spaceman with them open. They stay where they are.
+test "memory: startup keeps open windows that fill the display over older memory" {
+    provide { Backend.Memory } {
+        let displays = test_outputs()
+        let left = test_rect(0, 0, 500, 800)
+        let right = test_rect(500, 0, 500, 800)
+        let main = MemorySuite.app_window(10, 1, 100)
+        let sidebar = MemorySuite.app_window(20, 1, 200)
+        let pair: Vec<(str, spaceman.PhysicalWindowId)> = [
+            ("com.example.Main", main),
+            ("com.example.Sidebar", sidebar),
+        ]
+        Backend.TestControl.set_frame(main, left)
+        Backend.TestControl.set_frame(sidebar, right)
+        let before = test_runtime()
+        before.restore_window_memory(spaceman.WindowMemory.default())
+        MemorySuite.sync_and_settle(mut before, pair.view_of(), main, displays)
+        let memory = before.memory.memory.clone()
+        assert !before.memory.memory.is_empty()
+        let main_was = test_frame_of(main)
+        let sidebar_was = test_frame_of(sidebar)
+
+        Backend.TestControl.reset_state()
+        Backend.TestControl.set_frame(main, sidebar_was)
+        Backend.TestControl.set_frame(sidebar, main_was)
+        Backend.TestControl.set_focused(.Some(main))
+        MemorySuite.set_running_for_pairs(pair.view_of())
+        Backend.TestControl.set_observation(.Some(MemorySuite.multi_app_observation(
+            pair.view_of(),
+            .Some(main),
+        )))
+        let after = test_runtime()
+        after.restore_window_memory(move memory)
+        let _ = test_cycle_ok(mut after, move displays)
+
+        assert test_frame_of(main) == sidebar_was
+        assert test_frame_of(sidebar) == main_was
     }
 }
 

@@ -1,0 +1,141 @@
+/// Reading a layout back from windows that already fill the display.
+namespace spaceman
+
+/// How far an edge may sit from its cell's: apps that size in character cells
+/// stop a little short of the frame they were given.
+priv const ON_SCREEN_EDGE_TOLERANCE: i32 = 16
+
+/// The layout whose tiles are `cells`, when two or more of them fill `canvas`
+/// with straight splits and no gaps or overlaps. `.None` for any other arrangement.
+priv fn layout_from_cells(canvas: Rect, cells: [(SlotId, Rect)]) -> Option<LayoutTree> {
+    if cells.len() < 2 {
+        return .None
+    }
+    let .Some(root) = split_region_from_cells(canvas, cells) else {
+        return .None
+    }
+    .Some(layout_tree_from_root(move root))
+}
+
+/// Whether `tree` already puts every one of `cells` where it is.
+priv fn layout_shows_cells(tree: LayoutTree, canvas: Rect, cells: [(SlotId, Rect)]) -> bool {
+    let placements = tree.placements(canvas)
+    cells.all { entry =>
+        let (slot, cell) = entry
+        placements.any { placed =>
+            let (id, frame) = placed
+            id == slot && cell_fills_region(cell, frame)
+        }
+    }
+}
+
+priv fn split_region_from_cells(area: Rect, cells: [(SlotId, Rect)]) -> Option<LayoutNode> {
+    if cells.len() == 1 {
+        let (slot, cell) = cells[0]
+        return if cell_fills_region(cell, area) {
+            .Some(.Leaf(slot))
+        } else {
+            .None
+        }
+    }
+    let longer = layout_longer_axis(area)
+    let other = longer.flipped()
+    if split_region_along_axis(area, longer, cells) is .Some(node) {
+        return .Some(move node)
+    }
+    split_region_along_axis(area, other, cells)
+}
+
+/// Cut `area` at every straight seam across `axis`.
+priv fn split_region_along_axis(
+    area: Rect,
+    axis: Axis,
+    cells: [(SlotId, Rect)],
+) -> Option<LayoutNode> {
+    let ordered = Vec.with_capacity<(SlotId, Rect)>(cells.len())
+    for entry in cells {
+        ordered.push(entry)
+    }
+    ordered.sort_by_key { entry => entry.1.leading(axis) }
+
+    let starts: Vec<i32> = []
+    let groups: Vec<Vec<(SlotId, Rect)>> = []
+    let current_start = area.leading(axis)
+    let current_cells: Vec<(SlotId, Rect)> = []
+    let reached: i64 = 0
+    let tolerance = ON_SCREEN_EDGE_TOLERANCE.to_i64()
+    for entry in ordered {
+        let (slot, cell) = entry
+        let start = cell.leading(axis)
+        let trail = rect_trailing_i64(cell, axis)
+        if current_cells.is_empty() {
+            current_start = area.leading(axis)
+            current_cells.push((slot, cell))
+            reached = trail
+        } else if start.to_i64() < reached - tolerance {
+            current_cells.push((slot, cell))
+            reached = std.num.max(reached, trail)
+        } else {
+            // A window short of its cell still starts where the cell does, so the
+            // next window's start is the seam.
+            starts.push(current_start)
+            groups.push(std.mem.take(mut current_cells))
+            current_start = start
+            current_cells.push((slot, cell))
+            reached = std.num.max(reached, trail)
+        }
+    }
+    if !current_cells.is_empty() {
+        starts.push(current_start)
+        groups.push(move current_cells)
+    }
+    if groups.len() < 2 {
+        return .None
+    }
+
+    let area_end = rect_trailing_i64(area, axis)
+    let children = Vec.with_capacity<LayoutChild>(groups.len())
+    for index in 0..groups.len() {
+        let start = starts[index]
+        let end = if index + 1 < starts.len() {
+            starts[index + 1].to_i64()
+        } else {
+            area_end
+        }
+        let length_i64 = end - start.to_i64()
+        if length_i64 < MIN_TILE_EXTENT.to_i64() || length_i64 > std.i32.MAX.to_i64() {
+            return .None
+        }
+        let length = length_i64.to_i32()
+        let part = match axis {
+            .Horizontal => Rect { x: start, width: length, ..area }
+            .Vertical => Rect { y: start, height: length, ..area }
+        }
+        let .Some(node) = split_region_from_cells(part, groups[index].view_of()) else {
+            return .None
+        }
+        children.push(layout_child(part.extent(axis).to_u32(), move node))
+    }
+    .Some(.Split {
+        axis
+        auto_axis: axis == layout_longer_axis(area)
+        children: move children
+    })
+}
+
+priv fn rect_trailing_i64(rect: Rect, axis: Axis) -> i64 {
+    rect.leading(axis).to_i64() + rect.extent(axis).to_i64()
+}
+
+priv fn cell_fills_region(cell: Rect, area: Rect) -> bool {
+    let tolerance = ON_SCREEN_EDGE_TOLERANCE.to_i64()
+    for axis in [Axis.Horizontal, .Vertical] {
+        let lead_diff = abs_diff_i32(cell.leading(axis), area.leading(axis))
+        let trail_delta = rect_trailing_i64(cell, axis) - rect_trailing_i64(area, axis)
+        let trail_diff = if trail_delta < 0 { -trail_delta } else { trail_delta }
+        if lead_diff > tolerance || trail_diff > tolerance {
+            return false
+        }
+    }
+    true
+}

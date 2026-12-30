@@ -5,8 +5,8 @@
  * everything else passes through to the windows below. Port of oracle
  * `agent/src/window_overlay.rs` and `agent/src/window_overlay/{card,chips,dim,glyphs,look,place}.rs`.
  *
- * The same `SmWoScene` drawing code renders the live panels and the offscreen preview
- * (`sm_preview_build_window_overlay`), which needs no window and no NSApp.
+ * Live panels and the offscreen preview share top-down scene coordinates and card
+ * drawing. Live panels host bottom-up layers; the preview needs no window or NSApp.
  *
  * Privacy: the card shows the app's icon and name, workspace labels and fixed control hints;
  * never a window title or document.
@@ -15,6 +15,7 @@
 #import "internal.h"
 #import "overlay_draw.h"
 #import "overlay_panel.h"
+#import <QuartzCore/QuartzCore.h>
 #include "spaceman_mac_test.h"
 
 #include <math.h>
@@ -949,6 +950,8 @@ static CGPoint wo_place(SmRect screen, SmRect window, CGSize size, NSArray<NSVal
 @implementation SmWoBox
 @end
 
+@class SmWoContentLayer;
+
 @interface SmWoCard : NSObject {
 @public
     SmWindowId window;
@@ -966,23 +969,18 @@ static CGPoint wo_place(SmRect screen, SmRect window, CGSize size, NSArray<NSVal
     SmSpring hint;
     WoControl pressed;
     SmSpring press;
-    /* Cached 4-layer card shadow (blur up to 80 pt), freed when the card leaves/deallocs. */
-    CGImageRef shadowImage;
-    size_t shadowWidthPx;
-    size_t shadowHeightPx;
-    uint32_t shadowScale;
+    SmDrawShadow *shadow;
+    BOOL contentDirty;
+    CALayer *dimLayer;
+    CALayer *poseLayer;
+    CALayer *shadowLayer;
+    SmWoContentLayer *contentLayer;
+    CGRect lastWash;
+    NSArray<NSValue *> *lastCovers;
 }
 @end
 
 @implementation SmWoCard
-
-- (void)dealloc {
-    if (shadowImage != NULL) {
-        CGImageRelease(shadowImage);
-        shadowImage = NULL;
-    }
-}
-
 @end
 
 #define WO_CARD_SHADOW_MAX_PT 1024.0
@@ -1007,61 +1005,68 @@ static void wo_draw_card_shadows_direct(CGContextRef ctx, CGRect rect, CGFloat s
     }
 }
 
-static void wo_draw_card_shadows(
-    CGContextRef ctx, CGRect rect, CGFloat hairline, CGFloat shadowScale, SmWoCard *card
-) {
-    uint32_t scale = card != NULL ? sm_draw_integer_scale(hairline, shadowScale) : 0u;
-    if (scale > 0u && rect.size.width > 0.0 && rect.size.height > 0.0
-        && rect.size.width <= WO_CARD_SHADOW_MAX_PT && rect.size.height <= WO_CARD_SHADOW_MAX_PT) {
-        long long rw = llround(rect.size.width * (CGFloat)scale);
-        long long rh = llround(rect.size.height * (CGFloat)scale);
-        if (rw > 0 && rh > 0) {
-            size_t w_px = (size_t)rw;
-            size_t h_px = (size_t)rh;
-            size_t pad_side = (size_t)WO_CARD_SHADOW_SIDE * (size_t)scale;
-            size_t pad_top = (size_t)WO_CARD_SHADOW_TOP * (size_t)scale;
-            size_t pad_bot = (size_t)WO_CARD_SHADOW_BOTTOM * (size_t)scale;
-            size_t bw = w_px + 2u * pad_side;
-            size_t bh = h_px + pad_top + pad_bot;
-            if (card->shadowImage == NULL || card->shadowWidthPx != w_px
-                || card->shadowHeightPx != h_px || card->shadowScale != scale) {
-                CGContextRef sc = sm_draw_create_shadow_bitmap(NULL, bw, bh, scale);
-                CGImageRef img = NULL;
-                if (sc != NULL) {
-                    CGRect local = CGRectMake(
-                        WO_CARD_SHADOW_SIDE, WO_CARD_SHADOW_TOP,
-                        (CGFloat)w_px / (CGFloat)scale, (CGFloat)h_px / (CGFloat)scale
-                    );
-                    wo_draw_card_shadows_direct(sc, local, (CGFloat)scale);
-                    img = CGBitmapContextCreateImage(sc);
-                    CGContextRelease(sc);
-                }
-                if (img != NULL) {
-                    if (card->shadowImage != NULL) {
-                        CGImageRelease(card->shadowImage);
-                    }
-                    card->shadowImage = img;
-                    card->shadowWidthPx = w_px;
-                    card->shadowHeightPx = h_px;
-                    card->shadowScale = scale;
-                }
-            }
-            if (card->shadowImage != NULL && card->shadowWidthPx == w_px
-                && card->shadowHeightPx == h_px && card->shadowScale == scale) {
-                CGFloat img_w = (CGFloat)bw / (CGFloat)scale;
-                CGFloat img_h = (CGFloat)bh / (CGFloat)scale;
-                CGFloat card_h = (CGFloat)h_px / (CGFloat)scale;
-                CGRect dst = CGRectMake(
-                    CGRectGetMidX(rect) - img_w / 2.0,
-                    CGRectGetMidY(rect) - card_h / 2.0 - WO_CARD_SHADOW_TOP,
-                    img_w, img_h
-                );
-                sm_draw_image_flipped(ctx, card->shadowImage, dst);
-                return;
+/* The broadest shadow is inset 20 pt and offset down 40 pt. Its straight sides
+ * reach constant alpha 100 pt from the corners horizontally, 140/60 vertically.
+ * Leave two extra points for interpolation across the edges of the strip.
+ * Stretch each long axis independently so even a very wide, short card stays small. */
+#define WO_SHADOW_CAP 102u
+#define WO_SHADOW_STRIP 2u
+#define WO_SHADOW_SPAN (2u * WO_SHADOW_CAP + WO_SHADOW_STRIP)
+
+static SmDrawShadow *wo_create_shadow(size_t w, size_t h, uint32_t scale) {
+    size_t bw = w + 2u * (size_t)WO_CARD_SHADOW_SIDE * scale;
+    size_t bh = h + (size_t)(WO_CARD_SHADOW_TOP + WO_CARD_SHADOW_BOTTOM) * scale;
+    CGContextRef bitmap = sm_draw_create_shadow_bitmap(NULL, bw, bh, scale);
+    if (bitmap == NULL) {
+        return nil;
+    }
+    CGRect rect = CGRectMake(WO_CARD_SHADOW_SIDE, WO_CARD_SHADOW_TOP, (CGFloat)w / scale, (CGFloat)h / scale);
+    wo_draw_card_shadows_direct(bitmap, rect, scale);
+    BOOL stretchX = w == WO_SHADOW_SPAN * scale;
+    BOOL stretchY = h == WO_SHADOW_SPAN * scale;
+    CGRect center = CGRectZero;
+    if (stretchX || stretchY) {
+        center = CGRectMake(stretchX ? WO_CARD_SHADOW_SIDE + WO_SHADOW_CAP : 0.0,
+                            stretchY ? WO_CARD_SHADOW_TOP + WO_SHADOW_CAP + 40.0 : 0.0,
+                            stretchX ? WO_SHADOW_STRIP : (CGFloat)bw / scale,
+                            stretchY ? WO_SHADOW_STRIP : (CGFloat)bh / scale);
+    }
+    SmDrawShadow *shadow = [[SmDrawShadow alloc] initWithBitmap:bitmap scale:scale center:center];
+    CGContextRelease(bitmap);
+    return shadow;
+}
+
+static SmDrawShadow *wo_card_shadow(SmWoCard *card, CGSize size, uint32_t scale) {
+    if (card == nil || scale == 0 || scale > 4 || !(size.width > 0 && size.height > 0)) {
+        return nil;
+    }
+    size_t span = WO_SHADOW_SPAN * scale;
+    size_t w = (size_t)llround(fmin(size.width * scale, span));
+    size_t h = (size_t)llround(fmin(size.height * scale, span));
+    if (w == 0 || h == 0) {
+        return nil;
+    }
+    SmDrawShadow *cached = card->shadow;
+    if (cached.scale == scale
+        && CGImageGetWidth(cached.image) == w + 2u * (size_t)WO_CARD_SHADOW_SIDE * scale
+        && CGImageGetHeight(cached.image) == h + (size_t)(WO_CARD_SHADOW_TOP + WO_CARD_SHADOW_BOTTOM) * scale) {
+        return cached;
+    }
+    if (w == span && h == span) {
+        /* Cards own the shared raster. The last departing card releases it. */
+        static __weak SmDrawShadow *prototypes[4];
+        @synchronized (SmWoCard.class) {
+            cached = prototypes[scale - 1];
+            if (cached == nil) {
+                cached = wo_create_shadow(w, h, scale);
+                prototypes[scale - 1] = cached;
             }
         }
+    } else {
+        cached = wo_create_shadow(w, h, scale);
     }
-    wo_draw_card_shadows_direct(ctx, rect, shadowScale);
+    card->shadow = cached;
+    return cached;
 }
 
 /* Bounding rect of a card including its largest outer drop shadow and hairline. */
@@ -1075,6 +1080,22 @@ static CGRect wo_card_shadow_bounds(CGRect rect) {
         rect.size.width + 2.0 * WO_CARD_SHADOW_SIDE,
         rect.size.height + WO_CARD_SHADOW_TOP + WO_CARD_SHADOW_BOTTOM
     );
+}
+
+static void wo_draw_card_shadows(
+    CGContextRef ctx, CGRect rect, CGFloat hairline, CGFloat shadowScale, SmWoCard *card
+) {
+    uint32_t scale = sm_draw_integer_scale(hairline, shadowScale);
+    SmDrawShadow *shadow = wo_card_shadow(card, rect.size, scale);
+    if (shadow == nil) {
+        wo_draw_card_shadows_direct(ctx, rect, shadowScale);
+        return;
+    }
+    CGRect box = wo_card_shadow_bounds(rect);
+    CGFloat w = round(rect.size.width * scale) / scale;
+    CGFloat h = round(rect.size.height * scale) / scale;
+    box = CGRectInset(box, (rect.size.width - w) / 2.0, (rect.size.height - h) / 2.0);
+    [shadow drawInContext:ctx rect:box];
 }
 
 static CGRect wo_card_rect_value(SmWoCard *card) {
@@ -1158,17 +1179,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     return nil;
 }
 
-- (CGRect)visualBounds {
-    CGRect out = CGRectNull;
-    for (SmWoCard *card in cards) {
-        out = CGRectUnion(out, wo_dim_bounds(card));
-        out = CGRectUnion(out, wo_card_shadow_bounds(wo_card_rect_value(card)));
-    }
-    return out;
-}
-
-/* Union of current and target bounds for all live cards so a traveling card expands its
- * panel once instead of reallocating backing stores on every spring frame. */
+/* Union of current and target bounds so a traveling card expands its panel once. */
 - (CGRect)panelBounds {
     CGRect out = CGRectNull;
     for (SmWoCard *card in cards) {
@@ -1178,14 +1189,6 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
         out = CGRectUnion(out, wo_card_shadow_bounds(wo_card_rect_target(card)));
     }
     return out;
-}
-
-- (CGRect)activeCardBounds {
-    SmWoCard *card = [self activeCard];
-    if (card == nil) {
-        return CGRectNull;
-    }
-    return wo_card_shadow_bounds(wo_card_rect_value(card));
 }
 
 /* Shows the card and dim for `display->windows[index]` (or none for `index < 0`). */
@@ -1219,6 +1222,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
                 sm_spring_snap(&box->spring, 0.0, WO_HOVER);
             }
         }
+        keep->contentDirty = YES;
         keep->model = model;
         keep->leaving = NO;
         keep->plan = wo_plan(model, display);
@@ -1248,6 +1252,9 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
             continue;
         }
         card->leaving = YES;
+        if (card->pressed.kind != WO_CONTROL_NONE || instant || reduced) {
+            card->contentDirty = YES;
+        }
         card->hotControl = kWoNoControl;
         card->pressed = kWoNoControl;
         bool snapLeave = (instant || reduced) ? true : false;
@@ -1281,6 +1288,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     if (card == nil || wo_control_equal(card->hotControl, control)) {
         return NO;
     }
+    card->contentDirty = YES;
     card->hotControl = control;
     if (control.kind != WO_CONTROL_NONE) {
         NSNumber *key = wo_control_key(control);
@@ -1312,6 +1320,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     if (card == nil) {
         return;
     }
+    card->contentDirty = YES;
     if (!card->press.initialized) {
         sm_spring_snap(&card->press, 0.0, WO_HOVER);
     }
@@ -1341,36 +1350,20 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     cards = kept;
 }
 
-- (BOOL)step:(double)dt dirtyRect:(CGRect *)outDirty {
+- (BOOL)step:(double)dt {
     BOOL moving = NO;
-    CGRect dirty = CGRectNull;
     NSMutableArray<SmWoCard *> *gone = nil;
     for (SmWoCard *card in cards) {
-        CGRect oldCard = wo_card_rect_value(card);
-        CGRect oldDim = wo_dim_bounds(card);
-        BOOL cardChanged = NO;
-        BOOL dimChanged = NO;
         BOOL innerChanged = NO;
-
-        SmSpring *cardPos[] = { &card->x, &card->y, &card->w, &card->h };
-        for (size_t i = 0; i < sizeof(cardPos) / sizeof(cardPos[0]); i++) {
-            if (wo_step_spring(cardPos[i], dt, SM_OVERLAY_EPS_POS, &moving)) {
-                cardChanged = YES;
-            }
+        SmSpring *positions[] = {
+            &card->x, &card->y, &card->w, &card->h,
+            &card->dimX, &card->dimY, &card->dimW, &card->dimH,
+        };
+        for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+            wo_step_spring(positions[i], dt, SM_OVERLAY_EPS_POS, &moving);
         }
-        SmSpring *dimPos[] = { &card->dimX, &card->dimY, &card->dimW, &card->dimH };
-        for (size_t i = 0; i < sizeof(dimPos) / sizeof(dimPos[0]); i++) {
-            if (wo_step_spring(dimPos[i], dt, SM_OVERLAY_EPS_POS, &moving)) {
-                dimChanged = YES;
-            }
-        }
-        if (wo_step_spring(&card->opacity, dt, SM_OVERLAY_EPS_UNIT, &moving)) {
-            cardChanged = YES;
-            dimChanged = YES;
-        }
-        if (wo_step_spring(&card->scale, dt, SM_OVERLAY_EPS_UNIT, &moving)) {
-            cardChanged = YES;
-        }
+        wo_step_spring(&card->opacity, dt, SM_OVERLAY_EPS_UNIT, &moving);
+        wo_step_spring(&card->scale, dt, SM_OVERLAY_EPS_UNIT, &moving);
         if (wo_step_spring(&card->hint, dt, SM_OVERLAY_EPS_UNIT, &moving)) {
             innerChanged = YES;
         }
@@ -1395,18 +1388,8 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
             }
         }
         BOOL removing = card->leaving && card->opacity.value <= 0.0 && card->opacity.target <= 0.0;
-        if (cardChanged || removing) {
-            dirty = CGRectUnion(dirty, wo_card_shadow_bounds(oldCard));
-            dirty = CGRectUnion(dirty, wo_card_shadow_bounds(wo_card_rect_value(card)));
-        } else if (innerChanged) {
-            CGRect cur = wo_card_rect_value(card);
-            if (cur.size.width > 0.0 && cur.size.height > 0.0) {
-                dirty = CGRectUnion(dirty, CGRectInset(cur, -2.0, -2.0));
-            }
-        }
-        if (dimChanged || removing) {
-            dirty = CGRectUnion(dirty, oldDim);
-            dirty = CGRectUnion(dirty, wo_dim_bounds(card));
+        if (innerChanged) {
+            card->contentDirty = YES;
         }
         if (removing) {
             if (gone == nil) {
@@ -1418,9 +1401,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     if (gone != nil) {
         [cards removeObjectsInArray:gone];
     }
-    if (outDirty != NULL) {
-        *outDirty = dirty;
-    }
+
     return moving;
 }
 
@@ -1486,7 +1467,7 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
 }
 
 /* The card's frosted body (oracle `look::glass`). */
-- (void)drawGlass:(CGRect)rect card:(SmWoCard *)card context:(CGContextRef)ctx {
+- (void)drawGlass:(CGRect)rect context:(CGContextRef)ctx {
     static CGGradientRef fill = NULL;
     static CGGradientRef border = NULL;
     static dispatch_once_t once;
@@ -1501,7 +1482,6 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
         border = CGGradientCreateWithColorComponents(sm_draw_srgb(), rim, locs, 2);
     });
     CGFloat hair = hairline;
-    wo_draw_card_shadows(ctx, rect, hair, shadowScale, card);
     CGPathRef body = sm_draw_create_round_path(rect, WO_CARD_RADIUS);
     if (body == NULL) {
         return;
@@ -1654,6 +1634,21 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     CGContextRestoreGState(ctx);
 }
 
+- (void)drawBody:(SmWoCard *)card rect:(CGRect)rect context:(CGContextRef)ctx {
+    [self drawGlass:rect context:ctx];
+    CGPathRef clip = sm_draw_create_round_path(rect, WO_CARD_RADIUS);
+    if (clip != NULL) {
+        CGContextAddPath(ctx, clip);
+        CGContextClip(ctx);
+        CGPathRelease(clip);
+    }
+    CGContextTranslateCTM(ctx, rect.origin.x, rect.origin.y);
+    [self drawHeader:card context:ctx];
+    for (SmWoItem *item in card->plan->items) {
+        [self drawItem:item card:card context:ctx];
+    }
+}
+
 - (void)drawCard:(SmWoCard *)card context:(CGContextRef)ctx {
     CGFloat alpha = sm_draw_clamp01(card->opacity.value);
     if (alpha <= 0.002 || card->plan == nil) {
@@ -1673,18 +1668,8 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     CGContextTranslateCTM(ctx, CGRectGetMidX(rect), CGRectGetMidY(rect));
     CGContextScaleCTM(ctx, s, s);
     CGContextTranslateCTM(ctx, -CGRectGetMidX(rect), -CGRectGetMidY(rect));
-    [self drawGlass:rect card:card context:ctx];
-    CGPathRef clip = sm_draw_create_round_path(rect, WO_CARD_RADIUS);
-    if (clip != NULL) {
-        CGContextAddPath(ctx, clip);
-        CGContextClip(ctx);
-        CGPathRelease(clip);
-    }
-    CGContextTranslateCTM(ctx, rect.origin.x, rect.origin.y);
-    [self drawHeader:card context:ctx];
-    for (SmWoItem *item in card->plan->items) {
-        [self drawItem:item card:card context:ctx];
-    }
+    wo_draw_card_shadows(ctx, rect, hairline, shadowScale, card);
+    [self drawBody:card rect:rect context:ctx];
     if (useLayer) {
         CGContextEndTransparencyLayer(ctx);
     }
@@ -1756,7 +1741,7 @@ static void wo_emit(WoControl control, SmWindowId window) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* View and pooled full-screen panels                                        */
+/* View and pooled overlay panels                                            */
 /* ------------------------------------------------------------------------- */
 
 static void wo_display_watch_update(void);
@@ -1766,6 +1751,153 @@ static void wo_share_pointer(uint8_t slot, BOOL here, BOOL notifyPeers);
 /* The panel whose display currently has a hovered window (or held card), shared so the others
  * drop back to nothing instead of the focused window (`-1` when none). */
 static NSInteger g_wo_pointing = -1;
+
+/* Live panels host layers in AppKit's bottom-up coordinates. Only the card face
+ * (plus its one-pixel outline) needs a drawing surface. Its CTM never includes the
+ * opacity/scale animation applied to the parent. */
+@interface SmWoContentLayer : CALayer
+@property(nonatomic, weak) SmWoScene *scene;
+@property(nonatomic, weak) SmWoCard *card;
+@end
+
+@implementation SmWoContentLayer
+
+/* Display can replace contents after the action-disabled sync transaction ends. */
+- (id<CAAction>)actionForKey:(NSString *)event {
+    (void)event;
+    return nil;
+}
+
+- (void)drawInContext:(CGContextRef)ctx {
+    SmWoScene *scene = self.scene;
+    SmWoCard *card = self.card;
+    if (scene == nil || card == nil) {
+        return;
+    }
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0, self.bounds.size.height);
+    CGContextScaleCTM(ctx, 1, -1);
+    NSGraphicsContext *previous = NSGraphicsContext.currentContext;
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+    [scene drawBody:card rect:CGRectInset(self.bounds, scene->hairline, scene->hairline) context:ctx];
+    NSGraphicsContext.currentContext = previous;
+    CGContextRestoreGState(ctx);
+}
+
+@end
+
+/* Subtract separately: overlapping covers must not restore a patch of dim, and a
+ * cover that crosses the outside edge must never paint outside the wash. */
+static CGPathRef wo_create_dim_path(CGRect wash, NSArray<NSValue *> *covers) {
+    CGPathRef path = sm_draw_create_round_path((CGRect){ CGPointZero, wash.size }, WO_DIM_RADIUS);
+    for (NSValue *value in covers) {
+        CGRect cover = NSRectToCGRect(value.rectValue);
+        if (path == NULL || !CGRectIntersectsRect(cover, wash)) {
+            continue;
+        }
+        cover.origin.x -= wash.origin.x;
+        cover.origin.y = CGRectGetMaxY(wash) - CGRectGetMaxY(cover);
+        CGPathRef hole = sm_draw_create_round_path(cover, WO_DIM_RADIUS);
+        if (hole != NULL) {
+            CGPathRef cut = CGPathCreateCopyBySubtractingPath(path, hole, true);
+            CGPathRelease(hole);
+            CGPathRelease(path);
+            path = cut;
+        }
+    }
+    return path;
+}
+
+static NSDictionary<NSString *, id<CAAction>> *wo_no_actions(void) {
+    static NSDictionary<NSString *, id<CAAction>> *actions;
+    if (actions == nil) {
+        id none = NSNull.null;
+        actions = @{
+            @"position": none, @"bounds": none, @"transform": none, @"opacity": none,
+            @"contents": none, @"contentsCenter": none, @"contentsScale": none,
+            @"hidden": none, @"cornerRadius": none, @"path": none,
+        };
+    }
+    return actions;
+}
+
+static void wo_sync_dim(SmWoCard *card, CGPoint origin, CGFloat scale) {
+    CGRect wash = CGRectMake(card->dimX.value, card->dimY.value, card->dimW.value, card->dimH.value);
+    BOOL holes = card->covers.count != 0;
+    if (card->dimLayer == nil || holes != [card->dimLayer isKindOfClass:CAShapeLayer.class]) {
+        NSColor *color = sm_draw_nscolor(sm_draw_rgb(0x080a0eu, 1));
+        if (holes) {
+            CAShapeLayer *shape = [CAShapeLayer layer];
+            shape.fillRule = kCAFillRuleEvenOdd;
+            shape.fillColor = color.CGColor;
+            card->dimLayer = shape;
+        } else {
+            card->dimLayer = [CALayer layer];
+            card->dimLayer.backgroundColor = color.CGColor;
+        }
+        card->dimLayer.actions = wo_no_actions();
+        card->lastWash = CGRectNull;
+    }
+    CALayer *dim = card->dimLayer;
+    dim.hidden = !(wash.size.width > 0.0) || !(wash.size.height > 0.0);
+    if (dim.hidden) {
+        return;
+    }
+    dim.frame = CGRectMake(wash.origin.x - origin.x, origin.y - CGRectGetMaxY(wash),
+                           wash.size.width, wash.size.height);
+    dim.contentsScale = scale;
+    CGFloat alpha = WO_DIM_ALPHA * sm_draw_clamp01(card->opacity.value);
+    dim.opacity = alpha > 0.002 ? alpha : 0;
+    if (!CGRectEqualToRect(card->lastWash, wash) || card->lastCovers != card->covers) {
+        if (holes) {
+            CGPathRef path = wo_create_dim_path(wash, card->covers);
+            ((CAShapeLayer *)dim).path = path;
+            CGPathRelease(path);
+        } else {
+            dim.cornerRadius = fmin(WO_DIM_RADIUS, fmin(wash.size.width, wash.size.height) / 2);
+        }
+        card->lastWash = wash;
+        card->lastCovers = card->covers;
+    }
+}
+
+static void wo_sync_card(SmWoScene *scene, SmWoCard *card, CGPoint origin, uint32_t scale) {
+    if (card->poseLayer == nil) {
+        card->poseLayer = [CALayer layer];
+        card->poseLayer.actions = wo_no_actions();
+        card->shadowLayer = [CALayer layer];
+        card->shadowLayer.actions = wo_no_actions();
+        card->contentLayer = [SmWoContentLayer layer];
+        card->contentLayer.scene = scene;
+        card->contentLayer.card = card;
+        card->poseLayer.sublayers = @[ card->shadowLayer, card->contentLayer ];
+        card->contentDirty = YES;
+    }
+    CGRect rect = wo_card_rect_value(card);
+    CALayer *pose = card->poseLayer;
+    pose.position = CGPointMake(CGRectGetMidX(rect) - origin.x, origin.y - CGRectGetMidY(rect));
+    CGFloat alpha = sm_draw_clamp01(card->opacity.value);
+    pose.opacity = alpha > 0.002 ? alpha : 0;
+    pose.transform = CATransform3DMakeScale(card->scale.value, card->scale.value, 1);
+    if (!CGSizeEqualToSize(pose.bounds.size, rect.size) || card->contentLayer.contentsScale != scale) {
+        pose.bounds = (CGRect){ CGPointZero, rect.size };
+        SmDrawShadow *shadow = wo_card_shadow(card, rect.size, scale);
+        CALayer *shade = card->shadowLayer;
+        shade.contentsScale = scale;
+        shade.contents = (__bridge id)shadow.image;
+        shade.contentsCenter = shadow.contentsCenter;
+        CGRect frame = wo_card_shadow_bounds(pose.bounds);
+        frame.origin.y = -WO_CARD_SHADOW_BOTTOM;
+        shade.frame = frame;
+        card->contentLayer.frame = CGRectInset(pose.bounds, -scene->hairline, -scene->hairline);
+        card->contentLayer.contentsScale = scale;
+        card->contentDirty = YES;
+    }
+    if (card->contentDirty) {
+        [card->contentLayer setNeedsDisplay];
+        card->contentDirty = NO;
+    }
+}
 
 @class SmWoPanel;
 
@@ -1800,7 +1932,6 @@ static NSInteger g_wo_pointing = -1;
     NSInteger activeIndex;
     CGRect lastHit;
     BOOL pendingHitClear;
-    BOOL needsFullRedraw;
     /* The press started on the active card; a click fires only on release over the same
      * control of the same window, and the card stays latched until `mouseUp:`. */
     BOOL hasDown;
@@ -1819,8 +1950,14 @@ static NSInteger g_wo_pointing = -1;
 
 @implementation SmWoView
 
-- (BOOL)isFlipped {
-    return YES;
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self != nil) {
+        self.layer = [CALayer layer];
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+    }
+    return self;
 }
 
 - (BOOL)isOpaque {
@@ -1836,35 +1973,62 @@ static NSInteger g_wo_pointing = -1;
     return NO;
 }
 
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
+- (void)syncLayersAtScale:(CGFloat)backingScale {
     SmWoScene *scene = self.scene;
-    CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-    if (ctx == NULL || scene == nil || scene->cards.count == 0) {
+    if (scene == nil) {
         return;
     }
-    sm_draw_metrics_for_view(self, ctx, 1.0, &scene->hairline, &scene->shadowScale);
+    uint32_t scale = (uint32_t)fmin(4, fmax(1, round(backingScale)));
+    scene->hairline = 1.0 / scale;
+    scene->shadowScale = 1.0;
     CGPoint origin = self.contentOrigin;
-    if (origin.x != 0.0 || origin.y != 0.0) {
-        CGContextSaveGState(ctx);
-        CGContextTranslateCTM(ctx, -origin.x, -origin.y);
-        [scene drawInContext:ctx];
-        CGContextRestoreGState(ctx);
-    } else {
-        [scene drawInContext:ctx];
+    origin.y += self.bounds.size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.contentsScale = scale;
+    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+    SmWoCard *active = [scene activeCard];
+    for (SmWoCard *card in scene->cards) {
+        wo_sync_dim(card, origin, scale);
+        wo_sync_card(scene, card, origin, scale);
+        if (card != active) {
+            [layers addObject:card->dimLayer];
+        }
     }
+    if (active != nil) {
+        [layers addObject:active->dimLayer];
+    }
+    for (SmWoCard *card in scene->cards) {
+        if (card != active) {
+            [layers addObject:card->poseLayer];
+        }
+    }
+    if (active != nil) {
+        [layers addObject:active->poseLayer];
+    }
+    if (![self.layer.sublayers isEqualToArray:layers]) {
+        self.layer.sublayers = layers;
+    }
+    [CATransaction commit];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self syncLayersAtScale:self.window.backingScaleFactor];
+}
+
+- (CGPoint)scenePointForEvent:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGPoint origin = self.contentOrigin;
+    return CGPointMake(p.x + origin.x, self.bounds.size.height - p.y + origin.y);
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    CGPoint origin = self.contentOrigin;
-    [self.owner pressAt:CGPointMake(p.x + origin.x, p.y + origin.y)];
+    [self.owner pressAt:[self scenePointForEvent:event]];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    CGPoint origin = self.contentOrigin;
-    [self.owner releaseAt:CGPointMake(p.x + origin.x, p.y + origin.y)];
+    [self.owner releaseAt:[self scenePointForEvent:event]];
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
@@ -1885,7 +2049,6 @@ static NSInteger g_wo_pointing = -1;
         activeIndex = -1;
         downControl = kWoNoControl;
         lastHit = CGRectNull;
-        needsFullRedraw = YES;
     }
     return self;
 }
@@ -1897,8 +2060,6 @@ static NSInteger g_wo_pointing = -1;
     view = [[SmWoView alloc] initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
     view.scene = scene;
     view.owner = self;
-    view.wantsLayer = YES;
-    view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     panel.contentView = view;
     __weak SmWoPanel *weakSelf = self;
@@ -1912,7 +2073,6 @@ static NSInteger g_wo_pointing = -1;
                                                }];
     lastHit = CGRectNull;
     pendingHitClear = NO;
-    needsFullRedraw = YES;
 }
 
 - (void)revealPanel {
@@ -1936,7 +2096,10 @@ static NSInteger g_wo_pointing = -1;
     [driver invalidate];
     driver = nil;
     if (view != nil) {
-        view.layer.contents = nil;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.layer.sublayers = nil;
+        [CATransaction commit];
         view.scene = nil;
         view.owner = nil;
         view = nil;
@@ -1948,7 +2111,6 @@ static NSInteger g_wo_pointing = -1;
     panelLocalRect = CGRectNull;
     lastHit = CGRectNull;
     pendingHitClear = NO;
-    needsFullRedraw = YES;
 }
 
 - (void)orderOutEmpty {
@@ -1980,7 +2142,7 @@ static NSInteger g_wo_pointing = -1;
 
 /* Lazily creates and sizes `panel` to the union of live cards/dims clipped to `screenFrame`.
  * Grows immediately when content exceeds `panelLocalRect`; shrinks only when `allowShrink` is
- * YES (settled or instant/fresh) to avoid per-frame backing-store reallocations. */
+ * YES (settled or instant/fresh) to avoid resizing the panel on every spring tick. */
 - (BOOL)syncPanelFrameAllowShrink:(BOOL)allowShrink {
     CGRect desired = [self desiredPanelLocalRect];
     if (CGRectIsNull(desired)) {
@@ -2014,43 +2176,16 @@ static NSInteger g_wo_pointing = -1;
         if (!NSEqualRects(panel.frame, targetScreenRect)) {
             [panel setFrame:targetScreenRect display:NO];
         }
-        needsFullRedraw = YES;
     }
     return YES;
 }
 
-- (void)invalidateRect:(CGRect)dirty {
-    if (view == nil || scene->cards.count == 0) {
-        return;
-    }
-    if (panel == nil || !panel.isVisible) {
-        needsFullRedraw = YES;
-        return;
-    }
-    if (needsFullRedraw) {
-        needsFullRedraw = NO;
-        view.needsDisplay = YES;
-        return;
-    }
-    if (!CGRectIsNull(dirty) && dirty.size.width > 0.0 && dirty.size.height > 0.0) {
-        CGRect local = CGRectOffset(dirty, -panelLocalRect.origin.x, -panelLocalRect.origin.y);
-        CGRect clipped = CGRectIntersection(CGRectIntegral(local), NSRectToCGRect(view.bounds));
-        if (!CGRectIsNull(clipped) && clipped.size.width > 0.0 && clipped.size.height > 0.0) {
-            [view setNeedsDisplayInRect:NSRectFromCGRect(clipped)];
-        }
-    }
-}
-
-- (void)kickRect:(CGRect)dirty {
+- (void)kickCard {
     if (scene->cards.count == 0 || panel == nil) {
         return;
     }
-    [self invalidateRect:dirty];
+    [view syncLayersAtScale:panel.backingScaleFactor];
     [driver start];
-}
-
-- (void)kickCard {
-    [self kickRect:[scene activeCardBounds]];
 }
 
 - (void)clearPress {
@@ -2108,8 +2243,7 @@ static NSInteger g_wo_pointing = -1;
 }
 
 - (BOOL)tick:(CFTimeInterval)dt {
-    CGRect dirty = CGRectNull;
-    BOOL moving = [scene step:dt dirtyRect:&dirty];
+    BOOL moving = [scene step:dt];
     if (scene->cards.count == 0) {
         if (leaving) {
             [self releaseNowNotifyPeers:YES];
@@ -2125,7 +2259,7 @@ static NSInteger g_wo_pointing = -1;
         return NO;
     }
     [self syncHitRect];
-    [self invalidateRect:dirty];
+    [view syncLayersAtScale:panel.backingScaleFactor];
     return moving;
 }
 
@@ -2163,7 +2297,6 @@ static NSInteger g_wo_pointing = -1;
 }
 
 - (void)refresh:(BOOL)instant {
-    CGRect before = [scene visualBounds];
     NSInteger index = [self computeActive];
     activeIndex = index;
     [scene setActive:index instant:instant];
@@ -2194,8 +2327,7 @@ static NSInteger g_wo_pointing = -1;
     if (!leaving && panel != nil) {
         [tracker setActive:YES];
     }
-    CGRect after = [scene visualBounds];
-    [self kickRect:CGRectUnion(before, after)];
+    [self kickCard];
 }
 
 /* Reads the pointer at 120 Hz (through the hit tracker or shared idle timer) and follows it
@@ -2376,7 +2508,6 @@ static NSInteger g_wo_pointing = -1;
         }
         lastHit = CGRectNull;
         pendingHitClear = YES;
-        needsFullRedraw = YES;
     }
     if (driver != nil) {
         [driver attachToScreen:screen];
@@ -2389,7 +2520,6 @@ static NSInteger g_wo_pointing = -1;
         cardHover = NO;
         activeIndex = -1;
         panelLocalRect = CGRectNull;
-        needsFullRedraw = YES;
         pendingHitClear = YES;
         [scene->cards removeAllObjects];
         [self notePointer:mouseLocation inside:NO notifyPeers:NO];
@@ -2454,9 +2584,8 @@ static NSInteger g_wo_pointing = -1;
     [tracker setHitRects:@[]];
     lastHit = CGRectNull;
     pendingHitClear = NO;
-    CGRect before = [scene visualBounds];
     [scene setActive:-1 instant:NO];
-    [self kickRect:CGRectUnion(before, [scene visualBounds])];
+    [self kickCard];
     NSPanel *p = panel;
     __weak SmWoPanel *weakSelf = self;
     [NSAnimationContext
@@ -2802,6 +2931,69 @@ NSView *sm_preview_build_window_overlay(const uint8_t *payload, size_t len, CGSi
     return view;
 }
 
+/* A flipped input with a green stretch row and a red mirror row makes an inverted
+ * contentsCenter visible even if the source and destination are both upright. */
+static BOOL wo_test_shadow_center(void) {
+    CGContextRef bitmap = sm_draw_create_shadow_bitmap(NULL, 4, 10, 1);
+    if (bitmap == NULL) {
+        return NO;
+    }
+    CGRect center = CGRectMake(0, 2, 4, 1);
+    CGContextSetRGBFillColor(bitmap, 0, 1, 0, 1);
+    CGContextFillRect(bitmap, center);
+    CGContextSetRGBFillColor(bitmap, 1, 0, 0, 1);
+    CGContextFillRect(bitmap, CGRectMake(0, 7, 4, 1));
+    SmDrawShadow *shadow = [[SmDrawShadow alloc] initWithBitmap:bitmap scale:1 center:center];
+    CGContextRelease(bitmap);
+    if (fabs(shadow.contentsCenter.origin.y - 0.7) > 1e-6) {
+        return NO;
+    }
+    CALayer *layer = [CALayer layer];
+    layer.frame = CGRectMake(0, 0, 4, 20);
+    layer.contents = (__bridge id)shadow.image;
+    layer.contentsCenter = shadow.contentsCenter;
+    uint32_t pixels[20][4] = {0};
+    CGContextRef output = sm_draw_create_shadow_bitmap(pixels, 4, 20, 1);
+    if (output == NULL) {
+        return NO;
+    }
+    [layer renderInContext:output];
+    CGContextRelease(output);
+    /* Linear filtering can reduce alpha at the midpoint of a one-pixel strip. */
+    uint32_t pixel = pixels[10][2];
+    return ((pixel >> 8) & 0xffu) > 127u && ((pixel >> 16) & 0xffu) < 128u;
+}
+
+SM_TEST_HOOK uint32_t spaceman_mac_test_wo_layers(void) {
+    @autoreleasepool {
+        uint32_t bits = wo_test_shadow_center() ? 1u : 0u;
+        SmWoContentLayer *content = [SmWoContentLayer layer];
+        /* A detached layer can return nil by default. Supply an action to suppress. */
+        content.actions = @{ @"contents": [CABasicAnimation animationWithKeyPath:@"contents"] };
+        if ([content actionForKey:@"contents"] == nil) {
+            bits |= 2u;
+        }
+        if (![NSThread isMainThread]) {
+            return bits;
+        }
+        NSRect frame = NSMakeRect(0, 0, 200, 200);
+        NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered defer:YES];
+        SmWoView *view = [[SmWoView alloc] initWithFrame:frame];
+        panel.contentView = view;
+        [view.layer addSublayer:content];
+        [panel displayIfNeeded];
+        if (panel != nil && view.layer != nil && !view.layer.geometryFlipped && !content.contentsAreFlipped) {
+            bits |= 4u;
+        }
+        [panel setFrame:NSMakeRect(10, 10, 240, 220) display:NO];
+        if (content.superlayer == view.layer && !view.layer.geometryFlipped && !content.contentsAreFlipped) {
+            bits |= 8u;
+        }
+        return bits;
+    }
+}
+
 SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
     uint32_t scale, uint32_t width_pt, uint32_t height_pt,
     uint32_t *out_info, uint64_t out_info_cap
@@ -2842,12 +3034,15 @@ SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
         CGFloat hairline = 1.0 / (CGFloat)scale;
         wo_draw_card_shadows(ca, rect, hairline, (CGFloat)scale, nil);
         wo_draw_card_shadows(cb, rect, hairline, (CGFloat)scale, card);
-        CGImageRef first = card->shadowImage;
+        CGImageRef first = card->shadow.image;
         /* Second draw at same size into a cleared context must reuse the cached CGImageRef. */
         CGContextClearRect(cb, CGRectMake(0.0, 0.0, (CGFloat)bw / (CGFloat)scale,
                                           (CGFloat)bh / (CGFloat)scale));
         wo_draw_card_shadows(cb, rect, hairline, (CGFloat)scale, card);
-        reused = (first != NULL && card->shadowImage == first) ? 1u : 0u;
+        reused = (first != NULL && card->shadow.image == first) ? 1u : 0u;
+        if (width_pt >= WO_SHADOW_SPAN && height_pt >= WO_SHADOW_SPAN) {
+            reused &= wo_card_shadow([SmWoCard new], rect.size, scale).image == first;
+        }
     }
     CGContextRelease(ca);
     CGContextRelease(cb);

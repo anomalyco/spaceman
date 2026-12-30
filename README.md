@@ -13,7 +13,7 @@ native AppKit and Accessibility (AX) integration for macOS 15+ on Apple silicon.
 > while windows are parked (it holds `parked-windows.json` recovery frames).
 
 Based on frozen Rust oracle `anomalyco/spaceman` `611e2519` (`0.3.11`), plus intentionally ported
-upstream fixes through `#1037` (`56b237b8`).
+upstream fixes through `#1042` (`0b2df7cf`).
 
 ## Build from Source
 
@@ -163,7 +163,10 @@ Previously deferred features now shipped (none remain deferred):
   (pure-Blood spec in `pkg/spaceman/input/scrub.blood`).
 - **In-app update-channel switching:** available in Settings > General; `config.toml` and the CLI
   stay strictly `stable` | `dev` for backward compatibility, and `beta`-stamped builds stay on
-  `beta` when unset and require explicit confirmation for cross-channel switches.
+  `beta` unless a version-matched mode-`0600` `updates/beta-channel-override` marker matches an
+  explicit `update_channel` (written when switching in Settings, cleared on cross-channel apply),
+  so leftover Rust channel settings are ignored; cross-channel switches require explicit
+  confirmation.
 - **Four-step Setup Tour / onboarding wizard:** `pkg/spaceman/onboarding.blood` +
   `pkg/spaceman/onboarding/`, `pkg/spaceman/macos/mac/onboarding.m`, and
   `pkg/spaceman/macos/mac/onboarding_stage.m` (`SM_WIRE_ONBOARDING = 17`,
@@ -177,10 +180,10 @@ Previously deferred features now shipped (none remain deferred):
   `symbolic_cmd_tab_override` status reporting in `doctor`), enabled in Settings > Labs under
   Switching.
 
-Verified Wave 5 gate results:
+Verified gate results:
 
-- **macOS tests (`--all-reaching`):** 2,437 passed (0 failed, 0 skipped, 0 refused).
-- **Linux differential parity:** `120/120` replay (103 byte-identical), `200/200` CLI (197
+- **macOS tests (`--all-reaching`):** 2,447 passed (0 failed, 0 skipped, 0 refused).
+- **Linux differential parity:** `120/120` replay (100 byte-identical), `200/200` CLI (197
   byte-identical, 3 allowlisted non-exact).
 - **`blood lint`:** 0 findings.
 

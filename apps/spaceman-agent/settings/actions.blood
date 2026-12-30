@@ -77,6 +77,91 @@ priv fn apply_settings_config_edit(
     queued_fast
 }
 
+/// Updates `config.toml` and `updates/beta-channel-override` when switching update channels on a
+/// `.Beta`-stamped build. On a switch to `stable` or `dev`, restores or removes the marker on a
+/// best-effort basis if the `config.toml` edit fails. On a switch back to `beta`, still queues
+/// `CheckForUpdates` once `config.toml` clears `update_channel` even if removing the marker fails
+/// (surfacing that error in `ui_error`). Always refreshes Settings and triggers `CheckForUpdates`
+/// even when `config.toml` already held `target`.
+priv fn apply_beta_update_channel(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    target: Option<spaceman.UpdateChannel>,
+    running_version: str,
+) -> bool needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let queued = match target {
+        .None => match try spaceman.store.apply_config_edit_at(
+            paths.config,
+            .SetUpdateChannel { channel: .None },
+        ) {
+            .Ok(edited) => {
+                apply_edited_config_to_host(state, paths, edited)
+                if clear_beta_channel_override(paths.updates_dir) is .Err(message) {
+                    state.with_mutex { mut s =>
+                        s.settings.ui_error = .Some(message.clone())
+                    }
+                }
+                push_host_action(state, .Ui { action: .CheckForUpdates })
+                true
+            }
+            .Err(failure) => {
+                let message = failure.to_str()
+                state.with_mutex { mut s =>
+                    s.settings.ui_error = .Some(message.clone())
+                }
+                false
+            }
+        }
+        .Some(config_channel) => {
+            let previous_override = read_beta_channel_override(paths.updates_dir, running_version)
+            match write_beta_channel_override(paths.updates_dir, config_channel, running_version) {
+                .Err(message) => {
+                    state.with_mutex { mut s =>
+                        s.settings.ui_error = .Some(message.clone())
+                    }
+                    false
+                }
+                .Ok(()) => match try spaceman.store.apply_config_edit_at(
+                    paths.config,
+                    .SetUpdateChannel { channel: .Some(config_channel) },
+                ) {
+                    .Ok(edited) => {
+                        apply_edited_config_to_host(state, paths, edited)
+                        push_host_action(state, .Ui { action: .CheckForUpdates })
+                        true
+                    }
+                    .Err(failure) => {
+                        match previous_override {
+                            .Some(previous) => {
+                                let _ = write_beta_channel_override(
+                                    paths.updates_dir,
+                                    previous,
+                                    running_version,
+                                )
+                            }
+                            .None => {
+                                let _ = clear_beta_channel_override(paths.updates_dir)
+                            }
+                        }
+                        let message = failure.to_str()
+                        state.with_mutex { mut s =>
+                            s.settings.ui_error = .Some(message.clone())
+                        }
+                        false
+                    }
+                }
+            }
+        }
+    }
+    push_settings_update(state, paths, .IfChanged, .Force)
+    queued
+}
+
 priv fn refuse_shortcut_recording(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     paths: AgentPaths,
@@ -558,23 +643,29 @@ priv fn handle_settings_action(
             true
         }
         .SetUpdateChannel { channel } => {
-            let stamped = state.with_mutex { s => s.settings.update_channel }
-            let edit_channel: Option<Option<spaceman.UpdateChannel>> = match (stamped, channel) {
-                (.Some(.Beta), .Beta) => .Some(.None)
-                (.Some(.Beta), .Stable) => .Some(.Some(.Stable))
-                (.Some(.Beta), .Dev) => .Some(.Some(.Dev))
-                (.Some(.Stable), .Stable) | (.Some(.Dev), .Stable) => .Some(.None)
-                (.Some(.Stable), .Dev) | (.Some(.Dev), .Dev) => .Some(.Some(.Dev))
-                _ => .None
+            let (stamped, running_version) = state.with_mutex { s =>
+                (s.settings.update_channel, s.settings.build_version.clone())
             }
-            match edit_channel {
-                .Some(target) => apply_settings_config_edit(
+            match (stamped, channel) {
+                (.Some(.Beta), .Beta) =>
+                    apply_beta_update_channel(state, paths, .None, running_version)
+                (.Some(.Beta), .Stable) =>
+                    apply_beta_update_channel(state, paths, .Some(.Stable), running_version)
+                (.Some(.Beta), .Dev) =>
+                    apply_beta_update_channel(state, paths, .Some(.Dev), running_version)
+                (.Some(.Stable), .Stable) | (.Some(.Dev), .Stable) => apply_settings_config_edit(
                     state,
                     paths,
-                    .SetUpdateChannel { channel: target },
+                    .SetUpdateChannel { channel: .None },
                     .Some(.CheckForUpdates),
                 )
-                .None => {
+                (.Some(.Stable), .Dev) | (.Some(.Dev), .Dev) => apply_settings_config_edit(
+                    state,
+                    paths,
+                    .SetUpdateChannel { channel: .Some(.Dev) },
+                    .Some(.CheckForUpdates),
+                )
+                _ => {
                     push_settings_update(state, paths, .IfChanged, .Force)
                     false
                 }

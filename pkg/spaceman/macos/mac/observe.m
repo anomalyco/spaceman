@@ -2865,7 +2865,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_observe_pure(
         if ((input_len > 0u && input == NULL) || input_len > 4096u) {
             return SM_ERR_INVALID;
         }
-        char *raw = (char *)malloc((size_t)input_len + 1u);
+        char *raw = (char *)calloc((size_t)input_len + 1u, 1u);
         if (raw == NULL) {
             return SM_ERR_FAILED;
         }

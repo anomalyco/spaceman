@@ -106,18 +106,27 @@ pub fn Updater.Channel.allows_target(
 }
 
 /// Resolves the target release channel for a build stamped with `stamped`.
-/// `beta`-stamped builds stay on `beta` while `settings.update_channel` is omitted from
-/// `config.toml`, and follow an explicit `stable` or `dev` override. `stable`- and
-/// `dev`-stamped builds follow `config.update_channel()` (default `stable`).
+/// `beta`-stamped builds stay on `beta` unless `settings.update_channel` is explicitly set in
+/// `config.toml` and matches `beta_override` (the running version's recorded
+/// `updates/beta-channel-override` marker), so a leftover `update_channel` from a Rust build or
+/// an earlier install does not pull a `beta` build off `beta`. `stable`- and `dev`-stamped builds
+/// ignore `beta_override` and follow `config.update_channel()` (default `stable`).
 pub fn Updater.resolve_target_channel(
     stamped: Updater.Channel,
     config: spaceman.config.Config,
+    beta_override: Option<spaceman.UpdateChannel>,
 ) -> Updater.Channel {
     match stamped {
-        .Beta => if config.update_channel_explicit() {
-            Updater.Channel.from_config(config.update_channel())
-        } else {
-            .Beta
+        .Beta => {
+            if !config.update_channel_explicit() {
+                return .Beta
+            }
+            let configured = config.update_channel()
+            if beta_override == .Some(configured) {
+                Updater.Channel.from_config(configured)
+            } else {
+                .Beta
+            }
         }
         .Stable | .Dev => Updater.Channel.from_config(config.update_channel())
     }

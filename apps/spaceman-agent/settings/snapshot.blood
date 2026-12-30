@@ -355,6 +355,19 @@ priv fn build_live_settings_snapshot(
             .None
         }
 
+    let update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel> =
+        match stamped_channel {
+            .None => .None
+            .Some(stamped) => .Some(
+                resolve_target_channel_at(
+                    Updater.Channel.from_settings_channel(stamped),
+                    config,
+                    paths.updates_dir,
+                    build_version,
+                ).to_settings_channel(),
+            )
+        }
+
     spaceman.macos.SettingsWindow.Snapshot {
         appearance: .System
         reduce_motion
@@ -388,15 +401,7 @@ priv fn build_live_settings_snapshot(
         swipe_fingers: config.swipe_fingers()
         swipe_threshold: config.trackpad_swipe_threshold()
         update_status
-        update_channel: match stamped_channel {
-            .None => .None
-            .Some(stamped) => .Some(
-                Updater.resolve_target_channel(
-                    Updater.Channel.from_settings_channel(stamped),
-                    config,
-                ).to_settings_channel(),
-            )
-        }
+        update_channel
         stamped_channel
         update_detail
         update_switch_sha256: switch_sha256

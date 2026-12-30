@@ -5,9 +5,11 @@ namespace spaceman_agent
 priv const UPDATER_BUCKET_FILE: str = "bucket"
 priv const UPDATER_RECEIPT_FILE: str = "installed.json"
 priv const UPDATER_RETAINED_FILE: str = "retained-recovery"
+priv const UPDATER_BETA_OVERRIDE_FILE: str = "beta-channel-override"
 priv const UPDATER_MAX_BUCKET_BYTES: u64 = 64u64
 priv const UPDATER_MAX_RECEIPT_BYTES: u64 = 4_096u64
 priv const UPDATER_MAX_RETAINED_BYTES: u64 = 65_536u64
+priv const UPDATER_MAX_BETA_OVERRIDE_BYTES: u64 = 256u64
 priv const UPDATER_HASH_CHUNK_BYTES: u64 = 65_536u64
 priv const UPDATER_DIR_MODE: u32 = 0o700u32
 
@@ -292,6 +294,118 @@ priv fn read_running_receipt_sha(
         return .None
     }
     .Some(receipt.sha256)
+}
+
+/// Parses an `updates/beta-channel-override` payload (`<stable|dev>\t<beta_version>\n`), returning
+/// the override channel only when the version is valid and equals `running_version`.
+priv fn parse_beta_channel_override(
+    text: str,
+    running_version: str,
+) -> Option<spaceman.UpdateChannel> {
+    if text.is_empty() || text.len() > UPDATER_MAX_BETA_OVERRIDE_BYTES || !text.ends_with("\n") {
+        return .None
+    }
+    if has_ascii_control(running_version) || !release.is_version(running_version) {
+        return .None
+    }
+    let body = text[0u64..text.len() - 1u64].clone()
+    let parts = body.split("\t")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let raw_channel = parts[0u64]
+    let raw_version = parts[1u64]
+    if has_ascii_control(raw_channel) || has_ascii_control(raw_version) {
+        return .None
+    }
+    let .Some(channel) = spaceman.UpdateChannel.parse(raw_channel) else {
+        return .None
+    }
+    if !release.is_version(raw_version) || raw_version != running_version {
+        return .None
+    }
+    .Some(channel)
+}
+
+/// Reads `updates/beta-channel-override` (bounded to 256 bytes, non-symlink regular file) and
+/// returns the recorded `.Stable` or `.Dev` channel only when it matches `running_version`.
+/// Missing, unreadable, symlinked, oversized, or malformed markers fail closed to `.None`.
+priv fn read_beta_channel_override(
+    updates_dir: str,
+    running_version: str,
+) -> Option<spaceman.UpdateChannel> needs { std.sys.Fs } {
+    let path = std.path.join(updates_dir, UPDATER_BETA_OVERRIDE_FILE)
+    let .Ok(.Some(bytes)) = read_optional_regular(path, UPDATER_MAX_BETA_OVERRIDE_BYTES) else {
+        return .None
+    }
+    let .Ok(text) = try bytes.to_str() else {
+        return .None
+    }
+    parse_beta_channel_override(text, running_version)
+}
+
+/// Resolves the effective target channel for `stamped` and `config`, reading
+/// `updates/beta-channel-override` against `running_version` only for `.Beta`-stamped builds.
+priv fn resolve_target_channel_at(
+    stamped: Updater.Channel,
+    config: spaceman.config.Config,
+    updates_dir: str,
+    running_version: str,
+) -> Updater.Channel needs { std.sys.Fs } {
+    let beta_override: Option<spaceman.UpdateChannel> = match stamped {
+        .Beta => read_beta_channel_override(updates_dir, running_version)
+        .Stable | .Dev => .None
+    }
+    Updater.resolve_target_channel(stamped, config, beta_override)
+}
+
+/// Atomically writes `updates/beta-channel-override` (mode `0600`) recording an explicit switch
+/// from a `.Beta`-stamped `running_version` to `.Stable` or `.Dev`, creating `updates_dir` with
+/// mode `0700` if needed.
+priv fn write_beta_channel_override(
+    updates_dir: str,
+    channel: spaceman.UpdateChannel,
+    running_version: str,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    let label = channel.to_str()
+    if has_ascii_control(running_version) || !release.is_version(running_version) {
+        return .Err("invalid beta build version for channel override")
+    }
+    let encoded = "$label\t$running_version\n"
+    if encoded.len() > UPDATER_MAX_BETA_OVERRIDE_BYTES {
+        return .Err("beta-channel-override exceeds maximum size")
+    }
+    if ensure_updates_dir(updates_dir) is .Err(message) {
+        return .Err(message)
+    }
+    let path = std.path.join(updates_dir, UPDATER_BETA_OVERRIDE_FILE)
+    match try spaceman.store.write_atomic_owner_only(path, encoded) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(
+            "could not write beta-channel-override: ${spaceman.store.format_os_error(error)}",
+        )
+    }
+}
+
+/// Removes `updates/beta-channel-override` if present. Returns `.Ok(true)` when a marker was
+/// removed and `.Ok(false)` when it did not exist.
+priv fn clear_beta_channel_override(
+    updates_dir: str,
+) -> std.Result<bool, str> needs { std.sys.Fs } {
+    let path = std.path.join(updates_dir, UPDATER_BETA_OVERRIDE_FILE)
+    if !is_safe_abs_path(path) {
+        return .Err("invalid beta-channel-override path")
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(()) => .Ok(true)
+        .Err(error) => if error.kind is .NotFound {
+            .Ok(false)
+        } else {
+            .Err(
+                "could not remove beta-channel-override: ${spaceman.store.format_os_error(error)}",
+            )
+        }
+    }
 }
 
 /// Reads `updates/retained-recovery` into a sorted, deduplicated set.

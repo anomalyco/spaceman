@@ -149,6 +149,7 @@ priv shareable extern service TestNative {
         height_pt: u32,
         mut out_info: [u32],
     ) -> i32 = "spaceman_mac_test_wo_shadow_cache"
+    priv fn test_wo_layers() -> u32 = "spaceman_mac_test_wo_layers"
     priv fn test_ghost_overlay_decode(
         payload: [u8],
         mut out_counts: [u32],
@@ -4697,17 +4698,19 @@ test "native HUD and window-overlay shadow caches match direct CoreGraphics shad
         let info: [u32] = std.slice.new<u32>(4u64, 0u32)
         let small: [u32] = std.slice.new<u32>(3u64, 0u32)
 
-        // Covers narrow direct-cached pills (< 140 pt), exact 2*cap boundary (140 pt),
+        // Covers narrow direct-cached pills (< 144 pt), the 144 pt prototype boundary,
         // and stitched 3-slice widths at both 1x and 2x.
         let hud_cases: [(u32, u32)] = [
             (1u32, 44u32),
             (1u32, 140u32),
+            (1u32, 144u32),
             (1u32, 260u32),
             (2u32, 2u32),
             (2u32, 80u32),
             (2u32, 139u32),
             (2u32, 140u32),
             (2u32, 141u32),
+            (2u32, 144u32),
             (2u32, 260u32),
             (2u32, 600u32),
         ]
@@ -4728,6 +4731,8 @@ test "native HUD and window-overlay shadow caches match direct CoreGraphics shad
             (1u32, 240u32, 120u32),
             (2u32, 320u32, 180u32),
             (2u32, 160u32, 96u32),
+            (1u32, 320u32, 320u32),
+            (2u32, 320u32, 320u32),
         ]
         for (scale, width, height) in wo_cases {
             assert TestNative.test_wo_shadow_cache(scale, width, height, mut info) == SM_OK
@@ -4742,6 +4747,19 @@ test "native HUD and window-overlay shadow caches match direct CoreGraphics shad
         assert TestNative.test_wo_shadow_cache(2u32, 200u32, 0u32, mut info) == SM_ERR_INVALID
         assert TestNative.test_wo_shadow_cache(2u32, 1025u32, 100u32, mut info) == SM_ERR_INVALID
         assert TestNative.test_wo_shadow_cache(2u32, 200u32, 100u32, mut small) == SM_ERR_INVALID
+    }
+}
+
+test "native window overlay stretches the right shadow row and keeps layers upright without fades" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let bits = TestNative.test_wo_layers()
+        assert (bits & 1u32) == 1u32
+        assert (bits & 2u32) == 2u32
+        assert (bits & 4u32) == 4u32
+        assert (bits & 8u32) == 8u32
     }
 }
 

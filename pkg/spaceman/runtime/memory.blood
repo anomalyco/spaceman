@@ -238,6 +238,21 @@ priv fn memory_state_restored(
     state
 }
 
+/// Whether Spaceman started recently enough to recall apps it sees for the first time.
+priv fn memory_in_startup(state: MemoryState, now: std.time.Instant) -> bool {
+    state.startup_deferred_by_lock
+        || match state.started_at {
+            .Some(started) => {
+                let reference = state.lock_started_at ?? now
+                spaceman.duration_lt(
+                    spaceman.elapsed_since(started, reference),
+                    spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+                )
+            }
+            .None => false
+        }
+}
+
 /// The last title observed for `window`, kept while it is parked.
 priv fn memory_last_title(
     state: MemoryState,
@@ -1694,18 +1709,7 @@ priv fn MemoryState.open_recall(
         return
     }
     let now = Backend.now()
-    let startup = sighting == .FirstSeen
-        && (runtime.memory.startup_deferred_by_lock
-            || match runtime.memory.started_at {
-                .Some(started) => {
-                    let reference = runtime.memory.lock_started_at ?? now
-                    spaceman.duration_lt(
-                        spaceman.elapsed_since(started, reference),
-                        spaceman.duration_from_secs(RECALL_WINDOW_SECS),
-                    )
-                }
-                .None => false
-            })
+    let startup = sighting == .FirstSeen && memory_in_startup(runtime.memory, now)
     let returning = runtime.memory.memory.returns(app.bundle_id)
     let restoring = MemoryState.restores_arrangement(runtime, app.bundle_id, presented)
     let eligible = startup || returning || restoring || MemoryState.relaunched(mut runtime, app)

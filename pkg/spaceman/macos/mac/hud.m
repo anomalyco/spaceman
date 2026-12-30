@@ -18,7 +18,6 @@
 #include "spaceman_mac_test.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -423,9 +422,8 @@ typedef void (^HudRectBlock)(CGRect rect);
 
 /* Cached 4-layer capsule shadow: re-running four `CGContextSetShadowWithColor` blurs (up to
  * 32 pt) into a layer-backed `NSView` context on every display-link tick costs ~23 ms/frame.
- * A prototype pill (`2 * (22 + 48) + 4 = 144` pt wide, 48 pt margin) is rasterized once per
- * integer scale `1..4`, then stitched into a single seamless per-scene `CGImageRef` keyed on
- * `(pillWidthPx, scale)` so fractional positions and `0.96` pose scaling never show a seam. */
+ * Rasterize at most the two caps and a 4 pt strip. Changing the width of a wide pill
+ * stretches that strip without allocating an intermediate image. */
 #define HUD_PILL_H_INT          44u
 #define HUD_SHADOW_PAD          48u
 #define HUD_SHADOW_CAP_PILL     70u
@@ -433,27 +431,6 @@ typedef void (^HudRectBlock)(CGRect rect);
 #define HUD_SHADOW_PROTO_PILL   (2u * HUD_SHADOW_CAP_PILL + HUD_SHADOW_MID_PROTO)
 #define HUD_SHADOW_MAX_PILL_PT  1024u
 #define HUD_SHADOW_MAX_SCALE    4u
-
-typedef struct {
-    CGImageRef image;
-    size_t pillWidthPx;
-    uint32_t scale;
-} HudShadowCache;
-
-static pthread_mutex_t g_hud_shadow_mutex = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t *g_hud_shadow_protos[HUD_SHADOW_MAX_SCALE];
-
-static void hud_shadow_cache_clear(HudShadowCache *cache) {
-    if (cache == NULL) {
-        return;
-    }
-    if (cache->image != NULL) {
-        CGImageRelease(cache->image);
-        cache->image = NULL;
-    }
-    cache->pillWidthPx = 0u;
-    cache->scale = 0u;
-}
 
 static void hud_draw_shadows_direct(CGContextRef ctx, CGRect pill, CGFloat shadowScale) {
     CGPathRef path = sm_draw_create_round_path(pill, HUD_PILL_H / 2.0);
@@ -467,106 +444,30 @@ static void hud_draw_shadows_direct(CGContextRef ctx, CGRect pill, CGFloat shado
     CGPathRelease(path);
 }
 
-static const uint32_t *hud_shadow_proto(uint32_t scale) {
-    if (scale == 0u || scale > HUD_SHADOW_MAX_SCALE) {
-        return NULL;
+static SmDrawShadow *hud_shadow_cache_image(SmDrawShadow *__strong *cache, size_t pillWidth, uint32_t scale) {
+    BOOL stretch = pillWidth >= HUD_SHADOW_PROTO_PILL * scale;
+    size_t width = stretch ? HUD_SHADOW_PROTO_PILL * scale : pillWidth;
+    size_t bw = width + 2u * HUD_SHADOW_PAD * scale;
+    size_t bh = (HUD_PILL_H_INT + 2u * HUD_SHADOW_PAD) * scale;
+    if ((*cache).scale == scale && CGImageGetWidth((*cache).image) == bw) {
+        return *cache;
     }
-    size_t idx = (size_t)(scale - 1u);
-    pthread_mutex_lock(&g_hud_shadow_mutex);
-    uint32_t *pixels = g_hud_shadow_protos[idx];
-    if (pixels == NULL) {
-        size_t pw = (size_t)(HUD_SHADOW_PROTO_PILL + 2u * HUD_SHADOW_PAD) * (size_t)scale;
-        size_t ph = (size_t)(HUD_PILL_H_INT + 2u * HUD_SHADOW_PAD) * (size_t)scale;
-        pixels = (uint32_t *)calloc(pw * ph, sizeof(uint32_t));
-        if (pixels != NULL) {
-            CGContextRef ctx = sm_draw_create_shadow_bitmap(pixels, pw, ph, scale);
-            if (ctx != NULL) {
-                hud_draw_shadows_direct(
-                    ctx,
-                    CGRectMake((CGFloat)HUD_SHADOW_PAD, (CGFloat)HUD_SHADOW_PAD,
-                               (CGFloat)HUD_SHADOW_PROTO_PILL, HUD_PILL_H),
-                    (CGFloat)scale
-                );
-                CGContextRelease(ctx);
-                g_hud_shadow_protos[idx] = pixels;
-            } else {
-                free(pixels);
-                pixels = NULL;
-            }
-        }
+    CGContextRef bitmap = sm_draw_create_shadow_bitmap(NULL, bw, bh, scale);
+    if (bitmap == NULL) {
+        return nil;
     }
-    pthread_mutex_unlock(&g_hud_shadow_mutex);
-    return pixels;
-}
-
-static CGImageRef hud_shadow_cache_image(HudShadowCache *cache, size_t pill_w_px, uint32_t scale) {
-    if (cache == NULL || pill_w_px == 0u || scale == 0u || scale > HUD_SHADOW_MAX_SCALE) {
-        return NULL;
-    }
-    if (cache->image != NULL && cache->pillWidthPx == pill_w_px && cache->scale == scale) {
-        return cache->image;
-    }
-    size_t pad_px = (size_t)HUD_SHADOW_PAD * (size_t)scale;
-    size_t sw = pill_w_px + 2u * pad_px;
-    size_t sh = (size_t)(HUD_PILL_H_INT + 2u * HUD_SHADOW_PAD) * (size_t)scale;
-    size_t cap_pill_px = (size_t)HUD_SHADOW_CAP_PILL * (size_t)scale;
-    CGImageRef img = NULL;
-    if (pill_w_px >= 2u * cap_pill_px) {
-        const uint32_t *proto = hud_shadow_proto(scale);
-        if (proto != NULL) {
-            CGContextRef sc = sm_draw_create_shadow_bitmap(NULL, sw, sh, scale);
-            if (sc != NULL) {
-                uint32_t *dst_base = (uint32_t *)CGBitmapContextGetData(sc);
-                size_t stride_px = CGBitmapContextGetBytesPerRow(sc) / sizeof(uint32_t);
-                if (dst_base != NULL && stride_px >= sw) {
-                    size_t cap_px = pad_px + cap_pill_px;
-                    size_t mid_proto_px = (size_t)HUD_SHADOW_MID_PROTO * (size_t)scale;
-                    size_t proto_w = 2u * cap_px + mid_proto_px;
-                    size_t mid_px = pill_w_px - 2u * cap_pill_px;
-                    for (size_t y = 0u; y < sh; y++) {
-                        const uint32_t *src = proto + y * proto_w;
-                        uint32_t *dst = dst_base + y * stride_px;
-                        memcpy(dst, src, cap_px * sizeof(uint32_t));
-                        uint32_t mid = src[cap_px];
-                        for (size_t k = 0u; k < mid_px; k++) {
-                            dst[cap_px + k] = mid;
-                        }
-                        memcpy(dst + cap_px + mid_px, src + cap_px + mid_proto_px,
-                               cap_px * sizeof(uint32_t));
-                    }
-                    img = CGBitmapContextCreateImage(sc);
-                }
-                CGContextRelease(sc);
-            }
-        }
-    } else {
-        CGContextRef sc = sm_draw_create_shadow_bitmap(NULL, sw, sh, scale);
-        if (sc != NULL) {
-            hud_draw_shadows_direct(
-                sc,
-                CGRectMake((CGFloat)HUD_SHADOW_PAD, (CGFloat)HUD_SHADOW_PAD,
-                           (CGFloat)pill_w_px / (CGFloat)scale, HUD_PILL_H),
-                (CGFloat)scale
-            );
-            img = CGBitmapContextCreateImage(sc);
-            CGContextRelease(sc);
-        }
-    }
-    if (img == NULL) {
-        return NULL;
-    }
-    if (cache->image != NULL) {
-        CGImageRelease(cache->image);
-    }
-    cache->image = img;
-    cache->pillWidthPx = pill_w_px;
-    cache->scale = scale;
-    return img;
+    CGRect pill = CGRectMake(HUD_SHADOW_PAD, HUD_SHADOW_PAD, (CGFloat)width / scale, HUD_PILL_H);
+    hud_draw_shadows_direct(bitmap, pill, scale);
+    CGRect center = stretch ? CGRectMake(HUD_SHADOW_PAD + HUD_SHADOW_CAP_PILL, 0,
+                                         HUD_SHADOW_MID_PROTO, (CGFloat)bh / scale) : CGRectZero;
+    *cache = [[SmDrawShadow alloc] initWithBitmap:bitmap scale:scale center:center];
+    CGContextRelease(bitmap);
+    return *cache;
 }
 
 /* Draws the capsule's body: shadows, fill and hairline border. */
 static void hud_draw_shell(
-    CGContextRef ctx, CGRect pill, CGFloat hairline, CGFloat shadowScale, HudShadowCache *cache
+    CGContextRef ctx, CGRect pill, CGFloat hairline, CGFloat shadowScale, SmDrawShadow *__strong *cache
 ) {
     CGPathRef path = sm_draw_create_round_path(pill, HUD_PILL_H / 2.0);
     if (path == NULL) {
@@ -579,14 +480,14 @@ static void hud_draw_shell(
         long long rounded = llround(pill.size.width * (CGFloat)scale);
         if (rounded > 0) {
             size_t pill_w_px = (size_t)rounded;
-            CGImageRef img = hud_shadow_cache_image(cache, pill_w_px, scale);
-            if (img != NULL) {
+            SmDrawShadow *img = hud_shadow_cache_image(cache, pill_w_px, scale);
+            if (img != nil) {
                 CGFloat img_w = (CGFloat)(pill_w_px + 2u * (size_t)HUD_SHADOW_PAD * (size_t)scale)
                     / (CGFloat)scale;
                 CGFloat img_h = HUD_PILL_H + 2.0 * (CGFloat)HUD_SHADOW_PAD;
                 CGRect dst = CGRectMake(CGRectGetMidX(pill) - img_w / 2.0,
                                         pill.origin.y - (CGFloat)HUD_SHADOW_PAD, img_w, img_h);
-                sm_draw_image_flipped(ctx, img, dst);
+                [img drawInContext:ctx rect:dst];
                 drewShadow = YES;
             }
         }
@@ -805,8 +706,8 @@ static CGRect hud_apply_pose(CGContextRef ctx, CGRect r, CGFloat s, CGFloat d) {
     NSInteger hoverIndex;
     CGFloat hairline;
     CGFloat shadowScale;
-    HudShadowCache capsuleShadow;
-    HudShadowCache toastShadow;
+    SmDrawShadow *capsuleShadow;
+    SmDrawShadow *toastShadow;
     /* Current capsule geometry in view space, for hit testing (computed outside `drawRect:`). */
     CGRect capsuleRect;
     CGPoint contentOrigin;
@@ -834,11 +735,6 @@ static CGRect hud_apply_pose(CGContextRef ctx, CGRect r, CGFloat s, CGFloat d) {
         lastFocus = SM_WORKSPACE_NONE;
     }
     return self;
-}
-
-- (void)dealloc {
-    hud_shadow_cache_clear(&capsuleShadow);
-    hud_shadow_cache_clear(&toastShadow);
 }
 
 - (CGFloat)restScale {
@@ -891,8 +787,8 @@ static CGRect hud_apply_pose(CGContextRef ctx, CGRect r, CGFloat s, CGFloat d) {
     shown = NO;
     hoverIndex = -1;
     capsuleRect = CGRectNull;
-    hud_shadow_cache_clear(&capsuleShadow);
-    hud_shadow_cache_clear(&toastShadow);
+    capsuleShadow = nil;
+    toastShadow = nil;
 }
 
 - (void)setShown:(BOOL)up instant:(BOOL)instant {
@@ -2345,14 +2241,18 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hud_shadow_cache(
     CGRect pill = CGRectMake((CGFloat)HUD_SHADOW_PAD, (CGFloat)HUD_SHADOW_PAD,
                              (CGFloat)pill_width_pt, HUD_PILL_H);
     CGFloat hairline = 1.0 / (CGFloat)scale;
-    HudShadowCache cache = { NULL, 0u, 0u };
     hud_draw_shell(ca, pill, hairline, (CGFloat)scale, NULL);
-    hud_draw_shell(cb, pill, hairline, (CGFloat)scale, &cache);
-    CGImageRef first = cache.image;
-    CGImageRef second = hud_shadow_cache_image(&cache, (size_t)pill_width_pt * (size_t)scale, scale);
-    uint32_t reused = (first != NULL && first == second) ? 1u : 0u;
-    hud_shadow_cache_clear(&cache);
-    uint32_t cleared = (cache.image == NULL && cache.pillWidthPx == 0u && cache.scale == 0u) ? 1u : 0u;
+    __weak SmDrawShadow *observed = nil;
+    uint32_t reused = 0u;
+    @autoreleasepool {
+        SmDrawShadow *cache = nil;
+        hud_draw_shell(cb, pill, hairline, (CGFloat)scale, &cache);
+        observed = cache;
+        CGImageRef first = cache.image;
+        SmDrawShadow *second = hud_shadow_cache_image(&cache, (size_t)pill_width_pt * (size_t)scale, scale);
+        reused = first != NULL && first == second.image ? 1u : 0u;
+    }
+    uint32_t cleared = observed == nil ? 1u : 0u;
     CGContextRelease(ca);
     CGContextRelease(cb);
 

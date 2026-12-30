@@ -236,70 +236,27 @@ pub fn application_support_path(file: str) -> Option<str> needs { std.sys.Env } 
     .Some(std.path.join(directory, file))
 }
 
-/// Normalizes a path for directory-containment comparisons, stripping redundant separators,
-/// `.` / `..` segments, and trailing slashes (preserving `"/"`).
-priv fn normalize_guard_path(path: str) -> str {
-    let normalized = std.path.normalize(path)
-    let bytes = std.bytes.of_str(normalized)
-    let end = bytes.len()
-    while end > 1 && bytes[end - 1] == '/' {
-        end = end - 1
-    }
-    if end == bytes.len() {
-        return normalized
-    }
-    let trimmed = bytes.view_of()[0..end]
-    std.text.from_utf8_lossy(trimmed)
-}
-
-/// Resolves `path` against the working directory and expands symlinks (including dangling final
-/// links and the nearest existing ancestor when trailing components or `..` bases are missing).
+/// Resolves `path` against the working directory and expands symlinks via `std.path.ResolveWalk`
+/// before folding `..`, keeping missing components (including before `..`) and dangling links.
 priv fn resolve_guard_path(path: str) -> str needs { std.sys.Fs } {
     let raw = if path.is_empty() { "." } else { path.clone() }
-    let followed = match try resolve_write_target(raw) {
-        .Ok(target) => target
-        .Err(_) => raw
-    }
-    if (try std.sys.Fs.resolve(followed)) is .Ok(resolved) {
-        return normalize_guard_path(resolved)
-    }
-    let absolute = if std.path.is_abs(followed) {
-        followed
+    let base = if std.path.is_abs(raw) {
+        ""
     } else {
         match try std.sys.Fs.resolve(".") {
-            .Ok(cwd) => std.path.join(cwd, followed)
-            .Err(_) => followed
+            .Ok(cwd) => cwd
+            .Err(_) => ""
         }
     }
-    let lexical = normalize_guard_path(absolute)
-    if (try std.sys.Fs.resolve(lexical)) is .Ok(resolved) {
-        return normalize_guard_path(resolved)
-    }
-    let tail: Vec<str> = []
-    let cursor = lexical.clone()
-    loop {
-        let .Ok(name) = try std.path.file_name(cursor) else {
-            break
-        }
-        let .Ok(parent) = try std.path.parent(cursor) else {
-            break
-        }
-        if parent == cursor || name.is_empty() {
-            break
-        }
-        tail.push(move name)
-        if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_parent) {
-            let rebuilt = resolved_parent
-            let idx = tail.len()
-            while idx > 0u64 {
-                idx -= 1u64
-                rebuilt = std.path.join(rebuilt, tail[idx])
+    let walk = std.path.resolve_start(base, raw)
+    while std.path.resolve_next(mut walk) is .Some(candidate) {
+        if (try std.sys.Fs.read_link(candidate)) is .Ok(target) {
+            if (try std.path.resolve_link(mut walk, target, raw)).is_err() {
+                break
             }
-            return normalize_guard_path(rebuilt)
         }
-        cursor = parent
     }
-    lexical
+    std.path.normalize(std.path.resolve_finish(walk))
 }
 
 priv fn guard_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
