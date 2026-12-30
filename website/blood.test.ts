@@ -226,13 +226,13 @@ test("every data-n value in the page matches numbers.js", () => {
 
 test("the ratios match the exact byte and millisecond measurements", () => {
   const exact = {
-    bundle: [50_276_524, 12_690_701],
-    binary: [44_765_584, 6_958_944],
-    zip: [21_573_392, 7_301_571],
-    cli: [3_169_792, 3_285_600],
+    bundle: [50_276_524, 12_759_629],
+    binary: [44_765_584, 7_009_808],
+    zip: [21_573_392, 7_343_707],
+    cli: [3_169_792, 3_303_664],
   };
   for (const [key, [rust, blood]] of Object.entries(exact)) expect([key, lookup(`${key}.x`)]).toEqual([key, `${(rust / blood).toFixed(1)}×`]);
-  expect(["libs", "deps", "build"].map((key) => lookup(`${key}.x`))).toEqual(["1.6×", "84.8×", "4.4×"]);
+  expect(["libs", "deps", "build"].map((key) => lookup(`${key}.x`))).toEqual(["1.6×", "84.8×", "4.0×"]);
 });
 
 test("the table bars and CSS vials show Blood's share of the Rust number", () => {

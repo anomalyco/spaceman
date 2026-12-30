@@ -2,24 +2,25 @@
 // engines and readers without scripts; blood.test.ts fails when the two disagree.
 
 // Spaceman 0.3.11 (Rust, signed) against the signed Blood release build. macOS Apple silicon, decimal
-// MB. Lower is better; the CLI binary is roughly even (about 0.12 MB larger in Blood, 1.0×).
+// MB. Lower is better; the CLI binary is roughly even (about 0.13 MB larger in Blood, 1.0×).
 export const baseline = "0.3.11"
 
 export const pairs = {
-  bundle: { blood: 12.7, rust: 50.3, unit: "MB", digits: 1, win: "smaller" },
+  bundle: { blood: 12.8, rust: 50.3, unit: "MB", digits: 1, win: "smaller" },
   binary: { blood: 7.0, rust: 44.8, unit: "MB", digits: 1, win: "smaller" },
-  zip: { blood: 7.3, rust: 21.6, unit: "MB", digits: 1, win: "smaller" },
-  cli: { blood: 3.29, rust: 3.17, unit: "MB", digits: 2, win: "even" },
+  // Kept to 2 decimals so the displayed 7.3 / 21.6 MB pair yields the exact-byte 2.9× ratio (not 3.0×).
+  zip: { blood: 7.34, rust: 21.57, unit: "MB", digits: 1, win: "smaller" },
+  cli: { blood: 3.30, rust: 3.17, unit: "MB", digits: 2, win: "even" },
   libs: { blood: 15, rust: 24, unit: "", digits: 0, win: "fewer" },
   deps: { blood: 6, rust: 509, unit: "", digits: 0, win: "fewer" },
-  build: { blood: 14.3, rust: 63.1, unit: "s", digits: 1, win: "faster" },
+  build: { blood: 15.7, rust: 63.1, unit: "s", digits: 1, win: "faster" },
 }
 
 // The current Rust dev build (0.0.0-dev-448), for context in the footnotes.
 export const dev = { bundle: 71.2, binary: 65.6, zip: 29.1, libs: 29, deps: 171, build: 22.4 }
 
 export const checks = {
-  tests: "2,437",
+  tests: "2,447",
   cli: "200 / 200",
   "cli-exact": "197",
   replay: "120 / 120",
@@ -31,7 +32,7 @@ const NB = "\u00a0"
 const plain = (value, digits) => value.toFixed(digits)
 const withUnit = (p, value) => plain(value, p.digits) + (p.unit ? NB + p.unit : "")
 
-// bundle.blood is 12.7 MB, bundle.x is 4.0×, dev.bundle is 71.2 MB, checks.tests is 2,437
+// bundle.blood is 12.8 MB, bundle.x is 3.9×, dev.bundle is 71.2 MB, checks.tests is 2,447
 export function lookup(path) {
   if (path === "baseline") return baseline
   const [key, field] = path.split(".")
