@@ -145,3 +145,11 @@ unwrap_used = "warn"
 
 [lints]
 workspace = true
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+# Strip via /usr/bin/strip in scripts/build-app.sh instead of Cargo;
+# rustc 1.100.0's bundled rust-objcopy aborts on aarch64-apple-darwin.
+strip = "none"

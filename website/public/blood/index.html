@@ -1055,7 +1055,7 @@
           Linked libraries are counted on the agent binary. Of Blood's 6 locked packages, 2 ship in the app (toml, semver), 2 are for dev tools (diff, regex), and 2 are test-only (verify, zip). A vendored release client with no FFI makes 7 external packages in all. Rust's count is Cargo.lock without its 2 workspace crates.
         </p>
         <p>
-          Spaceman 0.3.11 is the latest stable release and the conservative size baseline. The current Rust dev build (0.0.0-dev-448, 56b237b8) is larger but trims crates and build time: <span data-n="dev.bundle">71.2&nbsp;MB</span> bundle, <span data-n="dev.binary">65.6&nbsp;MB</span> agent binary, <span data-n="dev.zip">29.1&nbsp;MB</span> ZIP, <span data-n="dev.libs">29</span> linked libraries, <span data-n="dev.deps">171</span> external crates, and a <span data-n="dev.build">22.4&nbsp;s</span> cold release build.
+          Spaceman 0.3.11 is the latest stable release. The unstripped Rust dev build measured on 2026-12-29 (0.0.0-dev-448, 56b237b8, before release stripping and feature trimming) was larger but trimmed crates and build time: <span data-n="dev.bundle">71.2&nbsp;MB</span> bundle, <span data-n="dev.binary">65.6&nbsp;MB</span> agent binary, <span data-n="dev.zip">29.1&nbsp;MB</span> ZIP, <span data-n="dev.libs">29</span> linked libraries, <span data-n="dev.deps">171</span> external crates, and a <span data-n="dev.build">22.4&nbsp;s</span> cold release build.
         </p>
         <p>Parity counts are from Linux (macOS runs 199 / 199 CLI and 119 / 119 replay against unpatched 611e2519 because APFS rejects the non-UTF-8 filename case). Memory use is omitted until we have a controlled side-by-side benchmark, idle and active.</p>
       </section>
