@@ -899,3 +899,497 @@ test "parse_number_escapes_control_and_invisible_scalars_like_rust_debug" {
             message: "expected a number, got \"\\u{1b}\\u{9b}\\u{200b}\""
         })
 }
+
+priv fn send_raw_open(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload = bytes_from_str(text)
+    let offset: u64 = 0
+    while offset < payload.len() {
+        let sent = std.sys.Net.send_from(fd, payload, offset)?
+        if sent == 0 {
+            fail std.sys.io(.UnexpectedEof, "control test send returned 0")
+        }
+        offset += sent
+    }
+}
+
+priv fn open_raw_subscriber(
+    sock: str,
+    mut server: Server,
+) -> (std.os.Fd, Vec<Server.Request>) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { Error } {
+    let fd = try {
+        std.sys.Unix.connect(sock)?
+    } catch {
+        error => fail os_error("connect failed", error)
+    }
+    match try send_raw_open(fd, "subscribe\n") {
+        .Ok(()) => {}
+        .Err(error) => {
+            std.sys.Net.close_quiet(move fd)
+            fail os_error("send failed", error)
+        }
+    }
+    let before = server.active_subscribers()
+    let deadline_ns = deadline_after_ms(std.sys.Clock.now(), 2_000u64)
+    let collected: Vec<Server.Request> = []
+    while server.active_subscribers() == before && std.sys.Clock.now() < deadline_ns {
+        let batch = match try server.poll_once(.Some(50u64)) {
+            .Ok(items) => items
+            .Err(error) => {
+                std.sys.Net.close_quiet(move fd)
+                fail error
+            }
+        }
+        for item in move batch {
+            collected.push(move item)
+        }
+    }
+    if server.active_subscribers() != before + 1u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail Error { kind: .Timeout, message: "subscriber was not promoted" }
+    }
+    (move fd, move collected)
+}
+
+priv fn open_subscription_with_server(
+    sock: str,
+    mut server: Server,
+) -> (Subscription, Vec<Server.Request>) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let before = server.active_subscribers()
+    let collected: Vec<Server.Request> = []
+    let opened: std.Result<Subscription, Error> = scope {
+        let task = fork { try subscribe_at(sock, 2_000u64) }
+        let deadline_ns = deadline_after_ms(std.sys.Clock.now(), 2_000u64)
+        while server.active_subscribers() == before && std.sys.Clock.now() < deadline_ns {
+            match try server.poll_once(.Some(50u64)) {
+                .Ok(batch) => {
+                    for item in move batch {
+                        collected.push(move item)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    match move opened {
+        .Ok(sub) => (move sub, move collected)
+        .Err(error) => fail error
+    }
+}
+
+priv fn poll_until_subscribers(
+    mut server: Server,
+    expected: u64,
+    timeout_ms: u64,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    while server.active_subscribers() != expected {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail Error { kind: .Timeout, message: "timed out waiting for subscriber count" }
+        }
+        let _ = server.poll_once(.Some(50u64))?
+    }
+}
+
+test "parse_command_accepts_state_and_subscribe_without_extra_args" {
+    assert COMMAND_USAGE.starts_with("status|state|subscribe|debug|settings|")
+    assert parse_command("state")? == .State
+    assert parse_command("  state \n")? == .State
+    assert parse_command("subscribe")? == .Subscribe
+    assert parse_command("subscribe\n")? == .Subscribe
+
+    let expected = Error { kind: .Parse, message: "expected $COMMAND_USAGE" }
+    assert (try parse_command("state extra")).err() == .Some(expected.clone())
+    assert (try parse_command("subscribe extra")).err() == .Some(expected)
+}
+
+test "send_rejects_subscribe_without_connecting" {
+    let expected = Error {
+        kind: .Parse
+        message: "subscribe requires a streaming connection"
+    }
+    provide {
+        std.sys.Env.Empty,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let args: [str; 1] = ["subscribe"]
+        assert (try send(args)).err() == .Some(expected.clone())
+        assert (try send_with_timeout_at("/nonexistent/control.sock", args, 50u64)).err()
+            == .Some(expected)
+    }
+}
+
+test "subscribe_handshake_coalesced_join_dedupe_and_cache_clear" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-sb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        {
+            // First subscriber triggers a `.Subscribe` request and receives the initial snapshot.
+            let (sub1, reqs1) = open_subscription_with_server(sock, mut server)?
+            defer Subscription.close(move sub1)
+            assert reqs1.len() == 1u64
+            assert reqs1[0].command == .Subscribe
+            assert server.active_clients() == 0u64
+            assert server.active_subscribers() == 1u64
+
+            let s1 = "{\"version\":1,\"seq\":1}"
+            server.publish_state(s1)
+            assert Subscription.next_line_with_timeout(mut sub1, .Some(1_000u64))?
+                == .Some(s1.clone())
+
+            // Identical publish is deduplicated for already-synced subscribers.
+            server.publish_state(s1)
+            let dup = try Subscription.next_line_with_timeout(mut sub1, .Some(30u64))
+            assert dup.err() is .Some(Error { kind: .Timeout, .. })
+
+            // Second subscriber receives coalesced `ok\n<s1>\n` immediately with no new
+            // `.Subscribe` request and no duplicate sent to subscriber #1.
+            let (sub2, reqs2) = open_subscription_with_server(sock, mut server)?
+            defer Subscription.close(move sub2)
+            assert reqs2.is_empty()
+            assert server.active_subscribers() == 2u64
+            assert Subscription.next_line_with_timeout(mut sub2, .Some(1_000u64))?
+                == .Some(s1.clone())
+            let dup1 = try Subscription.next_line_with_timeout(mut sub1, .Some(30u64))
+            assert dup1.err() is .Some(Error { kind: .Timeout, .. })
+        }
+
+        // Closing both subscribers frees their slots on `poll_once` without publishing and clears
+        // `latest_state` so a subsequent 0->1 subscriber gets a fresh `.Subscribe` request.
+        poll_until_subscribers(mut server, 0u64, 1_000u64)?
+
+        let (sub3, reqs3) = open_subscription_with_server(sock, mut server)?
+        defer Subscription.close(move sub3)
+        assert reqs3.len() == 1u64
+        assert reqs3[0].command == .Subscribe
+        let stale = try Subscription.next_line_with_timeout(mut sub3, .Some(30u64))
+        assert stale.err() is .Some(Error { kind: .Timeout, .. })
+
+        let s2 = "{\"version\":1,\"seq\":2}"
+        server.publish_state(s2)
+        assert Subscription.next_line_with_timeout(mut sub3, .Some(1_000u64))? == .Some(s2)
+    }
+}
+
+test "subscribers_never_starve_one_shot_clients_and_cap_at_max" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let tmp = open_socket_temp_dir("sm-mx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let sub_fds: Vec<std.os.Fd> = []
+        defer close_all_fds(move sub_fds)
+        for _ in 0..MAX_SUBSCRIBERS {
+            let (fd, _) = open_raw_subscriber(sock, mut server)?
+            sub_fds.push(move fd)
+        }
+        assert server.active_subscribers() == MAX_SUBSCRIBERS
+        assert server.active_clients() == 0u64
+
+        // 17th subscriber is rejected with SUBSCRIBERS_FULL_MESSAGE (classified as `.Busy`).
+        let overflow_sub = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move overflow_sub)
+        send_raw_open(overflow_sub, "subscribe\n")?
+        let _ = server.poll_once(.Some(100u64))?
+        let overflow_reply = read_raw_to_eof(overflow_sub, 1_000u64)?
+        assert (try parse_response(overflow_reply)).err()
+            == .Some(Error { kind: .Busy, message: SUBSCRIBERS_FULL_MESSAGE })
+        assert server.active_subscribers() == MAX_SUBSCRIBERS
+        assert server.active_clients() == 0u64
+
+        // All 4 concurrent one-shot `status` slots remain usable simultaneously.
+        let held_fds: Vec<std.os.Fd> = []
+        defer close_all_fds(move held_fds)
+        let held_ids: Vec<RequestId> = []
+        for _ in 0..MAX_CONCURRENT_CLIENTS {
+            let (fd, id) = open_held_client(sock, mut server)?
+            held_fds.push(move fd)
+            held_ids.push(id)
+        }
+        assert server.active_clients() == MAX_CONCURRENT_CLIENTS
+        assert server.active_subscribers() == MAX_SUBSCRIBERS
+
+        // 5th concurrent one-shot client gets `.Busy` immediately on accept.
+        let fifth = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move fifth)
+        let _ = server.poll_once(.Some(200u64))?
+        let fifth_reply = read_raw_to_eof(fifth, 1_000u64)?
+        assert (try parse_response(fifth_reply)).err()
+            == .Some(Error { kind: .Busy, message: BUSY_MESSAGE })
+
+        // All 4 held one-shot clients receive their replies cleanly.
+        for id in held_ids {
+            server.respond(id, .Ok("ok-status"))
+        }
+        for fd in held_fds {
+            assert read_raw_to_eof(fd, 1_000u64)? == "ok\nok-status\n"
+        }
+        assert server.active_clients() == 0u64
+        assert server.active_subscribers() == MAX_SUBSCRIBERS
+    }
+}
+
+test "subscriber_extra_input_error_respond_and_shutdown_eof" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-cl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let live = {
+            let server = Server.listen_at(sock)?
+            defer Server.shutdown(move server)
+
+            // Trailing bytes in the same frame as `subscribe\n` are rejected.
+            let trailing = std.sys.Unix.connect(sock)?
+            defer std.sys.Net.close_quiet(move trailing)
+            send_raw_open(trailing, "subscribe\nextra\n")?
+            let _ = server.poll_once(.Some(100u64))?
+            assert read_raw_to_eof(trailing, 1_000u64)?
+                == "error\nunexpected input after subscribe\n"
+            assert server.active_subscribers() == 0u64
+
+            // Unexpected extra bytes sent after promotion close the subscriber.
+            let (noisy, _) = open_raw_subscriber(sock, mut server)?
+            defer std.sys.Net.close_quiet(move noisy)
+            send_raw_open(noisy, "ping\n")?
+            poll_until_subscribers(mut server, 0u64, 1_000u64)?
+            assert read_raw_to_eof(noisy, 1_000u64)? == "ok\n"
+
+            // `Server.respond(id, .Err(...))` closes a promoted subscriber cleanly.
+            let (rejected, rej_reqs) = open_subscription_with_server(sock, mut server)?
+            defer Subscription.close(move rejected)
+            assert rej_reqs.len() == 1u64
+            server.respond(rej_reqs[0].id, .Err("Spaceman agent is stopping"))
+            assert server.active_subscribers() == 0u64
+            assert Subscription.next_line_with_timeout(mut rejected, .Some(1_000u64))? == .None
+
+            // `Server.shutdown` delivers clean EOF (`.None`) to `Subscription.next_line`.
+            let (opened, _) = open_subscription_with_server(sock, mut server)?
+            move opened
+        }
+        defer Subscription.close(move live)
+        assert Subscription.next_line(mut live)? == .None
+    }
+}
+
+priv fn drain_subscription_lines(
+    handoff: std.sync.Channel<Subscription>,
+    target_last: str,
+) -> std.Result<Vec<str>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let received: std.Result<Subscription, std.sync.ChannelClosed> = try handoff.recv()
+    let sub = match move received {
+        .Ok(handle) => move handle
+        .Err(_) => return .Err("missing subscription")
+    }
+    let lines: Vec<str> = []
+    let failure: Option<str> = .None
+    loop {
+        let next = match try Subscription.next_line_with_timeout(mut sub, .Some(5_000u64)) {
+            .Ok(item) => item
+            .Err(error) => {
+                failure = .Some(error.to_str())
+                break
+            }
+        }
+        let .Some(line) = move next else {
+            break
+        }
+        let done = line == target_last
+        lines.push(move line)
+        if done {
+            break
+        }
+    }
+    Subscription.close(move sub)
+    match move failure {
+        .Some(message) => .Err(message)
+        .None => .Ok(move lines)
+    }
+}
+
+priv fn close_all_subscriptions(
+    move subs: Vec<Subscription>,
+) needs { std.sys.Net, std.sys.Poll } {
+    for sub in move subs {
+        Subscription.close(move sub)
+    }
+}
+
+test "subscriber_slow_reader_coalesces_without_splicing_frames" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-sr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let (sub, _) = open_subscription_with_server(sock, mut server)?
+        let handoff = std.sync.Channel.new<Subscription>(1u64)
+        match handoff.try_send(move sub) {
+            .Ok(()) => {}
+            .Err(send_err) => match move send_err {
+                .Full { item } => Subscription.close(move item)
+                .Closed { item } => Subscription.close(move item)
+            }
+        }
+        handoff.close()
+        defer close_all_subscriptions(std.sync.Channel.into_vec(move handoff))
+
+        // 4 MiB valid JSON line to exceed the default Unix-domain socket send buffer.
+        let pad = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for _ in 0..16u64 {
+            pad = "$pad$pad"
+        }
+        let s1 = "{\"seq\":1,\"pad\":\"$pad\"}"
+        let s2 = "{\"seq\":2}"
+        let s3 = "{\"seq\":3}"
+        let s4 = "{\"seq\":4}"
+
+        server.publish_state(s1)
+        let was_buffered = !server.subscribers.is_empty()
+            && server.subscribers[0].tx_offset < server.subscribers[0].tx.len()
+        server.publish_state(s2)
+        server.publish_state(s3)
+        server.publish_state(s4)
+
+        let received: std.Result<Vec<str>, str> = scope {
+            let reader = fork { drain_subscription_lines(handoff, s4) }
+            server.flush_writes(5_000u64)
+            std.tasks.Task.join_ok(move reader)
+        }
+        let .Ok(lines) = move received else {
+            assert false
+            return
+        }
+        assert !lines.is_empty()
+        for line in lines {
+            assert (try std.json.Value.parse(line)).is_ok()
+        }
+        assert lines[0] == s1
+        assert lines[lines.len() - 1u64] == s4
+        if was_buffered {
+            assert lines.len() == 2u64
+        }
+    }
+}
+
+priv fn serve_one_raw_reply(
+    listener: std.os.Fd,
+    reply: str,
+) needs { std.sys.Unix, std.sys.Net } {
+    let .Ok(conn) = try std.sys.Unix.accept(listener) else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    let scratch = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(conn, mut scratch, 128u64)
+    let _ = try send_raw_open(conn, reply)
+}
+
+test "subscribe_at_handles_legacy_error_handshake_and_truncated_eof" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-er")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let listener = std.sys.Unix.listen_with_mode(sock, 4i32, OWNER_ONLY_FILE_MODE)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        // Older 0.3.11 agent replying with an error handshake.
+        let legacy: std.Result<Subscription, Error> = scope {
+            let server_task = fork {
+                serve_one_raw_reply(listener, "error\nexpected status|debug\n")
+            }
+            let result = try subscribe_at(sock, 2_000u64)
+            std.tasks.Task.join_ok(move server_task)
+            move result
+        }
+        match move legacy {
+            .Ok(unexpected) => {
+                Subscription.close(move unexpected)
+                assert false
+            }
+            .Err(error) => {
+                assert error == Error { kind: .Io, message: "expected status|debug" }
+            }
+        }
+
+        // Truncated trailing line after `ok\n` fails with `.Framing`.
+        let truncated: std.Result<Option<str>, Error> = scope {
+            let server_task = fork {
+                serve_one_raw_reply(listener, "ok\n{\"version\":1")
+            }
+            let opened = try subscribe_at(sock, 2_000u64)
+            let next_res: std.Result<Option<str>, Error> = match move opened {
+                .Ok(sub) => {
+                    let active = move sub
+                    let line = try Subscription.next_line_with_timeout(mut active, .Some(2_000u64))
+                    Subscription.close(move active)
+                    line
+                }
+                .Err(error) => .Err(error)
+            }
+            std.tasks.Task.join_ok(move server_task)
+            next_res
+        }
+        assert truncated.err() == .Some(Error {
+            kind: .Framing
+            message: "failed to read control stream: unexpected end of stream"
+        })
+    }
+}

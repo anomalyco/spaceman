@@ -121,6 +121,10 @@ pub enum WorkerAction {
 @derive(Eq, Show)
 pub enum ControlCommand {
     Status
+    /// Title-free live displays, workspaces, windows, and focus snapshot.
+    State
+    /// Stream title-free live state snapshots as newline-delimited JSON.
+    Subscribe
     Debug
     /// What the settings window shows that only the agent knows.
     Settings

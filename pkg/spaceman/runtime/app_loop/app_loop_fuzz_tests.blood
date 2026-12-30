@@ -195,6 +195,7 @@ priv fn AppLoopFuzz.build_result(
         }
         .Inventory => .Inventory { inventory: spaceman.OnboardingPlan.Inventory.default() }
         .Debug => .Debug { snapshot: .None }
+        .State => .State { snapshot: .None }
         .NoteSessionLocked | .Stop => .SessionLockNoted
     }
 }
@@ -424,6 +425,7 @@ priv fn AppLoopFuzz.drain_to_quiescence(
                 || agent.retile_before_input
                 || agent.pending_session_lock_at.is_some()
                 || !debug_requests_is_empty(agent.debug_requests)
+                || !debug_requests_is_empty(agent.state_stream.requests)
                 || agent.activation_refresh_at.is_some()
                 || agent.observation_recheck.is_some()
                 || agent.mouse_was_down
@@ -446,7 +448,9 @@ priv fn AppLoopFuzz.drain_to_quiescence(
         }
         if !had_work && model.in_flight.is_none() && input_queue_is_empty(agent.pending_inputs)
             && agent.pending_session_lock_at.is_none() && agent.next_restore_retry.is_none()
-            && debug_requests_is_empty(agent.debug_requests) && !agent.awaiting_accessibility
+            && debug_requests_is_empty(agent.debug_requests)
+            && debug_requests_is_empty(agent.state_stream.requests)
+            && !agent.awaiting_accessibility
             && agent.can_pace_for_sleep()
         {
             break

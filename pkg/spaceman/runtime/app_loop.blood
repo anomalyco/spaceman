@@ -82,6 +82,7 @@ pub struct AppLoop {
     priv active_workspaces: Vec<spaceman.WorkspaceId>
     priv last_error: Option<str>
     priv debug_requests: DebugRequests
+    priv state_stream: StateStream
     priv last_mc_probe: Option<std.time.Instant>
     priv last_expose_active: bool
     priv pending_inputs: InputQueue
@@ -268,6 +269,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         active_workspaces: scope.initial_workspaces()
         last_error: move hotkey_error
         debug_requests: debug_requests_default()
+        state_stream: state_stream_default()
         last_mc_probe: .None
         last_expose_active: false
         pending_inputs: input_queue_default()
@@ -405,6 +407,7 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         let _ = LoopHost.take_session_locked()
     }
     agent_dispatch_pending_debug(mut agent)
+    agent_sync_and_dispatch_state(mut agent)
 
     let revision = LoopHost.updater_revision()
     if revision != agent.update_revision {
@@ -478,6 +481,7 @@ priv fn agent_drain_results(
             .Disconnected => {
                 if agent.worker_disconnect_handled {
                     agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+                    agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
                     if agent.exit_intent.is_some() {
                         agent_cancel_unavailable_exit(mut agent)
                     }
@@ -512,6 +516,7 @@ priv fn agent_drain_results(
                 agent.pending_session_lock_at = .None
                 agent.next_restore_retry = .None
                 agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+                agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
                 agent.ui_dirty = true
                 if agent.exit_intent.is_some() {
                     agent_cancel_unavailable_exit(mut agent)
@@ -548,10 +553,17 @@ priv fn agent_drain_results(
                         }
                     }
                 }
+                if LoopHost.has_state_subscribers() {
+                    agent.state_stream.dirty = true
+                }
             }
             .Debug { snapshot } => {
                 worker_dispatch_finish_command(mut agent.worker)
                 agent_respond_pending_debug(mut agent, snapshot)
+            }
+            .State { snapshot } => {
+                worker_dispatch_finish_command(mut agent.worker)
+                agent_handle_state_result(mut agent, move snapshot)
             }
             .Inventory { inventory } => {
                 worker_dispatch_finish_command(mut agent.worker)
@@ -614,6 +626,9 @@ priv fn agent_drain_results(
                         spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS),
                     ))
                     LoopHost.set_status_text("Restoring windows \u{00b7} $failed failed")
+                }
+                if LoopHost.has_state_subscribers() {
+                    agent.state_stream.dirty = true
                 }
             }
         }
@@ -820,6 +835,7 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     agent_clear_focus_cues(mut agent)
     if agent.exit_intent.is_some() {
         agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
+        agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
     }
     agent.ui_dirty = true
     LoopHost.set_status_automatic(.Off)
