@@ -168,8 +168,11 @@ priv fn focus_requests_input_since(
 
 /// #746: minimizing (Cmd+M) or hiding (Cmd+H) the previously focused window on a visible workspace
 /// can make macOS hand focus to a parked sibling of the same app on a hidden workspace; so can
-/// closing it (#876), which the window server proves by no longer listing it (no snapshot proves
-/// nothing closed). Quitting the previously focused app (or the app currently held by
+/// closing it (#876, #1065), which the window server proves by no longer listing it, or, while its
+/// closing animation stays listed in a non-empty snapshot, by Accessibility reporting `.Gone` while
+/// it is on screen (or a fresh non-empty snapshot omitting it once the animation finishes between
+/// reads; no snapshot proves nothing closed). Quitting the previously focused app (or the app
+/// currently held by
 /// `DepartureGuard`, such as after `move-app` without follow or a prior cross-app quit) can
 /// likewise make macOS hand frontmost activation to another app on a hidden workspace; when a
 /// non-empty window-server snapshot omits the window and every owned window of that app and the
@@ -197,11 +200,15 @@ priv fn guard_set_aside_sibling_focus(
             && !park_table_contains(runtime.parked, previous)
         {
             if same_app {
-                let missing = match server_snapshot {
+                let unlisted = match server_snapshot {
                     .Some(frames) if !frames.is_empty() => !frames.contains(previous.window_id)
                     _ => false
                 }
-                if !missing && !Backend.confirms_set_aside(previous) {
+                let set_aside = !unlisted && Backend.confirms_set_aside(previous)
+                let closed = unlisted
+                    || (!set_aside
+                        && focus_requests_is_closing_on_screen(previous, server_snapshot))
+                if !closed && !set_aside {
                     return false
                 }
                 // A window no observation ever listed is transient chrome such as a profile or
@@ -209,7 +216,7 @@ priv fn guard_set_aside_sibling_focus(
                 // follows is theirs (#970). With no focused window there is no concrete destination
                 // yet, so stay put, quietly since this repeats every cycle, until a focused window
                 // is reported.
-                if missing && !focus_tracker_was_listed(runtime.focus, previous) {
+                if closed && !focus_tracker_was_listed(runtime.focus, previous) {
                     if focused.is_none() {
                         return true
                     }
@@ -220,10 +227,10 @@ priv fn guard_set_aside_sibling_focus(
                 }
                 // A closed window comes back from no unhide, so only a set-aside one marks its app
                 // for the unhide grace.
-                if !missing {
+                if !closed {
                     note_set_aside_app(mut runtime, previous.app)
                 }
-                let reason = if missing { "closed" } else { "set aside" }
+                let reason = if closed { "closed" } else { "set aside" }
                 Backend.log(
                     "focus follow: $previous was $reason on workspace $previous_workspace; holding $focused on workspace $focus_workspace",
                 )
@@ -493,6 +500,37 @@ priv fn focus_requests_hidden_parked_workspace(
         }
     }
     .None
+}
+
+/// Whether `window`, still listed in a non-empty `server_snapshot`, is already closing (#1065):
+/// macOS 26 can keep a closing window's scaled animation in WindowServer for ~150 ms after
+/// Accessibility drops it. Requires a non-empty `server_snapshot` containing `window` so a missing
+/// or empty snapshot proves nothing closed. When `window` is on screen, `Backend.frame` returning
+/// `.Err(.Gone)` confirms the close (`.Ok` and `.Err(.Unavailable)` do not). When `window` is
+/// absent from the on-screen snapshot, it may sit on another macOS desktop or be ordered out, or
+/// its closing animation may have left WindowServer between `server_snapshot` and
+/// `onscreen_window_frames()`; a fresh non-empty `window_server_frames()` omitting `window`
+/// distinguishes the finished close from an off-screen window still listed by WindowServer.
+priv fn focus_requests_is_closing_on_screen(
+    window: spaceman.PhysicalWindowId,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+) -> bool needs { Backend } {
+    let .Some(frames) = server_snapshot else {
+        return false
+    }
+    if frames.is_empty() || !frames.contains(window.window_id) {
+        return false
+    }
+    let .Some(onscreen) = Backend.onscreen_window_frames() else {
+        return false
+    }
+    if onscreen.contains(window.window_id) {
+        return (try Backend.frame(window)) is .Err(.Gone)
+    }
+    match Backend.window_server_frames() {
+        .Some(fresh) if !fresh.is_empty() => !fresh.contains(window.window_id)
+        _ => false
+    }
 }
 
 /// Whether `app` has definitely exited: a non-empty WindowServer snapshot omits `window` (when

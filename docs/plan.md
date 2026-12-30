@@ -192,6 +192,18 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   discarded). Resuming clears the pause and any pending marker directly without opening the Arrange
   preview; non-manual pauses, normal quits (including install-on-quit), logout, crash, reboot, and
   `ctl restart` stay unchanged.
+- **Upstream `6cdab570` (`#1066`, fixing `#1065`):** in `guard_set_aside_sibling_focus`, when a
+  non-empty `server_snapshot` still lists the previously focused window and
+  `Backend.confirms_set_aside` is `false` (checked first so minimized/hidden windows keep their
+  unhide grace), `focus_requests_is_closing_on_screen` treats the window as closed when
+  `Backend.onscreen_window_frames()` still contains it and `Backend.frame` returns `.Err(.Gone)`
+  (never `.Ok` or `.Err(.Unavailable)`), preserving `#970` handling for unobserved transient
+  windows. Two Blood-only tightenings over `#1066`: it stays gated on a non-empty `server_snapshot`
+  (preserving the "no snapshot proves nothing closed" invariant), and when
+  `onscreen_window_frames()` omits the window it re-reads `Backend.window_server_frames()` so a
+  closing animation that left WindowServer between the two reads is still guarded. Shared limit with
+  Rust: a window ordered out while still kept alive in WindowServer looks like a window on another
+  macOS desktop and is not held back.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
