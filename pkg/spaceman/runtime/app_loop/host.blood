@@ -166,6 +166,7 @@ pub struct AppLoopInit {
     pub trusted: bool
     pub setup_tour_open: bool
     pub paused_after_skip: bool
+    pub paused_after_update: bool
     pub launch_status: std.Result<LoginItemStatus, str>
     pub build_version: str
 }
@@ -191,11 +192,13 @@ pub service LoopHost {
     fn try_recv_worker() -> WorkerPoll
     fn set_cancelled(state: spaceman.ToggleState)
 
-    // Background probe and post-skip pause marker
+    // Background probe and pause markers
     fn try_recv_probe() -> Option<HostProbe>
     fn request_login(request: LoginRequest) -> bool
     fn record_paused_after_skip()
     fn clear_paused_after_skip()
+    fn record_paused_after_update(version: str)
+    fn clear_paused_after_update()
 
     // System reads and AX event monitor
     fn accessibility_trusted() -> bool

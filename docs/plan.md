@@ -182,6 +182,16 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   window's consecutive undone re-park count one past `REPARK_ATTEMPT_LIMIT` so `re-park escalation`
   is logged once per run of undone re-parks (reset when the window stays parked or displays change),
   even after the 2 s settle grace expires on an unmatched window or a failed unpark commit.
+- **Keep manual pause across Install & restart (`#1062`):** when automatic tiling was manually
+  paused (menu bar, Settings, `ctl pause`, or setup-tour Undo outside a setup hold), a successful
+  `Install & restart` (`Installed` or `NeedsReopen`) atomically writes a one-shot, mode-`0600`
+  `paused-after-update` marker in Application Support containing `<version>\n` (1..=128 bytes
+  trimmed, shared with Rust `dev`). The next launch consumes and deletes it after acquiring
+  `control.lock` and finishing fallible startup, staying paused before the first tiling pass only
+  when the version matches `build_version` (so stale markers left by a downgrade to `0.3.11` are
+  discarded). Resuming clears the pause and any pending marker directly without opening the Arrange
+  preview; non-manual pauses, normal quits (including install-on-quit), logout, crash, reboot, and
+  `ctl restart` stay unchanged.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).

@@ -12,6 +12,7 @@ priv fn agent_start_automatic(
     mut agent: AppLoop,
     origin: StartOrigin,
 ) needs { LoopHost, spaceman.InputPort } {
+    agent_clear_manual_pause(mut agent)
     if worker_dispatch_is_gone(agent.worker) {
         agent.awaiting_accessibility = false
         let _ = setup_requests_take_pending_start(mut agent.setup)
@@ -100,6 +101,7 @@ priv fn agent_resume_ending_pause_retries(
     // An explicit start also ends a first-run tour's hold.
     let _ = tiling_startup_finished(mut agent.startup_tiling)
     LoopHost.clear_paused_after_skip()
+    agent_clear_manual_pause(mut agent)
     agent_start_automatic(mut agent, .Manual)
     if saved_retry is .Some(previous) && !agent.automatic {
         let after_worker = agent.worker
@@ -178,6 +180,7 @@ priv fn agent_handle_ui_action(
         .ToggleAutomatic => {
             if agent.automatic {
                 agent.awaiting_accessibility = false
+                agent.manually_paused = true
                 builtin_display_on_manual_pause(mut agent.builtin_display)
                 agent_stop_automatic_and_restore(mut agent, .Restore)
                 let status = if worker_dispatch_is_busy(agent.worker) {
@@ -205,6 +208,7 @@ priv fn agent_handle_ui_action(
             }
             let _ = tiling_startup_finished(mut agent.startup_tiling)
             LoopHost.clear_paused_after_skip()
+            agent_clear_manual_pause(mut agent)
             if !agent.automatic {
                 if worker_dispatch_is_restoring_or_pending(agent.worker) {
                     // The normal gate starts tiling once restoration ends; leave any staged

@@ -219,7 +219,11 @@ priv fn agent_maybe_publish_ui(mut agent: AppLoop) needs { LoopHost, spaceman.In
             .Now => {
                 agent.awaiting_accessibility = false
                 let origin = setup_requests_take_pending_start(mut agent.setup)
-                agent_start_automatic(mut agent, origin)
+                if agent.manually_paused {
+                    LoopHost.set_status_text(agent_paused_status(agent))
+                } else {
+                    agent_start_automatic(mut agent, origin)
+                }
             }
             .AfterSetup => {
                 LoopHost.set_status_text(APP_LOOP_SETUP_IN_PROGRESS_STATUS)

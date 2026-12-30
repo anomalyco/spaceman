@@ -1786,6 +1786,20 @@ pub layer LoopHost.Live(
         spaceman.store.clear_paused_after_skip_at(paths.support_dir)
     }
 
+    fn record_paused_after_update(version: str) {
+        match try spaceman.store.record_paused_after_update_at(paths.support_dir, version) {
+            .Ok(()) => {}
+            .Err(error) => append_agent_log_line(
+                paths.agent_log,
+                "could not record paused-after-update marker: ${error.to_str()}",
+            )
+        }
+    }
+
+    fn clear_paused_after_update() {
+        spaceman.store.clear_paused_after_update_at(paths.support_dir)
+    }
+
     // System reads and AX event monitor
 
     fn accessibility_trusted() -> bool {

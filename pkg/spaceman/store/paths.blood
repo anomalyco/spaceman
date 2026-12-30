@@ -71,6 +71,11 @@ pub const DEV_SUPPORT_SUFFIX: str = "Library/Application Support/Spaceman-blood-
 /// Marker file recording that the user skipped the first-run setup tour before arranging.
 pub const PAUSED_AFTER_SKIP_FILE: str = "paused-after-skip"
 
+/// One-shot, version-stamped marker keeping a manual pause across Install & restart.
+pub const PAUSED_AFTER_UPDATE_FILE: str = "paused-after-update"
+
+priv const PAUSED_AFTER_UPDATE_MAX_BYTES: u64 = 128
+
 /// Marker file recording the active step of an in-progress first-run setup tour.
 pub const ONBOARDING_STEP_FILE: str = "onboarding-step"
 
@@ -449,6 +454,118 @@ pub fn clear_paused_after_skip_at(directory: str) needs { std.sys.Fs } {
     let marker = std.path.join(directory, PAUSED_AFTER_SKIP_FILE)
     if (try std.sys.Fs.remove(marker)).is_err() {
         return
+    }
+}
+
+priv fn is_ascii_whitespace_byte(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 0x0cu8 || byte == '\r'
+}
+
+priv fn trimmed_ascii(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && is_ascii_whitespace_byte(text.byte(start)) {
+        start += 1
+    }
+    let end: u64 = text.len()
+    while end > start && is_ascii_whitespace_byte(text.byte(end - 1)) {
+        end -= 1
+    }
+    let trimmed: view str = text[start..end]
+    trimmed.to_owned()
+}
+
+priv fn has_whitespace_or_control(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        if std.text.is_whitespace(decoded.c)
+            || code <= 0x1fu32
+            || (code >= 0x7fu32 && code <= 0x9fu32)
+        {
+            return true
+        }
+        at += decoded.len
+    }
+    false
+}
+
+/// Atomically writes the owner-only (`0600`) `paused-after-update` marker inside `directory`
+/// stamped with `version`. Rejects empty, oversized (`> 128` bytes), or whitespace/control-bearing
+/// trimmed versions without writing a marker.
+pub fn record_paused_after_update_at(
+    directory: str,
+    version: str,
+) needs { std.sys.Fs } fails { Error } {
+    let trimmed = trimmed_ascii(version)
+    if trimmed.is_empty()
+        || trimmed.len() > PAUSED_AFTER_UPDATE_MAX_BYTES
+        || has_whitespace_or_control(trimmed)
+    {
+        fail Error {
+            kind: .Invalid
+            message: "invalid $PAUSED_AFTER_UPDATE_FILE version"
+        }
+    }
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    let content = "$trimmed\n"
+    let bytes = std.bytes.of_str(content)
+    try {
+        write_atomic_owner_only(marker, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
+}
+
+/// Consumes the one-shot `paused-after-update` marker inside `directory` without following
+/// symlinks, returning `true` only when it is a regular file of at most 129 bytes (a 128-byte
+/// version plus trailing newline) whose ASCII-trimmed UTF-8 content is 1..=128 bytes and matches
+/// `build_version`.
+///
+/// Symlinks and regular files (including mismatched, empty, invalid-UTF-8, or oversized ones) are
+/// removed before returning; non-file entries such as directories are left untouched.
+pub fn take_paused_after_update_at(
+    directory: str,
+    build_version: str,
+) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    let .Ok(meta) = try std.sys.Fs.lstat(marker) else {
+        return false
+    }
+    if meta.kind is .Symlink {
+        match try std.sys.Fs.remove(marker) {
+            .Ok(_) | .Err(_) => {}
+        }
+        return false
+    }
+    if !(meta.kind is .File) {
+        return false
+    }
+    let raw: Option<Vec<u8>> = if meta.len <= PAUSED_AFTER_UPDATE_MAX_BYTES + 1 {
+        (try std.sys.Fs.read(marker)).ok()
+    } else {
+        .None
+    }
+    match try std.sys.Fs.remove(marker) {
+        .Ok(_) | .Err(_) => {}
+    }
+    let .Some(bytes) = raw else {
+        return false
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else {
+        return false
+    }
+    let expected = trimmed_ascii(text)
+    !expected.is_empty()
+        && expected.len() <= PAUSED_AFTER_UPDATE_MAX_BYTES
+        && expected == build_version
+}
+
+/// Idempotently removes the `paused-after-update` marker inside `directory`.
+pub fn clear_paused_after_update_at(directory: str) needs { std.sys.Fs } {
+    let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
+    match try std.sys.Fs.remove(marker) {
+        .Ok(_) | .Err(_) => {}
     }
 }
 

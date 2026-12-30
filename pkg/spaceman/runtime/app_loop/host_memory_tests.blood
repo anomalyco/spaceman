@@ -36,6 +36,8 @@ pub struct FakeLoopHostState {
     priv accept_login_requests: bool
     priv paused_after_skip_recorded: u64
     priv paused_after_skip_cleared: u64
+    priv paused_after_update_recorded: Vec<str>
+    priv paused_after_update_cleared: u64
 
     // System reads and AX event monitor
     priv trusted: bool
@@ -150,6 +152,8 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         accept_login_requests: true
         paused_after_skip_recorded: 0
         paused_after_skip_cleared: 0
+        paused_after_update_recorded: []
+        paused_after_update_cleared: 0
         trusted: true
         current_outputs: .Ok(test_outputs())
         topology: .None
@@ -370,6 +374,15 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn clear_paused_after_skip() {
         state.with_mutex { mut s => s.paused_after_skip_cleared += 1 }
+    }
+
+    fn record_paused_after_update(version: str) {
+        let owned = version.clone()
+        state.with_mutex { mut s => s.paused_after_update_recorded.push(move owned) }
+    }
+
+    fn clear_paused_after_update() {
+        state.with_mutex { mut s => s.paused_after_update_cleared += 1 }
     }
 
     // --- LoopHost: system reads and AX event monitor ---
@@ -1156,6 +1169,7 @@ priv fn app_loop_test_init() -> AppLoopInit {
         trusted: true
         setup_tour_open: false
         paused_after_skip: false
+        paused_after_update: false
         launch_status: .Ok(.Disabled)
         build_version: "0.3.11"
     }

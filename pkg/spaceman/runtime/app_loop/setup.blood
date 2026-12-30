@@ -144,6 +144,7 @@ priv fn agent_send_wanted_inventory(mut agent: AppLoop) needs { LoopHost } {
 priv fn agent_skip_setup(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
     agent.setup.arrangement = .None
     agent.setup.pending_manual_start = false
+    agent_clear_manual_pause(mut agent)
     if agent.automatic {
         let _ = tiling_startup_finished(mut agent.startup_tiling)
         LoopHost.clear_paused_after_skip()
@@ -201,6 +202,7 @@ priv fn agent_arrange(
     agent.setup.arrangement = .Some(move arrangement)
     let _ = tiling_startup_finished(mut agent.startup_tiling)
     LoopHost.clear_paused_after_skip()
+    agent_clear_manual_pause(mut agent)
     if agent.automatic {
         agent_queue_arrangement(mut agent)
     } else if worker_dispatch_is_restoring_or_pending(agent.worker) {
@@ -229,6 +231,7 @@ priv fn agent_undo_arrangement(mut agent: AppLoop) needs { LoopHost, spaceman.In
     agent.setup.arrangement = .None
     agent.setup.pending_manual_start = false
     agent.awaiting_accessibility = false
+    agent.manually_paused = !tiling_startup_prevents_startup(agent.startup_tiling)
     agent_stop_automatic_and_restore(mut agent, .Undo)
     let status = if worker_dispatch_is_busy(agent.worker) {
         "Paused"

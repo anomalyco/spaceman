@@ -423,6 +423,141 @@ test "paused_after_skip_marker_round_trips_as_owner_only_and_clears_idempotently
     }
 }
 
+test "paused_after_update_marker_round_trips_owner_only_and_is_one_shot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-paused-after-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let marker = std.path.join(dir, PAUSED_AFTER_UPDATE_FILE)
+
+        assert FIRST_RUN_MARKERS.len() == 8
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        clear_paused_after_update_at(dir)
+
+        record_paused_after_update_at(dir, "  0.4.0-beta.2 \n")?
+        assert sample_store_mode(marker)? == 0o600u16
+        assert std.sys.Fs.read_text(marker)? == "0.4.0-beta.2\n"
+
+        assert take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(missing) && missing.kind is .NotFound
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+
+        record_paused_after_update_at(dir, "0.0.0-dev-458")?
+        clear_paused_after_update_at(dir)
+        clear_paused_after_update_at(dir)
+        assert !take_paused_after_update_at(dir, "0.0.0-dev-458")
+    }
+}
+
+test "paused_after_update_marker_rejects_invalid_versions_on_record" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-paused-after-update-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let marker = std.path.join(dir, PAUSED_AFTER_UPDATE_FILE)
+
+        let oversized = std.text.with_capacity(129)
+        for _ in 0..129 {
+            oversized.push("a")
+        }
+        let invalid: Vec<str> = [
+            "",
+            "   \t\r\n",
+            "0.4.0 beta",
+            "0.4.0\t1",
+            "0.4.0\n1",
+            "0.4.0\0",
+            "0.4.0\u{000b}1",
+            "0.4.0\u{007f}",
+            "0.4.0\u{0085}",
+            "0.4.0\u{00a0}1",
+            move oversized,
+        ]
+        for candidate in invalid {
+            match try record_paused_after_update_at(dir, candidate) {
+                .Err(error) => assert error.kind == .Invalid
+                .Ok(()) => assert false
+            }
+            assert (try std.sys.Fs.lstat(marker)) is .Err(missing) && missing.kind is .NotFound
+        }
+    }
+}
+
+test "paused_after_update_marker_take_handles_mismatch_empty_oversized_symlink_and_directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-paused-after-update-edge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let marker = std.path.join(dir, PAUSED_AFTER_UPDATE_FILE)
+
+        // Mismatched stale version returns false and is deleted.
+        record_paused_after_update_at(dir, "0.3.11")?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e1) && e1.kind is .NotFound
+
+        // Empty and ASCII-whitespace-only files return false and are deleted.
+        std.sys.Fs.write(marker, [])?
+        assert !take_paused_after_update_at(dir, "")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e2) && e2.kind is .NotFound
+
+        std.sys.Fs.write(marker, b"  \t\r\n")?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e3) && e3.kind is .NotFound
+
+        // Invalid UTF-8 returns false and is deleted.
+        std.sys.Fs.write(marker, [0xffu8, 0xfeu8])?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e4) && e4.kind is .NotFound
+
+        // Exact 128-byte version plus trailing newline (129 bytes on disk) round-trips.
+        let max_version = std.text.with_capacity(128)
+        for _ in 0..128 {
+            max_version.push("v")
+        }
+        record_paused_after_update_at(dir, max_version)?
+        assert std.sys.Fs.lstat(marker)?.len == 129
+        assert take_paused_after_update_at(dir, max_version)
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e5a) && e5a.kind is .NotFound
+
+        // A 129-byte version without a trailing newline is rejected and deleted.
+        let over_version = std.text.with_capacity(129)
+        for _ in 0..129 {
+            over_version.push("v")
+        }
+        std.sys.Fs.write(marker, std.bytes.of_str(over_version))?
+        assert !take_paused_after_update_at(dir, over_version)
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e5b) && e5b.kind is .NotFound
+
+        // Oversized (> 129 bytes) regular file returns false and is deleted.
+        let big: Vec<u8> = []
+        for _ in 0..130 {
+            big.push('1')
+        }
+        std.sys.Fs.write(marker, big)?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e5) && e5.kind is .NotFound
+
+        // Symlink to a matching file is removed without following or deleting its target.
+        let target = std.path.join(dir, "target-version")
+        std.sys.Fs.write(target, b"0.4.0-beta.2\n")?
+        std.sys.Fs.symlink(target, marker)?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e6) && e6.kind is .NotFound
+        assert std.sys.Fs.read_text(target)? == "0.4.0-beta.2\n"
+
+        // Dangling symlink is removed and returns false.
+        let missing_target = std.path.join(dir, "does-not-exist")
+        std.sys.Fs.symlink(missing_target, marker)?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(marker)) is .Err(e7) && e7.kind is .NotFound
+
+        // Directory is neither read nor removed.
+        std.sys.Fs.make_dir_all(marker)?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert std.sys.Fs.lstat(marker)?.kind is .Dir
+    }
+}
+
 test "onboarding_step_and_complete_markers_round_trip_owner_only_and_map_legacy_steps" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("spaceman-onboarding-markers")?
