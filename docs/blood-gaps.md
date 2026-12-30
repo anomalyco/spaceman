@@ -1,8 +1,22 @@
-# Verified `anomalyco/blood` Gaps for Spaceman (`v0.0.26`)
+# Verified `anomalyco/blood` Gaps for Spaceman (`v0.0.27`)
 
-Originally verified against `blood 0.0.22` (`#22a8a91f`), re-checked on `v0.0.23` (`f3fc22cb`), and
-updated on upgrade to `blood 0.0.26` (`#9278c48e` Linux x86_64, `#26b18274` macOS arm64, tag
-`v0.0.26`, `5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+Originally verified against `blood 0.0.22` (`#22a8a91f`), re-checked on `v0.0.23` (`f3fc22cb`) and
+`v0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`), and updated on upgrade to `blood 0.0.27`
+(`#b574eb11` Linux x86_64, `#fcb6d629` macOS arm64, store vintage `#b6a0044a`, tag `v0.0.27`,
+`635fdfc3b31d20361847ba01d5da6d3fd8193937`).
+
+Checked on `v0.0.27`:
+- Zero Spaceman `.blood` or Objective-C source edits were required (`blood rewrite --to 0.0.27 --from 0.0.26`
+  updated only `workspace.blood`; its 4 `std.os.UnixPeer.pid` notes were all `std.sys.Process.pid()`
+  calls). All 6 locked dependencies (`diff`, `regex`, `semver`, `toml`, `verify`, `zip`) moved to
+  `refs/tags/v0.0.27`; `pkg/diff` still declares `ffi` (`0 c_sources, 0 libs`).
+- `std.sig`, `pkg.sig`, and `api-diff.txt` show no additions closing the open `std.sys.Fs`,
+  `std.sys.Process`, `std.sys.Net`, `std.os` (`EOPNOTSUPP`/`EMLINK`), `std.time`, `toml`, or
+  `pkg/zip` gaps below (and `test_ffi`/`test_c_sources` remain absent). `docs/blood-defaults.md`
+  still sets the macOS deployment target default to `15.0` (floor `14.4`), and bare item visibility
+  still parses as `pub` across packages. `blood-lint.json` keeps `{"lexicon": true, "allow": []}`
+  (now required to run naming rules on `pkg/`). Other compiler-behavior items below were not
+  re-probed and retain their `v0.0.22`/`v0.0.23`/`v0.0.26` notes.
 
 Resolved or improved by `v0.0.26`:
 - `std.sys.IoKind.NotPermitted` splits `EPERM` from `EACCES` (`.Denied`); `format_os_error` maps

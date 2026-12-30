@@ -11,14 +11,14 @@
 | `spaceman.control` | `pkg/spaceman/control` | `[.Fs, .Env, .Net, .Clock]` | `[.Scheduler]` | none | `spaceman`, `spaceman.store` | none (`verify` in `test_deps`) |
 | `spaceman.macos` | `pkg/spaceman/macos` | `[]` | none | **sole FFI boundary** (`spaceman_mac_*`) | `spaceman`, `spaceman.runtime` | none (`verify` in `test_deps`; 11 Apple frameworks via `ffi.macos`) |
 | `release` | `vendor/release` | `[.Clock, .Fs, .Process, .Random]` | `[.Env]` | none | none | `semver` (`.Blood`) |
-| `spaceman-cli` | `apps/spaceman-cli` | `[.Env, .Fs, .Net, .Stdio, .Process, .Clock, .Random]` | `[.Scheduler]` | `allow_ffi: true` on `spaceman.macos` | all 6 `spaceman*` packages, `release` (`is_version` only; `v0.0.26` requires granting its declared caps) | `toml` (`.Blood`) |
+| `spaceman-cli` | `apps/spaceman-cli` | `[.Env, .Fs, .Net, .Stdio, .Process, .Clock, .Random]` | `[.Scheduler]` | `allow_ffi: true` on `spaceman.macos` | all 6 `spaceman*` packages, `release` (`is_version` only; `v0.0.27` requires granting its declared caps) | `toml` (`.Blood`) |
 | `spaceman-agent` | `apps/spaceman-agent` | `[.Env, .Fs, .Net, .Stdio, .Process, .Clock, .Scheduler, .Random]` | none | `allow_ffi: true` on `spaceman.macos` | all 6 `spaceman*` packages, `release` | none (`zip` in `test_deps`) |
-| `spaceman-dev` | `apps/spaceman-dev` | `[.Env, .Fs, .Stdio, .Process, .Clock, .Random]` | none | `allow_ffi: true` on `diff` (cdylib export only) | `release` (`is_version` only; `v0.0.26` requires granting its declared caps) | `toml`, `regex`, `diff` (`.Blood`) |
+| `spaceman-dev` | `apps/spaceman-dev` | `[.Env, .Fs, .Stdio, .Process, .Clock, .Random]` | none | `allow_ffi: true` on `diff` (cdylib export only) | `release` (`is_version` only; `v0.0.27` requires granting its declared caps) | `toml`, `regex`, `diff` (`.Blood`) |
 
 Capability and FFI notes:
 
 - `spaceman.control` declares `.Net` solely because `std.sys.Unix` and `std.sys.Net.shutdown_write`
-  map to `Cap.Net` in Blood `v0.0.26` (see `docs/blood-gaps.md`). Both `spaceman-cli` and
+  map to `Cap.Net` in Blood `v0.0.27` (see `docs/blood-gaps.md`). Both `spaceman-cli` and
   `spaceman-agent` inherit `.Net` to link `spaceman.control`.
 - `spaceman.macos` is the only package permitted to declare `ffi:` or `extern service`. It declares
   `caps: []`, zero `std.Unsafe`, zero C-to-Blood callbacks, and zero `pkg/ui` or `pkg/objc`
@@ -110,7 +110,7 @@ Capability and FFI notes:
   pointer/input reads, window writes (including `set_parked_position`), focus/raise/warp, and tab
   detachment.
 
-Because `priv` dotted companions are file-local in Blood `v0.0.26`, shared test layers such as
+Because `priv` dotted companions are file-local in Blood `v0.0.27`, shared test layers such as
 `Backend.Memory` / `Backend.TestControl` and `LoopHost.Memory` / `LoopHost.TestControl` are marked
 `pub` strictly inside their package's auto-discovered `*_tests.blood` test batch.
 

@@ -123,7 +123,7 @@ Inside `src/app` (non-test files, raw lines): `runtime` + `backend` + `input` = 
      `moveTabToNewWindow:`.
 - **Subprocesses:** `/usr/bin/open`, `/usr/bin/ditto`, `/usr/bin/codesign`,
   `/usr/libexec/PlistBuddy`, `/bin/sh` (relaunch helper), self `--symbolic-hotkey-watchdog`.
-- **Minimum OS note:** Rust `Info.plist` sets `LSMinimumSystemVersion` `14.0`; Blood `v0.0.26`
+- **Minimum OS note:** Rust `Info.plist` sets `LSMinimumSystemVersion` `14.0`; Blood `v0.0.27`
   defaults to macOS `15.0+` arm64 (`MACOSX_DEPLOYMENT_TARGET` accepts `14.4+`).
 
 ## 5. Phased Plan (Scope & Exit Gates, No Time Estimates)
