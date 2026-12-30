@@ -3264,3 +3264,174 @@ test "app_loop: changing option_key while option-click guard is active re-syncs 
         assert after_off[2] == (.Off, .Both)
     }
 }
+
+priv fn AppLoopSuite.sample_state(workspace: str) -> StateSnapshot {
+    StateSnapshot {
+        focused: .None
+        displays: [
+            StateSnapshot.Display {
+                id: "main"
+                name: "Main"
+                workspace: workspace.clone()
+                fullscreen_layout: false
+            },
+        ]
+        workspaces: [
+            StateSnapshot.Workspace {
+                id: workspace.clone()
+                display: "main"
+                visible: true
+                fullscreen_layout: false
+                windows: []
+            },
+        ]
+    }
+}
+
+test "app_loop: ctl state stays idle with zero subscribers and serves one-shot requests" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // Completing initial `Status` cycles with 0 subscribers never dispatches `.State`.
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let pending = LoopHost.TestControl.take_worker_commands()
+        while !pending.is_empty() {
+            for cmd in pending {
+                assert !(cmd is .State)
+                LoopHost.TestControl.push_worker_result(
+                    app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+                )
+            }
+            assert agent.tick() == .Continue
+            pending = LoopHost.TestControl.take_worker_commands()
+        }
+        assert !worker_dispatch_is_busy(agent.worker)
+        assert LoopHost.TestControl.take_published_control_states().is_empty()
+
+        // One-shot `ctl state` returns JSON with the current mode.
+        LoopHost.TestControl.push_control(10, .State)
+        assert agent.tick() == .Continue
+        let sent = LoopHost.TestControl.take_worker_commands()
+        assert sent.len() == 1
+        assert sent[0] is .State
+
+        let snap = AppLoopSuite.sample_state("1")
+        let expected_json = snap.to_json_str("automatic")
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(move snap) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(10) == .Some(.Ok(expected_json))
+        assert LoopHost.TestControl.take_published_control_states().is_empty()
+
+        // `.State { snapshot: .None }` fails cleanly with `runtime state is not ready`.
+        LoopHost.TestControl.push_control(11, .State)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .None })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(11)
+            == .Some(.Err("runtime state is not ready"))
+
+        // Worker disconnect fails an in-flight `ctl state` request and clears `in_flight`.
+        LoopHost.TestControl.push_control(12, .State)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(12)
+            == .Some(.Err("Worker stopped unexpectedly"))
+        assert !agent.state_stream.in_flight
+
+        // Stopping agent rejects both `.State` and `.Subscribe` immediately.
+        agent.exit_intent = .Some(.Quit)
+        LoopHost.TestControl.push_control(13, .State)
+        LoopHost.TestControl.push_control(14, .Subscribe)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(13)
+            == .Some(.Err("Spaceman agent is stopping"))
+        assert LoopHost.TestControl.control_response(14)
+            == .Some(.Err("Spaceman agent is stopping"))
+    }
+}
+
+test "app_loop: ctl subscribe coalesces, dedupes, streams mode changes, and clears cache" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        let pending = LoopHost.TestControl.take_worker_commands()
+        while !pending.is_empty() {
+            for _ in pending {
+                LoopHost.TestControl.push_worker_result(
+                    app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+                )
+            }
+            assert agent.tick() == .Continue
+            pending = LoopHost.TestControl.take_worker_commands()
+        }
+        assert !worker_dispatch_is_busy(agent.worker)
+
+        // Subscribe dispatches `.State` without calling `respond_control`.
+        LoopHost.TestControl.set_state_subscribers(.On)
+        LoopHost.TestControl.push_control(1, .Subscribe)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(1).is_none()
+        let initial_cmds = LoopHost.TestControl.take_worker_commands()
+        assert initial_cmds.len() == 1
+        assert initial_cmds[0] is .State
+
+        let snap1 = AppLoopSuite.sample_state("1")
+        let auto_json = snap1.to_json_str("automatic")
+        let restoring_json = snap1.to_json_str("restoring")
+        let paused_json = snap1.to_json_str("paused")
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(snap1.clone()) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states() == [auto_json.clone()]
+
+        // Multiple `Status` completions in one tick coalesce into a single `.State` dispatch.
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let coalesced = LoopHost.TestControl.take_worker_commands()
+        assert coalesced.len() == 1
+        assert coalesced[0] is .State
+
+        // Unchanged snapshot is deduplicated.
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(snap1.clone()) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states().is_empty()
+
+        // Mode change `automatic` -> `restoring` -> `paused` publishes immediately from cache.
+        LoopHost.TestControl.push_control(2, .Pause)
+        assert agent.tick() == .Continue
+        let pause_cmds = LoopHost.TestControl.take_worker_commands()
+        assert pause_cmds.len() == 1
+        assert pause_cmds[0] is .RestoreAll
+        assert LoopHost.TestControl.take_published_control_states() == [restoring_json]
+
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states() == [paused_json.clone()]
+        let post_restore = LoopHost.TestControl.take_worker_commands()
+        assert post_restore.len() == 1
+        assert post_restore[0] is .State
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(snap1.clone()) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states().is_empty()
+
+        // Dropping to 0 subscribers clears cache; 0->1 `.Subscribe` republishes identical JSON.
+        LoopHost.TestControl.set_state_subscribers(.Off)
+        assert agent.tick() == .Continue
+        assert agent.state_stream.latest.is_none()
+        assert agent.state_stream.last_published_json.is_none()
+
+        LoopHost.TestControl.set_state_subscribers(.On)
+        LoopHost.TestControl.push_control(3, .Subscribe)
+        assert agent.tick() == .Continue
+        let resub_cmds = LoopHost.TestControl.take_worker_commands()
+        assert resub_cmds.len() == 1
+        assert resub_cmds[0] is .State
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(move snap1) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states() == [paused_json]
+    }
+}

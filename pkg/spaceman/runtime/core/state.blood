@@ -1,0 +1,262 @@
+/// Title-free live runtime state snapshot for `spaceman ctl state` and `spaceman ctl subscribe`.
+///
+/// Privacy invariant: never reads, stores, or emits window titles or `AXDocument` values.
+namespace spaceman.runtime
+
+/// Schema version of the `spaceman ctl state` and `spaceman ctl subscribe` JSON payload.
+pub const STATE_SNAPSHOT_VERSION: u64 = 1
+
+/// Focused window entry in `StateSnapshot`.
+@derive(Eq, Show)
+pub struct StateSnapshot.Focused {
+    pub window_id: u32
+    pub bundle_id: Option<str>
+    pub workspace: Option<str>
+    pub display: Option<str>
+}
+
+/// Visible display entry in `StateSnapshot`.
+@derive(Eq, Show)
+pub struct StateSnapshot.Display {
+    pub id: str
+    pub name: str
+    pub workspace: str
+    pub fullscreen_layout: bool
+}
+
+/// Managed window entry inside a `StateSnapshot.Workspace`.
+@derive(Eq, Show)
+pub struct StateSnapshot.Window {
+    pub id: u32
+    pub bundle_id: Option<str>
+    pub floating: bool
+    pub pinned: bool
+}
+
+/// Managed workspace entry in `StateSnapshot`.
+@derive(Eq, Show)
+pub struct StateSnapshot.Workspace {
+    pub id: str
+    pub display: str
+    pub visible: bool
+    pub fullscreen_layout: bool
+    pub windows: Vec<StateSnapshot.Window>
+}
+
+/// Title-free live runtime snapshot returned by `WorkerCommand.State`.
+@derive(Eq, Show)
+pub struct StateSnapshot {
+    pub focused: Option<StateSnapshot.Focused>
+    pub displays: Vec<StateSnapshot.Display>
+    pub workspaces: Vec<StateSnapshot.Workspace>
+}
+
+priv fn StateSnapshot.write_optional_str(
+    mut w: std.json.Writer,
+    key: str,
+    value: Option<str>,
+) {
+    match value {
+        .Some(text) => w.field_str(key, text)
+        .None => w.field_null(key)
+    }
+}
+
+/// Encodes `snapshot` as a compact single-line JSON v1 object with the current agent `mode`.
+pub fn StateSnapshot.to_json_str(snapshot: StateSnapshot, mode: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_u64("version", STATE_SNAPSHOT_VERSION)
+        w.field_str("mode", mode)
+        match snapshot.focused {
+            .Some(focused) => w.field_object("focused") { w =>
+                w.field_u64("window_id", focused.window_id.to_u64())
+                StateSnapshot.write_optional_str(mut w, "bundle_id", focused.bundle_id)
+                StateSnapshot.write_optional_str(mut w, "workspace", focused.workspace)
+                StateSnapshot.write_optional_str(mut w, "display", focused.display)
+            }
+            .None => w.field_null("focused")
+        }
+        w.field_array("displays") { w =>
+            for display in snapshot.displays {
+                w.object { w =>
+                    w.field_str("id", display.id)
+                    w.field_str("name", display.name)
+                    w.field_str("workspace", display.workspace)
+                    w.field_bool("fullscreen_layout", display.fullscreen_layout)
+                }
+            }
+        }
+        w.field_array("workspaces") { w =>
+            for workspace in snapshot.workspaces {
+                w.object { w =>
+                    w.field_str("id", workspace.id)
+                    w.field_str("display", workspace.display)
+                    w.field_bool("visible", workspace.visible)
+                    w.field_bool("fullscreen_layout", workspace.fullscreen_layout)
+                    w.field_array("windows") { w =>
+                        for window in workspace.windows {
+                            w.object { w =>
+                                w.field_u64("id", window.id.to_u64())
+                                StateSnapshot.write_optional_str(mut w, "bundle_id", window.bundle_id)
+                                w.field_bool("floating", window.floating)
+                                w.field_bool("pinned", window.pinned)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn StateSnapshot.visible_display_for(
+    visible: [ResolvedWorkspace],
+    workspace: spaceman.WorkspaceId,
+) -> Option<str> {
+    for resolved in visible {
+        if resolved.workspace == workspace {
+            return .Some(resolved.display_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn StateSnapshot.display_id_for(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> str {
+    match StateSnapshot.visible_display_for(visible, workspace) {
+        .Some(display_id) => display_id
+        .None => outputs.resolve(runtime.workspaces.assignment(workspace)).id.clone()
+    }
+}
+
+priv fn StateSnapshot.build_workspace(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> StateSnapshot.Workspace {
+    let visible_display = StateSnapshot.visible_display_for(visible, workspace)
+    let is_visible = visible_display.is_some()
+    let display = match move visible_display {
+        .Some(display_id) => display_id
+        .None => outputs.resolve(runtime.workspaces.assignment(workspace)).id.clone()
+    }
+    let windows: Vec<StateSnapshot.Window> = []
+    for window in runtime.workspaces.windows(workspace) {
+        let floating = match runtime.workspaces.residency(window) {
+            .Some(.Tiled) => false
+            _ => true
+        }
+        windows.push(StateSnapshot.Window {
+            id: window.window_id
+            bundle_id: runtime_bundle_id(runtime, window.app)
+            floating
+            pinned: runtime.workspaces.is_pinned(window)
+        })
+    }
+    StateSnapshot.Workspace {
+        id: workspace.to_str()
+        display: move display
+        visible: is_visible
+        fullscreen_layout: runtime.workspaces.deck(workspace).is_monocle()
+        windows: move windows
+    }
+}
+
+priv fn runtime_state_snapshot(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> StateSnapshot needs { Backend } {
+    let visible = visible_workspaces(runtime, outputs)
+    let visible_view = visible.view_of()
+    let all_displays = outputs.displays()
+
+    let displays: Vec<StateSnapshot.Display> = []
+    for display in all_displays {
+        for resolved in visible_view {
+            if resolved.display_id == display.id {
+                displays.push(StateSnapshot.Display {
+                    id: display.id.clone()
+                    name: display.name.clone()
+                    workspace: resolved.workspace.to_str()
+                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace).is_monocle()
+                })
+                break
+            }
+        }
+    }
+
+    let seen: std.BTreeSet<spaceman.WorkspaceId> = std.BTreeSet.new()
+    let workspaces: Vec<StateSnapshot.Workspace> = []
+    for display in all_displays {
+        for workspace in managed_workspaces_for_display(runtime, display.id, outputs) {
+            if !seen.contains(workspace) {
+                seen.insert(workspace)
+                workspaces.push(StateSnapshot.build_workspace(
+                    runtime,
+                    workspace,
+                    visible_view,
+                    outputs,
+                ))
+            }
+        }
+    }
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        if !seen.contains(workspace) {
+            let assignment = runtime.workspaces.assignment(workspace)
+            let is_visible = StateSnapshot.visible_display_for(visible_view, workspace).is_some()
+            if runtime.scope.manages_selector(assignment)
+                && (is_visible || !runtime.workspaces.windows(workspace).is_empty())
+            {
+                seen.insert(workspace)
+                workspaces.push(StateSnapshot.build_workspace(
+                    runtime,
+                    workspace,
+                    visible_view,
+                    outputs,
+                ))
+            }
+        }
+    }
+
+    let reported = Backend.focused_window()
+    let effective = effective_focus(runtime, reported)
+    let origin: Option<spaceman.PhysicalWindowId> = if empty_choice_stands(runtime, reported) {
+        .None
+    } else {
+        effective
+    }
+    let focused: Option<StateSnapshot.Focused> = match origin {
+        .Some(window) if !park_table_contains(runtime.parked, window)
+            && focus_tracker_guarded_window(runtime.focus) != .Some(window) =>
+        {
+            let (workspace, display): (Option<str>, Option<str>) =
+                match runtime.workspaces.workspace_of_any(window) {
+                    .Some(ws) => (
+                        .Some(ws.to_str()),
+                        .Some(StateSnapshot.display_id_for(runtime, ws, visible_view, outputs)),
+                    )
+                    .None => (.None, .None)
+                }
+            .Some(StateSnapshot.Focused {
+                window_id: window.window_id
+                bundle_id: runtime_bundle_id(runtime, window.app)
+                workspace: move workspace
+                display: move display
+            })
+        }
+        .Some(_) | .None => .None
+    }
+
+    StateSnapshot {
+        focused: move focused
+        displays: move displays
+        workspaces: move workspaces
+    }
+}

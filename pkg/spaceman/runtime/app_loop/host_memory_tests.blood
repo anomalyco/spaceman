@@ -21,6 +21,8 @@ pub struct FakeLoopHostState {
     priv accept_actions: bool
     priv controls: Vec<ControlRequest>
     priv control_responses: std.BTreeMap<u64, std.Result<str, str>>
+    priv state_subscribers: bool
+    priv published_control_states: Vec<str>
     priv worker_commands: Vec<WorkerCommand>
     priv worker_results: Vec<WorkerResult>
     priv worker_disconnected: bool
@@ -135,6 +137,8 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         accept_actions: true
         controls: []
         control_responses: std.BTreeMap.new()
+        state_subscribers: false
+        published_control_states: []
         worker_commands: []
         worker_results: []
         worker_disconnected: false
@@ -239,6 +243,8 @@ pub service LoopHost.TestControl {
     fn push_probe(move probe: HostProbe)
     fn take_worker_commands() -> Vec<WorkerCommand>
     fn control_response(id: u64) -> Option<std.Result<str, str>>
+    fn set_state_subscribers(state: spaceman.ToggleState)
+    fn take_published_control_states() -> Vec<str>
     fn is_worker_cancelled() -> bool
     fn take_cancelled_at_send() -> Vec<bool>
     fn recorded_logs() -> Vec<str>
@@ -300,6 +306,14 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn respond_control(id: u64, response: std.Result<str, str>) {
         state.with_mutex { mut s => s.control_responses.insert(id, response.clone()) }
+    }
+
+    fn has_state_subscribers() -> bool {
+        state.with_mutex { s => s.state_subscribers }
+    }
+
+    fn publish_control_state(json: str) {
+        state.with_mutex { mut s => s.published_control_states.push(json.clone()) }
     }
 
     fn send_worker(move command: WorkerCommand) -> bool {
@@ -845,6 +859,14 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn control_response(id: u64) -> Option<std.Result<str, str>> {
         state.with_mutex { s => s.control_responses.get_cloned(id) }
+    }
+
+    fn set_state_subscribers(flag: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.state_subscribers = flag is .On }
+    }
+
+    fn take_published_control_states() -> Vec<str> {
+        state.with_mutex { mut s => std.mem.replace(mut s.published_control_states, []) }
     }
 
     fn is_worker_cancelled() -> bool {

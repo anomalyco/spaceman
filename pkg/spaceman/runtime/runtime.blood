@@ -433,18 +433,20 @@ pub fn WorkspaceRuntime.execute(
             return .Some(.Inventory { inventory: build_inventory(mut runtime, outputs) })
         }
         .Debug { outputs } => {
-            let resolved: Option<DisplayOutputs> = match move outputs {
-                .Some(known) => .Some(move known)
-                .None => match display_watch_known_outputs(runtime.displays) {
-                    .Some(known) => .Some(known.to_owned())
+            let snapshot: Option<DebugSnapshot> =
+                match resolve_snapshot_outputs(runtime, move outputs) {
+                    .Some(known) => .Some(runtime_debug_state(mut runtime, known))
                     .None => .None
                 }
-            }
-            let snapshot: Option<DebugSnapshot> = match resolved {
-                .Some(known) => .Some(runtime_debug_state(mut runtime, known))
-                .None => .None
-            }
             return .Some(.Debug { snapshot: move snapshot })
+        }
+        .State { outputs } => {
+            let snapshot: Option<StateSnapshot> =
+                match resolve_snapshot_outputs(runtime, move outputs) {
+                    .Some(known) => .Some(runtime_state_snapshot(runtime, known))
+                    .None => .None
+                }
+            return .Some(.State { snapshot: move snapshot })
         }
         .NoteSessionLocked { at } => {
             memory_note_session_locked(mut runtime, at)
@@ -466,6 +468,19 @@ pub fn WorkspaceRuntime.execute(
     check_arrangement(mut runtime, outputs)
     reconcile_mru(mut runtime)
     .Some(published_status(mut runtime, move result, outputs, switcher_policy))
+}
+
+priv fn resolve_snapshot_outputs(
+    runtime: WorkspaceRuntime,
+    move outputs: Option<DisplayOutputs>,
+) -> Option<DisplayOutputs> {
+    match move outputs {
+        .Some(known) => .Some(move known)
+        .None => match display_watch_known_outputs(runtime.displays) {
+            .Some(known) => .Some(known.to_owned())
+            .None => .None
+        }
+    }
 }
 
 priv fn WorkspaceRuntime.execute_action(

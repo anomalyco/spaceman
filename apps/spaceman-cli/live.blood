@@ -648,10 +648,11 @@ priv fn run_persistent(
     encode_stopped_line(completed_cycles, engine.revision())
 }
 
-/// Executes a parsed macOS-only CLI subcommand.
+/// Executes a parsed macOS-only CLI subcommand, returning `.None` when the command already
+/// streamed its output directly to stdout (such as `ctl subscribe`).
 priv fn execute_live_command(
     move command: LiveCommand,
-) -> str needs {
+) -> Option<str> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
@@ -663,16 +664,16 @@ priv fn execute_live_command(
     spaceman.macos.Platform,
 } fails { Error } {
     match move command {
-        .Snapshot => encode_snapshot_json(run_retile(.DryRun)?)?
-        .Displays => run_displays()?
+        .Snapshot => .Some(encode_snapshot_json(run_retile(.DryRun)?)?)
+        .Displays => .Some(run_displays()?)
         .Ctl { arguments } => run_ctl(arguments.view_of())?
-        .Open { target } => run_open(target)?
-        .Hud => run_hud()?
-        .Retile { mode } => encode_snapshot_json(run_retile(mode)?)?
-        .Watch { cycles, mode } => encode_watch_json(run_watch(cycles, mode, .None)?)?
+        .Open { target } => .Some(run_open(target)?)
+        .Hud => .Some(run_hud()?)
+        .Retile { mode } => .Some(encode_snapshot_json(run_retile(mode)?)?)
+        .Watch { cycles, mode } => .Some(encode_watch_json(run_watch(cycles, mode, .None)?)?)
         .WatchWindow { window_id, cycles, mode } => {
-            encode_watch_json(run_watch(cycles, mode, .Some(window_id))?)?
+            .Some(encode_watch_json(run_watch(cycles, mode, .Some(window_id))?)?)
         }
-        .Run { mode } => run_persistent(mode)?
+        .Run { mode } => .Some(run_persistent(mode)?)
     }
 }

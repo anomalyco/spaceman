@@ -49,23 +49,103 @@ priv fn restore_command_tab(
     }
 }
 
-/// Sends `spaceman ctl <args...>` over the local control socket, with direct fallback for
-/// `restore-command-tab`.
+/// Streams newline-delimited JSON state snapshots from `subscription` to stdout until clean EOF or
+/// `EPIPE`, closing `subscription` on every exit path without emitting a trailing blank line.
+priv fn stream_subscription(
+    move subscription: spaceman.control.Subscription,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Error } {
+    let active = move subscription
+    let outcome: std.Result<(), Error> = try {
+        loop {
+            let next = match try spaceman.control.Subscription.next_line(mut active) {
+                .Ok(line) => line
+                .Err(error) => fail Error { message: error.to_str() }
+            }
+            let .Some(line) = move next else {
+                break
+            }
+            let wrote = try {
+                std.sys.Stdio.write_out_or_broken_pipe("$line\n")?
+            } catch {
+                error => fail Error {
+                    kind: .Io
+                    message: "failed to write output: ${spaceman.store.format_os_error(error)}"
+                }
+            }
+            if !wrote {
+                break
+            }
+        }
+        .Ok(())
+    } catch {
+        error => .Err(error)
+    }
+    spaceman.control.Subscription.close(move active)
+    match move outcome {
+        .Ok(()) => {}
+        .Err(error) => fail error
+    }
+}
+
+priv fn run_ctl_subscribe_at(
+    path: str,
+    timeout_ms: u64,
+) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Error } {
+    let subscription = match try spaceman.control.subscribe_at(path, timeout_ms) {
+        .Ok(opened) => move opened
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    stream_subscription(move subscription)?
+}
+
+priv fn run_ctl_subscribe() needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Error } {
+    let subscription = match try spaceman.control.subscribe() {
+        .Ok(opened) => move opened
+        .Err(error) => fail Error { message: error.to_str() }
+    }
+    stream_subscription(move subscription)?
+}
+
+/// Sends `spaceman ctl <args...>` over the local control socket, returning `.None` when
+/// `subscribe` streamed its own newline-delimited output directly to stdout.
 priv fn run_ctl(
     arguments: [str],
-) -> str needs {
+) -> Option<str> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Unix,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Stdio,
     spaceman.macos.Platform,
 } fails { Error } {
-    if arguments.len() == 1 && arguments[0] == "restore-command-tab" {
-        return restore_command_tab(arguments)?
+    if arguments.len() == 1 && arguments[0] == "subscribe" {
+        run_ctl_subscribe()?
+        return .None
     }
-    send_control(arguments)?
+    if arguments.len() == 1 && arguments[0] == "restore-command-tab" {
+        return .Some(restore_command_tab(arguments)?)
+    }
+    .Some(send_control(arguments)?)
 }
 
 /// Parses a `spaceman://` URL or shorthand target and forwards its canonical URL to the agent.

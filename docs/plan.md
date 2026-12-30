@@ -476,3 +476,16 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   `config path`. Staging enforces `LSMinimumSystemVersion` against the host macOS version
   before completing, and cleans up both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale
   staging directories (failing closed on unreadable or corrupt `updates/retained-recovery`).
+- **Read-only `spaceman ctl state` and `spaceman ctl subscribe` v1 (`#621`):** adds title-free,
+  document-free JSON v1 live state snapshots (`version`, `mode`, `focused`, `displays`,
+  `workspaces` including hidden and empty enabled workspaces) as a one-shot `ctl state` command and
+  a newline-delimited `ctl subscribe` stream (Blood-only, zero `config.toml` changes, zero extra
+  Accessibility IPC when no subscribers are connected). `Server` promotes `subscribe` connections
+  into a separate bounded pool (`MAX_SUBSCRIBERS = 16`, `SUBSCRIBER_WRITE_TIMEOUT_MS = 5_000` only
+  while stalled mid-write, O(1) latest-snapshot coalescing behind in-flight lines) so active
+  streams never consume `MAX_CONCURRENT_CLIENTS` (`4`). Extends `COMMAND_USAGE` and `ctl --help`
+  beyond frozen `0.3.11`; `root_usage`, `root_help`, and non-macOS CLI behavior stay unchanged.
+  When `per_display_workspaces` is enabled, `(display, id)` uniquely identifies a workspace.
+  Streamed focus and layout updates run live while `mode` is `"automatic"`; while paused,
+  subscribers keep the last snapshot with `mode: "paused"` (one-shot `ctl state` still reads fresh
+  focus).

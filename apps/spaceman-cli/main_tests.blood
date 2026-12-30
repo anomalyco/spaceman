@@ -172,6 +172,9 @@ test "ctl_help_describes_restart_as_exit_without_relaunch" {
         assert !stdout.contains("restart or quit")
         assert stdout.contains("does not relaunch")
     }
+    let help = ctl_help("spaceman")
+    assert help.contains("  state                      Print live displays, workspaces, windows, and focus JSON")
+    assert help.contains("  subscribe                  Stream state JSON snapshots as newline-delimited JSON")
 }
 
 test "every_lab_feature_round_trips_through_cli_config" {

@@ -185,6 +185,8 @@ pub service LoopHost {
     fn enqueue_action(move action: Action) -> bool
     fn try_recv_control() -> Option<ControlRequest>
     fn respond_control(id: u64, response: std.Result<str, str>)
+    fn has_state_subscribers() -> bool
+    fn publish_control_state(json: str)
     fn send_worker(move command: WorkerCommand) -> bool
     fn try_recv_worker() -> WorkerPoll
     fn set_cancelled(state: spaceman.ToggleState)

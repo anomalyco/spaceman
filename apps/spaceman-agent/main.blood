@@ -676,6 +676,8 @@ priv fn run_agent_with_log(
     let probe_res_rx = std.sync.Channel.unbounded<ProbeOutput>()
     let probe_res_tx = probe_res_rx.sink()
 
+    let control_has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+    let control_has_subscribers_loop = control_has_subscribers.share()
     let control_ready = std.sync.Shared.new_atomic<bool>(false)
     let control_stop = std.sync.Shared.new_atomic<bool>(false)
     let control_done = std.sync.Shared.new_atomic<bool>(false)
@@ -768,6 +770,7 @@ priv fn run_agent_with_log(
                 lock_handoff,
                 control_req_tx,
                 control_reply_rx,
+                control_has_subscribers,
                 control_ready,
                 control_stop,
                 control_done,
@@ -807,6 +810,7 @@ priv fn run_agent_with_log(
                     move control_req_rx,
                     move control_reply_tx_loop,
                     move control_waker_loop,
+                    move control_has_subscribers_loop,
                     move probe_req_tx_loop,
                 ),
                 InputPort.Live(move input_paths, move input_state),
@@ -927,6 +931,7 @@ priv fn run_agent_with_log(
     std.sync.Sink.release(move control_reply_tx)
     std.sync.Channel.release(move control_reply_rx)
     std.sys.Waker.release(move control_waker)
+    std.sync.Shared.release_atomic(move control_has_subscribers)
     std.sync.Shared.release_atomic(move control_ready)
     std.sync.Shared.release_atomic(move control_stop)
     std.sync.Shared.release_atomic(move control_done)

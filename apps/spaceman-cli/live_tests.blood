@@ -304,3 +304,97 @@ test "non-macOS targets reject all 9 macOS-only commands with exit 2" {
         }
     }
 }
+
+priv fn open_cli_socket_temp_dir(
+    prefix: str,
+) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let candidate = std.r#test.TempDir.with_prefix(prefix)?
+    if candidate.path().len() + 18u64 <= std.os.UNIX_PATH_MAX {
+        return candidate
+    }
+    std.r#test.TempDir.close_quiet(move candidate)
+    std.r#test.TempDir.new_in("/tmp", prefix)?
+}
+
+priv fn run_subscribe_capture(
+    sock: str,
+) -> std.Result<(str, str), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    provide { std.sys.Stdio.Capture } {
+        match try run_ctl_subscribe_at(sock, 2_000u64) {
+            .Ok(()) => {
+                let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+                let err = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
+                .Ok((move out, move err))
+            }
+            .Err(error) => .Err(error.to_str())
+        }
+    }
+}
+
+priv fn run_subscribe_broken_pipe(
+    sock: str,
+) -> std.Result<(), str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    provide { std.sys.Stdio.BrokenPipe } {
+        match try run_ctl_subscribe_at(sock, 2_000u64) {
+            .Ok(()) => .Ok(())
+            .Err(error) => .Err(error.to_str())
+        }
+    }
+}
+
+test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing blank line" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_cli_socket_temp_dir("sm-cs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+
+        // Clean EOF after two lines: exact NDJSON, no trailing blank line, empty stderr.
+        let server = spaceman.control.Server.listen_at(sock)?
+        let captured: std.Result<(str, str), str> = scope {
+            let client = fork { run_subscribe_capture(sock) }
+            let active = move server
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while active.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
+                let _ = try active.poll_once(.Some(50u64))
+            }
+            active.publish_state("{\"version\":1,\"n\":1}")
+            active.publish_state("{\"version\":1,\"n\":2}")
+            active.flush_writes(250u64)
+            spaceman.control.Server.shutdown(move active)
+            std.tasks.Task.join_ok(move client)
+        }
+        assert captured == .Ok(("{\"version\":1,\"n\":1}\n{\"version\":1,\"n\":2}\n", ""))
+
+        // Broken pipe (EPIPE) returns `.Ok(())` cleanly and closes the subscription.
+        let server2 = spaceman.control.Server.listen_at(sock)?
+        defer spaceman.control.Server.shutdown(move server2)
+        let piped: std.Result<(), str> = scope {
+            let client = fork { run_subscribe_broken_pipe(sock) }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while server2.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
+                let _ = try server2.poll_once(.Some(50u64))
+            }
+            server2.publish_state("{\"version\":1,\"n\":1}")
+            std.tasks.Task.join_ok(move client)
+        }
+        assert piped == .Ok(())
+    }
+}

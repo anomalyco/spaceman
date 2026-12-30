@@ -1654,6 +1654,7 @@ pub layer LoopHost.Live(
     move control_rx: std.sync.Channel<spaceman.runtime.ControlRequest>,
     move control_reply_tx: std.sync.Sink<ControlReply>,
     move control_waker: std.sys.Waker,
+    move control_has_subscribers: std.sync.Shared<std.sync.Atomic<bool>>,
     move probe_req_tx: std.sync.Sink<spaceman.runtime.LoginRequest>,
 ): spaceman.runtime.LoopHost needs {
     spaceman.macos.Host,
@@ -1667,6 +1668,7 @@ pub layer LoopHost.Live(
     defer release_control_request_channel(move control_rx)
     defer release_control_reply_sink(move control_reply_tx)
     defer release_control_waker(move control_waker)
+    defer release_atomic_bool(move control_has_subscribers)
     defer release_probe_request_sink(move probe_req_tx)
 
     // Clock and diagnostics
@@ -1705,7 +1707,19 @@ pub layer LoopHost.Live(
     }
 
     fn respond_control(id: u64, response: std.Result<str, str>) {
-        let reply = ControlReply { id, response: response.clone() }
+        let reply: ControlReply = .Response { id, response: response.clone() }
+        match control_reply_tx.send(move reply) {
+            .Ok(()) => control_waker.wake()
+            .Err(_) => {}
+        }
+    }
+
+    fn has_state_subscribers() -> bool {
+        control_has_subscribers.with { flag => flag.load(.Acquire) }
+    }
+
+    fn publish_control_state(json: str) {
+        let reply: ControlReply = .State { json: json.clone() }
         match control_reply_tx.send(move reply) {
             .Ok(()) => control_waker.wake()
             .Err(_) => {}

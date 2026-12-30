@@ -258,6 +258,8 @@ pub fn ctl_help(executable: str) -> str {
         "",
         "Inspect:",
         "  status                     Print agent status JSON",
+        "  state                      Print live displays, workspaces, windows, and focus JSON",
+        "  subscribe                  Stream state JSON snapshots as newline-delimited JSON",
         "  debug                      Print live displays, tiles, focus, and targets JSON",
         "  settings                   Print agent-only settings state JSON",
         "",

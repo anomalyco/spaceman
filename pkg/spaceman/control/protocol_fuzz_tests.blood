@@ -107,7 +107,7 @@ priv fn ProtocolFuzz.draw_deep_link(mut tape: std.Tape) -> spaceman.DeepLink {
 }
 
 priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlCommand) {
-    match tape.pick(39) {
+    match tape.pick(41) {
         0 => ("status", .Status)
         1 => ("debug", .Debug)
         2 => ("settings", .Settings)
@@ -269,6 +269,8 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
             }
             (join_command_arguments(["resize", label, "$points"]), .Queue(.ResizeTo { axis, points }))
         }
+        38 => ("state", .State)
+        39 => ("subscribe", .Subscribe)
         _ => {
             let command: spaceman.Scratchpad.Command = if tape.bool() { .Toggle } else { .Mark }
             (join_command_arguments(["scratchpad", command.to_str()]), .Queue(.Scratchpad(command)))
