@@ -567,6 +567,11 @@ priv fn WireFuzz.build_settings_action(
         let sha256 = WireFuzz.text(mut tape)
         wire_write_str(mut out, sha256)
         .ConfirmUpdateSwitch { sha256 }
+    } else if tag == SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY {
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_u8(mut out, raw)
+        let option_key = option_key_from_wire(raw) ?? .Both
+        .SetShortcutOptionKey { option_key }
     } else {
         .RunSetup
     }
@@ -892,14 +897,17 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     events_test_push_frame(mut ring, SM_EVENT_HOTKEY, p_hotkey)
     samples.push(move p_hotkey)
 
-    // 2. Key (all 5 sub-kinds)
+    // 2. Key (all 5 sub-kinds, all 5 option sides)
     let key_sub = tape.pick(5u64).to_u8()
     let key_code = WireFuzz.u32_value(mut tape)
     let key_mods = WireFuzz.u32_value(mut tape)
-    let p_key = Vec.with_capacity_u8(9u64)
+    let key_side_raw = tape.pick(5u64).to_u8()
+    let key_side = option_side_from_wire(key_side_raw) ?? .None
+    let p_key = Vec.with_capacity_u8(10u64)
     wire_write_u8(mut p_key, key_sub)
     wire_write_u32(mut p_key, key_code)
     wire_write_u32(mut p_key, key_mods)
+    wire_write_u8(mut p_key, key_side_raw)
     if (try events_decode_record(SM_EVENT_KEY, p_key[0..tape.pick(p_key.len())])).is_ok() { return false }
     if (try events_decode_record(SM_EVENT_KEY, WireFuzz.with_trailing(p_key, tail))).is_ok() { return false }
     events_test_push_frame(mut ring, SM_EVENT_KEY, p_key)
@@ -1004,8 +1012,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p_ov)
     samples.push(move p_ov)
 
-    // 8. SettingsAction (random tag inside batch; all 41 tags checked directly below)
-    let batch_tag = (1u64 + tape.pick(41u64)).to_u8()
+    // 8. SettingsAction (random tag inside batch; all 42 tags checked directly below)
+    let batch_tag = (1u64 + tape.pick(42u64)).to_u8()
     let (p_set, exp_set) = WireFuzz.build_settings_action(mut tape, batch_tag)
     events_test_push_frame(mut ring, SM_EVENT_SETTINGS_ACTION, p_set)
     samples.push(move p_set)
@@ -1023,8 +1031,10 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     }
     let key_ok = match batch.events[1] {
         .Key { event } => match event {
-            .OptionChord { key_code: kc, modifiers: m } => key_sub == SM_KEY_SUB_OPTION_CHORD && kc == key_code && m == key_mods
-            .OptionDown { modifiers: m } => key_sub == SM_KEY_SUB_OPTION_DOWN && m == key_mods
+            .OptionChord { key_code: kc, modifiers: m, option_side: s } =>
+                key_sub == SM_KEY_SUB_OPTION_CHORD && kc == key_code && m == key_mods && s == key_side
+            .OptionDown { modifiers: m, option_side: s } =>
+                key_sub == SM_KEY_SUB_OPTION_DOWN && m == key_mods && s == key_side
             .CommandUp => key_sub == SM_KEY_SUB_COMMAND_UP
             .TapDisabled { reason: .Timeout } => key_sub == SM_KEY_SUB_TAP_DISABLED_TIMEOUT
             .TapDisabled { reason: .UserInput } => key_sub == SM_KEY_SUB_TAP_DISABLED_USER
@@ -1107,8 +1117,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     if events_decode_batch(0u32, 0u32, WireFuzz.with_trailing(ring, tail)).malformed != 1u32 { return false }
     samples.push(move ring)
 
-    // Exhaustively round-trip all 41 settings action tags + exact framing.
-    for raw_tag in 1u64..42u64 {
+    // Exhaustively round-trip all 42 settings action tags + exact framing.
+    for raw_tag in 1u64..43u64 {
         let (encoded, expected) = WireFuzz.build_settings_action(mut tape, raw_tag.to_u8())
         let .Ok(decoded) = try settings_decode_action(encoded) else { return false }
         if decoded != expected { return false }

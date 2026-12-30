@@ -408,6 +408,7 @@ priv fn build_live_settings_snapshot(
         spacing: config.spacing()
         rules_revision
         shortcut_modifier: shortcuts.modifier.source()
+        shortcut_option_key: shortcuts.option_key
         running_modifier
         secure_input_label
         secure_input_pauses

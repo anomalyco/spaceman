@@ -8,6 +8,7 @@
 #include "internal.h"
 #include "spaceman_mac_test.h"
 
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -33,6 +34,14 @@
 #define SM_CARBON_SHIFT_KEY   (1u << 9)
 #define SM_CARBON_OPTION_KEY  (1u << 11)
 #define SM_CARBON_CONTROL_KEY (1u << 12)
+
+/* Device-dependent Option modifier masks and virtual key codes (kVK_Option / kVK_RightOption). */
+_Static_assert(NX_DEVICELALTKEYMASK == 0x00000020, "NX_DEVICELALTKEYMASK");
+_Static_assert(NX_DEVICERALTKEYMASK == 0x00000040, "NX_DEVICERALTKEYMASK");
+#define SM_DEVICE_LALT_MASK ((CGEventFlags)0x00000020ULL)
+#define SM_DEVICE_RALT_MASK ((CGEventFlags)0x00000040ULL)
+#define SM_VK_LEFT_OPTION   ((CGKeyCode)58)
+#define SM_VK_RIGHT_OPTION  ((CGKeyCode)61)
 
 static const char *const kDockBundleId = "com.apple.dock";
 static const char *const kWindowManagerBundleId = "com.apple.WindowManager";
@@ -1474,6 +1483,18 @@ static uint32_t sm_query_held_modifiers_cg(void) {
     }
     if ((flags & kCGEventFlagMaskAlternate) != 0) {
         bits |= SM_CARBON_OPTION_KEY;
+        bool left = (flags & SM_DEVICE_LALT_MASK) != 0;
+        bool right = (flags & SM_DEVICE_RALT_MASK) != 0;
+        if (!left && !right) {
+            left = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, SM_VK_LEFT_OPTION);
+            right = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, SM_VK_RIGHT_OPTION);
+        }
+        if (left) {
+            bits |= SM_HELD_OPTION_LEFT;
+        }
+        if (right) {
+            bits |= SM_HELD_OPTION_RIGHT;
+        }
     }
     if ((flags & kCGEventFlagMaskShift) != 0) {
         bits |= SM_CARBON_SHIFT_KEY;

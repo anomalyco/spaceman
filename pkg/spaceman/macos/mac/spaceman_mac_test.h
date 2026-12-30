@@ -253,7 +253,20 @@ SM_TEST_HOOK int32_t spaceman_mac_test_event_schedule(
  *           | (opt_down ? ((u64)(u32)b << 32) : 0), returns SM_OK.
  *   mode 2: sm_app_name_from_path(path, path_len) -> copies into `out`, sets *out_val = len,
  *           returns SM_OK, SM_ERR_NOT_FOUND, or SM_ERR_BUFFER_TOO_SMALL.
- *   mode 3: sm_strip_option_flag((CGEventFlags)a) -> *out_val, returns SM_OK. */
+ *   mode 3: sm_strip_option_flag((CGEventFlags)a) -> *out_val, returns SM_OK.
+ *   mode 4: sm_option_side_from_flags((CGEventFlags)a) -> *out_val, returns SM_OK.
+ *   mode 5: sm_option_key_matches((u8)a, (u8)b) -> *out_val (0/1), returns SM_OK.
+ *   mode 6: sm_is_sided_option_chord((u32)a) -> *out_val (0/1), returns SM_OK.
+ *   mode 7: sm_hotkey_tap_decide sequence from LE payload in `path`:
+ *           u8 option_key (0..2), u32 entry_count,
+ *           entry_count x { u32 id, u32 key_code, u32 modifiers },
+ *           u32 step_count,
+ *           step_count x { u32 key_code, u64 flags, u8 step_flags }
+ *             (bit 0 = is_key_up, bit 1 = autorepeat, bit 2 = secure_input,
+ *              bit 3 = reset_swallowed; bits 4..7 must be 0).
+ *           Writes step_count x { u8 decision (0=pass,1=swallow,2=fire), u32 id } into `out`,
+ *           sets *out_val = step_count * 5. Returns SM_OK, SM_ERR_INVALID, or
+ *           SM_ERR_BUFFER_TOO_SMALL. */
 SM_TEST_HOOK int32_t spaceman_mac_test_input_pure(
     uint8_t mode, uint64_t a, uint64_t b,
     const uint8_t *path, uint64_t path_len,

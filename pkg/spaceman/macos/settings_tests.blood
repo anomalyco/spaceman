@@ -60,6 +60,7 @@ priv fn settings_test_full_snapshot() -> SettingsWindow.Snapshot {
         }
         rules_revision: 0x0102_0304_0506_0708u64
         shortcut_modifier: "ctrl+alt"
+        shortcut_option_key: .Right
         running_modifier: .Some("alt")
         secure_input_label: .Some("1Password")
         secure_input_pauses: true
@@ -283,6 +284,7 @@ test "settings_encode_open_with_activity_matches_wire_layout" {
     assert wire_read_i32(bytes, mut cursor)? == 1050
     assert wire_read_u64(bytes, mut cursor)? == 0x0102_0304_0506_0708u64
     assert wire_read_str(bytes, mut cursor)? == "ctrl+alt"
+    assert wire_read_u8(bytes, mut cursor)? == SM_OPTION_KEY_RIGHT
     assert wire_read_optional_str(bytes, mut cursor)? == .Some("alt")
     assert wire_read_optional_str(bytes, mut cursor)? == .Some("1Password")
     assert wire_read_u8(bytes, mut cursor)? == 1u8
@@ -439,6 +441,7 @@ test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner"
     }
     assert wire_read_u64(bytes, mut cursor)? == 0u64
     assert wire_read_str(bytes, mut cursor)? == "alt"
+    assert wire_read_u8(bytes, mut cursor)? == SM_OPTION_KEY_BOTH
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_u8(bytes, mut cursor)? == 0u8
@@ -598,6 +601,11 @@ test "settings_decode_action_accepts_all_40_commands" {
     wire_write_str(mut p24, "ctrl+alt")
     assert settings_decode_action(p24)? == .SetShortcutModifier { modifier: "ctrl+alt" }
 
+    // 42 SET_SHORTCUT_OPTION_KEY
+    assert settings_decode_action([42u8, 0u8])? == .SetShortcutOptionKey { option_key: .Both }
+    assert settings_decode_action([42u8, 1u8])? == .SetShortcutOptionKey { option_key: .Left }
+    assert settings_decode_action([42u8, 2u8])? == .SetShortcutOptionKey { option_key: .Right }
+
     // 26 SET_RECORDING
     let p26 = settings_test_action_bytes(26u8)
     wire_write_u8(mut p26, 1u8)
@@ -652,6 +660,9 @@ test "settings_decode_action_rejects_malformed_and_out_of_range" {
     assert (try settings_decode_action([39u8])).is_err()
     assert (try settings_decode_action([40u8])).is_err()
     assert (try settings_decode_action([42u8])).is_err()
+    assert (try settings_decode_action([42u8, 3u8])).is_err()
+    assert (try settings_decode_action([42u8, 1u8, 0u8])).is_err()
+    assert (try settings_decode_action([43u8])).is_err()
     // Trailing byte on empty command
     assert (try settings_decode_action([1u8, 0u8])).is_err()
     assert (try settings_decode_action([36u8, 0u8])).is_err()

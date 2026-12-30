@@ -203,7 +203,7 @@ test "config_show_includes_shortcuts_and_labs_in_toml_and_json" {
         let dir = std.path.join(tmp.path(), "cfg")
         let path = std.path.join(dir, "config.toml")
 
-        let source = "version = 1\n[settings]\nhud = false\n[shortcuts]\ndefaults = false\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"ctrl+alt+f\" = \"fullscreen\"\n[labs]\nscratchpad = true\n"
+        let source = "version = 1\n[settings]\nhud = false\n[shortcuts]\ndefaults = false\nmodifier = \"ctrl+alt\"\noption_key = \"left\"\n[shortcuts.bindings]\n\"ctrl+alt+f\" = \"fullscreen\"\n[labs]\nscratchpad = true\n"
         write_test_config(dir, path, source)?
 
         let check = run_command_at(path, "config", ["check"])?
@@ -243,7 +243,13 @@ test "config_show_includes_shortcuts_and_labs_in_toml_and_json" {
         let shown_shortcuts = shown_json.get("shortcuts")?
         assert shown_shortcuts.get("defaults")?.as_bool() == .Some(false)
         assert shown_shortcuts.get("modifier")?.as_str() == .Some("ctrl+alt")
+        assert shown_shortcuts.get("option_key")?.as_str() == .Some("left")
         assert shown_shortcuts.get("bindings")?.get("ctrl+alt+f")?.as_str() == .Some("fullscreen")
+
+        let set_out = run_command_at(path, "config", ["set", "hud", "true"])?
+        assert set_out.exit_code == 0
+        let after_set = spaceman.config.Config.parse(std.sys.Fs.read_text(path)?)?
+        assert after_set.shortcuts().option_key == .Left
 
         // Control: config without [shortcuts] or [labs] omits both optional tables and stays valid.
         let plain_dir = std.path.join(tmp.path(), "plain")

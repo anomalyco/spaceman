@@ -544,6 +544,12 @@ priv fn handle_settings_action(
                 }
             }
         }
+        .SetShortcutOptionKey { option_key } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetShortcutOptionKey { option_key },
+            .None,
+        )
         .ResetShortcuts => apply_settings_config_edit(
             state,
             paths,

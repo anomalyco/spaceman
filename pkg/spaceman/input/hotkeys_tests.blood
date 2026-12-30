@@ -819,3 +819,37 @@ test "hotkey table indexes bindings and reports secure input and key press" {
     }
     assert error.to_str().contains("no shortcut could be planned: skipped shortcut alt+z:")
 }
+
+test "sided option_key registers german option-layer punctuation chords and routes only plain option" {
+    let enabled = WorkspaceId.numbered()
+    let both_plan = HotkeyPlan.build(sample_hotkey_german(), enabled, Shortcuts.default())?
+    assert both_plan.option_key() == .Both
+    assert sample_hotkey_chords(both_plan, "focus right").is_empty()
+    assert sample_hotkey_chords(both_plan, "switch workspace 5").is_empty()
+
+    let sides: [OptionKey; 2] = [.Left, .Right]
+    for side in sides {
+        let shortcuts = Shortcuts { option_key: side, ..Shortcuts.default() }
+        let plan = HotkeyPlan.build(sample_hotkey_german(), enabled, shortcuts)?
+        assert plan.option_key() == side
+        let expected_right: Vec<(u32, u32)> = [(37, OPTION_KEY)]
+        assert sample_hotkey_chords(plan, "focus right") == expected_right
+        let numbers: [u8; 5] = [5, 6, 7, 8, 9]
+        for number in numbers {
+            assert sample_hotkey_chords(plan, "switch workspace $number").len() == 1
+        }
+        assert sample_hotkey_chords(plan, "move window to workspace 7").len() == 1
+    }
+
+    assert !uses_sided_option_tap(.Both, OPTION_KEY)
+    assert !uses_sided_option_tap(.Both, OPTION_KEY | SHIFT_KEY)
+    assert uses_sided_option_tap(.Left, OPTION_KEY)
+    assert uses_sided_option_tap(.Left, OPTION_KEY | SHIFT_KEY)
+    assert uses_sided_option_tap(.Right, OPTION_KEY)
+    assert uses_sided_option_tap(.Right, OPTION_KEY | SHIFT_KEY)
+    assert !uses_sided_option_tap(.Left, CONTROL_KEY | OPTION_KEY)
+    assert !uses_sided_option_tap(.Left, COMMAND_KEY | OPTION_KEY)
+    assert !uses_sided_option_tap(.Left, CONTROL_KEY | OPTION_KEY | COMMAND_KEY)
+    assert !uses_sided_option_tap(.Left, SHIFT_KEY)
+    assert !uses_sided_option_tap(.Left, 0u32)
+}

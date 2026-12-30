@@ -23,7 +23,7 @@ pub fn HotkeyTable.new(move layout_fingerprint: KeyboardLayout.Fingerprint) -> H
 
 /// Every shortcut `plan` holds, as if Carbon registered them all.
 pub fn HotkeyTable.registered(move plan: HotkeyPlan) -> HotkeyTable {
-    let HotkeyPlan { registrations, layout_fingerprint, warnings } = move plan
+    let HotkeyPlan { registrations, layout_fingerprint, warnings, .. } = move plan
     HotkeyTable {
         layout_fingerprint: move layout_fingerprint
         bindings: move registrations

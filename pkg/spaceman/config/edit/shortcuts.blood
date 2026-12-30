@@ -176,9 +176,29 @@ priv fn apply_shortcut_modifier(
     ShortcutEdit.tidy_shortcuts(current)?
 }
 
+priv fn apply_shortcut_option_key(
+    source: str,
+    parsed: Config,
+    option_key: spaceman.OptionKey,
+) -> str fails { Error } {
+    if option_key is .Both {
+        let removed = remove_path(source, "shortcuts.option_key", TOML_SPEC)?
+        if removed == source {
+            return source.clone()
+        }
+        return ShortcutEdit.tidy_shortcuts(removed)?
+    }
+    if parsed.shortcuts().option_key == option_key {
+        return source.clone()
+    }
+    let updated = set_toml_string(source, "shortcuts.option_key", option_key.to_str())?
+    ShortcutEdit.tidy_shortcuts(updated)?
+}
+
 priv fn apply_reset_shortcuts(source: str) -> str fails { Error } {
     let current = remove_path(source, "shortcuts.defaults", TOML_SPEC)?
     current = remove_path(current, "shortcuts.modifier", TOML_SPEC)?
+    current = remove_path(current, "shortcuts.option_key", TOML_SPEC)?
     current = remove_path(current, "shortcuts.bindings", TOML_SPEC)?
     ShortcutEdit.tidy_shortcuts(current)?
 }

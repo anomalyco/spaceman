@@ -10,6 +10,9 @@ pub struct Shortcuts {
     /// The modifiers every built-in shortcut holds (`modifier`, Option by default). The
     /// built-in Move shortcuts add Shift to it.
     pub modifier: Modifiers
+    /// Which physical Option key triggers plain Option and Option+Shift shortcuts
+    /// (`option_key`, both by default).
+    pub option_key: OptionKey = .Both
     /// Keep the current application visible when Option-clicking another app's window
     /// (`option_click_keep_visible`, true by default).
     pub option_click_keep_visible: bool = true
@@ -23,6 +26,7 @@ pub fn Shortcuts.default() -> Shortcuts {
     Shortcuts {
         defaults: true
         modifier: Modifiers.OPTION
+        option_key: .Both
         option_click_keep_visible: true
         bindings: []
         scratchpad: false
@@ -128,11 +132,13 @@ priv fn Shortcuts.meaning(shortcuts: Shortcuts) -> Vec<(Chord, Option<str>)> {
 
 /// Whether `other` registers different hotkeys: the same chords and commands spelled
 /// another way (`alt+h` or `option+H`), in another order, or changing
-/// `option_click_keep_visible` (which applies live without re-registering Carbon
-/// hotkeys) are no change.
+/// `option_click_keep_visible` (which applies live without re-registering hotkeys) are no
+/// change. Changing `option_key` counts because it changes Option-layer punctuation skipping
+/// and whether plain Option chords register with Carbon or the active event tap.
 pub fn Shortcuts.differs_from(shortcuts: Shortcuts, other: Shortcuts) -> bool {
     shortcuts.defaults != other.defaults
         || shortcuts.modifier != other.modifier
+        || shortcuts.option_key != other.option_key
         || shortcuts.scratchpad != other.scratchpad
         || Shortcuts.meaning(shortcuts) != Shortcuts.meaning(other)
 }
@@ -148,6 +154,69 @@ pub fn Shortcuts.binding(shortcuts: Shortcuts, chord: Chord) -> Shortcuts.Lookup
         }
     }
     .Unset
+}
+
+/// Which physical Option key triggers plain Option and Option+Shift shortcuts
+/// (`[shortcuts] option_key`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OptionKey {
+    Both
+    Left
+    Right
+}
+
+pub fn OptionKey.default() -> OptionKey { .Both }
+
+impl std.Default for OptionKey {
+    fn default() -> OptionKey { .Both }
+}
+
+/// The `config.toml` spelling of `key`.
+pub fn OptionKey.to_str(key: OptionKey) -> str {
+    match key {
+        .Both => "both"
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+/// Parses `[shortcuts] option_key`: `"both"`, `"left"`, or `"right"`.
+pub fn OptionKey.parse(raw: str) -> OptionKey fails { Shortcuts.Error } {
+    let normalized = std.text.lower(trimmed_unicode(raw))
+    if normalized == "both" {
+        .Both
+    } else if normalized == "left" {
+        .Left
+    } else if normalized == "right" {
+        .Right
+    } else {
+        let quoted = format_debug_str(raw)
+        fail Shortcuts.Error {
+            message: "option_key must be \"both\", \"left\", or \"right\", got $quoted"
+        }
+    }
+}
+
+/// Which physical Option key(s) an event's device-dependent flags report as held.
+/// `Unknown` means Option is set with neither the left nor right device bit (for example,
+/// stripped by a key remapper or a synthetic event).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OptionSide {
+    None
+    Left
+    Right
+    Both
+    Unknown
+}
+
+/// Whether `side` satisfies the configured `key`. Both-held and `Unknown` pass through
+/// untouched when `key` is `.Left` or `.Right`.
+pub fn OptionKey.matches(key: OptionKey, side: OptionSide) -> bool {
+    match key {
+        .Both => !(side is .None)
+        .Left => side is .Left
+        .Right => side is .Right
+    }
 }
 
 /// A modifier set and a single key.
@@ -635,6 +704,7 @@ pub const COMMAND_USAGE: str = "switch WORKSPACE|switch next|prev|move WORKSPACE
 pub struct Shortcuts.Raw {
     pub defaults: bool = true
     pub modifier: Option<str> = .None
+    pub option_key: Option<str> = .None
     pub option_click_keep_visible: bool = true
     pub bindings: std.BTreeMap<str, str>
 }
@@ -643,6 +713,7 @@ pub fn Shortcuts.Raw.default() -> Shortcuts.Raw {
     Shortcuts.Raw {
         defaults: true
         modifier: .None
+        option_key: .None
         option_click_keep_visible: true
         bindings: std.BTreeMap.new()
     }
@@ -662,6 +733,15 @@ pub fn Shortcuts.Raw.parse(raw: Shortcuts.Raw) -> Shortcuts fails { Shortcuts.Er
                 fail Shortcuts.Error { message: "shortcuts.$message" }
         }
         .None => Modifiers.OPTION
+    }
+    let option_key = match raw.option_key {
+        .Some(source) => try {
+            OptionKey.parse(source)?
+        } catch {
+            Shortcuts.Error { message } =>
+                fail Shortcuts.Error { message: "shortcuts.$message" }
+        }
+        .None => OptionKey.Both
     }
     let bindings = Vec.with_capacity<Shortcuts.Binding>(raw.bindings.len())
     let entries = raw.bindings.entries_cloned()
@@ -707,6 +787,7 @@ pub fn Shortcuts.Raw.parse(raw: Shortcuts.Raw) -> Shortcuts fails { Shortcuts.Er
     Shortcuts {
         defaults: raw.defaults
         modifier
+        option_key
         option_click_keep_visible: raw.option_click_keep_visible
         bindings: move bindings
         scratchpad: false

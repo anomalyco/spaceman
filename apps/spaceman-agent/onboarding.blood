@@ -1570,6 +1570,7 @@ priv fn handle_onboarding_option_chord(
     paths: AgentPaths,
     key_code: u32,
     modifiers: u32,
+    option_side: spaceman.OptionSide,
 ) -> OnboardingDispatch needs {
     spaceman.macos.Host,
     spaceman.macos.Platform,
@@ -1582,6 +1583,10 @@ priv fn handle_onboarding_option_chord(
     }
     let now = monotonic_now()
     let context = onboarding_read_live_context(state, paths)
+    let option_key = context.shortcuts.option_key
+    if spaceman.uses_sided_option_tap(option_key, modifiers) && !option_key.matches(option_side) {
+        return OnboardingDispatch {}
+    }
     let outcome = state.with_mutex { mut s =>
         onboarding_controller_handle_option_chord(mut s.onboarding, context, key_code, modifiers, now)
     }

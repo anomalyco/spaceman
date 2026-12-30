@@ -20,11 +20,21 @@ pub fn pauses_under_secure_input(modifiers: u32) -> bool {
     (modifiers & (COMMAND_KEY | CONTROL_KEY)) == 0
 }
 
+/// Whether a chord with these Carbon modifiers is handled by the active sided-Option event tap
+/// instead of Carbon: plain Option and Option+Shift only, when `option_key` selects one side.
+/// Chords holding Control or Command stay on Carbon so they keep working during Secure Event Input.
+pub fn uses_sided_option_tap(option_key: OptionKey, modifiers: u32) -> bool {
+    !(option_key is .Both)
+        && (modifiers & OPTION_KEY) != 0
+        && pauses_under_secure_input(modifiers)
+}
+
 /// Planned global hotkey registrations for one keyboard layout snapshot.
 @derive(Eq, Show)
 pub struct HotkeyPlan {
     priv registrations: Vec<HotkeyPlan.Registration>
     priv layout_fingerprint: KeyboardLayout.Fingerprint
+    priv option_key: OptionKey
     /// Shortcuts this keyboard layout could not map. Each one is skipped on its own; the rest of
     /// the plan, and automatic tiling, keep running.
     priv warnings: Vec<str>
@@ -70,7 +80,7 @@ pub fn HotkeyPlan.build(
     shortcuts: Shortcuts,
 ) -> HotkeyPlan fails { HotkeyPlan.Error } {
     let capacity = 18 + workspaces.len() * 2 + shortcuts.bindings.len()
-    let builder = PlanBuilder.new(capacity)
+    let builder = PlanBuilder.new(capacity, shortcuts.option_key)
     // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same chord
     // quietly gives way instead of colliding.
     let named: Vec<WorkspaceId> = []
@@ -119,8 +129,14 @@ pub fn HotkeyPlan.build(
     HotkeyPlan {
         registrations: move builder.registrations
         layout_fingerprint: layout.fingerprint().to_owned()
+        option_key: shortcuts.option_key
         warnings: move builder.warnings
     }
+}
+
+/// Which physical Option key this plan targets for plain Option and Option+Shift chords.
+pub fn HotkeyPlan.option_key(plan: HotkeyPlan) -> OptionKey {
+    plan.option_key
 }
 
 /// The keyboard layout this plan was made for.
@@ -413,16 +429,18 @@ priv struct PlanBuilder {
     /// Built-in shortcuts a `none` binding unbinds, as their key and Carbon modifiers before the
     /// layout adds Shift.
     priv unbound: Vec<(LogicalKey, u32)>
+    priv option_key: OptionKey
     /// Shortcuts this layout could not map, kept for diagnosis instead of pausing the agent.
     priv warnings: Vec<str>
 }
 
-priv fn PlanBuilder.new(capacity: u64) -> PlanBuilder {
+priv fn PlanBuilder.new(capacity: u64, option_key: OptionKey) -> PlanBuilder {
     PlanBuilder {
         registrations: Vec.with_capacity<HotkeyPlan.Registration>(capacity)
         occupied: std.BTreeMap.new()
         user_chords: std.BTreeSet.new()
         unbound: []
+        option_key
         warnings: []
     }
 }
@@ -525,7 +543,9 @@ priv fn PlanBuilder.push(
         if builder.occupied.contains(chord) {
             continue
         }
-        if PlanBuilder.option_layer_punctuation(layout, chord) is .Some(character) {
+        if builder.option_key is .Both
+            && PlanBuilder.option_layer_punctuation(layout, chord) is .Some(character)
+        {
             if types.is_none() {
                 types = .Some((chord, character))
             }

@@ -379,6 +379,7 @@ pub struct SettingsWindow.Snapshot {
     pub spacing: spaceman.Spacing = spaceman.Spacing {}
     pub rules_revision: u64 = 0
     pub shortcut_modifier: str = "alt"
+    pub shortcut_option_key: spaceman.OptionKey = .Both
     pub running_modifier: Option<str> = .None
     pub secure_input_label: Option<str> = .None
     pub secure_input_pauses: bool = false
@@ -442,6 +443,7 @@ pub enum SettingsWindow.Action {
     RemoveRule { index: u32, revision: u64 }
     SetDefaultFloat { bundle_id: str, mode: spaceman.DefaultFloatMode }
     SetShortcutModifier { modifier: str }
+    SetShortcutOptionKey { option_key: spaceman.OptionKey }
     ResetShortcuts
     SetRecording { state: spaceman.ToggleState, command: str }
     RecordShortcut {
@@ -696,6 +698,7 @@ priv fn settings_write_snapshot(
 
     wire_write_u64(mut out, snapshot.rules_revision)
     wire_write_str(mut out, snapshot.shortcut_modifier)
+    wire_write_u8(mut out, option_key_to_wire(snapshot.shortcut_option_key))
     wire_write_optional_str(mut out, snapshot.running_modifier)
     wire_write_optional_str(mut out, snapshot.secure_input_label)
     wire_write_u8(mut out, if snapshot.secure_input_pauses { 1u8 } else { 0u8 })
@@ -1066,6 +1069,12 @@ priv fn settings_decode_action(payload: [u8]) -> SettingsWindow.Action fails { E
         .ConfirmUpdateSwitch { sha256 }
     } else if cmd == SM_SETTINGS_CMD_RUN_SETUP {
         .RunSetup
+    } else if cmd == SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let .Some(option_key) = option_key_from_wire(raw) else {
+            fail Error.wire("unknown settings shortcut option key $raw")
+        }
+        .SetShortcutOptionKey { option_key }
     } else {
         fail Error.wire("unknown settings action command $cmd")
     }

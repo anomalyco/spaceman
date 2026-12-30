@@ -506,6 +506,21 @@ test "option_click_keep_visible defaults true and parses explicit bool" {
         .is_err()
 }
 
+test "shortcuts.option_key defaults to both, parses valid values, and rejects invalid or unknown fields" {
+    assert Config.default().shortcuts().option_key == .Both
+    assert Config.parse("version = 1\n[shortcuts]\n")?.shortcuts().option_key == .Both
+    assert Config.parse("version = 1\n[shortcuts]\noption_key = \"both\"\n")?.shortcuts().option_key == .Both
+    assert Config.parse("version = 1\n[shortcuts]\noption_key = \"left\"\n")?.shortcuts().option_key == .Left
+    assert Config.parse("version = 1\n[shortcuts]\noption_key = \"right\"\n")?.shortcuts().option_key == .Right
+
+    let bad_val = sample_config_err("version = 1\n[shortcuts]\noption_key = \"middle\"\n")
+    assert std.text.contains(bad_val, "shortcuts.option_key must be \"both\", \"left\", or \"right\"")
+    assert (try Config.parse("version = 1\n[shortcuts]\noption_key = true\n")).is_err()
+
+    let unknown = sample_config_err("version = 1\n[shortcuts]\nbogus = 1\n")
+    assert std.text.contains(unknown, "`option_key`")
+}
+
 // --- src/config/tests/launch.rs (pure tests) ---
 
 test "workspace launch accepts optional monitor and enables named workspace" {

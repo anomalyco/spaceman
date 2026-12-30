@@ -401,3 +401,61 @@ test "lookup, secure input count, empty keymap, defaults catalog, and command me
     assert Shortcuts.Command.parse("\u{00a0}focus\u{00a0}right\u{00a0}")? == .Some(.Focus(.Right))
     assert Chord.parse("alt\u{00a0}+\u{00a0}h")? == Chord.parse("alt+h")?
 }
+
+test "option_key parses, formats, matches sides, and participates in differs_from" {
+    assert OptionKey.default() == .Both
+    assert OptionKey.Both.to_str() == "both"
+    assert OptionKey.Left.to_str() == "left"
+    assert OptionKey.Right.to_str() == "right"
+
+    assert OptionKey.parse("both")? == .Both
+    assert OptionKey.parse("left")? == .Left
+    assert OptionKey.parse("right")? == .Right
+    assert OptionKey.parse("  LEFT ")? == .Left
+    assert OptionKey.parse("Right")? == .Right
+
+    let .Err(bad) = (try OptionKey.parse("middle")) else {
+        assert false
+        return
+    }
+    assert bad.to_str() == "option_key must be \"both\", \"left\", or \"right\", got \"middle\""
+
+    assert !OptionKey.Both.matches(.None)
+    assert OptionKey.Both.matches(.Left)
+    assert OptionKey.Both.matches(.Right)
+    assert OptionKey.Both.matches(.Both)
+    assert OptionKey.Both.matches(.Unknown)
+
+    assert !OptionKey.Left.matches(.None)
+    assert OptionKey.Left.matches(.Left)
+    assert !OptionKey.Left.matches(.Right)
+    assert !OptionKey.Left.matches(.Both)
+    assert !OptionKey.Left.matches(.Unknown)
+
+    assert !OptionKey.Right.matches(.None)
+    assert !OptionKey.Right.matches(.Left)
+    assert OptionKey.Right.matches(.Right)
+    assert !OptionKey.Right.matches(.Both)
+    assert !OptionKey.Right.matches(.Unknown)
+
+    let raw = Shortcuts.Raw.default()
+    assert raw.parse()?.option_key == .Both
+    raw.option_key = .Some("right")
+    let parsed_right = raw.parse()?
+    assert parsed_right.option_key == .Right
+
+    let bad_raw = Shortcuts.Raw.default()
+    bad_raw.option_key = .Some("alt")
+    let .Err(raw_err) = (try bad_raw.parse()) else {
+        assert false
+        return
+    }
+    assert raw_err.to_str() == "shortcuts.option_key must be \"both\", \"left\", or \"right\", got \"alt\""
+
+    let base = Shortcuts.default()
+    let left = Shortcuts { option_key: .Left, ..Shortcuts.default() }
+    let right = Shortcuts { option_key: .Right, ..Shortcuts.default() }
+    assert base.differs_from(left)
+    assert left.differs_from(right)
+    assert !left.differs_from(left)
+}

@@ -22,6 +22,7 @@
 
 #include <Carbon/Carbon.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -37,6 +38,17 @@
 #define SM_CARBON_SHIFT   (1u << 9)
 #define SM_CARBON_OPTION  (1u << 11)
 #define SM_CARBON_CONTROL (1u << 12)
+
+/* Device-dependent Option modifier masks from `<IOKit/hidsystem/IOLLEvent.h>`. */
+_Static_assert(NX_DEVICELALTKEYMASK == 0x00000020, "NX_DEVICELALTKEYMASK");
+_Static_assert(NX_DEVICERALTKEYMASK == 0x00000040, "NX_DEVICERALTKEYMASK");
+#define SM_DEVICE_LALT_MASK ((CGEventFlags)0x00000020ULL)
+#define SM_DEVICE_RALT_MASK ((CGEventFlags)0x00000040ULL)
+
+/* Active sided-Option hotkey tap decisions. */
+#define SM_HOTKEY_TAP_PASS    0u
+#define SM_HOTKEY_TAP_SWALLOW 1u
+#define SM_HOTKEY_TAP_FIRE    2u
 
 /* Carbon hotkey registration constants matching oracle `src/hotkeys.rs`. */
 #define SM_HOTKEY_SIGNATURE ((OSType)0x53504D4Eu) /* 'SPMN' */
@@ -113,9 +125,402 @@ static bool sm_is_valid_utf8(const uint8_t *bytes, size_t len) {
     return true;
 }
 
+static uint32_t sm_carbon_modifiers(CGEventFlags flags) {
+    uint32_t out = 0;
+    if ((flags & kCGEventFlagMaskCommand) != 0) {
+        out |= SM_CARBON_COMMAND;
+    }
+    if ((flags & kCGEventFlagMaskShift) != 0) {
+        out |= SM_CARBON_SHIFT;
+    }
+    if ((flags & kCGEventFlagMaskAlternate) != 0) {
+        out |= SM_CARBON_OPTION;
+    }
+    if ((flags & kCGEventFlagMaskControl) != 0) {
+        out |= SM_CARBON_CONTROL;
+    }
+    return out;
+}
+
+static uint8_t sm_option_side_from_flags(CGEventFlags flags) {
+    if ((flags & kCGEventFlagMaskAlternate) == 0) {
+        return (uint8_t)SM_OPTION_SIDE_NONE;
+    }
+    bool left = (flags & SM_DEVICE_LALT_MASK) != 0;
+    bool right = (flags & SM_DEVICE_RALT_MASK) != 0;
+    if (left && right) {
+        return (uint8_t)SM_OPTION_SIDE_BOTH;
+    }
+    if (left) {
+        return (uint8_t)SM_OPTION_SIDE_LEFT;
+    }
+    if (right) {
+        return (uint8_t)SM_OPTION_SIDE_RIGHT;
+    }
+    return (uint8_t)SM_OPTION_SIDE_UNKNOWN;
+}
+
+static bool sm_option_key_matches(uint8_t option_key, uint8_t side) {
+    if (option_key == SM_OPTION_KEY_BOTH) {
+        return side != SM_OPTION_SIDE_NONE;
+    }
+    if (option_key == SM_OPTION_KEY_LEFT) {
+        return side == SM_OPTION_SIDE_LEFT;
+    }
+    if (option_key == SM_OPTION_KEY_RIGHT) {
+        return side == SM_OPTION_SIDE_RIGHT;
+    }
+    return false;
+}
+
+static bool sm_is_sided_option_chord(uint32_t carbon_mods) {
+    return (carbon_mods & SM_CARBON_OPTION) != 0u
+        && (carbon_mods & (SM_CARBON_COMMAND | SM_CARBON_CONTROL)) == 0u;
+}
+
+static void sm_push_key_event(
+    uint8_t sub,
+    uint32_t key_code,
+    uint32_t modifiers,
+    uint8_t option_side
+) {
+    uint8_t payload[10];
+    payload[0] = sub;
+    sm_put_u32_le(payload + 1, key_code);
+    sm_put_u32_le(payload + 5, modifiers);
+    payload[9] = option_side;
+    (void)sm_event_push(SM_EVENT_KEY, 0, payload, (uint32_t)sizeof(payload), false);
+}
+
 /* ========================================================================= */
-/* 1. Carbon global hotkeys (main thread only, no fixed cap)                 */
+/* 1. Carbon global hotkeys + active sided-Option tap (main thread only)     */
 /* ========================================================================= */
+
+typedef struct SmHotkeyTapEntry {
+    uint32_t id;
+    uint32_t key_code;
+    uint32_t modifiers;
+} SmHotkeyTapEntry;
+
+typedef struct SmHotkeyTapState {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    CFMachPortRef tap;
+    CFRunLoopSourceRef source;
+    CFRunLoopRef run_loop;
+    bool ready;
+    _Atomic bool stopping;
+    uint8_t option_key;
+    SmHotkeyTapEntry *entries;
+    size_t entry_count;
+    uint64_t swallowed[2];
+} SmHotkeyTapState;
+
+static inline bool sm_swallowed_get(const uint64_t swallowed[2], uint32_t key_code) {
+    return key_code < 128u && (swallowed[key_code >> 6] & (1ULL << (key_code & 63u))) != 0ULL;
+}
+
+static inline void sm_swallowed_set(uint64_t swallowed[2], uint32_t key_code) {
+    if (key_code < 128u) {
+        swallowed[key_code >> 6] |= (1ULL << (key_code & 63u));
+    }
+}
+
+static inline void sm_swallowed_clear(uint64_t swallowed[2], uint32_t key_code) {
+    if (key_code < 128u) {
+        swallowed[key_code >> 6] &= ~(1ULL << (key_code & 63u));
+    }
+}
+
+static bool sm_is_secure_input_live(void) {
+    return IsSecureEventInputEnabled() != 0;
+}
+
+static uint8_t sm_hotkey_tap_decide(
+    const SmHotkeyTapEntry *entries,
+    size_t count,
+    uint8_t option_key,
+    uint32_t key_code,
+    CGEventFlags flags,
+    bool is_key_up,
+    bool autorepeat,
+    bool (*is_secure)(void),
+    uint64_t swallowed[2],
+    uint32_t *out_id
+) {
+    if (out_id != NULL) {
+        *out_id = 0u;
+    }
+    if (is_key_up) {
+        if (sm_swallowed_get(swallowed, key_code)) {
+            sm_swallowed_clear(swallowed, key_code);
+            return (uint8_t)SM_HOTKEY_TAP_SWALLOW;
+        }
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    if (autorepeat && sm_swallowed_get(swallowed, key_code)) {
+        return (uint8_t)SM_HOTKEY_TAP_SWALLOW;
+    }
+    if (!autorepeat) {
+        sm_swallowed_clear(swallowed, key_code);
+    }
+    if ((flags & kCGEventFlagMaskAlternate) == 0) {
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    uint32_t mods = sm_carbon_modifiers(flags);
+    if (!sm_is_sided_option_chord(mods)) {
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    bool matched = false;
+    uint32_t matched_id = 0u;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].key_code == key_code && entries[i].modifiers == mods) {
+            matched = true;
+            matched_id = entries[i].id;
+            break;
+        }
+    }
+    if (!matched) {
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    uint8_t side = sm_option_side_from_flags(flags);
+    if (!sm_option_key_matches(option_key, side)) {
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    if (is_secure != NULL && is_secure()) {
+        return (uint8_t)SM_HOTKEY_TAP_PASS;
+    }
+    if (autorepeat) {
+        /* Do not mark swallowed here: if the initial keyDown reached the app (for example, the
+         * key was held before Option went down), its matching keyUp must still pass through. */
+        return (uint8_t)SM_HOTKEY_TAP_SWALLOW;
+    }
+    sm_swallowed_set(swallowed, key_code);
+    if (out_id != NULL) {
+        *out_id = matched_id;
+    }
+    return (uint8_t)SM_HOTKEY_TAP_FIRE;
+}
+
+static SmHotkeyTapState *g_hotkey_tap = NULL;
+
+static CGEventRef sm_hotkey_tap_callback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *user_info
+) {
+    (void)proxy;
+    SmHotkeyTapState *state = (SmHotkeyTapState *)user_info;
+    if (state == NULL || atomic_load_explicit(&state->stopping, memory_order_acquire)) {
+        return event;
+    }
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        state->swallowed[0] = 0ULL;
+        state->swallowed[1] = 0ULL;
+        if (state->tap != NULL && !atomic_load_explicit(&state->stopping, memory_order_acquire)) {
+            CGEventTapEnable(state->tap, true);
+        }
+        uint8_t sub = (type == kCGEventTapDisabledByTimeout)
+            ? (uint8_t)SM_KEY_SUB_TAP_DISABLED_TIMEOUT
+            : (uint8_t)SM_KEY_SUB_TAP_DISABLED_USER;
+        sm_push_key_event(sub, 0u, 0u, (uint8_t)SM_OPTION_SIDE_NONE);
+        return event;
+    }
+    if ((type != kCGEventKeyDown && type != kCGEventKeyUp) || event == NULL) {
+        return event;
+    }
+    int64_t raw_code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    if (raw_code < 0 || raw_code > (int64_t)UINT32_MAX) {
+        return event;
+    }
+    bool is_key_up = (type == kCGEventKeyUp);
+    bool autorepeat = !is_key_up
+        && (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0);
+    uint32_t matched_id = 0u;
+    uint8_t decision = sm_hotkey_tap_decide(
+        state->entries,
+        state->entry_count,
+        state->option_key,
+        (uint32_t)raw_code,
+        CGEventGetFlags(event),
+        is_key_up,
+        autorepeat,
+        sm_is_secure_input_live,
+        state->swallowed,
+        &matched_id
+    );
+    if (decision == SM_HOTKEY_TAP_FIRE) {
+        uint8_t payload[4];
+        sm_put_u32_le(payload, matched_id);
+        (void)sm_event_push(SM_EVENT_HOTKEY, 0, payload, (uint32_t)sizeof(payload), true);
+        return NULL;
+    }
+    if (decision == SM_HOTKEY_TAP_SWALLOW) {
+        return NULL;
+    }
+    return event;
+}
+
+static void *sm_hotkey_tap_thread(void *arg) {
+    SmHotkeyTapState *state = (SmHotkeyTapState *)arg;
+    (void)pthread_setname_np("spaceman-hotkey-tap");
+
+    @autoreleasepool {
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRetain(rl);
+        CFRunLoopAddSource(rl, state->source, kCFRunLoopCommonModes);
+        CGEventTapEnable(state->tap, true);
+
+        /* Signal readiness from inside CFRunLoopRun so CFRunLoopStop can never race entry. */
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            pthread_mutex_lock(&state->lock);
+            state->run_loop = rl;
+            state->ready = true;
+            pthread_cond_broadcast(&state->cond);
+            pthread_mutex_unlock(&state->lock);
+        });
+        CFRunLoopWakeUp(rl);
+
+        CFRunLoopRun();
+
+        /* Guarantee the spawner never hangs if CFRunLoopRun exited unexpectedly early. */
+        pthread_mutex_lock(&state->lock);
+        if (!state->ready) {
+            state->ready = true;
+            pthread_cond_broadcast(&state->cond);
+        }
+        state->run_loop = NULL;
+        pthread_mutex_unlock(&state->lock);
+
+        CGEventTapEnable(state->tap, false);
+        CFRunLoopRemoveSource(rl, state->source, kCFRunLoopCommonModes);
+        CFMachPortInvalidate(state->tap);
+        CFRelease(rl);
+    }
+    return NULL;
+}
+
+static void sm_hotkey_tap_stop(void) {
+    SmHotkeyTapState *state = g_hotkey_tap;
+    if (state == NULL) {
+        return;
+    }
+    g_hotkey_tap = NULL;
+
+    atomic_store_explicit(&state->stopping, true, memory_order_release);
+    if (state->tap != NULL) {
+        CGEventTapEnable(state->tap, false);
+    }
+    pthread_mutex_lock(&state->lock);
+    CFRunLoopRef rl = state->run_loop;
+    if (rl != NULL) {
+        CFRetain(rl);
+    }
+    pthread_mutex_unlock(&state->lock);
+    if (rl != NULL) {
+        CFRunLoopStop(rl);
+        CFRunLoopWakeUp(rl);
+        CFRelease(rl);
+    }
+
+    (void)pthread_join(state->thread, NULL);
+    if (state->source != NULL) {
+        CFRelease(state->source);
+    }
+    if (state->tap != NULL) {
+        CFRelease(state->tap);
+    }
+    pthread_cond_destroy(&state->cond);
+    pthread_mutex_destroy(&state->lock);
+    free(state->entries);
+    free(state);
+}
+
+/* Always takes ownership of `entries` (frees it on every error path and on stop). */
+static int32_t sm_hotkey_tap_start(
+    uint8_t option_key,
+    SmHotkeyTapEntry *entries,
+    size_t entry_count
+) {
+    SmHotkeyTapState *state = (SmHotkeyTapState *)calloc(1, sizeof(SmHotkeyTapState));
+    if (state == NULL) {
+        free(entries);
+        return SM_ERR_FAILED;
+    }
+    if (pthread_mutex_init(&state->lock, NULL) != 0) {
+        free(entries);
+        free(state);
+        return SM_ERR_FAILED;
+    }
+    if (pthread_cond_init(&state->cond, NULL) != 0) {
+        pthread_mutex_destroy(&state->lock);
+        free(entries);
+        free(state);
+        return SM_ERR_FAILED;
+    }
+    atomic_init(&state->stopping, false);
+    state->option_key = option_key;
+    state->entries = entries;
+    state->entry_count = entry_count;
+
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        mask,
+        sm_hotkey_tap_callback,
+        state
+    );
+    if (tap == NULL) {
+        pthread_cond_destroy(&state->cond);
+        pthread_mutex_destroy(&state->lock);
+        free(entries);
+        free(state);
+        return SM_ERR_PERMISSION;
+    }
+
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    if (source == NULL) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        pthread_cond_destroy(&state->cond);
+        pthread_mutex_destroy(&state->lock);
+        free(entries);
+        free(state);
+        return SM_ERR_FAILED;
+    }
+
+    state->tap = tap;
+    state->source = source;
+
+    if (pthread_create(&state->thread, NULL, sm_hotkey_tap_thread, state) != 0) {
+        CFRelease(source);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        pthread_cond_destroy(&state->cond);
+        pthread_mutex_destroy(&state->lock);
+        free(entries);
+        free(state);
+        return SM_ERR_FAILED;
+    }
+
+    pthread_mutex_lock(&state->lock);
+    while (!state->ready) {
+        pthread_cond_wait(&state->cond, &state->lock);
+    }
+    bool running = (state->run_loop != NULL);
+    pthread_mutex_unlock(&state->lock);
+
+    g_hotkey_tap = state;
+    if (!running) {
+        sm_hotkey_tap_stop();
+        return SM_ERR_FAILED;
+    }
+    return SM_OK;
+}
 
 static EventHandlerRef g_hotkey_handler = NULL;
 static EventHotKeyRef *g_hotkey_refs = NULL;
@@ -150,6 +555,7 @@ static OSStatus sm_hotkey_handler(
 }
 
 static void sm_hotkeys_clear_inner(void) {
+    sm_hotkey_tap_stop();
     for (size_t i = 0; i < g_hotkey_count; i++) {
         if (g_hotkey_refs[i] != NULL) {
             (void)UnregisterEventHotKey(g_hotkey_refs[i]);
@@ -168,6 +574,7 @@ static void sm_hotkeys_clear_inner(void) {
 int32_t spaceman_mac_hotkeys_replace(
     const SmHotkeySpec *specs,
     uint64_t specs_len,
+    uint8_t option_key,
     int32_t *statuses,
     uint64_t statuses_cap,
     uint64_t *out_generation
@@ -179,10 +586,15 @@ int32_t spaceman_mac_hotkeys_replace(
         return SM_ERR_INVALID;
     }
     *out_generation = 0;
+    if (option_key > SM_OPTION_KEY_RIGHT) {
+        return SM_ERR_INVALID;
+    }
     if (specs_len > 0 && (specs == NULL || statuses == NULL || statuses_cap < specs_len)) {
         return SM_ERR_INVALID;
     }
-    if (specs_len > (uint64_t)UINT32_MAX || specs_len > SIZE_MAX / sizeof(EventHotKeyRef)) {
+    if (specs_len > (uint64_t)UINT32_MAX
+        || specs_len > SIZE_MAX / sizeof(EventHotKeyRef)
+        || specs_len > SIZE_MAX / sizeof(SmHotkeyTapEntry)) {
         return SM_ERR_INVALID;
     }
 
@@ -191,36 +603,78 @@ int32_t spaceman_mac_hotkeys_replace(
         return SM_OK;
     }
 
-    EventTargetRef target = GetEventDispatcherTarget();
-    if (target == NULL) {
-        return SM_ERR_UNAVAILABLE;
+    size_t carbon_needed = 0;
+    size_t tapped_needed = 0;
+    if (option_key == SM_OPTION_KEY_BOTH) {
+        carbon_needed = (size_t)specs_len;
+    } else {
+        for (uint64_t i = 0; i < specs_len; i++) {
+            if (sm_is_sided_option_chord(specs[i].modifiers)) {
+                tapped_needed++;
+            } else {
+                carbon_needed++;
+            }
+        }
     }
 
-    EventTypeSpec event_type = {
-        .eventClass = SM_EVENT_CLASS_KEYB,
-        .eventKind = SM_EVENT_KIND_HOTKEY_PRESSED,
-    };
+    EventTargetRef target = NULL;
     EventHandlerRef handler = NULL;
-    OSStatus install_status = InstallEventHandler(
-        target,
-        sm_hotkey_handler,
-        1,
-        &event_type,
-        NULL,
-        &handler
-    );
-    if (install_status != noErr || handler == NULL) {
-        return SM_ERR_FAILED;
+    EventHotKeyRef *refs = NULL;
+    if (carbon_needed > 0) {
+        target = GetEventDispatcherTarget();
+        if (target == NULL) {
+            return SM_ERR_UNAVAILABLE;
+        }
+
+        EventTypeSpec event_type = {
+            .eventClass = SM_EVENT_CLASS_KEYB,
+            .eventKind = SM_EVENT_KIND_HOTKEY_PRESSED,
+        };
+        OSStatus install_status = InstallEventHandler(
+            target,
+            sm_hotkey_handler,
+            1,
+            &event_type,
+            NULL,
+            &handler
+        );
+        if (install_status != noErr || handler == NULL) {
+            return SM_ERR_FAILED;
+        }
+
+        refs = (EventHotKeyRef *)calloc(carbon_needed, sizeof(EventHotKeyRef));
+        if (refs == NULL) {
+            (void)RemoveEventHandler(handler);
+            return SM_ERR_FAILED;
+        }
     }
 
-    EventHotKeyRef *refs = (EventHotKeyRef *)calloc((size_t)specs_len, sizeof(EventHotKeyRef));
-    if (refs == NULL) {
-        (void)RemoveEventHandler(handler);
-        return SM_ERR_FAILED;
+    SmHotkeyTapEntry *tapped = NULL;
+    if (tapped_needed > 0) {
+        tapped = (SmHotkeyTapEntry *)calloc(tapped_needed, sizeof(SmHotkeyTapEntry));
+        if (tapped == NULL) {
+            free(refs);
+            if (handler != NULL) {
+                (void)RemoveEventHandler(handler);
+            }
+            return SM_ERR_FAILED;
+        }
     }
 
     size_t registered = 0;
+    size_t carbon_count = 0;
+    size_t tapped_count = 0;
     for (uint64_t i = 0; i < specs_len; i++) {
+        if (option_key != SM_OPTION_KEY_BOTH && sm_is_sided_option_chord(specs[i].modifiers)) {
+            tapped[tapped_count++] = (SmHotkeyTapEntry){
+                .id = (uint32_t)registered,
+                .key_code = specs[i].key_code,
+                .modifiers = specs[i].modifiers,
+            };
+            statuses[i] = 0;
+            registered++;
+            continue;
+        }
         EventHotKeyID hotkey_id = {
             .signature = SM_HOTKEY_SIGNATURE,
             .id = (UInt32)registered,
@@ -236,16 +690,48 @@ int32_t spaceman_mac_hotkeys_replace(
         );
         if (status == noErr && ref != NULL) {
             statuses[i] = 0;
-            refs[registered++] = ref;
+            refs[carbon_count++] = ref;
+            registered++;
         } else {
             statuses[i] = (status != noErr) ? (int32_t)status : -1;
         }
     }
 
     if (registered == 0) {
+        free(tapped);
         free(refs);
-        (void)RemoveEventHandler(handler);
+        if (handler != NULL) {
+            (void)RemoveEventHandler(handler);
+        }
         return SM_OK;
+    }
+
+    if (tapped_count > 0) {
+        int32_t tap_rc = sm_hotkey_tap_start(option_key, tapped, tapped_count);
+        tapped = NULL;
+        if (tap_rc != SM_OK) {
+            for (size_t i = 0; i < carbon_count; i++) {
+                if (refs[i] != NULL) {
+                    (void)UnregisterEventHotKey(refs[i]);
+                }
+            }
+            free(refs);
+            if (handler != NULL) {
+                (void)RemoveEventHandler(handler);
+            }
+            return tap_rc;
+        }
+    } else {
+        free(tapped);
+    }
+
+    if (carbon_count == 0) {
+        free(refs);
+        refs = NULL;
+        if (handler != NULL) {
+            (void)RemoveEventHandler(handler);
+            handler = NULL;
+        }
     }
 
     uint64_t generation = g_hotkey_next_generation++;
@@ -254,7 +740,7 @@ int32_t spaceman_mac_hotkeys_replace(
     }
     g_hotkey_handler = handler;
     g_hotkey_refs = refs;
-    g_hotkey_count = registered;
+    g_hotkey_count = carbon_count;
     g_hotkey_generation = generation;
     *out_generation = generation;
     return SM_OK;
@@ -656,23 +1142,6 @@ bool sm_input_tap_held_modifiers(uint32_t *out_modifiers, uint64_t *out_seq) {
     return active;
 }
 
-static uint32_t sm_carbon_modifiers(CGEventFlags flags) {
-    uint32_t out = 0;
-    if ((flags & kCGEventFlagMaskCommand) != 0) {
-        out |= SM_CARBON_COMMAND;
-    }
-    if ((flags & kCGEventFlagMaskShift) != 0) {
-        out |= SM_CARBON_SHIFT;
-    }
-    if ((flags & kCGEventFlagMaskAlternate) != 0) {
-        out |= SM_CARBON_OPTION;
-    }
-    if ((flags & kCGEventFlagMaskControl) != 0) {
-        out |= SM_CARBON_CONTROL;
-    }
-    return out;
-}
-
 static void sm_flags_changed(
     uint32_t was,
     uint32_t now,
@@ -681,14 +1150,6 @@ static void sm_flags_changed(
 ) {
     *out_option_down = (now & SM_CARBON_OPTION) != 0u && (was & SM_CARBON_OPTION) == 0u;
     *out_command_up = (was & SM_CARBON_COMMAND) != 0u && (now & SM_CARBON_COMMAND) == 0u;
-}
-
-static void sm_push_key_event(uint8_t sub, uint32_t key_code, uint32_t modifiers) {
-    uint8_t payload[9];
-    payload[0] = sub;
-    sm_put_u32_le(payload + 1, key_code);
-    sm_put_u32_le(payload + 5, modifiers);
-    (void)sm_event_push(SM_EVENT_KEY, 0, payload, (uint32_t)sizeof(payload), false);
 }
 
 static CGEventRef sm_key_tap_callback(
@@ -711,13 +1172,15 @@ static CGEventRef sm_key_tap_callback(
         uint8_t sub = (type == kCGEventTapDisabledByTimeout)
             ? SM_KEY_SUB_TAP_DISABLED_TIMEOUT
             : SM_KEY_SUB_TAP_DISABLED_USER;
-        sm_push_key_event(sub, 0u, 0u);
+        sm_push_key_event(sub, 0u, 0u, (uint8_t)SM_OPTION_SIDE_NONE);
         return event;
     }
     if (event == NULL) {
         return event;
     }
-    uint32_t modifiers = sm_carbon_modifiers(CGEventGetFlags(event));
+    CGEventFlags raw_flags = CGEventGetFlags(event);
+    uint32_t modifiers = sm_carbon_modifiers(raw_flags);
+    uint8_t option_side = sm_option_side_from_flags(raw_flags);
     if (type == kCGEventFlagsChanged) {
         sm_tap_flags_publish(true, modifiers);
         uint32_t was = state->held;
@@ -726,17 +1189,17 @@ static CGEventRef sm_key_tap_callback(
         bool command_up = false;
         sm_flags_changed(was, modifiers, &option_down, &command_up);
         if (option_down) {
-            sm_push_key_event(SM_KEY_SUB_OPTION_DOWN, 0u, modifiers);
+            sm_push_key_event(SM_KEY_SUB_OPTION_DOWN, 0u, modifiers, option_side);
         }
         if (command_up) {
-            sm_push_key_event(SM_KEY_SUB_COMMAND_UP, 0u, 0u);
+            sm_push_key_event(SM_KEY_SUB_COMMAND_UP, 0u, 0u, (uint8_t)SM_OPTION_SIDE_NONE);
         }
     } else if (type == kCGEventKeyDown
                && (modifiers & SM_CARBON_OPTION) != 0
                && CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 0) {
         int64_t raw_code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (raw_code >= 0 && raw_code <= (int64_t)UINT32_MAX) {
-            sm_push_key_event(SM_KEY_SUB_OPTION_CHORD, (uint32_t)raw_code, modifiers);
+            sm_push_key_event(SM_KEY_SUB_OPTION_CHORD, (uint32_t)raw_code, modifiers, option_side);
         }
     }
     return event;
@@ -1016,7 +1479,8 @@ static int sm_option_click_eval_window(
 }
 
 /* Payload schema (little-endian, no SMW1 header):
- *   u8 enabled, u8 option_held, i32 px, i32 py, u8 has_frontmost, i32 frontmost_pid,
+ *   u8 enabled, u8 option_held, u8 option_key (0..2), u8 option_side (0..4),
+ *   i32 px, i32 py, u8 has_frontmost, i32 frontmost_pid,
  *   i32 self_pid, u32 strip_count, SmRect strips[strip_count],
  *   u32 win_count, { i32 owner_pid, i64 layer, f64 alpha, SmRect frame,
  *                    u8 ignores_mouse_events, opt_str owner_name, opt_str bundle_id }[]
@@ -1027,6 +1491,8 @@ SM_TEST_HOOK uint8_t spaceman_mac_test_should_strip_option(const uint8_t *payloa
 
     uint8_t enabled = 0;
     uint8_t option_held = 0;
+    uint8_t option_key = 0;
+    uint8_t option_side = 0;
     int32_t px = 0;
     int32_t py = 0;
     uint8_t has_frontmost = 0;
@@ -1035,6 +1501,10 @@ SM_TEST_HOOK uint8_t spaceman_mac_test_should_strip_option(const uint8_t *payloa
     uint32_t strip_count = 0;
     if (!sm_read_u8(&r, &enabled)
         || !sm_read_u8(&r, &option_held)
+        || !sm_read_u8(&r, &option_key)
+        || !sm_read_u8(&r, &option_side)
+        || option_key > SM_OPTION_KEY_RIGHT
+        || option_side > SM_OPTION_SIDE_UNKNOWN
         || !sm_read_i32(&r, &px)
         || !sm_read_i32(&r, &py)
         || !sm_read_u8(&r, &has_frontmost)
@@ -1066,7 +1536,9 @@ SM_TEST_HOOK uint8_t spaceman_mac_test_should_strip_option(const uint8_t *payloa
         return 0xFFu;
     }
 
-    int decision = (enabled != 0 && option_held != 0 && !in_menu_bar && has_frontmost != 0)
+    bool side_ok = (option_key == SM_OPTION_KEY_BOTH)
+        || sm_option_key_matches(option_key, option_side);
+    int decision = (enabled != 0 && option_held != 0 && side_ok && !in_menu_bar && has_frontmost != 0)
         ? -1
         : 0;
     for (uint32_t i = 0; i < win_count; i++) {
@@ -1273,9 +1745,10 @@ static bool sm_option_click_should_strip_live(int32_t px, int32_t py, int32_t se
 static CFMachPortRef g_option_click_tap = NULL;
 static CFRunLoopSourceRef g_option_click_source = NULL;
 static int32_t g_option_click_self_pid = 0;
+static _Atomic uint8_t g_option_click_key = (uint8_t)SM_OPTION_KEY_BOTH;
 
 static CGEventFlags sm_strip_option_flag(CGEventFlags flags) {
-    return flags & ~kCGEventFlagMaskAlternate;
+    return flags & ~(kCGEventFlagMaskAlternate | SM_DEVICE_LALT_MASK | SM_DEVICE_RALT_MASK);
 }
 
 static CGEventRef sm_option_click_callback(
@@ -1297,6 +1770,10 @@ static CGEventRef sm_option_click_callback(
     }
     CGEventFlags flags = CGEventGetFlags(event);
     if ((flags & kCGEventFlagMaskAlternate) == 0) {
+        return event;
+    }
+    uint8_t option_key = atomic_load_explicit(&g_option_click_key, memory_order_acquire);
+    if (!sm_option_key_matches(option_key, sm_option_side_from_flags(flags))) {
         return event;
     }
     @autoreleasepool {
@@ -1329,10 +1806,14 @@ static void sm_option_click_stop(void) {
     }
 }
 
-int32_t spaceman_mac_option_click_set_enabled(uint8_t enabled) {
+int32_t spaceman_mac_option_click_set_enabled(uint8_t enabled, uint8_t option_key) {
     if (!sm_is_main_thread()) {
         return SM_ERR_MAIN_THREAD;
     }
+    if (option_key > SM_OPTION_KEY_RIGHT) {
+        return SM_ERR_INVALID;
+    }
+    atomic_store_explicit(&g_option_click_key, option_key, memory_order_release);
     if (enabled == 0) {
         sm_option_click_stop();
         return SM_OK;
@@ -1592,6 +2073,14 @@ int32_t spaceman_mac_restore_command_tab(uint32_t *out_hotkey, int32_t *out_cg_e
     return SM_OK;
 }
 
+static bool sm_test_secure_true(void) {
+    return true;
+}
+
+static bool sm_test_secure_false(void) {
+    return false;
+}
+
 SM_TEST_HOOK int32_t spaceman_mac_test_input_pure(
     uint8_t mode,
     uint64_t a,
@@ -1643,6 +2132,112 @@ SM_TEST_HOOK int32_t spaceman_mac_test_input_pure(
     }
     if (mode == 3u) {
         *out_val = (uint64_t)sm_strip_option_flag((CGEventFlags)a);
+        return SM_OK;
+    }
+    if (mode == 4u) {
+        *out_val = (uint64_t)sm_option_side_from_flags((CGEventFlags)a);
+        return SM_OK;
+    }
+    if (mode == 5u) {
+        if (a > (uint64_t)UINT8_MAX || b > (uint64_t)UINT8_MAX) {
+            return SM_ERR_INVALID;
+        }
+        *out_val = sm_option_key_matches((uint8_t)a, (uint8_t)b) ? 1ull : 0ull;
+        return SM_OK;
+    }
+    if (mode == 6u) {
+        if (a > (uint64_t)UINT32_MAX) {
+            return SM_ERR_INVALID;
+        }
+        *out_val = sm_is_sided_option_chord((uint32_t)a) ? 1ull : 0ull;
+        return SM_OK;
+    }
+    if (mode == 7u) {
+        if (path == NULL && path_len > 0u) {
+            return SM_ERR_INVALID;
+        }
+        SmReader r;
+        sm_reader_init(&r, path, (size_t)path_len);
+        uint8_t option_key = 0u;
+        uint32_t entry_count = 0u;
+        if (!sm_read_u8(&r, &option_key)
+            || option_key > SM_OPTION_KEY_RIGHT
+            || !sm_read_u32(&r, &entry_count)) {
+            return SM_ERR_INVALID;
+        }
+        if (entry_count > sm_reader_remaining(&r) / 12u) {
+            return SM_ERR_INVALID;
+        }
+        SmHotkeyTapEntry *entries = NULL;
+        if (entry_count > 0u) {
+            entries = (SmHotkeyTapEntry *)calloc((size_t)entry_count, sizeof(SmHotkeyTapEntry));
+            if (entries == NULL) {
+                return SM_ERR_FAILED;
+            }
+        }
+        for (uint32_t i = 0u; i < entry_count; i++) {
+            if (!sm_read_u32(&r, &entries[i].id)
+                || !sm_read_u32(&r, &entries[i].key_code)
+                || !sm_read_u32(&r, &entries[i].modifiers)) {
+                free(entries);
+                return SM_ERR_INVALID;
+            }
+        }
+        uint32_t step_count = 0u;
+        if (!sm_read_u32(&r, &step_count) || step_count > sm_reader_remaining(&r) / 13u) {
+            free(entries);
+            return SM_ERR_INVALID;
+        }
+        uint64_t need = (uint64_t)step_count * 5ull;
+        *out_val = need;
+        if (need > out_cap) {
+            free(entries);
+            return SM_ERR_BUFFER_TOO_SMALL;
+        }
+        if (need > 0u && out == NULL) {
+            free(entries);
+            return SM_ERR_INVALID;
+        }
+        uint64_t swallowed[2] = { 0ULL, 0ULL };
+        for (uint32_t i = 0u; i < step_count; i++) {
+            uint32_t key_code = 0u;
+            uint64_t flags = 0ull;
+            uint8_t step_flags = 0u;
+            if (!sm_read_u32(&r, &key_code)
+                || !sm_read_u64(&r, &flags)
+                || !sm_read_u8(&r, &step_flags)
+                || (step_flags & 0xF0u) != 0u) {
+                free(entries);
+                return SM_ERR_INVALID;
+            }
+            if ((step_flags & 0x08u) != 0u) {
+                swallowed[0] = 0ULL;
+                swallowed[1] = 0ULL;
+            }
+            bool is_key_up = (step_flags & 0x01u) != 0u;
+            bool autorepeat = (step_flags & 0x02u) != 0u;
+            bool secure = (step_flags & 0x04u) != 0u;
+            uint32_t matched_id = 0u;
+            uint8_t decision = sm_hotkey_tap_decide(
+                entries,
+                (size_t)entry_count,
+                option_key,
+                key_code,
+                (CGEventFlags)flags,
+                is_key_up,
+                autorepeat,
+                secure ? sm_test_secure_true : sm_test_secure_false,
+                swallowed,
+                &matched_id
+            );
+            size_t off = (size_t)i * 5u;
+            out[off] = decision;
+            sm_put_u32_le(out + off + 1u, matched_id);
+        }
+        free(entries);
+        if (sm_reader_remaining(&r) != 0u) {
+            return SM_ERR_INVALID;
+        }
         return SM_OK;
     }
     return SM_ERR_INVALID;

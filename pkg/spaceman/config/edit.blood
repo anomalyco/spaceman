@@ -63,6 +63,7 @@ pub enum Edit {
     SetSwipeThreshold { threshold: spaceman.Swipe.Threshold }
     SetLab { feature: spaceman.LabFeature, state: spaceman.ToggleState }
     SetShortcutModifier { modifier: spaceman.Modifiers }
+    SetShortcutOptionKey { option_key: spaceman.OptionKey }
     SetShortcut {
         command: str
         chord: Option<spaceman.Chord>
@@ -196,6 +197,8 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
         }
         .SetShortcutModifier { modifier } =>
             apply_shortcut_modifier(source, parsed, modifier)?
+        .SetShortcutOptionKey { option_key } =>
+            apply_shortcut_option_key(source, parsed, option_key)?
         .SetShortcut { command, chord, active_named } =>
             apply_set_shortcut(source, parsed, command, chord, active_named.view_of())?
         .ResetShortcuts => apply_reset_shortcuts(source)?

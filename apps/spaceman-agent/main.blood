@@ -833,7 +833,7 @@ priv fn run_agent_with_log(
         match try spaceman.macos.Host.set_key_tap(.Off) {
             .Ok(()) | .Err(_) => {}
         }
-        match try spaceman.macos.Host.set_option_click_guard(.Off) {
+        match try spaceman.macos.Host.set_option_click_guard(.Off, .Both) {
             .Ok(()) | .Err(_) => {}
         }
         match try spaceman.macos.Host.sync_swipe_monitor(spaceman.runtime.SwipeMonitorConfig {

@@ -166,11 +166,15 @@ priv fn events_decode_record(kind: u16, payload: [u8]) -> HostEvent fails { Erro
         let sub = wire_read_u8(payload, mut cursor)?
         let key_code = wire_read_u32(payload, mut cursor)?
         let modifiers = wire_read_u32(payload, mut cursor)?
+        let raw_side = wire_read_u8(payload, mut cursor)?
         wire_expect_end(payload, cursor)?
+        let .Some(option_side) = option_side_from_wire(raw_side) else {
+            fail Error.wire("unknown key event option side $raw_side")
+        }
         let event: spaceman.KeyEvent = if sub == SM_KEY_SUB_OPTION_CHORD {
-            .OptionChord { key_code, modifiers }
+            .OptionChord { key_code, modifiers, option_side }
         } else if sub == SM_KEY_SUB_OPTION_DOWN {
-            .OptionDown { modifiers }
+            .OptionDown { modifiers, option_side }
         } else if sub == SM_KEY_SUB_COMMAND_UP {
             .CommandUp
         } else if sub == SM_KEY_SUB_TAP_DISABLED_TIMEOUT {

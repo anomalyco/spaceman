@@ -750,6 +750,52 @@ test "shortcut edits rebind, move home, migrate modifier, and reset preserving o
     assert !full_reset.source.contains("[shortcuts")
 }
 
+test "SetShortcutOptionKey sets, omits default both, preserves comments, and resets cleanly" {
+    let base = "version = 1\n# keep top comment\n"
+    let noop = apply_edit(base, .SetShortcutOptionKey { option_key: .Both })?
+    assert !noop.changed
+    assert noop.source == base
+
+    let left = apply_edit(base, .SetShortcutOptionKey { option_key: .Left })?
+    assert left.changed
+    assert left.config.shortcuts().option_key == .Left
+    assert left.source.contains("option_key = \"left\"")
+    assert left.source.contains("# keep top comment")
+    assert has_custom_shortcuts(left.source)
+
+    let left_again = apply_edit(left.source, .SetShortcutOptionKey { option_key: .Left })?
+    assert !left_again.changed
+
+    let right = apply_edit(left.source, .SetShortcutOptionKey { option_key: .Right })?
+    assert right.changed
+    assert right.config.shortcuts().option_key == .Right
+    assert right.source.contains("option_key = \"right\"")
+
+    let cleared = apply_edit(right.source, .SetShortcutOptionKey { option_key: .Both })?
+    assert cleared.changed
+    assert cleared.config.shortcuts().option_key == .Both
+    assert !cleared.source.contains("option_key")
+    assert !cleared.source.contains("[shortcuts]")
+    assert !has_custom_shortcuts(cleared.source)
+
+    // Explicit option_key = "both" is removed when setting .Both.
+    let explicit_both = "version = 1\n\n[shortcuts]\noption_key = \"both\"\n"
+    let stripped = apply_edit(explicit_both, .SetShortcutOptionKey { option_key: .Both })?
+    assert stripped.changed
+    assert !stripped.source.contains("option_key")
+    assert !stripped.source.contains("[shortcuts]")
+
+    // ResetShortcuts clears option_key while keeping option_click_keep_visible.
+    let with_keep = "version = 1\n\n[shortcuts]\n# keep me\noption_key = \"left\"\noption_click_keep_visible = false\n"
+    assert has_custom_shortcuts(with_keep)
+    let reset = apply_edit(with_keep, .ResetShortcuts)?
+    assert !has_custom_shortcuts(reset.source)
+    assert reset.config.shortcuts().option_key == .Both
+    assert !reset.config.shortcuts().option_click_keep_visible
+    assert !reset.source.contains("option_key")
+    assert reset.source.contains("option_click_keep_visible = false")
+}
+
 test "app_wide_rule matches case-insensitively and skips filtered rules" {
     let rules = inspect_rules(REALISTIC_CONFIG)?
     assert app_wide_rule(rules.view_of(), "COM.BRAVE.BROWSER")

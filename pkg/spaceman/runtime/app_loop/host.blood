@@ -223,7 +223,7 @@ pub service LoopHost {
     // Taps and symbolic hotkey recovery
     fn sync_swipe_monitor(config: SwipeMonitorConfig) fails { LoopHost.Error }
     fn swipe_monitor_healthy() -> bool
-    fn set_option_click_guard(state: spaceman.ToggleState) fails { LoopHost.Error }
+    fn set_option_click_guard(state: spaceman.ToggleState, option_key: spaceman.OptionKey) fails { LoopHost.Error }
     fn sync_command_tab_guard(desired: CommandTabArm) -> CommandTabGuardStatus fails { LoopHost.Error }
     fn take_command_tab_guard_lost() -> bool
     fn set_switcher_tap(state: SwitcherTapState) fails { LoopHost.Error }

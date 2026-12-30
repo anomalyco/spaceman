@@ -38,6 +38,7 @@ impl std.Default for ConfigDocument {
 pub struct ShortcutsDocument {
     pub defaults: Option<bool> = .None
     pub modifier: Option<str> = .None
+    pub option_key: Option<str> = .None
     pub option_click_keep_visible: Option<bool> = .None
     pub bindings: std.BTreeMap<str, str>
 }
@@ -47,6 +48,7 @@ pub fn ShortcutsDocument.default() -> ShortcutsDocument {
     ShortcutsDocument {
         defaults: .None
         modifier: .None
+        option_key: .None
         option_click_keep_visible: .None
         bindings: std.BTreeMap.new()
     }
@@ -61,6 +63,7 @@ impl std.Default for ShortcutsDocument {
 priv fn ShortcutsDocument.has_scalars(shortcuts: ShortcutsDocument) -> bool {
     shortcuts.defaults.is_some()
         || shortcuts.modifier.is_some()
+        || shortcuts.option_key.is_some()
         || shortcuts.option_click_keep_visible.is_some()
 }
 
@@ -72,6 +75,9 @@ pub fn ShortcutsDocument.write_json(shortcuts: ShortcutsDocument, mut w: std.jso
         }
         if shortcuts.modifier is .Some(modifier) {
             w.field_str("modifier", modifier)
+        }
+        if shortcuts.option_key is .Some(option_key) {
+            w.field_str("option_key", option_key)
         }
         if shortcuts.option_click_keep_visible is .Some(flag) {
             w.field_bool("option_click_keep_visible", flag)
@@ -1229,6 +1235,8 @@ priv fn ShortcutsDocument.from_toml(value: toml.Value) -> ShortcutsDocument fail
             shortcuts.defaults = .Some(decode_document_bool(entry.value, "shortcuts.defaults")?)
         } else if key == "modifier" {
             shortcuts.modifier = .Some(decode_document_str(entry.value, "shortcuts.modifier")?)
+        } else if key == "option_key" {
+            shortcuts.option_key = .Some(decode_document_str(entry.value, "shortcuts.option_key")?)
         } else if key == "option_click_keep_visible" {
             shortcuts.option_click_keep_visible =
                 .Some(decode_document_bool(entry.value, "shortcuts.option_click_keep_visible")?)
@@ -1630,6 +1638,7 @@ priv fn append_shortcuts_toml(mut out: str, shortcuts: ShortcutsDocument) {
         out.push("\n[shortcuts]\n")
         append_toml_bool_option(mut out, "defaults", shortcuts.defaults)
         append_toml_str_option(mut out, "modifier", shortcuts.modifier)
+        append_toml_str_option(mut out, "option_key", shortcuts.option_key)
         append_toml_bool_option(mut out, "option_click_keep_visible", shortcuts.option_click_keep_visible)
     }
     if !shortcuts.bindings.is_empty() {

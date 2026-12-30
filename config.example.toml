@@ -139,6 +139,9 @@ monitor = "main"
 # [shortcuts]
 # defaults = true
 # modifier = "alt"
+# # "both", "left", or "right" for plain Option and Option+Shift shortcuts; the other
+# # Option key stays free for typing accents and symbols (ctrl+alt and cmd+alt use either).
+# option_key = "both"
 # option_click_keep_visible = true
 #
 # [shortcuts.bindings]

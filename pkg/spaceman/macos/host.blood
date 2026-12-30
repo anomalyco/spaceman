@@ -60,7 +60,7 @@ pub service Host {
     fn keyboard_layout() -> spaceman.KeyboardLayout fails { Error }
     fn keyboard_layout_fingerprint() -> spaceman.KeyboardLayout.Fingerprint fails { Error }
     fn set_key_tap(state: spaceman.ToggleState) fails { Error }
-    fn set_option_click_guard(state: spaceman.ToggleState) fails { Error }
+    fn set_option_click_guard(state: spaceman.ToggleState, option_key: spaceman.OptionKey) fails { Error }
     fn sync_swipe_monitor(config: spaceman.runtime.SwipeMonitorConfig) fails { Error }
     fn swipe_monitor_healthy() -> bool
     fn swipes_note(note: SwipeNote, at_sec: f64)
@@ -404,7 +404,12 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         provide { std.mem.Arena } {
             let status_cap = std.num.max(regs.len(), 1u64)
             let statuses: [i32] = std.slice.new<i32>(status_cap, 0i32)
-            let rc = MainNative.hotkeys_replace(specs, mut statuses, mut generation)
+            let rc = MainNative.hotkeys_replace(
+                specs,
+                option_key_to_wire(plan.option_key()),
+                mut statuses,
+                mut generation,
+            )
             if rc != SM_OK {
                 fail error_from_status(rc, "hotkeys_replace")
             }
@@ -486,9 +491,15 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         if rc != SM_OK { fail error_from_status(rc, "keys_set_enabled") }
     }
 
-    fn set_option_click_guard(state: spaceman.ToggleState) fails { Error } {
+    fn set_option_click_guard(
+        state: spaceman.ToggleState,
+        option_key: spaceman.OptionKey,
+    ) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
-        let rc = MainNative.option_click_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        let rc = MainNative.option_click_set_enabled(
+            if state.is_on() { 1u8 } else { 0u8 },
+            option_key_to_wire(option_key),
+        )
         if rc != SM_OK { fail error_from_status(rc, "option_click_set_enabled") }
     }
 
