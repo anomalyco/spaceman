@@ -1,0 +1,183 @@
+/// Tests for keeping an on-screen layout over older remembered tiles at startup (upstream #1042).
+namespace spaceman
+
+priv const ON_SCREEN_TEST_LEFT: u32 = 1
+priv const ON_SCREEN_TEST_TOP: u32 = 2
+priv const ON_SCREEN_TEST_BOTTOM: u32 = 3
+priv const ON_SCREEN_TEST_CLOSED: u32 = 9
+priv const ON_SCREEN_TEST_OUTPUT: Rect = Rect {
+    x: 0
+    y: 0
+    width: 1000
+    height: 800
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ClosedTileObservation {
+    StillPresent
+    Terminated
+}
+
+priv fn sample_on_screen_window(id: u32) -> PhysicalWindowId {
+    PhysicalWindowId {
+        app: AppInstanceId {
+            pid: id.to_i32()
+            launched_at: 1
+        }
+        window_id: id
+    }
+}
+
+priv fn sample_on_screen_slot(id: u32) -> Slot {
+    Slot.bound(SlotId.new(id.to_u64()), sample_on_screen_window(id))
+}
+
+priv fn sample_on_screen_bundle(id: u32) -> str {
+    "com.example.App$id"
+}
+
+/// Memory of an older arrangement: `TOP` full height on the left, `LEFT` above `BOTTOM`.
+priv fn sample_on_screen_stale_memory() -> std.BTreeMap<PhysicalWindowId, RememberedTile> needs { std.test.Asserts } {
+    let tree = LayoutTree.default()
+    let order = [ON_SCREEN_TEST_TOP, ON_SCREEN_TEST_LEFT, ON_SCREEN_TEST_BOTTOM]
+    let prefix: Vec<Slot> = []
+    for index in 0..order.len() {
+        prefix.push(sample_on_screen_slot(order[index]))
+        let anchor: Option<SlotId> = if index >= 1 {
+            .Some(SlotId.new(order[index - 1].to_u64()))
+        } else {
+            .None
+        }
+        let _ = tree.sync_near(.Horizontal, prefix.view_of(), anchor, .Dwindle, ON_SCREEN_TEST_OUTPUT)
+    }
+    let ids = [ON_SCREEN_TEST_LEFT, ON_SCREEN_TEST_TOP, ON_SCREEN_TEST_BOTTOM]
+    let bundles = std.BTreeMap.new<SlotId, str>()
+    for id in ids {
+        bundles.insert(SlotId.new(id.to_u64()), sample_on_screen_bundle(id))
+    }
+    let recalled = std.BTreeMap.new<PhysicalWindowId, RememberedTile>()
+    for id in ids {
+        let .Some(tile) = tree.remember_tile(SlotId.new(id.to_u64()), bundles) else {
+            assert false
+            return recalled
+        }
+        recalled.insert(sample_on_screen_window(id), move tile)
+    }
+    recalled
+}
+
+priv fn sample_on_screen_accept(
+    mut engine: Engine,
+    frames: [(u32, Rect)],
+    closed_state: ClosedTileObservation,
+    settings: Settings,
+) -> std.BTreeMap<u32, Rect> needs { std.test.Asserts } fails { StaleCycle } {
+    let applications = Vec.with_capacity<AppObservation>(frames.len() + 1)
+    for entry in frames {
+        let (id, frame) = entry
+        let window = sample_on_screen_window(id)
+        applications.push(.Complete {
+            app: ObservedApplication {
+                id: window.app
+                bundle_id: sample_on_screen_bundle(id)
+            }
+            focused: .None
+            windows: [
+                ObservedWindow {
+                    id: window
+                    frame
+                    resizable: true
+                    document: .None
+                    title: .None
+                },
+            ]
+        })
+    }
+    if closed_state == .Terminated {
+        applications.push(.Terminated(sample_on_screen_window(ON_SCREEN_TEST_CLOSED).app))
+    }
+    let ticket = engine.begin_cycle()
+    engine.set_recalled_tiles(sample_on_screen_stale_memory(), std.BTreeMap.new())
+    engine.set_keep_on_screen(.Keep)
+    let observation = NativeObservation {
+        cycle: ticket.cycle
+        mouse_down: false
+        applications: move applications
+    }
+    let result = engine.accept(ticket, observation, settings)?
+    let placed = std.BTreeMap.new<u32, Rect>()
+    for placement in result.placements {
+        if placement.window is .Some(window) && window.window_id != ON_SCREEN_TEST_CLOSED {
+            placed.insert(window.window_id, placement.frame)
+        }
+    }
+    placed
+}
+
+/// #1041: the saved state held one closed window and memory an older arrangement.
+test "open windows that fill the display stay put over older memory" {
+    let gaps = Spacing {
+        inner: 11
+        ..Spacing.none().with_edges(8)
+    }
+    for spacing in [Spacing.none(), gaps] {
+        let settings = Settings.for_output(ON_SCREEN_TEST_OUTPUT).with_spacing(spacing)
+        let canvas = settings.canvas()
+        let half = canvas.width / 2
+        let middle = canvas.height / 2
+        let right = canvas.x + half
+        let cells = [
+            (ON_SCREEN_TEST_LEFT, Rect.new(canvas.x, canvas.y, half, canvas.height)),
+            (ON_SCREEN_TEST_TOP, Rect.new(right, canvas.y, canvas.width - half, middle)),
+            (
+                ON_SCREEN_TEST_BOTTOM,
+                Rect.new(right, canvas.y + middle, canvas.width - half, canvas.height - middle),
+            ),
+        ]
+        let frames = [(entry.0, spacing.tile(entry.1)) for entry in cells]
+        let expected = std.BTreeMap.new<u32, Rect>()
+        for entry in frames {
+            expected.insert(entry.0, entry.1)
+        }
+        let orders = [[0u64, 1u64, 2u64], [2u64, 1u64, 0u64], [1u64, 2u64, 0u64]]
+        for order in orders {
+            let shown = [frames[order[0]], frames[order[1]], frames[order[2]]]
+            for retired_late in [false, true] {
+                let engine = Engine.default()
+                engine.insert_slot(sample_on_screen_slot(ON_SCREEN_TEST_CLOSED))
+                if retired_late {
+                    let _ = sample_on_screen_accept(mut engine, shown, .StillPresent, settings)?
+                }
+                let placed = sample_on_screen_accept(mut engine, shown, .Terminated, settings)?
+                assert placed == expected
+            }
+        }
+    }
+}
+
+test "windows that do not fill the display return to their remembered tiles" {
+    let settings = Settings.for_output(ON_SCREEN_TEST_OUTPUT)
+    let frames = [
+        (ON_SCREEN_TEST_LEFT, Rect.new(0, 0, 500, 800)),
+        (ON_SCREEN_TEST_TOP, Rect.new(400, 100, 500, 400)),
+        (ON_SCREEN_TEST_BOTTOM, Rect.new(500, 400, 500, 400)),
+    ]
+    let engine = Engine.default()
+    let placed = sample_on_screen_accept(mut engine, frames, .StillPresent, settings)?
+    assert placed.get_cloned(ON_SCREEN_TEST_TOP) == .Some(Rect.new(0, 0, 500, 800))
+    assert placed.get_cloned(ON_SCREEN_TEST_LEFT) == .Some(Rect.new(500, 0, 500, 400))
+}
+
+test "a saved arrangement wins over the screen" {
+    let settings = Settings.for_output(ON_SCREEN_TEST_OUTPUT)
+    let engine = Engine.default()
+    for id in [ON_SCREEN_TEST_TOP, ON_SCREEN_TEST_LEFT] {
+        engine.insert_slot(sample_on_screen_slot(id))
+    }
+    let frames = [
+        (ON_SCREEN_TEST_LEFT, Rect.new(0, 0, 500, 800)),
+        (ON_SCREEN_TEST_TOP, Rect.new(500, 0, 500, 800)),
+    ]
+    let placed = sample_on_screen_accept(mut engine, frames, .StillPresent, settings)?
+    assert placed.get_cloned(ON_SCREEN_TEST_TOP) == .Some(Rect.new(0, 0, 500, 800))
+}

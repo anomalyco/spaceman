@@ -1,0 +1,64 @@
+/// Keeping the layout already on screen when Spaceman starts with windows open.
+namespace spaceman
+
+/// Whether the next accepted observation keeps its windows where they are when
+/// they already fill the display, over an older remembered layout (#1041).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Engine.OnScreenLayout {
+    Ignore
+    Keep
+}
+
+/// The next accepted observation keeps its windows where they are when they
+/// already fill the display, over an older remembered layout (#1041).
+pub fn Engine.set_keep_on_screen(mut engine: Engine, policy: Engine.OnScreenLayout) {
+    engine.keep_on_screen = policy
+}
+
+/// `slots`' observed cells, when they fill the canvas and this workspace has no
+/// saved arrangement of its own (at most one tile) to keep instead.
+priv fn engine_on_screen_layout(
+    engine: Engine,
+    observation: NativeObservation,
+    slots: [Slot],
+    settings: Settings,
+) -> Option<(LayoutTree, Vec<(SlotId, Rect)>)> {
+    if engine.layout.slots().len() > 1 {
+        return .None
+    }
+    let cells: Vec<(SlotId, Rect)> = []
+    for app_observation in observation.applications {
+        if app_observation is .Complete { windows, .. } {
+            for window in windows {
+                if (slots.find_index { slot => slot.bound_window() == .Some(window.id) }) is .Some(index) {
+                    cells.push((slots[index].id, settings.spacing.untile(window.frame)))
+                }
+            }
+        }
+    }
+    let .Some(tree) = layout_from_cells(settings.canvas(), cells.view_of()) else {
+        return .None
+    }
+    .Some((move tree, move cells))
+}
+
+/// Replace a layout that would move the windows of `on_screen`. A saved tile
+/// whose window is missing but not yet retired joins beside them.
+priv fn engine_adopt_on_screen_layout(
+    mut engine: Engine,
+    move on_screen: Option<(LayoutTree, Vec<(SlotId, Rect)>)>,
+    slots: [Slot],
+    settings: Settings,
+) {
+    let .Some((tree, cells)) = move on_screen else {
+        return
+    }
+    let canvas = settings.canvas()
+    if layout_shows_cells(engine.layout, canvas, cells.view_of()) {
+        return
+    }
+    let axis = tree.root_axis()
+    let _ = tree.sync_near(axis, slots, .None, settings.layout, canvas)
+    engine.layout = move tree
+    engine.fit = .None
+}

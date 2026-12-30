@@ -1,0 +1,55 @@
+/// Tests for reading a layout back from windows that already fill the display (upstream #1042).
+namespace spaceman
+
+priv const ON_SCREEN_LAYOUT_CANVAS: Rect = Rect {
+    x: 0
+    y: 0
+    width: 1200
+    height: 800
+}
+
+test "cells that fill the canvas read back as their layout" {
+    // Uneven columns, a nested stack, and a window 9 px short of its cell.
+    let cells = [
+        (SlotId.new(3), Rect.new(300, 500, 500, 300)),
+        (SlotId.new(1), Rect.new(0, 0, 291, 800)),
+        (SlotId.new(4), Rect.new(800, 0, 400, 800)),
+        (SlotId.new(2), Rect.new(300, 0, 500, 500)),
+    ]
+    let .Some(tree) = layout_from_cells(ON_SCREEN_LAYOUT_CANVAS, cells) else {
+        assert false
+        return
+    }
+    assert tree.placements(ON_SCREEN_LAYOUT_CANVAS) == [
+        (SlotId.new(1), Rect.new(0, 0, 300, 800)),
+        (SlotId.new(2), Rect.new(300, 0, 500, 500)),
+        (SlotId.new(3), Rect.new(300, 500, 500, 300)),
+        (SlotId.new(4), Rect.new(800, 0, 400, 800)),
+    ]
+    assert layout_shows_cells(tree, ON_SCREEN_LAYOUT_CANVAS, cells)
+}
+
+test "other arrangements are not a layout" {
+    let left = (SlotId.new(1), Rect.new(0, 0, 600, 800))
+    let right = Rect.new(600, 0, 600, 800)
+    let cases: Vec<Vec<(SlotId, Rect)>> = [
+        [],
+        [(SlotId.new(1), ON_SCREEN_LAYOUT_CANVAS)],
+        [(SlotId.new(1), ON_SCREEN_LAYOUT_CANVAS), (SlotId.new(2), ON_SCREEN_LAYOUT_CANVAS)],
+        // A hole, an overlap, and an overhang.
+        [left, (SlotId.new(2), Rect.new(600, 0, 600, 600))],
+        [left, (SlotId.new(2), Rect.new(500, 0, 700, 800))],
+        [left, (SlotId.new(2), Rect { width: 700, ..right })],
+        // A pinwheel has no straight seam.
+        [
+            (SlotId.new(1), Rect.new(0, 0, 800, 200)),
+            (SlotId.new(2), Rect.new(800, 0, 400, 600)),
+            (SlotId.new(3), Rect.new(400, 600, 800, 200)),
+            (SlotId.new(4), Rect.new(0, 200, 400, 600)),
+            (SlotId.new(5), Rect.new(400, 200, 400, 400)),
+        ],
+    ]
+    for cells in cases {
+        assert layout_from_cells(ON_SCREEN_LAYOUT_CANVAS, cells.view_of()) == .None
+    }
+}
