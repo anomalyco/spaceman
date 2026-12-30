@@ -187,9 +187,114 @@ test "paths_dev_bundle_refuses_relative_and_symlinked_live_paths" {
             assert ok.config == safe_config
             assert ok.config_overridden
 
+            // Symlink + `..` leaving Application Support stays on the sandbox target (no lexical
+            // folding into live Application Support after the isolation guard).
+            let sandbox = std.path.join(home, "sandbox")
+            let sandbox_child = std.path.join(sandbox, "child")
+            let sandbox_spaceman = std.path.join(sandbox, "Spaceman")
+            let sandbox_config = std.path.join(sandbox_spaceman, "config.toml")
+            std.sys.Fs.make_dir_all(sandbox_child)?
+            std.sys.Fs.make_dir_all(sandbox_spaceman)?
+            spaceman.store.write_atomic_owner_only(sandbox_config, "version = 1\n")?
+            let redirect_link = std.path.join(app_support, "redirect")
+            std.sys.Fs.symlink(sandbox_child, redirect_link)?
+            let live_resolved = std.sys.Fs.resolve(live)?
+            let sandbox_resolved = std.sys.Fs.resolve(sandbox_spaceman)?
+            let sandbox_config_resolved = std.sys.Fs.resolve(sandbox_config)?
+
+            std.sys.Env.Test.set(
+                "SPACEMAN_APPLICATION_SUPPORT",
+                std.path.join(redirect_link, "../Spaceman"),
+            )
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(redirect_link, "../Spaceman/config.toml"),
+            )
+            let redirected = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+            assert std.sys.Fs.resolve(redirected.support_dir)? == sandbox_resolved
+            assert std.sys.Fs.resolve(redirected.support_dir)? != live_resolved
+            assert std.sys.Fs.resolve(redirected.config)? == sandbox_config_resolved
+            let redirected_marker = spaceman.store.command_tab_marker_path_at(redirected.support_dir)
+            assert (try spaceman.macos.CommandTab.validate_marker_path(redirected_marker)).is_ok()
+
+            // Symlink + `..` resolving into live Application Support is refused (exit 2).
+            let app_support_sub = std.path.join(app_support, "sub")
+            std.sys.Fs.make_dir_all(app_support_sub)?
+            let live_config = std.path.join(live, "config.toml")
+            spaceman.store.write_atomic_owner_only(live_config, "version = 1\n")?
+            let to_app_support = std.path.join(sandbox, "to_as")
+            std.sys.Fs.symlink(app_support_sub, to_app_support)?
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            std.sys.Env.Test.set(
+                "SPACEMAN_APPLICATION_SUPPORT",
+                std.path.join(to_app_support, "../Spaceman"),
+            )
+            let escape_support_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert escape_support_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(to_app_support, "../Spaceman/config.toml"),
+            )
+            let escape_config_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert escape_config_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(to_app_support, "../Spaceman/missing.toml"),
+            )
+            let escape_missing_leaf = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert escape_missing_leaf is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            // First dev launch: a missing component before `..` (including the not-yet-created
+            // default dev directory) must still expand preceding symlinks before folding `..`.
+            let default_dev = std.path.join(app_support, "Spaceman-blood-dev")
+            assert !std.sys.Fs.exists(default_dev)?
+            let sandbox_support_link = std.path.join(sandbox, "link")
+            std.sys.Fs.symlink(app_support, sandbox_support_link)?
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(
+                    sandbox_support_link,
+                    "Spaceman-blood-dev/../../Application Support/Spaceman/config.toml",
+                ),
+            )
+            let first_launch_config = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert first_launch_config is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+            assert !std.sys.Fs.exists(default_dev)?
+
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            std.sys.Env.Test.set(
+                "SPACEMAN_APPLICATION_SUPPORT",
+                std.path.join(sandbox_support_link, "Spaceman-blood-dev/../Spaceman"),
+            )
+            let first_launch_support = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert first_launch_support is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            // A dangling symlink whose target contains a missing segment before `..` is also
+            // expanded before folding into live Application Support.
+            let dangling_dir = std.path.join(sandbox, "dangling-dir")
+            std.sys.Fs.symlink(std.path.join(live, "absent-sub"), dangling_dir)?
+            std.sys.Env.Test.unset("SPACEMAN_APPLICATION_SUPPORT")
+            std.sys.Env.Test.set(
+                "SPACEMAN_CONFIG",
+                std.path.join(dangling_dir, "../config.toml"),
+            )
+            let dangling_parent_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert dangling_parent_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
+            let dangling_dotdot = std.path.join(sandbox, "dangling-dotdot.toml")
+            std.sys.Fs.symlink(
+                std.path.join(live, "absent-sub/../config.toml"),
+                dangling_dotdot,
+            )?
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", dangling_dotdot)
+            let dangling_dotdot_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
+            assert dangling_dotdot_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
+
             // Default dev directory (or its default config.toml) symlinked into live is refused.
             std.sys.Env.Test.unset("SPACEMAN_CONFIG")
-            let default_dev = std.path.join(app_support, "Spaceman-blood-dev")
             std.sys.Fs.symlink(live, default_dev)?
             let default_link_error = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
             assert default_link_error is .Some(err) && err.kind is .IsolationRefused && err.exit_code() == 2u8
@@ -235,5 +340,50 @@ test "paths_rejects_missing_home_and_non_utf8_env" {
         std.sys.Env.Test.set_bytes("HOME", bad)?
         let bad_home = (try AgentPaths.resolve("anomaly.spaceman.blood-dev")).err()
         assert bad_home is .Some(err) && err.kind is .InvalidEnv && err.exit_code() == 2u8
+    }
+}
+
+test "paths_resolves_relative_overrides_against_cwd" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cwd = std.sys.Fs.resolve(".")?
+        let tmp = std.r#test.TempDir.with_prefix("sm-paths-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "./sm-rel/sub/../state/")
+            let release_paths = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+            let expected_release = std.path.join(cwd, "./sm-rel/sub/../state")
+            assert release_paths.support_dir == expected_release
+            assert release_paths.support_dir.starts_with("/")
+            assert !release_paths.support_dir.ends_with("/")
+            assert release_paths.config == std.path.join(expected_release, "config.toml")
+            let release_marker = spaceman.store.command_tab_marker_path_at(release_paths.support_dir)
+            assert release_marker == std.path.join(expected_release, "command-tab.json")
+            assert (try spaceman.macos.CommandTab.validate_marker_path(release_marker)).is_ok()
+
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", "sm-rel/./custom.toml")
+            let release_custom = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+            assert release_custom.config == std.path.join(cwd, "sm-rel/./custom.toml")
+            assert release_custom.config_overridden
+
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "sm-dev-rel/./nested/../state/")
+            std.sys.Env.Test.set("SPACEMAN_CONFIG", "./sm-dev-rel/sub/../config.toml")
+            let dev_paths = AgentPaths.resolve("anomaly.spaceman.blood-dev")?
+            let expected_dev = std.path.join(cwd, "sm-dev-rel/./nested/../state")
+            assert dev_paths.support_dir == expected_dev
+            assert dev_paths.support_dir.starts_with("/")
+            assert !dev_paths.support_dir.ends_with("/")
+            assert dev_paths.config == std.path.join(cwd, "./sm-dev-rel/sub/../config.toml")
+            let dev_marker = spaceman.store.command_tab_marker_path_at(dev_paths.support_dir)
+            assert dev_marker == std.path.join(expected_dev, "command-tab.json")
+            assert (try spaceman.macos.CommandTab.validate_marker_path(dev_marker)).is_ok()
+
+            std.sys.Env.Test.unset("SPACEMAN_CONFIG")
+            std.sys.Env.Test.set("SPACEMAN_APPLICATION_SUPPORT", "/var/tmp/sm-trailing/")
+            let trimmed = AgentPaths.resolve(spaceman.store.RELEASE_BUNDLE_ID)?
+            assert trimmed.support_dir == "/var/tmp/sm-trailing"
+        }
     }
 }

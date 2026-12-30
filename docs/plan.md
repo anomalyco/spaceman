@@ -135,7 +135,7 @@ Inside `src/app` (non-test files, raw lines): `runtime` + `backend` + `input` = 
 | **2 (done)** | `spaceman.config` (`pkg/toml` strict v1 parse + comment-preserving edit) + `spaceman.store` (`std.sys.AtomicFile`, `Fs.lock`, `0600` state files, `parked-windows.json` salvage/quarantine, journal append/rotate, `agent.log`) + CLI `config`, `rules`, `workspaces`, `config-check`, `doctor` | ~5.8k / ~5.0k | Differential CLI parity vs Rust oracle on `config.example.toml`, edit/comment-preservation suite, corrupt-parked salvage, and `EPIPE` |
 | **3 (done)** | `spaceman.runtime` (`caps: []`, platform-neutral!): `service Backend` + `Backend.Memory` (lifting `DisplayOutputs`, `ApplyOutcome`, `WindowAccessError`, etc. out of `macos`), `WorkspaceRuntime` (`cycle`, `switching`, `parking`, `modal_rescue`, `commands`, `drag`, `focus`, `memory`, `arrange`, `detach_tab`, `scratchpad`, `space_transition`, `per_display`, `input`), `InputSupervisor` state machine, and `spaceman.control` (mode-`0600` Unix socket + `ctl` CLI) | ~29k / ~68k | Cross-platform deterministic tests on Linux (porting the `src/app/tests` + `reported/` regressions), 3-tier DST (core chaos with injected persistence/AX faults, interaction bursts, idle drain), and paired `ctl` tests against Rust peer |
 | **4 (done)** | `spaceman.macos` (sole FFI package, built on macOS): thin ARC ObjC/C boundary for AX observe/apply/observer thread, CGWindow/CGDisplay/CGEventTap, Carbon hotkeys (>32) + TIS, IOKit Secure Input, SkyLight (single-window focus + watchdog-guarded `Cmd+Tab`), `NSStatusItem`, `SMAppService`, app icons/catalog, `permission_guide.m`, plus headless/menu-bar-only daemon & live CLI probes | ~12k Rust + 1k ObjC / ~7.3k | Isolated dev bundle ID + `SPACEMAN_APPLICATION_SUPPORT`, live oracle `scripts/gauntlet.sh` pass on a disposable/test Mac (never an active desktop), restore-before-exit and crash-recovery parity |
-| **5 (done)** | *(Shipped on native AppKit in `spaceman.macos` instead of `pkg/ui`; see `docs/blood-gaps.md`.)* Originally planned `apps/spaceman-agent` on `pkg/ui` + `ui.app` + `ui.desktop` + `ui.inbox.darwin`; all previously deferred features are now shipped: Settings (7 panes + modals + recorder + in-app update-channel switching), 4-step Setup Tour, Workspace HUD + interactive `swipe_scrub`, Drag Outline, Window Overlay, Ghost Slots, Focus Border and Dim Inactive Displays, Cmd+Tab Desk Switcher (`--symbolic-hotkey-watchdog`), offscreen 2x PNG previews, and updater integration (vendored Release v1 client in `vendor/release`) | ~31.9k / ~15.0k | Native AppKit UI complete across 32 `.m` files, 2,437 macOS tests passed (`--all-reaching`; 0 failed, 0 skipped, 0 refused), Linux parity `120/120` replay (103 byte-identical) and `200/200` CLI (197 byte-identical, 3 allowlisted non-exact), `blood lint` 0 findings, and release-protocol fixture suite |
+| **5 (done)** | *(Shipped on native AppKit in `spaceman.macos` instead of `pkg/ui`; see `docs/blood-gaps.md`.)* Originally planned `apps/spaceman-agent` on `pkg/ui` + `ui.app` + `ui.desktop` + `ui.inbox.darwin`; all previously deferred features are now shipped: Settings (7 panes + modals + recorder + in-app update-channel switching), 4-step Setup Tour, Workspace HUD + interactive `swipe_scrub`, Drag Outline, Window Overlay, Ghost Slots, Focus Border and Dim Inactive Displays, Cmd+Tab Desk Switcher (`--symbolic-hotkey-watchdog`), offscreen 2x PNG previews, and updater integration (vendored Release v1 client in `vendor/release`) | ~31.9k / ~15.0k | Native AppKit UI complete across 32 `.m` files, 2,447 macOS tests passed (`--all-reaching`; 0 failed, 0 skipped, 0 refused), Linux parity `120/120` replay (100 byte-identical) and `200/200` CLI (197 byte-identical, 3 allowlisted non-exact), `blood lint` 0 findings, and release-protocol fixture suite |
 
 ## 6. Phase 1A Deferred Oracle Tests (7 total)
 
@@ -168,6 +168,16 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   `send_park` returns `.Unavailable` keep its durable recovery frame and workspace (marked
   `park_issued` for later `park_inactive` re-parking) instead of rolling back the switch; slow tiles
   still roll back, and `undo_park` keeps the refuted-`.Gone` guard.
+- **Upstream `0b2df7cf` (`#1042`, fixing `#1041`):** during the startup recall window
+  (`memory_in_startup`, reusing the existing lock-deferred and lock-paused startup check), when a
+  scoped observation includes a non-floating window recalled to that workspace,
+  `accept_scoped_observation` calls `Engine.set_keep_on_screen(.Keep)` for the next accepted
+  observation (default `.Ignore`, consumed on accept so `spaceman replay` and frozen-oracle parity
+  stay unchanged). When the workspace has at most one saved tile and two or more observed bound
+  windows fill the canvas with straight splits within 16 px edge tolerance (`layout_from_cells`,
+  via `Spacing.untile`), `Engine.accept` keeps the recalled tree if it already shows those cells
+  (`layout_shows_cells`) and otherwise adopts the on-screen tree, syncing any missing,
+  not-yet-retired saved slot beside it and clearing `fit`.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
@@ -444,8 +454,15 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   isolated `--internal-update-{check,stage}` subprocesses with in-app update-channel switching in
   Settings > General. `config.toml` and the CLI stay strictly `stable` | `dev` for backward
   compatibility (never adding or writing `beta` to `config.toml`); `beta`-stamped builds stay on
-  `beta` while `settings.update_channel` is unset and require explicit confirmation for
-  cross-channel switches, while `stable`- and `dev`-stamped builds follow `config.update_channel()`
-  (default `stable`). Staging enforces `LSMinimumSystemVersion` against the host macOS version
+  `beta` unless a version-matched mode-`0600` `updates/beta-channel-override` marker
+  (`<stable|dev>\t<beta_version>\n`, written in Settings and cleared on cross-channel apply)
+  matches an explicit `settings.update_channel`, so leftover Rust channel settings are ignored.
+  Cross-channel switches require explicit confirmation, while `stable`- and `dev`-stamped builds
+  follow `config.update_channel()` (default `stable`). Helper subprocesses forward
+  `SPACEMAN_CONFIG` when overridden (still skipping auto-relaunch), and `AgentPaths.resolve`
+  joins relative `SPACEMAN_APPLICATION_SUPPORT` and non-empty `SPACEMAN_CONFIG` onto cwd without
+  lexical `..` folding (before the dev-isolation guard) so `Cmd+Tab` watchdog marker paths stay
+  absolute and preserve POSIX symlink semantics without changing `spaceman-cli`
+  `config path`. Staging enforces `LSMinimumSystemVersion` against the host macOS version
   before completing, and cleans up both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale
   staging directories (failing closed on unreadable or corrupt `updates/retained-recovery`).

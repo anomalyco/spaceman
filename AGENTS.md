@@ -8,7 +8,7 @@ under `.github/` require `@thdxr` review (see `.github/CODEOWNERS`).
 
 - Repo: `anomalyco/spaceman`, commit `611e25195089729622d9d8c1c4d9174803f498a3`
   (`v0.3.11-40-g611e2519`, version `0.3.11`), plus intentionally ported upstream fixes through
-  `#1037` (`56b237b8`; see `docs/plan.md` section 7).
+  `#1042` (`0b2df7cf`; see `docs/plan.md` section 7).
 - Treat the Rust oracle as strictly read-only. Never weaken an oracle expectation to pass.
 - See `docs/plan.md` for the feature/LOC/API inventory and phased milestones, `docs/interface.md`
   for package and capability boundaries, and `docs/blood-gaps.md` for verified `anomalyco/blood`

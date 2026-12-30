@@ -33,6 +33,7 @@ pub struct Updater.Init {
     priv initial_channel: Option<Updater.Channel> = .None
     priv home_dir: Option<str> = .None
     priv support_override: Option<str> = .None
+    priv config_override: Option<str> = .None
     priv has_path_override: bool = false
 }
 
@@ -765,16 +766,26 @@ priv fn probe_updater(
         bundle_access
     }
     let eligibility = Updater.classify(probe)
+    let version = if release.is_version(bundle_version) { bundle_version } else { VERSION }
     let initial_channel: Option<Updater.Channel> = match eligibility {
         .Enabled { channel: stamped, .. } => match try load_config_or_default_at(paths.config) {
-            .Ok(config) => .Some(Updater.resolve_target_channel(stamped, config))
+            .Ok(config) => .Some(resolve_target_channel_at(
+                stamped,
+                config,
+                paths.updates_dir,
+                version,
+            ))
             .Err(_) => .None
         }
         .Disabled => .None
     }
-    let version = if release.is_version(bundle_version) { bundle_version } else { VERSION }
     let support_override: Option<str> = if paths.support_overridden {
         .Some(paths.support_dir.clone())
+    } else {
+        .None
+    }
+    let config_override: Option<str> = if paths.config_overridden {
+        .Some(paths.config.clone())
     } else {
         .None
     }
@@ -791,6 +802,7 @@ priv fn probe_updater(
         initial_channel
         home_dir: paths.home_dir.clone()
         support_override
+        config_override
         has_path_override: paths.support_overridden || paths.config_overridden
     }
 }
@@ -965,7 +977,8 @@ priv fn first_stderr_summary(err_buffer: std.bytes.Bytes) -> str {
 }
 
 /// Minimal environment for `--internal-update-{check,stage}` so `AgentPaths.resolve` resolves the
-/// exact same `updates_dir` without inheriting `SPACEMAN_CONFIG` or unrelated variables.
+/// exact same `updates_dir` and `config` (including `SPACEMAN_CONFIG` when set) without
+/// inheriting unrelated variables.
 priv fn updater_helper_env(init: Updater.Init) -> Vec<str> {
     let env = updater_stripped_env()
     if init.home_dir is .Some(dir) && !dir.is_empty() {
@@ -973,6 +986,9 @@ priv fn updater_helper_env(init: Updater.Init) -> Vec<str> {
     }
     if init.support_override is .Some(dir) {
         env.push("SPACEMAN_APPLICATION_SUPPORT=$dir")
+    }
+    if init.config_override is .Some(path) {
+        env.push("SPACEMAN_CONFIG=$path")
     }
     env
 }
@@ -1188,7 +1204,12 @@ priv fn updater_read_configured_channel(
         return .None
     }
     match try load_config_or_default_at(path) {
-        .Ok(config) => .Some(Updater.resolve_target_channel(stamped, config))
+        .Ok(config) => .Some(resolve_target_channel_at(
+            stamped,
+            config,
+            init.updates_dir,
+            init.version,
+        ))
         .Err(_) => .None
     }
 }

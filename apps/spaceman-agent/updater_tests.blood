@@ -1231,6 +1231,8 @@ priv struct UpdaterTestStageCase {
     priv marker: UpdaterTestRollbackMarker
     priv stdin_text: str
     priv initial_retained: Option<str> = .None
+    priv initial_beta_override: Option<spaceman.UpdateChannel> = .None
+    priv expect_beta_override_after: Option<spaceman.UpdateChannel> = .None
     priv fail_plutil_key: Option<str> = .None
     priv wrong_type_plutil_key: Option<str> = .None
     priv fail_ditto: bool = false
@@ -1258,6 +1260,9 @@ priv fn updater_test_run_stage_case(
     if case.initial_retained is .Some(seed) {
         std.sys.Fs.create_dir_mode(updates, 0o700u32)?
         updater_test_write_bytes(std.path.join(updates, "retained-recovery"), seed)?
+    }
+    if case.initial_beta_override is .Some(override_channel) {
+        assert write_beta_channel_override(updates, override_channel, "0.4.0-beta.1").is_ok()
     }
     let bundle = updater_test_create_installed_bundle(apps, "0.4.0-beta.1")?
     let exe = "$bundle/Contents/MacOS/spaceman-agent"
@@ -1331,6 +1336,9 @@ priv fn updater_test_run_stage_case(
             .Ok(entries) => .Valid { entries: move entries }
             .Err(_) => .Corrupt
         }
+    }
+    if case.initial_beta_override.is_some() {
+        assert read_beta_channel_override(updates, "0.4.0-beta.1") == case.expect_beta_override_after
     }
     (code, stdout, stage_count, installed_exe, retained_state)
 }
@@ -1654,17 +1662,27 @@ test "updater_channel_resolution_and_core_switching" {
         "version = 1\n[settings]\nupdate_channel = \"beta\"\n",
     )).is_err()
 
-    // Beta-stamped builds stay on beta when update_channel is omitted.
-    assert Updater.resolve_target_channel(.Beta, unset) == .Beta
-    assert Updater.resolve_target_channel(.Beta, explicit_stable) == .Stable
-    assert Updater.resolve_target_channel(.Beta, explicit_dev) == .Dev
-    // Stable- and dev-stamped builds follow config.update_channel() (default stable).
-    assert Updater.resolve_target_channel(.Stable, unset) == .Stable
-    assert Updater.resolve_target_channel(.Stable, explicit_stable) == .Stable
-    assert Updater.resolve_target_channel(.Stable, explicit_dev) == .Dev
-    assert Updater.resolve_target_channel(.Dev, unset) == .Stable
-    assert Updater.resolve_target_channel(.Dev, explicit_stable) == .Stable
-    assert Updater.resolve_target_channel(.Dev, explicit_dev) == .Dev
+    // Beta-stamped builds stay on beta unless explicit config matches the running version's marker.
+    assert Updater.resolve_target_channel(.Beta, unset, .None) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_stable, .None) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_dev, .None) == .Beta
+    assert Updater.resolve_target_channel(.Beta, unset, .Some(.Stable)) == .Beta
+    assert Updater.resolve_target_channel(.Beta, unset, .Some(.Dev)) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_stable, .Some(.Dev)) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_dev, .Some(.Stable)) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_stable, .Some(.Stable)) == .Stable
+    assert Updater.resolve_target_channel(.Beta, explicit_dev, .Some(.Dev)) == .Dev
+    // Stable- and dev-stamped builds ignore the marker and follow config.update_channel().
+    assert Updater.resolve_target_channel(.Stable, unset, .None) == .Stable
+    assert Updater.resolve_target_channel(.Stable, unset, .Some(.Dev)) == .Stable
+    assert Updater.resolve_target_channel(.Stable, explicit_stable, .Some(.Dev)) == .Stable
+    assert Updater.resolve_target_channel(.Stable, explicit_dev, .None) == .Dev
+    assert Updater.resolve_target_channel(.Stable, explicit_dev, .Some(.Stable)) == .Dev
+    assert Updater.resolve_target_channel(.Dev, unset, .None) == .Stable
+    assert Updater.resolve_target_channel(.Dev, unset, .Some(.Dev)) == .Stable
+    assert Updater.resolve_target_channel(.Dev, explicit_stable, .Some(.Dev)) == .Stable
+    assert Updater.resolve_target_channel(.Dev, explicit_dev, .None) == .Dev
+    assert Updater.resolve_target_channel(.Dev, explicit_dev, .Some(.Stable)) == .Dev
 
     assert Updater.Channel.Beta.allows_target(.Beta)
     assert Updater.Channel.Beta.allows_target(.Stable)
@@ -1861,6 +1879,8 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 host_os: "15.4.0"
                 marker: .None
                 stdin_text: "APPLY\n"
+                initial_beta_override: .Some(.Stable)
+                expect_beta_override_after: .Some(.Stable)
             })?
             assert s_unconf == 1u8
             assert so_unconf == "ERROR\tchannel switch is not confirmed for this release\n"
@@ -1894,6 +1914,8 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 host_os: "15.4.0"
                 marker: .None
                 stdin_text: "APPLY\n"
+                initial_beta_override: .Some(.Stable)
+                expect_beta_override_after: .None
             })?
             assert s_rust_stable == 0u8
             assert so_rust_stable.starts_with("STAGED\t0.3.11\t")
@@ -2163,7 +2185,7 @@ test "updater_helper_binds_channel_to_resolved_config" {
             assert false
             return
         }
-        let unset_channel = Updater.resolve_target_channel(.Beta, unset_config)
+        let unset_channel = resolve_target_channel_at(.Beta, unset_config, updates, "0.4.0-beta.1")
         assert unset_channel == .Beta
 
         let t0 = std.time.Instant { ns: 1_000u64 }
@@ -2224,19 +2246,117 @@ test "updater_helper_binds_channel_to_resolved_config" {
         assert stdout == "ERROR\trequested update channel does not match configured channel\nERROR\trequested update channel does not match configured channel\n"
         assert !(std.sys.Fs.exists(updates)?)
 
-        // Writing update_channel = "stable" resolves initial_channel to .Stable and passes binding.
+        // Leftover update_channel = "stable" without a matching marker stays on .Beta.
         updater_test_write_bytes(config_path, "version = 1\n[settings]\nupdate_channel = \"stable\"\n")?
         let .Ok(stable_config) = try load_config_or_default_at(config_path) else {
             assert false
             return
         }
-        let stable_channel = Updater.resolve_target_channel(.Beta, stable_config)
+        let leftover_channel = resolve_target_channel_at(.Beta, stable_config, updates, "0.4.0-beta.1")
+        assert leftover_channel == .Beta
+        assert resolve_helper_target_channel(
+            .Beta,
+            .Some(leftover_channel),
+            .Some(.Stable),
+            .Some(TEST_SHA_A),
+        ).is_err()
+
+        // Writing a matching beta-channel-override marker resolves to .Stable and passes binding.
+        assert write_beta_channel_override(updates, .Stable, "0.4.0-beta.1").is_ok()
+        let stable_channel = resolve_target_channel_at(.Beta, stable_config, updates, "0.4.0-beta.1")
         assert resolve_helper_target_channel(
             .Beta,
             .Some(stable_channel),
             .Some(.Stable),
             .Some(TEST_SHA_A),
         ) == .Ok(.Stable)
+    }
+}
+
+test "updater_beta_channel_override_marker_storage_and_resolution" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let root = updater_test_scratch("beta-override")?
+        defer updater_test_remove_tree(root)
+        let updates = std.path.join(root, "updates")
+        let marker_path = std.path.join(updates, "beta-channel-override")
+        let unset = spaceman.config.Config.parse("version = 1\n")?
+        let explicit_stable = spaceman.config.Config.parse(
+            "version = 1\n[settings]\nupdate_channel = \"stable\"\n",
+        )?
+        let explicit_dev = spaceman.config.Config.parse(
+            "version = 1\n[settings]\nupdate_channel = \"dev\"\n",
+        )?
+
+        // (a) Pre-existing update_channel = "dev" with no marker stays on .Beta.
+        assert read_beta_channel_override(updates, "0.4.0-beta.1").is_none()
+        assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.1") == .Beta
+        assert clear_beta_channel_override(updates) == .Ok(false)
+
+        // (f) Write + read + clear round-trip and mode 0600 (creating updates dir mode 0700).
+        assert write_beta_channel_override(updates, .Dev, "0.4.0+bad").is_err()
+        assert write_beta_channel_override(updates, .Dev, "0.4.0-beta.1").is_ok()
+        assert test_file_mode(updates) == .Some(0o700u16)
+        assert test_file_mode(marker_path) == .Some(0o600u16)
+        assert test_read_text(marker_path) == .Some("dev\t0.4.0-beta.1\n")
+        assert read_beta_channel_override(updates, "0.4.0-beta.1") == .Some(.Dev)
+
+        // (b) Matching marker + explicit config resolves to .Dev / .Stable.
+        assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.1") == .Dev
+        // (c) Marker for 0.4.0-beta.1 does not apply on 0.4.0-beta.2.
+        assert read_beta_channel_override(updates, "0.4.0-beta.2").is_none()
+        assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.2") == .Beta
+        // (d) Marker without explicit config or with mismatched config stays on .Beta.
+        assert resolve_target_channel_at(.Beta, unset, updates, "0.4.0-beta.1") == .Beta
+        assert resolve_target_channel_at(.Beta, explicit_stable, updates, "0.4.0-beta.1") == .Beta
+        // (g) Stable- and dev-stamped builds ignore the marker.
+        assert resolve_target_channel_at(.Stable, unset, updates, "0.4.0-beta.1") == .Stable
+        assert resolve_target_channel_at(.Stable, explicit_stable, updates, "0.4.0-beta.1") == .Stable
+        assert resolve_target_channel_at(.Dev, unset, updates, "0.4.0-beta.1") == .Stable
+        assert resolve_target_channel_at(.Dev, explicit_stable, updates, "0.4.0-beta.1") == .Stable
+
+        assert write_beta_channel_override(updates, .Stable, "0.4.0-beta.1").is_ok()
+        assert test_file_mode(marker_path) == .Some(0o600u16)
+        assert resolve_target_channel_at(.Beta, explicit_stable, updates, "0.4.0-beta.1") == .Stable
+        assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.1") == .Beta
+        assert clear_beta_channel_override(updates) == .Ok(true)
+        assert !(std.sys.Fs.exists(marker_path)?)
+        assert clear_beta_channel_override(updates) == .Ok(false)
+        assert resolve_target_channel_at(.Beta, explicit_stable, updates, "0.4.0-beta.1") == .Beta
+
+        // (e) Malformed, oversized, and symlink markers fail closed to .None (.Beta).
+        let malformed: [str; 11] = [
+            "",
+            "\n",
+            "dev\t0.4.0-beta.1",
+            "dev\t0.4.0-beta.1\n\n",
+            "dev\t0.4.0-beta.1\nstable\t0.4.0-beta.1\n",
+            "dev\t0.4.0-beta.1\r\n",
+            "dev\t0.4.0-beta.1\textra\n",
+            "beta\t0.4.0-beta.1\n",
+            "dev\t0.4.0+bad\n",
+            "dev\t\n",
+            "dev\t0.4.0-beta.1\u{0007}\n",
+        ]
+        for payload in malformed {
+            updater_test_write_bytes(marker_path, payload)?
+            assert read_beta_channel_override(updates, "0.4.0-beta.1").is_none()
+            assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.1") == .Beta
+        }
+
+        let oversized = "dev\t0.4.0-beta.1"
+        for _ in 0..300u64 {
+            oversized.push("a")
+        }
+        oversized.push("\n")
+        updater_test_write_bytes(marker_path, oversized)?
+        assert read_beta_channel_override(updates, "0.4.0-beta.1").is_none()
+
+        std.sys.Fs.remove(marker_path)?
+        let target_file = std.path.join(root, "real-marker")
+        updater_test_write_bytes(target_file, "dev\t0.4.0-beta.1\n")?
+        std.sys.Fs.symlink(target_file, marker_path)?
+        assert read_beta_channel_override(updates, "0.4.0-beta.1").is_none()
+        assert resolve_target_channel_at(.Beta, explicit_dev, updates, "0.4.0-beta.1") == .Beta
     }
 }
 
@@ -2331,6 +2451,27 @@ test "updater_coordinator_poll_and_apply_child" {
             "LC_ALL=C",
             "HOME=$root",
             "SPACEMAN_APPLICATION_SUPPORT=$root/support",
+        ]
+        let config_override_init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: "/Applications/Spaceman.app"
+            exe_path: init.exe_path.clone()
+            updates_dir: std.path.join(root, "updates")
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            home_dir: .Some(root.clone())
+            support_override: .Some(std.path.join(root, "support"))
+            config_override: .Some(std.path.join(root, "custom.toml"))
+            has_path_override: true
+        }
+        assert updater_helper_env(config_override_init) == [
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "LC_ALL=C",
+            "HOME=$root",
+            "SPACEMAN_APPLICATION_SUPPORT=$root/support",
+            "SPACEMAN_CONFIG=$root/custom.toml",
         ]
 
         // 1. Helper writes UP_TO_DATE\n and exits before polling: no false "exited without output".

@@ -82,6 +82,38 @@ priv fn agent_bundle_label(bundle_id: str) -> str {
     }
 }
 
+priv fn trimmed_trailing_slashes(path: str) -> str {
+    let kept = std.path.trim_slashes(path)
+    let end = if kept == 0u64 && !path.is_empty() { 1u64 } else { kept }
+    let bytes = std.bytes.of_str(path)
+    if end == bytes.len() {
+        return path.clone()
+    }
+    std.text.from_utf8_lossy(bytes.view_of()[0..end])
+}
+
+/// Joins a relative `path` onto the resolved current working directory without lexically folding
+/// `.` or `..` (preserving POSIX symlink semantics and matching `spaceman-cli`), and strips
+/// trailing slashes (preserving `"/"`).
+priv fn absolutize_agent_path(
+    name: str,
+    path: str,
+) -> str needs { std.sys.Fs } fails { AgentPaths.Error } {
+    let absolute = if std.path.is_abs(path) {
+        path.clone()
+    } else {
+        let cwd = match try std.sys.Fs.resolve(".") {
+            .Ok(resolved) => resolved
+            .Err(error) => fail AgentPaths.Error {
+                kind: .InvalidEnv
+                message: "could not resolve relative $name against current directory: ${spaceman.store.format_os_error(error)}"
+            }
+        }
+        std.path.join(cwd, path)
+    }
+    trimmed_trailing_slashes(absolute)
+}
+
 /// Resolves every `spaceman-agent` path from `std.sys.Env` using strict UTF-8 reads.
 ///
 /// When `bundle_id == "anomaly.spaceman"`, defaults to `$HOME/Library/Application Support/Spaceman`
@@ -94,19 +126,37 @@ pub fn AgentPaths.resolve(
     bundle_id: str,
 ) -> AgentPaths needs { std.sys.Env, std.sys.Fs } fails { AgentPaths.Error } {
     let is_release = bundle_id == spaceman.store.RELEASE_BUNDLE_ID
-    let support_override = read_agent_env_strict("SPACEMAN_APPLICATION_SUPPORT")?
-    let config_override = read_agent_env_strict("SPACEMAN_CONFIG")?
+    let raw_support_override = read_agent_env_strict("SPACEMAN_APPLICATION_SUPPORT")?
+    let raw_config_override = read_agent_env_strict("SPACEMAN_CONFIG")?
     let disable_updates = read_agent_env_strict("SPACEMAN_DISABLE_UPDATES")?
     let managed_display = read_agent_env_strict("SPACEMAN_MANAGED_DISPLAY")?
     let home = read_agent_env_strict("HOME")?
+
+    // Absolutize before `resolve_dev_paths` so the isolation guard checks the exact paths returned
+    // below, with no subsequent normalization. Keep empty `SPACEMAN_CONFIG=""` untouched for parity.
+    let support_override: Option<str> = match move raw_support_override {
+        .Some(override_dir) =>
+            .Some(absolutize_agent_path("SPACEMAN_APPLICATION_SUPPORT", override_dir)?)
+        .None => .None
+    }
+    let config_override: Option<str> = match move raw_config_override {
+        .Some(path) => if path.is_empty() {
+            .Some(move path)
+        } else {
+            .Some(absolutize_agent_path("SPACEMAN_CONFIG", path)?)
+        }
+        .None => .None
+    }
 
     let (support_dir, support_overridden, config, config_overridden, resolved_home) = if is_release {
         let has_support = support_override.is_some()
         let dir = match move support_override {
             .Some(override_dir) => override_dir
             .None => match home {
-                .Some(home_dir) if !home_dir.is_empty() =>
-                    std.path.join(home_dir, spaceman.store.LIVE_SUPPORT_SUFFIX)
+                .Some(home_dir) if !home_dir.is_empty() => absolutize_agent_path(
+                    "HOME",
+                    std.path.join(home_dir, spaceman.store.LIVE_SUPPORT_SUFFIX),
+                )?
                 _ => fail AgentPaths.Error {
                     kind: .HomeUnavailable
                     message: "HOME is unavailable"
@@ -124,10 +174,15 @@ pub fn AgentPaths.resolve(
         }
         (move dir, has_support, move config_file, has_config, move home_value)
     } else {
+        let dev_home: Option<str> = match home {
+            .Some(home_dir) if !home_dir.is_empty() =>
+                .Some(absolutize_agent_path("HOME", home_dir)?)
+            _ => .None
+        }
         let label = "${agent_bundle_label(bundle_id)} agent"
         let resolved = match try spaceman.store.resolve_dev_paths(
             label,
-            home,
+            dev_home,
             support_override,
             config_override,
         ) {

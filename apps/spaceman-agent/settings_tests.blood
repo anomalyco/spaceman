@@ -901,3 +901,107 @@ test "settings_action_run_setup_enqueues_open_setup" {
     assert actions[0] is .OpenSetup
     std.sync.Shared.release_mutex(move shared)
 }
+
+test "settings_action_set_update_channel_beta_marker_and_rollback" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-beta-channel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let marker_path = std.path.join(paths.updates_dir, "beta-channel-override")
+        let version = "0.4.0-beta.1"
+
+        // 1. Leftover explicit update_channel = "stable" without a marker stays on .Beta.
+        spaceman.store.write_atomic_owner_only(
+            paths.config,
+            "version = 1\n[settings]\nupdate_channel = \"stable\"\n",
+        )?
+        let seeded = spaceman.store.load_config_at(paths.config)?
+        assert read_beta_channel_override(paths.updates_dir, version).is_none()
+        assert resolve_target_channel_at(.Beta, seeded, paths.updates_dir, version) == .Beta
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let initial_hud = hud_config_from(seeded)
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        shared.with_mutex { mut s =>
+            s.settings.update_channel = .Some(.Beta)
+            s.settings.build_version = version.clone()
+            s.hud_config = initial_hud
+        }
+
+        // 2. Selecting .Stable writes the marker and queues CheckForUpdates even when config
+        // already held update_channel = "stable".
+        let queued_stable = handle_settings_action(
+            shared,
+            paths,
+            .SetUpdateChannel { channel: .Stable },
+        )
+        let stable_error = shared.with_mutex { s => s.settings.ui_error.clone() }
+        let stable_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert queued_stable
+        assert stable_error.is_none()
+        assert read_beta_channel_override(paths.updates_dir, version) == .Some(.Stable)
+        let after_stable = try spaceman.store.load_config_at(paths.config)
+        assert after_stable is .Ok(config)
+            && resolve_target_channel_at(.Beta, config, paths.updates_dir, version) == .Stable
+        assert stable_actions.len() == 1u64
+        assert stable_actions[0] is .Ui { action } && action is .CheckForUpdates
+
+        // 3. Selecting .Beta clears both update_channel and the marker and queues CheckForUpdates.
+        let queued_beta = handle_settings_action(
+            shared,
+            paths,
+            .SetUpdateChannel { channel: .Beta },
+        )
+        let beta_error = shared.with_mutex { s => s.settings.ui_error.clone() }
+        let beta_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert queued_beta
+        assert beta_error.is_none()
+        assert (try std.sys.Fs.exists(marker_path)) is .Ok(false)
+        assert read_beta_channel_override(paths.updates_dir, version).is_none()
+        let after_beta = try spaceman.store.load_config_at(paths.config)
+        assert after_beta is .Ok(config)
+            && !config.update_channel_explicit()
+            && resolve_target_channel_at(.Beta, config, paths.updates_dir, version) == .Beta
+        assert beta_actions.len() == 1u64
+        assert beta_actions[0] is .Ui { action } && action is .CheckForUpdates
+
+        // 4. Failed config.toml edit rolls the marker back (to absent, and to a prior .Stable).
+        assert (try spaceman.store.write_atomic_owner_only(paths.config, "version = [\n")).is_ok()
+        let queued_failed_none = handle_settings_action(
+            shared,
+            paths,
+            .SetUpdateChannel { channel: .Dev },
+        )
+        let failed_none_error = shared.with_mutex { s => s.settings.ui_error.clone() }
+        let failed_none_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert !queued_failed_none
+        assert failed_none_error.is_some()
+        assert (try std.sys.Fs.exists(marker_path)) is .Ok(false)
+        assert read_beta_channel_override(paths.updates_dir, version).is_none()
+        assert failed_none_actions.is_empty()
+
+        assert write_beta_channel_override(paths.updates_dir, .Stable, version).is_ok()
+        shared.with_mutex { mut s => s.settings.ui_error = .None }
+        let queued_failed_restore = handle_settings_action(
+            shared,
+            paths,
+            .SetUpdateChannel { channel: .Dev },
+        )
+        let failed_restore_error = shared.with_mutex { s => s.settings.ui_error.clone() }
+        let failed_restore_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+        assert !queued_failed_restore
+        assert failed_restore_error.is_some()
+        assert read_beta_channel_override(paths.updates_dir, version) == .Some(.Stable)
+        assert failed_restore_actions.is_empty()
+
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
