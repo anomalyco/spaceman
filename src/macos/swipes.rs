@@ -1,11 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
-    ptr::NonNull,
+    ptr::{self, NonNull},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSEvent, NSEventType, NSTouchPhase, NSTouchType};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSEvent, NSEventType, NSTouch, NSTouchPhase, NSTouchType};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
@@ -13,7 +14,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSSet, NSString, NSUserDefaults};
 
 use crate::swipe::{
     Fingers, MomentumPhase, SCRUB_HOLD_STALE_SECONDS, ScrollEvent, ScrollPhase, ScrollSuppressor,
@@ -633,6 +634,61 @@ impl Drop for SwipeMonitor {
     }
 }
 
+unsafe extern "C" {
+    fn spaceman_swipe_event_all_touches(
+        event: *const c_void,
+        out_ok: *mut bool,
+        out_threw: *mut bool,
+    ) -> *const c_void;
+    fn spaceman_swipe_touch_normalized_position(
+        touch: *const c_void,
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_threw: *mut bool,
+    ) -> bool;
+}
+
+static LOGGED_ALL_TOUCHES_THROW: AtomicBool = AtomicBool::new(false);
+static LOGGED_POSITION_THROW: AtomicBool = AtomicBool::new(false);
+
+/// Reads `event.allTouches`, returning `None` when the event is a direct-touch event or AppKit
+/// raises an exception (so the caller ignores the frame without altering swipe state).
+fn event_all_touches(event: &NSEvent) -> (Option<Option<Retained<NSSet<NSTouch>>>>, bool) {
+    let mut ok = false;
+    let mut threw = false;
+    // SAFETY: `event` is a live `NSEvent` reference for the duration of the call, and the out
+    // pointers are valid stack locals. `native/swipe_touch.m` catches any `NSException` and
+    // returns either null or a +1 retained `NSSet<NSTouch *>`.
+    let raw = unsafe {
+        spaceman_swipe_event_all_touches(ptr::from_ref(event).cast(), &raw mut ok, &raw mut threw)
+    };
+    if !ok {
+        return (None, threw);
+    }
+    // SAFETY: when non-null, `raw` is a +1 retained `NSSet<NSTouch *>` from `CFBridgingRetain`.
+    let touches = unsafe { Retained::from_raw(raw.cast_mut().cast::<NSSet<NSTouch>>()) };
+    (Some(touches), threw)
+}
+
+/// Reads `touch.normalizedPosition`, returning `None` if AppKit raises an exception or returns
+/// non-finite coordinates.
+fn touch_normalized_position(touch: &NSTouch) -> (Option<(f64, f64)>, bool) {
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut threw = false;
+    // SAFETY: `touch` is a live `NSTouch` reference for the duration of the call, and the out
+    // pointers are valid stack locals. `native/swipe_touch.m` catches any `NSException`.
+    let ok = unsafe {
+        spaceman_swipe_touch_normalized_position(
+            ptr::from_ref(touch).cast(),
+            &raw mut x,
+            &raw mut y,
+            &raw mut threw,
+        )
+    };
+    (ok.then_some((x, y)), threw)
+}
+
 unsafe extern "C-unwind" fn tap_callback(
     _: CGEventTapProxy,
     event_type: CGEventType,
@@ -716,10 +772,21 @@ unsafe extern "C-unwind" fn tap_callback(
                 event.as_ptr()
             };
         }
-        _ => {}
+        _ if event_type.0 == NSEventType::Gesture.0 as u32 => {}
+        _ => return event.as_ptr(),
     }
     autoreleasepool(|_| {
         let Some(ns_event) = NSEvent::eventWithCGEvent(cg_event) else {
+            return;
+        };
+        let (touches, all_touches_threw) = event_all_touches(&ns_event);
+        let Some(touches) = touches else {
+            if all_touches_threw && !LOGGED_ALL_TOUCHES_THROW.swap(true, Ordering::Relaxed) {
+                crate::agent_log::write_line(&format!(
+                    "spaceman: swipes: ignoring gesture event (type {}) whose allTouches raised an exception\n",
+                    ns_event.r#type().0
+                ));
+            }
             return;
         };
         let at = ns_event.timestamp();
@@ -730,30 +797,46 @@ unsafe extern "C-unwind" fn tap_callback(
         let mut lifted = false;
         let mut trackpad = false;
         let mut unsupported = false;
-        for touch in ns_event.allTouches().iter() {
+        let mut position_threw = false;
+        for touch in touches.iter().flat_map(|set| set.iter()) {
             // Only indirect (trackpad) touches have a normalized position; AppKit
             // throws, ending the process, when any other touch is asked for one (#1072).
             if touch.r#type() != NSTouchType::Indirect {
                 unsupported = true;
                 continue;
             }
-            trackpad = true;
             let phase = touch.phase();
             if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
                 lifted = true;
+                trackpad = true;
             } else if phase.intersects(NSTouchPhase::Touching) {
+                // AppKit checks an internal coordinate-space flag separately from `type`, so an
+                // indirect touch can still raise `NSInternalInconsistencyException` (#1072).
+                let (point, threw) = touch_normalized_position(&touch);
+                position_threw |= threw;
+                let Some(point) = point else {
+                    unsupported = true;
+                    continue;
+                };
+                trackpad = true;
                 if phase.intersects(NSTouchPhase::Began) {
                     began += 1;
                 }
-                let point = touch.normalizedPosition();
-                touching.push((point.x, point.y));
+                touching.push(point);
                 // AppKit compares touch identities with `isEqual:`, so equal
                 // identities share a hash (#820).
                 match touch.identity().downcast_ref::<NSObject>() {
                     Some(identity) => identities.push(identity.hash()),
                     None => identified = false,
                 }
+            } else {
+                trackpad = true;
             }
+        }
+        if position_threw && !LOGGED_POSITION_THROW.swap(true, Ordering::Relaxed) {
+            crate::agent_log::write_line(
+                "spaceman: swipes: ignoring indirect touch whose normalizedPosition raised an exception\n",
+            );
         }
         // Says nothing about the trackpad, so it must not read as a lift.
         if unsupported && !trackpad {
@@ -1793,5 +1876,54 @@ mod tests {
         assert!(gate.is_scroll_armed());
         assert!(!gate.should_suppress_scroll(14.10, horiz(ScrollPhase::Changed, -8.0)));
         assert!(!gate.is_scroll_armed());
+    }
+
+    #[test]
+    fn touch_helpers_catch_appkit_exceptions_and_reject_null() {
+        autoreleasepool(|_| {
+            let mut ok = true;
+            let mut threw = false;
+            // SAFETY: null pointer and valid stack out-pointers; helper checks for null.
+            let raw = unsafe {
+                spaceman_swipe_event_all_touches(ptr::null(), &raw mut ok, &raw mut threw)
+            };
+            assert!(raw.is_null() && !ok && !threw);
+
+            let cg_scroll =
+                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, 1, 0, 0)
+                    .expect("scroll CGEvent");
+            let other = NSEvent::eventWithCGEvent(&cg_scroll).expect("scroll NSEvent");
+            let (touches, threw) = event_all_touches(&other);
+            assert!(touches.is_none() && threw);
+
+            let mut x = 1.0;
+            let mut y = 1.0;
+            let mut pos_threw = false;
+            // SAFETY: null pointer and valid stack out-pointers; helper checks for null.
+            let ok = unsafe {
+                spaceman_swipe_touch_normalized_position(
+                    ptr::null(),
+                    &raw mut x,
+                    &raw mut y,
+                    &raw mut pos_threw,
+                )
+            };
+            assert!(!ok && !pos_threw);
+
+            // Passing a plain NSObject triggers an ObjC exception from `normalizedPosition`,
+            // proving the `@try/@catch` boundary keeps exceptions out of the Rust tap callback.
+            let not_a_touch = NSObject::new();
+            // SAFETY: live `NSObject` pointer and valid stack out-pointers; the ObjC helper catches
+            // the unrecognized-selector `NSException` before returning to Rust.
+            let ok = unsafe {
+                spaceman_swipe_touch_normalized_position(
+                    ptr::from_ref(&*not_a_touch).cast(),
+                    &raw mut x,
+                    &raw mut y,
+                    &raw mut pos_threw,
+                )
+            };
+            assert!(!ok && pos_threw);
+        });
     }
 }
