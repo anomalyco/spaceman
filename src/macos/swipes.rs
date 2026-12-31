@@ -5,7 +5,7 @@ use std::{
 };
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSEvent, NSEventType, NSTouchPhase};
+use objc2_app_kit::{NSEvent, NSEventType, NSTouchPhase, NSTouchType};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
@@ -728,7 +728,16 @@ unsafe extern "C-unwind" fn tap_callback(
         let mut identified = true;
         let mut began = 0;
         let mut lifted = false;
+        let mut trackpad = false;
+        let mut unsupported = false;
         for touch in ns_event.allTouches().iter() {
+            // Only indirect (trackpad) touches have a normalized position; AppKit
+            // throws, ending the process, when any other touch is asked for one (#1072).
+            if touch.r#type() != NSTouchType::Indirect {
+                unsupported = true;
+                continue;
+            }
+            trackpad = true;
             let phase = touch.phase();
             if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
                 lifted = true;
@@ -745,6 +754,10 @@ unsafe extern "C-unwind" fn tap_callback(
                     None => identified = false,
                 }
             }
+        }
+        // Says nothing about the trackpad, so it must not read as a lift.
+        if unsupported && !trackpad {
+            return;
         }
         if !identified {
             identities.clear();
