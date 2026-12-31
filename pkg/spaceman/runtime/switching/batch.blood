@@ -114,9 +114,20 @@ priv fn restore_incoming(
                 batch.unreachable.push(window)
             }
             other => {
-                batch.done.push(window)
-                batch.stopped = .Some(.Window { window, outcome: other })
-                break
+                if other is .Unavailable
+                    && park_table_contains(runtime.parked, window)
+                    && Backend.is_app_accessibility_blocked(window.app)
+                {
+                    Backend.log(
+                        "switch: skipping $window; Accessibility is blocked for its app, recovery kept",
+                    )
+                    park_table_restore_written(mut runtime.parked, window, Backend.now())
+                    batch.unreachable.push(window)
+                } else {
+                    batch.done.push(window)
+                    batch.stopped = .Some(.Window { window, outcome: other })
+                    break
+                }
             }
         }
     }
@@ -175,6 +186,19 @@ priv fn park_outgoing(
                     )
                     park_table_park_issued(mut runtime.parked, window, Backend.now())
                     batch.done.push(window)
+                } else if outcome is .Unavailable
+                    && Backend.is_app_accessibility_blocked(window.app)
+                {
+                    if park_table_contains(runtime.parked, window) {
+                        Backend.log(
+                            "switch: leaving $window parked; Accessibility is blocked for its app",
+                        )
+                        park_table_park_issued(mut runtime.parked, window, Backend.now())
+                    } else {
+                        Backend.log(
+                            "switch: leaving $window unparked; Accessibility is blocked for its app",
+                        )
+                    }
                 } else {
                     batch.stopped = .Some(.Window { window, outcome })
                     break
@@ -211,6 +235,20 @@ priv fn SwitchBatch.write_permits(
         } else {
             let window = permit.window()
             let (sent, undo) = send_park(mut runtime, move permit)
+            if sent is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                let was_parked = undo.was_parked
+                let _ = undo_park(mut runtime, undo, sent)
+                if was_parked {
+                    park_table_park_issued(mut runtime.parked, window, Backend.now())
+                }
+                let state = if park_table_contains(runtime.parked, window) {
+                    "parked"
+                } else {
+                    "unparked"
+                }
+                Backend.log("switch: leaving $window $state; Accessibility is blocked for its app")
+                continue
+            }
             // A float whose app does not answer the park keeps its durable recovery frame and
             // workspace instead of keeping this workspace (#1036). The write may still land; if
             // not, the cycles re-park it once it settles, as for a window that drifted back.
@@ -278,5 +316,16 @@ priv fn rollback_switch(
         // land (mid Space slide), seeing it on screen right after is not the app or the user
         // summoning it, so it settles like any park and heal leaves it alone (#329).
         park_table_park_issued(mut runtime.parked, window, Backend.now())
+    }
+    // Clear `.Restoring` on any incoming parked window `restore_incoming` skipped as per-app
+    // Accessibility-blocked (excluded from `revealed`) so a rolled-back switch leaves it settled
+    // with its durable recovery frame intact.
+    for window in incoming_originals.keys_cloned() {
+        if !switching_contains_window(revealed, window)
+            && park_table_is_restoring(runtime.parked, window)
+            && Backend.is_app_accessibility_blocked(window.app)
+        {
+            park_table_park_issued(mut runtime.parked, window, Backend.now())
+        }
     }
 }

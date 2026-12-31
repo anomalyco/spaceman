@@ -172,6 +172,23 @@ priv fn queued_switch_target(input: QueuedInput) -> Option<spaceman.WorkspaceId>
     }
 }
 
+/// Whether `input` is an explicit user-initiated workspace switch whose failure should show a
+/// brief, title-free HUD toast (excluding background retiles and focused-window move commands).
+priv fn is_user_switch_input(input: QueuedInput) -> bool {
+    let .Action(action) = input else {
+        return false
+    }
+    match action {
+        .SwitchWorkspace
+        | .SwitchTarget
+        | .SelectWorkspace
+        | .WorkspaceBackAndForth
+        | .StepWorkspace
+        | .Swipe => true
+        _ => false
+    }
+}
+
 priv fn input_is_hover(input: QueuedInput) -> bool {
     match input {
         .Action(.FocusHovered) => true

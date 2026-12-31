@@ -321,6 +321,105 @@ static void sm_animation_guard_end(AXUIElementRef app_element, bool restore) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Mutex-guarded per-app `kAXErrorAPIDisabled` set (`internal.h`, NOT TLS)   */
+/* ------------------------------------------------------------------------- */
+
+#define SM_AX_BLOCKED_CAP 64u
+
+static pthread_mutex_t g_ax_blocked_lock = PTHREAD_MUTEX_INITIALIZER;
+static SmAppId g_ax_blocked[SM_AX_BLOCKED_CAP];
+static size_t g_ax_blocked_len = 0;
+
+static void sm_ax_blocked_remove_locked(SmAppId app) {
+    size_t write = 0;
+    for (size_t i = 0; i < g_ax_blocked_len; i++) {
+        if (!sm_app_id_equal(g_ax_blocked[i], app)) {
+            g_ax_blocked[write++] = g_ax_blocked[i];
+        }
+    }
+    g_ax_blocked_len = write;
+}
+
+void sm_note_app_ax_status(SmAppId app, AXError err) {
+    if (app.pid <= 0) {
+        return;
+    }
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    if (err == kAXErrorAPIDisabled) {
+        bool present = false;
+        size_t write = 0;
+        for (size_t i = 0; i < g_ax_blocked_len; i++) {
+            if (sm_app_id_equal(g_ax_blocked[i], app)) {
+                present = true;
+                g_ax_blocked[write++] = g_ax_blocked[i];
+            } else if (g_ax_blocked[i].pid != app.pid) {
+                g_ax_blocked[write++] = g_ax_blocked[i];
+            }
+        }
+        g_ax_blocked_len = write;
+        if (!present) {
+            if (g_ax_blocked_len == SM_AX_BLOCKED_CAP) {
+                memmove(
+                    &g_ax_blocked[0],
+                    &g_ax_blocked[1],
+                    (SM_AX_BLOCKED_CAP - 1u) * sizeof(g_ax_blocked[0])
+                );
+                g_ax_blocked_len = SM_AX_BLOCKED_CAP - 1u;
+            }
+            g_ax_blocked[g_ax_blocked_len++] = app;
+        }
+    } else {
+        sm_ax_blocked_remove_locked(app);
+    }
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+}
+
+void sm_clear_app_ax_blocked(SmAppId app) {
+    if (app.pid <= 0) {
+        return;
+    }
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    sm_ax_blocked_remove_locked(app);
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+}
+
+static bool sm_app_ax_blocked_contains(SmAppId app) {
+    bool found = false;
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    for (size_t i = 0; i < g_ax_blocked_len; i++) {
+        if (sm_app_id_equal(g_ax_blocked[i], app)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+    return found;
+}
+
+static void sm_app_ax_blocked_clear_all(void) {
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    g_ax_blocked_len = 0;
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+}
+
+static bool sm_is_app_ax_blocked_checked(const SmAppId *app, bool trusted, bool check_incarnation) {
+    if (app == NULL || app->pid <= 0) {
+        return false;
+    }
+    if (!trusted) {
+        return false;
+    }
+    if (!sm_app_ax_blocked_contains(*app)) {
+        return false;
+    }
+    if (check_incarnation && !sm_app_incarnation_matches(*app)) {
+        sm_clear_app_ax_blocked(*app);
+        return false;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Mutex-guarded `MANAGED_WINDOWS` AX handle cache (`internal.h`)            */
 /* ------------------------------------------------------------------------- */
 
@@ -437,6 +536,7 @@ void sm_managed_evict_app(SmAppId app) {
     }
     free(dropped);
     sm_eui_remove_app(app);
+    sm_clear_app_ax_blocked(app);
 }
 
 static bool sm_keep_cached_window(
@@ -616,6 +716,7 @@ static int32_t sm_resolve_managed_window(
     uint64_t windows_started = spaceman_mac_now_ns();
     AXError err = kAXErrorSuccess;
     CFTypeRef windows_raw = sm_ax_copy_attr(app, CFSTR("AXWindows"), &err);
+    sm_note_app_ax_status(app_id, windows_raw != NULL ? kAXErrorSuccess : err);
     if (windows_raw != NULL) {
         if (CFGetTypeID(windows_raw) != CFArrayGetTypeID()) {
             CFRelease(windows_raw);
@@ -667,6 +768,7 @@ static int32_t sm_resolve_managed_window(
     uint64_t focused_started = spaceman_mac_now_ns();
     AXError focused_err = kAXErrorSuccess;
     CFTypeRef focused_raw = sm_ax_copy_attr(app, CFSTR("AXFocusedWindow"), &focused_err);
+    sm_note_app_ax_status(app_id, focused_raw != NULL ? kAXErrorSuccess : focused_err);
     CFRelease(app);
     if (focused_raw != NULL) {
         if (CFGetTypeID(focused_raw) == AXUIElementGetTypeID()) {
@@ -730,10 +832,12 @@ int32_t sm_with_managed_window_attempt(
         }
         CFRelease(cached);
         if (attempt == SM_ATTEMPT_OK) {
+            sm_note_app_ax_status(sm_win_app(id), kAXErrorSuccess);
             return SM_OK;
         }
         /* Keep cached handle on Unanswered without probing AXWindows again (#722, #899). */
         if (attempt == SM_ATTEMPT_UNANSWERED) {
+            sm_clear_app_ax_blocked(sm_win_app(id));
             if (out_unanswered != NULL) {
                 *out_unanswered = true;
             }
@@ -823,6 +927,7 @@ typedef struct SmFrameOps {
 } SmFrameOps;
 
 typedef struct SmAxFrameContext {
+    SmAppId app;
     AXUIElementRef window;
     SmRect target;
 } SmAxFrameContext;
@@ -831,6 +936,9 @@ static AXError sm_ax_frame_set_size(void *raw, bool *out_unanswered) {
     SmAxFrameContext *state = (SmAxFrameContext *)raw;
     uint64_t started = spaceman_mac_now_ns();
     AXError err = sm_ax_set_size(state->window, state->target);
+    if (err == kAXErrorAPIDisabled) {
+        sm_note_app_ax_status(state->app, kAXErrorAPIDisabled);
+    }
     *out_unanswered = sm_unanswered(err, started);
     return err;
 }
@@ -839,6 +947,9 @@ static AXError sm_ax_frame_set_position(void *raw, bool *out_unanswered) {
     SmAxFrameContext *state = (SmAxFrameContext *)raw;
     uint64_t started = spaceman_mac_now_ns();
     AXError err = sm_ax_set_position(state->window, state->target);
+    if (err == kAXErrorAPIDisabled) {
+        sm_note_app_ax_status(state->app, kAXErrorAPIDisabled);
+    }
     *out_unanswered = sm_unanswered(err, started);
     return err;
 }
@@ -1026,7 +1137,7 @@ static SmApplyResult sm_apply_element(
         *out_unanswered = false;
     }
     SmRect zero = { 0, 0, 0, 0 };
-    SmAxFrameContext state = { window, target };
+    SmAxFrameContext state = { sm_win_app(id), window, target };
     SmFrameOps ops = {
         .set_size = sm_ax_frame_set_size,
         .set_position = sm_ax_frame_set_position,
@@ -1171,6 +1282,10 @@ static int32_t sm_set_frame_attempt(AXUIElementRef window, void *context) {
         CFRelease(app);
     }
 
+    if (written.err == kAXErrorAPIDisabled) {
+        sm_note_app_ax_status(app_id, kAXErrorAPIDisabled);
+        return SM_ATTEMPT_UNAVAILABLE;
+    }
     if (written.kind == SM_WRITE_UNANSWERED) {
         return SM_ATTEMPT_UNANSWERED;
     }
@@ -1345,6 +1460,7 @@ static SmApplyResult sm_apply_observed_one(
     }
     AXError err = kAXErrorSuccess;
     CFTypeRef windows_raw = sm_ax_copy_attr(app, CFSTR("AXWindows"), &err);
+    sm_note_app_ax_status(app_id, windows_raw != NULL ? kAXErrorSuccess : err);
     if (windows_raw == NULL || CFGetTypeID(windows_raw) != CFArrayGetTypeID()) {
         if (windows_raw != NULL) {
             CFRelease(windows_raw);
@@ -1478,6 +1594,7 @@ static void sm_apply_group(const SmApplyJob *job, SmAppGroup *group, bool cache_
 
     AXError err = kAXErrorSuccess;
     CFTypeRef windows_raw = sm_ax_copy_attr(app, CFSTR("AXWindows"), &err);
+    sm_note_app_ax_status(group->app, windows_raw != NULL ? kAXErrorSuccess : err);
     if (windows_raw == NULL || CFGetTypeID(windows_raw) != CFArrayGetTypeID()) {
         if (windows_raw != NULL) {
             CFRelease(windows_raw);
@@ -1878,6 +1995,7 @@ uint8_t spaceman_mac_confirms_no_windows(const SmAppId *app) {
         }
         AXError err = kAXErrorSuccess;
         CFTypeRef raw = sm_ax_copy_attr(element, CFSTR("AXWindows"), &err);
+        sm_note_app_ax_status(*app, raw != NULL ? kAXErrorSuccess : err);
         CFRelease(element);
         if (raw == NULL) {
             return 0u;
@@ -1929,6 +2047,14 @@ uint8_t spaceman_mac_confirms_app_native_fullscreen(const SmAppId *app) {
     return (sm_observed_app_has_fullscreen(*app) || sm_managed_app_has_fullscreen(*app))
         ? 1u
         : 0u;
+}
+
+uint8_t spaceman_mac_is_app_accessibility_blocked(const SmAppId *app) {
+    return sm_is_app_ax_blocked_checked(
+        app,
+        spaceman_mac_accessibility_trusted() != 0u,
+        true
+    ) ? 1u : 0u;
 }
 
 uint8_t spaceman_mac_warp_pointer(const SmPoint *point) {
@@ -2162,4 +2288,97 @@ SM_TEST_HOOK int32_t spaceman_mac_test_managed_order(
     }
     *out_lane_count = (uint32_t)lanes;
     return (int32_t)SM_MAX_APPLY_LANES;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_ax_blocked_set(void) {
+    sm_app_ax_blocked_clear_all();
+    int32_t failed = 0;
+
+    SmAppId invalid = { .launched_at = 100ull, .pid = 0, .reserved = 0u };
+    SmAppId neg = { .launched_at = 100ull, .pid = -5, .reserved = 0u };
+    sm_note_app_ax_status(invalid, kAXErrorAPIDisabled);
+    sm_note_app_ax_status(neg, kAXErrorAPIDisabled);
+    if (sm_is_app_ax_blocked_checked(NULL, true, false)
+        || sm_is_app_ax_blocked_checked(&invalid, true, false)
+        || sm_is_app_ax_blocked_checked(&neg, true, false)) {
+        failed = 1;
+        goto done;
+    }
+
+    SmAppId a1 = { .launched_at = 1000ull, .pid = 42, .reserved = 0u };
+    SmAppId a2 = { .launched_at = 9000ull, .pid = 42, .reserved = 0u };
+    SmAppId b = { .launched_at = 2000ull, .pid = 43, .reserved = 0u };
+
+    /* Insert + dedup + trusted gating. */
+    sm_note_app_ax_status(a1, kAXErrorAPIDisabled);
+    sm_note_app_ax_status(a1, kAXErrorAPIDisabled);
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    size_t len_after_dedup = g_ax_blocked_len;
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+    if (len_after_dedup != 1u
+        || !sm_is_app_ax_blocked_checked(&a1, true, false)
+        || sm_is_app_ax_blocked_checked(&a1, false, false)) {
+        failed = 2;
+        goto done;
+    }
+
+    /* Same-pid new incarnation replaces the stale entry. */
+    sm_note_app_ax_status(a2, kAXErrorAPIDisabled);
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    size_t len_after_replace = g_ax_blocked_len;
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+    if (len_after_replace != 1u
+        || sm_app_ax_blocked_contains(a1)
+        || !sm_app_ax_blocked_contains(a2)) {
+        failed = 3;
+        goto done;
+    }
+
+    /* Clear on kAXErrorSuccess and kAXErrorCannotComplete, plus explicit clear. */
+    sm_note_app_ax_status(b, kAXErrorAPIDisabled);
+    sm_note_app_ax_status(a2, kAXErrorSuccess);
+    if (sm_app_ax_blocked_contains(a2) || !sm_app_ax_blocked_contains(b)) {
+        failed = 4;
+        goto done;
+    }
+    sm_note_app_ax_status(b, kAXErrorCannotComplete);
+    if (sm_app_ax_blocked_contains(b)) {
+        failed = 5;
+        goto done;
+    }
+    sm_note_app_ax_status(b, kAXErrorAPIDisabled);
+    sm_clear_app_ax_blocked(b);
+    if (sm_app_ax_blocked_contains(b)) {
+        failed = 6;
+        goto done;
+    }
+
+    /* Fixed-capacity FIFO eviction at SM_AX_BLOCKED_CAP. */
+    for (uint32_t i = 0; i < SM_AX_BLOCKED_CAP + 2u; i++) {
+        SmAppId entry = { .launched_at = 5000ull + i, .pid = (int32_t)(1000u + i), .reserved = 0u };
+        sm_note_app_ax_status(entry, kAXErrorAPIDisabled);
+    }
+    SmAppId evicted0 = { .launched_at = 5000ull, .pid = 1000, .reserved = 0u };
+    SmAppId evicted1 = { .launched_at = 5001ull, .pid = 1001, .reserved = 0u };
+    SmAppId kept_oldest = { .launched_at = 5002ull, .pid = 1002, .reserved = 0u };
+    SmAppId kept_newest = {
+        .launched_at = 5000ull + SM_AX_BLOCKED_CAP + 1u,
+        .pid = (int32_t)(1000u + SM_AX_BLOCKED_CAP + 1u),
+        .reserved = 0u,
+    };
+    pthread_mutex_lock(&g_ax_blocked_lock);
+    size_t len_at_cap = g_ax_blocked_len;
+    pthread_mutex_unlock(&g_ax_blocked_lock);
+    if (len_at_cap != SM_AX_BLOCKED_CAP
+        || sm_app_ax_blocked_contains(evicted0)
+        || sm_app_ax_blocked_contains(evicted1)
+        || !sm_app_ax_blocked_contains(kept_oldest)
+        || !sm_app_ax_blocked_contains(kept_newest)) {
+        failed = 7;
+        goto done;
+    }
+
+done:
+    sm_app_ax_blocked_clear_all();
+    return failed;
 }

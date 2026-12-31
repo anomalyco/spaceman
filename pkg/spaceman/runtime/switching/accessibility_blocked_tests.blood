@@ -1,0 +1,488 @@
+/// Tests for per-app Accessibility-blocked (`kAXErrorAPIDisabled` while Spaceman stays trusted)
+/// workspace switch-through, recovery-record durability, retry throttling, and negative controls.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct AccessibilityBlockedSuite {
+}
+
+priv fn AccessibilityBlockedSuite.window(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    test_window_for(test_app(pid), id)
+}
+
+priv fn AccessibilityBlockedSuite.switch_result(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> std.Result<CycleStatus, Error> needs { Backend } {
+    try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Explicit)
+}
+
+priv fn AccessibilityBlockedSuite.switch_ok(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match AccessibilityBlockedSuite.switch_result(mut runtime, workspace, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn AccessibilityBlockedSuite.block_app(
+    app: spaceman.AppInstanceId,
+) needs { Backend.TestControl } {
+    fake_update_state { mut s =>
+        let _ = s.unanswering.insert(app)
+        let _ = s.accessibility_blocked.insert(app)
+    }
+}
+
+priv fn AccessibilityBlockedSuite.unblock_app(
+    app: spaceman.AppInstanceId,
+) needs { Backend.TestControl } {
+    fake_update_state { mut s =>
+        let _ = s.unanswering.remove(app)
+        let _ = s.accessibility_blocked.remove(app)
+    }
+}
+
+priv fn AccessibilityBlockedSuite.focused_calls() -> Vec<spaceman.PhysicalWindowId>
+    needs { Backend.TestControl }
+{
+    let focused: Vec<spaceman.PhysicalWindowId> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            focused.push(window)
+        }
+    }
+    focused
+}
+
+priv fn AccessibilityBlockedSuite.seed_parked_tile(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    original: spaceman.Rect,
+) needs { Backend, Backend.TestControl } {
+    let parked = test_main_parked_frame(original)
+    fake_update_state { mut s =>
+        s.frames.insert(window, parked)
+    }
+    assert mark_parked(mut runtime, window, original)
+    test_bind(mut runtime, workspace, window)
+}
+
+test "switching: entering workspace with blocked parked tile first restores and focuses healthy tiles" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let outgoing = AccessibilityBlockedSuite.window(10, 10)
+        let blocked = AccessibilityBlockedSuite.window(20, 20)
+        let healthy_a = AccessibilityBlockedSuite.window(30, 30)
+        let healthy_b = AccessibilityBlockedSuite.window(40, 40)
+        let blocked_original = test_frame(100)
+        let healthy_a_original = test_frame(200)
+        let healthy_b_original = test_frame(300)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(40))
+            s.focused = .Some(outgoing)
+            s.frontmost = .Some(outgoing.app)
+        }
+        test_bind(mut runtime, one, outgoing)
+        // Bind blocked tile first so it is first in `incoming`.
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, blocked, blocked_original)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, healthy_a, healthy_a_original)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, healthy_b, healthy_b_original)
+        assert runtime.workspaces.windows(two)[0] == blocked
+        AccessibilityBlockedSuite.block_app(blocked.app)
+        let _ = Backend.TestControl.take_calls()
+
+        let status = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert status.failed == 1
+        assert park_table_contains(runtime.parked, outgoing)
+        assert !park_table_contains(runtime.parked, healthy_a)
+        assert !park_table_contains(runtime.parked, healthy_b)
+        assert runtime.workspaces.workspace_of(blocked) == .Some(two)
+        assert park_table_get(runtime.parked, blocked) == .Some(blocked_original)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .Some(blocked_original)
+
+        // Focus lands on a healthy tile, never on the blocked tile.
+        let focused = AccessibilityBlockedSuite.focused_calls()
+        assert !focused.is_empty()
+        assert !focused.contains(blocked)
+        assert focused[focused.len() - 1] == healthy_a || focused[focused.len() - 1] == healthy_b
+
+        // `restore_visible` throttles retries without arming `close_recheck` or recording the
+        // blocked app in `recently_restored_apps`.
+        let visible = visible_workspaces(runtime, outputs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = Backend.TestControl.take_calls()
+        let recheck = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert recheck.is_none()
+        assert !runtime.recently_restored_apps.contains(blocked.app)
+        let throttled_writes = Backend.TestControl.recorded_calls().any { call =>
+            match call {
+                .SetPosition { window, .. } => window == blocked
+                _ => false
+            }
+        }
+        assert !throttled_writes
+
+        // After the retry interval expires, a fallback retry runs and still keeps the blocked app
+        // out of `recently_restored_apps` and without arming `close_recheck`.
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS + 1))
+        let recheck_after =
+            restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert recheck_after.is_none()
+        assert !runtime.recently_restored_apps.contains(blocked.app)
+        assert park_table_get(runtime.parked, blocked) == .Some(blocked_original)
+    }
+}
+
+test "switching: entering workspace with lone blocked parked tile succeeds and guards departure" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let outgoing = AccessibilityBlockedSuite.window(11, 11)
+        let blocked = AccessibilityBlockedSuite.window(21, 21)
+        let blocked_original = test_frame(120)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(40))
+            s.focused = .Some(outgoing)
+            s.frontmost = .Some(outgoing.app)
+        }
+        test_bind(mut runtime, one, outgoing)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, blocked, blocked_original)
+        AccessibilityBlockedSuite.block_app(blocked.app)
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert runtime.workspaces.workspace_of(blocked) == .Some(two)
+        assert park_table_get(runtime.parked, blocked) == .Some(blocked_original)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .Some(blocked_original)
+        assert !AccessibilityBlockedSuite.focused_calls().contains(blocked)
+
+        // DepartureGuard prevents stale focus on `outgoing` from snapping back to workspace 1.
+        let .Some(guard) = focus_tracker_guard(runtime.focus) else {
+            assert false
+            return
+        }
+        assert guard.window == .Some(outgoing)
+        assert guard.app == .Some(outgoing.app)
+    }
+}
+
+test "switching: leaving workspace with blocked parked tile keeps record and clears restoring" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let on_one = AccessibilityBlockedSuite.window(12, 12)
+        let blocked = AccessibilityBlockedSuite.window(22, 22)
+        let healthy = AccessibilityBlockedSuite.window(32, 32)
+        let blocked_original = test_frame(140)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(on_one, test_frame(40))
+        }
+        test_bind(mut runtime, one, on_one)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, blocked, blocked_original)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, healthy, test_frame(240))
+        AccessibilityBlockedSuite.block_app(blocked.app)
+
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert park_table_is_restoring(runtime.parked, blocked)
+
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, one, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, on_one)
+        assert park_table_contains(runtime.parked, healthy)
+        assert park_table_get(runtime.parked, blocked) == .Some(blocked_original)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .Some(blocked_original)
+        assert !park_table_is_restoring(runtime.parked, blocked)
+        assert runtime.workspaces.workspace_of(blocked) == .Some(two)
+    }
+}
+
+test "switching: leaving and re-entering workspace with blocked unparked tile writes no fake record" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let blocked = AccessibilityBlockedSuite.window(23, 23)
+        let healthy = AccessibilityBlockedSuite.window(33, 33)
+        let on_two = AccessibilityBlockedSuite.window(43, 43)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(blocked, test_frame(50))
+            s.frames.insert(healthy, test_frame(250))
+        }
+        test_bind(mut runtime, one, blocked)
+        test_bind(mut runtime, one, healthy)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, on_two, test_frame(150))
+        AccessibilityBlockedSuite.block_app(blocked.app)
+
+        // Leaving workspace 1 parks the healthy tile and leaves the blocked tile unparked with no
+        // fake `ParkRecord`.
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(runtime.parked, healthy)
+        assert !park_table_contains(runtime.parked, blocked)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .None
+        assert runtime.workspaces.workspace_of(blocked) == .Some(one)
+
+        // Re-entering workspace 1 succeeds and focuses the healthy tile, not the blocked tile.
+        let _ = Backend.TestControl.take_calls()
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, one, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, healthy)
+        assert !park_table_contains(runtime.parked, blocked)
+        let focused = AccessibilityBlockedSuite.focused_calls()
+        assert !focused.contains(blocked)
+        assert focused.contains(healthy)
+    }
+}
+
+test "switching: write_permits race when app becomes blocked on send_park avoids fake record" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let unparked = AccessibilityBlockedSuite.window(24, 24)
+        let already_parked = AccessibilityBlockedSuite.window(25, 25)
+        let already_original = test_frame(180)
+        let on_two = AccessibilityBlockedSuite.window(44, 44)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(unparked, test_frame(60))
+            // Keep `already_parked` readable on screen so `plan_park` emits a permit with
+            // `was_parked = true`, then `send_park` returns `.Unavailable` while blocked.
+            s.frames.insert(already_parked, already_original)
+            let _ = s.refuses_parking.insert(unparked)
+            let _ = s.refuses_parking.insert(already_parked)
+            let _ = s.accessibility_blocked.insert(unparked.app)
+            let _ = s.accessibility_blocked.insert(already_parked.app)
+        }
+        test_bind(mut runtime, one, unparked)
+        assert mark_parked(mut runtime, already_parked, already_original)
+        park_table_restore_written(mut runtime.parked, already_parked, Backend.now())
+        test_bind(mut runtime, one, already_parked)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, on_two, test_frame(160))
+
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        // Unparked window stayed at its original frame: no fake `ParkRecord` remains.
+        assert !park_table_contains(runtime.parked, unparked)
+        assert Backend.TestControl.persisted_parked().get_cloned(unparked) == .None
+        // Previously parked window keeps its prior `ParkRecord` and exits `.Restoring`.
+        assert park_table_get(runtime.parked, already_parked) == .Some(already_original)
+        assert Backend.TestControl.persisted_parked().get_cloned(already_parked)
+            == .Some(already_original)
+        assert !park_table_is_restoring(runtime.parked, already_parked)
+    }
+}
+
+test "switching: blocked app restores when cleared and retires record and slot when exited" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let on_one = AccessibilityBlockedSuite.window(15, 15)
+        let blocked = AccessibilityBlockedSuite.window(26, 26)
+        let blocked_original = test_frame(170)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(on_one, test_frame(40))
+        }
+        test_bind(mut runtime, one, on_one)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, blocked, blocked_original)
+        AccessibilityBlockedSuite.block_app(blocked.app)
+
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        // While blocked and observed as `.Unavailable`, a cycle keeps its slot and recovery record.
+        let obs_blocked = test_observation_for_windows(
+            "com.example.One",
+            on_one,
+            [(on_one, test_frame_of(on_one))],
+        )
+        obs_blocked.applications.push(.Unavailable {
+            app: blocked.app
+            error: "AXWindows: APIDisabled"
+        })
+        Backend.TestControl.set_observation(.Some(move obs_blocked))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert runtime.workspaces.workspace_of(blocked) == .Some(two)
+        assert park_table_get(runtime.parked, blocked) == .Some(blocked_original)
+
+        // When `APIDisabled` clears and the app answers again, `restore_visible` restores it.
+        AccessibilityBlockedSuite.unblock_app(blocked.app)
+        Backend.TestControl.advance(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS + 1))
+        let visible = visible_workspaces(runtime, outputs)
+        let rescued = std.BTreeSet.new<u32>()
+        let failed: u64 = 0
+        let _ = restore_visible(mut runtime, visible.view_of(), outputs, mut rescued, mut failed)
+        assert !park_table_contains(runtime.parked, blocked)
+        assert Backend.TestControl.persisted_parked().get_cloned(blocked) == .None
+        assert test_frame_of(blocked) == blocked_original
+
+        // Now test exit while visible and exit while hidden.
+        let exit_visible = AccessibilityBlockedSuite.window(27, 27)
+        let exit_hidden = AccessibilityBlockedSuite.window(28, 28)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, exit_visible, test_frame(210))
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, one, exit_hidden, test_frame(220))
+        runtime.known_apps[two.index()].insert(exit_visible.app, "com.example.ExitVisible")
+        runtime.known_apps[one.index()].insert(exit_hidden.app, "com.example.ExitHidden")
+        AccessibilityBlockedSuite.block_app(exit_visible.app)
+        AccessibilityBlockedSuite.block_app(exit_hidden.app)
+
+        // Both blocked apps exit (removed from frames and running_apps).
+        let running = std.BTreeSet.new<spaceman.AppInstanceId>()
+        let _ = running.insert(on_one.app)
+        let _ = running.insert(blocked.app)
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(exit_visible)
+            let _ = s.frames.remove(exit_hidden)
+            let _ = s.unanswering.remove(exit_visible.app)
+            let _ = s.unanswering.remove(exit_hidden.app)
+            let _ = s.accessibility_blocked.remove(exit_visible.app)
+            let _ = s.accessibility_blocked.remove(exit_hidden.app)
+            s.running_apps = .Some(running.clone())
+        }
+        let obs_after = test_observation_for_windows(
+            "com.example.Blocked",
+            blocked,
+            [(blocked, test_frame_of(blocked))],
+        )
+        Backend.TestControl.set_observation(.Some(move obs_after))
+        let _ = test_cycle_ok(mut runtime, outputs.clone())
+        assert !park_table_contains(runtime.parked, exit_visible)
+        assert !park_table_contains(runtime.parked, exit_hidden)
+        assert Backend.TestControl.persisted_parked().get_cloned(exit_visible) == .None
+        assert Backend.TestControl.persisted_parked().get_cloned(exit_hidden) == .None
+        assert runtime.workspaces.workspace_of(exit_visible) == .None
+        assert runtime.workspaces.workspace_of(exit_hidden) == .None
+    }
+}
+
+test "switching: slow unblocked tile still rolls back on restore, layout, and outgoing park" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+
+        // 1. Restore rollback: hung tile without `accessibility_blocked`, even beside a blocked
+        //    tile, rolls back and clears `.Restoring` on the skipped blocked tile.
+        let outgoing = AccessibilityBlockedSuite.window(16, 16)
+        let blocked = AccessibilityBlockedSuite.window(29, 29)
+        let hung = AccessibilityBlockedSuite.window(39, 39)
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(outgoing, test_frame(40))
+            let _ = s.unanswering.insert(hung.app)
+        }
+        test_bind(mut runtime, one, outgoing)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, blocked, test_frame(100))
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, hung, test_frame(200))
+        AccessibilityBlockedSuite.block_app(blocked.app)
+        assert AccessibilityBlockedSuite.switch_result(mut runtime, two, outputs.clone()).is_err()
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, outgoing)
+        assert park_table_contains(runtime.parked, blocked)
+        assert !park_table_is_restoring(runtime.parked, blocked)
+        assert park_table_contains(runtime.parked, hung)
+
+        // 2. Layout rollback: `hung` restores, then fails layout with `.Unavailable` alongside
+        //    `blocked`.
+        fake_update_state { mut s =>
+            let _ = s.unanswering.remove(hung.app)
+            s.apply_outcomes = [.Unavailable, .Unavailable]
+        }
+        assert AccessibilityBlockedSuite.switch_result(mut runtime, two, outputs.clone()).is_err()
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, outgoing)
+        assert !park_table_is_restoring(runtime.parked, blocked)
+
+        // 3. Outgoing park rollback: `outgoing` is unanswering without `accessibility_blocked`.
+        fake_update_state { mut s =>
+            s.apply_outcomes = []
+            let _ = s.unanswering.insert(outgoing.app)
+        }
+        assert AccessibilityBlockedSuite.switch_result(mut runtime, two, outputs.clone()).is_err()
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, outgoing)
+        assert !park_table_is_restoring(runtime.parked, blocked)
+    }
+}
+
+test "switching: blocked unparked last-focused float is skipped on departure and entry focus" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let healthy = AccessibilityBlockedSuite.window(51, 51)
+        let blocked_float = AccessibilityBlockedSuite.window(52, 52)
+        let other = AccessibilityBlockedSuite.window(53, 53)
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(healthy, test_frame(40))
+            s.frames.insert(blocked_float, test_frame(120))
+            s.focused = .Some(blocked_float)
+            s.frontmost = .Some(blocked_float.app)
+            let _ = s.reject_focus.insert(blocked_float)
+        }
+        test_bind(mut runtime, one, healthy)
+        runtime.workspaces.own_floating(blocked_float, one)
+        runtime.workspaces.remember_focus(one, blocked_float)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, two, other, test_frame(200))
+        AccessibilityBlockedSuite.block_app(blocked_float.app)
+
+        // Leaving ws 1 leaves the blocked float unparked with no fake ParkRecord.
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, two, outputs.clone())
+        assert runtime.workspaces.active_for(.Main) == .Some(two)
+        assert park_table_contains(runtime.parked, healthy)
+        assert !park_table_contains(runtime.parked, blocked_float)
+        assert runtime.workspaces.floating_workspace_of(blocked_float) == .Some(one)
+
+        // Returning to ws 1 skips the blocked float (even though it was last-focused) and focuses
+        // the healthy tile instead.
+        let before_count = AccessibilityBlockedSuite.focused_calls().len()
+        let _ = AccessibilityBlockedSuite.switch_ok(mut runtime, one, outputs)
+        assert runtime.workspaces.active_for(.Main) == .Some(one)
+        assert !park_table_contains(runtime.parked, healthy)
+        let calls = AccessibilityBlockedSuite.focused_calls()
+        let saw_healthy = false
+        for i in before_count..calls.len() {
+            assert calls[i] != blocked_float
+            if calls[i] == healthy {
+                saw_healthy = true
+            }
+        }
+        assert saw_healthy
+        assert Backend.focused_window() == .Some(healthy)
+    }
+}

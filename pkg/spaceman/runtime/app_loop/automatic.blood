@@ -491,6 +491,7 @@ priv fn agent_dispatch_pending_input_with(
         let is_retile = input is .Action { action: .Retile }
         let is_overlay = input is .Action { action: .WindowOverlay }
         let switch = queued_switch_target(input)
+        let user_switch = is_user_switch_input(input)
         let hover: Option<(i32, i32)> = match input {
             .Action { action: .FocusHovered { point, .. } } => .Some(point)
             _ => .None
@@ -513,6 +514,7 @@ priv fn agent_dispatch_pending_input_with(
                         .Some(agent.window_overlay.generation)
                 }
                 agent.switch_in_flight = switch
+                agent.user_switch_in_flight = user_switch
                 if hover is .Some(point) {
                     hover_tracker_dispatched(mut agent.hover, point)
                 }

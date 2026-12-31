@@ -60,6 +60,7 @@ priv shareable extern service TestNative {
         mut out_lanes: [u32],
         mut out_lane_count: u32,
     ) -> i32 = "spaceman_mac_test_managed_order"
+    priv fn test_ax_blocked_set() -> i32 = "spaceman_mac_test_ax_blocked_set"
     priv fn test_key_window_record(
         window_id: u32,
         event_type: u32,
@@ -3296,6 +3297,15 @@ test "native frame write order, refused writes, and Little Arc re-anchor match o
         assert arc.calls == "PSSPSP"
         assert arc.actual == native_rect(right_half.x, right_half.y, corner.width, corner.height)
         assert arc.outcome == SM_OUTCOME_CONSTRAINED
+    }
+}
+
+test "native per-app accessibility blocked set tracks, replaces, clears, and evicts" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_ax_blocked_set() == 0i32
     }
 }
 

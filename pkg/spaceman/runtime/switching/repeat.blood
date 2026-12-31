@@ -15,8 +15,14 @@ priv fn shown_focus_candidates(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
 ) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
-    let windows = runtime.workspaces.windows(workspace)
-    windows.retain { window => !park_table_contains(runtime.parked, window) }
+    let windows: Vec<spaceman.PhysicalWindowId> = []
+    for window in runtime.workspaces.windows(workspace) {
+        if !park_table_contains(runtime.parked, window)
+            && !Backend.is_app_accessibility_blocked(window.app)
+        {
+            windows.push(window)
+        }
+    }
     let .Some(onscreen) = Backend.onscreen_window_frames() else {
         return windows
     }

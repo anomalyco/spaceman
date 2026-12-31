@@ -180,6 +180,10 @@ void sm_managed_prune_app(
 bool sm_managed_window_is_minimized(SmWindowId id);
 bool sm_managed_window_is_fullscreen(SmWindowId id);
 bool sm_managed_app_has_fullscreen(SmAppId app);
+/* Per-app `kAXErrorAPIDisabled` tracking (mutex-guarded fixed-capacity set, never TLS).
+ * Any non-`kAXErrorAPIDisabled` result clears the app immediately. */
+void sm_note_app_ax_status(SmAppId app, AXError err);
+void sm_clear_app_ax_blocked(SmAppId app);
 
 /* ------------------------------------------------------------------------- */
 /* `input.m`: passive key-tap modifier tracking (thread-safe, atomic)        */

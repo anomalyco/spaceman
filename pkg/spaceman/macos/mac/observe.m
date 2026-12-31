@@ -2064,6 +2064,7 @@ static bool sm_observe_application(
 
     AXError err = kAXErrorSuccess;
     CFTypeRef windows_raw = sm_ax_copy_attr(app_el, CFSTR("AXWindows"), &err);
+    sm_note_app_ax_status(app_id, windows_raw != NULL ? kAXErrorSuccess : err);
     if (windows_raw == NULL || CFGetTypeID(windows_raw) != CFArrayGetTypeID()) {
         if (windows_raw != NULL) {
             CFRelease(windows_raw);

@@ -117,6 +117,12 @@ SM_TEST_HOOK int32_t spaceman_mac_test_managed_order(
     uint32_t *out_lanes, uint64_t out_lanes_cap,
     uint32_t *out_lane_count
 );
+/* Pure per-app `kAXErrorAPIDisabled` set hook (`apply.m`).
+ * Exercises insert, dedup, same-pid new-incarnation replacement, clear on `kAXErrorSuccess` and
+ * `kAXErrorCannotComplete`, `sm_clear_app_ax_blocked`, `SM_AX_BLOCKED_CAP` FIFO eviction, and
+ * `trusted == false` gating, then clears the set before returning. Returns 0 on success or a
+ * positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_ax_blocked_set(void);
 /* Pure `SmKeyWindowRecord` layout, `sm_post_key_window_pair`, and SkyLight symbol-resolution
  * hook (`focus.m`). Uses sysctl, dlopen/dlsym, and NSProcessInfo.operatingSystemVersion only
  * (zero WindowServer/HID/AX IPC).

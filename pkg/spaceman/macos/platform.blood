@@ -145,6 +145,7 @@ pub shareable service Platform {
     fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool
     fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool
     fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool
+    fn is_app_accessibility_blocked(app: spaceman.AppInstanceId) -> bool
     fn frame(
         window: spaceman.PhysicalWindowId,
     ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError }
@@ -744,6 +745,11 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
     fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool {
         if !(std.os.target() is .MacOs) { return false }
         WorkerNative.confirms_app_native_fullscreen(abi_app_from(app)) != 0u8
+    }
+
+    fn is_app_accessibility_blocked(app: spaceman.AppInstanceId) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WorkerNative.is_app_accessibility_blocked(abi_app_from(app)) != 0u8
     }
 
     fn frame(
