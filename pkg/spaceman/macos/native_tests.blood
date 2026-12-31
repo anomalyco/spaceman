@@ -129,6 +129,7 @@ priv shareable extern service TestNative {
         mut out_dx: f64,
         mut out_dy: f64,
     ) -> i32 = "spaceman_mac_test_scroll_event_from_cg"
+    priv fn test_swipe_collect_touches() -> i32 = "spaceman_mac_test_swipe_collect_touches"
     priv fn test_observe_pure(
         mode: u8,
         input: [u8],
@@ -4840,6 +4841,15 @@ test "native sided option helpers and hotkey tap decision match Blood spec" {
             (pass, 0u32),
         ]
         assert got == expected
+    }
+}
+
+test "native swipes ignores non-indirect, throwing, and non-finite touches" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_swipe_collect_touches() == 0i32
     }
 }
 

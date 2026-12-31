@@ -204,6 +204,16 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   closing animation that left WindowServer between the two reads is still guarded. Shared limit with
   Rust: a window ordered out while still kept alive in WindowServer looks like a window on another
   macOS desktop and is not held back.
+- **Upstream `ae4c67b0` (`#1073`, fixing `#1072`):** in `swipes.m`, `sm_swipe_collect_touches` skips
+  any `NSTouch` whose `type != NSTouchTypeIndirect` before reading `phase`, `normalizedPosition`, or
+  `identity`, and ignores gesture events containing only unsupported touches (preserving genuinely
+  empty frames) so direct touches never raise `NSInternalInconsistencyException` or look like a
+  trackpad lift. Additional Blood tightenings over `#1073`: `sm_swipe_event_touches` skips
+  `NSEventTypeDirectTouch` and catches unexpected `NSException`s from `allTouches`, and
+  `sm_swipe_read_normalized_position` catches `NSException`s from `normalizedPosition` (because
+  AppKit's getter checks an internal coordinate-space flag separately from `touch.type`, so an
+  `NSTouchTypeIndirect` touch can still throw) and skips non-finite coordinates before incrementing
+  `began` or `count`, logging once per process when an exception is caught.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
