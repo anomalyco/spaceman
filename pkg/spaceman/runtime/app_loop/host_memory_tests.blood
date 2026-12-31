@@ -1573,3 +1573,100 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
         assert LoopHost.TestControl.recorded_toasts() == [UiHudEvent.Toast.paused(TOAST_PAUSED)]
     }
 }
+
+priv fn app_loop_test_error_status(move error: Error) -> WorkerResult {
+    .Status {
+        result: .Err(move error)
+        focus_cues: UiFocusCues.default()
+        scrub_displays: .None
+        switcher: .None
+    }
+}
+
+test "AppLoop toasts failed explicit workspace switches and skips cancelled or retile failures" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        let restore_msg = "Workspace 2 could not restore all of its windows"
+
+        let actions: Vec<spaceman.WorkerAction> = [
+            .SwitchWorkspace { workspace: test_ws(2) },
+            // Second explicit press with the same error must toast again.
+            .SwitchWorkspace { workspace: test_ws(2) },
+            .SwitchTarget { workspace: test_ws(2), target: .None, origin: .Direct },
+            .SelectWorkspace { workspace: test_ws(2) },
+            .StepWorkspace { step: .Next },
+            .Swipe { swipe: .Left, fingers: .Three, point: (100, 100) },
+            .WorkspaceBackAndForth,
+        ]
+        for action in move actions {
+            LoopHost.TestControl.push_action(.Worker { action: move action })
+            assert agent.tick() == .Continue
+            let commands = LoopHost.TestControl.take_worker_commands()
+            assert commands.len() == 1
+            LoopHost.TestControl.push_worker_result(
+                app_loop_test_error_status(.Message(restore_msg.clone())),
+            )
+            assert agent.tick() == .Continue
+        }
+        assert LoopHost.TestControl.recorded_toasts().len() == 7
+        for toast in LoopHost.TestControl.recorded_toasts() {
+            assert toast == UiHudEvent.Toast.paused(restore_msg)
+        }
+
+        // Non-`Workspace ` error message (such as a persistence/I/O path) and raw target IDs are
+        // sanitized.
+        LoopHost.TestControl.push_action(.Worker {
+            action: .SwitchWorkspace { workspace: test_ws(2) }
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message("failed to write /var/example/workspace-state.json")),
+        )
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.push_action(.Worker {
+            action: .SwitchTarget { workspace: test_ws(2), target: .None, origin: .Control }
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message("Workspace 2 has no window 1234")),
+        )
+        assert agent.tick() == .Continue
+        let toasts = LoopHost.TestControl.recorded_toasts()
+        assert toasts.len() == 9
+        assert toasts[7] == UiHudEvent.Toast.paused("Could not switch workspace")
+        assert toasts[8] == UiHudEvent.Toast.paused("Could not switch workspace")
+
+        // Harmless "No previous workspace" no-op emits no toast.
+        LoopHost.TestControl.push_action(.Worker { action: .WorkspaceBackAndForth })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message("No previous workspace")),
+        )
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_toasts().len() == 9
+
+        // Cancelled explicit switch emits no toast.
+        LoopHost.TestControl.push_action(.Worker {
+            action: .SwitchWorkspace { workspace: test_ws(2) }
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(app_loop_test_error_status(.Cancelled))
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_toasts().len() == 9
+
+        // Failed background `.Retile` emits no toast.
+        LoopHost.TestControl.push_action(.Worker { action: .Retile })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().len() == 1
+        LoopHost.TestControl.push_worker_result(
+            app_loop_test_error_status(.Message(restore_msg)),
+        )
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_toasts().len() == 9
+    }
+}

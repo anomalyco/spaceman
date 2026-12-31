@@ -77,6 +77,10 @@ pub service Backend {
     fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool
     /// True only when any window of `app` is in macOS native fullscreen (#1000).
     fn confirms_app_native_fullscreen(app: spaceman.AppInstanceId) -> bool
+    /// True only when Spaceman itself is still Accessibility-trusted, `app`'s most recent
+    /// Accessibility call returned `kAXErrorAPIDisabled` (for example, an app whose bundle was
+    /// replaced on disk while running), and `app`'s process incarnation still matches.
+    fn is_app_accessibility_blocked(app: spaceman.AppInstanceId) -> bool
     fn frame(window: spaceman.PhysicalWindowId) -> spaceman.Rect fails { WindowAccessError }
     /// Visible-alpha window-server entries on layers 0, 3, and 8 for off-screen modal rescue.
     fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>>

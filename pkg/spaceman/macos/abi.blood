@@ -826,6 +826,7 @@ pub shareable extern service WorkerNative {
     priv fn confirms_set_aside(window: SmWindowId) -> u8 = "spaceman_mac_confirms_set_aside"
     priv fn confirms_native_fullscreen(window: SmWindowId) -> u8 = "spaceman_mac_confirms_native_fullscreen"
     priv fn confirms_app_native_fullscreen(app: SmAppId) -> u8 = "spaceman_mac_confirms_app_native_fullscreen"
+    priv fn is_app_accessibility_blocked(app: SmAppId) -> u8 = "spaceman_mac_is_app_accessibility_blocked"
     priv fn window_frame(window: SmWindowId, mut out_frame: SmRect) -> i32 = "spaceman_mac_window_frame"
     priv fn window_server_frame(
         window: SmWindowId,

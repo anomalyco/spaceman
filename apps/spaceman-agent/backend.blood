@@ -117,6 +117,10 @@ pub layer Backend.Live(
         spaceman.macos.Platform.confirms_app_native_fullscreen(app)
     }
 
+    fn is_app_accessibility_blocked(app: spaceman.AppInstanceId) -> bool {
+        spaceman.macos.Platform.is_app_accessibility_blocked(app)
+    }
+
     fn frame(
         window: spaceman.PhysicalWindowId,
     ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {

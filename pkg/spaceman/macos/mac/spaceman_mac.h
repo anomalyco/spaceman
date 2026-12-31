@@ -837,6 +837,9 @@ uint8_t spaceman_mac_confirms_no_windows(const SmAppId *app);
 uint8_t spaceman_mac_confirms_set_aside(const SmWindowId *window);
 uint8_t spaceman_mac_confirms_native_fullscreen(const SmWindowId *window);
 uint8_t spaceman_mac_confirms_app_native_fullscreen(const SmAppId *app);
+/* Returns 1 iff Spaceman itself is still Accessibility-trusted, `app`'s most recent AX call
+ * returned `kAXErrorAPIDisabled`, and `app`'s process incarnation still matches. Zero AX IPC. */
+uint8_t spaceman_mac_is_app_accessibility_blocked(const SmAppId *app);
 int32_t spaceman_mac_window_frame(const SmWindowId *window, SmRect *out_frame);
 int32_t spaceman_mac_window_server_frame(
     const SmWindowId *window, SmRect *out_frame, int64_t *out_layer

@@ -70,6 +70,9 @@ pub struct AppLoop {
     /// The workspace a queued switch in flight goes to, so a failed switch drops the presses
     /// queued behind it for the same workspace (#899).
     priv switch_in_flight: Option<spaceman.WorkspaceId>
+    /// Whether the in-flight worker command is an explicit user-initiated workspace switch, so a
+    /// non-cancelled failure shows a brief, title-free HUD toast.
+    priv user_switch_in_flight: bool
     priv pause_on_builtin_display: bool
     priv builtin_display: BuiltinDisplayPolicy
     priv last_display_topology_check: std.time.Instant
@@ -268,6 +271,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         published_focus_cues: UiFocusCues.default()
         worker_gesture_in_flight: false
         switch_in_flight: .None
+        user_switch_in_flight: false
         pause_on_builtin_display: pause_on_builtin
         builtin_display
         last_display_topology_check: now
@@ -336,6 +340,23 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     }
     agent_publish_ui(agent, .Unchanged)
     agent
+}
+
+/// Keeps explicit switch failure toasts concise, title-free, and free of filesystem paths or raw
+/// window/slot IDs. Returns `.None` for the harmless `"No previous workspace"` no-op.
+priv fn app_loop_switch_failure_toast(message: str) -> Option<str> {
+    if message == "No previous workspace" {
+        return .None
+    }
+    if std.text.starts_with(message, "Workspace ")
+        && !std.text.contains(message, "/")
+        && !std.text.contains(message, "\n")
+        && !std.text.contains(message, " has no ")
+    {
+        .Some(message.clone())
+    } else {
+        .Some("Could not switch workspace")
+    }
 }
 
 /// Consumes sticky Command-Tab guard-loss and session-lock edges before draining queued controls or
@@ -513,6 +534,7 @@ priv fn agent_drain_results(
                 gesture_tracker_clear(mut agent.gesture_tracker)
                 agent.worker_gesture_in_flight = false
                 agent.switch_in_flight = .None
+                agent.user_switch_in_flight = false
                 agent_reset_window_overlay(mut agent)
                 agent.window_overlay.in_flight_generation = .None
                 agent_set_drag_outline(mut agent, .None)
@@ -561,6 +583,7 @@ priv fn agent_drain_results(
                     agent.retile_in_flight = .None
                     agent.window_overlay.in_flight_generation = .None
                     agent.switch_in_flight = .None
+                    agent.user_switch_in_flight = false
                     hover_tracker_finished(mut agent.hover, .None)
                     agent_set_drag_outline(mut agent, .None)
                     agent_clear_ghost_displays(mut agent)
@@ -682,6 +705,7 @@ priv fn agent_handle_automatic_status(
     agent.worker_gesture_in_flight = false
     let retile_kind = std.mem.replace(mut agent.retile_in_flight, .None)
     let switch = agent.switch_in_flight.take()
+    let user_switch = std.mem.replace(mut agent.user_switch_in_flight, false)
     let hold_until: Option<std.time.Instant> = match result {
         .Ok(status) => status.space_hold_until
         .Err(_) => .None
@@ -715,6 +739,11 @@ priv fn agent_handle_automatic_status(
                 LoopHost.log(
                     "switch to workspace ${workspace.to_str()} failed; dropped $dropped queued switches to it",
                 )
+            }
+        }
+        if user_switch && !LoopHost.displays_asleep() && !LoopHost.screen_locked() {
+            if app_loop_switch_failure_toast(message) is .Some(toast_message) {
+                LoopHost.publish_toast(UiHudEvent.Toast.paused(toast_message))
             }
         }
     }

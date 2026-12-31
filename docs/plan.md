@@ -260,6 +260,22 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   (`OnboardingTour.manual` and `OnboardingTour.resume_arrange`), reusing and bringing forward an
   already-active first-run or resumed-arrange tour so its startup hold stays intact instead of being
   replaced by a manual tour.
+- **Per-app Accessibility-blocked switch-through and failed-switch toast:** when macOS returns
+  `kAXErrorAPIDisabled` for a single running app while `AXIsProcessTrusted()` remains `true` (for
+  example, an app whose bundle was replaced on disk while running), `apply.m` and `observe.m` track
+  that app incarnation in a mutex-guarded, fixed-capacity set (cleared on any
+  non-`kAXErrorAPIDisabled` result, app eviction, or incarnation mismatch; gated on global trust).
+  `restore_incoming`, the incoming layout gate in `switching.blood`, `park_outgoing`, and
+  `SwitchBatch.write_permits` skip such windows instead of rolling back the switch, preserving
+  existing `parked-windows.json` recovery records, never writing a fake record for an unparked
+  window that stayed at its original frame, excluding blocked windows from entry and repeat focus,
+  and throttling `restore_visible` retries without arming `close_recheck` or modal rescue. Slow or
+  hung tiles without per-app `kAXErrorAPIDisabled`, global trust loss, and lone refuted-`Gone`
+  tiles still roll back as before. Separately, when an explicit workspace switch (`SwitchWorkspace`,
+  `SwitchTarget`, `SelectWorkspace`, `WorkspaceBackAndForth`, `StepWorkspace`, `Swipe`) fails with
+  a non-cancelled error while awake and unlocked, `AppLoop` publishes a brief, title-free HUD toast
+  (skipping `"No previous workspace"` and sanitizing non-`Workspace `, raw-target, or path-bearing
+  messages to `"Could not switch workspace"`).
 - **Hung-app AX short-circuiting and observer recovery:** `apply.m` and `focus.m` short-circuit
   additional AX calls on the same hung app (including `AXEnhancedUserInterface` reads/writes,
   still queueing the restore on `kAXErrorSuccess` or `kAXErrorCannotComplete` so an in-flight

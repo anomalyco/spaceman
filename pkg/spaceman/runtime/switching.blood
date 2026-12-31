@@ -272,14 +272,32 @@ priv fn switch_impl(
     // window opening beside it takes it as a background native tab (#1031) or it closes. It keeps
     // its slot until a later refresh rebinds it to the replacing tab or retires it, so what lets
     // the switch go ahead is a tile that was laid out. Alone, it still rolls the switch back.
-    let a_tile_was_laid_out = !layout.cut_short
-        && layout.unavailable.is_empty()
-        && (incoming.any { window =>
-            runtime.workspaces.workspace_of(window) == .Some(workspace)
-                && !layout.gone.contains(window)
-        })
-    if layout.blocked && a_tile_was_laid_out {
-        Backend.log("switch: workspace ${workspace.to_str()} goes ahead without missing tiles")
+    let unblocked_unavailable = for window in layout.unavailable {
+        if !Backend.is_app_accessibility_blocked(window.app) {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_laid_out_tile = incoming.any { window =>
+        runtime.workspaces.workspace_of(window) == .Some(workspace)
+            && !layout.gone.contains(window)
+            && !layout.unavailable.contains(window)
+    }
+    let only_ax_blocked = !layout.unavailable.is_empty()
+        && !unblocked_unavailable
+        && layout.gone.is_empty()
+    let can_proceed = !layout.cut_short
+        && !unblocked_unavailable
+        && (has_laid_out_tile || only_ax_blocked)
+    if layout.blocked && can_proceed {
+        if layout.unavailable.is_empty() {
+            Backend.log("switch: workspace ${workspace.to_str()} goes ahead without missing tiles")
+        } else {
+            Backend.log(
+                "switch: workspace ${workspace.to_str()} goes ahead without Accessibility-blocked tiles",
+            )
+        }
     } else if layout.blocked {
         Backend.log(
             "switch rollback: workspace ${workspace.to_str()} layout blocked (cut_short=${layout.cut_short}, gone=${layout.gone}, unavailable=${layout.unavailable})",
@@ -296,9 +314,15 @@ priv fn switch_impl(
             output,
             outputs,
         )
+        let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
+        for window in layout.unavailable {
+            if !Backend.is_app_accessibility_blocked(window.app) {
+                rescue_blockers.push(window)
+            }
+        }
         rescue_blocking_modals(
             mut runtime,
-            layout.unavailable.view_of(),
+            rescue_blockers.view_of(),
             .Some(incoming.view_of()),
             exclude.view_of(),
             offscreen_modal,
@@ -371,12 +395,17 @@ priv fn switch_impl(
     record_focused_workspace(mut runtime, workspace)
     // Re-read incoming windows after reveal/layout so a tile retired as Gone during restore is
     // never chosen over a surviving tile (#308).
-    let live_incoming = runtime.workspaces.windows(workspace)
-    live_incoming.retain { window =>
-        !set_aside_floats.contains(window)
+    let live_incoming: Vec<spaceman.PhysicalWindowId> = []
+    for window in runtime.workspaces.windows(workspace) {
+        if !set_aside_floats.contains(window)
             && !reveal_unreachable.contains(window)
             && !layout.gone.contains(window)
+            && !layout.unavailable.contains(window)
             && !late_floats.contains(window)
+            && !Backend.is_app_accessibility_blocked(window.app)
+        {
+            live_incoming.push(window)
+        }
     }
     record_parked_app_dialogs(mut runtime, move departing_dialogs, parked_done.view_of())
     let (rescued_dialogs, rescue_failed) = rescue_switch_modals(

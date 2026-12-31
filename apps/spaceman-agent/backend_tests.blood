@@ -97,6 +97,7 @@ priv layer Platform.Spy(
     fn confirms_set_aside(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn confirms_native_fullscreen(_window: spaceman.PhysicalWindowId) -> bool { false }
     fn confirms_app_native_fullscreen(_app: spaceman.AppInstanceId) -> bool { false }
+    fn is_app_accessibility_blocked(_app: spaceman.AppInstanceId) -> bool { false }
     fn frame(
         _window: spaceman.PhysicalWindowId,
     ) -> spaceman.Rect fails { spaceman.runtime.WindowAccessError } {

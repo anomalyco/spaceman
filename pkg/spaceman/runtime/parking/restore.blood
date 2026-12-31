@@ -158,14 +158,19 @@ priv fn restore_visible(
                 let throttle: RetryThrottle = if retry_throttled { .Throttled } else { .Ready }
                 let outcome = finish_scratchpad_summon(mut runtime, window, target, throttle)
                 let still_parked = park_table_contains(runtime.parked, window)
-                if retry_throttled && still_parked {
+                if retry_throttled
+                    && still_parked
+                    && !Backend.is_app_accessibility_blocked(window.app)
+                {
                     next_recheck = spaceman.instant_optional_min(next_recheck, retry_deadline)
                 }
                 let confirmed_or_attempted = !retry_throttled || !still_parked
                 if confirmed_or_attempted
                     && !runtime.inaccessible_since.contains(window)
                     && !Backend.confirms_set_aside(window)
-                    && (outcome is .Applied || outcome is .Unavailable)
+                    && (outcome is .Applied
+                        || (outcome is .Unavailable
+                            && !Backend.is_app_accessibility_blocked(window.app)))
                 {
                     if !rescue_apps.contains(window.app) {
                         rescue_apps.insert(window.app, summon_display)
@@ -189,7 +194,9 @@ priv fn restore_visible(
             // Throttle retries of restores awaiting window-server confirmation
             // so a slow app is not written to and logged about every cycle.
             if retry_throttled {
-                next_recheck = spaceman.instant_optional_min(next_recheck, retry_deadline)
+                if !Backend.is_app_accessibility_blocked(window.app) {
+                    next_recheck = spaceman.instant_optional_min(next_recheck, retry_deadline)
+                }
                 continue
             }
             let (outcome, refusal, pending) =
@@ -211,7 +218,9 @@ priv fn restore_visible(
             }
             if !Backend.confirms_set_aside(window)
                 && (outcome is .Applied
-                    || (outcome is .Unavailable && !runtime.inaccessible_since.contains(window)))
+                    || (outcome is .Unavailable
+                        && !runtime.inaccessible_since.contains(window)
+                        && !Backend.is_app_accessibility_blocked(window.app)))
             {
                 if !rescue_apps.contains(window.app) {
                     rescue_apps.insert(window.app, target_display)
@@ -726,7 +735,12 @@ priv fn settle_restore_write(
     initial_outcome: ApplyOutcome,
 ) -> (ApplyOutcome, GoneRefusal, Option<PendingUnpark>) needs { Backend } {
     let outcome = initial_outcome
-    Backend.log("restore: $window to $target ($outcome)")
+    let repeat_blocked = outcome is .Unavailable
+        && park_table_is_restoring(runtime.parked, window)
+        && Backend.is_app_accessibility_blocked(window.app)
+    if !repeat_blocked {
+        Backend.log("restore: $window to $target ($outcome)")
+    }
     if outcome is .Applied | .Constrained {
         let _ = runtime.inaccessible_since.remove(window)
     }
@@ -752,6 +766,7 @@ priv fn settle_restore_write(
                 park_table_restore_written(mut runtime.parked, window, Backend.now())
             } else if outcome is .Unavailable
                 && (runtime.inaccessible_since.contains(window)
+                    || Backend.is_app_accessibility_blocked(window.app)
                     || (park_table_is_restoring(runtime.parked, window)
                         && runtime.workspaces.floating_workspace_of(window).is_some()))
             {

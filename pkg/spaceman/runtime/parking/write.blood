@@ -201,6 +201,7 @@ priv fn plan_park(
         .Err(.Unavailable) => {
             let fallback: Option<spaceman.Rect> = if !park_table_contains(runtime.parked, window)
                 && runtime.workspaces.floating_workspace_of(window).is_some()
+                && !Backend.is_app_accessibility_blocked(window.app)
             {
                 match server_frames {
                     .Some(frames) => frames.get_cloned(window.window_id)
@@ -356,6 +357,15 @@ priv fn undo_park(
         let _ = record_recovery(mut runtime, window, undo.original)
     }
     if !undo.was_parked {
+        if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+            // Accessibility cannot run a restore write while the app is blocked; retire the newly
+            // inserted record only when the window server confirms the window stayed at `original`.
+            let actual = Backend.window_server_frame(window)
+            let confirmed =
+                confirm_restored_window(mut runtime, window, undo.original, actual, .Log)
+            commit_unpark(mut runtime, move confirmed)
+            return outcome
+        }
         let target = restore_target(runtime, undo.original)
         let restored = restore_window_to(mut runtime, window, target)
         if outcome is .Gone

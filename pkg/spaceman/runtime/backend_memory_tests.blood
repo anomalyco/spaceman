@@ -181,6 +181,9 @@ pub struct FakeBackendState {
     /// Apps not answering Accessibility (a hung main thread). Reads time out, and writes are sent
     /// only on a cached handle: they report unavailable and land in order on `answer_again`.
     priv unanswering: std.BTreeSet<spaceman.AppInstanceId>
+    /// Apps whose most recent Accessibility call returned per-app `kAXErrorAPIDisabled` while
+    /// Spaceman itself remains trusted.
+    priv accessibility_blocked: std.BTreeSet<spaceman.AppInstanceId>
     /// Cached Accessibility handles, consulted only for unanswering apps.
     priv handles: std.BTreeSet<spaceman.PhysicalWindowId>
     /// Matches oracle `macos::keeps_failed_handle(WindowLookup::Unanswered)` (true).
@@ -321,6 +324,7 @@ priv fn fake_backend_state_new() -> FakeBackendState {
         position_outcomes: []
         apply_outcomes: []
         unanswering: std.BTreeSet.new()
+        accessibility_blocked: std.BTreeSet.new()
         handles: std.BTreeSet.new()
         keep_unanswered_handles: true
         queued_writes: []
@@ -765,6 +769,11 @@ priv fn FakeBackendState.apply_managed(
         }
         if state.managed_gone.contains(window) {
             outcome = .Gone
+        } else if queued.is_none()
+            && state.managed_outcome.is_none()
+            && state.accessibility_blocked.contains(window.app)
+        {
+            outcome = .Unavailable
         }
         if queued.is_none() && state.managed_outcome.is_none() {
             if state.minimum_widths.get_cloned(window) is .Some(min_width) {
@@ -989,6 +998,10 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
                 false
             }
         }
+    }
+
+    fn is_app_accessibility_blocked(app: spaceman.AppInstanceId) -> bool {
+        state.with_mutex { s => s.accessibility_blocked.contains(app) }
     }
 
     fn frame(window: spaceman.PhysicalWindowId) -> spaceman.Rect fails { WindowAccessError } {
