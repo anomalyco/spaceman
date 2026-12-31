@@ -296,6 +296,11 @@ SM_TEST_HOOK int32_t spaceman_mac_test_scroll_event_from_cg(
     uint32_t *out_meta, uint64_t out_meta_cap,
     double *out_dx, double *out_dy
 );
+/* Pure `sm_swipe_collect_touches` and `sm_swipe_event_touches` hook (`swipes.m`, #1072).
+ * Uses runtime-allocated fake touch/event classes (no event tap, no `sm_log` output, no static
+ * ObjC class metadata kept in release builds) plus a real `NSEventTypeApplicationDefined` event.
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_swipe_collect_touches(void);
 /* Pure observation helper hook (`observe.m`); zero AX IPC and zero `sm_log` output.
  * Requires `out_info_cap >= 5`.
  *   mode 0: sm_sanitize_ax_token(input) -> `out`, out_info[0]=len, out_info[1]=max_chars.
