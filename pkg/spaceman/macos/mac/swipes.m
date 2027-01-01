@@ -16,7 +16,7 @@
  * Parity contract: `pkg/spaceman/input/suppress.blood` is the declared pure-Blood
  * reference spec, and `pkg/spaceman/macos/native_tests.blood` differentially checks
  * this live C copy against it. The C copy exists because `CGEventTap` callbacks must
- * decide synchronously on the tap thread; Blood v0.0.26 `@c_fn`/`@export` cannot hold
+ * decide synchronously on the tap thread; Blood v0.0.27 `@c_fn`/`@export` cannot hold
  * mutable Blood state without `std.Unsafe` or accept `Vec`/`str` directly (see
  * `docs/blood-gaps.md`).
  */

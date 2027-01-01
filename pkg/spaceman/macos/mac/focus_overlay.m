@@ -35,21 +35,6 @@ static const double kSmFocusRevealFadeSec = SM_OVERLAY_REVEAL_FADE;
 static const double kSmFocusBorderLeaveFadeSec = 0.090;
 static const double kSmFocusDimFadeSec = 0.110;
 
-static bool sm_focus_rect_equal(SmRect a, SmRect b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
-}
-
-static BOOL sm_focus_is_dark(NSAppearance *appearance) {
-    if (appearance == nil) {
-        return YES;
-    }
-    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
-        NSAppearanceNameDarkAqua,
-        NSAppearanceNameAqua,
-    ]];
-    return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
-}
-
 static NSColor *sm_focus_ring_color(BOOL dark) {
     uint32_t hex = dark ? kSmFocusRingDarkHex : kSmFocusRingLightHex;
     return [NSColor colorWithSRGBRed:(CGFloat)((hex >> 16) & 0xffu) / 255.0
@@ -266,7 +251,7 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
 
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    BOOL nextDark = sm_focus_is_dark(self.effectiveAppearance);
+    BOOL nextDark = sm_appearance_is_dark(self.effectiveAppearance);
     if (nextDark != _dark) {
         [self setDark:nextDark];
     }
@@ -388,7 +373,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
 @implementation SmFocusOverlayController {
     SmFocusCuesPayload *_desired;
-    NSArray<NSData *> *_missingDims;
 
     NSPanel *_borderPanel;
     SmFocusBorderView *_borderView;
@@ -412,8 +396,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     SmFocusDimSlot *_dims[SM_OVERLAY_POOL];
 
     SmDisplayLinkDriver *_driver;
-    NSTimer *_disconnectTimer;
-    id<NSObject> _screenParamsObserver;
+    id _screenParamsObserver;
 }
 
 - (instancetype)init {
@@ -429,16 +412,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     return self;
 }
 
-- (void)removeScreenParamsObserver {
-    if (_screenParamsObserver != nil) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_screenParamsObserver];
-        _screenParamsObserver = nil;
-    }
-}
-
 - (void)dealloc {
-    [self removeScreenParamsObserver];
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
     [_driver invalidate];
 }
 
@@ -490,26 +465,13 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     }
     BOOL watchActive = hasPanels || (_desired != nil);
     if (!watchActive) {
-        sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
-        [self removeScreenParamsObserver];
+        sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
         return;
     }
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
-        [weakSelf checkDisplaysConnected];
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
+        [weakSelf handleScreenParametersChanged];
     });
-    if (_screenParamsObserver == nil) {
-        _screenParamsObserver = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-                        (void)note;
-                        @autoreleasepool {
-                            [weakSelf handleScreenParametersChanged];
-                        }
-                    }];
-    }
 }
 
 - (BOOL)updateConnectedPanels {
@@ -544,34 +506,11 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     if (!sm_is_main_thread()) {
         return;
     }
-    sm_displays_invalidate_uuid_cache();
     [self updateConnectedPanels];
     if (_desired != nil) {
         [self applyPayload:_desired snapOnAppear:YES];
     } else {
         [self syncDisconnectWatch];
-    }
-}
-
-- (void)checkDisplaysConnected {
-    BOOL changed = [self updateConnectedPanels];
-    if (_desired == nil) {
-        if (changed) {
-            [self syncDisconnectWatch];
-        }
-        return;
-    }
-    CGDirectDisplayID target;
-    if (changed || (!_borderVisible && sm_focus_payload_wants_border(_desired)
-        && sm_focus_screen_for_uuid(_desired.borderDisplayId, &target) != nil)) {
-        [self applyPayload:_desired snapOnAppear:YES];
-        return;
-    }
-    for (NSData *uuid in _missingDims) {
-        if (sm_focus_screen_for_uuid(uuid, &target) != nil) {
-            [self applyPayload:_desired snapOnAppear:YES];
-            return;
-        }
     }
 }
 
@@ -685,8 +624,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     CGFloat scale = MAX(1.0, screen.backingScaleFactor);
 
     if (wasVisible && !retarget && !primaryHeightChanged
-        && sm_focus_rect_equal(_borderScreen, payload.borderScreen)
-        && sm_focus_rect_equal(_borderFrame, payload.borderFrame)
+        && sm_rect_equal(_borderScreen, payload.borderScreen)
+        && sm_rect_equal(_borderFrame, payload.borderFrame)
         && _borderReduceMotion == reduceMotion
         && fabs(_borderScale - scale) < 0.01) {
         [_borderView setDark:dark];
@@ -756,7 +695,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     CGDirectDisplayID wanted[SM_OVERLAY_POOL];
     NSScreen *wantedScreens[SM_OVERLAY_POOL];
     uint32_t wantedCount = 0u;
-    NSMutableArray<NSData *> *missing = nil;
 
     for (NSData *idBytes in payload.dimmedDisplays) {
         if (wantedCount >= SM_OVERLAY_POOL || idBytes.length == 0) {
@@ -765,10 +703,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         CGDirectDisplayID nativeId = 0;
         NSScreen *screen = sm_focus_screen_for_uuid(idBytes, &nativeId);
         if (screen == nil) {
-            if (missing == nil) {
-                missing = [NSMutableArray array];
-            }
-            [missing addObject:idBytes];
             continue;
         }
         BOOL dup = NO;
@@ -786,7 +720,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         wantedCount++;
     }
 
-    _missingDims = missing;
 
     /* Stable slot assignment: keep already-assigned displays on their existing slot. */
     int32_t slotToWanted[SM_OVERLAY_POOL];
@@ -919,7 +852,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
 - (void)applyPayload:(SmFocusCuesPayload *)payload snapOnAppear:(BOOL)snapOnAppear {
     BOOL reduceMotion = payload.reduced || sm_overlay_reduce_motion();
-    BOOL dark = sm_focus_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
+    BOOL dark = sm_appearance_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
     double primaryHeight = sm_primary_screen_height();
 
     NSScreen *driverScreen = nil;

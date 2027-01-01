@@ -1,6 +1,6 @@
 /* Test-only C ABI declarations for `pkg/spaceman/macos` (`TestNative` in `native_tests.blood`).
  *
- * Kept out of `spaceman_mac.h` and marked hidden visibility because Blood v0.0.26
+ * Kept out of `spaceman_mac.h` and marked hidden visibility because Blood v0.0.27
  * `Package`/`Ffi`/`Link` has no `test_c_sources` or `test_c_flags` (and `native_opt_flags`
  * emits no `-DBLOOD_TEST`/`-DNDEBUG`). Release builds dead-strip these symbols and
  * `scripts/build-macos.sh` asserts zero `spaceman_mac_test_` symbols via `/usr/bin/nm`.
@@ -179,6 +179,15 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
 SM_TEST_HOOK int32_t spaceman_mac_test_expose_overlay(const uint8_t *payload, uint64_t payload_len);
 /* Pure `sm_round_i32` hook (`ax.m`). */
 SM_TEST_HOOK int32_t spaceman_mac_test_round_i32(double value);
+/* Pure `sm_screen_locked_from` and `sm_session_dict_is_locked` hook (`ax.m`, #963).
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_screen_lock(void);
+/* Pure `sm_is_rescuable_focused_offscreen_window` hook (`observe.m`, #963).
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_focused_offscreen_rescuable(void);
+/* Pure `sm_should_skip_missing_window_id` hook (`observe.m`, #998).
+ * Returns 0 on success or a positive failing check index. */
+SM_TEST_HOOK int32_t spaceman_mac_test_missing_window_id(void);
 /* Pure launch-time match hook (`ax.m`):
  *   bit 0 = sm_same_launch(observed, recorded)
  *   bit 1 = sm_kernel_start_matches_launch(observed, recorded). */
@@ -201,7 +210,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_sample_bundled_app(
 );
 /* Pure focus orchestration hook (`focus.m`); zero AX/SkyLight/WindowServer/sleep IPC.
  * Little-endian payload (no header, no trailing bytes), starting with `u8 mode`:
- *   0 (focus_sequence):         u8 raise_attempt (0..3), u8 frontmost_ok (0/1), u8 activate_ok (0/1)
+ *   0 (focus_sequence):         u8 raise_attempt (0..3), u8 frontmost_state (0=fail, 1=ok, 2=unanswered), u8 activate_ok (0/1)
  *                               trace: 'R' raise, 'F' frontmost, 'A' activate; info[0] = SmAppFocus
  *   1 (single_window_sequence): u8 incarnation (0/1), u8 prepare_attempt (0..3),
  *                               u8 skylight_ok (0/1), u8 raise_attempt (0..3)

@@ -63,6 +63,7 @@ pub struct FakeLoopHostState {
     priv window_created: bool
     priv frontmost_changed: bool
     priv session_locked: bool
+    priv power_off: bool
     priv invalidations: u64
 
     // Taps and symbolic hotkey recovery
@@ -178,6 +179,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         window_created: false
         frontmost_changed: false
         session_locked: false
+        power_off: false
         invalidations: 0
         swipe_configs: []
         swipe_error: .None
@@ -483,6 +485,10 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn take_session_locked() -> bool {
         state.with_mutex { mut s => std.mem.replace(mut s.session_locked, false) }
+    }
+
+    fn take_power_off() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.power_off, false) }
     }
 
     fn invalidate_events() {

@@ -176,6 +176,20 @@ priv fn agent_handle_worker_action(
     }
 }
 
+priv fn agent_pause_and_restore(
+    mut agent: AppLoop,
+) needs { LoopHost, spaceman.InputPort } {
+    agent.awaiting_accessibility = false
+    builtin_display_on_manual_pause(mut agent.builtin_display)
+    agent_stop_automatic_and_restore(mut agent, .Restore)
+    let status = if worker_dispatch_is_busy(agent.worker) {
+        "Paused"
+    } else {
+        "Paused \u{00b7} worker unavailable"
+    }
+    LoopHost.set_status_text(status)
+}
+
 priv fn agent_handle_ui_action(
     mut agent: AppLoop,
     move action: UiAction,
@@ -183,16 +197,8 @@ priv fn agent_handle_ui_action(
     match move action {
         .ToggleAutomatic => {
             if agent.automatic {
-                agent.awaiting_accessibility = false
                 agent.manually_paused = true
-                builtin_display_on_manual_pause(mut agent.builtin_display)
-                agent_stop_automatic_and_restore(mut agent, .Restore)
-                let status = if worker_dispatch_is_busy(agent.worker) {
-                    "Paused"
-                } else {
-                    "Paused \u{00b7} worker unavailable"
-                }
-                LoopHost.set_status_text(status)
+                agent_pause_and_restore(mut agent)
             } else if worker_dispatch_is_restoring_or_pending(agent.worker)
                 && (tiling_startup_prevents_startup(agent.startup_tiling)
                     || !worker_dispatch_is_pause_retry_due(agent.worker))

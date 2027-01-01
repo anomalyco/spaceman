@@ -11,7 +11,7 @@
  * `pkg/spaceman/input/option_click.blood`, kept in lockstep by
  * `pkg/spaceman/macos/native_tests.blood`. The C copy exists because
  * `CGEventTap` callbacks must decide synchronously on the tap thread; Blood
- * v0.0.26 `@c_fn`/`@export` cannot hold mutable Blood state without
+ * v0.0.27 `@c_fn`/`@export` cannot hold mutable Blood state without
  * `std.Unsafe` or accept `Vec`/`str` directly (see `docs/blood-gaps.md`).
  *
  * Privacy invariant: never reads typed characters, never logs window titles or
@@ -74,56 +74,6 @@ static inline void sm_put_u32_le(uint8_t out[4], uint32_t v) {
     out[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-static bool sm_is_valid_utf8(const uint8_t *bytes, size_t len) {
-    size_t i = 0;
-    while (i < len) {
-        uint8_t b0 = bytes[i];
-        if (b0 < 0x80u) {
-            i += 1;
-        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1 >= len || (bytes[i + 1] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            i += 2;
-        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            if (i + 2 >= len) {
-                return false;
-            }
-            uint8_t b1 = bytes[i + 1];
-            uint8_t b2 = bytes[i + 2];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
-                return false;
-            }
-            if (b0 == 0xE0u && b1 < 0xA0u) {
-                return false;
-            }
-            if (b0 == 0xEDu && b1 >= 0xA0u) {
-                return false;
-            }
-            i += 3;
-        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 3 >= len) {
-                return false;
-            }
-            uint8_t b1 = bytes[i + 1];
-            uint8_t b2 = bytes[i + 2];
-            uint8_t b3 = bytes[i + 3];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
-                return false;
-            }
-            if (b0 == 0xF0u && b1 < 0x90u) {
-                return false;
-            }
-            if (b0 == 0xF4u && b1 >= 0x90u) {
-                return false;
-            }
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
 
 static uint32_t sm_carbon_modifiers(CGEventFlags flags) {
     uint32_t out = 0;

@@ -223,6 +223,7 @@ pub service LoopHost {
     fn take_window_created() -> bool
     fn take_frontmost_changed() -> bool
     fn take_session_locked() -> bool
+    fn take_power_off() -> bool
     fn invalidate_events()
 
     // Taps and symbolic hotkey recovery

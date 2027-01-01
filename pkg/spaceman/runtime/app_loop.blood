@@ -394,6 +394,9 @@ pub fn AppLoop.drain_fast_actions(
     }
     agent_consume_pre_action_edges(mut agent)
     agent_drain_actions(mut agent)
+    if LoopHost.take_power_off() {
+        agent_handle_power_off(mut agent)
+    }
     if agent.automatic {
         agent_dispatch_pending_input(mut agent)
     }
@@ -421,6 +424,9 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         return outcome
     }
     agent_drain_actions(mut agent)
+    if LoopHost.take_power_off() {
+        agent_handle_power_off(mut agent)
+    }
     agent_tick_input(mut agent)
     agent_sync_command_tab(mut agent)
     agent_tick_command_tab(mut agent)

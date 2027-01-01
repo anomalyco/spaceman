@@ -552,14 +552,6 @@ static void sm_subs_release_all(SmSubList *subs, CFRunLoopRef run_loop) {
 /* Running application enumeration (matches oracle `events.rs`)              */
 /* ------------------------------------------------------------------------- */
 
-static bool sm_is_own_running_app(NSRunningApplication *app) {
-    NSString *bid = app.bundleIdentifier;
-    if (bid == nil) {
-        return false;
-    }
-    return sm_is_own_bundle_id(bid.UTF8String);
-}
-
 static SmAppId sm_app_id_for_running_app(NSRunningApplication *app, int32_t pid) {
     SmAppId id;
     id.pid = pid;
@@ -581,14 +573,6 @@ static SmAppId sm_app_id_for_running_app(NSRunningApplication *app, int32_t pid)
     return id;
 }
 
-static bool sm_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    CFTypeRef val = CFDictionaryGetValue(dict, key);
-    if (val == NULL || CFGetTypeID(val) != CFNumberGetTypeID()) {
-        return false;
-    }
-    return CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, out) != 0;
-}
-
 static SmAppList sm_running_application_instances(void) {
     SmAppList list = { NULL, 0, 0 };
     @autoreleasepool {
@@ -601,7 +585,7 @@ static SmAppList sm_running_application_instances(void) {
             if (app.activationPolicy == NSApplicationActivationPolicyProhibited) {
                 continue;
             }
-            if (sm_is_own_running_app(app)) {
+            if (sm_is_own_running_app(app, pid)) {
                 continue;
             }
             if (sm_app_list_contains_pid(&list, pid)) {
@@ -654,7 +638,7 @@ static SmAppList sm_running_application_instances(void) {
                 }
                 NSRunningApplication *app =
                     [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
-                if (app != nil && !sm_is_own_running_app(app)) {
+                if (app != nil && !sm_is_own_running_app(app, pid)) {
                     sm_app_list_push(&list, sm_app_id_for_running_app(app, pid));
                 }
             }
@@ -827,7 +811,7 @@ static void *sm_events_thread_main(void *arg) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* 8 `NSWorkspace` notifications, session lock/unlock & public C ABI         */
+/* 9 `NSWorkspace` notifications, session lock/unlock & public C ABI         */
 /* ------------------------------------------------------------------------- */
 
 @interface SmSessionLockObserver : NSObject
@@ -853,7 +837,7 @@ static SmSessionLockObserver *g_session_lock_observer = nil; /* main thread only
 
 static void sm_install_workspace_observers(void) {
     NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
-    NSMutableArray<id<NSObject>> *tokens = [NSMutableArray arrayWithCapacity:8];
+    NSMutableArray<id<NSObject>> *tokens = [NSMutableArray arrayWithCapacity:9];
 
     [tokens addObject:[center
         addObserverForName:NSWorkspaceDidActivateApplicationNotification
@@ -892,6 +876,17 @@ static void sm_install_workspace_observers(void) {
                     sm_displays_invalidate_uuid_cache();
                     sm_sticky_set(SM_STICKY_AX_DIRTY);
                     sm_wake_main();
+                }]];
+
+    /* Shutdown, restart, and logout post before apps finish quitting so the
+     * runtime can restore/rescue parked windows before a modal stalls (#963). */
+    [tokens addObject:[center
+        addObserverForName:NSWorkspaceWillPowerOffNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    sm_sticky_set(SM_STICKY_POWER_OFF | SM_STICKY_AX_DIRTY);
                 }]];
 
     [tokens addObject:[center

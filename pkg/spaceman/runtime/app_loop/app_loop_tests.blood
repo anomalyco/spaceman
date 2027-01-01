@@ -4077,3 +4077,82 @@ test "app_loop: paused inaccessible restore backs off, resets on space/frontmost
         assert agent_drain_results(mut agent) == .Some(.Quit)
     }
 }
+
+test "app_loop: power_off pauses and restores without setting exit_intent or manually_paused" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let agent = AppLoopSuite.paused_agent()
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // Automatic -> pauses and sends RestoreAll via fast path, leaving exit_intent and
+        // manually_paused unset.
+        agent.automatic = true
+        agent.pending_automatic_start = true
+        let host = LoopHost.TestControl.snapshot_host()
+        host.power_off = true
+        LoopHost.TestControl.replace_host(move host)
+        assert agent.drain_fast_actions() == .Continue
+        assert !LoopHost.TestControl.snapshot_host().power_off
+        assert !agent.automatic
+        assert !agent.pending_automatic_start
+        assert !agent.manually_paused
+        assert agent.exit_intent == .None
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] is .RestoreAll
+
+        // Restore already busy -> resets backoff and pulls next_restore_retry to now without
+        // dispatching a duplicate RestoreAll.
+        agent.awaiting_accessibility = true
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(16)))
+        let busy_now = LoopHost.now()
+        agent_handle_power_off(mut agent)
+        assert !agent.awaiting_accessibility
+        assert !agent.manually_paused
+        assert agent.exit_intent == .None
+        assert agent.inaccessible_restore_backoff == base
+        assert agent.next_restore_retry == .Some(busy_now)
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Already paused and restored -> clears pending_automatic_start and sends nothing.
+        worker_dispatch_finish_restore(mut agent.worker)
+        agent.next_restore_retry = .None
+        agent.pending_automatic_start = true
+        agent_handle_power_off(mut agent)
+        assert !agent.pending_automatic_start
+        assert !agent.manually_paused
+        assert agent.exit_intent == .None
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Paused in deferred restore backoff -> tick drains power_off, retries immediately, and
+        // resets backoff.
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        let _ = LoopHost.TestControl.take_worker_commands()
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(16)))
+        let host2 = LoopHost.TestControl.snapshot_host()
+        host2.power_off = true
+        LoopHost.TestControl.replace_host(move host2)
+        assert agent.tick() == .Continue
+        assert !LoopHost.TestControl.snapshot_host().power_off
+        assert !agent.manually_paused
+        assert agent.exit_intent == .None
+        assert agent.next_restore_retry == .None
+        assert agent.inaccessible_restore_backoff == base
+        let retry_commands = LoopHost.TestControl.take_worker_commands()
+        assert retry_commands.len() == 1
+        assert retry_commands[0] is .RestoreAll
+
+        // Already exiting -> leaves exit_intent alone and sends nothing extra.
+        worker_dispatch_finish_restore(mut agent.worker)
+        agent.exit_intent = .Some(.Quit)
+        agent_handle_power_off(mut agent)
+        assert agent.exit_intent == .Some(.Quit)
+        assert !agent.manually_paused
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+    }
+}

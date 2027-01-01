@@ -51,6 +51,18 @@ CGFloat sm_overlay_hairline(NSScreen *screen) {
     return 1.0 / MAX(1.0, scale);
 }
 
+BOOL sm_appearance_is_dark(NSAppearance *appearance) {
+    if (appearance == nil) {
+        return YES;
+    }
+    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameDarkAqua,
+        NSAppearanceNameAqua,
+    ]];
+    return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+/* Retained solely for `hud.m`; other overlays use `sm_overlay_screen_watch_update` (#1007). */
 void sm_overlay_disconnect_watch_update(NSTimer * __strong *timer_slot, BOOL active, void (^on_check)(void)) {
     if (timer_slot == NULL) {
         return;
@@ -69,6 +81,29 @@ void sm_overlay_disconnect_watch_update(NSTimer * __strong *timer_slot, BOOL act
     } else if (!active && *timer_slot != nil) {
         [*timer_slot invalidate];
         *timer_slot = nil;
+    }
+}
+
+void sm_overlay_screen_watch_update(id __strong *observer_slot, BOOL active, void (^on_change)(void)) {
+    if (observer_slot == NULL) {
+        return;
+    }
+    if (active && *observer_slot == nil && on_change != nil) {
+        void (^callback)(void) = [on_change copy];
+        *observer_slot = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        @autoreleasepool {
+                            sm_displays_invalidate_uuid_cache();
+                            callback();
+                        }
+                    }];
+    } else if (!active && *observer_slot != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:*observer_slot];
+        *observer_slot = nil;
     }
 }
 

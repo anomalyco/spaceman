@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -46,7 +47,6 @@ _Static_assert(NX_DEVICERALTKEYMASK == 0x00000040, "NX_DEVICERALTKEYMASK");
 static const char *const kDockBundleId = "com.apple.dock";
 static const char *const kWindowManagerBundleId = "com.apple.WindowManager";
 static const char *const kLockScreenBundleId = "com.apple.loginwindow";
-static const char *const kShippedSpacemanBundleId = "anomaly.spaceman";
 
 typedef AXError (*SmAxGetWindowFn)(AXUIElementRef element, CGWindowID *out_id);
 
@@ -68,7 +68,7 @@ int32_t sm_round_i32(double value) {
     return (int32_t)rounded;
 }
 
-static uint64_t sm_round_u64(double value) {
+uint64_t sm_round_u64(double value) {
     if (isnan(value) || value <= 0.0) {
         return 0;
     }
@@ -79,8 +79,29 @@ static uint64_t sm_round_u64(double value) {
     return (uint64_t)rounded;
 }
 
-static uint64_t sm_abs_diff_u64(uint64_t a, uint64_t b) {
-    return a >= b ? (a - b) : (b - a);
+/* Intentionally avoids the words "error", "panic", and "fatal" for Recovery.swift. */
+const char *sm_ax_status_name(AXError err, char *scratch, size_t scratch_cap) {
+    switch (err) {
+        case kAXErrorSuccess: return "Success";
+        case kAXErrorFailure: return "Failure";
+        case kAXErrorIllegalArgument: return "IllegalArgument";
+        case kAXErrorInvalidUIElement: return "InvalidUIElement";
+        case kAXErrorInvalidUIElementObserver: return "InvalidUIElementObserver";
+        case kAXErrorCannotComplete: return "CannotComplete";
+        case kAXErrorAttributeUnsupported: return "AttributeUnsupported";
+        case kAXErrorActionUnsupported: return "ActionUnsupported";
+        case kAXErrorNotificationUnsupported: return "NotificationUnsupported";
+        case kAXErrorNotImplemented: return "NotImplemented";
+        case kAXErrorNotificationAlreadyRegistered: return "NotificationAlreadyRegistered";
+        case kAXErrorNotificationNotRegistered: return "NotificationNotRegistered";
+        case kAXErrorAPIDisabled: return "APIDisabled";
+        case kAXErrorNoValue: return "NoValue";
+        case kAXErrorParameterizedAttributeUnsupported: return "ParameterizedAttributeUnsupported";
+        case kAXErrorNotEnoughPrecision: return "NotEnoughPrecision";
+        default:
+            snprintf(scratch, scratch_cap, "AXStatus(%d)", (int)err);
+            return scratch;
+    }
 }
 
 static bool sm_rect_contains_within(SmRect rect, int32_t x, int32_t y, int32_t margin) {
@@ -95,16 +116,6 @@ static bool sm_rect_contains_within(SmRect rect, int32_t x, int32_t y, int32_t m
         && py < top + (int64_t)rect.height + m;
 }
 
-static void sm_buf_patch_u32(SmBuf *b, size_t offset, uint32_t value) {
-    if (b->oom || offset + 4 > b->len) {
-        return;
-    }
-    b->data[offset + 0] = (uint8_t)(value & 0xffu);
-    b->data[offset + 1] = (uint8_t)((value >> 8) & 0xffu);
-    b->data[offset + 2] = (uint8_t)((value >> 16) & 0xffu);
-    b->data[offset + 3] = (uint8_t)((value >> 24) & 0xffu);
-}
-
 static bool sm_cfstr_eq(CFStringRef a, CFStringRef b) {
     if (a == NULL || b == NULL) {
         return false;
@@ -112,7 +123,7 @@ static bool sm_cfstr_eq(CFStringRef a, CFStringRef b) {
     return CFStringCompare(a, b, 0) == kCFCompareEqualTo;
 }
 
-static bool sm_is_own_running_app(NSRunningApplication *application, int32_t pid) {
+bool sm_is_own_running_app(NSRunningApplication *application, int32_t pid) {
     if (sm_is_own_pid(pid)) {
         return true;
     }
@@ -124,7 +135,7 @@ static bool sm_is_own_running_app(NSRunningApplication *application, int32_t pid
     if (utf8 == NULL) {
         return false;
     }
-    return sm_is_own_bundle_id(utf8) || strcmp(utf8, kShippedSpacemanBundleId) == 0;
+    return sm_is_own_bundle_id(utf8);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -415,7 +426,7 @@ bool sm_proc_start_ms(int32_t pid, uint64_t *out_ms, bool *out_zombie) {
     return true;
 }
 
-static uint64_t sm_launch_time_for_app(NSRunningApplication *application, int32_t pid) {
+uint64_t sm_launch_time_for_app(NSRunningApplication *application, int32_t pid) {
     NSDate *date = application.launchDate;
     if (date != nil) {
         return sm_round_u64(date.timeIntervalSince1970 * 1000.0);
@@ -428,16 +439,29 @@ static uint64_t sm_launch_time_for_app(NSRunningApplication *application, int32_
     return 0;
 }
 
-static bool sm_same_launch(uint64_t observed, uint64_t recorded) {
+bool sm_same_launch(uint64_t observed, uint64_t recorded) {
     return observed == recorded
         || (observed != 0
             && recorded != 0
             && sm_abs_diff_u64(observed, recorded) <= SM_LAUNCH_TOLERANCE_MS);
 }
 
-static bool sm_kernel_start_matches_launch(uint64_t started, uint64_t recorded) {
+bool sm_kernel_start_matches_launch(uint64_t started, uint64_t recorded) {
     return sm_same_launch(started, recorded)
         || (recorded != 0 && started > recorded && (started - recorded) <= SM_KERNEL_START_LAG_MS);
+}
+
+NSRunningApplication *sm_running_app_for_id(SmAppId app) {
+    if (app.pid <= 0) {
+        return nil;
+    }
+    NSRunningApplication *running =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)app.pid];
+    if (running == nil) {
+        return nil;
+    }
+    uint64_t observed = sm_launch_time_for_app(running, app.pid);
+    return sm_same_launch(observed, app.launched_at) ? running : nil;
 }
 
 bool sm_app_id_for_pid(int32_t pid, SmAppId *out_app) {
@@ -499,7 +523,7 @@ bool sm_is_visible_alpha(double alpha) {
 /* WindowServer dictionary helpers                                           */
 /* ------------------------------------------------------------------------- */
 
-static bool sm_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
+bool sm_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
     const void *raw = CFDictionaryGetValue(dict, key);
     if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFNumberGetTypeID()) {
         return false;
@@ -540,7 +564,7 @@ static bool sm_ws_ordinary_entry(
         && (*out_layer == SM_LAYER_NORMAL || *out_layer == SM_LAYER_FLOATING);
 }
 
-static bool sm_ws_bounds(CFDictionaryRef entry, SmRect *out_frame) {
+bool sm_ws_bounds(CFDictionaryRef entry, SmRect *out_frame) {
     const void *raw = CFDictionaryGetValue(entry, kCGWindowBounds);
     if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFDictionaryGetTypeID()) {
         return false;
@@ -556,7 +580,7 @@ static bool sm_ws_bounds(CFDictionaryRef entry, SmRect *out_frame) {
     return true;
 }
 
-static double sm_ws_alpha(CFDictionaryRef entry) {
+double sm_ws_alpha(CFDictionaryRef entry) {
     const void *raw = CFDictionaryGetValue(entry, kCGWindowAlpha);
     if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFNumberGetTypeID()) {
         return 1.0;
@@ -654,28 +678,67 @@ uint8_t spaceman_mac_accessibility_trusted(void) {
     return AXIsProcessTrusted() ? 1u : 0u;
 }
 
+static bool sm_session_dict_bool(CFDictionaryRef session, CFStringRef key, bool *out) {
+    if (session == NULL || key == NULL || out == NULL) {
+        return false;
+    }
+    CFTypeRef raw = CFDictionaryGetValue(session, key);
+    if (raw == NULL) {
+        return false;
+    }
+    CFTypeID type = CFGetTypeID(raw);
+    if (type == CFBooleanGetTypeID()) {
+        *out = CFBooleanGetValue((CFBooleanRef)raw) != 0;
+        return true;
+    }
+    if (type == CFNumberGetTypeID()) {
+        int64_t value = 0;
+        if (CFNumberGetValue((CFNumberRef)raw, kCFNumberSInt64Type, &value) != 0) {
+            *out = value != 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sm_session_dict_is_locked(CFDictionaryRef session) {
+    bool on_console = true;
+    if (sm_session_dict_bool(session, CFSTR("kCGSSessionOnConsoleKey"), &on_console)
+        && !on_console) {
+        return true;
+    }
+    bool locked = false;
+    return sm_session_dict_bool(session, CFSTR("CGSSessionScreenIsLocked"), &locked) && locked;
+}
+
+/* When a CGSession dictionary is readable, trust it directly: `loginwindow` is also frontmost
+ * during an unlocked `Apple -> Shut Down` / restart / logout prompt (#963), while a locked or
+ * off-console session can report locked before `frontmostApplication` flips to `loginwindow`.
+ * When `CGSessionCopyCurrentDictionary()` returns NULL, fail closed only if `loginwindow` is
+ * frontmost so headless non-loginwindow sessions stay unlocked. */
+static bool sm_screen_locked_from(bool loginwindow_frontmost, bool has_session, bool session_locked) {
+    return has_session ? session_locked : loginwindow_frontmost;
+}
+
 uint8_t spaceman_mac_screen_locked(void) {
     @autoreleasepool {
+        bool loginwindow_frontmost = false;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         NSString *bundle = front.bundleIdentifier;
         if (bundle != nil) {
             const char *utf8 = bundle.UTF8String;
             if (utf8 != NULL && strcmp(utf8, kLockScreenBundleId) == 0) {
-                return 1u;
+                loginwindow_frontmost = true;
             }
         }
         CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+        bool has_session = session != NULL;
+        bool session_locked = false;
         if (session != NULL) {
-            CFTypeRef val = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
-            bool locked = val != NULL
-                && CFGetTypeID(val) == CFBooleanGetTypeID()
-                && CFBooleanGetValue((CFBooleanRef)val);
+            session_locked = sm_session_dict_is_locked(session);
             CFRelease(session);
-            if (locked) {
-                return 1u;
-            }
         }
-        return 0u;
+        return sm_screen_locked_from(loginwindow_frontmost, has_session, session_locked) ? 1u : 0u;
     }
 }
 
@@ -1716,6 +1779,75 @@ SM_TEST_HOOK int32_t spaceman_mac_test_expose_overlay(const uint8_t *payload, ui
 
 SM_TEST_HOOK int32_t spaceman_mac_test_round_i32(double value) {
     return sm_round_i32(value);
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_screen_lock(void) {
+    /* All 6 (loginwindow_frontmost, Option<session_locked>) combinations. */
+    if (sm_screen_locked_from(false, true, false)) { return 1; }
+    if (!sm_screen_locked_from(false, true, true)) { return 2; }
+    if (sm_screen_locked_from(false, false, false)) { return 3; }
+    if (sm_screen_locked_from(true, true, false)) { return 4; }
+    if (!sm_screen_locked_from(true, true, true)) { return 5; }
+    if (!sm_screen_locked_from(true, false, false)) { return 6; }
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (dict == NULL) {
+        return 7;
+    }
+    int64_t zero_val = 0;
+    int64_t one_val = 1;
+    CFNumberRef num_zero = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &zero_val);
+    CFNumberRef num_one = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &one_val);
+    int32_t fail = 0;
+    if (num_zero == NULL || num_one == NULL) {
+        fail = 8;
+        goto done;
+    }
+
+    /* Empty dict -> unlocked. */
+    if (sm_session_dict_is_locked(dict)) { fail = 9; goto done; }
+
+    /* CFBoolean CGSSessionScreenIsLocked. */
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), kCFBooleanTrue);
+    if (!sm_session_dict_is_locked(dict)) { fail = 10; goto done; }
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), kCFBooleanFalse);
+    if (sm_session_dict_is_locked(dict)) { fail = 11; goto done; }
+
+    /* CFNumber CGSSessionScreenIsLocked (0 / 1). */
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), num_one);
+    if (!sm_session_dict_is_locked(dict)) { fail = 12; goto done; }
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), num_zero);
+    if (sm_session_dict_is_locked(dict)) { fail = 13; goto done; }
+
+    /* Wrong CF type (CFString) is ignored -> defaults to unlocked. */
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), CFSTR("true"));
+    if (sm_session_dict_is_locked(dict)) { fail = 14; goto done; }
+
+    /* kCGSSessionOnConsoleKey false / 0 -> locked even when screen-locked is false/absent. */
+    CFDictionaryRemoveAllValues(dict);
+    CFDictionarySetValue(dict, CFSTR("kCGSSessionOnConsoleKey"), kCFBooleanFalse);
+    if (!sm_session_dict_is_locked(dict)) { fail = 15; goto done; }
+    CFDictionarySetValue(dict, CFSTR("kCGSSessionOnConsoleKey"), num_zero);
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), kCFBooleanFalse);
+    if (!sm_session_dict_is_locked(dict)) { fail = 16; goto done; }
+
+    /* kCGSSessionOnConsoleKey true -> defers to CGSSessionScreenIsLocked. */
+    CFDictionarySetValue(dict, CFSTR("kCGSSessionOnConsoleKey"), kCFBooleanTrue);
+    if (sm_session_dict_is_locked(dict)) { fail = 17; goto done; }
+    CFDictionarySetValue(dict, CFSTR("CGSSessionScreenIsLocked"), kCFBooleanTrue);
+    if (!sm_session_dict_is_locked(dict)) { fail = 18; goto done; }
+
+    /* Wrong CF type on kCGSSessionOnConsoleKey is ignored. */
+    CFDictionaryRemoveAllValues(dict);
+    CFDictionarySetValue(dict, CFSTR("kCGSSessionOnConsoleKey"), CFSTR("false"));
+    if (sm_session_dict_is_locked(dict)) { fail = 19; goto done; }
+
+done:
+    if (num_zero != NULL) { CFRelease(num_zero); }
+    if (num_one != NULL) { CFRelease(num_one); }
+    CFRelease(dict);
+    return fail;
 }
 
 SM_TEST_HOOK uint8_t spaceman_mac_test_launch_match(uint64_t observed, uint64_t recorded) {

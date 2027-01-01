@@ -19,10 +19,6 @@ static const double kSmDragExitSec = 0.09;
 static const double kSmDragRevealFadeSec = SM_OVERLAY_REVEAL_FADE;
 static const double kSmDragLeaveFadeSec = 0.090;
 
-static bool sm_drag_rect_equal(SmRect a, SmRect b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
-}
-
 static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     CALayer *layer = [CALayer layer];
     layer.cornerRadius = kSmDragRadius;
@@ -56,7 +52,7 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     NSPanel *_panel;
     CALayer *_outlineLayer;
     SmDisplayLinkDriver *_driver;
-    NSTimer *_disconnectTimer;
+    id _screenParamsObserver;
 
     BOOL _visible;
     BOOL _hiding;
@@ -78,13 +74,18 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     double _panelAlphaRate; /* units per second */
 }
 
+- (void)dealloc {
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
+    [_driver invalidate];
+}
+
 - (void)stopDisconnectTimer {
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
 }
 
 - (void)ensureDisconnectTimer {
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
         [weakSelf checkDisplayConnected];
     });
 }
@@ -283,8 +284,8 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     BOOL retarget = !_hasDisplay || _displayId != targetId;
     BOOL wasVisible = _visible && !_hiding;
     if (wasVisible && !retarget
-        && sm_drag_rect_equal(_screenRect, outline->screen)
-        && sm_drag_rect_equal(_frameRect, outline->frame)
+        && sm_rect_equal(_screenRect, outline->screen)
+        && sm_rect_equal(_frameRect, outline->frame)
         && _reduceMotion == reduceMotion) {
         return;
     }

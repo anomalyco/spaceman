@@ -194,8 +194,37 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   `!is_workspace_visible(runtime, target, outputs)`; surfaces `UPDATE_FAILED_PREFIX` install errors
   on `Ready` updates in Settings (warning ink, optional `update_detail` on
   `SM_SETTINGS_UPDATE_READY`); and adds elapsed time for still-open `secure_input_held` spans to
-  `Doctor.Summary.secure_input_held.total_ms`. (The macOS native half of `#1049` is tracked
-  separately.)
+  `Doctor.Summary.secure_input_held.total_ms`.
+- **Upstream `0cccaf58` (`#1049`, macOS native and modal-rescue half):** observes
+  `NSWorkspaceWillPowerOffNotification` via urgent sticky bit `SM_STICKY_POWER_OFF` (never dropped
+  on ring overflow) and drains `LoopHost.take_power_off()` in both `AppLoop.drain_fast_actions` and
+  `AppLoop.tick` to pause and restore parked windows without setting `exit_intent` or
+  `manually_paused` (so a cancelled shutdown stays alive and is not saved as a manual pause,
+  `#963`); updates `spaceman_mac_screen_locked` to consult `CGSessionCopyCurrentDictionary()`
+  (`kCGSSessionOnConsoleKey == false` or `CGSSessionScreenIsLocked`, accepting `CFBoolean` and
+  `CFNumber`) so an unlocked `Apple -> Shut Down` / restart / logout prompt with `loginwindow`
+  frontmost reports unlocked while keeping Blood's protection when the session dictionary reports
+  locked/off-console before `loginwindow` becomes frontmost, and failing closed to
+  `loginwindow_frontmost` when `CGSessionCopyCurrentDictionary()` returns `NULL` (`#963`); adds
+  `is_offscreen_modal_bounds` (requiring `>= MIN_TILE_EXTENT` on both axes, center off every
+  screen, and no `> 16 px` overlap on both axes) plus bounded (256-entry) title-free
+  `modal_rescue_log_reject` on `WorkspaceRuntime`, and relaxes `sm_is_rescuable_window_element` for
+  the app's `AXFocusedWindow` (`sm_is_rescuable_focused_offscreen_window`, layers `0 | 3 | 8`,
+  allowing missing/empty/`AXUnknown` and known `WindowSubrole`s while rejecting
+  tooltips/help tags/popovers/desktop) with bounded title-free `modal-reject` logs (`#963`); ports
+  `sm_should_skip_missing_window_id` and `sm_check_missing_window_id` (using `status=` rather than
+  `error=` to keep `agent.log` clear of recovery-gauntlet trigger words) plus `AXWindows`/`cg_layer0`
+  counts on the unmatched layer-0 diagnostic (`#998`); logs once per `(AppInstanceId, layer)`
+  (sorted, bounded by `SmObserveDiagLog`'s 256-entry cap) when a `Regular`, non-hidden, non-own,
+  non-`loginwindow` app has no on-screen layer-0 window yet owns a visible-alpha `>= 50x50` window
+  on a non-zero layer (`#897`); switches `drag_overlay.m`, `ghost_overlay.m`, `focus_overlay.m`,
+  `switcher.m`, and `window_overlay.m` from the 250 ms disconnect poll timer to event-driven
+  `sm_overlay_screen_watch_update` (`NSApplicationDidChangeScreenParametersNotification`, keeping
+  `sm_overlay_disconnect_watch_update` solely for `hud.m`, `#1007`); times `AXFrontmost` with
+  `sm_unanswered` (350 ms) in `focus.m` so `sm_focus_sequence_with` returns `SM_APP_UNANSWERED` when
+  neither `AXFrontmost` nor AppKit activation succeeds; and deduplicates identical shared ObjC
+  helpers across `wire.h`, `internal.h`, `runtime.m`, `ax.m`, and `overlay_panel.{h,m}` (keeping
+  `permission_guide.m`'s `sm_guide_is_dark` separate because it defaults to light on `nil`).
 - **Upstream `57be2d0c` (`#1057`, fixing `#1056`):** `park_table_note_escalation` moves a parked
   window's consecutive undone re-park count one past `REPARK_ATTEMPT_LIMIT` so `re-park escalation`
   is logged once per run of undone re-parks (reset when the window stays parked or displays change),

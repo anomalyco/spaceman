@@ -276,42 +276,6 @@ static bool sm_focus_elapsed_unanswered(uint64_t started_ns) {
         && (now_ns - started_ns) >= ((uint64_t)SM_AX_UNANSWERED_MS * 1000000ull);
 }
 
-static uint64_t sm_focus_round_u64(double value) {
-    if (isnan(value) || value <= 0.0) {
-        return 0;
-    }
-    double rounded = round(value);
-    if (rounded >= 18446744073709551616.0) {
-        return UINT64_MAX;
-    }
-    return (uint64_t)rounded;
-}
-
-static bool sm_focus_same_launch(uint64_t observed, uint64_t recorded) {
-    uint64_t diff = observed >= recorded ? (observed - recorded) : (recorded - observed);
-    return observed == recorded
-        || (observed != 0 && recorded != 0 && diff <= SM_LAUNCH_TOLERANCE_MS);
-}
-
-static NSRunningApplication *sm_focus_running_app(SmAppId app) {
-    if (app.pid <= 0) {
-        return nil;
-    }
-    NSRunningApplication *running =
-        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)app.pid];
-    if (running == nil) {
-        return nil;
-    }
-    uint64_t observed = 0;
-    NSDate *date = running.launchDate;
-    if (date != nil) {
-        observed = sm_focus_round_u64(date.timeIntervalSince1970 * 1000.0);
-    } else {
-        bool zombie = false;
-        (void)sm_proc_start_ms(app.pid, &observed, &zombie);
-    }
-    return sm_focus_same_launch(observed, app.launched_at) ? running : nil;
-}
 
 typedef struct SmPreflightContext {
     AXUIElementRef window;
@@ -498,7 +462,7 @@ typedef struct SmFocusOps {
     int32_t (*raise_fronted)(void *context);
     /* Whole-app sequence (`sm_focus_sequence_with`). */
     int32_t (*raise_with_focus)(void *context);
-    AXError (*bring_frontmost)(void *context);
+    AXError (*bring_frontmost)(void *context, bool *out_unanswered);
     bool (*activate_app)(void *context);
     /* Top-level orchestration and polling (`sm_focus_window_with` / `sm_confirm_frontmost_with`). */
     SmSingleWindowFocus (*focus_single)(void *context);
@@ -551,9 +515,14 @@ static SmAppFocus sm_focus_sequence_with(const SmFocusOps *ops) {
     if (raised != SM_ATTEMPT_OK) {
         return raised == SM_ATTEMPT_UNANSWERED ? SM_APP_UNANSWERED : SM_APP_UNAVAILABLE;
     }
-    bool frontmost = ops->bring_frontmost(ops->context) == kAXErrorSuccess;
+    bool frontmost_unanswered = false;
+    AXError frontmost_err = ops->bring_frontmost(ops->context, &frontmost_unanswered);
+    bool frontmost = frontmost_err == kAXErrorSuccess;
     bool activated = ops->activate_app(ops->context);
-    return (frontmost || activated) ? SM_APP_FOCUSED : SM_APP_UNAVAILABLE;
+    if (frontmost || activated) {
+        return SM_APP_FOCUSED;
+    }
+    return frontmost_unanswered ? SM_APP_UNANSWERED : SM_APP_UNAVAILABLE;
 }
 
 static bool sm_reassert_whole_app_with(const SmFocusOps *ops, bool *window_gone) {
@@ -676,13 +645,16 @@ static int32_t sm_live_raise_with_focus(void *raw) {
     return sm_status_to_attempt(status, unanswered);
 }
 
-static AXError sm_live_bring_frontmost(void *raw) {
+static AXError sm_live_bring_frontmost(void *raw, bool *out_unanswered) {
+    *out_unanswered = false;
     const SmWindowId *id = (const SmWindowId *)raw;
     AXUIElementRef app_el = sm_ax_create_app(id->pid, SM_AX_TIMEOUT_DEFAULT_SEC);
     if (app_el == NULL) {
         return kAXErrorFailure;
     }
+    uint64_t started = spaceman_mac_now_ns();
     AXError err = AXUIElementSetAttributeValue(app_el, CFSTR("AXFrontmost"), kCFBooleanTrue);
+    *out_unanswered = sm_unanswered(err, started);
     CFRelease(app_el);
     return err;
 }
@@ -690,7 +662,7 @@ static AXError sm_live_bring_frontmost(void *raw) {
 static bool sm_live_activate_app(void *raw) {
     const SmWindowId *id = (const SmWindowId *)raw;
     SmAppId app = { .launched_at = id->launched_at, .pid = id->pid, .reserved = 0 };
-    NSRunningApplication *running = sm_focus_running_app(app);
+    NSRunningApplication *running = sm_running_app_for_id(app);
     if (running == nil) {
         return false;
     }
@@ -878,6 +850,7 @@ typedef struct SmMockFocusState {
     bool skylight_ok;
     int32_t raise_attempt;
     bool frontmost_ok;
+    bool frontmost_unanswered;
     bool activate_ok;
     bool has_frame;
     bool frame_unanswered;
@@ -932,9 +905,10 @@ static int32_t sm_mock_raise(void *raw) {
     return state->raise_attempt;
 }
 
-static AXError sm_mock_bring_frontmost(void *raw) {
+static AXError sm_mock_bring_frontmost(void *raw, bool *out_unanswered) {
     SmMockFocusState *state = (SmMockFocusState *)raw;
     sm_mock_focus_push(state, (uint8_t)'F');
+    *out_unanswered = state->frontmost_unanswered;
     return state->frontmost_ok ? kAXErrorSuccess : kAXErrorCannotComplete;
 }
 
@@ -1068,13 +1042,15 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_sequence(
     uint32_t reasserts = 0u;
     if (mode == 0u) {
         uint8_t raise_a = sm_read_u8_ok(&r, &ok);
-        uint8_t front_ok = sm_read_u8_ok(&r, &ok);
+        uint8_t front_state = sm_read_u8_ok(&r, &ok);
         uint8_t act_ok = sm_read_u8_ok(&r, &ok);
-        if (!ok || sm_reader_remaining(&r) != 0u || raise_a > 3u || front_ok > 1u || act_ok > 1u) {
+        if (!ok || sm_reader_remaining(&r) != 0u
+            || raise_a > 3u || front_state > 2u || act_ok > 1u) {
             return SM_ERR_INVALID;
         }
         state.raise_attempt = (int32_t)raise_a;
-        state.frontmost_ok = (front_ok != 0u);
+        state.frontmost_ok = (front_state == 1u);
+        state.frontmost_unanswered = (front_state == 2u);
         state.activate_ok = (act_ok != 0u);
         result = (uint32_t)sm_focus_sequence_with(&ops);
     } else if (mode == 1u) {

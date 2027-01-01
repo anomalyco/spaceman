@@ -80,6 +80,9 @@ priv shareable extern service TestNative {
     ) -> i32 = "spaceman_mac_test_hover_target"
     priv fn test_expose_overlay(payload: [u8]) -> i32 = "spaceman_mac_test_expose_overlay"
     priv fn test_round_i32(value: f64) -> i32 = "spaceman_mac_test_round_i32"
+    priv fn test_screen_lock() -> i32 = "spaceman_mac_test_screen_lock"
+    priv fn test_focused_offscreen_rescuable() -> i32 = "spaceman_mac_test_focused_offscreen_rescuable"
+    priv fn test_missing_window_id() -> i32 = "spaceman_mac_test_missing_window_id"
     priv fn test_launch_match(observed: u64, recorded: u64) -> u8 = "spaceman_mac_test_launch_match"
     priv fn test_rect_reaches_point(rect: SmRect, point: SmPoint) -> u8 = "spaceman_mac_test_rect_reaches_point"
     priv fn test_self_proc_start(
@@ -3833,6 +3836,7 @@ priv const FOCUS_SINGLE_WINDOW_UNAVAILABLE: u8 = 2u8
 priv const FOCUS_APP_FOCUSED: u8 = 0u8
 priv const FOCUS_APP_UNAVAILABLE: u8 = 1u8
 priv const FOCUS_APP_WINDOW_GONE: u8 = 2u8
+priv const FOCUS_APP_UNANSWERED: u8 = 3u8
 
 priv const FOCUS_RULE_NEVER: u8 = 0u8
 priv const FOCUS_RULE_ALWAYS: u8 = 1u8
@@ -4016,6 +4020,16 @@ test "native focus_fails_when_the_app_stays_behind_or_the_window_cannot_raise" {
         let gone = FocusParity.app_sequence(FOCUS_ATTEMPT_GONE, 1u8, 1u8)
         assert gone.result == FOCUS_APP_WINDOW_GONE.to_u32()
         assert gone.calls == "R"
+
+        // AXFrontmost unanswered (state = 2): returns SM_APP_UNANSWERED only when AppKit
+        // activation also fails; otherwise SM_APP_FOCUSED.
+        let frontmost_unanswered = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 2u8, 0u8)
+        assert frontmost_unanswered.result == FOCUS_APP_UNANSWERED.to_u32()
+        assert frontmost_unanswered.calls == "RFA"
+
+        let frontmost_unanswered_activated = FocusParity.app_sequence(FOCUS_ATTEMPT_OK, 2u8, 1u8)
+        assert frontmost_unanswered_activated.result == FOCUS_APP_FOCUSED.to_u32()
+        assert frontmost_unanswered_activated.calls == "RFA"
     }
 }
 
@@ -4972,6 +4986,17 @@ test "native observe sanitize_ax_token, diag log, is_settable, and title probe m
         // Rule-probe AXTitle mapping: all 6 cases match oracle.
         assert TestNative.test_observe_pure(3u8, "", mut buffer, mut info) == SM_OK
         assert info[0u64] == 0x3Fu32
+    }
+}
+
+test "native screen lock, focused offscreen rescue, and missing window ID predicates" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_screen_lock() == 0i32
+        assert TestNative.test_focused_offscreen_rescuable() == 0i32
+        assert TestNative.test_missing_window_id() == 0i32
     }
 }
 

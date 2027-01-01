@@ -30,29 +30,6 @@ typedef enum SmTabItemMatch {
     SM_TAB_MATCH_SELECTOR = 2,
 } SmTabItemMatch;
 
-static const char *sm_tabs_ax_status(AXError err, char *scratch, size_t scratch_cap) {
-    switch (err) {
-        case kAXErrorSuccess: return "Success";
-        case kAXErrorFailure: return "Failure";
-        case kAXErrorIllegalArgument: return "IllegalArgument";
-        case kAXErrorInvalidUIElement: return "InvalidUIElement";
-        case kAXErrorInvalidUIElementObserver: return "InvalidUIElementObserver";
-        case kAXErrorCannotComplete: return "CannotComplete";
-        case kAXErrorAttributeUnsupported: return "AttributeUnsupported";
-        case kAXErrorActionUnsupported: return "ActionUnsupported";
-        case kAXErrorNotificationUnsupported: return "NotificationUnsupported";
-        case kAXErrorNotImplemented: return "NotImplemented";
-        case kAXErrorNotificationAlreadyRegistered: return "NotificationAlreadyRegistered";
-        case kAXErrorNotificationNotRegistered: return "NotificationNotRegistered";
-        case kAXErrorAPIDisabled: return "APIDisabled";
-        case kAXErrorNoValue: return "NoValue";
-        case kAXErrorParameterizedAttributeUnsupported: return "ParameterizedAttributeUnsupported";
-        case kAXErrorNotEnoughPrecision: return "NotEnoughPrecision";
-        default:
-            snprintf(scratch, scratch_cap, "AXStatus(%d)", (int)err);
-            return scratch;
-    }
-}
 
 static void sm_tabs_write_message(
     const char *prefix,
@@ -70,7 +47,7 @@ static void sm_tabs_write_message(
     char code_buf[32];
     char msg[128];
     int n = snprintf(
-        msg, sizeof(msg), "%s: %s", prefix, sm_tabs_ax_status(err, code_buf, sizeof(code_buf)));
+        msg, sizeof(msg), "%s: %s", prefix, sm_ax_status_name(err, code_buf, sizeof(code_buf)));
     if (n <= 0) {
         return;
     }

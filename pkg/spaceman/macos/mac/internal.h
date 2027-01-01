@@ -66,6 +66,27 @@ void sm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool sm_is_own_pid(int32_t pid);
 bool sm_is_own_bundle_id(const char *bundle_id);
 bool sm_valid_bundle_id(const uint8_t *bytes, uint64_t len);
+/* Strict RFC 3629 UTF-8 validator (pure C, zero allocations/locks, async-signal-safe). */
+bool sm_is_valid_utf8(const uint8_t *bytes, size_t len);
+
+static inline uint64_t sm_abs_diff_u64(uint64_t a, uint64_t b) {
+    return a >= b ? (a - b) : (b - a);
+}
+
+static inline bool sm_rect_equal(SmRect a, SmRect b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+static inline bool sm_rect_contains_center(SmRect outer, SmRect inner) {
+    int64_t cx = (int64_t)inner.x + (int64_t)inner.width / 2;
+    int64_t cy = (int64_t)inner.y + (int64_t)inner.height / 2;
+    int64_t left = (int64_t)outer.x;
+    int64_t top = (int64_t)outer.y;
+    return cx >= left
+        && cx < left + (int64_t)outer.width
+        && cy >= top
+        && cy < top + (int64_t)outer.height;
+}
 /* Current key NSWindow.windowNumber of Spaceman's own process (0 when none), thread-safe. */
 uint32_t sm_own_key_window_id(void);
 void sm_status_item_cancel_tracking(void);
@@ -114,6 +135,13 @@ NSArray<NSValue *> *sm_menu_bar_strips(void);
 
 /* Rounds `value` to i32 with Rust `as i32` saturation (NaN -> 0, +-inf -> INT32_MAX/MIN). */
 int32_t sm_round_i32(double value);
+/* Rounds `value` to u64 with saturation (NaN / <= 0 -> 0, >= 2^64 -> UINT64_MAX). */
+uint64_t sm_round_u64(double value);
+/* Formats an `AXError` without emitting "error", "panic", or "fatal". */
+const char *sm_ax_status_name(AXError err, char *scratch, size_t scratch_cap);
+bool sm_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out);
+bool sm_ws_bounds(CFDictionaryRef entry, SmRect *out_frame);
+double sm_ws_alpha(CFDictionaryRef entry);
 bool sm_unanswered(AXError err, uint64_t started_ns);
 AXError sm_ax_get_window(AXUIElementRef element, CGWindowID *out_window_id);
 AXUIElementRef sm_ax_create_app(int32_t pid, float timeout_sec);
@@ -131,12 +159,20 @@ bool sm_ax_should_ignore_missing_window_id(CFStringRef role, CFStringRef subrole
 
 /* Process incarnation (`proc_pidinfo(PROC_PIDTBSDINFO)` + zombie rejection `pbi_status == 5`). */
 bool sm_proc_start_ms(int32_t pid, uint64_t *out_ms, bool *out_zombie);
+bool sm_same_launch(uint64_t observed, uint64_t recorded);
+bool sm_kernel_start_matches_launch(uint64_t started, uint64_t recorded);
 bool sm_app_id_for_pid(int32_t pid, SmAppId *out_app);
 bool sm_app_incarnation_matches(SmAppId app);
 bool sm_app_id_equal(SmAppId a, SmAppId b);
 bool sm_win_id_equal(SmWindowId a, SmWindowId b);
 bool sm_is_modal_rescue_layer(int64_t layer);
 bool sm_is_visible_alpha(double alpha);
+
+#ifdef __OBJC__
+bool sm_is_own_running_app(NSRunningApplication *application, int32_t pid);
+uint64_t sm_launch_time_for_app(NSRunningApplication *application, int32_t pid);
+NSRunningApplication *sm_running_app_for_id(SmAppId app);
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* `observe.m`: mutex-guarded `fullscreen_apps` set & classification helpers */
@@ -146,8 +182,8 @@ bool sm_is_visible_alpha(double alpha);
 bool sm_observed_app_has_fullscreen(SmAppId app);
 bool sm_is_transient_ax_error(AXError err);
 bool sm_is_rescuable_window_element(
-    const char *bundle_id, bool accessory, int64_t layer,
-    AXUIElementRef window, AXError *out_err
+    SmWindowId id, const char *bundle_id, bool accessory, int64_t layer,
+    bool is_focused, AXUIElementRef window, AXError *out_err
 );
 
 /* ------------------------------------------------------------------------- */

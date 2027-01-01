@@ -382,17 +382,6 @@ static void sm_sw_emit_dismiss(void) {
 /* Appearance & native glass helpers                                         */
 /* ------------------------------------------------------------------------- */
 
-static BOOL sm_sw_is_dark_appearance(NSAppearance *appearance) {
-    if (appearance == nil) {
-        return YES;
-    }
-    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
-        NSAppearanceNameDarkAqua,
-        NSAppearanceNameAqua,
-    ]];
-    return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
-}
-
 static NSAppearance *sm_sw_forced_appearance(uint8_t code) {
     if (code == SM_SETTINGS_APPEARANCE_DARK) {
         return [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -709,7 +698,6 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     SmSpring _ringAlpha;
 
     SmDisplayLinkDriver *_displayLink;
-    NSTimer *_disconnectTimer;
     id _screenParamsObserver;
 }
 
@@ -728,35 +716,15 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     [self releasePanelsNow];
 }
 
-- (void)removeScreenObserver {
-    if (_screenParamsObserver != nil) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_screenParamsObserver];
-        _screenParamsObserver = nil;
-    }
-}
-
 - (void)updateDisplayWatch:(BOOL)active {
     if (!active) {
-        sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
-        [self removeScreenObserver];
+        sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
         return;
     }
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
-        [weakSelf checkDisplayConnected];
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
+        [weakSelf handleScreenParametersChanged];
     });
-    if (_screenParamsObserver == nil) {
-        _screenParamsObserver = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-                        (void)note;
-                        @autoreleasepool {
-                            [weakSelf handleScreenParametersChanged];
-                        }
-                    }];
-    }
 }
 
 - (void)releasePanelsNow {
@@ -887,8 +855,8 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     if (!sm_is_main_thread()) {
         return;
     }
-    sm_displays_invalidate_uuid_cache();
     if (!_shown || _model == nil) {
+        [self checkDisplayConnected];
         return;
     }
     NSScreen *screen = nil;
@@ -1246,7 +1214,7 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     NSAppearance *forced = sm_sw_forced_appearance(model.appearance);
     _stagePanel.appearance = forced;
     _backdropPanel.appearance = forced;
-    _dark = sm_sw_is_dark_appearance(_stagePanel.effectiveAppearance);
+    _dark = sm_appearance_is_dark(_stagePanel.effectiveAppearance);
     [_backdropView applyDark:_dark];
 
     _backdropPanel.ignoresMouseEvents = NO;
@@ -1289,7 +1257,7 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     if (_model == nil || _layout == nil) {
         return;
     }
-    BOOL dark = sm_sw_is_dark_appearance(view.effectiveAppearance);
+    BOOL dark = sm_appearance_is_dark(view.effectiveAppearance);
     if (dark != _dark) {
         _dark = dark;
         [_backdropView applyDark:dark];
