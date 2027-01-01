@@ -132,6 +132,13 @@ priv fn worker_dispatch_is_restoring_or_pending(dispatch: WorkerDispatch) -> boo
     }
 }
 
+/// A restoration is running or pending and cannot yield to resume (only an idle pause-retry wait
+/// may be ended by resuming).
+priv fn worker_dispatch_blocks_resume(dispatch: WorkerDispatch) -> bool {
+    worker_dispatch_is_restoring_or_pending(dispatch)
+        && !worker_dispatch_is_pause_retry_due(dispatch)
+}
+
 /// An initial restoration pass has not started yet (unlike `RestoreRetryDue`, where a first pass
 /// already ran and ordinary inspection commands like `ctl debug` may run between retries).
 priv fn worker_dispatch_has_pending_initial_restore(dispatch: WorkerDispatch) -> bool {

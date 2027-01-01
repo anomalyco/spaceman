@@ -31,14 +31,13 @@ priv fn claim_hidden_tab_tile(
     incoming: spaceman.ObservedWindow,
     focused: Option<spaceman.PhysicalWindowId>,
     windows: [spaceman.ObservedWindow],
-    visible: [ResolvedWorkspace],
-    server_frames: std.BTreeMap<u32, spaceman.Rect>,
-    parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
+    context: AffinityPassContext,
     mut onscreen: CachedServerFrames,
 ) -> HiddenTabClaim needs { Backend } {
     if !is_unowned_tab_at(runtime, bundle_id, incoming, incoming.frame) {
         return .None
     }
+    let visible = context.visible.view_of()
     let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
     let incoming_id = incoming.id
     let incoming_frame = incoming.frame
@@ -55,16 +54,16 @@ priv fn claim_hidden_tab_tile(
         for window in runtime.workspaces.windows(workspace) {
             let retrying = pending_outgoing == .Some(window)
             if window.app != incoming_id.app
-                || (parked_before.contains(window) && !retrying)
+                || (context.parked_before.contains(window) && !retrying)
                 || runtime.workspaces.workspace_of(window) != .Some(workspace)
                 || (windows.any { observed => observed.id == window })
-                || !server_frames.contains(window.window_id)
+                || !context.server_frames.contains(window.window_id)
             {
                 continue
             }
             let last_frame: Option<spaceman.Rect> = match park_table_get(runtime.parked, window) {
                 .Some(frame) => .Some(frame)
-                .None => server_frames.get_cloned(window.window_id)
+                .None => context.server_frames.get_cloned(window.window_id)
             }
             let at_origin = match last_frame {
                 .Some(frame) => frame.position_approximately_equals(incoming_frame, tolerance)

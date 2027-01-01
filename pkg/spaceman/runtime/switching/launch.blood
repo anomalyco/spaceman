@@ -482,24 +482,30 @@ priv fn resolve_launch_disposition(
     }
 }
 
+/// Workspace targets considered when matching an observed window to a pending launch.
+@derive(Copy, Eq)
+priv struct PendingLaunchTargets {
+    priv launch: Option<spaceman.WorkspaceId>
+    priv routed: Option<spaceman.WorkspaceId>
+    priv expected: Option<spaceman.WorkspaceId>
+}
+
 /// Records the window claiming `app`'s pending launch so a rolled-back park retries the same window
 /// on the next cycle instead of losing the route to a visible sibling.
 priv fn note_pending_launch_window(
     mut runtime: WorkspaceRuntime,
     app: spaceman.ObservedApplication,
     window: spaceman.PhysicalWindowId,
-    launch_target: Option<spaceman.WorkspaceId>,
-    routed_target: Option<spaceman.WorkspaceId>,
-    expected_target: Option<spaceman.WorkspaceId>,
+    targets: PendingLaunchTargets,
     claim: AffinityClaim,
     mut launch_claimant: Option<spaceman.PhysicalWindowId>,
     mut launch_candidates: Vec<(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
 ) -> bool {
-    if launch_target.is_none() {
+    if targets.launch.is_none() {
         return false
     }
     let claimed_affinity = claim is .Claimed
-    if routed_target is .Some(target) && claimed_affinity {
+    if targets.routed is .Some(target) && claimed_affinity {
         let key = std.text.ascii_lower_str(app.bundle_id)
         match runtime.pending_launches.remove(key) {
             .Some(pending) => {
@@ -520,7 +526,7 @@ priv fn note_pending_launch_window(
         let expected: Option<spaceman.WorkspaceId> =
             match runtime.workspaces.workspace_of_any(window) {
             .Some(owned) => .Some(owned)
-            .None => expected_target
+            .None => targets.expected
         }
         if expected is .Some(target) {
             launch_candidates.push((app.bundle_id.clone(), window, target))

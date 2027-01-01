@@ -170,6 +170,121 @@ priv fn ModalRescueOutcome.settle_fullscreen_for_rescued_modal(
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum VisibleAppScanLimit {
+    First
+    FirstPerWorkspace
+    All
+}
+
+/// Filter for `visible_unhidden_app_windows_cached`.
+@derive(Copy, Eq, Show)
+priv struct VisibleAppWindowQuery {
+    priv app: spaceman.AppInstanceId
+    priv display: Option<spaceman.Rect> = .None
+    priv skip_scratchpad_on: Option<spaceman.WorkspaceId> = .None
+    priv limit: VisibleAppScanLimit = .All
+}
+
+/// One live, unhidden window of an app currently visible on a display.
+@derive(Copy, Eq, Show)
+priv struct VisibleAppWindow {
+    priv window: spaceman.PhysicalWindowId
+    priv display: spaceman.Rect
+    /// Visible workspace showing a non-pinned or Scratchpad window; `.None` for a pinned float.
+    priv workspace: Option<spaceman.WorkspaceId>
+}
+
+/// Shared scan over an app's currently visible, unhidden windows: non-pinned windows on `visible`
+/// workspaces, Scratchpad entries shown on those workspaces, and pinned floats across all slots
+/// resolved to their actual display (#561).
+priv fn visible_unhidden_app_windows_cached(
+    mut runtime: WorkspaceRuntime,
+    query: VisibleAppWindowQuery,
+    exclude: [spaceman.PhysicalWindowId],
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
+    mut server_frames: CachedServerFrames,
+    outputs: DisplayOutputs,
+) -> Vec<VisibleAppWindow> needs { Backend } {
+    let workspace_candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, spaceman.WorkspaceId)> = []
+    {
+        let scratchpad = runtime.workspaces.scratchpad()
+        for resolved in visible {
+            if query.display is .Some(target_display) && resolved.output != target_display {
+                continue
+            }
+            for window in runtime.workspaces.windows(resolved.workspace) {
+                if window.app == query.app
+                    && !modal_rescue_contains_window(exclude, window)
+                    && !stays_on_screen(runtime, window)
+                {
+                    workspace_candidates.push((window, resolved.output, resolved.workspace))
+                }
+            }
+            if query.skip_scratchpad_on != .Some(resolved.workspace) {
+                for entry in scratchpad.entries() {
+                    if entry.window.app == query.app
+                        && entry.shown_on == .Some(resolved.workspace)
+                        && !modal_rescue_contains_window(exclude, entry.window)
+                    {
+                        workspace_candidates.push((entry.window, resolved.output, resolved.workspace))
+                    }
+                }
+            }
+        }
+    }
+    let found: Vec<VisibleAppWindow> = []
+    let seen_workspaces: Vec<spaceman.WorkspaceId> = []
+    for (window, display, workspace) in workspace_candidates {
+        if query.limit is .FirstPerWorkspace && seen_workspaces.contains(workspace) {
+            continue
+        }
+        if is_visible_unhidden_window_cached(mut runtime, window, server_snapshot, mut server_frames) {
+            found.push(VisibleAppWindow { window, display, workspace: .Some(workspace) })
+            if query.limit is .First {
+                return found
+            }
+            if query.limit is .FirstPerWorkspace {
+                seen_workspaces.push(workspace)
+            }
+        }
+    }
+    // Unparked/restoring pinned floats stay visible on their actual display (#561).
+    let pinned_candidates: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in runtime.workspaces.windows(workspace) {
+            if window.app == query.app
+                && !modal_rescue_contains_window(exclude, window)
+                && stays_on_screen(runtime, window)
+            {
+                pinned_candidates.push((window, workspace))
+            }
+        }
+    }
+    for (window, home_workspace) in pinned_candidates {
+        if !is_visible_unhidden_window_cached(mut runtime, window, server_snapshot, mut server_frames) {
+            continue
+        }
+        let actual_display = pinned_window_display_cached(
+            mut runtime,
+            window,
+            home_workspace,
+            server_snapshot,
+            mut server_frames,
+            outputs,
+        )
+        if query.display is .Some(target_display) && actual_display != target_display {
+            continue
+        }
+        found.push(VisibleAppWindow { window, display: actual_display, workspace: .None })
+        if query.limit is .First {
+            return found
+        }
+    }
+    found
+}
+
 priv fn ModalRescueOutcome.clear_recently_restored_if_hidden_cached(
     mut runtime: WorkspaceRuntime,
     app: spaceman.AppInstanceId,
@@ -180,50 +295,20 @@ priv fn ModalRescueOutcome.clear_recently_restored_if_hidden_cached(
         return
     }
     let visible = visible_workspaces(runtime, outputs)
-    let scratchpad = runtime.workspaces.scratchpad()
+    let no_exclude: Vec<spaceman.PhysicalWindowId> = []
+    let hits = visible_unhidden_app_windows_cached(
+        mut runtime,
+        VisibleAppWindowQuery { app, limit: .FirstPerWorkspace },
+        no_exclude.view_of(),
+        visible.view_of(),
+        .None,
+        mut server_frames,
+        outputs,
+    )
     let visible_displays: Vec<spaceman.Rect> = []
-    for resolved in visible {
-        let workspace_windows: Vec<spaceman.PhysicalWindowId> = []
-        for window in runtime.workspaces.windows(resolved.workspace) {
-            if window.app == app && !stays_on_screen(runtime, window) {
-                workspace_windows.push(window)
-            }
-        }
-        for entry in scratchpad.entries() {
-            if entry.window.app == app && entry.shown_on == .Some(resolved.workspace) {
-                workspace_windows.push(entry.window)
-            }
-        }
-        let has_visible = for window in workspace_windows {
-            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
-                break true
-            }
-        } else {
-            false
-        }
-        if has_visible {
-            visible_displays.push(resolved.output)
-        }
-    }
-    // Unparked/restoring pinned floats stay visible on their actual display (#561).
-    for workspace in spaceman.WorkspaceId.all_slots() {
-        let pinned: Vec<spaceman.PhysicalWindowId> = []
-        for window in runtime.workspaces.windows(workspace) {
-            if window.app == app && stays_on_screen(runtime, window) {
-                pinned.push(window)
-            }
-        }
-        for window in pinned {
-            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
-                visible_displays.push(pinned_window_display_cached(
-                    mut runtime,
-                    window,
-                    workspace,
-                    .None,
-                    mut server_frames,
-                    outputs,
-                ))
-            }
+    for hit in hits {
+        if !visible_displays.contains(hit.display) {
+            visible_displays.push(hit.display)
         }
     }
     if visible_displays.is_empty() {
@@ -291,20 +376,29 @@ priv fn is_visible_unhidden_window(
     is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames)
 }
 
+/// Frontmost and focused Accessibility report passed into `resolve_cycle_focus_target`.
+@derive(Copy, Eq, Show)
+priv struct CycleFocusReport {
+    priv focused: Option<spaceman.PhysicalWindowId>
+    priv frontmost: Option<spaceman.AppInstanceId>
+    priv frontmost_match: FrontmostMatch
+    priv suppression: FocusSuppression
+}
+
 /// Resolves the cycle's off-screen unmanaged modal (if any) and target focus workspace.
 priv fn resolve_cycle_focus_target(
     mut runtime: WorkspaceRuntime,
-    suppression: FocusSuppression,
-    focused: Option<spaceman.PhysicalWindowId>,
-    frontmost: Option<spaceman.AppInstanceId>,
-    frontmost_match: FrontmostMatch,
+    report: CycleFocusReport,
     visible: [ResolvedWorkspace],
     server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
     mut already_rescued: std.BTreeSet<u32>,
     mut failed: u64,
     outputs: DisplayOutputs,
 ) -> (Option<(spaceman.PhysicalWindowId, spaceman.Rect)>, Option<spaceman.WorkspaceId>) needs { Backend } {
-    let suppressed = suppression is .Suppressed
+    let focused = report.focused
+    let frontmost = report.frontmost
+    let frontmost_match = report.frontmost_match
+    let suppressed = report.suppression is .Suppressed
     let offscreen_unmanaged_focus: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> =
         if !suppressed || focus_tracker_allows_modal_rescue_retry(runtime.focus) {
             detect_offscreen_focused_modal(
@@ -421,65 +515,27 @@ priv fn workspace_for_offscreen_modal(
     let app = modal.app
     if runtime.recently_restored_apps.get_cloned(app) is .Some((display, _)) {
         let connected = connected_display_for(display, outputs)
-        let scratchpad = runtime.workspaces.scratchpad()
-        let matching_visible: Vec<(spaceman.WorkspaceId, Vec<spaceman.PhysicalWindowId>)> = []
-        for resolved in visible {
-            if resolved.output != connected {
-                continue
+        let first_visible: Option<spaceman.WorkspaceId> = for resolved in visible {
+            if resolved.output == connected {
+                break .Some(resolved.workspace)
             }
-            let workspace_windows: Vec<spaceman.PhysicalWindowId> = []
-            for window in runtime.workspaces.windows(resolved.workspace) {
-                if window.app == app && !stays_on_screen(runtime, window) {
-                    workspace_windows.push(window)
-                }
-            }
-            for entry in scratchpad.entries() {
-                if entry.window.app == app && entry.shown_on == .Some(resolved.workspace) {
-                    workspace_windows.push(entry.window)
-                }
-            }
-            matching_visible.push((resolved.workspace, move workspace_windows))
+        } else {
+            .None
         }
-        let server_frames = cached_server_frames_default()
-        for entry in matching_visible {
-            let workspace = entry.0
-            for window in entry.1 {
-                if is_visible_unhidden_window_cached(
-                    mut runtime,
-                    window,
-                    server_snapshot,
-                    mut server_frames,
-                ) {
-                    return .Some(workspace)
-                }
-            }
-        }
-        if !matching_visible.is_empty() {
-            let active_workspace = matching_visible[0].0
-            for workspace in spaceman.WorkspaceId.all_slots() {
-                let pinned: Vec<spaceman.PhysicalWindowId> = []
-                for window in runtime.workspaces.windows(workspace) {
-                    if window.app == app && stays_on_screen(runtime, window) {
-                        pinned.push(window)
-                    }
-                }
-                for window in pinned {
-                    if is_visible_unhidden_window_cached(
-                        mut runtime,
-                        window,
-                        server_snapshot,
-                        mut server_frames,
-                    ) && pinned_window_display_cached(
-                        mut runtime,
-                        window,
-                        workspace,
-                        server_snapshot,
-                        mut server_frames,
-                        outputs,
-                    ) == connected {
-                        return .Some(active_workspace)
-                    }
-                }
+        if first_visible is .Some(active_workspace) {
+            let server_frames = cached_server_frames_default()
+            let no_exclude: Vec<spaceman.PhysicalWindowId> = []
+            let hits = visible_unhidden_app_windows_cached(
+                mut runtime,
+                VisibleAppWindowQuery { app, display: .Some(connected), limit: .First },
+                no_exclude.view_of(),
+                visible,
+                server_snapshot,
+                mut server_frames,
+                outputs,
+            )
+            if !hits.is_empty() {
+                return .Some(hits[0].workspace.unwrap_or(active_workspace))
             }
         }
     }
@@ -739,19 +795,29 @@ priv fn nearest_parked_workspace_for_modal(
     }
 }
 
-/// Rescues a single already-validated off-screen focused modal onto `target_display`, adding
-/// its window ID to `already_rescued` and settling visible Monocle `fullscreen_restore` on
-/// confirmed rescue so the parent tile does not steal focus back in the same cycle.
+/// Validated off-screen focused modal and its chosen rescue destination.
+@derive(Copy, Eq, Show)
+priv struct FocusedModalRescue {
+    priv window: spaceman.PhysicalWindowId
+    priv frame: spaceman.Rect
+    priv target_display: spaceman.Rect
+    priv focus_workspace: Option<spaceman.WorkspaceId>
+}
+
+/// Rescues a single already-validated off-screen focused modal onto `rescue.target_display`,
+/// adding its window ID to `already_rescued` and settling visible Monocle `fullscreen_restore`
+/// on confirmed rescue so the parent tile does not steal focus back in the same cycle.
 priv fn rescue_focused_modal(
     mut runtime: WorkspaceRuntime,
-    window: spaceman.PhysicalWindowId,
-    frame: spaceman.Rect,
-    target_display: spaceman.Rect,
-    focus_workspace: Option<spaceman.WorkspaceId>,
+    rescue: FocusedModalRescue,
     visible: [ResolvedWorkspace],
     outputs: DisplayOutputs,
     mut already_rescued: std.BTreeSet<u32>,
 ) -> u64 needs { Backend } {
+    let window = rescue.window
+    let frame = rescue.frame
+    let target_display = rescue.target_display
+    let focus_workspace = rescue.focus_workspace
     let screens = outputs.screens()
     if !is_offscreen_modal_geometry(frame, screens.view_of(), target_display) {
         if modal_rescue_any_screen_contains_center(screens.view_of(), frame) {

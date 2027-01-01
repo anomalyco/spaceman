@@ -27,6 +27,30 @@ priv struct MoveRollback {
     priv source_output: spaceman.Rect
 }
 
+/// Resolved source and destination context shared by `move_workspace_to_display` phases.
+priv struct MovePlan {
+    priv moved_workspace: spaceman.WorkspaceId
+    priv source_display_id: str
+    priv source_display_name: str
+    priv source_output: spaceman.Rect
+    priv target_display_id: str
+    priv target_display_name: str
+    priv target_output: spaceman.Rect
+    priv target_selector: spaceman.DisplaySelector
+    priv displaced: Option<spaceman.WorkspaceId>
+    priv source_replacement: Option<spaceman.WorkspaceId>
+}
+
+/// Mutable rollback and failure accumulator carried through `move_workspace_to_display` phases.
+priv struct MoveProgress {
+    priv state: MoveRollback
+    priv moved_floating_originals: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    priv parked_displaced: Vec<spaceman.PhysicalWindowId>
+    priv revealed_source: Vec<spaceman.PhysicalWindowId>
+    priv source_incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>
+    priv failed: u64
+}
+
 priv fn move_workspace_to_display(
     mut runtime: WorkspaceRuntime,
     move target: spaceman.DisplayTarget,
@@ -106,6 +130,18 @@ priv fn move_workspace_to_display(
         source_display_id,
         outputs,
     )
+    let plan = MovePlan {
+        moved_workspace
+        source_display_id: move source_display_id
+        source_display_name: move source_display_name
+        source_output
+        target_display_id: move target_display_id
+        target_display_name: move target_display_name
+        target_output
+        target_selector: move target_selector
+        displaced
+        source_replacement
+    }
 
     let frontmost_before = Backend.frontmost_application()
     let moved_windows_before = runtime.workspaces.windows(moved_workspace)
@@ -116,7 +152,7 @@ priv fn move_workspace_to_display(
     }
 
     let move_started = Backend.now()
-    let source_incoming: Vec<spaceman.PhysicalWindowId> = match source_replacement {
+    let source_incoming: Vec<spaceman.PhysicalWindowId> = match plan.source_replacement {
         .Some(workspace) => runtime.workspaces.windows(workspace)
         .None => []
     }
@@ -126,7 +162,7 @@ priv fn move_workspace_to_display(
             source_incoming_originals.insert(window, record.to_owned())
         }
     }
-    let displaced_outgoing: Vec<spaceman.PhysicalWindowId> = match displaced {
+    let displaced_outgoing: Vec<spaceman.PhysicalWindowId> = match plan.displaced {
         .Some(workspace) => runtime.workspaces.windows(workspace)
         .None => []
     }
@@ -138,7 +174,7 @@ priv fn move_workspace_to_display(
         }
     }
     Backend.log(
-        "move-workspace: workspace $moved_workspace ($source_display_name -> $target_display_name, source replacement $source_replacement, displaced $displaced)",
+        "move-workspace: workspace $moved_workspace (${plan.source_display_name} -> ${plan.target_display_name}, source replacement ${plan.source_replacement}, displaced ${plan.displaced})",
     )
 
     // Capture displaced child dialogs before Phase 1 reveals/relocates windows so a
@@ -147,411 +183,84 @@ priv fn move_workspace_to_display(
     let departing_displaced = capture_departing_app_dialogs(
         mut runtime,
         displaced_outgoing.view_of(),
-        target_output,
-        displaced,
+        plan.target_output,
+        plan.displaced,
         outputs,
     )
 
-    let empty_floats: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
-    let empty_windows: Vec<spaceman.PhysicalWindowId> = []
-    let unmoved_state = MoveRollback {
-        moved_workspace
-        relocation: .Unmoved
-        source_output
-    }
-    let relocated_state = MoveRollback {
-        moved_workspace
-        relocation: .Relocated
-        source_output
+    let progress = MoveProgress {
+        state: MoveRollback {
+            moved_workspace
+            relocation: .Unmoved
+            source_output: plan.source_output
+        }
+        moved_floating_originals: []
+        parked_displaced: []
+        revealed_source: []
+        source_incoming_originals: move source_incoming_originals
+        failed: 0
     }
 
     // Phase 1: reveal and lay out the source display's replacement workspace
     // beneath moved_workspace before moving anything off the source display.
-    let failed: u64 = 0
-    let restored_source: Vec<spaceman.PhysicalWindowId> = []
-    let excluded_source: Vec<spaceman.PhysicalWindowId> = []
-    for window in source_incoming {
-        if runtime_is_cancelled(runtime) {
-            MoveRollback.apply(
-                mut runtime,
-                unmoved_state,
-                empty_floats.view_of(),
-                empty_windows.view_of(),
-                restored_source.view_of(),
-                source_incoming_originals,
-                outputs,
-            )
-            fail .Cancelled
-        }
-        if !park_table_contains(runtime.parked, window) {
-            continue
-        }
-        match restore_incoming_window(mut runtime, window, outputs) {
-            .Applied => restored_source.push(window)
-            .Gone => {
-                if source_replacement is .Some(replacement)
-                    && !park_table_contains(runtime.parked, window)
-                {
-                    forget_window(mut runtime, replacement, window)
-                }
-                excluded_source.push(window)
-            }
-            outcome => {
-                if outcome is .Unavailable
-                    && park_table_contains(runtime.parked, window)
-                    && Backend.is_app_accessibility_blocked(window.app)
-                {
-                    Backend.log(
-                        "move-workspace: skipping $window; Accessibility is blocked for its app, recovery kept",
-                    )
-                    park_table_restore_written(mut runtime.parked, window, Backend.now())
-                    excluded_source.push(window)
-                    failed = failed + 1
-                    continue
-                }
-                restored_source.push(window)
-                Backend.log("move-workspace rollback: could not restore $window ($outcome)")
-                MoveRollback.apply(
-                    mut runtime,
-                    unmoved_state,
-                    empty_floats.view_of(),
-                    empty_windows.view_of(),
-                    restored_source.view_of(),
-                    source_incoming_originals,
-                    outputs,
-                )
-                if outcome == .Unavailable {
-                    let single: Vec<spaceman.PhysicalWindowId> = [window]
-                    rescue_blocking_modals(
-                        mut runtime,
-                        single.view_of(),
-                        .None,
-                        empty_windows.view_of(),
-                        .None,
-                        source_output,
-                        outputs,
-                    )
-                }
-                fail .Message(
-                    "Workspace $moved_workspace stayed on $source_display_name because the replacement workspace could not restore all of its windows",
-                )
-            }
-        }
-    }
-    if !excluded_source.is_empty() {
-        source_incoming.retain { window => !excluded_source.contains(window) }
-    }
-    if !wait_for_reveal(mut runtime, source_incoming.view_of(), outputs) {
-        let pending: Vec<spaceman.PhysicalWindowId> = []
-        for window in restored_source {
-            if park_table_contains(runtime.parked, window) {
-                pending.push(window)
-            }
-        }
-        MoveRollback.apply(
-            mut runtime,
-            unmoved_state,
-            empty_floats.view_of(),
-            empty_windows.view_of(),
-            restored_source.view_of(),
-            source_incoming_originals,
-            outputs,
-        )
-        if runtime_is_cancelled(runtime) {
-            fail .Cancelled
-        }
-        rescue_blocking_modals(
-            mut runtime,
-            pending.view_of(),
-            .None,
-            empty_windows.view_of(),
-            .None,
-            source_output,
-            outputs,
-        )
-        fail .Message(
-            "Workspace $moved_workspace stayed on $source_display_name because replacement windows did not finish restoring",
-        )
-    }
-
-    // A window minimized or hidden while the replacement was away stays
-    // set aside, as on an explicit switch (#496, #682).
-    if source_replacement is .Some(replacement) {
-        let set_aside = release_set_aside(mut runtime, replacement, mut source_incoming)
-        restored_source.retain { window =>
-            !set_aside.contains(window) && source_incoming.contains(window)
-        }
-    }
-
-    if source_replacement is .Some(replacement) {
-        let source_layout = layout_workspace(mut runtime, replacement, source_output)
-        let source_only_ax_blocked = !runtime_is_cancelled(runtime)
-            && source_layout.blocked
-            && MoveRollback.layout_only_ax_blocked(source_layout)
-        if source_only_ax_blocked {
-            Backend.log(
-                "move-workspace: replacement workspace ${replacement.to_str()} goes ahead without Accessibility-blocked tiles",
-            )
-        } else if runtime_is_cancelled(runtime) || source_layout.blocked {
-            if !runtime_is_cancelled(runtime) {
-                Backend.log(
-                    "move-workspace rollback: replacement workspace ${replacement.to_str()} layout blocked (cut_short=${source_layout.cut_short}, gone=${source_layout.gone}, unavailable=${source_layout.unavailable})",
-                )
-            }
-            MoveRollback.apply(
-                mut runtime,
-                unmoved_state,
-                empty_floats.view_of(),
-                empty_windows.view_of(),
-                source_incoming.view_of(),
-                source_incoming_originals,
-                outputs,
-            )
-            if runtime_is_cancelled(runtime) {
-                fail .Cancelled
-            }
-            let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
-            for window in source_layout.unavailable {
-                if !Backend.is_app_accessibility_blocked(window.app) {
-                    rescue_blockers.push(window)
-                }
-            }
-            rescue_blocking_modals(
-                mut runtime,
-                rescue_blockers.view_of(),
-                .Some(restored_source.view_of()),
-                empty_windows.view_of(),
-                .None,
-                source_output,
-                outputs,
-            )
-            fail .Message(
-                "Workspace $moved_workspace stayed on $source_display_name because replacement windows could not be laid out",
-            )
-        }
-        failed = failed + source_layout.failed
-        let surviving = runtime.workspaces.windows(replacement)
-        restored_source.retain { window => surviving.contains(window) }
-    }
+    let restored_source = MoveRollback.reveal_source_replacement(
+        mut runtime,
+        plan,
+        mut progress,
+        move source_incoming,
+        outputs,
+    )?
 
     // Phase 2: lay out moved_workspace on the target display (beneath any
     // displaced workspace) and relocate its on-screen floating windows.
-    if runtime.config.has_display_gaps()
-        && outputs.spacing_for(runtime.config, source_output)
-            != outputs.spacing_for(runtime.config, target_output)
-    {
-        let _ = runtime.exact_spacing_workspaces.insert(moved_workspace)
-    }
-    let moved_layout = layout_workspace(mut runtime, moved_workspace, target_output)
-    let moved_only_ax_blocked = !runtime_is_cancelled(runtime)
-        && moved_layout.blocked
-        && MoveRollback.layout_only_ax_blocked(moved_layout)
-    if moved_only_ax_blocked {
-        Backend.log(
-            "move-workspace: workspace ${moved_workspace.to_str()} goes ahead without Accessibility-blocked tiles",
-        )
-    } else if runtime_is_cancelled(runtime) || moved_layout.blocked {
-        if !runtime_is_cancelled(runtime) {
-            Backend.log(
-                "move-workspace rollback: workspace ${moved_workspace.to_str()} layout blocked (cut_short=${moved_layout.cut_short}, gone=${moved_layout.gone}, unavailable=${moved_layout.unavailable})",
-            )
-        }
-        MoveRollback.apply(
-            mut runtime,
-            relocated_state,
-            empty_floats.view_of(),
-            empty_windows.view_of(),
-            source_incoming.view_of(),
-            source_incoming_originals,
-            outputs,
-        )
-        if runtime_is_cancelled(runtime) {
-            fail .Cancelled
-        }
-        fail .Message(
-            "Workspace $moved_workspace stayed on $source_display_name because its windows could not be laid out on $target_display_name",
-        )
-    }
-    failed = failed + moved_layout.failed
-
     let display_frames = outputs.frames()
-    let moved_floating_originals: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
-    for window in moved_floating {
-        if park_table_contains(runtime.parked, window) {
-            continue
-        }
-        if runtime_is_cancelled(runtime) {
-            MoveRollback.apply(
-                mut runtime,
-                relocated_state,
-                moved_floating_originals.view_of(),
-                empty_windows.view_of(),
-                source_incoming.view_of(),
-                source_incoming_originals,
-                outputs,
-            )
-            fail .Cancelled
-        }
-        let frame = match try Backend.frame(window) {
-            .Ok(ax_frame) => match Backend.window_server_frame(window) {
-                .Some(server_frame) => server_frame
-                .None => ax_frame
-            }
-            .Err(.Gone) => {
-                forget_window(mut runtime, moved_workspace, window)
-                continue
-            }
-            .Err(.Unavailable) => {
-                if Backend.is_app_accessibility_blocked(window.app) {
-                    Backend.log(
-                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
-                    )
-                    failed = failed + 1
-                    continue
-                }
-                MoveRollback.apply(
-                    mut runtime,
-                    relocated_state,
-                    moved_floating_originals.view_of(),
-                    empty_windows.view_of(),
-                    source_incoming.view_of(),
-                    source_incoming_originals,
-                    outputs,
-                )
-                fail .Message(
-                    "Workspace $moved_workspace stayed on $source_display_name because a floating window could not be moved",
-                )
-            }
-        }
-        // A float taller than a display it was carried to has its center
-        // off every display; it is on the display it covers most (#403).
-        if display_for_frame(frame, display_frames.view_of()) != .Some(source_output) {
-            continue
-        }
-        let target_frame = translate_frame_to_output(frame, source_output, target_output)
-        moved_floating_originals.push((window, frame))
-        match Backend.set_position(window, target_frame) {
-            .Applied => {}
-            .Gone => {
-                let _ = moved_floating_originals.try_pop()
-                forget_window(mut runtime, moved_workspace, window)
-            }
-            outcome => {
-                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
-                    let _ = moved_floating_originals.try_pop()
-                    Backend.log(
-                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
-                    )
-                    failed = failed + 1
-                    continue
-                }
-                MoveRollback.apply(
-                    mut runtime,
-                    relocated_state,
-                    moved_floating_originals.view_of(),
-                    empty_windows.view_of(),
-                    source_incoming.view_of(),
-                    source_incoming_originals,
-                    outputs,
-                )
-                fail .Message(
-                    "Workspace $moved_workspace stayed on $source_display_name because a floating window could not be moved",
-                )
-            }
-        }
-    }
+    MoveRollback.relocate_moved_workspace(
+        mut runtime,
+        plan,
+        mut progress,
+        moved_floating.view_of(),
+        display_frames.view_of(),
+        outputs,
+    )?
 
     // Phase 3: park the displaced workspace's windows on the target display.
-    let parked_displaced: Vec<spaceman.PhysicalWindowId> = []
-    for window in displaced_outgoing {
-        if runtime_is_cancelled(runtime) {
-            MoveRollback.apply(
-                mut runtime,
-                relocated_state,
-                moved_floating_originals.view_of(),
-                parked_displaced.view_of(),
-                source_incoming.view_of(),
-                source_incoming_originals,
-                outputs,
-            )
-            fail .Cancelled
-        }
-        match park_window_with_capture(mut runtime, window, target_output, .Keep, outputs, .Skip) {
-            .Applied => parked_displaced.push(window)
-            .Gone => {
-                if displaced is .Some(displaced_workspace) {
-                    let _ = retire_gone_window(mut runtime, displaced_workspace, window)
-                }
-            }
-            outcome => {
-                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
-                    if park_table_contains(runtime.parked, window) {
-                        Backend.log(
-                            "move-workspace: leaving $window parked; Accessibility is blocked for its app",
-                        )
-                        park_table_park_issued(mut runtime.parked, window, Backend.now())
-                    } else {
-                        Backend.log(
-                            "move-workspace: leaving $window unparked; Accessibility is blocked for its app",
-                        )
-                    }
-                    failed = failed + 1
-                    continue
-                }
-                Backend.log("move-workspace rollback: could not park $window ($outcome)")
-                MoveRollback.apply(
-                    mut runtime,
-                    relocated_state,
-                    moved_floating_originals.view_of(),
-                    parked_displaced.view_of(),
-                    source_incoming.view_of(),
-                    source_incoming_originals,
-                    outputs,
-                )
-                fail .Message(
-                    "Workspace $moved_workspace stayed on $source_display_name because a window could not be parked",
-                )
-            }
-        }
-    }
+    MoveRollback.park_displaced_workspace(
+        mut runtime,
+        plan,
+        mut progress,
+        displaced_outgoing.view_of(),
+        outputs,
+    )?
 
     // Phase 4: persist the assignment in config.toml before committing
     // in-memory state so a config save failure rolls back cleanly.
-    if (try Backend.persist_workspace_monitor(moved_workspace, target_selector)) is .Err(error) {
+    if (try Backend.persist_workspace_monitor(moved_workspace, plan.target_selector)) is .Err(error) {
         Backend.log(
             "move-workspace rollback: could not persist config for workspace $moved_workspace: $error",
         )
-        MoveRollback.apply(
-            mut runtime,
-            relocated_state,
-            moved_floating_originals.view_of(),
-            parked_displaced.view_of(),
-            source_incoming.view_of(),
-            source_incoming_originals,
-            outputs,
-        )
+        MoveRollback.apply(mut runtime, progress, outputs)
         fail .Message(
-            "Workspace $moved_workspace stayed on $source_display_name because config could not be saved: $error",
+            "Workspace $moved_workspace stayed on ${plan.source_display_name} because config could not be saved: $error",
         )
     }
 
-    runtime.config.set_workspace_monitor(moved_workspace, target_selector)
+    runtime.config.set_workspace_monitor(moved_workspace, plan.target_selector)
     runtime.workspaces.move_to_display(
         moved_workspace,
-        target_selector,
-        source_replacement,
+        plan.target_selector,
+        plan.source_replacement,
     )
     // The target lane's own active workspace may not be the one shown: a
     // UUID selector and `secondary` can name the same display.
-    if displaced is .Some(shown) {
-        if runtime.workspaces.assignment(shown) != target_selector {
-            runtime.workspaces.set_previous(target_selector, shown)
+    if plan.displaced is .Some(shown) {
+        if runtime.workspaces.assignment(shown) != plan.target_selector {
+            runtime.workspaces.set_previous(plan.target_selector, shown)
         }
     }
-    runtime.workspaces.bring_forward(target_display_id, target_selector)
-    match source_replacement {
+    runtime.workspaces.bring_forward(plan.target_display_id, plan.target_selector)
+    match plan.source_replacement {
         .Some(replacement) => {
-            runtime.workspaces.show_on(source_display_id, replacement)
+            runtime.workspaces.show_on(plan.source_display_id, replacement)
             if runtime.workspaces.deck(replacement).is_monocle() {
                 if runtime.workspaces.preferred_focus(replacement) is .Some(front) {
                     if !Backend.confirms_set_aside(front) {
@@ -560,56 +269,33 @@ priv fn move_workspace_to_display(
                 }
             }
         }
-        .None => runtime.workspaces.forget_display_front(source_display_id)
+        .None => runtime.workspaces.forget_display_front(plan.source_display_id)
     }
 
-    // Translate any floating window still waiting on a pending recovery frame
-    // from the old display onto the new display so restore lands there (#286, #304).
-    let restored_moved_floating: Vec<spaceman.PhysicalWindowId> = []
-    for window in moved_floating {
-        let .Some(recovery) = park_table_get(runtime.parked, window) else {
-            continue
-        }
-        let current = match park_table_summon_destination(runtime.parked, window) {
-            .Some(summon) => restore_target(runtime, summon)
-            .None => recovery
-        }
-        if display_for_frame(current, display_frames.view_of()) == .Some(source_output) {
-            let relocated = translate_frame_to_output(current, source_output, target_output)
-            let _ = record_recovery(mut runtime, window, relocated)
-            park_table_move_summon(mut runtime.parked, window, relocated)
-        }
-        let outcome = restore_incoming_window(mut runtime, window, outputs)
-        let restored_or_reachable = match outcome {
-            .Applied => true
-            .Unavailable => !runtime.inaccessible_since.contains(window)
-                && !Backend.is_app_accessibility_blocked(window.app)
-            _ => false
-        }
-        if !Backend.confirms_set_aside(window) && restored_or_reachable {
-            restored_moved_floating.push(window)
-        }
-        match outcome {
-            .Applied => {}
-            .Gone => {
-                if !park_table_contains(runtime.parked, window) {
-                    forget_window(mut runtime, moved_workspace, window)
-                }
-            }
-            _ => {
-                failed = failed + 1
-            }
-        }
-    }
-    record_parked_app_dialogs(mut runtime, move departing_displaced, parked_displaced.view_of())
-    failed = failed + reconcile_moved_workspace_modals(
+    let restored_moved_floating = MoveRollback.restore_pending_moved_floats(
         mut runtime,
-        restored_source.view_of(),
-        restored_moved_floating.view_of(),
-        parked_displaced.view_of(),
-        moved_workspace,
-        source_output,
-        target_output,
+        plan,
+        mut progress,
+        moved_floating.view_of(),
+        display_frames.view_of(),
+        outputs,
+    )
+    record_parked_app_dialogs(
+        mut runtime,
+        move departing_displaced,
+        progress.parked_displaced.view_of(),
+    )
+    let parked_displaced = std.mem.replace(mut progress.parked_displaced, [])
+    progress.failed = progress.failed + reconcile_moved_workspace_modals(
+        mut runtime,
+        MovedWorkspaceModals {
+            restored_source: move restored_source
+            restored_moved_floating: move restored_moved_floating
+            parked_displaced: move parked_displaced
+            moved_workspace
+            source_output: plan.source_output
+            target_output: plan.target_output
+        },
         outputs,
     )
 
@@ -627,18 +313,365 @@ priv fn move_workspace_to_display(
         mut runtime,
         .Explicit,
         moved_workspace,
-        target_output,
+        plan.target_output,
         outcome,
         outputs,
     )
     persist_workspace_state_if_changed(mut runtime)?
     let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(move_started, Backend.now()))
     Backend.log(
-        "move-workspace complete: workspace $moved_workspace -> $target_display_name in ${elapsed_ms}ms",
+        "move-workspace complete: workspace $moved_workspace -> ${plan.target_display_name} in ${elapsed_ms}ms",
     )
-    let status = runtime_status(runtime, failed, outputs)
-    status.hud = .Some(hud_for(runtime, moved_workspace, .Workspace, displaced, outputs))
+    let status = runtime_status(runtime, progress.failed, outputs)
+    status.hud = .Some(hud_for(runtime, moved_workspace, .Workspace, plan.displaced, outputs))
     status
+}
+
+priv fn MoveRollback.reveal_source_replacement(
+    mut runtime: WorkspaceRuntime,
+    plan: MovePlan,
+    mut progress: MoveProgress,
+    move source_incoming: Vec<spaceman.PhysicalWindowId>,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } fails { Error } {
+    let restored_source: Vec<spaceman.PhysicalWindowId> = []
+    let excluded_source: Vec<spaceman.PhysicalWindowId> = []
+    for window in source_incoming {
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(mut runtime, progress, outputs)
+            fail .Cancelled
+        }
+        if !park_table_contains(runtime.parked, window) {
+            continue
+        }
+        match restore_incoming_window(mut runtime, window, outputs) {
+            .Applied => {
+                restored_source.push(window)
+                progress.revealed_source.push(window)
+            }
+            .Gone => {
+                if plan.source_replacement is .Some(replacement)
+                    && !park_table_contains(runtime.parked, window)
+                {
+                    forget_window(mut runtime, replacement, window)
+                }
+                excluded_source.push(window)
+            }
+            outcome => {
+                if outcome is .Unavailable
+                    && park_table_contains(runtime.parked, window)
+                    && Backend.is_app_accessibility_blocked(window.app)
+                {
+                    Backend.log(
+                        "move-workspace: skipping $window; Accessibility is blocked for its app, recovery kept",
+                    )
+                    park_table_restore_written(mut runtime.parked, window, Backend.now())
+                    excluded_source.push(window)
+                    progress.failed = progress.failed + 1
+                    continue
+                }
+                restored_source.push(window)
+                progress.revealed_source.push(window)
+                Backend.log("move-workspace rollback: could not restore $window ($outcome)")
+                MoveRollback.apply(mut runtime, progress, outputs)
+                if outcome == .Unavailable {
+                    rescue_blocking_modals(
+                        mut runtime,
+                        BlockingModalRescue {
+                            windows: [window]
+                            output: plan.source_output
+                        },
+                        outputs,
+                    )
+                }
+                fail .Message(
+                    "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because the replacement workspace could not restore all of its windows",
+                )
+            }
+        }
+    }
+    if !excluded_source.is_empty() {
+        source_incoming.retain { window => !excluded_source.contains(window) }
+    }
+    if !wait_for_reveal(mut runtime, source_incoming.view_of(), outputs) {
+        let pending: Vec<spaceman.PhysicalWindowId> = []
+        for window in restored_source {
+            if park_table_contains(runtime.parked, window) {
+                pending.push(window)
+            }
+        }
+        MoveRollback.apply(mut runtime, progress, outputs)
+        if runtime_is_cancelled(runtime) {
+            fail .Cancelled
+        }
+        rescue_blocking_modals(
+            mut runtime,
+            BlockingModalRescue {
+                windows: move pending
+                output: plan.source_output
+            },
+            outputs,
+        )
+        fail .Message(
+            "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because replacement windows did not finish restoring",
+        )
+    }
+
+    // A window minimized or hidden while the replacement was away stays
+    // set aside, as on an explicit switch (#496, #682).
+    if plan.source_replacement is .Some(replacement) {
+        let set_aside = release_set_aside(mut runtime, replacement, mut source_incoming)
+        restored_source.retain { window =>
+            !set_aside.contains(window) && source_incoming.contains(window)
+        }
+    }
+    progress.revealed_source = move source_incoming
+
+    if plan.source_replacement is .Some(replacement) {
+        let source_layout = layout_workspace(mut runtime, replacement, plan.source_output)
+        let source_only_ax_blocked = !runtime_is_cancelled(runtime)
+            && source_layout.blocked
+            && MoveRollback.layout_only_ax_blocked(source_layout)
+        if source_only_ax_blocked {
+            Backend.log(
+                "move-workspace: replacement workspace ${replacement.to_str()} goes ahead without Accessibility-blocked tiles",
+            )
+        } else if runtime_is_cancelled(runtime) || source_layout.blocked {
+            if !runtime_is_cancelled(runtime) {
+                Backend.log(
+                    "move-workspace rollback: replacement workspace ${replacement.to_str()} layout blocked (cut_short=${source_layout.cut_short}, gone=${source_layout.gone}, unavailable=${source_layout.unavailable})",
+                )
+            }
+            MoveRollback.apply(mut runtime, progress, outputs)
+            if runtime_is_cancelled(runtime) {
+                fail .Cancelled
+            }
+            let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
+            for window in source_layout.unavailable {
+                if !Backend.is_app_accessibility_blocked(window.app) {
+                    rescue_blockers.push(window)
+                }
+            }
+            rescue_blocking_modals(
+                mut runtime,
+                BlockingModalRescue {
+                    windows: move rescue_blockers
+                    required_in: .Some(move restored_source)
+                    output: plan.source_output
+                },
+                outputs,
+            )
+            fail .Message(
+                "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because replacement windows could not be laid out",
+            )
+        }
+        progress.failed = progress.failed + source_layout.failed
+        let surviving = runtime.workspaces.windows(replacement)
+        restored_source.retain { window => surviving.contains(window) }
+    }
+    restored_source
+}
+
+priv fn MoveRollback.relocate_moved_workspace(
+    mut runtime: WorkspaceRuntime,
+    plan: MovePlan,
+    mut progress: MoveProgress,
+    moved_floating: [spaceman.PhysicalWindowId],
+    display_frames: [spaceman.Rect],
+    outputs: DisplayOutputs,
+) needs { Backend } fails { Error } {
+    progress.state.relocation = .Relocated
+    if runtime.config.has_display_gaps()
+        && outputs.spacing_for(runtime.config, plan.source_output)
+            != outputs.spacing_for(runtime.config, plan.target_output)
+    {
+        let _ = runtime.exact_spacing_workspaces.insert(plan.moved_workspace)
+    }
+    let moved_layout = layout_workspace(mut runtime, plan.moved_workspace, plan.target_output)
+    let moved_only_ax_blocked = !runtime_is_cancelled(runtime)
+        && moved_layout.blocked
+        && MoveRollback.layout_only_ax_blocked(moved_layout)
+    if moved_only_ax_blocked {
+        Backend.log(
+            "move-workspace: workspace ${plan.moved_workspace.to_str()} goes ahead without Accessibility-blocked tiles",
+        )
+    } else if runtime_is_cancelled(runtime) || moved_layout.blocked {
+        if !runtime_is_cancelled(runtime) {
+            Backend.log(
+                "move-workspace rollback: workspace ${plan.moved_workspace.to_str()} layout blocked (cut_short=${moved_layout.cut_short}, gone=${moved_layout.gone}, unavailable=${moved_layout.unavailable})",
+            )
+        }
+        MoveRollback.apply(mut runtime, progress, outputs)
+        if runtime_is_cancelled(runtime) {
+            fail .Cancelled
+        }
+        fail .Message(
+            "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because its windows could not be laid out on ${plan.target_display_name}",
+        )
+    }
+    progress.failed = progress.failed + moved_layout.failed
+
+    for window in moved_floating {
+        if park_table_contains(runtime.parked, window) {
+            continue
+        }
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(mut runtime, progress, outputs)
+            fail .Cancelled
+        }
+        let frame = match try Backend.frame(window) {
+            .Ok(ax_frame) => match Backend.window_server_frame(window) {
+                .Some(server_frame) => server_frame
+                .None => ax_frame
+            }
+            .Err(.Gone) => {
+                forget_window(mut runtime, plan.moved_workspace, window)
+                continue
+            }
+            .Err(.Unavailable) => {
+                if Backend.is_app_accessibility_blocked(window.app) {
+                    Backend.log(
+                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
+                    )
+                    progress.failed = progress.failed + 1
+                    continue
+                }
+                MoveRollback.apply(mut runtime, progress, outputs)
+                fail .Message(
+                    "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because a floating window could not be moved",
+                )
+            }
+        }
+        // A float taller than a display it was carried to has its center
+        // off every display; it is on the display it covers most (#403).
+        if display_for_frame(frame, display_frames) != .Some(plan.source_output) {
+            continue
+        }
+        let target_frame = translate_frame_to_output(frame, plan.source_output, plan.target_output)
+        progress.moved_floating_originals.push((window, frame))
+        match Backend.set_position(window, target_frame) {
+            .Applied => {}
+            .Gone => {
+                let _ = progress.moved_floating_originals.try_pop()
+                forget_window(mut runtime, plan.moved_workspace, window)
+            }
+            outcome => {
+                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                    let _ = progress.moved_floating_originals.try_pop()
+                    Backend.log(
+                        "move-workspace: skipping floating $window; Accessibility is blocked for its app",
+                    )
+                    progress.failed = progress.failed + 1
+                    continue
+                }
+                MoveRollback.apply(mut runtime, progress, outputs)
+                fail .Message(
+                    "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because a floating window could not be moved",
+                )
+            }
+        }
+    }
+}
+
+priv fn MoveRollback.park_displaced_workspace(
+    mut runtime: WorkspaceRuntime,
+    plan: MovePlan,
+    mut progress: MoveProgress,
+    displaced_outgoing: [spaceman.PhysicalWindowId],
+    outputs: DisplayOutputs,
+) needs { Backend } fails { Error } {
+    for window in displaced_outgoing {
+        if runtime_is_cancelled(runtime) {
+            MoveRollback.apply(mut runtime, progress, outputs)
+            fail .Cancelled
+        }
+        match park_window_with_capture(
+            mut runtime,
+            window,
+            plan.target_output,
+            .Keep,
+            outputs,
+            .Skip,
+        ) {
+            .Applied => progress.parked_displaced.push(window)
+            .Gone => {
+                if plan.displaced is .Some(displaced_workspace) {
+                    let _ = retire_gone_window(mut runtime, displaced_workspace, window)
+                }
+            }
+            outcome => {
+                if outcome is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                    if park_table_contains(runtime.parked, window) {
+                        Backend.log(
+                            "move-workspace: leaving $window parked; Accessibility is blocked for its app",
+                        )
+                        park_table_park_issued(mut runtime.parked, window, Backend.now())
+                    } else {
+                        Backend.log(
+                            "move-workspace: leaving $window unparked; Accessibility is blocked for its app",
+                        )
+                    }
+                    progress.failed = progress.failed + 1
+                    continue
+                }
+                Backend.log("move-workspace rollback: could not park $window ($outcome)")
+                MoveRollback.apply(mut runtime, progress, outputs)
+                fail .Message(
+                    "Workspace ${plan.moved_workspace} stayed on ${plan.source_display_name} because a window could not be parked",
+                )
+            }
+        }
+    }
+}
+
+/// Translate any floating window still waiting on a pending recovery frame from the old display
+/// onto the new display so restore lands there (#286, #304).
+priv fn MoveRollback.restore_pending_moved_floats(
+    mut runtime: WorkspaceRuntime,
+    plan: MovePlan,
+    mut progress: MoveProgress,
+    moved_floating: [spaceman.PhysicalWindowId],
+    display_frames: [spaceman.Rect],
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
+    let restored_moved_floating: Vec<spaceman.PhysicalWindowId> = []
+    for window in moved_floating {
+        let .Some(recovery) = park_table_get(runtime.parked, window) else {
+            continue
+        }
+        let current = match park_table_summon_destination(runtime.parked, window) {
+            .Some(summon) => restore_target(runtime, summon)
+            .None => recovery
+        }
+        if display_for_frame(current, display_frames) == .Some(plan.source_output) {
+            let relocated =
+                translate_frame_to_output(current, plan.source_output, plan.target_output)
+            let _ = record_recovery(mut runtime, window, relocated)
+            park_table_move_summon(mut runtime.parked, window, relocated)
+        }
+        let outcome = restore_incoming_window(mut runtime, window, outputs)
+        let restored_or_reachable = match outcome {
+            .Applied => true
+            .Unavailable => !runtime.inaccessible_since.contains(window)
+                && !Backend.is_app_accessibility_blocked(window.app)
+            _ => false
+        }
+        if !Backend.confirms_set_aside(window) && restored_or_reachable {
+            restored_moved_floating.push(window)
+        }
+        match outcome {
+            .Applied => {}
+            .Gone => {
+                if !park_table_contains(runtime.parked, window) {
+                    forget_window(mut runtime, plan.moved_workspace, window)
+                }
+            }
+            _ => {
+                progress.failed = progress.failed + 1
+            }
+        }
+    }
+    restored_moved_floating
 }
 
 priv fn focused_visible_workspace(
@@ -977,58 +1010,32 @@ priv fn MoveRollback.pick_source_replacement(
 
 priv fn MoveRollback.apply(
     mut runtime: WorkspaceRuntime,
-    state: MoveRollback,
-    moved_floating_originals: [(spaceman.PhysicalWindowId, spaceman.Rect)],
-    parked_displaced: [spaceman.PhysicalWindowId],
-    revealed_source: [spaceman.PhysicalWindowId],
-    source_incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    progress: MoveProgress,
     outputs: DisplayOutputs,
 ) needs { Backend } {
     let previous_cancel = set_cancel_policy(mut runtime, .Uninterruptible)
     guard_reported_focus(mut runtime)
-    for window in parked_displaced {
+    for window in progress.parked_displaced {
         let _ = restore_window(mut runtime, window)
     }
-    if state.relocation is .Relocated {
-        let _ = layout_workspace(mut runtime, state.moved_workspace, state.source_output)
-        for (window, original) in moved_floating_originals {
+    if progress.state.relocation is .Relocated {
+        let _ = layout_workspace(
+            mut runtime,
+            progress.state.moved_workspace,
+            progress.state.source_output,
+        )
+        for (window, original) in progress.moved_floating_originals {
             let _ = Backend.set_position(window, original)
         }
     }
-    for window in revealed_source {
-        if source_incoming_originals.get_cloned(window) is .Some(original) {
-            if !reinstate_parked(mut runtime, window, original) {
-                Backend.log("rollback reinstate_parked failed for $window")
-            }
-        }
-        let outcome = park_window_with_capture(
-            mut runtime,
-            window,
-            state.source_output,
-            .Keep,
-            outputs,
-            .Skip,
-        )
-        if outcome is .Gone {
-            retire_rollback_gone_window(mut runtime, window)
-            continue
-        }
-        if !(outcome is .Applied) {
-            let _ = park_from_recovery(mut runtime, window, state.source_output, outputs)
-        }
-        park_table_park_issued(mut runtime.parked, window, Backend.now())
-    }
-    // Clear `.Restoring` on any replacement parked window skipped as per-app
-    // Accessibility-blocked (excluded from `revealed_source`) so rollback leaves it
-    // settled with its durable recovery frame intact.
-    for window in source_incoming_originals.keys_cloned() {
-        if !switching_contains_window(revealed_source, window)
-            && park_table_is_restoring(runtime.parked, window)
-            && Backend.is_app_accessibility_blocked(window.app)
-        {
-            park_table_park_issued(mut runtime.parked, window, Backend.now())
-        }
-    }
+    rollback_revealed_windows(
+        mut runtime,
+        progress.revealed_source.view_of(),
+        progress.source_incoming_originals,
+        progress.state.source_output,
+        outputs,
+        .Quiet,
+    )
     let _ = set_cancel_policy(mut runtime, previous_cancel)
 }
 

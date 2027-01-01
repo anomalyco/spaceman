@@ -1052,11 +1052,12 @@ test "space_transition: small scaled thumbnails and transient edge pushed tiles 
             let visible = visible_workspaces(runtime, outputs)
             let failed: u64 = 0
             let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+            let server_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(server_frames)
             recover_stranded_visible(
                 mut runtime,
                 outputs,
                 visible.view_of(),
-                server_frames,
+                server_view,
                 mut failed,
             )
             Backend.TestControl.advance(spaceman.duration_from_secs(3))
@@ -1265,7 +1266,8 @@ test "space_transition: one pixel hidpi rounding still recovers stranded tiles a
         let visible = visible_workspaces(runtime, outputs)
         let failed: u64 = 0
         let _ = park_inactive(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
-        recover_stranded_visible(mut runtime, outputs, visible.view_of(), server_frames, mut failed)
+        let server_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(server_frames)
+        recover_stranded_visible(mut runtime, outputs, visible.view_of(), server_view, mut failed)
 
         assert park_table_reparks(runtime.parked, drifted_parked) == 1
         assert test_frame_of(stranded_tile) == outputs.main().frame

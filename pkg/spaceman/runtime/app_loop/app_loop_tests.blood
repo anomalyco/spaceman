@@ -3145,6 +3145,34 @@ test "app_loop: worker disconnect teardown runs once without churning UI or stat
     }
 }
 
+test "app_loop: worker disconnect clears stale window operation failure and stop-scoped state" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+
+        let _ = status_worker_update(mut agent.last_error, .Clear, .Ok(2))
+        assert agent.last_error == .Some(window_operations_failed_status(2))
+        setup_requests_note_pending_start(mut agent.setup, .Manual)
+        agent.space_hold_until = .Some(spaceman.instant_add(
+            LoopHost.now(),
+            spaceman.duration_from_secs(5),
+        ))
+        AppLoopSuite.update_host { mut s =>
+            s.session_locked = true
+        }
+
+        LoopHost.TestControl.set_worker_disconnected(.On)
+        assert agent.tick() == .Continue
+        assert agent.exit_intent == .None
+        assert agent.last_error == .None
+        assert setup_requests_take_pending_start(mut agent.setup) == .Automatic
+        assert agent.space_hold_until == .None
+        assert !LoopHost.take_session_locked()
+        assert !LoopHost.TestControl.is_worker_cancelled()
+        assert LoopHost.TestControl.current_status_text() == .Some("Worker stopped unexpectedly")
+    }
+}
+
 test "app_loop: disabled trackpad swipe is ignored without preempting in-flight retile" {
     provide { LoopHost.Memory, AppLoopInputPort.Memory } {
         let init = app_loop_test_init()

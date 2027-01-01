@@ -377,7 +377,6 @@ test "lookup, secure input count, empty keymap, defaults catalog, and command me
     assert built_in_action_default("focus left") == .Some((.Base, .Character(std.text.Char('h'))))
     assert built_in_action_default("float") == .Some((.Shifted, .Code(0x31)))
     assert built_in_action_default("pin").is_none()
-    assert shifted_character(.Character(std.text.Char('='))).is_none()
 
     let display_cmd = Shortcuts.Command.parse("  move-workspace   Studio Display  ")?
     assert display_cmd == .Some(.MoveWorkspace(.Selector(.Preferred("Studio Display"))))

@@ -277,20 +277,26 @@ priv fn SwitchBatch.write_permits(
     discard_unmoved_permits(mut runtime, move unmoved)
 }
 
-/// Undo a partially applied switch: bring the outgoing windows back and hide any incoming windows
-/// that were already revealed.
-priv fn rollback_switch(
+/// Whether `rollback_revealed_windows` logs non-`.Applied` re-park outcomes.
+@derive(Copy, Eq)
+priv enum RollbackParkLog {
+    Log
+    Quiet
+}
+
+/// Reinstate and re-park windows already revealed by a switch or workspace move being rolled back,
+/// and clear `.Restoring` on any incoming parked window skipped as per-app Accessibility-blocked
+/// (excluded from `revealed`) so rollback leaves it settled with its durable recovery frame intact.
+priv fn rollback_revealed_windows(
     mut runtime: WorkspaceRuntime,
-    move parked_outgoing: Vec<spaceman.PhysicalWindowId>,
     revealed: [spaceman.PhysicalWindowId],
-    incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
     output: spaceman.Rect,
     outputs: DisplayOutputs,
+    logging: RollbackParkLog,
 ) needs { Backend } {
-    guard_reported_focus(mut runtime)
-    let _ = restore_windows(mut runtime, move parked_outgoing)
     for window in revealed {
-        if incoming_originals.get_view(window) is .Some(original) {
+        if originals.get_view(window) is .Some(original) {
             if !reinstate_parked(mut runtime, window, original) {
                 Backend.log("rollback reinstate_parked failed for $window")
             }
@@ -298,7 +304,7 @@ priv fn rollback_switch(
         // A pending restore may land after rollback. Supersede that write even when its recovery
         // entry has not yet been retired.
         let outcome = park_window_with_capture(mut runtime, window, output, .Keep, outputs, .Skip)
-        if !(outcome is .Applied) {
+        if logging is .Log && !(outcome is .Applied) {
             Backend.log("rollback park: $window ($outcome)")
         }
         if outcome is .Gone {
@@ -317,10 +323,7 @@ priv fn rollback_switch(
         // summoning it, so it settles like any park and heal leaves it alone (#329).
         park_table_park_issued(mut runtime.parked, window, Backend.now())
     }
-    // Clear `.Restoring` on any incoming parked window `restore_incoming` skipped as per-app
-    // Accessibility-blocked (excluded from `revealed`) so a rolled-back switch leaves it settled
-    // with its durable recovery frame intact.
-    for window in incoming_originals.keys_cloned() {
+    for window in originals.keys_cloned() {
         if !switching_contains_window(revealed, window)
             && park_table_is_restoring(runtime.parked, window)
             && Backend.is_app_accessibility_blocked(window.app)
@@ -328,4 +331,19 @@ priv fn rollback_switch(
             park_table_park_issued(mut runtime.parked, window, Backend.now())
         }
     }
+}
+
+/// Undo a partially applied switch: bring the outgoing windows back and hide any incoming windows
+/// that were already revealed.
+priv fn rollback_switch(
+    mut runtime: WorkspaceRuntime,
+    move parked_outgoing: Vec<spaceman.PhysicalWindowId>,
+    revealed: [spaceman.PhysicalWindowId],
+    incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) needs { Backend } {
+    guard_reported_focus(mut runtime)
+    let _ = restore_windows(mut runtime, move parked_outgoing)
+    rollback_revealed_windows(mut runtime, revealed, incoming_originals, output, outputs, .Log)
 }

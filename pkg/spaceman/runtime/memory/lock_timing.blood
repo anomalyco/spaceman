@@ -1,0 +1,261 @@
+/// Session-lock timer pausing and application departure tracking for window-memory relaunch recall.
+namespace spaceman.runtime
+
+priv fn departed_app_window_start(entry: DepartedApp) -> Option<std.time.Instant> {
+    match entry.lock_state {
+        .Unlocked => .Some(entry.at)
+        .UnlockedAt { at } => .Some(at)
+        .Locked => .None
+    }
+}
+
+/// Retention horizon while locked for not-yet-promoted departures so an earlier queued
+/// `NoteSessionLocked` edge arriving behind an in-flight worker cycle can still promote a departure
+/// that was live when the session locked. Genuinely stale candidates are pruned on unlock (or once
+/// past this bound, in addition to `MAX_DEPARTED_APPS`).
+priv fn memory_locked_departure_retain_window() -> std.time.Duration {
+    spaceman.duration_from_ms(RELAUNCH_WINDOW_SECS * 1_000 + RELAUNCH_SWEEP_LAG_MAX_MS)
+}
+
+priv fn departed_app_matches_locked_launch(
+    entry: DepartedApp,
+    launched_at: u64,
+    now: std.time.Instant,
+    relaunch_window: std.time.Duration,
+) -> bool {
+    if launched_at > 0 && entry.unix_ms > 0 {
+        let earliest_ok = std.u64.saturating_add(
+            launched_at,
+            RELAUNCH_LAUNCH_SKEW_MS,
+        ) >= entry.earliest_unix_ms
+        let latest_ok = launched_at <= std.u64.saturating_add(
+            entry.unix_ms,
+            RELAUNCH_WINDOW_SECS * 1_000,
+        )
+        earliest_ok && latest_ok
+    } else {
+        spaceman.duration_lt(spaceman.elapsed_since(entry.at, now), relaunch_window)
+    }
+}
+
+priv fn memory_session_locked() -> bool needs { Backend } {
+    Backend.screen_locked() || Backend.displays_asleep()
+}
+
+priv fn memory_shift_past_lock(
+    opened: std.time.Instant,
+    locked_at: std.time.Instant,
+    now: std.time.Instant,
+) -> std.time.Instant {
+    let pause_from = if spaceman.instant_lt(locked_at, opened) { opened } else { locked_at }
+    spaceman.instant_add(opened, spaceman.elapsed_since(pause_from, now))
+}
+
+/// Records that the session entered a locked or display-asleep span at `at`, keeping the earliest
+/// start instant when already locked, deferring an unseen open startup recall window, and pausing
+/// still-live departure timers without touching Accessibility or disk.
+priv fn memory_note_session_locked(mut runtime: WorkspaceRuntime, at: std.time.Instant) {
+    let earliest = spaceman.instant_optional_min(runtime.memory.lock_started_at, .Some(at))
+    runtime.memory.lock_started_at = earliest
+    let .Some(locked_at) = earliest else {
+        return
+    }
+    if !runtime.memory.startup_deferred_by_lock
+        && runtime.memory.seen_bundles.is_empty()
+        && runtime.memory.started_at is .Some(started)
+        && spaceman.duration_lt(
+            spaceman.elapsed_since(started, locked_at),
+            spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+        )
+    {
+        runtime.memory.startup_deferred_by_lock = true
+    }
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    let retain_window = memory_locked_departure_retain_window()
+    for bundle_id in runtime.memory.departed.keys_cloned() {
+        let .Some(entry) = runtime.memory.departed.get_cloned(bundle_id) else {
+            continue
+        }
+        if departed_app_window_start(entry) is .Some(start) {
+            let age = spaceman.elapsed_since(start, locked_at)
+            if spaceman.duration_lt(age, relaunch_window) {
+                let updated = entry
+                updated.lock_state = .Locked
+                runtime.memory.departed.insert(bundle_id.clone(), updated)
+            } else if spaceman.duration_ge(age, retain_window) {
+                let _ = runtime.memory.departed.remove(bundle_id)
+            }
+        }
+    }
+}
+
+/// Defers the startup recall window and pauses live departure timers across a locked screen or
+/// sleeping displays, resuming only once unlocked and observing a snapshot that is not entirely
+/// `Unavailable` (avoiding a split-second unlock race with a stale locked snapshot).
+priv fn memory_sync_session_lock(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let now = Backend.now()
+    if memory_session_locked() {
+        memory_note_session_locked(mut runtime, now)
+        return
+    }
+    let observation_all_unavailable = !observation.applications.is_empty()
+        && observation.applications.all { application => application is .Unavailable }
+    if observation_all_unavailable {
+        return
+    }
+    let lock_started = runtime.memory.lock_started_at
+    runtime.memory.lock_started_at = .None
+    if runtime.memory.startup_deferred_by_lock {
+        runtime.memory.startup_deferred_by_lock = false
+        runtime.memory.started_at = .Some(now)
+    } else if lock_started is .Some(locked_at)
+        && runtime.memory.started_at is .Some(started)
+        && spaceman.duration_lt(
+            spaceman.elapsed_since(started, locked_at),
+            spaceman.duration_from_secs(RECALL_WINDOW_SECS),
+        )
+    {
+        runtime.memory.started_at = .Some(memory_shift_past_lock(started, locked_at, now))
+    }
+    if lock_started is .Some(locked_at) {
+        for app in runtime.memory.recalls.keys_cloned() {
+            if runtime.memory.recalls.remove(app) is .Some(recall) {
+                recall.opened = memory_shift_past_lock(recall.opened, locked_at, now)
+                runtime.memory.recalls.insert(app, move recall)
+            }
+        }
+    }
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    for bundle_id in runtime.memory.departed.keys_cloned() {
+        let .Some(entry) = runtime.memory.departed.get_cloned(bundle_id) else {
+            continue
+        }
+        if entry.lock_state is .Locked {
+            let updated = entry
+            updated.lock_state = .UnlockedAt { at: now }
+            runtime.memory.departed.insert(bundle_id.clone(), updated)
+        } else if departed_app_window_start(entry) is .Some(start)
+            && spaceman.duration_ge(spaceman.elapsed_since(start, now), relaunch_window)
+        {
+            let _ = runtime.memory.departed.remove(bundle_id)
+        }
+    }
+}
+
+/// Record that an instance quit, so a new instance of its bundle soon after is treated as a
+/// relaunch.
+priv fn note_departure(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) needs { Backend } {
+    let _ = runtime.memory.considered.remove(app)
+    let _ = runtime.memory.bundle_probed.remove(app)
+    let _ = runtime.memory.seeded_bundles.remove(app)
+    if runtime.memory.bundles.remove(app) is .Some(bundle_id)
+        && memory_is_rememberable_bundle_id(bundle_id)
+    {
+        let lock_state: DepartureLockState =
+            if memory_session_locked() || runtime.memory.lock_started_at.is_some() {
+                .Locked
+            } else {
+                .Unlocked
+            }
+        let now_unix = Backend.unix_millis()
+        let last = runtime.memory.last_departure_sweep_unix_ms
+        let floor = std.u64.saturating_sub(now_unix, RELAUNCH_SWEEP_LAG_MAX_MS)
+        let earliest_unix_ms = if last > 0 && last <= now_unix {
+            if last < floor { floor } else { last }
+        } else {
+            now_unix
+        }
+        let entry = DepartedApp {
+            at: Backend.now()
+            earliest_unix_ms
+            unix_ms: now_unix
+            lock_state
+        }
+        runtime.memory.departed.insert(move bundle_id, entry)
+        memory_evict_oldest_departed(mut runtime.memory.departed)
+    }
+}
+
+/// The native snapshot never reports a quit app; it simply stops listing it. Note the departure
+/// of every known instance that is absent and no longer running, whichever workspace its windows
+/// were on.
+priv fn note_absent_departures(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for application in observation.applications {
+        let _ = present.insert(application.app_id())
+    }
+    let known = runtime.memory.bundles.keys_cloned()
+    for app in known {
+        if !present.contains(app) && !Backend.is_process_running(app) {
+            // A failed incarnation lookup is not proof of exit while the window server still lists
+            // one of the app's windows (#735).
+            let owned = runtime_owned_windows(runtime, app)
+            if float_liveness_server_lists_any(owned.view_of()) {
+                continue
+            }
+            note_departure(mut runtime, app)
+        }
+    }
+    runtime.memory.last_departure_sweep_unix_ms = Backend.unix_millis()
+}
+
+/// Every window currently bound to a slot, floating, or parked for `app`.
+priv fn runtime_owned_windows(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+) -> Vec<spaceman.PhysicalWindowId> {
+    let windows: Vec<spaceman.PhysicalWindowId> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for slot in runtime.workspaces.engine(workspace).slots() {
+            if slot.belongs_to(app) {
+                windows.push(slot.identity_window())
+            }
+        }
+    }
+    for (window, _) in runtime.workspaces.floating_entries() {
+        if window.app == app {
+            windows.push(window)
+        }
+    }
+    for window in park_table_keys(runtime.parked) {
+        if window.app == app && !windows.contains(window) {
+            windows.push(window)
+        }
+    }
+    windows
+}
+
+priv fn memory_evict_oldest_departed(
+    mut departed: std.BTreeMap<str, DepartedApp>,
+) {
+    while departed.len() > MAX_DEPARTED_APPS {
+        let oldest_key: Option<str> = .None
+        let oldest_at: Option<std.time.Instant> = .None
+        for bundle_id in departed.keys_cloned() {
+            let .Some(entry) = departed.get_cloned(bundle_id) else {
+                continue
+            }
+            let replace = match oldest_at {
+                .Some(current) => spaceman.instant_lt(entry.at, current)
+                .None => true
+            }
+            if replace {
+                oldest_key = .Some(bundle_id.clone())
+                oldest_at = .Some(entry.at)
+            }
+        }
+        let .Some(oldest_bundle) = move oldest_key else {
+            break
+        }
+        let _ = departed.remove(oldest_bundle)
+    }
+}

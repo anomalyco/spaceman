@@ -89,19 +89,18 @@ priv fn sweep_floating_apps(
     }
 }
 
-/// Reconciles owned floating windows of an app whose snapshot is `Complete`.
+/// Reconciles owned floating windows of an app whose snapshot is `Complete`, returning incoming
+/// float-tab windows held pending recovery-record persistence.
 priv fn sweep_complete_app_floats(
     mut runtime: WorkspaceRuntime,
     app: spaceman.ObservedApplication,
     focused: Option<spaceman.PhysicalWindowId>,
     windows: [spaceman.ObservedWindow],
-    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
-    server_frames: std.BTreeMap<u32, spaceman.Rect>,
-    mut onscreen_frames: CachedServerFrames,
-    mut handoff_recheck: Option<std.time.Instant>,
-    mut pending_tab_holds: std.BTreeSet<spaceman.PhysicalWindowId>,
+    context: AffinityPassContext,
+    mut state: AffinityPassState,
     mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
-) needs { Backend } {
+) -> std.BTreeSet<spaceman.PhysicalWindowId> needs { Backend } {
+    let pending_tab_holds = std.BTreeSet.new<spaceman.PhysicalWindowId>()
     let floating_windows = runtime.workspaces.floating_windows_for_app(app.id)
     for window in floating_windows {
         let pending_summon = park_table_summon_destination(runtime.parked, window).is_some()
@@ -111,7 +110,7 @@ priv fn sweep_complete_app_floats(
             let _ = runtime.omitted_windows.remove(window)
             continue
         }
-        if server_frames.contains(window.window_id) && Backend.confirms_set_aside(window) {
+        if context.server_frames.contains(window.window_id) && Backend.confirms_set_aside(window) {
             // Minimized (Cmd+M) or its app hidden (Cmd+H): set aside, not closed. It keeps its
             // float, so restoring it brings it back floating (#699).
             note_set_aside_app(mut runtime, window.app)
@@ -124,7 +123,7 @@ priv fn sweep_complete_app_floats(
             window,
             focused,
             windows,
-            server_frames,
+            context.server_frames,
         ) {
             .HandedOff => {
                 // The tab group now shows another tab, which keeps the float (#747).
@@ -145,46 +144,50 @@ priv fn sweep_complete_app_floats(
         } else if omitted_float_is_on_another_desktop(
             mut runtime,
             window,
-            server_frames,
-            mut onscreen_frames,
+            context.server_frames,
+            mut state.onscreen_frames,
         ) {
             // Left on the desktop a Space slide left; its omission entry remembers that until the
             // window is observed again (#768).
         } else if omitted_float_awaits_incoming_tab(
             mut runtime,
             window,
-            server_frames,
-            mut handoff_recheck,
+            context.server_frames,
+            mut state.holds.recheck,
             mut window_owners,
         ) {
             // Ordered out while another tab of its group is still settling (#765).
-        } else if server_snapshot.is_some()
-            && !omitted_float_is_settling(
+        } else if context.has_server_snapshot {
+            let recheck = state.holds.recheck
+            let settling = omitted_float_is_settling(
                 mut runtime,
                 window,
-                mut onscreen_frames,
-                mut handoff_recheck,
+                mut state.onscreen_frames,
+                mut recheck,
             )
-        {
-            Backend.log("forget floating $window: not observed and not parked")
-            let is_manual =
-                runtime.workspaces.residency(window) is .Some(.Floating { cause: .Manual, .. })
-            let on_screen = match onscreen_frames.frames {
-                .Some(.Some(frames)) => frames.contains(window.window_id)
-                _ => false
-            }
-            let manual_on_screen = is_manual && on_screen
-            let pinned = runtime.workspaces.is_pinned_by_hand(window)
-            float_liveness_retire_window(mut runtime, window)
-            if manual_on_screen {
-                note_settled_omission(
-                    mut runtime,
-                    window,
-                    SettledOmissionFlags { manual_float: true, pinned },
-                )
+            state.holds.recheck = recheck
+            if !settling {
+                Backend.log("forget floating $window: not observed and not parked")
+                let is_manual =
+                    runtime.workspaces.residency(window) is .Some(.Floating { cause: .Manual, .. })
+                let on_screen = match state.onscreen_frames.frames {
+                    .Some(.Some(frames)) => frames.contains(window.window_id)
+                    _ => false
+                }
+                let manual_on_screen = is_manual && on_screen
+                let pinned = runtime.workspaces.is_pinned_by_hand(window)
+                float_liveness_retire_window(mut runtime, window)
+                if manual_on_screen {
+                    note_settled_omission(
+                        mut runtime,
+                        window,
+                        SettledOmissionFlags { manual_float: true, pinned },
+                    )
+                }
             }
         }
     }
+    pending_tab_holds
 }
 
 /// Hidden workspaces are not reconciled, so an app that quit while its windows were parked would

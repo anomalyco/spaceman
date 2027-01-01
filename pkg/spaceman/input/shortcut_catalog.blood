@@ -851,16 +851,6 @@ priv fn ShortcutRecorder.key_name(
     .Some(lowercased_unicode(scalar_to_str(character)))
 }
 
-priv fn ShortcutRecorder.logical_key(key: Key) -> LogicalKey {
-    match key {
-        .Character(character) => .Character(character)
-        .Number(number) => .Semantic(.Workspace(number))
-        .Code(0x30) => .Semantic(.Tab)
-        .Code(0x31) => .Semantic(.Space)
-        .Code(code) => .Semantic(.KeyCode(code))
-    }
-}
-
 priv fn ShortcutRecorder.shifted_twin(
     chord: Chord,
     layout: Option<view KeyboardLayout>,
@@ -868,15 +858,10 @@ priv fn ShortcutRecorder.shifted_twin(
     if !chord.modifiers.shift {
         return .None
     }
-    let from_layout: Option<std.text.Char> = match layout {
-        .Some(active) => active.shifted(ShortcutRecorder.logical_key(chord.key))
-        .None => .None
+    let .Some(active) = layout else {
+        return .None
     }
-    let resolved: Option<std.text.Char> = match from_layout {
-        .Some(character) => .Some(character)
-        .None => shifted_character(chord.key)
-    }
-    let .Some(typed) = resolved else {
+    let .Some(typed) = active.shifted(shortcut_logical_key(chord.key)) else {
         return .None
     }
     if std.text.is_alphanumeric(typed) || std.text.is_whitespace(typed) {

@@ -889,15 +889,12 @@ test "modal_rescue: set-aside window in restore_visible and blocking rollback do
 
         // Same window passed to rescue_blocking_modals must also be skipped.
         let outputs = test_outputs()
-        let targets: Vec<spaceman.PhysicalWindowId> = [min_ws1]
-        let excluded: Vec<spaceman.PhysicalWindowId> = []
         rescue_blocking_modals(
             mut rt,
-            targets.view_of(),
-            .None,
-            excluded.view_of(),
-            .None,
-            outputs.main().frame,
+            BlockingModalRescue {
+                windows: [min_ws1]
+                output: outputs.main().frame
+            },
             outputs,
         )
         assert Backend.TestControl.frame_of(modal_ws2) == .Some(offscreen)

@@ -1,0 +1,167 @@
+/// Bundle-identifier seeding, probing, and eligibility for window memory.
+namespace spaceman.runtime
+
+/// Seeds `runtime.memory.bundles` and empty restored `known_apps` placeholders via
+/// `Backend.app_bundle_id` for apps whose bundle ID is not yet known because Accessibility was
+/// unavailable (locked screen, hidden, off-Space, or `APIDisabled`).
+///
+/// Known, parked, and owned apps accept any non-empty, non-`"unknown"` bundle ID. Non-owned
+/// `Unavailable` apps are recorded only when `runtime.memory.memory` already remembers their bundle
+/// ID so a double-restart while locked still records the intermediate departure without polluting
+/// `bundles` with unrelated processes.
+priv fn seed_missing_app_bundles(
+    mut runtime: WorkspaceRuntime,
+    observation: spaceman.NativeObservation,
+) needs { Backend } {
+    let tracked = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for known in runtime.known_apps {
+        for app in known.keys_cloned() {
+            let _ = tracked.insert(app)
+        }
+    }
+    for window in park_table_keys(runtime.parked) {
+        let _ = tracked.insert(window.app)
+    }
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for app in runtime.workspaces.app_instances(workspace) {
+            let _ = tracked.insert(app)
+        }
+    }
+    for (window, _) in runtime.workspaces.floating_entries() {
+        let _ = tracked.insert(window.app)
+    }
+    let present = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let complete_with_bundle = std.BTreeSet.new<spaceman.AppInstanceId>()
+    let unavailable = std.BTreeSet.new<spaceman.AppInstanceId>()
+    for application in observation.applications {
+        let _ = present.insert(application.app_id())
+        match application {
+            .Complete { app, .. } => {
+                if !app.bundle_id.is_empty() {
+                    let _ = complete_with_bundle.insert(app.id)
+                }
+            }
+            .Unavailable { app, .. } => {
+                if !tracked.contains(app) {
+                    let _ = unavailable.insert(app)
+                }
+            }
+            .Terminated => {}
+        }
+    }
+    for app in runtime.memory.bundle_probed.keys_cloned() {
+        if !tracked.contains(app) && !present.contains(app) && !Backend.is_process_running(app) {
+            let _ = runtime.memory.bundle_probed.remove(app)
+        }
+    }
+    for app in tracked.to_vec_cloned() {
+        if !complete_with_bundle.contains(app) {
+            memory_probe_app_bundle(mut runtime, app, .AnyValid)
+        }
+    }
+    for app in unavailable.to_vec_cloned() {
+        memory_probe_app_bundle(mut runtime, app, .RememberedOnly)
+    }
+}
+
+priv fn memory_has_bundle(state: MemoryState, app: spaceman.AppInstanceId) -> bool {
+    match state.bundles.get_view(app) {
+        .Some(existing) => !existing.is_empty()
+        .None => false
+    }
+}
+
+/// Records `bundle_id` for `app` and backfills any empty `known_apps` placeholder left by
+/// workspace-state restoration.
+priv fn memory_record_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+) {
+    runtime.memory.bundles.insert(app, bundle_id.clone())
+    if !bundle_id.is_empty() {
+        for known in mut runtime.known_apps {
+            let needs_backfill = match known.get_view(app) {
+                .Some(existing) => existing.is_empty()
+                .None => false
+            }
+            if needs_backfill {
+                known.insert(app, bundle_id.clone())
+            }
+        }
+    }
+}
+
+/// Seeds `bundle_id` for an app discovered by a side probe (rather than a `Complete` observation),
+/// backfilling empty `known_apps` placeholders and holding window-memory recording when saved
+/// memory carries a title or document until the app yields a `Complete` snapshot with a managed
+/// window.
+priv fn memory_seed_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+) {
+    if bundle_id.is_empty()
+        || bundle_id == "unknown"
+        || memory_has_bundle(runtime.memory, app)
+    {
+        return
+    }
+    memory_record_app_bundle(mut runtime, app, bundle_id)
+    let _ = runtime.memory.seeded_bundles.insert(app)
+}
+
+priv fn memory_probe_app_bundle(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    scope: BundleSeedScope,
+) needs { Backend } {
+    if memory_has_bundle(runtime.memory, app) {
+        return
+    }
+    let now = Backend.now()
+    let attempts: u8 = match runtime.memory.bundle_probed.get_cloned(app) {
+        .Some(.Done) => return
+        .Some(.RememberedOnlySkipped) => {
+            if scope == .RememberedOnly {
+                return
+            }
+            0
+        }
+        .Some(.RetryAfter { at, attempts }) => {
+            if spaceman.instant_lt(now, at) {
+                return
+            }
+            attempts
+        }
+        .None => 0
+    }
+    let .Some(bundle_id) = Backend.app_bundle_id(app) else {
+        let next = attempts + 1
+        let state: BundleProbeState = if next < BUNDLE_PROBE_MAX_ATTEMPTS {
+            .RetryAfter {
+                at: spaceman.instant_add(now, spaceman.duration_from_secs(BUNDLE_PROBE_RETRY_SECS))
+                attempts: next
+            }
+        } else {
+            .Done
+        }
+        runtime.memory.bundle_probed.insert(app, state)
+        return
+    }
+    if scope == .RememberedOnly && runtime.memory.memory.get(bundle_id).is_none() {
+        runtime.memory.bundle_probed.insert(app, .RememberedOnlySkipped)
+        return
+    }
+    runtime.memory.bundle_probed.insert(app, .Done)
+    memory_seed_app_bundle(mut runtime, app, bundle_id)
+}
+
+/// Bare executables without a macOS bundle identifier all observe as `"unknown"`. Pooling them
+/// under one placement-memory key would make unrelated programs recall each other's workspaces as
+/// relaunches.
+priv fn memory_is_rememberable_bundle_id(bundle_id: str) -> bool {
+    !bundle_id.is_empty()
+        && bundle_id.len() <= spaceman.MEMORY_MAX_BUNDLE_ID_LEN
+        && bundle_id != "unknown"
+}

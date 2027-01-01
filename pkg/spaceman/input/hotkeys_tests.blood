@@ -853,3 +853,51 @@ test "sided option_key registers german option-layer punctuation chords and rout
     assert !uses_sided_option_tap(.Left, SHIFT_KEY)
     assert !uses_sided_option_tap(.Left, 0u32)
 }
+
+test "default hotkey plan registers every built-in action in priority order" {
+    let layout = sample_hotkey_layout()
+    let enabled: [WorkspaceId; 1] = [WorkspaceId.one()]
+    let plan = HotkeyPlan.build(layout, enabled, Shortcuts.default())?
+    assert plan.warnings().is_empty()
+
+    let expected: [str; 17] = [
+        "focus left",
+        "move window left",
+        "focus down",
+        "move window down",
+        "focus up",
+        "move window up",
+        "focus right",
+        "move window right",
+        "toggle fullscreen layout",
+        "toggle floating window",
+        "toggle layout",
+        "cycle workspace windows",
+        "cycle workspace windows backward",
+        "workspace back-and-forth",
+        "move workspace to next display",
+        "shrink layout",
+        "grow layout",
+    ]
+    assert BUILT_IN_ACTION_DEFAULTS.len() == expected.len()
+    let registrations = plan.registrations()
+    assert registrations.len() == 2 + expected.len()
+    assert registrations[0].description == "switch workspace 1"
+    assert registrations[1].description == "move window to workspace 1"
+    let idx: u64 = 0
+    for entry in BUILT_IN_ACTION_DEFAULTS {
+        let .Some(command) = Shortcuts.Command.parse(entry.command)? else {
+            assert false
+            return
+        }
+        assert registrations[2 + idx].description == expected[idx]
+        assert registrations[2 + idx].description == command.description()
+        assert registrations[2 + idx].action == command.to_worker_action()
+        let want_mods = match entry.shift {
+            .Base => OPTION_KEY
+            .Shifted => OPTION_KEY | SHIFT_KEY
+        }
+        assert registrations[2 + idx].modifiers == want_mods
+        idx += 1
+    }
+}

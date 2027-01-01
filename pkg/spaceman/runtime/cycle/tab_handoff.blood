@@ -258,9 +258,7 @@ priv fn defer_default_float_for_tab(
     focused: Option<spaceman.PhysicalWindowId>,
     windows: [spaceman.ObservedWindow],
     visible: [ResolvedWorkspace],
-    mut onscreen: CachedServerFrames,
-    mut holds: HandoffHolds,
-    mut deferred: std.BTreeSet<spaceman.PhysicalWindowId>,
+    mut state: AffinityPassState,
 ) -> Option<FrozenWindowAffinity> needs { Backend } {
     let routes_all =
         route_home.is_some() && runtime.config.routes_every_window(app.bundle_id, window)
@@ -270,7 +268,7 @@ priv fn defer_default_float_for_tab(
             return .Some(.CurrentDisplay)
         }
         if hold_tab_handoff(mut runtime, window, focused, windows, visible) is .Some(deadline) {
-            return .Some(handoff_holds_record(mut holds, window.id, deadline))
+            return .Some(handoff_holds_record(mut state.holds, window.id, deadline))
         }
         return .None
     }
@@ -296,7 +294,7 @@ priv fn defer_default_float_for_tab(
             false
         }
         if has_missing_or_unresolved {
-            let _ = deferred.insert(window.id)
+            let _ = state.deferred_default_floats.insert(window.id)
             return .Some(.CurrentDisplay)
         }
     }
@@ -306,11 +304,11 @@ priv fn defer_default_float_for_tab(
         focused,
         windows,
         visible,
-        mut onscreen,
+        mut state.onscreen_frames,
     ) else {
         return .None
     }
-    .Some(handoff_holds_record(mut holds, window.id, deadline))
+    .Some(handoff_holds_record(mut state.holds, window.id, deadline))
 }
 
 /// Turns any `deferred_default_floats` candidate that reconciliation emitted as a brand-new

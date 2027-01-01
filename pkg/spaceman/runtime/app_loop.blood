@@ -540,39 +540,15 @@ priv fn agent_drain_results(
                     return .None
                 }
                 agent.worker_disconnect_handled = true
-                agent_release_hotkeys(mut agent)
-                input_queue_clear(mut agent.pending_inputs)
-                agent.retile_before_input = false
-                agent.retile_in_flight = .None
-                gesture_tracker_clear(mut agent.gesture_tracker)
-                agent.worker_gesture_in_flight = false
+                AppLoop.teardown_automatic(mut agent, .WorkerDisconnected)
                 agent.switch_in_flight = .None
                 agent.user_switch_in_flight = false
-                agent_reset_window_overlay(mut agent)
                 agent.window_overlay.in_flight_generation = .None
-                agent_set_drag_outline(mut agent, .None)
-                agent_clear_ghost_displays(mut agent)
-                agent_clear_focus_cues(mut agent)
-                agent.scrub_displays = .None
-                agent.switcher_snapshot = .None
-                builtin_display_clear_auto_pause(mut agent.builtin_display)
-                LoopHost.set_status_automatic(.Off)
-                agent.automatic = false
-                agent_cancel_active_scrub(mut agent)
-                agent_sync_swipe_monitor(mut agent)
-                agent_sync_option_click_guard(mut agent)
-                agent_sync_command_tab(mut agent)
                 worker_dispatch_reset_disconnected(mut agent.worker)
                 agent.pending_restart = .None
-                agent.pending_automatic_start = false
-                agent.session_lock_noted = false
-                agent.pending_session_lock_at = .None
                 agent.next_restore_retry = .None
                 agent.inaccessible_restore_backoff =
                     spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
-                agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
-                agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
-                agent.ui_dirty = true
                 if agent.exit_intent.is_some() {
                     agent_cancel_unavailable_exit(mut agent)
                 } else {
@@ -851,7 +827,20 @@ priv fn agent_paused_status(agent: AppLoop) -> str {
     }
 }
 
+@derive(Copy, Eq)
+priv enum AutomaticStopCause {
+    Requested
+    WorkerDisconnected
+}
+
 priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    AppLoop.teardown_automatic(mut agent, .Requested)
+}
+
+priv fn AppLoop.teardown_automatic(
+    mut agent: AppLoop,
+    cause: AutomaticStopCause,
+) needs { LoopHost, spaceman.InputPort } {
     status_clear_window_operations_failed(mut agent.last_error)
     agent.automatic = false
     agent_cancel_active_scrub(mut agent)
@@ -861,7 +850,9 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     agent.pending_automatic_start = false
     let _ = setup_requests_take_pending_start(mut agent.setup)
     builtin_display_clear_auto_pause(mut agent.builtin_display)
-    LoopHost.set_cancelled(.On)
+    if cause is .Requested {
+        LoopHost.set_cancelled(.On)
+    }
     agent_release_hotkeys(mut agent)
     agent_sync_command_tab(mut agent)
     agent.switcher_snapshot = .None
@@ -878,9 +869,17 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     agent_set_drag_outline(mut agent, .None)
     agent_clear_ghost_displays(mut agent)
     agent_clear_focus_cues(mut agent)
-    if agent.exit_intent.is_some() {
-        agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
-        agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+    match cause {
+        .Requested => {
+            if agent.exit_intent.is_some() {
+                agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
+                agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+            }
+        }
+        .WorkerDisconnected => {
+            agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+            agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
+        }
     }
     agent.ui_dirty = true
     LoopHost.set_status_automatic(.Off)
