@@ -16,6 +16,29 @@ pub(super) struct DisplayWatch {
     /// hidden there by its app, so it still needs a recovery frame and a park write
     /// (#589).
     lost: Vec<crate::Rect>,
+    /// Pending re-parks whose Accessibility writes returned `Gone` while the window
+    /// server still listed them, so retries back off instead of polling every cycle
+    /// (#968).
+    unreachable: HashMap<crate::PhysicalWindowId, UnreachableRepark>,
+}
+
+#[derive(Clone, Copy)]
+struct UnreachableRepark {
+    since: Instant,
+    attempted_at: Instant,
+    late_attempts: u32,
+}
+
+impl UnreachableRepark {
+    fn waiting(&self, now: Instant) -> bool {
+        let Some(doublings) = self.late_attempts.checked_sub(1) else {
+            return false;
+        };
+        let delay = RESTORE_RETRY_INTERVAL
+            .saturating_mul(1u32 << doublings.min(8))
+            .min(INACCESSIBLE_RESTORE_RETRY_MAX);
+        now.saturating_duration_since(self.attempted_at) < delay
+    }
 }
 
 impl DisplayWatch {
@@ -28,6 +51,11 @@ impl DisplayWatch {
     /// no remaining display, was stranded by that change.
     pub(super) fn lost_displays(&self) -> &[crate::Rect] {
         &self.lost
+    }
+
+    #[cfg(test)]
+    pub(super) fn unreachable_is_empty(&self) -> bool {
+        self.unreachable.is_empty()
     }
 }
 
@@ -113,6 +141,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             } else {
                 self.displays.known.clone()
             };
+            self.displays.unreachable.clear();
             // macOS moves windows off a removed display, and Spaceman parks and
             // restores them: a frame read back against a target applied before
             // the change says nothing about what the app accepts, so it must
@@ -268,6 +297,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return;
         }
         let due: Vec<_> = self.parked.awaiting_display().cloned().collect();
+        self.displays
+            .unreachable
+            .retain(|window, _| due.contains(window));
         if due.is_empty() {
             return;
         }
@@ -301,7 +333,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .map(|owner| output_for(&self.workspaces, owner, outputs)),
             };
             // A write that fails stays due and is retried next time.
-            if output.is_none_or(|output| {
+            let settled = output.is_none_or(|output| {
                 self.repark_for_displays(
                     &window,
                     output,
@@ -310,8 +342,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     previous.as_ref(),
                     server_frames.as_ref(),
                 )
-            }) {
+            });
+            if settled {
                 self.parked.display_settled(&window);
+                self.displays.unreachable.remove(&window);
             }
         }
     }
@@ -348,14 +382,64 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return true;
         }
+        let now = self.backend.now();
+        if let Some(attempts) = self.displays.unreachable.get(window).copied() {
+            let space_moved = self
+                .backend
+                .active_space_changed_at()
+                .is_some_and(|at| at >= attempts.attempted_at)
+                || self
+                    .backend
+                    .space_gesture_at()
+                    .is_some_and(|at| at >= attempts.attempted_at);
+            if space_moved {
+                self.displays.unreachable.remove(window);
+            } else if attempts.waiting(now) {
+                return false;
+            }
+        }
         let outcome = self.backend.set_parked_position(window, target);
-        log_event!("displays changed: re-park {window:?} at {target:?} ({outcome:?})");
+        let repeated = self.note_repark_reach(window, outcome, now);
+        if !repeated {
+            log_event!("displays changed: re-park {window:?} at {target:?} ({outcome:?})");
+        }
         if outcome != macos::ApplyOutcome::Applied {
             return false;
         }
-        self.parked.park_applied(window, self.backend.now());
+        self.parked.park_applied(window, now);
         self.omitted_windows.remove(window);
         true
+    }
+
+    /// Record whether Accessibility reached `window` for a display-change re-park.
+    /// Returns `true` when `window` was already unreachable and stayed `Gone`, so
+    /// callers suppress duplicate log lines while backing off (#968).
+    fn note_repark_reach(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        outcome: macos::ApplyOutcome,
+        now: Instant,
+    ) -> bool {
+        if outcome != macos::ApplyOutcome::Gone {
+            self.displays.unreachable.remove(window);
+            return false;
+        }
+        if let Some(attempts) = self.displays.unreachable.get_mut(window) {
+            attempts.attempted_at = now;
+            if now.saturating_duration_since(attempts.since) >= RESTORE_RETRY_INTERVAL {
+                attempts.late_attempts = attempts.late_attempts.saturating_add(1);
+            }
+            return true;
+        }
+        self.displays.unreachable.insert(
+            window.clone(),
+            UnreachableRepark {
+                since: now,
+                attempted_at: now,
+                late_attempts: 0,
+            },
+        );
+        false
     }
 
     /// Recover visible, non-parked owned windows whose on-screen window-server
