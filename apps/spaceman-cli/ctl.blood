@@ -121,6 +121,7 @@ priv fn run_ctl_subscribe() needs {
         .Ok(opened) => move opened
         .Err(error) => fail Error { message: error.to_str() }
     }
+    spaceman.control.Subscription.watch_sink(mut subscription, 1)
     stream_subscription(move subscription)?
 }
 

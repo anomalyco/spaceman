@@ -486,3 +486,188 @@ test "switching: blocked unparked last-focused float is skipped on departure and
         assert Backend.focused_window() == .Some(healthy)
     }
 }
+
+test "move_workspace: skips AX-blocked replacement tile, floating window, displaced window, and parked float" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        let six = spaceman.WorkspaceId.six()
+
+        // Phase 1 (replacement parked tile) + Phase 2 (moving float frame read) +
+        // Phase 3 (displaced unparked and already-parked windows) + Phase 4 (moving parked float).
+        let moved_tile = AccessibilityBlockedSuite.window(60, 60)
+        let moved_float = AccessibilityBlockedSuite.window(61, 61)
+        let moved_parked_float = AccessibilityBlockedSuite.window(62, 62)
+        let repl_blocked = AccessibilityBlockedSuite.window(63, 63)
+        let repl_healthy = AccessibilityBlockedSuite.window(64, 64)
+        let disp_unparked = AccessibilityBlockedSuite.window(65, 65)
+        let disp_parked = AccessibilityBlockedSuite.window(66, 66)
+        let disp_healthy = AccessibilityBlockedSuite.window(67, 67)
+
+        let repl_blocked_orig = test_frame(100)
+        let repl_healthy_orig = test_frame(200)
+        let moved_parked_float_orig = test_frame(150)
+        let disp_parked_orig = test_frame(1100)
+
+        let runtime = test_runtime()
+        runtime.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(moved_tile, test_frame(40))
+            s.frames.insert(moved_float, test_frame(80))
+            s.frames.insert(moved_parked_float, test_main_parked_frame(moved_parked_float_orig))
+            s.frames.insert(disp_unparked, test_frame(1050))
+            s.frames.insert(disp_parked, test_main_parked_frame(disp_parked_orig))
+            s.frames.insert(disp_healthy, test_frame(1150))
+            s.focused = .Some(moved_tile)
+            s.frontmost = .Some(moved_tile.app)
+        }
+        test_bind(mut runtime, one, moved_tile)
+        runtime.workspaces.own_floating(moved_float, one)
+        runtime.workspaces.own_floating(moved_parked_float, one)
+        assert mark_parked(mut runtime, moved_parked_float, moved_parked_float_orig)
+
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, three, repl_blocked, repl_blocked_orig)
+        AccessibilityBlockedSuite.seed_parked_tile(mut runtime, three, repl_healthy, repl_healthy_orig)
+
+        test_bind(mut runtime, six, disp_unparked)
+        test_bind(mut runtime, six, disp_parked)
+        assert mark_parked(mut runtime, disp_parked, disp_parked_orig)
+        test_bind(mut runtime, six, disp_healthy)
+
+        let _ = runtime.workspaces.switch(three)
+        let _ = runtime.workspaces.switch(one)
+
+        AccessibilityBlockedSuite.block_app(moved_float.app)
+        AccessibilityBlockedSuite.block_app(moved_parked_float.app)
+        AccessibilityBlockedSuite.block_app(repl_blocked.app)
+        AccessibilityBlockedSuite.block_app(disp_unparked.app)
+        AccessibilityBlockedSuite.block_app(disp_parked.app)
+
+        let .Ok(status) = (try move_workspace_to_display(mut runtime, .Next, outputs.clone())) else {
+            assert false
+            return
+        }
+        assert runtime.workspaces.assignment(one) == .Secondary
+        assert runtime.workspaces.active_for(.Secondary) == .Some(one)
+        assert runtime.workspaces.active_for(.Main) == .Some(three)
+        assert status.failed >= 5
+
+        // Phase 1: blocked replacement keeps durable recovery; healthy replacement restored.
+        assert park_table_get(runtime.parked, repl_blocked) == .Some(repl_blocked_orig)
+        assert Backend.TestControl.persisted_parked().get_cloned(repl_blocked) == .Some(repl_blocked_orig)
+        assert !park_table_contains(runtime.parked, repl_healthy)
+
+        // Phase 2: blocked moving float stays unparked and owned by workspace 1.
+        assert !park_table_contains(runtime.parked, moved_float)
+        assert runtime.workspaces.floating_workspace_of(moved_float) == .Some(one)
+
+        // Phase 3: blocked displaced unparked stays unparked; already-parked keeps recovery and
+        // is not marked restoring; healthy displaced is parked.
+        assert !park_table_contains(runtime.parked, disp_unparked)
+        assert park_table_get(runtime.parked, disp_parked) == .Some(disp_parked_orig)
+        assert !park_table_is_restoring(runtime.parked, disp_parked)
+        assert park_table_contains(runtime.parked, disp_healthy)
+
+        // Phase 4: blocked parked moving float keeps its relocated recovery record and is not
+        // recorded in `recently_restored_apps` for modal rescue.
+        assert park_table_contains(runtime.parked, moved_parked_float)
+        assert !runtime.recently_restored_apps.contains(moved_parked_float.app)
+    }
+}
+
+test "move_workspace: skips AX-blocked floating set_position failure and rolls back on unblocked unavailable" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let one = spaceman.WorkspaceId.one()
+        let three = spaceman.WorkspaceId.three()
+        let six = spaceman.WorkspaceId.six()
+
+        // Phase 2 `set_position` branch: `frame` succeeds (not in `unanswering`), `set_position`
+        // returns `.Unavailable` while `accessibility_blocked` is set.
+        let tile = AccessibilityBlockedSuite.window(70, 70)
+        let float_win = AccessibilityBlockedSuite.window(71, 71)
+        let rt_pos = test_runtime()
+        rt_pos.note_outputs(outputs)
+        fake_update_state { mut s =>
+            s.frames.insert(tile, test_frame(40))
+            s.frames.insert(float_win, test_frame(90))
+            s.focused = .Some(tile)
+            s.frontmost = .Some(tile.app)
+            let _ = s.accessibility_blocked.insert(float_win.app)
+            s.position_outcomes.push(.Unavailable)
+        }
+        test_bind(mut rt_pos, one, tile)
+        rt_pos.workspaces.own_floating(float_win, one)
+        let .Ok(pos_status) = (try move_workspace_to_display(mut rt_pos, .Next, outputs.clone())) else {
+            assert false
+            return
+        }
+        assert rt_pos.workspaces.assignment(one) == .Secondary
+        assert pos_status.failed == 1
+        assert Backend.TestControl.frame_of(float_win) == .Some(test_frame(90))
+
+        // Negative control + rollback cleanup: Phase 1 skips an AX-blocked replacement tile, then
+        // Phase 3 hits a non-blocked `.Unavailable` displaced window -> whole move rolls back and
+        // clears `.Restoring` on the skipped Phase 1 tile without dropping its recovery record.
+        let rt_rb = test_runtime()
+        rt_rb.note_outputs(outputs)
+        let rb_moved = AccessibilityBlockedSuite.window(72, 72)
+        let rb_repl_blocked = AccessibilityBlockedSuite.window(73, 73)
+        let rb_disp_hung = AccessibilityBlockedSuite.window(74, 74)
+        let rb_repl_orig = test_frame(120)
+        fake_update_state { mut s =>
+            s.frames.insert(rb_moved, test_frame(40))
+            s.frames.insert(rb_disp_hung, test_frame(1050))
+            s.focused = .Some(rb_moved)
+            s.frontmost = .Some(rb_moved.app)
+            let _ = s.unanswering.insert(rb_disp_hung.app)
+        }
+        test_bind(mut rt_rb, one, rb_moved)
+        AccessibilityBlockedSuite.seed_parked_tile(mut rt_rb, three, rb_repl_blocked, rb_repl_orig)
+        test_bind(mut rt_rb, six, rb_disp_hung)
+        let _ = rt_rb.workspaces.switch(three)
+        let _ = rt_rb.workspaces.switch(one)
+        AccessibilityBlockedSuite.block_app(rb_repl_blocked.app)
+
+        assert (try move_workspace_to_display(mut rt_rb, .Next, outputs.clone())) is .Err(_)
+        assert rt_rb.workspaces.assignment(one) == .Main
+        assert park_table_get(rt_rb.parked, rb_repl_blocked) == .Some(rb_repl_orig)
+        assert !park_table_is_restoring(rt_rb.parked, rb_repl_blocked)
+
+        // Negative control: non-blocked `.Unavailable` in Phase 1 still rolls back.
+        let rt_p1 = test_runtime()
+        rt_p1.note_outputs(outputs)
+        let p1_moved = AccessibilityBlockedSuite.window(75, 75)
+        let p1_repl_hung = AccessibilityBlockedSuite.window(76, 76)
+        fake_update_state { mut s =>
+            s.frames.insert(p1_moved, test_frame(40))
+            s.focused = .Some(p1_moved)
+            s.frontmost = .Some(p1_moved.app)
+            let _ = s.unanswering.insert(p1_repl_hung.app)
+        }
+        test_bind(mut rt_p1, one, p1_moved)
+        AccessibilityBlockedSuite.seed_parked_tile(mut rt_p1, three, p1_repl_hung, test_frame(130))
+        let _ = rt_p1.workspaces.switch(three)
+        let _ = rt_p1.workspaces.switch(one)
+        assert (try move_workspace_to_display(mut rt_p1, .Next, outputs.clone())) is .Err(_)
+        assert rt_p1.workspaces.assignment(one) == .Main
+
+        // Negative control: non-blocked `.Unavailable` in Phase 2 (floating) still rolls back.
+        let rt_p2 = test_runtime()
+        rt_p2.note_outputs(outputs)
+        let p2_moved = AccessibilityBlockedSuite.window(77, 77)
+        let p2_float_hung = AccessibilityBlockedSuite.window(78, 78)
+        fake_update_state { mut s =>
+            s.frames.insert(p2_moved, test_frame(40))
+            s.frames.insert(p2_float_hung, test_frame(90))
+            s.focused = .Some(p2_moved)
+            s.frontmost = .Some(p2_moved.app)
+            let _ = s.unanswering.insert(p2_float_hung.app)
+        }
+        test_bind(mut rt_p2, one, p2_moved)
+        rt_p2.workspaces.own_floating(p2_float_hung, one)
+        assert (try move_workspace_to_display(mut rt_p2, .Next, outputs)) is .Err(_)
+        assert rt_p2.workspaces.assignment(one) == .Main
+    }
+}

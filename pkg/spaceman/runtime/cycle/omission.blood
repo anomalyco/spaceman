@@ -101,7 +101,7 @@ priv fn Omission.should_probe(mut omission: Omission, now: std.time.Instant) -> 
 /// AppKit keeps a group's tabs as separate windows at the group's origin, and a tab not shown
 /// since a resize can still have its old size. An older window the app keeps ordered out at that
 /// same corner also counts; it only delays that close by `OMISSION_TAB_SWITCH_SETTLE_MS`.
-priv fn Omission.has_sibling_tab_surface(
+priv fn has_sibling_tab_surface(
     runtime: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     server_frames: std.BTreeMap<u32, spaceman.Rect>,
@@ -180,7 +180,7 @@ priv fn ordered_out_tab_awaits_successor(
     }
     if expired
         || Backend.confirms_set_aside(window)
-        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        || !has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         return false
     }
@@ -261,7 +261,7 @@ priv fn Omission.ordered_out_window_is_settling(
     let awaiting_tab = probe && omission.awaits_incoming_tab(now)
     let tab_deadline = omission.next_tab_recheck(now)
     if awaiting_tab
-        && Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        && has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         close_recheck = spaceman.instant_optional_min(close_recheck, .Some(tab_deadline))
         return true
@@ -342,7 +342,7 @@ priv fn omitted_float_awaits_incoming_tab(
         .None => false
     }
     if expired
-        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        || !has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         return false
     }

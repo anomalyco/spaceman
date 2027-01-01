@@ -573,9 +573,14 @@ priv fn onboarding_controller_handle_option_chord(
     context: OnboardingContext,
     key_code: u32,
     modifiers: u32,
+    option_side: spaceman.OptionSide,
     now: std.time.Instant,
 ) -> OnboardingOutcome {
     if !onboarding_controller_is_in_try_it(controller) {
+        return OnboardingOutcome {}
+    }
+    let option_key = context.shortcuts.option_key
+    if spaceman.uses_sided_option_tap(option_key, modifiers) && !option_key.matches(option_side) {
         return OnboardingOutcome {}
     }
     let .Some(action) = spaceman.OnboardingDemo.heard(controller.presses, key_code, modifiers) else {
@@ -1583,12 +1588,15 @@ priv fn handle_onboarding_option_chord(
     }
     let now = monotonic_now()
     let context = onboarding_read_live_context(state, paths)
-    let option_key = context.shortcuts.option_key
-    if spaceman.uses_sided_option_tap(option_key, modifiers) && !option_key.matches(option_side) {
-        return OnboardingDispatch {}
-    }
     let outcome = state.with_mutex { mut s =>
-        onboarding_controller_handle_option_chord(mut s.onboarding, context, key_code, modifiers, now)
+        onboarding_controller_handle_option_chord(
+            mut s.onboarding,
+            context,
+            key_code,
+            modifiers,
+            option_side,
+            now,
+        )
     }
     onboarding_apply_outcome(state, paths, move outcome, now)
 }

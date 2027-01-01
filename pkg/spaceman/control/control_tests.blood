@@ -1060,12 +1060,12 @@ test "subscribe_handshake_coalesced_join_dedupe_and_cache_clear" {
 
             let s1 = "{\"version\":1,\"seq\":1}"
             server.publish_state(s1)
-            assert Subscription.next_line_with_timeout(mut sub1, .Some(1_000u64))?
+            assert Subscription.next_line(mut sub1, .Some(1_000u64))?
                 == .Some(s1.clone())
 
             // Identical publish is deduplicated for already-synced subscribers.
             server.publish_state(s1)
-            let dup = try Subscription.next_line_with_timeout(mut sub1, .Some(30u64))
+            let dup = try Subscription.next_line(mut sub1, .Some(30u64))
             assert dup.err() is .Some(Error { kind: .Timeout, .. })
 
             // Second subscriber receives coalesced `ok\n<s1>\n` immediately with no new
@@ -1074,9 +1074,9 @@ test "subscribe_handshake_coalesced_join_dedupe_and_cache_clear" {
             defer Subscription.close(move sub2)
             assert reqs2.is_empty()
             assert server.active_subscribers() == 2u64
-            assert Subscription.next_line_with_timeout(mut sub2, .Some(1_000u64))?
+            assert Subscription.next_line(mut sub2, .Some(1_000u64))?
                 == .Some(s1.clone())
-            let dup1 = try Subscription.next_line_with_timeout(mut sub1, .Some(30u64))
+            let dup1 = try Subscription.next_line(mut sub1, .Some(30u64))
             assert dup1.err() is .Some(Error { kind: .Timeout, .. })
         }
 
@@ -1088,12 +1088,12 @@ test "subscribe_handshake_coalesced_join_dedupe_and_cache_clear" {
         defer Subscription.close(move sub3)
         assert reqs3.len() == 1u64
         assert reqs3[0].command == .Subscribe
-        let stale = try Subscription.next_line_with_timeout(mut sub3, .Some(30u64))
+        let stale = try Subscription.next_line(mut sub3, .Some(30u64))
         assert stale.err() is .Some(Error { kind: .Timeout, .. })
 
         let s2 = "{\"version\":1,\"seq\":2}"
         server.publish_state(s2)
-        assert Subscription.next_line_with_timeout(mut sub3, .Some(1_000u64))? == .Some(s2)
+        assert Subscription.next_line(mut sub3, .Some(1_000u64))? == .Some(s2)
     }
 }
 
@@ -1203,7 +1203,7 @@ test "subscriber_extra_input_error_respond_and_shutdown_eof" {
             assert rej_reqs.len() == 1u64
             server.respond(rej_reqs[0].id, .Err("Spaceman agent is stopping"))
             assert server.active_subscribers() == 0u64
-            assert Subscription.next_line_with_timeout(mut rejected, .Some(1_000u64))? == .None
+            assert Subscription.next_line(mut rejected, .Some(1_000u64))? == .None
 
             // `Server.shutdown` delivers clean EOF (`.None`) to `Subscription.next_line`.
             let (opened, _) = open_subscription_with_server(sock, mut server)?
@@ -1226,7 +1226,7 @@ priv fn drain_subscription_lines(
     let lines: Vec<str> = []
     let failure: Option<str> = .None
     loop {
-        let next = match try Subscription.next_line_with_timeout(mut sub, .Some(5_000u64)) {
+        let next = match try Subscription.next_line(mut sub, .Some(5_000u64)) {
             .Ok(item) => item
             .Err(error) => {
                 failure = .Some(error.to_str())
@@ -1378,7 +1378,7 @@ test "subscribe_at_handles_legacy_error_handshake_and_truncated_eof" {
             let next_res: std.Result<Option<str>, Error> = match move opened {
                 .Ok(sub) => {
                     let active = move sub
-                    let line = try Subscription.next_line_with_timeout(mut active, .Some(2_000u64))
+                    let line = try Subscription.next_line(mut active, .Some(2_000u64))
                     Subscription.close(move active)
                     line
                 }
@@ -1391,5 +1391,74 @@ test "subscribe_at_handles_legacy_error_handshake_and_truncated_eof" {
             kind: .Framing
             message: "failed to read control stream: unexpected end of stream"
         })
+    }
+}
+
+test "subscribe_watch_sink_exits_on_peer_close_and_ignores_files" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-sk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        // (a) & (b) Open peer stays alive and receives a line; closing the reader while idle wakes
+        // `next_line` promptly with `.None` and zero server events sent.
+        {
+            let (sub, _) = open_subscription_with_server(sock, mut server)?
+            defer Subscription.close(move sub)
+            let (sink_read, sink_write) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move sink_write)
+            Subscription.watch_sink(mut sub, sink_write.borrow().raw_fd())
+
+            let s1 = "{\"version\":1,\"seq\":1}"
+            server.publish_state(s1)
+            let first = try Subscription.next_line(mut sub, .Some(1_000u64))
+            // Drain the initial edge-triggered writable wake while the sink stays open; `next_line`
+            // must time out rather than returning `.None`.
+            let idle = try Subscription.next_line(mut sub, .Some(30u64))
+            // Close the reader with zero further server events sent; the registered edge-triggered
+            // sink reports hangup immediately.
+            std.sys.Net.close_quiet(move sink_read)
+            let after_close = try Subscription.next_line(mut sub, .Some(2_000u64))
+
+            assert first == .Ok(.Some(s1))
+            assert idle.err() is .Some(Error { kind: .Timeout, .. })
+            assert after_close == .Ok(.None)
+        }
+        poll_until_subscribers(mut server, 0u64, 1_000u64)?
+
+        // (c) Regular file and `/dev/null` do not prematurely return `.None`.
+        let file_path = std.path.join(tmp.path(), "out.ndjson")
+        let file_fd = std.sys.Fs.open(file_path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file_fd)
+        let null_fd = std.sys.Fs.open("/dev/null", .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move null_fd)
+
+        let (sub_file, _) = open_subscription_with_server(sock, mut server)?
+        defer Subscription.close(move sub_file)
+        Subscription.watch_sink(mut sub_file, file_fd.borrow().raw_fd())
+        let file_idle = try Subscription.next_line(mut sub_file, .Some(30u64))
+        assert file_idle.err() is .Some(Error { kind: .Timeout, .. })
+        let s2 = "{\"version\":1,\"seq\":2}"
+        server.publish_state(s2)
+        assert Subscription.next_line(mut sub_file, .Some(1_000u64))? == .Some(s2)
+
+        Subscription.watch_sink(mut sub_file, sub_file.fd.borrow().raw_fd())
+        assert sub_file.sink_fd.is_none()
+        Subscription.watch_sink(mut sub_file, null_fd.borrow().raw_fd())
+        let null_idle = try Subscription.next_line(mut sub_file, .Some(30u64))
+        assert null_idle.err() is .Some(Error { kind: .Timeout, .. })
+        let s3 = "{\"version\":1,\"seq\":3}"
+        server.publish_state(s3)
+        assert Subscription.next_line(mut sub_file, .Some(1_000u64))? == .Some(s3)
     }
 }
