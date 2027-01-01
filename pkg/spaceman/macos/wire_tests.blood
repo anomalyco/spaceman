@@ -25,6 +25,7 @@ test "abi @repr(C) struct sizes and alignments match spaceman_mac.h" {
     assert std.mem.size_of<SmSwipeConfig>() == 8 && std.mem.align_of<SmSwipeConfig>() == 1
     assert std.mem.size_of<SmDragOutline>() == 40 && std.mem.align_of<SmDragOutline>() == 4
     assert std.mem.size_of<SmPollHeader>() == 16 && std.mem.align_of<SmPollHeader>() == 8
+    assert std.mem.size_of<OsVersion>() == 12 && std.mem.align_of<OsVersion>() == 4
 }
 
 test "error_kind_from_status maps every SM_ERR_* code" {

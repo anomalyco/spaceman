@@ -156,11 +156,18 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
         _outlineLayer = sm_drag_make_outline_layer(_scale);
         [host.layer addSublayer:_outlineLayer];
         _panel.contentView = host;
-    } else if (!NSEqualRects(_panel.frame, frame)) {
-        [_panel setFrame:frame display:NO];
-        _panel.contentView.frame = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
-        _panel.contentView.layer.contentsScale = _scale;
-        _outlineLayer.contentsScale = _scale;
+    } else {
+        if (!NSEqualRects(_panel.frame, frame)) {
+            [_panel setFrame:frame display:NO];
+            _panel.contentView.frame = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
+        }
+        CALayer *hostLayer = _panel.contentView.layer;
+        if (hostLayer != nil && hostLayer.contentsScale != _scale) {
+            hostLayer.contentsScale = _scale;
+        }
+        if (_outlineLayer != nil && _outlineLayer.contentsScale != _scale) {
+            _outlineLayer.contentsScale = _scale;
+        }
     }
     [self ensureDriver];
     [_driver attachToScreen:screen];

@@ -17,6 +17,7 @@
  *     disconnects.
  */
 #include "internal.h"
+#include "overlay_draw.h"
 #include "overlay_panel.h"
 #include "spaceman_mac_test.h"
 
@@ -55,28 +56,7 @@ static const double kSmFocusDimFadeSec = 0.110;
 
 static NSColor *sm_focus_ring_color(BOOL dark) {
     uint32_t hex = dark ? kSmFocusRingDarkHex : kSmFocusRingLightHex;
-    return [NSColor colorWithSRGBRed:(CGFloat)((hex >> 16) & 0xffu) / 255.0
-                               green:(CGFloat)((hex >> 8) & 0xffu) / 255.0
-                                blue:(CGFloat)(hex & 0xffu) / 255.0
-                               alpha:kSmFocusBorderAlpha];
-}
-
-static NSDictionary<NSString *, id<CAAction>> *sm_focus_no_actions(void) {
-    static NSDictionary<NSString *, id<CAAction>> *actions = nil;
-    if (actions == nil) {
-        id nullObj = NSNull.null;
-        actions = @{
-            @"position": nullObj,
-            @"bounds": nullObj,
-            @"frame": nullObj,
-            @"opacity": nullObj,
-            @"cornerRadius": nullObj,
-            @"borderColor": nullObj,
-            @"borderWidth": nullObj,
-            @"backgroundColor": nullObj,
-        };
-    }
-    return actions;
+    return sm_draw_nscolor(sm_draw_rgb(hex, kSmFocusBorderAlpha));
 }
 
 static CALayer *sm_focus_make_ring_layer(BOOL dark, CGFloat scale) {
@@ -87,7 +67,7 @@ static CALayer *sm_focus_make_ring_layer(BOOL dark, CGFloat scale) {
     layer.borderWidth = kSmFocusBorderWidth;
     layer.borderColor = sm_focus_ring_color(dark).CGColor;
     layer.contentsScale = MAX(1.0, scale);
-    layer.actions = sm_focus_no_actions();
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 
@@ -98,7 +78,7 @@ static CALayer *sm_focus_make_dim_layer(CGFloat scale) {
                                                  blue:0.0
                                                 alpha:kSmFocusDimAlpha].CGColor;
     layer.contentsScale = MAX(1.0, scale);
-    layer.actions = sm_focus_no_actions();
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 
@@ -358,7 +338,7 @@ static NSPanel *sm_focus_border_panel_create(NSRect frame, NSWindowLevel level, 
     CALayer *root = [CALayer layer];
     root.backgroundColor = NSColor.clearColor.CGColor;
     root.contentsScale = MAX(1.0, scale);
-    root.actions = sm_focus_no_actions();
+    root.actions = sm_overlay_no_actions();
     self.layer = root;
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;

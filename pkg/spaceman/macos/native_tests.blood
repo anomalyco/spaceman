@@ -177,6 +177,105 @@ priv shareable extern service TestNative {
     priv fn test_status_label_widths(
         mut out_info: [u32],
     ) -> i32 = "spaceman_mac_test_status_label_widths"
+    priv fn test_status_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_status_decode"
+    priv fn test_switcher_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_switcher_decode"
+    priv fn test_switcher_layout() -> i32 = "spaceman_mac_test_switcher_layout"
+    priv fn test_onboarding_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_onboarding_decode"
+    priv fn test_onboarding_conflicts(
+        mode: u8,
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_onboarding_conflicts"
+    priv fn test_onboarding_stage(
+        mode: u8,
+        a: u8,
+        b: u8,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_onboarding_stage"
+    priv fn test_restore_command_tab(
+        fail_mask: u8,
+        fail_code_1: i32,
+        fail_code_2: i32,
+        readback_mask: u8,
+        mut out_call_mask: u8,
+        mut out_hotkey: u32,
+        mut out_cg_error: i32,
+    ) -> i32 = "spaceman_mac_test_restore_command_tab"
+    priv fn test_write_key_table(
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_write_key_table"
+    priv fn test_command_tab_resolve_keys(
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_command_tab_resolve_keys"
+    priv fn test_touch_filter(
+        payload: [u8],
+        mut out: [u8],
+    ) -> i32 = "spaceman_mac_test_touch_filter"
+    priv fn test_fire_tracker(
+        payload: [u8],
+        mut out: [u8],
+    ) -> i32 = "spaceman_mac_test_fire_tracker"
+    priv fn test_space_slide(
+        payload: [u8],
+        mut out: [u8],
+    ) -> i32 = "spaceman_mac_test_space_slide"
+    priv fn test_scrub_tracker(
+        payload: [u8],
+        mut out: [u8],
+    ) -> i32 = "spaceman_mac_test_scrub_tracker"
+    priv fn test_runtime_ring_and_pending() -> i32 = "spaceman_mac_test_runtime_ring_and_pending"
+    priv fn test_wo_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_wo_decode"
+    priv fn test_wo_layout() -> i32 = "spaceman_mac_test_wo_layout"
+    priv fn test_settings_decode_fields(
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_settings_decode_fields"
+    priv fn test_settings_emit_action(
+        cmd: u8,
+        args: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_settings_emit_action"
+    priv fn test_settings_search(
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_settings_search"
+    priv fn test_settings_rules(
+        mode: u8,
+        payload: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_settings_rules"
+    priv fn test_settings_parse_modifier(
+        utf8: [u8],
+    ) -> i32 = "spaceman_mac_test_settings_parse_modifier"
+    priv fn test_settings_slider_snap(
+        raw: f64,
+        min_value: i32,
+        max_value: i32,
+        step: i32,
+        format: u8,
+    ) -> i32 = "spaceman_mac_test_settings_slider_snap"
 }
 
 // ---------------------------------------------------------------------------

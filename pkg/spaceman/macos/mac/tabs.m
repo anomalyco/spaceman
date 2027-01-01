@@ -2,7 +2,10 @@
  * menu command (`pkg/spaceman/macos/mac/tabs.m`).
  *
  * Faithful port of oracle `src/macos/tabs.rs`. Reads only the last 4 top-level
- * menus in reverse order and presses at most that single menu item.
+ * menus in reverse order and presses at most that single menu item. Because
+ * AppKit's menu bar is application-scoped, both queries and `AXPress` target
+ * the application's currently active window rather than `window->window_id`;
+ * `window` is used to verify the owning process incarnation before AX IPC.
  */
 
 #include "internal.h"
@@ -310,8 +313,18 @@ done:
     return kAXErrorSuccess;
 }
 
+/* Queries the application's active window via its menu bar after verifying `window`'s
+ * process incarnation; returns 0 when the process exited or its PID was reused. */
 uint8_t spaceman_mac_window_has_multiple_tabs(const SmWindowId *window) {
     if (window == NULL || window->pid <= 0) {
+        return 0u;
+    }
+    SmAppId app = {
+        .launched_at = window->launched_at,
+        .pid = window->pid,
+        .reserved = 0,
+    };
+    if (!sm_app_incarnation_matches(app)) {
         return 0u;
     }
     @autoreleasepool {
@@ -338,6 +351,9 @@ uint8_t spaceman_mac_window_has_multiple_tabs(const SmWindowId *window) {
     }
 }
 
+/* Presses "Move Tab to New Window" on the application's active window (menu-bar scoped,
+ * not addressed to `window->window_id`). Returns `SM_ERR_GONE` if `window`'s process
+ * incarnation no longer matches. */
 int32_t spaceman_mac_detach_tab(
     const SmWindowId *window,
     uint8_t *err_out,
@@ -349,6 +365,15 @@ int32_t spaceman_mac_detach_tab(
     }
     if (window == NULL || window->pid <= 0) {
         return SM_ERR_INVALID;
+    }
+    SmAppId app = {
+        .launched_at = window->launched_at,
+        .pid = window->pid,
+        .reserved = 0,
+    };
+    if (!sm_app_incarnation_matches(app)) {
+        sm_tabs_write_message("AXApplication", kAXErrorInvalidUIElement, err_out, err_cap, err_len);
+        return SM_ERR_GONE;
     }
     @autoreleasepool {
         AXUIElementRef application = sm_ax_create_app(window->pid, SM_AX_TIMEOUT_DEFAULT_SEC);

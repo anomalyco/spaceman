@@ -822,6 +822,13 @@ int32_t spaceman_mac_window_server_frame(
     if (window == NULL || out_frame == NULL) {
         return SM_ERR_INVALID;
     }
+    /* Match `spaceman_mac_modal_window_frame`: verify process incarnation so a
+     * recycled `(pid, window_id)` (for example from persisted state after reboot)
+     * cannot report another process's bounds. */
+    SmAppId app = { .launched_at = window->launched_at, .pid = window->pid, .reserved = 0 };
+    if (!sm_app_incarnation_matches(app)) {
+        return SM_ERR_NOT_FOUND;
+    }
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -1391,27 +1398,36 @@ typedef struct SmHoverScan {
     uint32_t focus_border_wid;
 } SmHoverScan;
 
+typedef struct SmHoverScanContext {
+    SmPoint point;
+    int32_t own_pid;
+    const SmRect *screens;
+    uint64_t screens_len;
+} SmHoverScanContext;
+
+typedef struct SmHoverWindow {
+    int32_t pid;
+    uint32_t wid;
+    int64_t layer;
+    double alpha;
+    SmRect frame;
+} SmHoverWindow;
+
 /* Returns true once an Expose/Mission Control overlay is seen so live callers can stop early. */
 static bool sm_hover_scan_step(
     SmHoverScan *scan,
-    SmPoint point,
-    int32_t own_pid,
-    const SmRect *screens,
-    uint64_t screens_len,
-    int32_t pid,
-    uint32_t wid,
-    int64_t layer,
-    double alpha,
-    SmRect frame,
+    const SmHoverScanContext *context,
+    const SmHoverWindow *window,
     NSString *owner_bundle,
     NSString *owner_name
 ) {
     if (sm_is_expose_overlay_surface(
-            layer, frame, screens, screens_len, owner_bundle, owner_name)) {
+            window->layer, window->frame, context->screens, context->screens_len,
+            owner_bundle, owner_name)) {
         scan->has_expose = true;
         return true;
     }
-    if (layer == SM_LAYER_POPUP_MENU && sm_is_visible_alpha(alpha)) {
+    if (window->layer == SM_LAYER_POPUP_MENU && sm_is_visible_alpha(window->alpha)) {
         scan->has_popup_menu = true;
         /* Keep scanning only to detect Mission Control and call sm_note_mission_control. */
         return false;
@@ -1419,30 +1435,30 @@ static bool sm_hover_scan_step(
     if (scan->found_front || scan->has_popup_menu) {
         return false;
     }
-    if (!sm_rect_contains_within(frame, point.x, point.y, 0)) {
+    if (!sm_rect_contains_within(window->frame, context->point.x, context->point.y, 0)) {
         return false;
     }
     /* Skip transparent overlays, Spaceman's click-through/ghost overlays, and
      * macOS 26/27's full-display layer-20 Dock backdrop (#729, #886). */
-    if (!sm_is_visible_alpha(alpha)) {
+    if (!sm_is_visible_alpha(window->alpha)) {
         return false;
     }
-    if (pid == own_pid
-        && (layer == SM_LAYER_CLICK_THROUGH
-            || layer == SM_LAYER_GHOST
-            || (scan->focus_border_wid != 0u && wid == scan->focus_border_wid))) {
+    if (window->pid == context->own_pid
+        && (window->layer == SM_LAYER_CLICK_THROUGH
+            || window->layer == SM_LAYER_GHOST
+            || (scan->focus_border_wid != 0u && window->wid == scan->focus_border_wid))) {
         return false;
     }
-    if (layer == SM_LAYER_DOCK
+    if (window->layer == SM_LAYER_DOCK
         && sm_is_dock_owner(owner_bundle, owner_name)
-        && frame.width > SM_DOCK_STRIP_MAX_THICKNESS
-        && frame.height > SM_DOCK_STRIP_MAX_THICKNESS) {
+        && window->frame.width > SM_DOCK_STRIP_MAX_THICKNESS
+        && window->frame.height > SM_DOCK_STRIP_MAX_THICKNESS) {
         return false;
     }
     scan->found_front = true;
-    if (layer == SM_LAYER_NORMAL && pid != own_pid) {
+    if (window->layer == SM_LAYER_NORMAL && window->pid != context->own_pid) {
         scan->front_eligible = true;
-        scan->front_id = wid;
+        scan->front_id = window->wid;
     }
     return false;
 }
@@ -1465,7 +1481,12 @@ int32_t spaceman_mac_hover_window_at(
         if (list == NULL) {
             return SM_ERR_UNAVAILABLE;
         }
-        int32_t own_pid = (int32_t)getpid();
+        const SmHoverScanContext context = {
+            .point = *point,
+            .own_pid = (int32_t)getpid(),
+            .screens = screens,
+            .screens_len = screens_len,
+        };
         SmHoverScan scan = { false, false, false, false, 0, sm_focus_border_window_id() };
 
         CFIndex count = CFArrayGetCount(list);
@@ -1475,24 +1496,20 @@ int32_t spaceman_mac_hover_window_at(
                 continue;
             }
             CFDictionaryRef entry = (CFDictionaryRef)raw;
-            int32_t pid = 0;
-            uint32_t wid = 0;
-            int64_t layer = 0;
-            SmRect frame;
-            if (!sm_ws_entry(entry, &pid, &wid, &layer) || !sm_ws_bounds(entry, &frame)) {
+            SmHoverWindow window = { 0, 0u, 0, 0.0, { 0, 0, 0, 0 } };
+            if (!sm_ws_entry(entry, &window.pid, &window.wid, &window.layer)
+                || !sm_ws_bounds(entry, &window.frame)) {
                 continue;
             }
-            double alpha = sm_ws_alpha(entry);
+            window.alpha = sm_ws_alpha(entry);
             NSString *owner_name = sm_ws_owner_name(entry);
             NSString *owner_bundle = nil;
-            if (layer == SM_LAYER_EXPOSE_DOCK
-                || layer == SM_LAYER_EXPOSE_SHIELD
-                || layer == SM_LAYER_DOCK) {
-                owner_bundle = sm_owner_bundle_for_pid(pid);
+            if (window.layer == SM_LAYER_EXPOSE_DOCK
+                || window.layer == SM_LAYER_EXPOSE_SHIELD
+                || window.layer == SM_LAYER_DOCK) {
+                owner_bundle = sm_owner_bundle_for_pid(window.pid);
             }
-            if (sm_hover_scan_step(
-                    &scan, *point, own_pid, screens, screens_len,
-                    pid, wid, layer, alpha, frame, owner_bundle, owner_name)) {
+            if (sm_hover_scan_step(&scan, &context, &window, owner_bundle, owner_name)) {
                 break;
             }
         }
@@ -1722,18 +1739,20 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
             free(screens);
             return SM_ERR_INVALID;
         }
+        const SmHoverScanContext context = {
+            .point = point,
+            .own_pid = own_pid,
+            .screens = screens,
+            .screens_len = (uint64_t)screen_count,
+        };
         SmHoverScan scan = { false, false, false, false, 0, 0u };
         for (uint32_t i = 0; i < window_count; i++) {
-            int32_t pid = 0;
-            uint32_t wid = 0;
-            int64_t layer = 0;
-            double alpha = 0.0;
-            SmRect frame = { 0, 0, 0, 0 };
-            bool ok = sm_read_i32(&r, &pid)
-                && sm_read_u32(&r, &wid)
-                && sm_read_i64(&r, &layer)
-                && sm_read_f64(&r, &alpha)
-                && sm_read_rect(&r, &frame);
+            SmHoverWindow window = { 0, 0u, 0, 0.0, { 0, 0, 0, 0 } };
+            bool ok = sm_read_i32(&r, &window.pid)
+                && sm_read_u32(&r, &window.wid)
+                && sm_read_i64(&r, &window.layer)
+                && sm_read_f64(&r, &window.alpha)
+                && sm_read_rect(&r, &window.frame);
             NSString *owner_name = sm_read_opt_nsstring_ok(&r, &ok);
             NSString *owner_bundle = sm_read_opt_nsstring_ok(&r, &ok);
             if (!ok) {
@@ -1741,9 +1760,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
                 return SM_ERR_INVALID;
             }
             if (!scan.has_expose) {
-                (void)sm_hover_scan_step(
-                    &scan, point, own_pid, screens, (uint64_t)screen_count,
-                    pid, wid, layer, alpha, frame, owner_bundle, owner_name);
+                (void)sm_hover_scan_step(&scan, &context, &window, owner_bundle, owner_name);
             }
         }
         free(screens);
@@ -1766,15 +1783,22 @@ SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_exclusion(void) {
         const SmRect screen = { 0, 0, 1440, 900 };
         const SmPoint pt = { 200, 200 };
 
+        const SmHoverScanContext context = {
+            .point = pt,
+            .own_pid = own_pid,
+            .screens = &screen,
+            .screens_len = 1u,
+        };
+        const SmHoverWindow editor = { 200, 42u, SM_LAYER_NORMAL, 1.0, screen };
+
         /* Bit 0: hover skips own focus border at layers 0, 3, and 8 and reaches the tile behind. */
         bool hover_skipped = true;
         const int64_t layers[3] = { SM_LAYER_NORMAL, SM_LAYER_FLOATING, 8 };
         for (size_t i = 0; i < 3u; i++) {
             SmHoverScan scan = { false, false, false, false, 0u, border_wid };
-            (void)sm_hover_scan_step(&scan, pt, own_pid, &screen, 1u,
-                own_pid, border_wid, layers[i], 0.5, screen, nil, @"Spaceman");
-            (void)sm_hover_scan_step(&scan, pt, own_pid, &screen, 1u,
-                200, 42u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Editor");
+            const SmHoverWindow border = { own_pid, border_wid, layers[i], 0.5, screen };
+            (void)sm_hover_scan_step(&scan, &context, &border, nil, @"Spaceman");
+            (void)sm_hover_scan_step(&scan, &context, &editor, nil, @"Editor");
             if (!scan.found_front || !scan.front_eligible || scan.front_id != 42u) {
                 hover_skipped = false;
             }
@@ -1785,10 +1809,9 @@ SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_exclusion(void) {
 
         /* Bit 1: other own-PID layer-0 windows (Settings/Onboarding) still block hover. */
         SmHoverScan own_ui = { false, false, false, false, 0u, border_wid };
-        (void)sm_hover_scan_step(&own_ui, pt, own_pid, &screen, 1u,
-            own_pid, 778u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Spaceman");
-        (void)sm_hover_scan_step(&own_ui, pt, own_pid, &screen, 1u,
-            200, 42u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Editor");
+        const SmHoverWindow settings = { own_pid, 778u, SM_LAYER_NORMAL, 1.0, screen };
+        (void)sm_hover_scan_step(&own_ui, &context, &settings, nil, @"Spaceman");
+        (void)sm_hover_scan_step(&own_ui, &context, &editor, nil, @"Editor");
         if (own_ui.found_front && !own_ui.front_eligible) {
             bits |= 2u;
         }

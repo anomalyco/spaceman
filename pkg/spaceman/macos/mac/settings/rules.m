@@ -10,8 +10,10 @@
  * monitor.
  */
 #include "settings/shared.h"
+#include "spaceman_mac_test.h"
 
 #include <math.h>
+#include <string.h>
 
 #define SM_RULES_TILE_H     84.0
 #define SM_RULES_TILE_GAP   10.0
@@ -79,31 +81,19 @@ static BOOL sm_has_any_rule(SmSettingsModel *m, NSString *bundle) {
  * raced a `config.toml` change. */
 static BOOL sm_emit_update_rule(SmSettingsModel *m, SmSettingsRule *rule, uint8_t action, uint8_t ws) {
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_UPDATE_RULE);
-    sm_buf_put_u32(&b, rule.index);
-    sm_buf_put_u64(&b, m.rulesRevision);
-    sm_settings_buf_put_opt_nsstring(&b, nil);
-    sm_buf_put_u8(&b, action);
-    sm_buf_put_u8(&b, action == SM_SETTINGS_RULE_ROUTE ? ws : 0u);
-    sm_buf_put_u8(&b, 1u);
+    sm_settings_build_update_rule(&b, rule.index, m.rulesRevision, nil, action, ws, 1u);
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
 static BOOL sm_emit_add_rule(NSString *bundle, NSString *title_contains, uint8_t action, uint8_t ws) {
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_ADD_RULE);
-    sm_settings_buf_put_nsstring(&b, bundle);
-    sm_settings_buf_put_opt_nsstring(&b, title_contains);
-    sm_buf_put_u8(&b, action);
-    sm_buf_put_u8(&b, action == SM_SETTINGS_RULE_ROUTE ? ws : 0u);
+    sm_settings_build_add_rule(&b, bundle, title_contains, action, ws);
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
 static BOOL sm_emit_remove_rule(SmSettingsModel *m, SmSettingsRule *rule) {
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_REMOVE_RULE);
-    sm_buf_put_u32(&b, rule.index);
-    sm_buf_put_u64(&b, m.rulesRevision);
+    sm_settings_build_remove_rule(&b, rule.index, m.rulesRevision);
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
@@ -139,7 +129,10 @@ BOOL sm_settings_rules_duplicate(SmSettingsModel *model, SmSettingsRule *rule, N
     return NO;
 }
 
-BOOL sm_settings_rules_commit_filter(SmSettingsModel *model, SmSettingsRule *rule, NSString *value) {
+static BOOL sm_settings_rules_build_commit_filter(
+    SmBuf *b, SmSettingsModel *model, SmSettingsRule *rule, NSString *value, BOOL *out_has_action
+) {
+    *out_has_action = NO;
     if (rule == nil || rule.exactTitle.length > 0) {
         return YES;
     }
@@ -148,23 +141,161 @@ BOOL sm_settings_rules_commit_filter(SmSettingsModel *model, SmSettingsRule *rul
     if ([trimmed isEqualToString:existing]) {
         return YES;
     }
+    sm_settings_build_update_rule(
+        b, rule.index, model.rulesRevision, trimmed.length > 0 ? trimmed : nil,
+        rule.action, rule.workspace, 0u
+    );
+    *out_has_action = YES;
+    return YES;
+}
+
+BOOL sm_settings_rules_commit_filter(SmSettingsModel *model, SmSettingsRule *rule, NSString *value) {
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_UPDATE_RULE);
-    sm_buf_put_u32(&b, rule.index);
-    sm_buf_put_u64(&b, model.rulesRevision);
-    sm_settings_buf_put_opt_nsstring(&b, trimmed.length > 0 ? trimmed : nil);
-    sm_buf_put_u8(&b, rule.action);
-    sm_buf_put_u8(&b, rule.action == SM_SETTINGS_RULE_ROUTE ? rule.workspace : 0u);
-    sm_buf_put_u8(&b, 0u);
+    memset(&b, 0, sizeof(b));
+    BOOL has_action = NO;
+    (void)sm_settings_rules_build_commit_filter(&b, model, rule, value, &has_action);
+    if (!has_action) {
+        return YES;
+    }
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
-BOOL sm_settings_rules_add_filtered(NSString *bundle_id, NSString *value, uint8_t action, uint8_t workspace) {
+static BOOL sm_settings_rules_build_add_filtered(
+    SmBuf *b, NSString *bundle_id, NSString *value, uint8_t action, uint8_t workspace
+) {
     if (bundle_id.length == 0) {
         return NO;
     }
     NSString *trimmed = sm_trimmed(value);
-    return sm_emit_add_rule(bundle_id, trimmed.length > 0 ? trimmed : nil, action, workspace);
+    sm_settings_build_add_rule(b, bundle_id, trimmed.length > 0 ? trimmed : nil, action, workspace);
+    return YES;
+}
+
+BOOL sm_settings_rules_add_filtered(NSString *bundle_id, NSString *value, uint8_t action, uint8_t workspace) {
+    SmBuf b;
+    memset(&b, 0, sizeof(b));
+    if (!sm_settings_rules_build_add_filtered(&b, bundle_id, value, action, workspace)) {
+        return NO;
+    }
+    return sm_settings_buf_send(&b) ? YES : NO;
+}
+
+static SmSettingsRule *sm_rules_test_read_rule(SmReader *r, bool *ok) {
+    SmSettingsRule *rule = [[SmSettingsRule alloc] init];
+    rule.index = sm_read_u32_ok(r, ok);
+    rule.bundleId = sm_read_opt_nsstring_ok(r, ok);
+    rule.exactTitle = sm_read_opt_nsstring_ok(r, ok);
+    rule.titleContains = sm_read_opt_nsstring_ok(r, ok);
+    rule.action = sm_read_u8_ok(r, ok);
+    rule.workspace = sm_read_u8_ok(r, ok);
+    return rule;
+}
+
+static int32_t sm_rules_test_copy_action(SmBuf *b, uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
+    if (b->oom || b->len == 0u || b->len > SM_EVENT_MAX_PAYLOAD) {
+        sm_buf_free(b);
+        return SM_ERR_FAILED;
+    }
+    if (out_len != NULL) {
+        *out_len = (uint64_t)b->len;
+    }
+    if (out == NULL || out_cap < (uint64_t)b->len) {
+        sm_buf_free(b);
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (b->data != NULL && b->len > 0u) {
+        memcpy(out, b->data, b->len);
+    }
+    sm_buf_free(b);
+    return 1;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_rules(
+    uint8_t mode,
+    const uint8_t *payload, uint64_t payload_len,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        SmReader r;
+        sm_reader_init(&r, payload, (size_t)payload_len);
+        bool ok = true;
+        if (mode == 0u) {
+            uint16_t count = sm_read_u16_ok(&r, &ok);
+            if (!ok || count > SM_SETTINGS_MAX_RULES) {
+                return SM_ERR_INVALID;
+            }
+            NSMutableArray<SmSettingsRule *> *rules = [[NSMutableArray alloc] initWithCapacity:count];
+            for (uint16_t i = 0u; ok && i < count; i++) {
+                [rules addObject:sm_rules_test_read_rule(&r, &ok)];
+            }
+            bool has_editing = sm_read_bool_ok(&r, &ok);
+            SmSettingsRule *editing = nil;
+            if (ok && has_editing) {
+                uint32_t editing_index = sm_read_u32_ok(&r, &ok);
+                if (ok) {
+                    for (SmSettingsRule *cand in rules) {
+                        if (cand.index == editing_index) {
+                            editing = cand;
+                            break;
+                        }
+                    }
+                    if (editing == nil) {
+                        ok = false;
+                    }
+                }
+            }
+            NSString *bundle_id = sm_read_opt_nsstring_ok(&r, &ok);
+            NSString *value = sm_read_nsstring_ok(&r, &ok);
+            if (!ok || sm_reader_remaining(&r) != 0u) {
+                return SM_ERR_INVALID;
+            }
+            SmSettingsModel *model = [[SmSettingsModel alloc] init];
+            model.rules = rules;
+            return sm_settings_rules_duplicate(model, editing, bundle_id, value) ? 1 : 0;
+        }
+        if (mode == 1u) {
+            uint64_t revision = sm_read_u64_ok(&r, &ok);
+            bool has_rule = sm_read_bool_ok(&r, &ok);
+            SmSettingsRule *rule = (ok && has_rule) ? sm_rules_test_read_rule(&r, &ok) : nil;
+            NSString *value = sm_read_nsstring_ok(&r, &ok);
+            if (!ok || sm_reader_remaining(&r) != 0u) {
+                return SM_ERR_INVALID;
+            }
+            SmSettingsModel *model = [[SmSettingsModel alloc] init];
+            model.rulesRevision = revision;
+            SmBuf b;
+            memset(&b, 0, sizeof(b));
+            BOOL has_action = NO;
+            (void)sm_settings_rules_build_commit_filter(&b, model, rule, value, &has_action);
+            if (!has_action) {
+                return 0;
+            }
+            return sm_rules_test_copy_action(&b, out, out_cap, out_len);
+        }
+        if (mode == 2u) {
+            NSString *bundle_id = sm_read_nsstring_ok(&r, &ok);
+            NSString *value = sm_read_nsstring_ok(&r, &ok);
+            uint8_t action = sm_read_u8_ok(&r, &ok);
+            uint8_t workspace = sm_read_u8_ok(&r, &ok);
+            if (!ok || sm_reader_remaining(&r) != 0u) {
+                return SM_ERR_INVALID;
+            }
+            SmBuf b;
+            memset(&b, 0, sizeof(b));
+            if (!sm_settings_rules_build_add_filtered(&b, bundle_id, value, action, workspace)) {
+                return 0;
+            }
+            return sm_rules_test_copy_action(&b, out, out_cap, out_len);
+        }
+        return SM_ERR_INVALID;
+    }
 }
 
 /* `fg` flattened over the opaque `bg`. */
@@ -781,9 +912,7 @@ static void sm_default_float_menu(SmSettingsPaneView *v, SmSettingsDefaultFloat 
         NSMenuItem *item = sm_settings_menu_item(sm_default_mode_label(mode), ^(SmSettingsPaneView *pv) {
             SM_SETTINGS_UNUSED(pv);
             SmBuf b;
-            sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_DEFAULT_FLOAT);
-            sm_settings_buf_put_nsstring(&b, bundle);
-            sm_buf_put_u8(&b, mode);
+            sm_settings_build_str_u8(&b, (uint8_t)SM_SETTINGS_CMD_SET_DEFAULT_FLOAT, bundle, mode);
             sm_settings_buf_send(&b);
         }, v);
         item.state = entry.overrideMode == mode ? NSControlStateValueOn : NSControlStateValueOff;
@@ -946,6 +1075,36 @@ static NSInteger sm_modifier_choice(SmModifierSet s) {
     return -1;
 }
 
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_parse_modifier(
+    const uint8_t *utf8, uint64_t len
+) {
+    if (utf8 == NULL && len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *s = @"";
+        if (len > 0u) {
+            if (!sm_is_valid_utf8(utf8, (size_t)len)) {
+                return SM_ERR_INVALID;
+            }
+            s = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+            if (s == nil) {
+                return SM_ERR_INVALID;
+            }
+        }
+        SmModifierSet m = sm_parse_modifier(s);
+        NSInteger choice = sm_modifier_choice(m);
+        uint32_t bits = 0u;
+        if (m.control) { bits |= 1u << 0; }
+        if (m.option) { bits |= 1u << 1; }
+        if (m.shift) { bits |= 1u << 2; }
+        if (m.command) { bits |= 1u << 3; }
+        if (m.unknown) { bits |= 1u << 4; }
+        bits |= (uint32_t)(choice + 1) << 5;
+        return (int32_t)bits;
+    }
+}
+
 static void sm_build_modifier_card(SmSettingsPaneView *v) {
     SmSettingsModel *m = v.model;
     SmModifierSet mod = sm_parse_modifier(m.shortcutModifier);
@@ -970,8 +1129,7 @@ static void sm_build_modifier_card(SmSettingsPaneView *v) {
             SM_SETTINGS_UNUSED(pv);
             NSString *value = index == 0 ? @"alt" : (index == 1 ? @"ctrl+alt" : @"ctrl+alt+cmd");
             SmBuf b;
-            sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER);
-            sm_settings_buf_put_nsstring(&b, value);
+            sm_settings_build_str(&b, (uint8_t)SM_SETTINGS_CMD_SET_SHORTCUT_MODIFIER, value);
             return sm_settings_buf_send(&b) ? YES : NO;
         });
     } else {
@@ -1098,8 +1256,7 @@ static void sm_shortcut_row_menu(SmSettingsPaneView *v, SmSettingsShortcut *sc, 
         [menu addItem:sm_settings_menu_item(@"Clear shortcut", ^(SmSettingsPaneView *pv) {
             SM_SETTINGS_UNUSED(pv);
             SmBuf b;
-            sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_UNBIND_SHORTCUT);
-            sm_settings_buf_put_nsstring(&b, command);
+            sm_settings_build_str(&b, (uint8_t)SM_SETTINGS_CMD_UNBIND_SHORTCUT, command);
             (void)sm_settings_buf_send(&b);
         }, v)];
     }

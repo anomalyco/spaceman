@@ -183,15 +183,17 @@ static NSString *sm_display_name_for_path(NSString *path, NSString *bundle_id) {
 }
 
 static NSString *sm_app_path_for_bundle(NSString *bundle_id) {
+    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+    NSURL *url = nil;
+    NSString *path = nil;
     @try {
-        NSURL *url = [[NSWorkspace sharedWorkspace]
-            URLForApplicationWithBundleIdentifier:bundle_id];
-        NSString *path = url.path;
-        return path.length > 0 ? path : nil;
+        url = [workspace URLForApplicationWithBundleIdentifier:bundle_id];
+        path = url.path;
     } @catch (NSException *exception) {
         (void)exception;
         return nil;
     }
+    return path.length > 0 ? path : nil;
 }
 
 static NSImage *sm_rasterize_icon(NSImage *source, NSInteger px) {
@@ -370,9 +372,10 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
             resolvedName = sm_display_name_for_path(path, key);
         }
         if (path != nil) {
+            NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
             NSImage *raw = nil;
             @try {
-                raw = [[NSWorkspace sharedWorkspace] iconForFile:path];
+                raw = [workspace iconForFile:path];
             } @catch (NSException *exception) {
                 (void)exception;
                 raw = nil;
@@ -453,7 +456,8 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
 }
 
 /* The app's display name for `bundle_id` (used for HUD menu titles; never a window title).
- * `SM_ERR_NOT_FOUND` lets the caller fall back to its own name. */
+ * Falls back to a capitalized trailing component when the app is not installed; returns
+ * `SM_ERR_NOT_FOUND` only for empty or trailing-dot bundle IDs. */
 int32_t spaceman_mac_app_name(
     const uint8_t *bundle_id, uint64_t bundle_id_len,
     uint8_t *out, uint64_t out_cap, uint64_t *out_len

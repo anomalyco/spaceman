@@ -48,22 +48,10 @@
 #define SM_ONBOARDING_F1_SHOW_MODIFIER_PICKER (1u << 0)
 #define SM_ONBOARDING_F1_ALL                  (SM_ONBOARDING_F1_SHOW_MODIFIER_PICKER)
 
-/* Conflict kinds & probe-reply flags (shared with `spaceman_mac_onboarding_resolve_conflict`). */
-#ifndef SM_ONBOARDING_CONFLICT_STAGE_MANAGER
-#define SM_ONBOARDING_CONFLICT_STAGE_MANAGER  0u
-#define SM_ONBOARDING_CONFLICT_EDGE_TILING    1u
-#define SM_ONBOARDING_CONFLICT_WINDOW_MANAGER 2u
-#endif
-
+/* Conflict probe-reply flags (`SM_ONBOARDING_CONFLICT_*` kinds and `SM_ONBOARDING_SOUND_*` cues
+ * live in `spaceman_mac.h`). */
 #define SM_ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER (1u << 0)
 #define SM_ONBOARDING_CONFLICT_FLAG_EDGE_TILING   (1u << 1)
-
-/* Sound cues (shared with `spaceman_mac_onboarding_play_sound`). */
-#ifndef SM_ONBOARDING_SOUND_NONE
-#define SM_ONBOARDING_SOUND_NONE  0u
-#define SM_ONBOARDING_SOUND_TICK  1u
-#define SM_ONBOARDING_SOUND_CHIME 2u
-#endif
 
 /* Arrange screen tags. */
 #define SM_ONBOARDING_SCREEN_MAIN      0u

@@ -19,16 +19,6 @@
 #define SM_POSITION_CONFIRM_TOLERANCE 64
 #define SM_UNANSWERED_NS              ((uint64_t)SM_AX_UNANSWERED_MS * 1000000ull)
 
-__attribute__((visibility("hidden")))
-bool sm_observe_window_is_observed(
-    SmWindowId id,
-    const char *bundle_id,
-    bool accessory,
-    AXUIElementRef window,
-    int64_t layer,
-    SmRect output
-);
-
 /* ------------------------------------------------------------------------- */
 /* Small geometry, timing, and process helpers                               */
 /* ------------------------------------------------------------------------- */
@@ -84,7 +74,7 @@ static bool sm_parked_at(SmRect actual, SmRect target) {
         && (int64_t)actual.y <= (int64_t)target.y + (int64_t)SM_POSITION_CONFIRM_TOLERANCE;
 }
 
-static bool sm_elapsed_unanswered(uint64_t started_ns) {
+bool sm_elapsed_unanswered(uint64_t started_ns) {
     uint64_t now_ns = spaceman_mac_now_ns();
     return now_ns >= started_ns && (now_ns - started_ns) >= SM_UNANSWERED_NS;
 }
@@ -1704,7 +1694,7 @@ static void sm_focus_first_groups(
         return;
     }
     for (size_t g = 0; g < group_count; g++) {
-        if (groups[g].app.pid == first_app.pid) {
+        if (sm_app_id_equal(groups[g].app, first_app)) {
             if (g > 0) {
                 SmAppGroup first = groups[g];
                 memmove(&groups[1], &groups[0], g * sizeof(*groups));
@@ -1835,7 +1825,7 @@ int32_t spaceman_mac_apply_managed(
                 }
                 live_count++;
             } else {
-                sm_evict_group_windows(placements, &groups[g]);
+                sm_managed_evict_app(groups[g].app);
                 for (size_t k = 0; k < groups[g].len; k++) {
                     size_t idx = groups[g].indices[k];
                     slot_results[idx] = sm_make_result(
@@ -2032,11 +2022,13 @@ SM_TEST_HOOK uint32_t spaceman_mac_test_frame_logic(
         has_before, *before, *target, has_actual, *actual, *output, tolerance);
     uint32_t outcome = sm_frame_outcome(write, *target, has_actual, *actual, tolerance);
     bool pos_match = sm_position_matches(*actual, *target);
+    bool parked = sm_parked_at(*actual, *target);
     return ((uint32_t)plan & 0x3u)
         | (drifted ? (1u << 2) : 0u)
         | (short_arrival ? (1u << 3) : 0u)
         | ((outcome & 0xfu) << 4)
-        | (pos_match ? (1u << 8) : 0u);
+        | (pos_match ? (1u << 8) : 0u)
+        | (parked ? (1u << 9) : 0u);
 }
 
 typedef struct SmMockFrameState {

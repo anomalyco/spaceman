@@ -780,6 +780,7 @@ pub shareable extern service WorkerNative {
     priv fn wake_main() = "spaceman_mac_wake_main"
     priv fn cancel_open_menus() = "spaceman_mac_cancel_open_menus"
     priv fn log_write(bytes: [u8]) -> u8 = "spaceman_mac_log_write"
+    priv fn log_stamped(bytes: [u8]) = "spaceman_mac_log_stamped"
     priv fn now_ns() -> u64 = "spaceman_mac_now_ns"
     priv fn sleep_ms(ms: u64) = "spaceman_mac_sleep_ms"
     priv fn cancel_set(cancelled: u8) = "spaceman_mac_cancel_set"

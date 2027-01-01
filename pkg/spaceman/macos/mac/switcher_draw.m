@@ -264,11 +264,11 @@ static SmSwitcherPillLayout sm_switcher_pill_build(NSUInteger appCount) {
     return p;
 }
 
-CGFloat sm_switcher_pill_scale(SmSwitcherPillLayout pill) {
+static CGFloat sm_switcher_pill_scale(SmSwitcherPillLayout pill) {
     return pill.icon / SM_SW_ICON;
 }
 
-CGFloat sm_switcher_pill_radius(SmSwitcherPillLayout pill) {
+static CGFloat sm_switcher_pill_radius(SmSwitcherPillLayout pill) {
     return SM_SW_PILL_RADIUS * sm_switcher_pill_scale(pill);
 }
 
@@ -398,24 +398,38 @@ static SmSwitcherCardLayout *sm_switcher_layout_card(
         CGFloat heroW = innerW;
         CGFloat heroH = fmax(innerH - SM_SW_TILE_GAP - SM_SW_STACK_CHIP_H, 24.0);
         CGFloat chipsY = heroY + heroH + SM_SW_TILE_GAP;
-        CGFloat gaps = (CGFloat)(count - 1u) * SM_SW_STACK_CHIP_GAP;
-        CGFloat natural = (CGFloat)count * SM_SW_STACK_CHIP_W + gaps;
-        CGFloat chipW = natural <= heroW
-            ? SM_SW_STACK_CHIP_W
-            : fmax((heroW - gaps) / (CGFloat)count, 12.0);
+        /* Compress chip width first, then inter-chip gaps, then sub-12pt width so every
+         * slot up to SM_SWITCHER_MAX_TILES stays strictly inside the desk's inner box
+         * and individually hit-testable in both landscape and portrait. */
+        CGFloat chipGap = SM_SW_STACK_CHIP_GAP;
+        CGFloat chipW = SM_SW_STACK_CHIP_W;
+        CGFloat gaps = (CGFloat)(count - 1u) * chipGap;
+        CGFloat natural = (CGFloat)count * chipW + gaps;
+        if (natural > heroW) {
+            static const CGFloat kMinComfortChipW = 12.0;
+            if ((CGFloat)count * kMinComfortChipW + gaps <= heroW) {
+                chipW = (heroW - gaps) / (CGFloat)count;
+            } else if ((CGFloat)count * kMinComfortChipW <= heroW) {
+                chipW = kMinComfortChipW;
+                chipGap = (heroW - (CGFloat)count * chipW) / (CGFloat)(count - 1u);
+            } else {
+                chipGap = (heroW >= (CGFloat)count * 2.0 + (CGFloat)(count - 1u)) ? 1.0 : 0.0;
+                chipW = fmax((heroW - (CGFloat)(count - 1u) * chipGap) / (CGFloat)count, 0.0);
+            }
+            gaps = (CGFloat)(count - 1u) * chipGap;
+        }
         CGFloat rowW = (CGFloat)count * chipW + gaps;
         CGFloat startX = heroX + fmax((heroW - rowW) / 2.0, 0.0);
+        CGFloat maxRight = heroX + heroW;
 
         NSMutableArray<SmSwitcherTileBox *> *chips = [[NSMutableArray alloc] initWithCapacity:count];
         for (NSUInteger i = 0; i < count; i++) {
-            CGRect r = CGRectMake(
-                startX + (CGFloat)i * (chipW + SM_SW_STACK_CHIP_GAP),
-                chipsY,
-                chipW,
-                SM_SW_STACK_CHIP_H
-            );
+            CGFloat cx = startX + (CGFloat)i * (chipW + chipGap);
+            CGFloat cw = fmin(chipW, fmax(0.0, maxRight - cx));
+            CGRect r = CGRectMake(cx, chipsY, cw, SM_SW_STACK_CHIP_H);
+            CGFloat chipRadius = fmin(SM_SW_STACK_CHIP_RADIUS, fmin(cw, SM_SW_STACK_CHIP_H) * 0.5);
             [chips addObject:sm_switcher_make_tile_box(
-                stage, ws.workspace, ws.tiles[i], r, SM_SW_STACK_CHIP_RADIUS
+                stage, ws.workspace, ws.tiles[i], r, chipRadius
             )];
         }
         card.heroRect = CGRectMake(heroX, heroY, heroW, heroH);
@@ -636,7 +650,7 @@ NSInteger sm_switcher_selected_app_index(
     return NSNotFound;
 }
 
-NSString *sm_switcher_app_display_name(NSString *bundleId) {
+static NSString *sm_switcher_app_display_name(NSString *bundleId) {
     if (bundleId.length == 0) {
         return @"Window";
     }
@@ -648,7 +662,7 @@ NSString *sm_switcher_app_display_name(NSString *bundleId) {
     return fallback.length > 0 ? fallback : @"Window";
 }
 
-NSString *sm_switcher_drag_label(SmSwitcherModel *model, SmSwitcherDragState *drag) {
+static NSString *sm_switcher_drag_label(SmSwitcherModel *model, SmSwitcherDragState *drag) {
     if (drag == nil) {
         return @"";
     }
@@ -1392,7 +1406,9 @@ static void sm_sw_draw_tile_box(
     BOOL dragging = (drag != nil && drag.moved);
     SmSwitcherSelection sel = sm_switcher_selection_slot(card.workspace, tile.slot);
     SmSwLit lit = sm_sw_lit_for(state, selectedBundle, dragging, sel, tile.bundleId);
-    CGFloat radius = isChip ? SM_SW_STACK_CHIP_RADIUS : SM_SW_TILE_RADIUS;
+    CGFloat radius = isChip
+        ? fmin(SM_SW_STACK_CHIP_RADIUS, fmin(tile.rect.size.width, tile.rect.size.height) * 0.5)
+        : SM_SW_TILE_RADIUS;
     CGFloat alpha = (drag != nil && [drag liftsSelection:sel])
         ? 0.36
         : (sm_switcher_dims_workspace(model, card.workspace) ? 0.38 : 1.0);
@@ -1412,11 +1428,13 @@ static void sm_sw_draw_tile_box(
         CGFloat w = tile.rect.size.width;
         CGFloat h = tile.rect.size.height;
         CGFloat iconSize = isChip
-            ? fmax(11.0, fmin(fmin(w, h) * 0.68, 15.0))
+            ? (w >= 8.0 ? fmin(fmax(11.0, fmin(fmin(w, h) * 0.68, 15.0)), fmax(0.0, w - 1.0)) : 0.0)
             : round(fmax(12.0, fmin(fmin(w * 0.42, h * 0.56), 28.0)));
-        CGRect spot = sm_sw_icon_spot(tile.rect, iconSize, card);
-        if (spot.size.width > 0.5) {
-            sm_sw_draw_icon(ctx, tile.bundleId, spot, 64.0, 1.0);
+        if (iconSize > 0.5) {
+            CGRect spot = sm_sw_icon_spot(tile.rect, iconSize, card);
+            if (spot.size.width > 0.5) {
+                sm_sw_draw_icon(ctx, tile.bundleId, spot, 64.0, 1.0);
+            }
         }
     }
 

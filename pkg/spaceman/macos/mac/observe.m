@@ -31,17 +31,6 @@
 /* Matches oracle `observe.rs` diagnostic deduplication limits. */
 #define SM_MAX_LOGGED_DIAGNOSTICS 256u
 #define SM_MAX_AX_TOKEN_CHARS     64u
-#define SM_UNANSWERED_NS          ((uint64_t)SM_AX_UNANSWERED_MS * 1000000ull)
-
-__attribute__((visibility("hidden")))
-bool sm_observe_window_is_observed(
-    SmWindowId id,
-    const char *bundle_id,
-    bool accessory,
-    AXUIElementRef window,
-    int64_t layer,
-    SmRect output
-);
 
 static const char *const kLockScreenBundleId = "com.apple.loginwindow";
 
@@ -53,14 +42,6 @@ static void sm_obs_patch_u8(SmBuf *b, size_t offset, uint8_t value) {
     if (!b->oom && offset < b->len) {
         b->data[offset] = value;
     }
-}
-
-static bool sm_obs_unanswered(AXError err, uint64_t started_ns) {
-    if (err != kAXErrorCannotComplete) {
-        return false;
-    }
-    uint64_t now_ns = spaceman_mac_now_ns();
-    return now_ns >= started_ns && (now_ns - started_ns) >= SM_UNANSWERED_NS;
 }
 
 typedef struct SmSensitiveStr {
@@ -1623,7 +1604,7 @@ int32_t spaceman_mac_is_rescuable_offscreen(const SmWindowId *window, uint8_t *o
                 }
             }
             CFRelease(focused_raw);
-        } else if (err == kAXErrorAPIDisabled || sm_obs_unanswered(err, focused_started)) {
+        } else if (err == kAXErrorAPIDisabled || sm_unanswered(err, focused_started)) {
             CFRelease(app_el);
             return SM_ERR_UNAVAILABLE;
         } else if (sm_is_transient_ax_error(err)) {
@@ -2249,20 +2230,28 @@ static bool sm_push_app_unique(SmAppId **arr, size_t *len, size_t *cap, SmAppId 
     return true;
 }
 
+typedef struct SmObserveAppContext {
+    const SmObsOnscreen *onscreen;
+    size_t onscreen_len;
+    const uint32_t *server_ids;
+    size_t server_ids_len;
+    bool server_known;
+    SmRect output;
+    bool screen_locked;
+} SmObserveAppContext;
+
+typedef struct SmObserveFullscreenOut {
+    SmAppId **apps;
+    size_t *len;
+    size_t *cap;
+} SmObserveFullscreenOut;
+
 static bool sm_observe_application(
     NSRunningApplication *application,
     int32_t pid,
-    const SmObsOnscreen *onscreen,
-    size_t onscreen_len,
-    const uint32_t *server_ids,
-    size_t server_ids_len,
-    bool server_known,
-    SmRect output,
-    bool screen_locked,
+    const SmObserveAppContext *context,
     SmBuf *out_buf,
-    SmAppId **fs_apps,
-    size_t *fs_len,
-    size_t *fs_cap
+    const SmObserveFullscreenOut *fullscreen
 ) {
     if (pid <= 0 || sm_is_own_running_app(application, pid) || application.isHidden) {
         return false;
@@ -2282,7 +2271,7 @@ static bool sm_observe_application(
     if (strcmp(bundle_id, kLockScreenBundleId) == 0) {
         return false;
     }
-    if (screen_locked) {
+    if (context->screen_locked) {
         sm_emit_unavailable(out_buf, app_id, "screen is locked");
         return true;
     }
@@ -2428,7 +2417,8 @@ static bool sm_observe_application(
         current[current_len++] = win_id;
 
         int64_t layer = 0;
-        if (!sm_onscreen_lookup(onscreen, onscreen_len, pid, win_id.window_id, &layer)) {
+        if (!sm_onscreen_lookup(
+                context->onscreen, context->onscreen_len, pid, win_id.window_id, &layer)) {
             continue;
         }
         if (layer == SM_LAYER_NORMAL) {
@@ -2436,7 +2426,7 @@ static bool sm_observe_application(
         }
 
         SmWinObsKind kind = sm_observe_window(
-            win_id, bundle_id, regular, accessory, el, layer, output,
+            win_id, bundle_id, regular, accessory, el, layer, context->output,
             &win_buf, reason, sizeof(reason));
         if (kind == SM_WIN_OBS_OBSERVED || kind == SM_WIN_OBS_FULLSCREEN) {
             /* Defer publishing an unlisted focused handle until after sm_ax_copy_sheet_parent
@@ -2471,7 +2461,8 @@ static bool sm_observe_application(
     }
 
     sm_managed_prune_app(
-        app_id, current, current_len, server_ids, server_ids_len, server_known);
+        app_id, current, current_len,
+        context->server_ids, context->server_ids_len, context->server_known);
     free(current);
 
     /* Only a focused element missing from `AXWindows` can be a sheet (#1017). */
@@ -2494,9 +2485,11 @@ static bool sm_observe_application(
         sm_managed_cache_window(deferred_focused_id, focused_el);
     }
     bool emit_focused = has_focused_id
-        && sm_onscreen_lookup(onscreen, onscreen_len, pid, focused_id.window_id, NULL);
+        && sm_onscreen_lookup(
+            context->onscreen, context->onscreen_len, pid, focused_id.window_id, NULL);
 
-    size_t cg_layer0 = sm_onscreen_pid_layer0_count(onscreen, onscreen_len, pid);
+    size_t cg_layer0 = sm_onscreen_pid_layer0_count(
+        context->onscreen, context->onscreen_len, pid);
     if (regular && observed_count == 0 && !matched_onscreen_layer0 && cg_layer0 > 0u) {
         char detail[160];
         if (win_count == 0 && focused_el == NULL) {
@@ -2536,7 +2529,7 @@ static bool sm_observe_application(
     }
 
     if (saw_fullscreen) {
-        (void)sm_push_app_unique(fs_apps, fs_len, fs_cap, app_id);
+        (void)sm_push_app_unique(fullscreen->apps, fullscreen->len, fullscreen->cap, app_id);
     }
 
     sm_buf_put_u8(out_buf, SM_APP_OBS_COMPLETE);
@@ -2643,6 +2636,20 @@ int32_t spaceman_mac_observe_snapshot(
                 if (pids_len > 1) {
                     qsort(pids, pids_len, sizeof(*pids), sm_cmp_i32);
                 }
+                const SmObserveAppContext app_context = {
+                    .onscreen = onscreen,
+                    .onscreen_len = onscreen_len,
+                    .server_ids = server_ids,
+                    .server_ids_len = server_ids_len,
+                    .server_known = server_known,
+                    .output = *output,
+                    .screen_locked = screen_locked,
+                };
+                const SmObserveFullscreenOut fs_out = {
+                    .apps = &fs_apps,
+                    .len = &fs_len,
+                    .cap = &fs_cap,
+                };
                 for (size_t i = 0; i < pids_len; i++) {
                     if (interruptible && spaceman_mac_cancel_get() != 0u) {
                         cancelled = true;
@@ -2654,10 +2661,7 @@ int32_t spaceman_mac_observe_snapshot(
                     if (application == nil) {
                         continue;
                     }
-                    if (sm_observe_application(
-                            application, pid, onscreen, onscreen_len,
-                            server_ids, server_ids_len, server_known, *output, screen_locked,
-                            buf, &fs_apps, &fs_len, &fs_cap)) {
+                    if (sm_observe_application(application, pid, &app_context, buf, &fs_out)) {
                         app_count++;
                     }
                     if (buf->oom) {

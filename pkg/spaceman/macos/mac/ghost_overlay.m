@@ -124,32 +124,7 @@ static SmGhostPalette sm_ghost_palette(BOOL dark) {
 }
 
 static NSColor *sm_ghost_color(uint32_t hex, CGFloat alpha) {
-    return [NSColor colorWithSRGBRed:(CGFloat)((hex >> 16) & 0xffu) / 255.0
-                               green:(CGFloat)((hex >> 8) & 0xffu) / 255.0
-                                blue:(CGFloat)(hex & 0xffu) / 255.0
-                               alpha:alpha];
-}
-
-static NSDictionary<NSString *, id<CAAction>> *sm_ghost_no_actions(void) {
-    static NSDictionary<NSString *, id<CAAction>> *actions = nil;
-    if (actions == nil) {
-        id nullObj = NSNull.null;
-        actions = @{
-            @"position": nullObj,
-            @"bounds": nullObj,
-            @"frame": nullObj,
-            @"opacity": nullObj,
-            @"transform": nullObj,
-            @"cornerRadius": nullObj,
-            @"backgroundColor": nullObj,
-            @"borderColor": nullObj,
-            @"borderWidth": nullObj,
-            @"colors": nullObj,
-            @"contents": nullObj,
-            @"hidden": nullObj,
-        };
-    }
-    return actions;
+    return sm_draw_nscolor(sm_draw_rgb(hex, alpha));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -419,7 +394,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
     _bundleId = @"";
     _displayName = @"App";
 
-    NSDictionary<NSString *, id<CAAction>> *noActions = sm_ghost_no_actions();
+    NSDictionary<NSString *, id<CAAction>> *noActions = sm_overlay_no_actions();
 
     CALayer *root = [CALayer layer];
     root.backgroundColor = NSColor.clearColor.CGColor;

@@ -455,7 +455,7 @@ test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner"
     wire_expect_end(bytes, cursor)?
 }
 
-test "settings_decode_action_accepts_all_40_commands" {
+test "settings_decode_action_accepts_all_42_commands" {
     // 1, 3, 4, 5, 6, 12, 13, 14, 25, 32, 33, 34, 35, 36, 37, 38 (empty payload)
     assert settings_decode_action([1u8])? == .Closed
     assert settings_decode_action([3u8])? == .ToggleAutomatic

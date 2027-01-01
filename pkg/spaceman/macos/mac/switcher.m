@@ -23,6 +23,7 @@
  * this file's wire decoder, views, events, or logs.
  */
 #include "switcher_shared.h"
+#include "spaceman_mac_test.h"
 
 #include <math.h>
 
@@ -32,19 +33,52 @@ static const CGFloat kSmSwitcherGhostBottomPad = 64.0;
 static const CGFloat kSmSwitcherHoverMoveThreshold = 1.5;
 static const CGFloat kSmSwitcherBackdropAlphaDark = 0.14;
 static const CGFloat kSmSwitcherBackdropAlphaLight = 0.08;
+static const CGFloat kSmSwitcherMinStageFit = 0.05;
+
+static CGFloat sm_sw_compute_stage_fit(
+    CGSize layoutSize, CGFloat pocketReserve, CGFloat maxPanelW, CGFloat maxPanelH
+) {
+    CGFloat fitW = (maxPanelW - 2.0 * SM_SW_SHADOW_REACH) / fmax(layoutSize.width + pocketReserve, 1.0);
+    CGFloat fitH = (maxPanelH - 2.0 * SM_SW_SHADOW_REACH) / fmax(layoutSize.height, 1.0);
+    return fmax(kSmSwitcherMinStageFit, fmin(1.0, fmin(fitW, fitH)));
+}
+
+static CGRect sm_sw_view_rect_from_stage_rect(
+    CGRect r, CGSize layoutSize, CGPoint stageOrigin,
+    CGFloat stageFit, CGFloat scaleValue, CGFloat dropValue
+) {
+    CGFloat s = stageFit * scaleValue;
+    CGFloat cx = layoutSize.width * 0.5;
+    CGFloat cy = layoutSize.height * 0.5;
+    CGFloat vcx = stageOrigin.x + cx * stageFit;
+    CGFloat vcy = stageOrigin.y + cy * stageFit + dropValue;
+    return CGRectMake(
+        vcx + (r.origin.x - cx) * s,
+        vcy + (r.origin.y - cy) * s,
+        r.size.width * s,
+        r.size.height * s
+    );
+}
+
+static CGPoint sm_sw_stage_point_from_view_point(
+    CGPoint pt, CGSize layoutSize, CGPoint stageOrigin,
+    CGFloat stageFit, CGFloat scaleValue, CGFloat dropValue
+) {
+    CGFloat s = stageFit * scaleValue;
+    if (!(s > 0.001)) {
+        s = stageFit > 0.001 ? stageFit : 1.0;
+    }
+    CGFloat cx = layoutSize.width * 0.5;
+    CGFloat cy = layoutSize.height * 0.5;
+    CGFloat vcx = stageOrigin.x + cx * stageFit;
+    CGFloat vcy = stageOrigin.y + cy * stageFit + dropValue;
+    return CGPointMake(cx + (pt.x - vcx) / s, cy + (pt.y - vcy) / s);
+}
 
 /* ------------------------------------------------------------------------- */
 /* Strict SMW1 decoder (`SM_WIRE_SWITCHER = 18u`)                            */
 /* ------------------------------------------------------------------------- */
 
-static bool sm_sw_read_bool_ok(SmReader *r, bool *ok) {
-    uint8_t v = sm_read_u8_ok(r, ok);
-    if (!*ok || v > 1u) {
-        *ok = false;
-        return false;
-    }
-    return v == 1u;
-}
 
 static uint8_t sm_sw_read_ws_ok(SmReader *r, bool *ok, bool allowNone) {
     uint8_t v = sm_read_u8_ok(r, ok);
@@ -169,7 +203,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
     m.activeWorkspace = sm_sw_read_ws_ok(&r, &ok, true);
     m.focusedVisibleWorkspace = sm_sw_read_ws_ok(&r, &ok, true);
 
-    bool hasSelected = sm_sw_read_bool_ok(&r, &ok);
+    bool hasSelected = sm_read_bool_ok(&r, &ok);
     m.hasSelected = hasSelected ? YES : NO;
     if (hasSelected) {
         m.selected = sm_sw_read_selection_ok(&r, &ok);
@@ -212,7 +246,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
         SmSwitcherDisplay *display = [[SmSwitcherDisplay alloc] init];
         display.displayId = sm_sw_read_bounded_str_ok(&r, &ok, SM_SWITCHER_MAX_STRING_BYTES);
         display.visible = sm_sw_read_ws_ok(&r, &ok, true);
-        display.portrait = sm_sw_read_bool_ok(&r, &ok) ? YES : NO;
+        display.portrait = sm_read_bool_ok(&r, &ok) ? YES : NO;
         uint16_t wsCount = sm_read_u16_ok(&r, &ok);
         if (!ok || wsCount > SM_SWITCHER_MAX_WORKSPACES) {
             return nil;
@@ -226,8 +260,8 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
             if (!ok || ws.label.length == 0u) {
                 return nil;
             }
-            ws.fullscreen = sm_sw_read_bool_ok(&r, &ok) ? YES : NO;
-            bool hasFront = sm_sw_read_bool_ok(&r, &ok);
+            ws.fullscreen = sm_read_bool_ok(&r, &ok) ? YES : NO;
+            bool hasFront = sm_read_bool_ok(&r, &ok);
             uint64_t frontSlot = sm_read_u64_ok(&r, &ok);
             if (!ok || (!hasFront && frontSlot != 0ull)) {
                 return nil;
@@ -248,7 +282,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
                 if (!ok || tile.rect.width < 0 || tile.rect.height < 0) {
                     return nil;
                 }
-                bool hasWin = sm_sw_read_bool_ok(&r, &ok);
+                bool hasWin = sm_read_bool_ok(&r, &ok);
                 uint32_t winId = sm_read_u32_ok(&r, &ok);
                 if (!ok || (!hasWin && winId != 0u)) {
                     return nil;
@@ -256,7 +290,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
                 tile.hasWindowId = hasWin ? YES : NO;
                 tile.windowId = winId;
                 tile.bundleId = sm_sw_read_opt_bounded_str_ok(&r, &ok, SM_SWITCHER_MAX_STRING_BYTES);
-                tile.active = sm_sw_read_bool_ok(&r, &ok) ? YES : NO;
+                tile.active = sm_read_bool_ok(&r, &ok) ? YES : NO;
                 if (!ok) {
                     return nil;
                 }
@@ -274,7 +308,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
                 SmSwitcherFloat *item = [[SmSwitcherFloat alloc] init];
                 item.windowId = sm_read_u32_ok(&r, &ok);
                 item.bundleId = sm_sw_read_opt_bounded_str_ok(&r, &ok, SM_SWITCHER_MAX_STRING_BYTES);
-                item.active = sm_sw_read_bool_ok(&r, &ok) ? YES : NO;
+                item.active = sm_read_bool_ok(&r, &ok) ? YES : NO;
                 if (!ok) {
                     return nil;
                 }
@@ -288,7 +322,7 @@ static SmSwitcherModel *sm_switcher_decode(const uint8_t *data, size_t len) {
     }
     m.displays = displays;
 
-    bool hasDrag = sm_sw_read_bool_ok(&r, &ok);
+    bool hasDrag = sm_read_bool_ok(&r, &ok);
     if (hasDrag) {
         SmSwitcherDragState *drag = [[SmSwitcherDragState alloc] init];
         drag.selection = sm_sw_read_selection_ok(&r, &ok);
@@ -334,6 +368,18 @@ static void sm_sw_put_selection(SmBuf *b, SmSwitcherSelection sel) {
     }
 }
 
+/* Passes oversized buffers through to `sm_event_push` so the ring counts and logs the drop
+ * instead of silently discarding before the queue. */
+static void sm_sw_push_buf(SmBuf *b, bool priority) {
+    if (b->oom) {
+        sm_log("spaceman: dropped switcher action after allocation failure");
+    } else if (b->len > 0u) {
+        uint32_t len = b->len > (size_t)UINT32_MAX ? UINT32_MAX : (uint32_t)b->len;
+        (void)sm_event_push((uint16_t)SM_EVENT_SWITCHER_ACTION, 0u, b->data, len, priority);
+    }
+    sm_buf_free(b);
+}
+
 static void sm_sw_emit_selection(uint8_t cmd, SmSwitcherSelection sel, bool priority) {
     if (sel.workspace == SM_WORKSPACE_NONE || sel.workspace > SM_WORKSPACE_MAX) {
         return;
@@ -342,10 +388,7 @@ static void sm_sw_emit_selection(uint8_t cmd, SmSwitcherSelection sel, bool prio
     sm_buf_init(&b, false);
     sm_buf_put_u8(&b, cmd);
     sm_sw_put_selection(&b, sel);
-    if (!b.oom && b.len <= SM_EVENT_MAX_PAYLOAD) {
-        (void)sm_event_push((uint16_t)SM_EVENT_SWITCHER_ACTION, 0u, b.data, (uint32_t)b.len, priority);
-    }
-    sm_buf_free(&b);
+    sm_sw_push_buf(&b, priority);
 }
 
 static void sm_sw_emit_drop(SmSwitcherDrop drop) {
@@ -367,10 +410,7 @@ static void sm_sw_emit_drop(SmSwitcherDrop drop) {
     }
     sm_buf_put_u8(&b, drop.to_workspace);
     sm_buf_put_u8(&b, drop.placement);
-    if (!b.oom && b.len <= SM_EVENT_MAX_PAYLOAD) {
-        (void)sm_event_push((uint16_t)SM_EVENT_SWITCHER_ACTION, 0u, b.data, (uint32_t)b.len, true);
-    }
-    sm_buf_free(&b);
+    sm_sw_push_buf(&b, true);
 }
 
 static void sm_sw_emit_dismiss(void) {
@@ -675,6 +715,7 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     SmSwitcherSelection _hovered;
     BOOL _dockHovered;
     SmSwitcherDragState *_drag;
+    NSPoint _dragPressView;
     uint8_t _pendingWorkspaceClick;
 
     /* Critically damped springs. */
@@ -939,9 +980,9 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
     CGFloat rawW = _layout.width + 2.0 * padX;
     CGFloat rawH = _layout.height + padTop + padBottom;
 
-    CGFloat fitW = (maxPanelW - 2.0 * SM_SW_SHADOW_REACH) / fmax(_layout.width + pocketReserve, 1.0);
-    CGFloat fitH = (maxPanelH - 2.0 * SM_SW_SHADOW_REACH) / fmax(_layout.height, 1.0);
-    _stageFit = fmax(0.4, fmin(1.0, fmin(fitW, fitH)));
+    _stageFit = sm_sw_compute_stage_fit(
+        CGSizeMake(_layout.width, _layout.height), pocketReserve, maxPanelW, maxPanelH
+    );
 
     CGFloat panelW = ceil(fmin(maxPanelW, rawW));
     CGFloat panelH = ceil(fmin(maxPanelH, rawH));
@@ -1045,22 +1086,19 @@ static NSPanel *sm_sw_create_panel(NSString *title, NSRect frame, NSWindowLevel 
 }
 
 - (CGRect)viewRectFromStageRect:(CGRect)r {
-    CGFloat s = _stageFit * (CGFloat)_scaleSpring.value;
-    CGFloat cx = _layout.width * 0.5;
-    CGFloat cy = _layout.height * 0.5;
-    CGFloat vcx = _stageOrigin.x + cx * _stageFit;
-    CGFloat vcy = _stageOrigin.y + cy * _stageFit + (CGFloat)_dropSpring.value;
-    return CGRectMake(
-        vcx + (r.origin.x - cx) * s,
-        vcy + (r.origin.y - cy) * s,
-        r.size.width * s,
-        r.size.height * s
+    CGSize layoutSize = _layout != nil ? CGSizeMake(_layout.width, _layout.height) : CGSizeZero;
+    return sm_sw_view_rect_from_stage_rect(
+        r, layoutSize, _stageOrigin, _stageFit,
+        (CGFloat)_scaleSpring.value, (CGFloat)_dropSpring.value
     );
 }
 
 - (CGPoint)stagePointFromViewPoint:(NSPoint)pt {
-    CGFloat fit = _stageFit > 0.001 ? _stageFit : 1.0;
-    return CGPointMake((pt.x - _stageOrigin.x) / fit, (pt.y - _stageOrigin.y) / fit);
+    CGSize layoutSize = _layout != nil ? CGSizeMake(_layout.width, _layout.height) : CGSizeZero;
+    return sm_sw_stage_point_from_view_point(
+        pt, layoutSize, _stageOrigin, _stageFit,
+        (CGFloat)_scaleSpring.value, (CGFloat)_dropSpring.value
+    );
 }
 
 - (void)syncGlassViews {
@@ -1543,6 +1581,7 @@ typedef struct SmSwHit {
         drag.moved = NO;
         drag.target = (SmSwitcherDropTarget){ SM_SWITCHER_DROP_TARGET_NONE, 0u };
         _drag = drag;
+        _dragPressView = point;
         return;
     }
     if (hit.hitWorkspaceCard != SM_WORKSPACE_NONE) {
@@ -1564,7 +1603,8 @@ typedef struct SmSwHit {
     _drag.delta = CGPointMake(sp.x - _drag.press.x, sp.y - _drag.press.y);
     BOOL wasMoved = _drag.moved;
     if (!_drag.moved && _drag.selection.target_kind != SM_SWITCHER_TARGET_NONE) {
-        CGFloat travel = fmax(fabs(_drag.delta.x), fabs(_drag.delta.y));
+        /* Measure slop in view points so enter-spring settling and low _stageFit keep clicks intact. */
+        CGFloat travel = fmax(fabs(point.x - _dragPressView.x), fabs(point.y - _dragPressView.y));
         if (travel >= SM_SW_DRAG_SLOP) {
             _drag.moved = YES;
         }
@@ -1775,4 +1815,232 @@ NSView *sm_preview_build_switcher(const uint8_t *payload, size_t len, CGSize siz
     view.appearance = [NSAppearance appearanceNamed:
         dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     return view;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pure test hooks (zero windows, zero NSApp)                                */
+/* ------------------------------------------------------------------------- */
+
+SM_TEST_HOOK int32_t spaceman_mac_test_switcher_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+) {
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    if (out_counts != NULL && out_cap < 8u) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    @autoreleasepool {
+        SmSwitcherModel *model = sm_switcher_decode(payload, (size_t)payload_len);
+        if (model == nil) {
+            return SM_ERR_INVALID;
+        }
+        if (out_counts != NULL) {
+            uint32_t flags = 0u;
+            if (model.reduceMotion) { flags |= 1u << 0; }
+            if (model.currentOnly) { flags |= 1u << 1; }
+            if (model.inDesks) { flags |= 1u << 2; }
+            if (model.hasSelected) { flags |= 1u << 3; }
+            if (model.previewDrag != nil) { flags |= 1u << 4; }
+            uint32_t totalAppWins = 0u;
+            for (SmSwitcherApp *app in model.apps) {
+                totalAppWins += (uint32_t)app.windows.count;
+            }
+            uint32_t totalWs = 0u;
+            uint32_t totalTiles = 0u;
+            uint32_t totalFloats = 0u;
+            for (SmSwitcherDisplay *display in model.displays) {
+                totalWs += (uint32_t)display.workspaces.count;
+                for (SmSwitcherWorkspace *ws in display.workspaces) {
+                    totalTiles += (uint32_t)ws.tiles.count;
+                    totalFloats += (uint32_t)ws.floating.count;
+                }
+            }
+            out_counts[0] = (uint32_t)model.op;
+            out_counts[1] = flags;
+            out_counts[2] = (uint32_t)model.apps.count;
+            out_counts[3] = totalAppWins;
+            out_counts[4] = (uint32_t)model.displays.count;
+            out_counts[5] = totalWs;
+            out_counts[6] = totalTiles;
+            out_counts[7] = totalFloats;
+        }
+        return SM_OK;
+    }
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_switcher_layout(void) {
+    @autoreleasepool {
+        /* 1..4: FullscreenDeck chips stay strictly inside card.screen and remain
+         * non-overlapping and individually hit-testable in landscape and portrait. */
+        static const NSUInteger kDeckCounts[4] = { 2u, 4u, 10u, SM_SWITCHER_MAX_TILES };
+        for (NSUInteger ci = 0; ci < 4u; ci++) {
+            NSUInteger n = kDeckCounts[ci];
+            for (NSUInteger p = 0; p < 2u; p++) {
+                BOOL portrait = (p == 1u);
+                NSMutableArray<SmSwitcherTile *> *tiles = [[NSMutableArray alloc] initWithCapacity:n];
+                for (NSUInteger k = 0; k < n; k++) {
+                    SmSwitcherTile *t = [[SmSwitcherTile alloc] init];
+                    t.slot = (uint64_t)(k + 1u);
+                    t.rect = (SmRect){ 0, 0, 1500, 1100 };
+                    t.bundleId = @"com.apple.Safari";
+                    [tiles addObject:t];
+                }
+                SmSwitcherWorkspace *ws = [[SmSwitcherWorkspace alloc] init];
+                ws.workspace = 1u;
+                ws.label = @"1";
+                ws.fullscreen = YES;
+                ws.hasFrontSlot = YES;
+                ws.frontSlot = 1ull;
+                ws.tiles = tiles;
+                ws.floating = @[];
+
+                SmSwitcherDisplay *disp = [[SmSwitcherDisplay alloc] init];
+                disp.displayId = @"d0";
+                disp.visible = 1u;
+                disp.portrait = portrait;
+                disp.workspaces = @[ ws ];
+
+                SmSwitcherModel *model = [[SmSwitcherModel alloc] init];
+                model.op = SM_SWITCHER_OP_SHOW;
+                model.apps = @[];
+                model.displays = @[ disp ];
+
+                SmSwitcherStageLayout *layout = sm_switcher_build_layout(model, NO);
+                if (layout.cards.count != 1u) {
+                    return 1;
+                }
+                SmSwitcherCardLayout *card = layout.cards[0];
+                if (card.kind != SmSwitcherCardFullscreenDeck || card.tiles.count != n) {
+                    return 1;
+                }
+                CGRect inner = CGRectInset(card.screen, SM_SW_DESK_INSET, SM_SW_DESK_INSET);
+                if (!CGRectContainsRect(card.screen, card.heroRect)) {
+                    return 2;
+                }
+                CGFloat prevMaxX = -1.0;
+                for (NSUInteger k = 0; k < n; k++) {
+                    CGRect r = card.tiles[k].rect;
+                    if (!(r.size.width > 0.0) || fabs(r.size.height - SM_SW_STACK_CHIP_H) > 1e-6) {
+                        return 2;
+                    }
+                    if (!CGRectContainsRect(card.screen, r)
+                        || CGRectGetMinX(r) < CGRectGetMinX(inner) - 1e-6
+                        || CGRectGetMaxX(r) > CGRectGetMaxX(inner) + 1e-6
+                        || CGRectGetMinY(r) < CGRectGetMaxY(card.heroRect) - 1e-6
+                        || CGRectGetMaxY(r) > CGRectGetMaxY(inner) + 1e-6) {
+                        return 3;
+                    }
+                    if (k > 0u && CGRectGetMinX(r) + 1e-9 < prevMaxX) {
+                        return 4;
+                    }
+                    prevMaxX = CGRectGetMaxX(r);
+                    CGPoint mid = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+                    if (!CGRectContainsPoint(card.screen, mid) || !CGRectContainsPoint(r, mid)) {
+                        return 4;
+                    }
+                    for (NSUInteger j = 0; j < n; j++) {
+                        if (j != k && CGRectContainsPoint(card.tiles[j].rect, mid)) {
+                            return 4;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 5..6: Tall multi-display stacks (3x36 and max-cap 8x36) scale below 0.4 to fit. */
+        static const NSUInteger kStackDisplays[2] = { 3u, SM_SWITCHER_MAX_DISPLAYS };
+        CGFloat availW = SM_SW_PANEL_MAX_W - 2.0 * SM_SW_SHADOW_REACH;
+        CGFloat availH = SM_SW_PANEL_MAX_H - 2.0 * SM_SW_SHADOW_REACH;
+        CGFloat pocketReserve = SM_SW_FLOAT_BREATH + SM_SW_ORB_SIZE;
+        for (NSUInteger si = 0; si < 2u; si++) {
+            NSUInteger dc = kStackDisplays[si];
+            NSMutableArray<SmSwitcherDisplay *> *displays = [[NSMutableArray alloc] initWithCapacity:dc];
+            for (NSUInteger d = 0; d < dc; d++) {
+                NSMutableArray<SmSwitcherWorkspace *> *wss =
+                    [[NSMutableArray alloc] initWithCapacity:SM_SWITCHER_MAX_WORKSPACES];
+                for (NSUInteger w = 0; w < SM_SWITCHER_MAX_WORKSPACES; w++) {
+                    SmSwitcherWorkspace *ws = [[SmSwitcherWorkspace alloc] init];
+                    ws.workspace = (uint8_t)(1u + w);
+                    ws.label = @"1";
+                    ws.tiles = @[];
+                    ws.floating = @[];
+                    [wss addObject:ws];
+                }
+                SmSwitcherDisplay *disp = [[SmSwitcherDisplay alloc] init];
+                disp.displayId = [NSString stringWithFormat:@"d%lu", (unsigned long)d];
+                disp.visible = 1u;
+                disp.workspaces = wss;
+                [displays addObject:disp];
+            }
+            SmSwitcherModel *model = [[SmSwitcherModel alloc] init];
+            model.op = SM_SWITCHER_OP_SHOW;
+            model.apps = @[];
+            model.displays = displays;
+            SmSwitcherStageLayout *layout = sm_switcher_build_layout(model, NO);
+            CGFloat fit = sm_sw_compute_stage_fit(
+                CGSizeMake(layout.width, layout.height), pocketReserve,
+                SM_SW_PANEL_MAX_W, SM_SW_PANEL_MAX_H
+            );
+            if (!(fit >= kSmSwitcherMinStageFit && fit < 0.4)) {
+                return 5;
+            }
+            if (layout.height * fit > availH + 1e-6
+                || (layout.width + pocketReserve) * fit > availW + 1e-6) {
+                return 5;
+            }
+        }
+        CGFloat normalFit = sm_sw_compute_stage_fit(
+            CGSizeMake(400.0, 300.0), pocketReserve, SM_SW_PANEL_MAX_W, SM_SW_PANEL_MAX_H
+        );
+        CGFloat tinyFit = sm_sw_compute_stage_fit(
+            CGSizeMake(400.0, 100000.0), pocketReserve, SM_SW_PANEL_MAX_W, 100.0
+        );
+        if (fabs(normalFit - 1.0) > 1e-9 || fabs(tinyFit - kSmSwitcherMinStageFit) > 1e-9) {
+            return 6;
+        }
+
+        /* 7..8: Mid-spring viewRectFromStageRect <-> stagePointFromViewPoint round-trip. */
+        static const CGFloat kFits[3] = { 1.0, 0.23, 0.75 };
+        static const CGFloat kScales[3] = { SM_SW_REST_SCALE, 0.98, 1.0 };
+        static const CGFloat kDrops[3] = { SM_SW_ENTER_DROP, 3.25, 0.0 };
+        CGSize stageSize = CGSizeMake(860.0, 420.0);
+        CGPoint origin = CGPointMake(112.0, 48.0);
+        CGRect sample = CGRectMake(37.5, 211.25, 160.0, 98.0);
+        for (NSUInteger i = 0; i < 3u; i++) {
+            CGRect vr = sm_sw_view_rect_from_stage_rect(
+                sample, stageSize, origin, kFits[i], kScales[i], kDrops[i]
+            );
+            CGPoint stagePts[3] = {
+                sample.origin,
+                CGPointMake(CGRectGetMidX(sample), CGRectGetMidY(sample)),
+                CGPointMake(CGRectGetMaxX(sample), CGRectGetMaxY(sample)),
+            };
+            CGPoint viewPts[3] = {
+                vr.origin,
+                CGPointMake(CGRectGetMidX(vr), CGRectGetMidY(vr)),
+                CGPointMake(CGRectGetMaxX(vr), CGRectGetMaxY(vr)),
+            };
+            for (NSUInteger j = 0; j < 3u; j++) {
+                CGPoint rt = sm_sw_stage_point_from_view_point(
+                    viewPts[j], stageSize, origin, kFits[i], kScales[i], kDrops[i]
+                );
+                if (fabs(rt.x - stagePts[j].x) > 1e-6 || fabs(rt.y - stagePts[j].y) > 1e-6) {
+                    return 7;
+                }
+            }
+        }
+        CGPoint zeroScale = sm_sw_stage_point_from_view_point(
+            CGPointMake(200.0, 150.0), stageSize, origin, 0.5, 0.0, 4.0
+        );
+        CGPoint zeroFit = sm_sw_stage_point_from_view_point(
+            CGPointMake(200.0, 150.0), stageSize, origin, 0.0, 0.0, 4.0
+        );
+        if (!isfinite(zeroScale.x) || !isfinite(zeroScale.y)
+            || !isfinite(zeroFit.x) || !isfinite(zeroFit.y)) {
+            return 8;
+        }
+        return 0;
+    }
 }

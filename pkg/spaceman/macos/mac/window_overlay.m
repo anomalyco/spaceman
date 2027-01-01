@@ -24,6 +24,7 @@
 
 /* Pool, panel fades and motion (oracle `overlay.rs`, `window_overlay/look.rs`). */
 #define WO_MAX_DISPLAYS   SM_OVERLAY_POOL
+#define WO_MAX_WORKSPACES SM_WORKSPACE_MAX
 #define WO_MAX_WINDOWS    32u
 #define WO_LEAVE_FADE     0.130
 #define WO_ENTER          0.14
@@ -380,29 +381,38 @@ static SmWoDisplay *wo_parse_display(SmReader *r, bool *ok) {
     const uint8_t *bytes = NULL;
     uint32_t n = 0;
     if (*ok && sm_read_str(r, &bytes, &n)) {
-        d->displayId = [NSData dataWithBytes:bytes length:n];
+        if (n == 0u) {
+            d->displayId = [NSData data];
+        } else if (bytes != NULL && sm_is_valid_utf8(bytes, (size_t)n)) {
+            d->displayId = [NSData dataWithBytes:bytes length:n];
+        } else {
+            *ok = false;
+        }
     } else {
         *ok = false;
     }
     d->screen = sm_read_rect_ok(r, ok);
     d->ws = sm_read_u8_ok(r, ok);
-    d->fullscreen = sm_read_u8_ok(r, ok) != 0;
+    d->fullscreen = sm_read_bool_ok(r, ok) ? YES : NO;
     uint16_t ws_n = sm_read_u16_ok(r, ok);
-    NSMutableArray<SmWoWorkspace *> *workspaces = [NSMutableArray array];
+    if (*ok && ws_n > WO_MAX_WORKSPACES) {
+        *ok = false;
+    }
+    NSMutableArray<SmWoWorkspace *> *workspaces = [NSMutableArray arrayWithCapacity:*ok ? ws_n : 0u];
     for (uint16_t i = 0; *ok && i < ws_n; i++) {
         SmWoWorkspace *w = [SmWoWorkspace new];
         w->ws = sm_read_u8_ok(r, ok);
         w->label = sm_read_nsstring_ok(r, ok);
         w->windows = sm_read_u16_ok(r, ok);
-        w->onThisDisplay = sm_read_u8_ok(r, ok) != 0;
-        w->visible = sm_read_u8_ok(r, ok) != 0;
+        w->onThisDisplay = sm_read_bool_ok(r, ok) ? YES : NO;
+        w->visible = sm_read_bool_ok(r, ok) ? YES : NO;
         w->display = sm_read_u16_ok(r, ok);
         uint8_t app_n = sm_read_u8_ok(r, ok);
         if (*ok && app_n > WO_HINT_APPS) {
             *ok = false;
             break;
         }
-        NSMutableArray<NSString *> *apps = [NSMutableArray array];
+        NSMutableArray<NSString *> *apps = [NSMutableArray arrayWithCapacity:*ok ? app_n : 0u];
         for (uint8_t k = 0; *ok && k < app_n; k++) {
             [apps addObject:sm_read_nsstring_ok(r, ok)];
         }
@@ -417,7 +427,7 @@ static SmWoDisplay *wo_parse_display(SmReader *r, bool *ok) {
     if (*ok && win_n > WO_MAX_WINDOWS) {
         *ok = false;
     }
-    NSMutableArray<SmWoWindow *> *windows = [NSMutableArray array];
+    NSMutableArray<SmWoWindow *> *windows = [NSMutableArray arrayWithCapacity:*ok ? win_n : 0u];
     for (uint16_t i = 0; *ok && i < win_n; i++) {
         SmWoWindow *w = [SmWoWindow new];
         if (!sm_read_win_id(r, &w->window)) {
@@ -445,6 +455,9 @@ static SmWoDisplay *wo_parse_display(SmReader *r, bool *ok) {
 }
 
 static SmWoCommand *wo_parse(const uint8_t *payload, size_t len) {
+    if (payload == NULL && len > 0u) {
+        return nil;
+    }
     SmReader r;
     sm_reader_init(&r, payload, len);
     if (!sm_read_header(&r, SM_WIRE_WINDOW_OVERLAY)) {
@@ -453,7 +466,7 @@ static SmWoCommand *wo_parse(const uint8_t *payload, size_t len) {
     bool ok = true;
     SmWoCommand *c = [SmWoCommand new];
     c->op = sm_read_u8_ok(&r, &ok);
-    c->reduced = sm_read_u8_ok(&r, &ok) != 0;
+    c->reduced = sm_read_bool_ok(&r, &ok) ? YES : NO;
     uint8_t display_n = sm_read_u8_ok(&r, &ok);
     if (!ok || c->op > SM_OVERLAY_OP_SHOW || display_n > WO_MAX_DISPLAYS) {
         return nil;
@@ -461,7 +474,7 @@ static SmWoCommand *wo_parse(const uint8_t *payload, size_t len) {
     if (c->op == SM_OVERLAY_OP_HIDE && display_n != 0) {
         return nil;
     }
-    NSMutableArray<SmWoDisplay *> *displays = [NSMutableArray array];
+    NSMutableArray<SmWoDisplay *> *displays = [NSMutableArray arrayWithCapacity:display_n];
     for (uint8_t i = 0; ok && i < display_n; i++) {
         [displays addObject:wo_parse_display(&r, &ok)];
     }
@@ -586,9 +599,13 @@ static void wo_group_measure(SmWoGroup *group, CGFloat limit) {
     group->labelWidth = label != nil ? WO_LABEL_PAD_L + ceil(sm_draw_text_width(label, wo_label_font())) + WO_LABEL_PAD_R : 0.0;
     CGFloat room = limit - 2.0 * WO_TRACK_PAD - group->labelWidth;
     NSUInteger fit = (NSUInteger)fmax(floor(room / WO_CHIP), 1.0);
-    NSUInteger count = group->chips.count > 0 ? group->chips.count : 1;
+    if (fit == 0u) {
+        fit = 1u;
+    }
+    NSUInteger chip_count = group->chips.count;
+    NSUInteger count = chip_count > 0u ? chip_count : 1u;
     group->perRow = fit < count ? fit : count;
-    NSUInteger rows = (group->chips.count + group->perRow - 1) / group->perRow;
+    NSUInteger rows = (chip_count + group->perRow - 1u) / group->perRow;
     if (rows == 0) {
         rows = 1;
     }
@@ -1808,19 +1825,6 @@ static CGPathRef wo_create_dim_path(CGRect wash, NSArray<NSValue *> *covers) {
     return path;
 }
 
-static NSDictionary<NSString *, id<CAAction>> *wo_no_actions(void) {
-    static NSDictionary<NSString *, id<CAAction>> *actions;
-    if (actions == nil) {
-        id none = NSNull.null;
-        actions = @{
-            @"position": none, @"bounds": none, @"transform": none, @"opacity": none,
-            @"contents": none, @"contentsCenter": none, @"contentsScale": none,
-            @"hidden": none, @"cornerRadius": none, @"path": none,
-        };
-    }
-    return actions;
-}
-
 static void wo_sync_dim(SmWoCard *card, CGPoint origin, CGFloat scale) {
     CGRect wash = CGRectMake(card->dimX.value, card->dimY.value, card->dimW.value, card->dimH.value);
     BOOL holes = card->covers.count != 0;
@@ -1835,7 +1839,7 @@ static void wo_sync_dim(SmWoCard *card, CGPoint origin, CGFloat scale) {
             card->dimLayer = [CALayer layer];
             card->dimLayer.backgroundColor = color.CGColor;
         }
-        card->dimLayer.actions = wo_no_actions();
+        card->dimLayer.actions = sm_overlay_no_actions();
         card->lastWash = CGRectNull;
     }
     CALayer *dim = card->dimLayer;
@@ -1864,9 +1868,9 @@ static void wo_sync_dim(SmWoCard *card, CGPoint origin, CGFloat scale) {
 static void wo_sync_card(SmWoScene *scene, SmWoCard *card, CGPoint origin, uint32_t scale) {
     if (card->poseLayer == nil) {
         card->poseLayer = [CALayer layer];
-        card->poseLayer.actions = wo_no_actions();
+        card->poseLayer.actions = sm_overlay_no_actions();
         card->shadowLayer = [CALayer layer];
-        card->shadowLayer.actions = wo_no_actions();
+        card->shadowLayer.actions = sm_overlay_no_actions();
         card->contentLayer = [SmWoContentLayer layer];
         card->contentLayer.scene = scene;
         card->contentLayer.card = card;
@@ -3110,4 +3114,256 @@ SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
     out_info[2] = reused;
     out_info[3] = scale_bits;
     return SM_OK;
+}
+SM_TEST_HOOK int32_t spaceman_mac_test_wo_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+) {
+    if (payload == NULL && payload_len > 0u) {
+        return SM_ERR_INVALID;
+    }
+    if (out_counts != NULL && out_cap < 6u) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    @autoreleasepool {
+        SmWoCommand *c = wo_parse(payload, (size_t)payload_len);
+        if (c == nil) {
+            return SM_ERR_INVALID;
+        }
+        if (out_counts != NULL) {
+            uint32_t total_ws = 0u;
+            uint32_t total_apps = 0u;
+            uint32_t total_wins = 0u;
+            for (SmWoDisplay *d in c->displays) {
+                total_ws += (uint32_t)d->workspaces.count;
+                for (SmWoWorkspace *w in d->workspaces) {
+                    total_apps += (uint32_t)w->apps.count;
+                }
+                total_wins += (uint32_t)d->windows.count;
+            }
+            out_counts[0] = (uint32_t)c->op;
+            out_counts[1] = c->reduced ? 1u : 0u;
+            out_counts[2] = (uint32_t)c->displays.count;
+            out_counts[3] = total_ws;
+            out_counts[4] = total_apps;
+            out_counts[5] = total_wins;
+        }
+        return SM_OK;
+    }
+}
+
+static SmWoWorkspace *wo_test_make_ws(
+    uint8_t ws, uint16_t windows, BOOL on_this, BOOL visible, uint16_t display
+) {
+    SmWoWorkspace *w = [SmWoWorkspace new];
+    w->ws = ws;
+    w->label = [NSString stringWithFormat:@"%u", (unsigned)ws];
+    w->windows = windows;
+    w->onThisDisplay = on_this;
+    w->visible = visible;
+    w->display = display;
+    w->apps = @[];
+    return w;
+}
+
+static SmWoWindow *wo_test_make_win(
+    uint32_t wid, SmRect frame, uint8_t ws, uint8_t flags, uint8_t swaps
+) {
+    SmWoWindow *w = [SmWoWindow new];
+    memset(&w->window, 0, sizeof(w->window));
+    w->window.pid = 100;
+    w->window.window_id = wid;
+    w->frame = frame;
+    w->ws = ws;
+    w->flags = flags;
+    w->swaps = swaps;
+    return w;
+}
+
+static BOOL wo_test_plan_valid(
+    SmWoPlan *plan, NSUInteger *out_tracks, NSUInteger *out_chips, NSUInteger *out_buttons
+) {
+    if (plan == nil || !isfinite(plan->size.width) || !isfinite(plan->size.height)
+        || plan->size.width + 0.01 < WO_MIN_ROW + 2.0 * WO_PAD
+        || plan->size.height <= WO_HEADER_H + 2.0 * WO_PAD) {
+        return NO;
+    }
+    CGRect bounds = CGRectMake(-0.5, -0.5, plan->size.width + 1.0, plan->size.height + 1.0);
+    NSUInteger tracks = 0u;
+    NSUInteger chips = 0u;
+    NSUInteger buttons = 0u;
+    NSUInteger n = plan->items.count;
+    for (NSUInteger i = 0u; i < n; i++) {
+        SmWoItem *item = plan->items[i];
+        CGRect r = item->rect;
+        if (!isfinite(r.origin.x) || !isfinite(r.origin.y)
+            || !isfinite(r.size.width) || !isfinite(r.size.height)
+            || r.size.width <= 0.0 || r.size.height <= 0.0
+            || !CGRectContainsRect(bounds, r)) {
+            return NO;
+        }
+        if (item->type == WO_ITEM_TRACK) {
+            tracks++;
+            continue;
+        }
+        if (item->type == WO_ITEM_CHIP) {
+            chips++;
+        } else if (item->type == WO_ITEM_BUTTON) {
+            buttons++;
+        } else {
+            return NO;
+        }
+        CGRect ri = CGRectInset(r, 0.01, 0.01);
+        for (NSUInteger j = i + 1u; j < n; j++) {
+            SmWoItem *other = plan->items[j];
+            if (other->type == WO_ITEM_TRACK) {
+                continue;
+            }
+            if (CGRectIntersectsRect(ri, CGRectInset(other->rect, 0.01, 0.01))) {
+                return NO;
+            }
+        }
+    }
+    if (out_tracks != NULL) { *out_tracks = tracks; }
+    if (out_chips != NULL) { *out_chips = chips; }
+    if (out_buttons != NULL) { *out_buttons = buttons; }
+    return YES;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_wo_layout(void) {
+    @autoreleasepool {
+        const uint8_t all_swaps = (uint8_t)(
+            SM_SWAP_MASK_LEFT | SM_SWAP_MASK_UP | SM_SWAP_MASK_DOWN | SM_SWAP_MASK_RIGHT
+        );
+        SmRect screen = { 0, 0, 1440, 900 };
+
+        /* 1. Wide single-display window: one empty chip kept, single control row. */
+        SmWoDisplay *d1 = [SmWoDisplay new];
+        d1->screen = screen;
+        d1->ws = 1u;
+        d1->workspaces = @[
+            wo_test_make_ws(1u, 2u, YES, YES, 1u),
+            wo_test_make_ws(2u, 1u, YES, NO, 1u),
+            wo_test_make_ws(3u, 0u, YES, NO, 1u),
+            wo_test_make_ws(4u, 0u, YES, NO, 1u),
+        ];
+        SmWoWindow *wide_win = wo_test_make_win(
+            1u, (SmRect){ 120, 50, 1200, 800 }, 1u, SM_OVERLAY_WIN_FOCUSED, all_swaps
+        );
+        SmWoPlan *wide = wo_plan(wide_win, d1);
+        NSUInteger tracks = 0u, chips = 0u, buttons = 0u;
+        CGFloat one_row_h = 2.0 * WO_PAD + WO_HEADER_H + WO_ROW_GAP + WO_BUTTON;
+        if (!wo_test_plan_valid(wide, &tracks, &chips, &buttons)
+            || tracks != 1u || chips != 3u || buttons != 7u
+            || fabs(wide->size.height - one_row_h) > 0.01) {
+            return 1;
+        }
+
+        /* 2. Narrow window wraps onto multiple rows; floating window omits fullscreen button. */
+        SmWoDisplay *d2 = [SmWoDisplay new];
+        d2->screen = screen;
+        d2->ws = 1u;
+        NSMutableArray<SmWoWorkspace *> *six = [NSMutableArray arrayWithCapacity:6u];
+        for (uint8_t i = 1u; i <= 6u; i++) {
+            [six addObject:wo_test_make_ws(i, 1u, YES, i == 1u, 1u)];
+        }
+        d2->workspaces = six;
+        SmWoWindow *narrow_win = wo_test_make_win(
+            2u, (SmRect){ 20, 20, 160, 400 }, 1u, 0u, all_swaps
+        );
+        SmWoPlan *narrow = wo_plan(narrow_win, d2);
+        if (!wo_test_plan_valid(narrow, &tracks, &chips, &buttons)
+            || tracks != 1u || chips != 6u || buttons != 7u
+            || !(narrow->size.height > wide->size.height)
+            || !(narrow->size.width < wide->size.width)) {
+            return 2;
+        }
+        SmWoWindow *float_win = wo_test_make_win(
+            3u, (SmRect){ 20, 20, 500, 400 }, 1u, SM_OVERLAY_WIN_FLOATING, 0u
+        );
+        SmWoPlan *floating = wo_plan(float_win, d1);
+        if (!wo_test_plan_valid(floating, &tracks, &chips, &buttons)
+            || tracks != 1u || chips != 3u || buttons != 2u) {
+            return 3;
+        }
+
+        /* 4. Multi-display grouping: remote empty+hidden workspace omitted; remote visible kept. */
+        SmWoDisplay *dm = [SmWoDisplay new];
+        dm->screen = screen;
+        dm->ws = 1u;
+        dm->workspaces = @[
+            wo_test_make_ws(1u, 1u, YES, YES, 1u),
+            wo_test_make_ws(2u, 0u, YES, NO, 1u),
+            wo_test_make_ws(3u, 2u, NO, NO, 2u),
+            wo_test_make_ws(4u, 0u, NO, NO, 2u),
+            wo_test_make_ws(5u, 0u, NO, YES, 3u),
+        ];
+        SmWoPlan *multi = wo_plan(wide_win, dm);
+        BOOL saw_d2 = NO;
+        BOOL saw_d3 = NO;
+        if (multi != nil) {
+            for (SmWoItem *item in multi->items) {
+                if (item->type == WO_ITEM_TRACK) {
+                    if ([item->text isEqualToString:@"Display 2"]) { saw_d2 = YES; }
+                    if ([item->text isEqualToString:@"Display 3"]) { saw_d3 = YES; }
+                }
+            }
+        }
+        if (!wo_test_plan_valid(multi, &tracks, &chips, &buttons)
+            || tracks != 3u || chips != 4u || !saw_d2 || !saw_d3) {
+            return 4;
+        }
+
+        /* 5. Placement: centered, edge-clamped, and translated for a secondary display origin. */
+        CGSize card = CGSizeMake(220.0, 84.0);
+        CGPoint centered = wo_place(screen, (SmRect){ 320, 150, 800, 600 }, card, @[]);
+        CGPoint top_left = wo_place(screen, (SmRect){ -100, -50, 200, 100 }, card, @[]);
+        CGPoint bot_right = wo_place(screen, (SmRect){ 1350, 850, 300, 200 }, card, @[]);
+        SmRect second = { 1440, 0, 1440, 900 };
+        CGPoint on_second = wo_place(second, (SmRect){ 1760, 150, 800, 600 }, card, @[]);
+        if (fabs(centered.x - 610.0) > 0.5 || fabs(centered.y - 408.0) > 0.5
+            || top_left.x != WO_EDGE_MARGIN || top_left.y != WO_EDGE_MARGIN
+            || bot_right.x != 1440.0 - card.width - WO_EDGE_MARGIN
+            || bot_right.y != 900.0 - card.height - WO_EDGE_MARGIN
+            || fabs(on_second.x - centered.x) > 0.5 || fabs(on_second.y - centered.y) > 0.5) {
+            return 5;
+        }
+
+        /* 6. Overlapping cover shifts card into the uncovered strip; full cover stays clamped;
+         *    `wo_fronts(..., YES)` caps at WO_MAX_COVERS. */
+        SmRect back = { 100, 100, 1000, 600 };
+        CGRect left_cover = CGRectMake(100.0, 100.0, 500.0, 600.0);
+        CGPoint shifted = wo_place(
+            screen, back, card, @[ [NSValue valueWithRect:NSRectFromCGRect(left_cover)] ]
+        );
+        CGRect placed = CGRectMake(shifted.x, shifted.y, card.width, card.height);
+        if (CGRectIntersectsRect(placed, left_cover)
+            || shifted.x < 600.0 || CGRectGetMaxX(placed) > 1440.0 - WO_EDGE_MARGIN
+            || shifted.y < WO_EDGE_MARGIN || CGRectGetMaxY(placed) > 900.0 - WO_EDGE_MARGIN) {
+            return 6;
+        }
+        CGRect full_cover = CGRectMake(0.0, 0.0, 1440.0, 900.0);
+        CGPoint buried = wo_place(
+            screen, back, card, @[ [NSValue valueWithRect:NSRectFromCGRect(full_cover)] ]
+        );
+        if (!isfinite(buried.x) || !isfinite(buried.y)
+            || buried.x < WO_EDGE_MARGIN || buried.x + card.width > 1440.0 - WO_EDGE_MARGIN
+            || buried.y < WO_EDGE_MARGIN || buried.y + card.height > 900.0 - WO_EDGE_MARGIN) {
+            return 7;
+        }
+        NSMutableArray<SmWoWindow *> *stack = [NSMutableArray arrayWithCapacity:11u];
+        [stack addObject:wo_test_make_win(10u, back, 1u, 0u, 0u)];
+        for (uint32_t i = 0u; i < 10u; i++) {
+            [stack addObject:wo_test_make_win(
+                11u + i, (SmRect){ 120 + (int32_t)i * 10, 120, 200, 200 }, 1u, 0u, 0u
+            )];
+        }
+        d1->windows = stack;
+        NSArray<NSValue *> *covers = wo_fronts(d1, 0u, YES);
+        NSArray<NSValue *> *all_fronts = wo_fronts(d1, 0u, NO);
+        if (covers.count != WO_MAX_COVERS || all_fronts.count != 10u) {
+            return 8;
+        }
+        return 0;
+    }
 }

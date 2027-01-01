@@ -7,8 +7,10 @@
  * HUD capsule at the bottom with its active marker and stacked Fullscreen peek.
  */
 #include "onboarding_shared.h"
+#include "spaceman_mac_test.h"
 
 #include <math.h>
+#include <string.h>
 
 #define SM_ST_MENU_H      14.0
 #define SM_ST_EDGE        8.0
@@ -945,4 +947,74 @@ void sm_onboarding_draw_stage(
 
     CGContextRestoreGState(ctx);
     CGPathRelease(clip);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pure test hook (zero windows, zero NSApp)                                 */
+/* ------------------------------------------------------------------------- */
+
+SM_TEST_HOOK int32_t spaceman_mac_test_onboarding_stage(
+    uint8_t mode, uint8_t a, uint8_t b,
+    uint8_t *out, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL || (out == NULL && out_cap > 0u)) {
+        return SM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        if (mode == 0u) {
+            if (a > SM_ONBOARDING_DEMO_FULLSCREEN || b > 1u) {
+                return SM_ERR_INVALID;
+            }
+            SmOnboardingDemoDesk desk = { a, b };
+            SmUnitFrame frames[2];
+            sm_stage_unit_frames(desk, frames);
+            SmBuf buf;
+            sm_buf_init(&buf, false);
+            for (size_t i = 0; i < 2u; i++) {
+                sm_buf_put_f64(&buf, (double)frames[i].x);
+                sm_buf_put_f64(&buf, (double)frames[i].y);
+                sm_buf_put_f64(&buf, (double)frames[i].w);
+                sm_buf_put_f64(&buf, (double)frames[i].h);
+                sm_buf_put_u8(&buf, frames[i].pose);
+            }
+            if (buf.oom) {
+                sm_buf_free(&buf);
+                return SM_ERR_FAILED;
+            }
+            *out_len = (uint64_t)buf.len;
+            if ((uint64_t)buf.len > out_cap) {
+                sm_buf_free(&buf);
+                return SM_ERR_BUFFER_TOO_SMALL;
+            }
+            if (buf.len > 0u) {
+                memcpy(out, buf.data, buf.len);
+            }
+            sm_buf_free(&buf);
+            return SM_OK;
+        }
+        if (mode == 1u) {
+            if (a > 1u || b > 1u) {
+                return SM_ERR_INVALID;
+            }
+            NSString *bundle = sm_stage_bundle((NSUInteger)a, (NSUInteger)b);
+            NSData *utf8 = [bundle dataUsingEncoding:NSUTF8StringEncoding];
+            if (utf8 == nil) {
+                return SM_ERR_FAILED;
+            }
+            size_t len = (size_t)utf8.length;
+            *out_len = (uint64_t)len;
+            if ((uint64_t)len > out_cap) {
+                return SM_ERR_BUFFER_TOO_SMALL;
+            }
+            if (len > 0u && out != NULL) {
+                const void *bytes = utf8.bytes;
+                if (bytes != NULL) {
+                    memcpy(out, bytes, len);
+                }
+            }
+            return SM_OK;
+        }
+        return SM_ERR_INVALID;
+    }
 }

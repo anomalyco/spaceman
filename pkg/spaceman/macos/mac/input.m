@@ -33,12 +33,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Carbon modifier bits matching `pkg/spaceman/input/hotkeys.blood`. */
-#define SM_CARBON_COMMAND (1u << 8)
-#define SM_CARBON_SHIFT   (1u << 9)
-#define SM_CARBON_OPTION  (1u << 11)
-#define SM_CARBON_CONTROL (1u << 12)
-
 /* Device-dependent Option modifier masks from `<IOKit/hidsystem/IOLLEvent.h>`. */
 _Static_assert(NX_DEVICELALTKEYMASK == 0x00000020, "NX_DEVICELALTKEYMASK");
 _Static_assert(NX_DEVICERALTKEYMASK == 0x00000040, "NX_DEVICERALTKEYMASK");
@@ -50,22 +44,8 @@ _Static_assert(NX_DEVICERALTKEYMASK == 0x00000040, "NX_DEVICERALTKEYMASK");
 #define SM_HOTKEY_TAP_SWALLOW 1u
 #define SM_HOTKEY_TAP_FIRE    2u
 
-/* Carbon hotkey registration constants matching oracle `src/hotkeys.rs`. */
+/* Carbon hotkey signature matching oracle `src/hotkeys.rs` (shared constants in `internal.h`). */
 #define SM_HOTKEY_SIGNATURE ((OSType)0x53504D4Eu) /* 'SPMN' */
-#define SM_EVENT_CLASS_KEYB ((OSType)0x6B657962u) /* 'keyb' */
-#define SM_EVENT_KIND_HOTKEY_PRESSED 5u
-#define SM_EVENT_NOT_HANDLED ((OSStatus)(-9874))
-
-/* TIS / UCKeyTranslate constants matching oracle `src/keyboard_layout.rs`. */
-#define SM_VIRTUAL_KEY_COUNT 128u
-#define SM_UC_SHIFT_STATE    2u
-#define SM_UC_OPTION_STATE   8u
-#define SM_FNV1A_OFFSET      0xcbf29ce484222325ull
-#define SM_FNV1A_PRIME       0x00000100000001b3ull
-
-/* WindowServer symbolic hotkey IDs for Dock Command-Tab and Command-Shift-Tab. */
-#define SM_SYMBOLIC_COMMAND_TAB       1u
-#define SM_SYMBOLIC_COMMAND_SHIFT_TAB 2u
 
 static inline void sm_put_u32_le(uint8_t out[4], uint32_t v) {
     out[0] = (uint8_t)(v & 0xffu);
@@ -152,15 +132,178 @@ typedef struct SmHotkeyTapEntry {
     uint32_t modifiers;
 } SmHotkeyTapEntry;
 
-typedef struct SmHotkeyTapState {
+/* Shared dedicated-pthread `CFRunLoop` skeleton for `CGEventTap` workers. */
+typedef struct SmTapThread {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     CFMachPortRef tap;
     CFRunLoopSourceRef source;
     CFRunLoopRef run_loop;
+    const char *name;
+    void (*on_ready)(void);
+    void (*on_exit)(void);
     bool ready;
     _Atomic bool stopping;
+} SmTapThread;
+
+static void *sm_tap_thread_main(void *arg) {
+    SmTapThread *t = (SmTapThread *)arg;
+    (void)pthread_setname_np(t->name);
+
+    @autoreleasepool {
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRetain(rl);
+        CFRunLoopAddSource(rl, t->source, kCFRunLoopCommonModes);
+        CGEventTapEnable(t->tap, true);
+
+        /* Signal readiness from inside CFRunLoopRun so CFRunLoopStop can never race entry. */
+        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            if (t->on_ready != NULL && !atomic_load_explicit(&t->stopping, memory_order_acquire)) {
+                t->on_ready();
+            }
+            pthread_mutex_lock(&t->lock);
+            t->run_loop = rl;
+            t->ready = true;
+            pthread_cond_broadcast(&t->cond);
+            pthread_mutex_unlock(&t->lock);
+        });
+        CFRunLoopWakeUp(rl);
+
+        CFRunLoopRun();
+
+        if (t->on_exit != NULL) {
+            t->on_exit();
+        }
+
+        /* Guarantee the spawner never hangs if CFRunLoopRun exited unexpectedly early. */
+        pthread_mutex_lock(&t->lock);
+        if (!t->ready) {
+            t->ready = true;
+            pthread_cond_broadcast(&t->cond);
+        }
+        t->run_loop = NULL;
+        pthread_mutex_unlock(&t->lock);
+
+        CGEventTapEnable(t->tap, false);
+        CFRunLoopRemoveSource(rl, t->source, kCFRunLoopCommonModes);
+        CFMachPortInvalidate(t->tap);
+        CFRelease(rl);
+    }
+    return NULL;
+}
+
+static void sm_tap_thread_stop(SmTapThread *t) {
+    atomic_store_explicit(&t->stopping, true, memory_order_release);
+    if (t->on_exit != NULL) {
+        t->on_exit();
+    }
+    if (t->tap != NULL) {
+        CGEventTapEnable(t->tap, false);
+    }
+    pthread_mutex_lock(&t->lock);
+    CFRunLoopRef rl = t->run_loop;
+    if (rl != NULL) {
+        CFRetain(rl);
+    }
+    pthread_mutex_unlock(&t->lock);
+    if (rl != NULL) {
+        CFRunLoopStop(rl);
+        CFRunLoopWakeUp(rl);
+        CFRelease(rl);
+    }
+
+    (void)pthread_join(t->thread, NULL);
+    if (t->on_exit != NULL) {
+        t->on_exit();
+    }
+    if (t->source != NULL) {
+        CFRelease(t->source);
+        t->source = NULL;
+    }
+    if (t->tap != NULL) {
+        CFRelease(t->tap);
+        t->tap = NULL;
+    }
+    pthread_cond_destroy(&t->cond);
+    pthread_mutex_destroy(&t->lock);
+}
+
+static int32_t sm_tap_thread_start(
+    SmTapThread *t,
+    const char *name,
+    CGEventTapPlacement place,
+    CGEventTapOptions options,
+    CGEventMask mask,
+    CGEventTapCallBack callback,
+    void *user_info,
+    void (*on_ready)(void),
+    void (*on_exit)(void)
+) {
+    if (pthread_mutex_init(&t->lock, NULL) != 0) {
+        return SM_ERR_FAILED;
+    }
+    if (pthread_cond_init(&t->cond, NULL) != 0) {
+        pthread_mutex_destroy(&t->lock);
+        return SM_ERR_FAILED;
+    }
+    t->tap = NULL;
+    t->source = NULL;
+    t->run_loop = NULL;
+    t->name = name;
+    t->on_ready = on_ready;
+    t->on_exit = on_exit;
+    t->ready = false;
+    atomic_init(&t->stopping, false);
+
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGSessionEventTap, place, options, mask, callback, user_info
+    );
+    if (tap == NULL) {
+        pthread_cond_destroy(&t->cond);
+        pthread_mutex_destroy(&t->lock);
+        return SM_ERR_PERMISSION;
+    }
+
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    if (source == NULL) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        pthread_cond_destroy(&t->cond);
+        pthread_mutex_destroy(&t->lock);
+        return SM_ERR_FAILED;
+    }
+
+    t->tap = tap;
+    t->source = source;
+
+    if (pthread_create(&t->thread, NULL, sm_tap_thread_main, t) != 0) {
+        t->source = NULL;
+        t->tap = NULL;
+        CFRelease(source);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        pthread_cond_destroy(&t->cond);
+        pthread_mutex_destroy(&t->lock);
+        return SM_ERR_FAILED;
+    }
+
+    pthread_mutex_lock(&t->lock);
+    while (!t->ready) {
+        pthread_cond_wait(&t->cond, &t->lock);
+    }
+    bool running = (t->run_loop != NULL);
+    pthread_mutex_unlock(&t->lock);
+
+    if (!running) {
+        sm_tap_thread_stop(t);
+        return SM_ERR_FAILED;
+    }
+    return SM_OK;
+}
+
+typedef struct SmHotkeyTapState {
+    SmTapThread base;
     uint8_t option_key;
     SmHotkeyTapEntry *entries;
     size_t entry_count;
@@ -263,14 +406,15 @@ static CGEventRef sm_hotkey_tap_callback(
 ) {
     (void)proxy;
     SmHotkeyTapState *state = (SmHotkeyTapState *)user_info;
-    if (state == NULL || atomic_load_explicit(&state->stopping, memory_order_acquire)) {
+    if (state == NULL || atomic_load_explicit(&state->base.stopping, memory_order_acquire)) {
         return event;
     }
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         state->swallowed[0] = 0ULL;
         state->swallowed[1] = 0ULL;
-        if (state->tap != NULL && !atomic_load_explicit(&state->stopping, memory_order_acquire)) {
-            CGEventTapEnable(state->tap, true);
+        if (state->base.tap != NULL
+            && !atomic_load_explicit(&state->base.stopping, memory_order_acquire)) {
+            CGEventTapEnable(state->base.tap, true);
         }
         uint8_t sub = (type == kCGEventTapDisabledByTimeout)
             ? (uint8_t)SM_KEY_SUB_TAP_DISABLED_TIMEOUT
@@ -313,77 +457,13 @@ static CGEventRef sm_hotkey_tap_callback(
     return event;
 }
 
-static void *sm_hotkey_tap_thread(void *arg) {
-    SmHotkeyTapState *state = (SmHotkeyTapState *)arg;
-    (void)pthread_setname_np("spaceman-hotkey-tap");
-
-    @autoreleasepool {
-        CFRunLoopRef rl = CFRunLoopGetCurrent();
-        CFRetain(rl);
-        CFRunLoopAddSource(rl, state->source, kCFRunLoopCommonModes);
-        CGEventTapEnable(state->tap, true);
-
-        /* Signal readiness from inside CFRunLoopRun so CFRunLoopStop can never race entry. */
-        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
-            pthread_mutex_lock(&state->lock);
-            state->run_loop = rl;
-            state->ready = true;
-            pthread_cond_broadcast(&state->cond);
-            pthread_mutex_unlock(&state->lock);
-        });
-        CFRunLoopWakeUp(rl);
-
-        CFRunLoopRun();
-
-        /* Guarantee the spawner never hangs if CFRunLoopRun exited unexpectedly early. */
-        pthread_mutex_lock(&state->lock);
-        if (!state->ready) {
-            state->ready = true;
-            pthread_cond_broadcast(&state->cond);
-        }
-        state->run_loop = NULL;
-        pthread_mutex_unlock(&state->lock);
-
-        CGEventTapEnable(state->tap, false);
-        CFRunLoopRemoveSource(rl, state->source, kCFRunLoopCommonModes);
-        CFMachPortInvalidate(state->tap);
-        CFRelease(rl);
-    }
-    return NULL;
-}
-
 static void sm_hotkey_tap_stop(void) {
     SmHotkeyTapState *state = g_hotkey_tap;
     if (state == NULL) {
         return;
     }
     g_hotkey_tap = NULL;
-
-    atomic_store_explicit(&state->stopping, true, memory_order_release);
-    if (state->tap != NULL) {
-        CGEventTapEnable(state->tap, false);
-    }
-    pthread_mutex_lock(&state->lock);
-    CFRunLoopRef rl = state->run_loop;
-    if (rl != NULL) {
-        CFRetain(rl);
-    }
-    pthread_mutex_unlock(&state->lock);
-    if (rl != NULL) {
-        CFRunLoopStop(rl);
-        CFRunLoopWakeUp(rl);
-        CFRelease(rl);
-    }
-
-    (void)pthread_join(state->thread, NULL);
-    if (state->source != NULL) {
-        CFRelease(state->source);
-    }
-    if (state->tap != NULL) {
-        CFRelease(state->tap);
-    }
-    pthread_cond_destroy(&state->cond);
-    pthread_mutex_destroy(&state->lock);
+    sm_tap_thread_stop(&state->base);
     free(state->entries);
     free(state);
 }
@@ -399,76 +479,28 @@ static int32_t sm_hotkey_tap_start(
         free(entries);
         return SM_ERR_FAILED;
     }
-    if (pthread_mutex_init(&state->lock, NULL) != 0) {
-        free(entries);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-    if (pthread_cond_init(&state->cond, NULL) != 0) {
-        pthread_mutex_destroy(&state->lock);
-        free(entries);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-    atomic_init(&state->stopping, false);
     state->option_key = option_key;
     state->entries = entries;
     state->entry_count = entry_count;
 
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-    CFMachPortRef tap = CGEventTapCreate(
-        kCGSessionEventTap,
+    int32_t rc = sm_tap_thread_start(
+        &state->base,
+        "spaceman-hotkey-tap",
         kCGHeadInsertEventTap,
         kCGEventTapOptionDefault,
         mask,
         sm_hotkey_tap_callback,
-        state
+        state,
+        NULL,
+        NULL
     );
-    if (tap == NULL) {
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
+    if (rc != SM_OK) {
         free(entries);
         free(state);
-        return SM_ERR_PERMISSION;
+        return rc;
     }
-
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-    if (source == NULL) {
-        CFMachPortInvalidate(tap);
-        CFRelease(tap);
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
-        free(entries);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-
-    state->tap = tap;
-    state->source = source;
-
-    if (pthread_create(&state->thread, NULL, sm_hotkey_tap_thread, state) != 0) {
-        CFRelease(source);
-        CFMachPortInvalidate(tap);
-        CFRelease(tap);
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
-        free(entries);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-
-    pthread_mutex_lock(&state->lock);
-    while (!state->ready) {
-        pthread_cond_wait(&state->cond, &state->lock);
-    }
-    bool running = (state->run_loop != NULL);
-    pthread_mutex_unlock(&state->lock);
-
     g_hotkey_tap = state;
-    if (!running) {
-        sm_hotkey_tap_stop();
-        return SM_ERR_FAILED;
-    }
     return SM_OK;
 }
 
@@ -762,14 +794,19 @@ static bool sm_buf_put_cfstring(SmBuf *b, CFTypeRef value) {
 }
 
 /* Returns: 1 = has valid data, 0 = property absent (e.g. IME), -1 = malformed/empty data. */
-static int sm_tis_layout_data(
-    TISInputSourceRef source,
+int sm_tis_layout_data(
+    void *source,
     const uint8_t **out_bytes,
     size_t *out_len
 ) {
     *out_bytes = NULL;
     *out_len = 0;
-    CFTypeRef raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    if (source == NULL) {
+        return 0;
+    }
+    CFTypeRef raw = TISGetInputSourceProperty(
+        (TISInputSourceRef)source, kTISPropertyUnicodeKeyLayoutData
+    );
     if (raw == NULL) {
         return 0;
     }
@@ -787,8 +824,11 @@ static int sm_tis_layout_data(
     return 1;
 }
 
-static uint64_t sm_fnv1a_64(const uint8_t *bytes, size_t len) {
-    uint64_t hash = SM_FNV1A_OFFSET;
+uint64_t sm_fnv1a_64(uint64_t seed, const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0u) {
+        return seed;
+    }
+    uint64_t hash = seed;
     for (size_t i = 0; i < len; i++) {
         hash ^= (uint64_t)bytes[i];
         hash *= SM_FNV1A_PRIME;
@@ -803,7 +843,7 @@ static bool sm_tis_layout_hash(TISInputSourceRef source, uint64_t *out_hash) {
     if (rc < 0) {
         return false;
     }
-    *out_hash = (rc == 0) ? 0ull : sm_fnv1a_64(bytes, len);
+    *out_hash = (rc == 0) ? 0ull : sm_fnv1a_64(SM_FNV1A_OFFSET, bytes, len);
     return true;
 }
 
@@ -849,27 +889,38 @@ static bool sm_utf16_one_scalar(
     return true;
 }
 
-static bool sm_uc_translate_raw(
-    const UCKeyboardLayout *layout,
+typedef bool (*SmKeyTranslateFn)(
+    const void *context,
     uint16_t key_code,
-    UInt32 modifier_state,
-    UInt32 keyboard_type,
-    OptionBits options,
+    uint32_t modifier_state,
+    uint32_t keyboard_type,
+    uint32_t options,
     bool *out_has_scalar,
     uint32_t *out_scalar,
-    UInt32 *out_dead_state
+    uint32_t *out_dead_state
+);
+
+bool sm_uc_translate_raw(
+    const void *layout,
+    uint16_t key_code,
+    uint32_t modifier_state,
+    uint32_t keyboard_type,
+    uint32_t options,
+    bool *out_has_scalar,
+    uint32_t *out_scalar,
+    uint32_t *out_dead_state
 ) {
     UInt32 dead_state = 0;
     UniCharCount actual_len = 0;
     UniChar utf16[16];
     memset(utf16, 0, sizeof(utf16));
     OSStatus status = UCKeyTranslate(
-        layout,
+        (const UCKeyboardLayout *)layout,
         (UInt16)key_code,
         (UInt16)kUCKeyActionDown,
-        modifier_state,
-        keyboard_type,
-        options,
+        (UInt32)modifier_state,
+        (UInt32)keyboard_type,
+        (OptionBits)options,
         &dead_state,
         (UniCharCount)(sizeof(utf16) / sizeof(utf16[0])),
         &actual_len,
@@ -878,7 +929,7 @@ static bool sm_uc_translate_raw(
     if (status != noErr || actual_len > (UniCharCount)(sizeof(utf16) / sizeof(utf16[0]))) {
         return false;
     }
-    *out_dead_state = dead_state;
+    *out_dead_state = (uint32_t)dead_state;
     if (actual_len == 0) {
         *out_has_scalar = false;
         *out_scalar = 0;
@@ -887,26 +938,26 @@ static bool sm_uc_translate_raw(
     return sm_utf16_one_scalar(utf16, (size_t)actual_len, out_has_scalar, out_scalar);
 }
 
-static bool sm_write_key_table(
+static bool sm_write_key_table_with(
     SmBuf *b,
-    const uint8_t *layout_bytes,
-    UInt32 held_state,
-    UInt32 keyboard_type
+    SmKeyTranslateFn translate,
+    const void *context,
+    uint32_t held_state,
+    uint32_t keyboard_type
 ) {
-    const UCKeyboardLayout *layout = (const UCKeyboardLayout *)(const void *)layout_bytes;
     SmKeyOutput entries[SM_VIRTUAL_KEY_COUNT * 2u];
     uint16_t count = 0;
 
     for (uint16_t key_code = 0; key_code < SM_VIRTUAL_KEY_COUNT; key_code++) {
         for (uint32_t s = 0; s < 2u; s++) {
             bool shift = (s == 1u);
-            UInt32 state = held_state | (shift ? SM_UC_SHIFT_STATE : 0u);
+            uint32_t state = held_state | (shift ? SM_UC_SHIFT_STATE : 0u);
             bool has_scalar = false;
             uint32_t scalar = 0;
-            UInt32 ignored_dead = 0;
-            if (!sm_uc_translate_raw(
-                    layout, key_code, state, keyboard_type,
-                    kUCKeyTranslateNoDeadKeysMask,
+            uint32_t ignored_dead = 0;
+            if (!translate(
+                    context, key_code, state, keyboard_type,
+                    (uint32_t)kUCKeyTranslateNoDeadKeysMask,
                     &has_scalar, &scalar, &ignored_dead
                 )) {
                 return false;
@@ -916,9 +967,9 @@ static bool sm_write_key_table(
             }
             bool ignored_has = false;
             uint32_t ignored_scalar = 0;
-            UInt32 dead_state = 0;
-            if (!sm_uc_translate_raw(
-                    layout, key_code, state, keyboard_type,
+            uint32_t dead_state = 0;
+            if (!translate(
+                    context, key_code, state, keyboard_type,
                     0u,
                     &ignored_has, &ignored_scalar, &dead_state
                 )) {
@@ -928,7 +979,7 @@ static bool sm_write_key_table(
             if (shift) {
                 flags |= SM_KEY_FLAG_SHIFT;
             }
-            if (dead_state != 0) {
+            if (dead_state != 0u) {
                 flags |= SM_KEY_FLAG_DEAD;
             }
             entries[count++] = (SmKeyOutput){
@@ -946,6 +997,17 @@ static bool sm_write_key_table(
         sm_buf_put_u32(b, entries[i].scalar);
     }
     return !b->oom;
+}
+
+static bool sm_write_key_table(
+    SmBuf *b,
+    const uint8_t *layout_bytes,
+    UInt32 held_state,
+    UInt32 keyboard_type
+) {
+    return sm_write_key_table_with(
+        b, sm_uc_translate_raw, layout_bytes, (uint32_t)held_state, (uint32_t)keyboard_type
+    );
 }
 
 int32_t spaceman_mac_keyboard_layout(
@@ -1057,14 +1119,7 @@ cleanup:
 /* ========================================================================= */
 
 typedef struct SmKeyTapState {
-    pthread_t thread;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-    CFMachPortRef tap;
-    CFRunLoopSourceRef source;
-    CFRunLoopRef run_loop;
-    bool ready;
-    _Atomic bool stopping;
+    SmTapThread base;
     uint32_t held;
 } SmKeyTapState;
 
@@ -1110,13 +1165,14 @@ static CGEventRef sm_key_tap_callback(
 ) {
     (void)proxy;
     SmKeyTapState *state = (SmKeyTapState *)user_info;
-    if (state == NULL || atomic_load_explicit(&state->stopping, memory_order_acquire)) {
+    if (state == NULL || atomic_load_explicit(&state->base.stopping, memory_order_acquire)) {
         return event;
     }
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         sm_tap_flags_publish(false, 0u);
-        if (state->tap != NULL && !atomic_load_explicit(&state->stopping, memory_order_acquire)) {
-            CGEventTapEnable(state->tap, true);
+        if (state->base.tap != NULL
+            && !atomic_load_explicit(&state->base.stopping, memory_order_acquire)) {
+            CGEventTapEnable(state->base.tap, true);
         }
         state->held = 0;
         uint8_t sub = (type == kCGEventTapDisabledByTimeout)
@@ -1155,50 +1211,14 @@ static CGEventRef sm_key_tap_callback(
     return event;
 }
 
-static void *sm_key_tap_thread(void *arg) {
-    SmKeyTapState *state = (SmKeyTapState *)arg;
-    (void)pthread_setname_np("spaceman-input-tap");
+static void sm_key_tap_on_ready(void) {
+    CGEventFlags initial = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
+        | CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    sm_tap_flags_publish(true, sm_carbon_modifiers(initial));
+}
 
-    @autoreleasepool {
-        CFRunLoopRef rl = CFRunLoopGetCurrent();
-        CFRetain(rl);
-        CFRunLoopAddSource(rl, state->source, kCFRunLoopCommonModes);
-        CGEventTapEnable(state->tap, true);
-
-        /* Signal readiness from inside CFRunLoopRun so CFRunLoopStop can never race entry. */
-        CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
-            if (!atomic_load_explicit(&state->stopping, memory_order_acquire)) {
-                CGEventFlags initial = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
-                    | CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-                sm_tap_flags_publish(true, sm_carbon_modifiers(initial));
-            }
-            pthread_mutex_lock(&state->lock);
-            state->run_loop = rl;
-            state->ready = true;
-            pthread_cond_broadcast(&state->cond);
-            pthread_mutex_unlock(&state->lock);
-        });
-        CFRunLoopWakeUp(rl);
-
-        CFRunLoopRun();
-
-        sm_tap_flags_publish(false, 0u);
-
-        /* Guarantee the spawner never hangs if CFRunLoopRun exited unexpectedly early. */
-        pthread_mutex_lock(&state->lock);
-        if (!state->ready) {
-            state->ready = true;
-            pthread_cond_broadcast(&state->cond);
-        }
-        state->run_loop = NULL;
-        pthread_mutex_unlock(&state->lock);
-
-        CGEventTapEnable(state->tap, false);
-        CFRunLoopRemoveSource(rl, state->source, kCFRunLoopCommonModes);
-        CFMachPortInvalidate(state->tap);
-        CFRelease(rl);
-    }
-    return NULL;
+static void sm_key_tap_on_exit(void) {
+    sm_tap_flags_publish(false, 0u);
 }
 
 static void sm_key_tap_stop(void) {
@@ -1207,34 +1227,7 @@ static void sm_key_tap_stop(void) {
         return;
     }
     g_key_tap = NULL;
-
-    atomic_store_explicit(&state->stopping, true, memory_order_release);
-    sm_tap_flags_publish(false, 0u);
-    if (state->tap != NULL) {
-        CGEventTapEnable(state->tap, false);
-    }
-    pthread_mutex_lock(&state->lock);
-    CFRunLoopRef rl = state->run_loop;
-    if (rl != NULL) {
-        CFRetain(rl);
-    }
-    pthread_mutex_unlock(&state->lock);
-    if (rl != NULL) {
-        CFRunLoopStop(rl);
-        CFRunLoopWakeUp(rl);
-        CFRelease(rl);
-    }
-
-    (void)pthread_join(state->thread, NULL);
-    sm_tap_flags_publish(false, 0u);
-    if (state->source != NULL) {
-        CFRelease(state->source);
-    }
-    if (state->tap != NULL) {
-        CFRelease(state->tap);
-    }
-    pthread_cond_destroy(&state->cond);
-    pthread_mutex_destroy(&state->lock);
+    sm_tap_thread_stop(&state->base);
     free(state);
 }
 
@@ -1254,68 +1247,24 @@ int32_t spaceman_mac_keys_set_enabled(uint8_t enabled) {
     if (state == NULL) {
         return SM_ERR_FAILED;
     }
-    if (pthread_mutex_init(&state->lock, NULL) != 0) {
-        free(state);
-        return SM_ERR_FAILED;
-    }
-    if (pthread_cond_init(&state->cond, NULL) != 0) {
-        pthread_mutex_destroy(&state->lock);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-    atomic_init(&state->stopping, false);
 
     CGEventMask mask = (1ULL << kCGEventKeyDown) | (1ULL << kCGEventFlagsChanged);
-    CFMachPortRef tap = CGEventTapCreate(
-        kCGSessionEventTap,
+    int32_t rc = sm_tap_thread_start(
+        &state->base,
+        "spaceman-input-tap",
         kCGTailAppendEventTap,
         kCGEventTapOptionListenOnly,
         mask,
         sm_key_tap_callback,
-        state
+        state,
+        sm_key_tap_on_ready,
+        sm_key_tap_on_exit
     );
-    if (tap == NULL) {
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
+    if (rc != SM_OK) {
         free(state);
-        return SM_ERR_PERMISSION;
+        return rc;
     }
-
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-    if (source == NULL) {
-        CFMachPortInvalidate(tap);
-        CFRelease(tap);
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-
-    state->tap = tap;
-    state->source = source;
-
-    if (pthread_create(&state->thread, NULL, sm_key_tap_thread, state) != 0) {
-        CFRelease(source);
-        CFMachPortInvalidate(tap);
-        CFRelease(tap);
-        pthread_cond_destroy(&state->cond);
-        pthread_mutex_destroy(&state->lock);
-        free(state);
-        return SM_ERR_FAILED;
-    }
-
-    pthread_mutex_lock(&state->lock);
-    while (!state->ready) {
-        pthread_cond_wait(&state->cond, &state->lock);
-    }
-    bool running = (state->run_loop != NULL);
-    pthread_mutex_unlock(&state->lock);
-
     g_key_tap = state;
-    if (!running) {
-        sm_key_tap_stop();
-        return SM_ERR_FAILED;
-    }
     return SM_OK;
 }
 
@@ -1935,9 +1884,6 @@ int32_t spaceman_mac_secure_input(uint8_t *out, uint64_t out_cap, uint64_t *out_
 /* 6. Safety-only Command-Tab symbolic hotkey restore (thread-safe)          */
 /* ========================================================================= */
 
-typedef int32_t (*SmCGSSetSymbolicHotKeyEnabledFn)(uint32_t hotkey, bool enabled);
-typedef bool (*SmCGSIsSymbolicHotKeyEnabledFn)(uint32_t hotkey);
-
 static void *sm_skylight_symbol(const char *name) {
     void *sym = dlsym(RTLD_DEFAULT, name);
     if (sym != NULL) {
@@ -1957,12 +1903,7 @@ static void *sm_skylight_symbol(const char *name) {
     return dlsym(s_handle, name);
 }
 
-typedef struct SmSkyLightHotKeys {
-    SmCGSSetSymbolicHotKeyEnabledFn set_enabled;
-    SmCGSIsSymbolicHotKeyEnabledFn is_enabled;
-} SmSkyLightHotKeys;
-
-static const SmSkyLightHotKeys *sm_skylight_hotkeys(void) {
+const SmSkyLightHotKeys *sm_skylight_hotkeys(void) {
     static SmSkyLightHotKeys s_fns = { NULL, NULL };
     static dispatch_once_t s_once;
     dispatch_once(&s_once, ^{
@@ -1979,6 +1920,84 @@ static const SmSkyLightHotKeys *sm_skylight_hotkeys(void) {
     return &s_fns;
 }
 
+typedef int32_t (*SmRestoreSetFn)(void *context, uint32_t hotkey, bool enabled);
+typedef bool (*SmRestoreIsFn)(void *context, uint32_t hotkey);
+
+static int32_t sm_restore_command_tab_ctx(
+    SmRestoreSetFn set_fn,
+    SmRestoreIsFn is_fn,
+    void *context,
+    uint32_t *out_hotkey,
+    int32_t *out_cg_status
+) {
+    if (out_hotkey != NULL) {
+        *out_hotkey = 0u;
+    }
+    if (out_cg_status != NULL) {
+        *out_cg_status = 0;
+    }
+    if (set_fn == NULL || is_fn == NULL) {
+        return SM_ERR_UNAVAILABLE;
+    }
+    /* Safety-only: always restores both symbolic hotkeys to `true` independently,
+     * never stopping after a failure on hotkey 1 and never disabling them. */
+    const uint32_t hotkeys[2] = { SM_SYMBOLIC_COMMAND_TAB, SM_SYMBOLIC_COMMAND_SHIFT_TAB };
+    bool had_failure = false;
+    uint32_t first_hk = 0u;
+    int32_t first_status = 0;
+    for (size_t i = 0; i < 2u; i++) {
+        int32_t status = set_fn(context, hotkeys[i], true);
+        if (status != 0 && !had_failure) {
+            had_failure = true;
+            first_hk = hotkeys[i];
+            first_status = status;
+        }
+    }
+    if (had_failure) {
+        if (out_hotkey != NULL) {
+            *out_hotkey = first_hk;
+        }
+        if (out_cg_status != NULL) {
+            *out_cg_status = first_status;
+        }
+        return SM_ERR_FAILED;
+    }
+    bool forward_on = is_fn(context, SM_SYMBOLIC_COMMAND_TAB);
+    bool backward_on = is_fn(context, SM_SYMBOLIC_COMMAND_SHIFT_TAB);
+    if (!forward_on || !backward_on) {
+        if (out_hotkey != NULL) {
+            *out_hotkey = !forward_on ? SM_SYMBOLIC_COMMAND_TAB : SM_SYMBOLIC_COMMAND_SHIFT_TAB;
+        }
+        return SM_RESTORE_READBACK_OFF;
+    }
+    return SM_OK;
+}
+
+static int32_t sm_restore_call_set(void *context, uint32_t hotkey, bool enabled) {
+    const SmSkyLightHotKeys *fns = (const SmSkyLightHotKeys *)context;
+    return fns->set_enabled(hotkey, enabled);
+}
+
+static bool sm_restore_call_is(void *context, uint32_t hotkey) {
+    const SmSkyLightHotKeys *fns = (const SmSkyLightHotKeys *)context;
+    return fns->is_enabled(hotkey);
+}
+
+int32_t sm_restore_command_tab_with(
+    SmCGSSetSymbolicHotKeyEnabledFn set_fn,
+    SmCGSIsSymbolicHotKeyEnabledFn is_fn,
+    uint32_t *out_hotkey,
+    int32_t *out_cg_status
+) {
+    if (set_fn == NULL || is_fn == NULL) {
+        return sm_restore_command_tab_ctx(NULL, NULL, NULL, out_hotkey, out_cg_status);
+    }
+    SmSkyLightHotKeys fns = { .set_enabled = set_fn, .is_enabled = is_fn };
+    return sm_restore_command_tab_ctx(
+        sm_restore_call_set, sm_restore_call_is, &fns, out_hotkey, out_cg_status
+    );
+}
+
 int32_t spaceman_mac_command_tab_enabled(void) {
     const SmSkyLightHotKeys *fns = sm_skylight_hotkeys();
     if (fns == NULL) {
@@ -1991,36 +2010,13 @@ int32_t spaceman_mac_command_tab_enabled(void) {
 }
 
 int32_t spaceman_mac_restore_command_tab(uint32_t *out_hotkey, int32_t *out_cg_error) {
-    if (out_hotkey != NULL) {
-        *out_hotkey = 0u;
-    }
-    if (out_cg_error != NULL) {
-        *out_cg_error = 0;
-    }
     const SmSkyLightHotKeys *fns = sm_skylight_hotkeys();
-    if (fns == NULL) {
-        return SM_ERR_UNAVAILABLE;
-    }
-    /* Safety-only: always restores both symbolic hotkeys to `true`, never disables them. */
-    const uint32_t hotkeys[2] = { SM_SYMBOLIC_COMMAND_TAB, SM_SYMBOLIC_COMMAND_SHIFT_TAB };
-    for (size_t i = 0; i < 2u; i++) {
-        uint32_t hk = hotkeys[i];
-        int32_t err = fns->set_enabled(hk, true);
-        if (err != 0) {
-            if (out_hotkey != NULL) {
-                *out_hotkey = hk;
-            }
-            if (out_cg_error != NULL) {
-                *out_cg_error = err;
-            }
-            return SM_ERR_FAILED;
-        }
-    }
-    if (!fns->is_enabled(SM_SYMBOLIC_COMMAND_TAB)
-        || !fns->is_enabled(SM_SYMBOLIC_COMMAND_SHIFT_TAB)) {
-        return SM_RESTORE_READBACK_OFF;
-    }
-    return SM_OK;
+    return sm_restore_command_tab_with(
+        fns != NULL ? fns->set_enabled : NULL,
+        fns != NULL ? fns->is_enabled : NULL,
+        out_hotkey,
+        out_cg_error
+    );
 }
 
 static bool sm_test_secure_true(void) {
@@ -2191,4 +2187,215 @@ SM_TEST_HOOK int32_t spaceman_mac_test_input_pure(
         return SM_OK;
     }
     return SM_ERR_INVALID;
+}
+
+typedef struct SmTestRestoreMock {
+    uint8_t fail_mask;
+    uint8_t readback_mask;
+    uint8_t call_mask;
+    int32_t fail_code_1;
+    int32_t fail_code_2;
+} SmTestRestoreMock;
+
+static int32_t sm_test_restore_set(void *context, uint32_t hotkey, bool enabled) {
+    SmTestRestoreMock *mock = (SmTestRestoreMock *)context;
+    if (!enabled) {
+        return -1;
+    }
+    if (hotkey == SM_SYMBOLIC_COMMAND_TAB) {
+        mock->call_mask |= 1u;
+        return (mock->fail_mask & 1u) != 0u ? mock->fail_code_1 : 0;
+    }
+    if (hotkey == SM_SYMBOLIC_COMMAND_SHIFT_TAB) {
+        mock->call_mask |= 2u;
+        return (mock->fail_mask & 2u) != 0u ? mock->fail_code_2 : 0;
+    }
+    return -1;
+}
+
+static bool sm_test_restore_is(void *context, uint32_t hotkey) {
+    SmTestRestoreMock *mock = (SmTestRestoreMock *)context;
+    if (hotkey == SM_SYMBOLIC_COMMAND_TAB) {
+        mock->call_mask |= 4u;
+        return (mock->readback_mask & 1u) != 0u;
+    }
+    if (hotkey == SM_SYMBOLIC_COMMAND_SHIFT_TAB) {
+        mock->call_mask |= 8u;
+        return (mock->readback_mask & 2u) != 0u;
+    }
+    return false;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_restore_command_tab(
+    uint8_t fail_mask,
+    int32_t fail_code_1,
+    int32_t fail_code_2,
+    uint8_t readback_mask,
+    uint8_t *out_call_mask,
+    uint32_t *out_hotkey,
+    int32_t *out_cg_error
+) {
+    if (out_call_mask == NULL || out_hotkey == NULL || out_cg_error == NULL) {
+        return SM_ERR_INVALID;
+    }
+    *out_call_mask = 0u;
+    if ((fail_mask & (uint8_t)~0x07u) != 0u || (readback_mask & (uint8_t)~0x03u) != 0u) {
+        return SM_ERR_INVALID;
+    }
+    if (((fail_mask & 1u) != 0u && fail_code_1 == 0)
+        || ((fail_mask & 2u) != 0u && fail_code_2 == 0)) {
+        return SM_ERR_INVALID;
+    }
+    if ((fail_mask & 4u) != 0u) {
+        return sm_restore_command_tab_with(NULL, NULL, out_hotkey, out_cg_error);
+    }
+    SmTestRestoreMock mock = {
+        .fail_mask = fail_mask,
+        .readback_mask = readback_mask,
+        .call_mask = 0u,
+        .fail_code_1 = fail_code_1,
+        .fail_code_2 = fail_code_2,
+    };
+    int32_t rc = sm_restore_command_tab_ctx(
+        sm_test_restore_set, sm_test_restore_is, &mock, out_hotkey, out_cg_error
+    );
+    *out_call_mask = mock.call_mask;
+    return rc;
+}
+
+typedef struct SmTestKeyEntry {
+    uint16_t key_code;
+    uint32_t modifier_state;
+    uint8_t flags;
+    uint32_t dead_state;
+    uint8_t utf16_len;
+    UniChar utf16[16];
+} SmTestKeyEntry;
+
+typedef struct SmTestKeyTable {
+    const SmTestKeyEntry *entries;
+    size_t count;
+} SmTestKeyTable;
+
+static bool sm_test_translate_key(
+    const void *context,
+    uint16_t key_code,
+    uint32_t modifier_state,
+    uint32_t keyboard_type,
+    uint32_t options,
+    bool *out_has_scalar,
+    uint32_t *out_scalar,
+    uint32_t *out_dead_state
+) {
+    (void)keyboard_type;
+    const SmTestKeyTable *table = (const SmTestKeyTable *)context;
+    *out_has_scalar = false;
+    *out_scalar = 0u;
+    *out_dead_state = 0u;
+    for (size_t i = 0u; i < table->count; i++) {
+        const SmTestKeyEntry *e = &table->entries[i];
+        if (e->key_code != key_code || e->modifier_state != modifier_state) {
+            continue;
+        }
+        bool no_dead = (options & (uint32_t)kUCKeyTranslateNoDeadKeysMask) != 0u;
+        if (no_dead) {
+            if ((e->flags & 1u) != 0u) {
+                return false;
+            }
+            if (e->utf16_len == 0u) {
+                return true;
+            }
+            return sm_utf16_one_scalar(e->utf16, (size_t)e->utf16_len, out_has_scalar, out_scalar);
+        }
+        if ((e->flags & 2u) != 0u) {
+            return false;
+        }
+        *out_dead_state = e->dead_state;
+        return true;
+    }
+    return true;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_write_key_table(
+    const uint8_t *payload,
+    uint64_t payload_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL || (payload_len > 0u && payload == NULL)) {
+        return SM_ERR_INVALID;
+    }
+    *out_len = 0u;
+    SmReader r;
+    sm_reader_init(&r, payload, (size_t)payload_len);
+    uint32_t held_state = 0u;
+    uint32_t entry_count = 0u;
+    if (!sm_read_u32(&r, &held_state)
+        || !sm_read_u32(&r, &entry_count)
+        || entry_count > 1024u
+        || entry_count > sm_reader_remaining(&r) / 12u) {
+        return SM_ERR_INVALID;
+    }
+    SmTestKeyEntry *entries = NULL;
+    if (entry_count > 0u) {
+        entries = (SmTestKeyEntry *)calloc((size_t)entry_count, sizeof(SmTestKeyEntry));
+        if (entries == NULL) {
+            return SM_ERR_FAILED;
+        }
+    }
+    for (uint32_t i = 0u; i < entry_count; i++) {
+        SmTestKeyEntry *e = &entries[i];
+        if (!sm_read_u16(&r, &e->key_code)
+            || e->key_code >= SM_VIRTUAL_KEY_COUNT
+            || !sm_read_u32(&r, &e->modifier_state)
+            || !sm_read_u8(&r, &e->flags)
+            || (e->flags & (uint8_t)~0x03u) != 0u
+            || !sm_read_u32(&r, &e->dead_state)
+            || !sm_read_u8(&r, &e->utf16_len)
+            || e->utf16_len > 16u) {
+            free(entries);
+            return SM_ERR_INVALID;
+        }
+        for (uint8_t j = 0u; j < e->utf16_len; j++) {
+            uint16_t unit = 0u;
+            if (!sm_read_u16(&r, &unit)) {
+                free(entries);
+                return SM_ERR_INVALID;
+            }
+            e->utf16[j] = (UniChar)unit;
+        }
+    }
+    if (sm_reader_remaining(&r) != 0u) {
+        free(entries);
+        return SM_ERR_INVALID;
+    }
+
+    SmTestKeyTable table = { .entries = entries, .count = (size_t)entry_count };
+    SmBuf buf;
+    sm_buf_init(&buf, false);
+    bool ok = sm_write_key_table_with(&buf, sm_test_translate_key, &table, held_state, 0u);
+    free(entries);
+    if (!ok) {
+        sm_buf_free(&buf);
+        return SM_ERR_FAILED;
+    }
+    *out_len = (uint64_t)buf.len;
+    if ((uint64_t)buf.len > out_cap) {
+        sm_buf_free(&buf);
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (buf.len > 0u) {
+        if (out == NULL) {
+            sm_buf_free(&buf);
+            return SM_ERR_INVALID;
+        }
+        if (buf.data == NULL) {
+            sm_buf_free(&buf);
+            return SM_ERR_FAILED;
+        }
+        memcpy(out, buf.data, buf.len);
+    }
+    sm_buf_free(&buf);
+    return SM_OK;
 }

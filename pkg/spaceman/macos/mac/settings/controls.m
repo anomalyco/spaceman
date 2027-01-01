@@ -9,47 +9,22 @@
  * 120 Hz timer stops itself as soon as everything settles (zero idle wakeups).
  */
 #include "settings/shared.h"
+#include "overlay_panel.h"
+#include "spaceman_mac_test.h"
 
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 
 /* ------------------------------------------------------------------------- */
-/* Spring                                                                    */
+/* Spring (reuses `SmSpring` / `sm_spring_step` from `overlay_panel.h`)      */
 /* ------------------------------------------------------------------------- */
 
-typedef struct SmSettingsSpring {
-    double x;
-    double v;
-    double target;
-    double omega;
-} SmSettingsSpring;
+static const double kSmSettingsSpringMaxDt = 0.05;
+static const double kSmSettingsSpringEpsilon = 0.002;
 
-/* Exact closed-form critically damped step; returns true while still moving (snaps once settled). */
-static bool sm_settings_spring_step(SmSettingsSpring *s, double dt) {
-    if (s == NULL) {
-        return false;
-    }
-    if (!isfinite(s->target)) {
-        s->target = isfinite(s->x) ? s->x : 0.0;
-    }
-    if (!isfinite(dt) || dt < 0.0) {
-        dt = 0.0;
-    } else if (dt > 0.05) {
-        dt = 0.05;
-    }
-    double omega = s->omega > 0.0 ? s->omega : SM_DS_OMEGA_SWITCH;
-    double c1 = s->x - s->target;
-    double c2 = s->v + omega * c1;
-    double e = exp(-omega * dt);
-    s->x = s->target + (c1 + c2 * dt) * e;
-    s->v = (c2 - omega * (c1 + c2 * dt)) * e;
-    if (!isfinite(s->x) || !isfinite(s->v)
-        || (fabs(s->x - s->target) < 0.002 && fabs(s->v) < 0.05)) {
-        s->x = s->target;
-        s->v = 0.0;
-        return false;
-    }
-    return true;
+static double sm_settings_spring_duration(double omega) {
+    double w = (isfinite(omega) && omega > 0.0) ? omega : SM_DS_OMEGA_SWITCH;
+    return (2.0 * M_PI) / w;
 }
 
 static CGFloat sm_clamp(CGFloat v, CGFloat lo, CGFloat hi) {
@@ -591,7 +566,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
 
 @interface SmSettingsSpringBox : NSObject {
 @public
-    SmSettingsSpring spring;
+    SmSpring spring;
     BOOL moving;
 }
 @end
@@ -808,30 +783,28 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
     if (key == nil || !isfinite(target)) {
         return target;
     }
+    double duration = sm_settings_spring_duration(omega);
     SmSettingsSpringBox *box = self.springs[key];
     if (box == nil) {
         box = [[SmSettingsSpringBox alloc] init];
-        box->spring.x = target;
-        box->spring.v = 0.0;
-        box->spring.target = target;
-        box->spring.omega = omega;
+        sm_spring_snap(&box->spring, target, duration);
         box->moving = NO;
         self.springs[key] = box;
         return target;
     }
-    box->spring.omega = omega;
     BOOL retarget = fabs(box->spring.target - target) > 1e-9;
-    box->spring.target = target;
     if (self.reduceMotion || self.previewMode) {
         /* Snap, including springs already in flight when Reduce Motion turns on. */
-        box->spring.x = target;
-        box->spring.v = 0.0;
+        sm_spring_snap(&box->spring, target, duration);
         box->moving = NO;
-    } else if (retarget) {
-        box->moving = YES;
-        [self ensureTicking];
+    } else {
+        sm_spring_set_target(&box->spring, target, duration, false);
+        if (retarget) {
+            box->moving = YES;
+            [self ensureTicking];
+        }
     }
-    return box->spring.x;
+    return box->spring.value;
 }
 
 - (void)trackLiftRow:(NSString *)key row:(NSRect)row {
@@ -880,7 +853,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
 
 - (CGFloat)animVelocity:(NSString *)key {
     SmSettingsSpringBox *box = key != nil ? self.springs[key] : nil;
-    return box != nil ? box->spring.v : 0.0;
+    return box != nil ? box->spring.velocity : 0.0;
 }
 
 - (void)setOptimisticValue:(double)value forKey:(NSString *)key {
@@ -992,7 +965,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
         if (!box->moving) {
             continue;
         }
-        box->moving = sm_settings_spring_step(&box->spring, dt) ? YES : NO;
+        box->moving = sm_spring_step(&box->spring, fmin(dt, kSmSettingsSpringMaxDt), kSmSettingsSpringEpsilon) ? YES : NO;
         if ([key hasPrefix:@"dis."]) {
             relayout = YES;
         }
@@ -1433,9 +1406,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
     self.refusalMessage = nil;
     self.heldModifiers = 0;
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_RECORDING);
-    sm_buf_put_u8(&b, 1u);
-    sm_settings_buf_put_nsstring(&b, command);
+    sm_settings_build_u8_str(&b, (uint8_t)SM_SETTINGS_CMD_SET_RECORDING, 1u, command);
     if (!sm_settings_buf_send(&b)) {
         [self rebuildLayout];
         return;
@@ -1500,11 +1471,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
     }
     NSString *chars = event.charactersIgnoringModifiers;
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_RECORD_SHORTCUT);
-    sm_settings_buf_put_nsstring(&b, self.recordingCommand);
-    sm_buf_put_u16(&b, (uint16_t)code);
-    sm_buf_put_u8(&b, (uint8_t)(m & SM_SETTINGS_MOD_ALL));
-    sm_settings_buf_put_nsstring(&b, chars != nil ? chars : @"");
+    sm_settings_build_record_shortcut(&b, self.recordingCommand, (uint16_t)code, m, chars);
     (void)sm_settings_buf_send(&b);
     [self rebuildLayout];
 }
@@ -1525,9 +1492,7 @@ NSMenuItem *sm_settings_menu_header(NSString *title) {
     self.heldModifiers = 0;
     if (notify && !self.previewMode) {
         SmBuf b;
-        sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_RECORDING);
-        sm_buf_put_u8(&b, 0u);
-        sm_settings_buf_put_nsstring(&b, @"");
+        sm_settings_build_u8_str(&b, (uint8_t)SM_SETTINGS_CMD_SET_RECORDING, 0u, @"");
         (void)sm_settings_buf_send(&b);
     }
     [self scheduleTimedWakeup];
@@ -2014,6 +1979,21 @@ static int32_t sm_slider_snap(CGFloat raw, SmSettingsSliderRange range) {
         value = value < 160 ? 0 : 320;
     }
     return value;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_settings_slider_snap(
+    double raw, int32_t min_value, int32_t max_value, int32_t step, uint8_t format
+) {
+    SmSettingsSliderRange range = {
+        .value = min_value,
+        .min_value = min_value,
+        .max_value = max_value,
+        .step = step,
+        .default_value = min_value,
+        .format = (format == 1u) ? SmSettingsSliderPointsOrOff : SmSettingsSliderPoints,
+        .mixed = NO,
+    };
+    return sm_slider_snap((CGFloat)raw, range);
 }
 
 void sm_b_slider_row(
