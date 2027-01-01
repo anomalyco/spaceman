@@ -71,7 +71,7 @@ test "onboarding_encode_close_ends_immediately_after_op" {
     assert bytes.len() == 9u64
     let cursor = wire_cursor_new()
     wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_CLOSE
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_OP_CLOSE
     wire_expect_end(bytes, cursor)?
 }
 
@@ -83,21 +83,21 @@ test "onboarding_encode_open_and_preview_match_wire_layout" {
 
     let cursor = wire_cursor_new()
     wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_OPEN
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_OP_OPEN
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_APPEARANCE_LIGHT
     assert wire_read_u8(bytes, mut cursor)? == 2u8
     assert wire_read_u8(bytes, mut cursor)? == 1u8
     assert wire_read_u8(bytes, mut cursor)? == 2u8
     assert wire_read_u8(bytes, mut cursor)? == 4u8
     assert wire_read_u8(bytes, mut cursor)? == 2u8
-    let expected_f0 = ONBOARDING_F0_REDUCE_MOTION |
-        ONBOARDING_F0_READY |
-        ONBOARDING_F0_CAN_GO_BACK |
-        ONBOARDING_F0_MANUAL |
-        ONBOARDING_F0_LAUNCH_AT_LOGIN |
-        ONBOARDING_F0_FLOAT_WINDOW
+    let expected_f0 = SM_ONBOARDING_F0_REDUCE_MOTION |
+        SM_ONBOARDING_F0_READY |
+        SM_ONBOARDING_F0_CAN_GO_BACK |
+        SM_ONBOARDING_F0_MANUAL |
+        SM_ONBOARDING_F0_LAUNCH_AT_LOGIN |
+        SM_ONBOARDING_F0_FLOAT_WINDOW
     assert wire_read_u8(bytes, mut cursor)? == expected_f0
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_F1_SHOW_MODIFIER_PICKER
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_F1_SHOW_MODIFIER_PICKER
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_LOGIN_FAILED
     assert wire_read_optional_str(bytes, mut cursor)? == .Some("not bundled")
     assert wire_read_str(bytes, mut cursor)? == "System & App Protection Override"
@@ -106,15 +106,15 @@ test "onboarding_encode_open_and_preview_match_wire_layout" {
 
     // Conflicts
     assert wire_read_u16(bytes, mut cursor)? == 3u16
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_STAGE_MANAGER
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_CONFLICT_STAGE_MANAGER
     assert wire_read_i32(bytes, mut cursor)? == 0i32
     assert wire_read_str(bytes, mut cursor)? == ""
     assert wire_read_str(bytes, mut cursor)? == ""
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_EDGE_TILING
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_CONFLICT_EDGE_TILING
     assert wire_read_i32(bytes, mut cursor)? == 0i32
     assert wire_read_str(bytes, mut cursor)? == ""
     assert wire_read_str(bytes, mut cursor)? == ""
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_WINDOW_MANAGER
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_CONFLICT_WINDOW_MANAGER
     assert wire_read_i32(bytes, mut cursor)? == 4242i32
     assert wire_read_str(bytes, mut cursor)? == "bobko.aerospace"
     assert wire_read_str(bytes, mut cursor)? == "AeroSpace"
@@ -213,7 +213,7 @@ test "onboarding_encode_enforces_count_caps_and_clamps_bounds" {
     let bytes = onboarding_encode(.Update { snapshot })
     let cursor = wire_cursor_new()
     wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
-    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_UPDATE
+    assert wire_read_u8(bytes, mut cursor)? == SM_ONBOARDING_OP_UPDATE
     let _ = wire_read_u8(bytes, mut cursor)? // appearance
     let _ = wire_read_u8(bytes, mut cursor)? // step
     let _ = wire_read_u8(bytes, mut cursor)? // direction
@@ -281,8 +281,8 @@ test "onboarding_encode_enforces_count_caps_and_clamps_bounds" {
 
 test "onboarding_decode_conflicts_round_trip_and_rejection" {
     let reply = wire_begin(SM_WIRE_ONBOARDING, 64u64)
-    wire_write_u8(mut reply, ONBOARDING_OP_CONFLICTS)
-    wire_write_u8(mut reply, ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER | ONBOARDING_CONFLICT_FLAG_EDGE_TILING)
+    wire_write_u8(mut reply, SM_ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut reply, SM_ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER | SM_ONBOARDING_CONFLICT_FLAG_EDGE_TILING)
     wire_write_u16(mut reply, 2u16)
     wire_write_i32(mut reply, 501i32)
     wire_write_str(mut reply, "bobko.aerospace")
@@ -315,21 +315,21 @@ test "onboarding_decode_conflicts_round_trip_and_rejection" {
 
     // Unknown flags rejected
     let bad_flags = wire_begin(SM_WIRE_ONBOARDING, 16u64)
-    wire_write_u8(mut bad_flags, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_flags, SM_ONBOARDING_OP_CONFLICTS)
     wire_write_u8(mut bad_flags, 4u8)
     wire_write_u16(mut bad_flags, 0u16)
     assert (try onboarding_decode_conflicts(bad_flags)).is_err()
 
     // Count above cap rejected
     let bad_count = wire_begin(SM_WIRE_ONBOARDING, 16u64)
-    wire_write_u8(mut bad_count, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_count, SM_ONBOARDING_OP_CONFLICTS)
     wire_write_u8(mut bad_count, 0u8)
     wire_write_u16(mut bad_count, 17u16)
     assert (try onboarding_decode_conflicts(bad_count)).is_err()
 
     // PID <= 1 rejected
     let bad_pid = wire_begin(SM_WIRE_ONBOARDING, 32u64)
-    wire_write_u8(mut bad_pid, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_pid, SM_ONBOARDING_OP_CONFLICTS)
     wire_write_u8(mut bad_pid, 0u8)
     wire_write_u16(mut bad_pid, 1u16)
     wire_write_i32(mut bad_pid, 1i32)
@@ -349,14 +349,14 @@ test "onboarding_decode_action_accepts_all_15_commands" {
     assert onboarding_decode_action([8u8])? == .ToggleLaunchAtLogin
 
     let resolve_stage: Vec<u8> = [9u8]
-    wire_write_u8(mut resolve_stage, ONBOARDING_CONFLICT_STAGE_MANAGER)
+    wire_write_u8(mut resolve_stage, SM_ONBOARDING_CONFLICT_STAGE_MANAGER)
     wire_write_i32(mut resolve_stage, 0i32)
     wire_write_str(mut resolve_stage, "")
     wire_write_str(mut resolve_stage, "")
     assert onboarding_decode_action(resolve_stage)? == .ResolveConflict { conflict: .StageManager }
 
     let resolve_wm: Vec<u8> = [9u8]
-    wire_write_u8(mut resolve_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+    wire_write_u8(mut resolve_wm, SM_ONBOARDING_CONFLICT_WINDOW_MANAGER)
     wire_write_i32(mut resolve_wm, 314i32)
     wire_write_str(mut resolve_wm, "com.knollsoft.Rectangle")
     wire_write_str(mut resolve_wm, "Rectangle")
@@ -459,14 +459,14 @@ test "onboarding_decode_action_rejects_malformed_truncated_and_trailing" {
     assert (try onboarding_decode_action(empty_mod)).is_err()
 
     let bad_stage: Vec<u8> = [9u8]
-    wire_write_u8(mut bad_stage, ONBOARDING_CONFLICT_STAGE_MANAGER)
+    wire_write_u8(mut bad_stage, SM_ONBOARDING_CONFLICT_STAGE_MANAGER)
     wire_write_i32(mut bad_stage, 99i32)
     wire_write_str(mut bad_stage, "")
     wire_write_str(mut bad_stage, "")
     assert (try onboarding_decode_action(bad_stage)).is_err()
 
     let bad_wm: Vec<u8> = [9u8]
-    wire_write_u8(mut bad_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+    wire_write_u8(mut bad_wm, SM_ONBOARDING_CONFLICT_WINDOW_MANAGER)
     wire_write_i32(mut bad_wm, 99i32)
     wire_write_str(mut bad_wm, "")
     wire_write_str(mut bad_wm, "")

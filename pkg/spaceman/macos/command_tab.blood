@@ -19,36 +19,36 @@ pub const COMMAND_TAB_KEY_NONE: u16 = 0xFFFFu16
 priv const COMMAND_TAB_MAX_PATH_BYTES: u64 = 983u64
 
 // Native return codes from `spaceman_mac_command_tab_arm`.
-priv const COMMAND_TAB_STATUS_ARMED: i32 = 0i32
-priv const COMMAND_TAB_STATUS_ALREADY_DISABLED: i32 = 1i32
+priv const SM_COMMAND_TAB_ARMED: i32 = 0i32
+priv const SM_COMMAND_TAB_ALREADY_DISABLED: i32 = 1i32
 
 // `SM_EVENT_COMMAND_TAB` (kind 11) sub-kinds (`u8 sub, u8 arg`, 2 bytes, no SMW1 header).
-priv const COMMAND_TAB_SUB_FORWARD: u8 = 1u8
-priv const COMMAND_TAB_SUB_BACKWARD: u8 = 2u8
-priv const COMMAND_TAB_SUB_KEY: u8 = 3u8
-priv const COMMAND_TAB_SUB_WORKSPACE: u8 = 4u8
-priv const COMMAND_TAB_SUB_COMMAND_UP: u8 = 5u8
-priv const COMMAND_TAB_SUB_TAP_DISABLED: u8 = 6u8
+priv const SM_COMMAND_TAB_SUB_FORWARD: u8 = 1u8
+priv const SM_COMMAND_TAB_SUB_BACKWARD: u8 = 2u8
+priv const SM_COMMAND_TAB_SUB_KEY: u8 = 3u8
+priv const SM_COMMAND_TAB_SUB_WORKSPACE: u8 = 4u8
+priv const SM_COMMAND_TAB_SUB_COMMAND_UP: u8 = 5u8
+priv const SM_COMMAND_TAB_SUB_TAP_DISABLED: u8 = 6u8
 
 // `SM_COMMAND_TAB_SUB_KEY` argument tags.
-priv const SWITCHER_KEY_TAB_FORWARD: u8 = 1u8
-priv const SWITCHER_KEY_TAB_BACKWARD: u8 = 2u8
-priv const SWITCHER_KEY_ESCAPE: u8 = 3u8
-priv const SWITCHER_KEY_GRAVE_FORWARD: u8 = 4u8
-priv const SWITCHER_KEY_GRAVE_BACKWARD: u8 = 5u8
-priv const SWITCHER_KEY_THIS_DESK: u8 = 6u8
-priv const SWITCHER_KEY_FLOAT: u8 = 7u8
-priv const SWITCHER_KEY_LEFT: u8 = 8u8
-priv const SWITCHER_KEY_RIGHT: u8 = 9u8
-priv const SWITCHER_KEY_UP: u8 = 10u8
-priv const SWITCHER_KEY_DOWN: u8 = 11u8
-priv const SWITCHER_KEY_BRING: u8 = 12u8
-priv const SWITCHER_KEY_QUIT: u8 = 13u8
-priv const SWITCHER_KEY_HIDE: u8 = 14u8
+priv const SM_SWITCHER_KEY_TAB_FORWARD: u8 = 1u8
+priv const SM_SWITCHER_KEY_TAB_BACKWARD: u8 = 2u8
+priv const SM_SWITCHER_KEY_ESCAPE: u8 = 3u8
+priv const SM_SWITCHER_KEY_GRAVE_FORWARD: u8 = 4u8
+priv const SM_SWITCHER_KEY_GRAVE_BACKWARD: u8 = 5u8
+priv const SM_SWITCHER_KEY_THIS_DESK: u8 = 6u8
+priv const SM_SWITCHER_KEY_FLOAT: u8 = 7u8
+priv const SM_SWITCHER_KEY_LEFT: u8 = 8u8
+priv const SM_SWITCHER_KEY_RIGHT: u8 = 9u8
+priv const SM_SWITCHER_KEY_UP: u8 = 10u8
+priv const SM_SWITCHER_KEY_DOWN: u8 = 11u8
+priv const SM_SWITCHER_KEY_BRING: u8 = 12u8
+priv const SM_SWITCHER_KEY_QUIT: u8 = 13u8
+priv const SM_SWITCHER_KEY_HIDE: u8 = 14u8
 
 // `SM_COMMAND_TAB_SUB_TAP_DISABLED` argument tags.
-priv const COMMAND_TAB_DISABLE_TIMEOUT: u8 = 0u8
-priv const COMMAND_TAB_DISABLE_USER: u8 = 1u8
+priv const SM_COMMAND_TAB_DISABLE_TIMEOUT: u8 = 0u8
+priv const SM_COMMAND_TAB_DISABLE_USER: u8 = 1u8
 
 /// Whether the scoped HID `CGEventTap` was created when arming Command-Tab.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -219,13 +219,13 @@ pub fn CommandTab.decode_arm_result(
     watchdog_pid: u32,
     tap_ready: u8,
 ) -> CommandTab.ArmOutcome fails { Error } {
-    if status == COMMAND_TAB_STATUS_ARMED {
+    if status == SM_COMMAND_TAB_ARMED {
         if watchdog_pid == 0u32 {
             fail Error.new(.Failed, "command_tab_arm returned an empty watchdog pid")
         }
         let tap: CommandTab.TapState = if tap_ready != 0u8 { .Ready } else { .Unavailable }
         .Armed { watchdog_pid, tap }
-    } else if status == COMMAND_TAB_STATUS_ALREADY_DISABLED {
+    } else if status == SM_COMMAND_TAB_ALREADY_DISABLED {
         .AlreadyDisabled
     } else if status == SM_ERR_UNAVAILABLE {
         .Unavailable
@@ -268,33 +268,33 @@ pub fn CommandTab.decode_recovery_result(
 // ---------------------------------------------------------------------------
 
 priv fn CommandTab.decode_key_tag(tag: u8) -> CommandTab.Key fails { Error } {
-    if tag == SWITCHER_KEY_TAB_FORWARD {
+    if tag == SM_SWITCHER_KEY_TAB_FORWARD {
         .Tab { direction: .Forward }
-    } else if tag == SWITCHER_KEY_TAB_BACKWARD {
+    } else if tag == SM_SWITCHER_KEY_TAB_BACKWARD {
         .Tab { direction: .Backward }
-    } else if tag == SWITCHER_KEY_ESCAPE {
+    } else if tag == SM_SWITCHER_KEY_ESCAPE {
         .Escape
-    } else if tag == SWITCHER_KEY_GRAVE_FORWARD {
+    } else if tag == SM_SWITCHER_KEY_GRAVE_FORWARD {
         .Grave { direction: .Forward }
-    } else if tag == SWITCHER_KEY_GRAVE_BACKWARD {
+    } else if tag == SM_SWITCHER_KEY_GRAVE_BACKWARD {
         .Grave { direction: .Backward }
-    } else if tag == SWITCHER_KEY_THIS_DESK {
+    } else if tag == SM_SWITCHER_KEY_THIS_DESK {
         .ThisDesk
-    } else if tag == SWITCHER_KEY_FLOAT {
+    } else if tag == SM_SWITCHER_KEY_FLOAT {
         .Float
-    } else if tag == SWITCHER_KEY_LEFT {
+    } else if tag == SM_SWITCHER_KEY_LEFT {
         .Left
-    } else if tag == SWITCHER_KEY_RIGHT {
+    } else if tag == SM_SWITCHER_KEY_RIGHT {
         .Right
-    } else if tag == SWITCHER_KEY_UP {
+    } else if tag == SM_SWITCHER_KEY_UP {
         .Up
-    } else if tag == SWITCHER_KEY_DOWN {
+    } else if tag == SM_SWITCHER_KEY_DOWN {
         .Down
-    } else if tag == SWITCHER_KEY_BRING {
+    } else if tag == SM_SWITCHER_KEY_BRING {
         .Bring
-    } else if tag == SWITCHER_KEY_QUIT {
+    } else if tag == SM_SWITCHER_KEY_QUIT {
         .Quit
-    } else if tag == SWITCHER_KEY_HIDE {
+    } else if tag == SM_SWITCHER_KEY_HIDE {
         .Hide
     } else {
         fail Error.wire("unknown command-tab switcher key tag $tag")
@@ -311,33 +311,33 @@ pub fn CommandTab.decode_event(payload: [u8]) -> CommandTab.Event fails { Error 
     let argument = wire_read_u8(payload, mut cursor)?
     wire_expect_end(payload, cursor)?
 
-    if sub == COMMAND_TAB_SUB_FORWARD {
+    if sub == SM_COMMAND_TAB_SUB_FORWARD {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab forward event")
         }
         .Forward
-    } else if sub == COMMAND_TAB_SUB_BACKWARD {
+    } else if sub == SM_COMMAND_TAB_SUB_BACKWARD {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab backward event")
         }
         .Backward
-    } else if sub == COMMAND_TAB_SUB_KEY {
+    } else if sub == SM_COMMAND_TAB_SUB_KEY {
         let key = CommandTab.decode_key_tag(argument)?
         .Key { key }
-    } else if sub == COMMAND_TAB_SUB_WORKSPACE {
+    } else if sub == SM_COMMAND_TAB_SUB_WORKSPACE {
         if argument < 1u8 || argument > 9u8 {
             fail Error.wire("command-tab workspace key $argument outside 1..=9")
         }
         .Key { key: .Workspace { number: argument } }
-    } else if sub == COMMAND_TAB_SUB_COMMAND_UP {
+    } else if sub == SM_COMMAND_TAB_SUB_COMMAND_UP {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab command-up event")
         }
         .CommandUp
-    } else if sub == COMMAND_TAB_SUB_TAP_DISABLED {
-        if argument == COMMAND_TAB_DISABLE_TIMEOUT {
+    } else if sub == SM_COMMAND_TAB_SUB_TAP_DISABLED {
+        if argument == SM_COMMAND_TAB_DISABLE_TIMEOUT {
             .TapDisabled { reason: .Timeout }
-        } else if argument == COMMAND_TAB_DISABLE_USER {
+        } else if argument == SM_COMMAND_TAB_DISABLE_USER {
             .TapDisabled { reason: .UserInput }
         } else {
             fail Error.wire("unknown command-tab tap-disabled reason $argument")

@@ -61,6 +61,9 @@ static BOOL guidePlacingProgrammatically = NO;
 static NSURL *guideSettingsURL = nil;
 static NSUInteger guideReopens = 0;
 static const NSUInteger guideReopenLimit = 2;
+/* Exceeds the 2 s quit wait plus the 10 s cold-launch `pollTimer`. */
+static const CFTimeInterval guideOpenTimeout = 15.0;
+static CFTimeInterval guideOpenedAt = 0;
 static NSView *guideTile = nil;
 
 /* The tile flies on its own from the click in Spaceman's window to its place
@@ -684,7 +687,18 @@ static void sm_open_settings_pane_may_quit(NSURL *url, BOOL mayQuit) {
     [[NSRunLoop mainRunLoop] addTimer:pollTimer forMode:NSRunLoopCommonModes];
 }
 
+static bool sm_guide_wait_expired(double opened_at, double now, bool saw_window) {
+    if (saw_window || !isfinite(opened_at) || !isfinite(now) || opened_at <= 0.0) {
+        return false;
+    }
+    if (now <= opened_at) {
+        return false;
+    }
+    return (now - opened_at) > guideOpenTimeout;
+}
+
 static void sm_open_settings_pane(NSURL *url) {
+    guideOpenedAt = CACurrentMediaTime();
     sm_open_settings_pane_may_quit(url, YES);
 }
 
@@ -723,6 +737,7 @@ static void sm_guide_close(void) {
     guideDelegate = nil;
     guideTile = nil;
     guideSettingsURL = nil;
+    guideOpenedAt = 0;
     sawSettingsWindow = NO;
     guideUserMoved = NO;
     guidePlacingProgrammatically = NO;
@@ -883,6 +898,9 @@ static void sm_guide_update_position(void) {
     SmGuideWindowAnalysis analysis = sm_inspect_settings_windows();
     if (!analysis.has_settings_frame) {
         if (!sawSettingsWindow) {
+            if (sm_guide_wait_expired(guideOpenedAt, CACurrentMediaTime(), false)) {
+                sm_guide_close();
+            }
             return;
         }
         [guidePanel orderOut:nil];
@@ -1306,6 +1324,49 @@ SM_TEST_HOOK int32_t spaceman_mac_test_guide_analyze_windows(
     free(entries);
     return (analysis.has_settings_frame ? 1 : 0)
         | (analysis.has_blocking_sheet_or_prompt ? 2 : 0);
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_permission_guide_deadline(void) {
+    double opened_at = 100.0;
+    if (sm_guide_wait_expired(opened_at, 100.0, false)) {
+        return 1;
+    }
+    if (sm_guide_wait_expired(opened_at, 114.99, false)) {
+        return 2;
+    }
+    if (sm_guide_wait_expired(opened_at, 115.0, false)) {
+        return 3;
+    }
+    if (!sm_guide_wait_expired(opened_at, 115.01, false)) {
+        return 4;
+    }
+    if (sm_guide_wait_expired(opened_at, 115.01, true)
+        || sm_guide_wait_expired(opened_at, 1000.0, true)) {
+        return 5;
+    }
+    /* Reopen resets the monotonic open timestamp. */
+    opened_at = 112.0;
+    if (sm_guide_wait_expired(opened_at, 115.01, false)
+        || sm_guide_wait_expired(opened_at, 127.0, false)
+        || !sm_guide_wait_expired(opened_at, 127.01, false)) {
+        return 6;
+    }
+    /* Unset timestamp, negative values, clock skew, and non-finite inputs never expire. */
+    if (sm_guide_wait_expired(0.0, 100.0, false)
+        || sm_guide_wait_expired(-1.0, 100.0, false)) {
+        return 7;
+    }
+    if (sm_guide_wait_expired(100.0, 99.0, false)
+        || sm_guide_wait_expired(100.0, 0.0, false)) {
+        return 8;
+    }
+    if (sm_guide_wait_expired(NAN, 100.0, false)
+        || sm_guide_wait_expired(100.0, NAN, false)
+        || sm_guide_wait_expired(INFINITY, 100.0, false)
+        || sm_guide_wait_expired(100.0, INFINITY, false)) {
+        return 9;
+    }
+    return SM_OK;
 }
 
 NSView *sm_preview_build_permission_guide(bool protected_mode, CGSize size) {

@@ -302,6 +302,39 @@ bool sm_uc_translate_raw(
     uint32_t *out_dead_state
 );
 
+typedef bool (*SmKeyTranslateFn)(
+    const void *context,
+    uint16_t key_code,
+    uint32_t modifier_state,
+    uint32_t keyboard_type,
+    uint32_t options,
+    bool *out_has_scalar,
+    uint32_t *out_scalar,
+    uint32_t *out_dead_state
+);
+
+typedef void (*SmLayoutKeyVisitorFn)(
+    void *visitor_ctx,
+    uint16_t key_code,
+    bool shift,
+    bool dead,
+    uint32_t scalar
+);
+
+/* Scans all `SM_VIRTUAL_KEY_COUNT` virtual keys (unshifted then shifted) with
+ * `held_state` OR'd into the modifier state, probing no-dead-keys first and
+ * then dead-key state for every single-scalar output. Returns false immediately
+ * if `translate` fails on either probe. */
+__attribute__((visibility("hidden")))
+bool sm_scan_layout_keys(
+    SmKeyTranslateFn translate,
+    const void *translate_ctx,
+    uint32_t held_state,
+    uint32_t keyboard_type,
+    SmLayoutKeyVisitorFn visit,
+    void *visitor_ctx
+);
+
 /* ------------------------------------------------------------------------- */
 /* `icons.m` & preview render hooks (Obj-C only, main thread)                */
 /* ------------------------------------------------------------------------- */

@@ -276,6 +276,15 @@ priv shareable extern service TestNative {
         step: i32,
         format: u8,
     ) -> i32 = "spaceman_mac_test_settings_slider_snap"
+    priv fn test_permission_guide_deadline() -> i32 = "spaceman_mac_test_permission_guide_deadline"
+    priv fn test_runtime_log_and_bundle() -> i32 = "spaceman_mac_test_runtime_log_and_bundle"
+    priv fn test_icon_cache() -> i32 = "spaceman_mac_test_icon_cache"
+    priv fn test_swipe_orchestration(
+        ops: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "spaceman_mac_test_swipe_orchestration"
+    priv fn test_command_tab_lifecycle() -> i32 = "spaceman_mac_test_command_tab_lifecycle"
 }
 
 // ---------------------------------------------------------------------------

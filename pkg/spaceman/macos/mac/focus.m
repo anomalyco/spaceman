@@ -694,7 +694,12 @@ static SmAppFocus sm_live_focus_app(void *raw) {
 static bool sm_live_is_frontmost(void *raw) {
     const SmWindowId *id = (const SmWindowId *)raw;
     SmAppId front = { 0, 0, 0 };
-    return spaceman_mac_frontmost_app(&front) == SM_OK && front.pid == id->pid;
+    if (spaceman_mac_frontmost_app(&front) != SM_OK || front.pid != id->pid) {
+        return false;
+    }
+    return sm_same_launch(front.launched_at, id->launched_at)
+        || sm_app_incarnation_matches(
+            (SmAppId){ .launched_at = id->launched_at, .pid = id->pid, .reserved = 0 });
 }
 
 static void sm_live_sleep_ms(void *raw, uint64_t ms) {

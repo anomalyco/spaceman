@@ -123,13 +123,13 @@ priv fn events_decode_batch(
     let malformed: u32 = 0u32
     let events = Vec.new<HostEvent>()
     while at < data.len() {
-        if data.len() - at < 8u64 {
+        if data.len() - at < SM_EVENT_HEADER_SIZE {
             malformed = std.u32.saturating_add(malformed, 1u32)
             break
         }
         let kind = std.bytes.load_u16_le(data, at)
         let len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
-        let start = at + 8u64
+        let start = at + SM_EVENT_HEADER_SIZE
         if len > data.len() - start {
             malformed = std.u32.saturating_add(malformed, 1u32)
             break
@@ -232,7 +232,7 @@ priv fn events_decode_touch(
     let flags = wire_read_u8(payload, mut cursor)?
     let began = wire_read_u8(payload, mut cursor)?.to_u64()
     let count = wire_read_u8(payload, mut cursor)?.to_u64()
-    if count > spaceman.MAX_TOUCH_CONTACTS {
+    if count > SM_TOUCH_MAX_CONTACTS || count > spaceman.MAX_TOUCH_CONTACTS {
         fail Error.wire("touch report contact count $count exceeds limit")
     }
     let has_ids = (flags & SM_TOUCH_FLAG_HAS_IDS) != 0

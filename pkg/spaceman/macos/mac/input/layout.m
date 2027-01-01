@@ -149,17 +149,6 @@ static bool sm_utf16_one_scalar(
     return true;
 }
 
-typedef bool (*SmKeyTranslateFn)(
-    const void *context,
-    uint16_t key_code,
-    uint32_t modifier_state,
-    uint32_t keyboard_type,
-    uint32_t options,
-    bool *out_has_scalar,
-    uint32_t *out_scalar,
-    uint32_t *out_dead_state
-);
-
 bool sm_uc_translate_raw(
     const void *layout,
     uint16_t key_code,
@@ -198,25 +187,27 @@ bool sm_uc_translate_raw(
     return sm_utf16_one_scalar(utf16, (size_t)actual_len, out_has_scalar, out_scalar);
 }
 
-static bool sm_write_key_table_with(
-    SmBuf *b,
+__attribute__((visibility("hidden")))
+bool sm_scan_layout_keys(
     SmKeyTranslateFn translate,
-    const void *context,
+    const void *translate_ctx,
     uint32_t held_state,
-    uint32_t keyboard_type
+    uint32_t keyboard_type,
+    SmLayoutKeyVisitorFn visit,
+    void *visitor_ctx
 ) {
-    SmKeyOutput entries[SM_VIRTUAL_KEY_COUNT * 2u];
-    uint16_t count = 0;
-
-    for (uint16_t key_code = 0; key_code < SM_VIRTUAL_KEY_COUNT; key_code++) {
-        for (uint32_t s = 0; s < 2u; s++) {
+    if (translate == NULL || visit == NULL) {
+        return false;
+    }
+    for (uint16_t key_code = 0u; key_code < SM_VIRTUAL_KEY_COUNT; key_code++) {
+        for (uint32_t s = 0u; s < 2u; s++) {
             bool shift = (s == 1u);
             uint32_t state = held_state | (shift ? SM_UC_SHIFT_STATE : 0u);
             bool has_scalar = false;
-            uint32_t scalar = 0;
-            uint32_t ignored_dead = 0;
+            uint32_t scalar = 0u;
+            uint32_t ignored_dead = 0u;
             if (!translate(
-                    context, key_code, state, keyboard_type,
+                    translate_ctx, key_code, state, keyboard_type,
                     (uint32_t)kUCKeyTranslateNoDeadKeysMask,
                     &has_scalar, &scalar, &ignored_dead
                 )) {
@@ -226,32 +217,66 @@ static bool sm_write_key_table_with(
                 continue;
             }
             bool ignored_has = false;
-            uint32_t ignored_scalar = 0;
-            uint32_t dead_state = 0;
+            uint32_t ignored_scalar = 0u;
+            uint32_t dead_state = 0u;
             if (!translate(
-                    context, key_code, state, keyboard_type,
+                    translate_ctx, key_code, state, keyboard_type,
                     0u,
                     &ignored_has, &ignored_scalar, &dead_state
                 )) {
                 return false;
             }
-            uint8_t flags = 0;
-            if (shift) {
-                flags |= SM_KEY_FLAG_SHIFT;
-            }
-            if (dead_state != 0u) {
-                flags |= SM_KEY_FLAG_DEAD;
-            }
-            entries[count++] = (SmKeyOutput){
-                .key_code = key_code,
-                .flags = flags,
-                .scalar = scalar,
-            };
+            visit(visitor_ctx, key_code, shift, dead_state != 0u, scalar);
         }
     }
+    return true;
+}
 
-    sm_buf_put_u16(b, count);
-    for (uint16_t i = 0; i < count; i++) {
+typedef struct SmKeyTableSink {
+    SmKeyOutput *entries;
+    uint16_t count;
+} SmKeyTableSink;
+
+static void sm_collect_key_table_entry(
+    void *visitor_ctx,
+    uint16_t key_code,
+    bool shift,
+    bool dead,
+    uint32_t scalar
+) {
+    SmKeyTableSink *sink = (SmKeyTableSink *)visitor_ctx;
+    uint8_t flags = 0u;
+    if (shift) {
+        flags |= SM_KEY_FLAG_SHIFT;
+    }
+    if (dead) {
+        flags |= SM_KEY_FLAG_DEAD;
+    }
+    sink->entries[sink->count++] = (SmKeyOutput){
+        .key_code = key_code,
+        .flags = flags,
+        .scalar = scalar,
+    };
+}
+
+static bool sm_write_key_table_with(
+    SmBuf *b,
+    SmKeyTranslateFn translate,
+    const void *context,
+    uint32_t held_state,
+    uint32_t keyboard_type
+) {
+    SmKeyOutput entries[SM_VIRTUAL_KEY_COUNT * 2u];
+    SmKeyTableSink sink = { .entries = entries, .count = 0u };
+    if (!sm_scan_layout_keys(
+            translate, context, held_state, keyboard_type,
+            sm_collect_key_table_entry, &sink
+        )) {
+        return false;
+    }
+
+    sm_buf_put_u16(b, sink.count);
+    for (uint16_t i = 0; i < sink.count; i++) {
         sm_buf_put_u16(b, entries[i].key_code);
         sm_buf_put_u8(b, entries[i].flags);
         sm_buf_put_u32(b, entries[i].scalar);

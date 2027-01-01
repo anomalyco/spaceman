@@ -804,47 +804,70 @@ int32_t spaceman_mac_redirect_stderr(const uint8_t *path, uint64_t path_len) {
     return SM_OK;
 }
 
-static void sm_log_write_locked(const char *bytes, size_t len) {
-    sm_log_write_all(STDERR_FILENO, bytes, len);
-    if (g_log_fd < 0 || g_log_path == NULL) {
+typedef struct SmLogState {
+    const char *path;
+    int fd;
+    int sink_fd;
+    uint64_t unchecked;
+    uint64_t limit;
+    uint64_t check_every;
+} SmLogState;
+
+static void sm_log_write_state(SmLogState *state, const char *bytes, size_t len) {
+    sm_log_write_all(state->sink_fd, bytes, len);
+    if (state->fd < 0 || state->path == NULL) {
         return;
     }
-    if (UINT64_MAX - g_log_unchecked < (uint64_t)len) {
-        g_log_unchecked = UINT64_MAX;
+    if (UINT64_MAX - state->unchecked < (uint64_t)len) {
+        state->unchecked = UINT64_MAX;
     } else {
-        g_log_unchecked += (uint64_t)len;
+        state->unchecked += (uint64_t)len;
     }
-    if (g_log_unchecked < SM_LOG_CHECK_EVERY) {
+    if (state->unchecked < state->check_every) {
         return;
     }
-    g_log_unchecked = 0;
+    state->unchecked = 0;
     struct stat st;
-    if (fstat(g_log_fd, &st) != 0
+    if (fstat(state->fd, &st) != 0
         || st.st_size <= 0
-        || (uint64_t)st.st_size <= SM_LOG_LIMIT) {
+        || (uint64_t)st.st_size <= state->limit) {
         return;
     }
     struct stat path_st;
-    bool path_exists = (stat(g_log_path, &path_st) == 0);
+    bool path_exists = (stat(state->path, &path_st) == 0);
     bool same_inode = path_exists && path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino;
-    bool ready_for_fresh = !same_inode || sm_log_move_aside(g_log_path);
-    int fresh = ready_for_fresh ? sm_log_open(g_log_path) : -1;
-    if (ready_for_fresh && fresh >= 0 && dup2(fresh, STDERR_FILENO) >= 0) {
-        if (g_log_fd != STDERR_FILENO) {
-            (void)close(g_log_fd);
+    bool ready_for_fresh = !same_inode || sm_log_move_aside(state->path);
+    int fresh = ready_for_fresh ? sm_log_open(state->path) : -1;
+    if (ready_for_fresh && fresh >= 0 && dup2(fresh, state->sink_fd) >= 0) {
+        if (state->fd != state->sink_fd) {
+            (void)close(state->fd);
         }
-        g_log_fd = fresh;
+        state->fd = fresh;
     } else {
-        if (fresh >= 0 && fresh != STDERR_FILENO) {
+        if (fresh >= 0 && fresh != state->sink_fd) {
             (void)close(fresh);
         }
-        if (!ready_for_fresh || (uint64_t)st.st_size > 2u * SM_LOG_LIMIT) {
-            /* Truncate in place when rename failed (still `g_log_path`), or once a moved-aside
-             * `agent.log.prev` exceeds `2 * SM_LOG_LIMIT` so a transient reopen failure keeps
+        if (!ready_for_fresh || (uint64_t)st.st_size - state->limit > state->limit) {
+            /* Truncate in place when rename failed (still `state->path`), or once a moved-aside
+             * `agent.log.prev` exceeds `2 * state->limit` so a transient reopen failure keeps
              * `agent.log.prev` while a sustained failure cannot grow without bound. */
-            (void)ftruncate(g_log_fd, 0);
+            (void)ftruncate(state->fd, 0);
         }
     }
+}
+
+static void sm_log_write_locked(const char *bytes, size_t len) {
+    SmLogState state = {
+        .path = g_log_path,
+        .fd = g_log_fd,
+        .sink_fd = STDERR_FILENO,
+        .unchecked = g_log_unchecked,
+        .limit = SM_LOG_LIMIT,
+        .check_every = SM_LOG_CHECK_EVERY,
+    };
+    sm_log_write_state(&state, bytes, len);
+    g_log_fd = state.fd;
+    g_log_unchecked = state.unchecked;
 }
 
 uint8_t spaceman_mac_log_write(const uint8_t *bytes, uint64_t len) {
@@ -1051,12 +1074,35 @@ static SmTermGate g_term_gate = SM_TERM_IDLE;
 static NSAppleEventManagerSuspensionID g_quit_suspensions[8];
 static size_t g_quit_suspension_count = 0;
 
+static bool sm_term_gate_request(SmTermGate *gate) {
+    if (*gate == SM_TERM_IDLE) {
+        *gate = SM_TERM_PENDING;
+        return true;
+    }
+    return false;
+}
+
+static void sm_term_gate_reply(SmTermGate *gate, bool allow) {
+    if (allow) {
+        *gate = SM_TERM_ALLOWED;
+    } else if (*gate == SM_TERM_PENDING) {
+        *gate = SM_TERM_IDLE;
+    }
+}
+
+static bool sm_term_gate_cancel(SmTermGate *gate) {
+    if (*gate == SM_TERM_PENDING) {
+        *gate = SM_TERM_IDLE;
+        return true;
+    }
+    return false;
+}
+
 static void sm_request_terminate_on_main(void) {
     sm_status_item_cancel_tracking();
     sm_hud_cancel_menu_tracking();
     sm_settings_cancel_tracking();
-    if (g_term_gate == SM_TERM_IDLE) {
-        g_term_gate = SM_TERM_PENDING;
+    if (sm_term_gate_request(&g_term_gate)) {
         sm_sticky_set(SM_STICKY_TERMINATE);
     }
 }
@@ -1298,6 +1344,27 @@ static void sm_pump_timer_fired(CFRunLoopTimerRef timer, void *info) {
     sm_wake_main();
 }
 
+typedef enum SmPumpWait {
+    SM_PUMP_WAIT_IMMEDIATE = 0,
+    SM_PUMP_WAIT_DIRECT = 1,
+    SM_PUMP_WAIT_COALESCED = 2,
+} SmPumpWait;
+
+static SmPumpWait sm_pump_wait_mode(
+    bool was_woken,
+    uint32_t timeout_ms,
+    uint32_t tolerance_ms,
+    uint32_t sticky
+) {
+    if (was_woken || timeout_ms == 0 || (sticky & SM_STICKY_URGENT_MASK) != 0) {
+        return SM_PUMP_WAIT_IMMEDIATE;
+    }
+    if (tolerance_ms >= SM_PUMP_TIMER_MIN_TOLERANCE_MS) {
+        return SM_PUMP_WAIT_COALESCED;
+    }
+    return SM_PUMP_WAIT_DIRECT;
+}
+
 int32_t spaceman_mac_pump(uint32_t timeout_ms, uint32_t tolerance_ms) {
     if (!sm_is_main_thread()) {
         return SM_ERR_MAIN_THREAD;
@@ -1308,14 +1375,12 @@ int32_t spaceman_mac_pump(uint32_t timeout_ms, uint32_t tolerance_ms) {
     @autoreleasepool {
         bool was_woken = atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
         uint32_t sticky = atomic_load_explicit(&g_sticky_bits, memory_order_acquire);
-        bool immediate = was_woken
-            || timeout_ms == 0
-            || (sticky & SM_STICKY_URGENT_MASK) != 0;
+        SmPumpWait wait_mode = sm_pump_wait_mode(was_woken, timeout_ms, tolerance_ms, sticky);
         bool armed_timer = false;
         NSDate *until = nil;
-        if (immediate) {
+        if (wait_mode == SM_PUMP_WAIT_IMMEDIATE) {
             until = [NSDate distantPast];
-        } else if (tolerance_ms >= SM_PUMP_TIMER_MIN_TOLERANCE_MS) {
+        } else if (wait_mode == SM_PUMP_WAIT_COALESCED) {
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             if (g_pump_timer == NULL) {
                 g_pump_timer = CFRunLoopTimerCreate(
@@ -1403,11 +1468,7 @@ void spaceman_mac_terminate_reply(uint8_t should_terminate) {
     }
     @autoreleasepool {
         bool allow = (should_terminate != 0);
-        if (allow) {
-            g_term_gate = SM_TERM_ALLOWED;
-        } else if (g_term_gate == SM_TERM_PENDING) {
-            g_term_gate = SM_TERM_IDLE;
-        }
+        sm_term_gate_reply(&g_term_gate, allow);
         sm_resume_quit_apple_events(allow);
     }
 }
@@ -1416,8 +1477,7 @@ void spaceman_mac_terminate_cancel(void) {
     if (!sm_is_main_thread()) {
         return;
     }
-    if (g_term_gate == SM_TERM_PENDING) {
-        g_term_gate = SM_TERM_IDLE;
+    if (sm_term_gate_cancel(&g_term_gate)) {
         @autoreleasepool {
             sm_resume_quit_apple_events(false);
         }
@@ -2081,5 +2141,285 @@ cleanup_pending:
     sm_mem_wipe(secret, sizeof(secret));
     sm_mem_wipe(big_out, sizeof(big_out));
     spaceman_mac_discard_pending();
+    return fail;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void) {
+    /* 1. `sm_valid_bundle_id` valid, boundary, dot, control-char, and overlong cases. */
+    static const char *const valid_ids[] = {
+        "com.apple.Safari",
+        "a.b",
+        "A0.b-c_d.9",
+        "com.example.app/",
+    };
+    for (size_t i = 0; i < sizeof(valid_ids) / sizeof(valid_ids[0]); i++) {
+        const char *s = valid_ids[i];
+        if (!sm_valid_bundle_id((const uint8_t *)s, (uint64_t)strlen(s))) {
+            return 1;
+        }
+    }
+    if (sm_valid_bundle_id(NULL, 0u) || sm_valid_bundle_id(NULL, 3u)) {
+        return 2;
+    }
+    static const char *const invalid_ids[] = {
+        "",
+        "/",
+        "com",
+        ".com.app",
+        "com.app.",
+        "com..app",
+        "com.app./",
+        "com.app//",
+        "-com.app",
+        "_com.app",
+        "com.app ",
+        "com.app\n",
+        "com.\x01" "app",
+        "com.\x7f" "app",
+        "com.app\x80",
+        "com.app:1",
+    };
+    for (size_t i = 0; i < sizeof(invalid_ids) / sizeof(invalid_ids[0]); i++) {
+        const char *s = invalid_ids[i];
+        if (sm_valid_bundle_id((const uint8_t *)s, (uint64_t)strlen(s))) {
+            return 3;
+        }
+    }
+    const uint8_t nul_id[] = { 'a', '.', 'b', '\0', 'c' };
+    if (sm_valid_bundle_id(nul_id, sizeof(nul_id))) {
+        return 4;
+    }
+    uint8_t long_id[256];
+    long_id[0] = 'a';
+    long_id[1] = '.';
+    memset(long_id + 2, 'b', sizeof(long_id) - 2u);
+    if (!sm_valid_bundle_id(long_id, 255u) || sm_valid_bundle_id(long_id, 256u)) {
+        return 5;
+    }
+
+    /* 2. Pure pump-coalescing wait-mode selection (zero NSApplication calls). */
+    const uint32_t non_urgent = SM_STICKY_AX_DIRTY
+        | SM_STICKY_FRONTMOST_CHANGED
+        | SM_STICKY_ACTIVE_SPACE_CHANGED
+        | SM_STICKY_DISPLAYS_CHANGED;
+    if (sm_pump_wait_mode(true, 250u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 0u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_TERMINATE) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_SIGNAL_QUIT) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_POWER_OFF) != SM_PUMP_WAIT_IMMEDIATE) {
+        return 6;
+    }
+    if (sm_pump_wait_mode(false, 25u, 0u, non_urgent) != SM_PUMP_WAIT_DIRECT
+        || sm_pump_wait_mode(false, 25u, SM_PUMP_TIMER_MIN_TOLERANCE_MS - 1u, non_urgent)
+            != SM_PUMP_WAIT_DIRECT
+        || sm_pump_wait_mode(false, 250u, SM_PUMP_TIMER_MIN_TOLERANCE_MS, non_urgent)
+            != SM_PUMP_WAIT_COALESCED
+        || sm_pump_wait_mode(false, 250u, 100u, 0u) != SM_PUMP_WAIT_COALESCED) {
+        return 7;
+    }
+
+    /* 3. Pure termination-gate state transitions (zero NSApplication/AppleEvent calls). */
+    SmTermGate gate = SM_TERM_IDLE;
+    if (!sm_term_gate_request(&gate) || gate != SM_TERM_PENDING
+        || sm_term_gate_request(&gate) || gate != SM_TERM_PENDING
+        || !sm_term_gate_cancel(&gate) || gate != SM_TERM_IDLE
+        || sm_term_gate_cancel(&gate) || gate != SM_TERM_IDLE) {
+        return 8;
+    }
+    if (!sm_term_gate_request(&gate)) {
+        return 9;
+    }
+    sm_term_gate_reply(&gate, false);
+    if (gate != SM_TERM_IDLE) {
+        return 9;
+    }
+    sm_term_gate_reply(&gate, true);
+    if (gate != SM_TERM_ALLOWED
+        || sm_term_gate_request(&gate) || gate != SM_TERM_ALLOWED
+        || sm_term_gate_cancel(&gate) || gate != SM_TERM_ALLOWED) {
+        return 10;
+    }
+    sm_term_gate_reply(&gate, false);
+    if (gate != SM_TERM_ALLOWED) {
+        return 10;
+    }
+
+    /* 4. Isolated log rotation, inode mismatch, rename failure, and 2x-limit truncation. */
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] != '/') {
+        base = "/private/tmp";
+    }
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') {
+        blen -= 1u;
+    }
+    char dir_tmpl[PATH_MAX] = { 0 };
+    if (blen >= sizeof(dir_tmpl)) {
+        return 11;
+    }
+    int dn = snprintf(dir_tmpl, sizeof(dir_tmpl), "%.*s/sm-rt-log-XXXXXX", (int)blen, base);
+    if (dn <= 0 || (size_t)dn >= sizeof(dir_tmpl) || mkdtemp(dir_tmpl) == NULL) {
+        return 11;
+    }
+    char log_path[PATH_MAX] = { 0 };
+    char prev_path[PATH_MAX] = { 0 };
+    int n1 = snprintf(NULL, 0, "%s/agent.log", dir_tmpl);
+    int n2 = snprintf(NULL, 0, "%s/agent.log.prev", dir_tmpl);
+    if (n1 > 0 && (size_t)n1 < sizeof(log_path)
+        && n2 > 0 && (size_t)n2 < sizeof(prev_path)) {
+        (void)snprintf(log_path, sizeof(log_path), "%s/agent.log", dir_tmpl);
+        (void)snprintf(prev_path, sizeof(prev_path), "%s/agent.log.prev", dir_tmpl);
+    }
+    int32_t fail = SM_OK;
+    SmLogState state = {
+        .path = log_path,
+        .fd = -1,
+        .sink_fd = -1,
+        .unchecked = 0u,
+        .limit = 64u,
+        .check_every = 16u,
+    };
+    char chunk[128];
+    memset(chunk, 'x', sizeof(chunk));
+
+    do {
+        if (log_path[0] == '\0' || prev_path[0] == '\0') {
+            fail = 12;
+            break;
+        }
+        state.fd = sm_log_open(log_path);
+        if (state.fd < 0) {
+            fail = 13;
+            break;
+        }
+        state.sink_fd = dup(state.fd);
+        if (state.sink_fd < 0) {
+            fail = 14;
+            break;
+        }
+        struct stat orig_st;
+        if (fstat(state.fd, &orig_st) != 0 || (orig_st.st_mode & 0777) != 0600) {
+            fail = 15;
+            break;
+        }
+
+        /* Below `check_every`: 70 > 64 bytes does not rotate yet. */
+        sm_log_write_all(state.sink_fd, chunk, 60u);
+        sm_log_write_state(&state, chunk, 10u);
+        struct stat prev_st;
+        if (state.unchecked != 10u || stat(prev_path, &prev_st) == 0) {
+            fail = 16;
+            break;
+        }
+
+        /* Crossing `check_every` rotates to `.prev` (mode 0600) and redirects `sink_fd`. */
+        sm_log_write_state(&state, chunk, 10u);
+        struct stat cur_st;
+        if (state.unchecked != 0u
+            || stat(prev_path, &prev_st) != 0
+            || prev_st.st_ino != orig_st.st_ino
+            || prev_st.st_size != 80
+            || (prev_st.st_mode & 0777) != 0600
+            || fstat(state.fd, &cur_st) != 0
+            || cur_st.st_ino == orig_st.st_ino
+            || cur_st.st_size != 0
+            || (cur_st.st_mode & 0777) != 0600) {
+            fail = 17;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 8u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 8
+            || stat(prev_path, &prev_st) != 0 || prev_st.st_size != 80) {
+            fail = 18;
+            break;
+        }
+
+        /* Different inode at `log_path`: reopens without clobbering `.prev`. */
+        sm_log_write_all(state.sink_fd, chunk, 70u);
+        if (unlink(log_path) != 0) {
+            fail = 19;
+            break;
+        }
+        int ext_fd = sm_log_open(log_path);
+        if (ext_fd < 0) {
+            fail = 19;
+            break;
+        }
+        sm_log_write_all(ext_fd, "ext", 3u);
+        struct stat ext_st;
+        bool ext_ok = (fstat(ext_fd, &ext_st) == 0);
+        (void)close(ext_fd);
+        if (!ext_ok) {
+            fail = 19;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0
+            || cur_st.st_ino != ext_st.st_ino
+            || cur_st.st_size != 3
+            || stat(prev_path, &prev_st) != 0
+            || prev_st.st_ino != orig_st.st_ino
+            || prev_st.st_size != 80) {
+            fail = 20;
+            break;
+        }
+
+        /* Rename failure (`EISDIR` on `.prev` directory): truncates in place immediately. */
+        if (unlink(prev_path) != 0 || mkdir(prev_path, 0700) != 0) {
+            fail = 21;
+            break;
+        }
+        sm_log_write_all(state.sink_fd, chunk, 80u);
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 0) {
+            fail = 22;
+            break;
+        }
+        if (rmdir(prev_path) != 0) {
+            fail = 22;
+            break;
+        }
+
+        /* Reopen failure after move-aside (`EISDIR` on `log_path` directory): keeps file up to
+         * `2 * limit` (128), truncates once strictly past `2 * limit`. */
+        if (unlink(log_path) != 0 || mkdir(log_path, 0700) != 0) {
+            fail = 23;
+            break;
+        }
+        sm_log_write_all(state.sink_fd, chunk, 84u);
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 100) {
+            fail = 24;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 28u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 128) {
+            fail = 25;
+            break;
+        }
+        /* Also exercise saturating `unchecked` addition. */
+        state.unchecked = UINT64_MAX - 2u;
+        sm_log_write_state(&state, chunk, 16u);
+        if (state.unchecked != 0u || fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 0) {
+            fail = 26;
+            break;
+        }
+    } while (0);
+
+    if (state.sink_fd >= 0 && state.sink_fd != state.fd) {
+        (void)close(state.sink_fd);
+    }
+    if (state.fd >= 0) {
+        (void)close(state.fd);
+    }
+    if (log_path[0] != '\0') {
+        (void)rmdir(log_path);
+        (void)unlink(log_path);
+    }
+    if (prev_path[0] != '\0') {
+        (void)rmdir(prev_path);
+        (void)unlink(prev_path);
+    }
+    (void)rmdir(dir_tmpl);
     return fail;
 }

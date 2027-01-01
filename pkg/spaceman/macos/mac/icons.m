@@ -7,6 +7,7 @@
  * IconServices cache.
  */
 #include "internal.h"
+#include "spaceman_mac_test.h"
 
 #include <string.h>
 
@@ -487,4 +488,183 @@ int32_t spaceman_mac_app_name(
         }
         return sm_pending_return_bytes(utf8, strlen(utf8), false, out, out_cap, out_len);
     }
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_icon_cache(void) {
+    int32_t fail = SM_OK;
+    @autoreleasepool {
+        NSImage *dummy = [[NSImage alloc] initWithSize:NSMakeSize(1.0, 1.0)];
+        if (dummy == nil) {
+            return 1;
+        }
+        pthread_mutex_lock(&g_icon_lock);
+        NSMutableDictionary<NSString *, SmCachedAppEntry *> *saved = g_icon_cache;
+        g_icon_cache = [[NSMutableDictionary alloc] init];
+
+        do {
+            /* 1. Constants, 30 s miss TTL, saturation, and monotonic touch. */
+            const uint64_t t0 = 1000ULL;
+            const uint64_t deadline = sm_icon_retry_deadline(t0);
+            if (kSmIconCacheMax != 256u
+                || kSmIconBearingMax != 128u
+                || kSmIconMissTtlNs != 30ULL * 1000000000ULL
+                || deadline != t0 + kSmIconMissTtlNs
+                || sm_icon_retry_deadline(UINT64_MAX - 10ULL) != UINT64_MAX) {
+                fail = 2;
+                break;
+            }
+            SmCachedAppEntry *neg = sm_icon_entry_locked(@"neg.a", t0);
+            neg.nameRetryAtNs = deadline;
+            neg.smallRetryAtNs = deadline;
+            neg.largeRetryAtNs = deadline;
+            sm_icon_touch_locked(neg, t0 - 1ULL);
+            if (neg.lastUsedNs != t0
+                || sm_icon_entry_is_expired_negative(neg, deadline - 1ULL)
+                || !sm_icon_entry_is_expired_negative(neg, deadline)) {
+                fail = 3;
+                break;
+            }
+            sm_icon_prune_expired_negatives_locked(deadline - 1ULL, nil);
+            if (g_icon_cache[@"neg.a"] == nil) {
+                fail = 4;
+                break;
+            }
+            sm_icon_prune_expired_negatives_locked(deadline, @"neg.a");
+            if (g_icon_cache[@"neg.a"] == nil) {
+                fail = 5;
+                break;
+            }
+            sm_icon_prune_expired_negatives_locked(deadline, nil);
+            if (g_icon_cache[@"neg.a"] != nil) {
+                fail = 6;
+                break;
+            }
+            SmCachedAppEntry *pos = sm_icon_entry_locked(@"pos.a", t0);
+            pos.hasName = YES;
+            if (sm_icon_entry_is_expired_negative(pos, UINT64_MAX)) {
+                fail = 7;
+                break;
+            }
+
+            /* 2. 256-entry cap, LRU eviction, and expired-negative pruning before LRU. */
+            [g_icon_cache removeAllObjects];
+            for (NSUInteger i = 0; i < kSmIconCacheMax; i++) {
+                NSString *key = [NSString stringWithFormat:@"n.%lu", (unsigned long)i];
+                SmCachedAppEntry *e = sm_icon_entry_locked(key, 1000ULL + (uint64_t)i);
+                e.hasName = YES;
+            }
+            if (g_icon_cache.count != kSmIconCacheMax) {
+                fail = 8;
+                break;
+            }
+            (void)sm_icon_entry_locked(@"n.0", 2000ULL);
+            SmCachedAppEntry *n256 = sm_icon_entry_locked(@"n.256", 2001ULL);
+            n256.hasName = YES;
+            if (g_icon_cache.count != kSmIconCacheMax
+                || g_icon_cache[@"n.1"] != nil
+                || g_icon_cache[@"n.0"] == nil
+                || g_icon_cache[@"n.256"] == nil) {
+                fail = 9;
+                break;
+            }
+            /* Newer expired negative is pruned before older positive `n.3`. */
+            SmCachedAppEntry *n2 = g_icon_cache[@"n.2"];
+            n2.hasName = NO;
+            n2.lastUsedNs = 2500ULL;
+            n2.nameRetryAtNs = 2000ULL;
+            n2.smallRetryAtNs = 2000ULL;
+            n2.largeRetryAtNs = 2000ULL;
+            SmCachedAppEntry *n257 = sm_icon_entry_locked(@"n.257", 3000ULL);
+            n257.hasName = NO;
+            n257.nameRetryAtNs = sm_icon_retry_deadline(3000ULL);
+            if (g_icon_cache.count != kSmIconCacheMax
+                || g_icon_cache[@"n.2"] != nil
+                || g_icon_cache[@"n.3"] == nil
+                || g_icon_cache[@"n.257"] == nil) {
+                fail = 10;
+                break;
+            }
+            /* Unexpired negative `n.257` survives at `deadline - 1`; oldest `n.3` is evicted. */
+            const uint64_t before_exp = 3000ULL + kSmIconMissTtlNs - 1ULL;
+            SmCachedAppEntry *n258 = sm_icon_entry_locked(@"n.258", before_exp);
+            n258.hasName = YES;
+            if (g_icon_cache.count != kSmIconCacheMax
+                || g_icon_cache[@"n.257"] == nil
+                || g_icon_cache[@"n.3"] != nil) {
+                fail = 11;
+                break;
+            }
+
+            /* 3. 128 icon-bearing cap, icon-only LRU eviction, and `protected_key`. */
+            [g_icon_cache removeAllObjects];
+            for (NSUInteger i = 0; i < 10u; i++) {
+                NSString *key = [NSString stringWithFormat:@"txt.%lu", (unsigned long)i];
+                SmCachedAppEntry *e = sm_icon_entry_locked(key, 10ULL + (uint64_t)i);
+                e.hasName = YES;
+            }
+            for (NSUInteger i = 0; i < kSmIconBearingMax; i++) {
+                NSString *key = [NSString stringWithFormat:@"ic.%lu", (unsigned long)i];
+                SmCachedAppEntry *e = sm_icon_entry_locked(key, 1000ULL + (uint64_t)i);
+                if ((i & 1u) == 0u) {
+                    e.smallIcon = dummy;
+                    e.hasSmallIcon = YES;
+                } else {
+                    e.largeIcon = dummy;
+                    e.hasLargeIcon = YES;
+                }
+            }
+            sm_icon_trim_icons_locked(2000ULL, nil);
+            if (g_icon_cache.count != 10u + kSmIconBearingMax) {
+                fail = 12;
+                break;
+            }
+            (void)sm_icon_entry_locked(@"ic.0", 2000ULL);
+            SmCachedAppEntry *ic128 = sm_icon_entry_locked(@"ic.128", 2001ULL);
+            ic128.smallIcon = dummy;
+            ic128.hasSmallIcon = YES;
+            sm_icon_trim_icons_locked(2001ULL, @"ic.128");
+            if (g_icon_cache.count != 10u + kSmIconBearingMax
+                || g_icon_cache[@"ic.1"] != nil
+                || g_icon_cache[@"ic.0"] == nil
+                || g_icon_cache[@"ic.128"] == nil
+                || g_icon_cache[@"txt.0"] == nil) {
+                fail = 13;
+                break;
+            }
+            /* Protected oldest icon-bearing entry is skipped in favor of `ic.2`. */
+            SmCachedAppEntry *ic129 = sm_icon_entry_locked(@"ic.129", 500ULL);
+            ic129.smallIcon = dummy;
+            ic129.hasSmallIcon = YES;
+            sm_icon_trim_icons_locked(2002ULL, @"ic.129");
+            if (g_icon_cache[@"ic.129"] == nil || g_icon_cache[@"ic.2"] != nil) {
+                fail = 14;
+                break;
+            }
+            /* Trimming also prunes expired negatives and keeps icon count at 128. */
+            SmCachedAppEntry *negExp = sm_icon_entry_locked(@"neg.exp", 1500ULL);
+            negExp.smallRetryAtNs = 2003ULL;
+            SmCachedAppEntry *ic130 = sm_icon_entry_locked(@"ic.130", 2003ULL);
+            ic130.largeIcon = dummy;
+            ic130.hasLargeIcon = YES;
+            sm_icon_trim_icons_locked(2003ULL, @"ic.130");
+            NSUInteger iconCount = 0u;
+            for (SmCachedAppEntry *candidate in g_icon_cache.objectEnumerator) {
+                if (sm_icon_entry_has_icon(candidate)) {
+                    iconCount++;
+                }
+            }
+            if (iconCount != kSmIconBearingMax
+                || g_icon_cache[@"neg.exp"] != nil
+                || g_icon_cache[@"ic.129"] != nil
+                || g_icon_cache[@"ic.130"] == nil
+                || g_icon_cache[@"txt.0"] == nil) {
+                fail = 15;
+                break;
+            }
+        } while (0);
+
+        g_icon_cache = saved;
+        pthread_mutex_unlock(&g_icon_lock);
+    }
+    return fail;
 }

@@ -26,6 +26,11 @@ priv const SM_RESTORE_READBACK_OFF: i32 = 1i32
 // SMW1 envelope and message kinds.
 priv const SM_WIRE_MAGIC: u32 = 0x3157_4D53u32
 priv const SM_WIRE_VERSION: u16 = 1u16
+priv const SM_WIRE_HEADER_SIZE: u64 = 8u64
+
+// `WorkspaceId` wire encoding (`1..=106`; `0` = none).
+priv const SM_WORKSPACE_NONE: u8 = 0u8
+priv const SM_WORKSPACE_MAX: u64 = 106u64
 
 priv const SM_WIRE_DISPLAYS: u16 = 1u16
 priv const SM_WIRE_OBSERVATION: u16 = 2u16
@@ -168,6 +173,7 @@ priv const SM_STICKY_SESSION_LOCKED: u32 = 1u32 << 10
 priv const SM_STICKY_POWER_OFF: u32 = 1u32 << 11
 
 // Event ring kinds.
+priv const SM_EVENT_HEADER_SIZE: u64 = 8u64
 priv const SM_EVENT_HOTKEY: u16 = 1u16
 priv const SM_EVENT_KEY: u16 = 2u16
 priv const SM_EVENT_TOUCH_REPORT: u16 = 3u16
@@ -245,6 +251,7 @@ priv const SM_TOUCH_FLAG_HAS_IDS: u8 = 1u8 << 3
 priv const SM_TOUCH_FLAG_POINTER_PRESSED: u8 = 1u8 << 4
 priv const SM_TOUCH_FLAG_POINTER_RELEASED: u8 = 1u8 << 5
 priv const SM_TOUCH_FLAG_TAP_RESET: u8 = 1u8 << 6
+priv const SM_TOUCH_MAX_CONTACTS: u64 = 16u64
 
 // Status action commands.
 priv const SM_STATUS_CMD_TOGGLE_AUTO: u8 = 1u8

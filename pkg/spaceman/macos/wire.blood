@@ -48,7 +48,7 @@ priv fn wire_wipe_slice(mut bytes: [u8]) {
 // ---------------------------------------------------------------------------
 
 priv fn wire_begin(kind: u16, initial_capacity: u64) -> Vec<u8> {
-    let out = Vec.with_capacity_u8(std.num.max(initial_capacity, 8u64))
+    let out = Vec.with_capacity_u8(std.num.max(initial_capacity, SM_WIRE_HEADER_SIZE))
     wire_write_header(mut out, kind)
     out
 }
@@ -156,7 +156,7 @@ priv fn wire_write_workspace(mut out: Vec<u8>, workspace: spaceman.WorkspaceId) 
 priv fn wire_write_optional_workspace(mut out: Vec<u8>, workspace: Option<spaceman.WorkspaceId>) {
     match workspace {
         .Some(id) => out.push(id.unique_key())
-        .None => out.push(0u8)
+        .None => out.push(SM_WORKSPACE_NONE)
     }
 }
 
@@ -296,7 +296,7 @@ priv fn wire_read_window_id(
 }
 
 priv fn wire_decode_workspace(raw: u8) -> spaceman.WorkspaceId fails { Error } {
-    if raw == 0u8 || raw.to_u64() > spaceman.WORKSPACE_TOTAL_SLOTS {
+    if raw == SM_WORKSPACE_NONE || raw.to_u64() > SM_WORKSPACE_MAX || raw.to_u64() > spaceman.WORKSPACE_TOTAL_SLOTS {
         fail Error.wire("invalid workspace key $raw in SMW1 payload")
     }
     spaceman.WorkspaceId.from_index((raw - 1u8).to_u64())

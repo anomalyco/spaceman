@@ -270,18 +270,7 @@ static AXError sm_find_move_tab_item(AXUIElementRef application, AXUIElementRef 
                     result_err = transient;
                     goto done;
                 }
-                NSString *title = nil;
-                if (by_title == NULL) {
-                    title = sm_tabs_copy_optional_string(item, CFSTR("AXTitle"), &transient);
-                    if (transient != kAXErrorSuccess) {
-                        CFRelease(items);
-                        CFRelease(menus);
-                        result_err = transient;
-                        goto done;
-                    }
-                }
-                SmTabItemMatch match = sm_classify_menu_item(identifier, title, localized);
-                if (match == SM_TAB_MATCH_SELECTOR) {
+                if (sm_classify_menu_item(identifier, nil, localized) == SM_TAB_MATCH_SELECTOR) {
                     if (by_title != NULL) {
                         CFRelease(by_title);
                         by_title = NULL;
@@ -292,8 +281,18 @@ static AXError sm_find_move_tab_item(AXUIElementRef application, AXUIElementRef 
                     CFRelease(bar_items);
                     return kAXErrorSuccess;
                 }
-                if (match == SM_TAB_MATCH_TITLE && by_title == NULL) {
-                    by_title = (AXUIElementRef)CFRetain(item);
+                if (by_title == NULL) {
+                    NSString *title =
+                        sm_tabs_copy_optional_string(item, CFSTR("AXTitle"), &transient);
+                    if (transient != kAXErrorSuccess) {
+                        CFRelease(items);
+                        CFRelease(menus);
+                        result_err = transient;
+                        goto done;
+                    }
+                    if (sm_classify_menu_item(identifier, title, localized) == SM_TAB_MATCH_TITLE) {
+                        by_title = (AXUIElementRef)CFRetain(item);
+                    }
                 }
             }
             CFRelease(items);

@@ -271,6 +271,35 @@ priv fn platform_copy_pending_plain(
     }
 }
 
+/// Outcome of finishing a non-sensitive native buffer-fill call without copying on `SM_OK`.
+priv enum PendingPlain {
+    Inline
+    Spill(Vec<u8>)
+}
+
+/// Finishes a non-sensitive native buffer-fill call: validates `out_len` against `buffer.len()` on
+/// `SM_OK` (returning `.Inline` so callers decode directly from `buffer[0u64..out_len]`), drains
+/// the calling thread's TLS pending slot on `SM_ERR_BUFFER_TOO_SMALL`, and maps any other status
+/// through `error_from_status`.
+priv fn platform_finish_pending_plain(
+    rc: i32,
+    buffer: [u8],
+    out_len: u64,
+    operation: str,
+) -> PendingPlain needs { WorkerNative } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+    if rc == SM_OK {
+        if out_len > buffer.len() {
+            fail Error.wire("$operation exceeded buffer capacity")
+        }
+        return .Inline
+    }
+    if rc == SM_ERR_BUFFER_TOO_SMALL {
+        return .Spill(platform_copy_pending_plain(out_len, operation)?)
+    }
+    fail error_from_status(rc, operation)
+}
+
 priv fn platform_app_bundle_id(
     app: spaceman.AppInstanceId,
 ) -> Option<str> needs { WorkerNative } {
@@ -393,31 +422,23 @@ priv fn platform_read_window_frames(
         let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
         let out_len: u64 = 0
         let rc = WorkerNative.window_server_frames(onscreen_only, mut buf, mut out_len)
-        if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
-            return match try observe_decode_window_frames(buf[0u64..out_len]) {
-                .Ok(frames) => .Some(move frames)
-                .Err(failure) => {
-                    platform_log_query_failure("window_server_frames", "decode", failure.kind, out_len)
-                    .None
-                }
-            }
-        }
-        if rc == SM_ERR_BUFFER_TOO_SMALL {
-            return match try platform_copy_pending_plain(out_len, "window_server_frames") {
-                .Ok(raw) => match try observe_decode_window_frames(raw) {
-                    .Ok(frames) => .Some(move frames)
-                    .Err(failure) => {
-                        platform_log_query_failure("window_server_frames", "decode", failure.kind, out_len)
-                        .None
-                    }
-                }
-                .Err(failure) => {
+        let decoded = match try platform_finish_pending_plain(rc, buf, out_len, "window_server_frames") {
+            .Ok(.Inline) => try observe_decode_window_frames(buf[0u64..out_len])
+            .Ok(.Spill(raw)) => try observe_decode_window_frames(raw.view_of())
+            .Err(failure) => {
+                if rc == SM_ERR_BUFFER_TOO_SMALL {
                     platform_log_query_failure("window_server_frames", "copy_pending", failure.kind, out_len)
-                    .None
                 }
+                return .None
             }
         }
-        .None
+        match decoded {
+            .Ok(frames) => .Some(move frames)
+            .Err(failure) => {
+                platform_log_query_failure("window_server_frames", "decode", failure.kind, out_len)
+                .None
+            }
+        }
     }
 }
 
@@ -631,17 +652,10 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(PLATFORM_SMALL_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = WorkerNative.secure_input(mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > PLATFORM_SMALL_BUFFER_BYTES {
-                    fail Error.wire("secure_input exceeded buffer capacity")
-                }
-                return observe_decode_secure_input(buf[0u64..out_len])?
+            match platform_finish_pending_plain(rc, buf, out_len, "secure_input")? {
+                .Inline => observe_decode_secure_input(buf[0u64..out_len])?
+                .Spill(raw) => observe_decode_secure_input(raw.view_of())?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "secure_input")?
-                return observe_decode_secure_input(raw)?
-            }
-            fail error_from_status(rc, "secure_input")
         }
     }
 
@@ -869,31 +883,23 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = WorkerNative.window_owners(ids, mut buf, mut out_len)
-            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
-                return match try observe_decode_window_owners(buf[0u64..out_len]) {
-                    .Ok(owners) => .Some(move owners)
-                    .Err(failure) => {
-                        platform_log_query_failure("window_owners", "decode", failure.kind, out_len)
-                        .None
-                    }
-                }
-            }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                return match try platform_copy_pending_plain(out_len, "window_owners") {
-                    .Ok(raw) => match try observe_decode_window_owners(raw) {
-                        .Ok(owners) => .Some(move owners)
-                        .Err(failure) => {
-                            platform_log_query_failure("window_owners", "decode", failure.kind, out_len)
-                            .None
-                        }
-                    }
-                    .Err(failure) => {
+            let decoded = match try platform_finish_pending_plain(rc, buf, out_len, "window_owners") {
+                .Ok(.Inline) => try observe_decode_window_owners(buf[0u64..out_len])
+                .Ok(.Spill(raw)) => try observe_decode_window_owners(raw.view_of())
+                .Err(failure) => {
+                    if rc == SM_ERR_BUFFER_TOO_SMALL {
                         platform_log_query_failure("window_owners", "copy_pending", failure.kind, out_len)
-                        .None
                     }
+                    return .None
                 }
             }
-            .None
+            match decoded {
+                .Ok(owners) => .Some(move owners)
+                .Err(failure) => {
+                    platform_log_query_failure("window_owners", "decode", failure.kind, out_len)
+                    .None
+                }
+            }
         }
     }
 
@@ -903,31 +909,23 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = WorkerNative.modal_window_candidates(mut buf, mut out_len)
-            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
-                return match try observe_decode_modal_candidates(buf[0u64..out_len]) {
-                    .Ok(items) => .Some(move items)
-                    .Err(failure) => {
-                        platform_log_query_failure("modal_window_candidates", "decode", failure.kind, out_len)
-                        .None
-                    }
-                }
-            }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                return match try platform_copy_pending_plain(out_len, "modal_window_candidates") {
-                    .Ok(raw) => match try observe_decode_modal_candidates(raw) {
-                        .Ok(items) => .Some(move items)
-                        .Err(failure) => {
-                            platform_log_query_failure("modal_window_candidates", "decode", failure.kind, out_len)
-                            .None
-                        }
-                    }
-                    .Err(failure) => {
+            let decoded = match try platform_finish_pending_plain(rc, buf, out_len, "modal_window_candidates") {
+                .Ok(.Inline) => try observe_decode_modal_candidates(buf[0u64..out_len])
+                .Ok(.Spill(raw)) => try observe_decode_modal_candidates(raw.view_of())
+                .Err(failure) => {
+                    if rc == SM_ERR_BUFFER_TOO_SMALL {
                         platform_log_query_failure("modal_window_candidates", "copy_pending", failure.kind, out_len)
-                        .None
                     }
+                    return .None
                 }
             }
-            .None
+            match decoded {
+                .Ok(items) => .Some(move items)
+                .Err(failure) => {
+                    platform_log_query_failure("modal_window_candidates", "decode", failure.kind, out_len)
+                    .None
+                }
+            }
         }
     }
 
@@ -938,31 +936,23 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(PLATFORM_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = WorkerNative.windows_at_point(raw_point, mut buf, mut out_len)
-            if rc == SM_OK && out_len <= PLATFORM_DEFAULT_BUFFER_BYTES {
-                return match try observe_decode_windows_at_point(buf[0u64..out_len]) {
-                    .Ok(items) => items
-                    .Err(failure) => {
-                        platform_log_query_failure("windows_at_point", "decode", failure.kind, out_len)
-                        []
-                    }
-                }
-            }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                return match try platform_copy_pending_plain(out_len, "windows_at_point") {
-                    .Ok(raw) => match try observe_decode_windows_at_point(raw) {
-                        .Ok(items) => items
-                        .Err(failure) => {
-                            platform_log_query_failure("windows_at_point", "decode", failure.kind, out_len)
-                            []
-                        }
-                    }
-                    .Err(failure) => {
+            let decoded = match try platform_finish_pending_plain(rc, buf, out_len, "windows_at_point") {
+                .Ok(.Inline) => try observe_decode_windows_at_point(buf[0u64..out_len])
+                .Ok(.Spill(raw)) => try observe_decode_windows_at_point(raw.view_of())
+                .Err(failure) => {
+                    if rc == SM_ERR_BUFFER_TOO_SMALL {
                         platform_log_query_failure("windows_at_point", "copy_pending", failure.kind, out_len)
-                        []
                     }
+                    return []
                 }
             }
-            []
+            match decoded {
+                .Ok(items) => items
+                .Err(failure) => {
+                    platform_log_query_failure("windows_at_point", "decode", failure.kind, out_len)
+                    []
+                }
+            }
         }
     }
 
