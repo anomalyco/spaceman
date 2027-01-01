@@ -178,6 +178,24 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   via `Spacing.untile`), `Engine.accept` keeps the recalled tree if it already shows those cells
   (`layout_shows_cells`) and otherwise adopts the on-screen tree, syncing any missing,
   not-yet-retired saved slot beside it and clearing `fit`.
+- **Upstream `0cccaf58` (`#1049`, runtime/recovery/settings subset):** ports unreachable
+  parked-window exponential restore backoff (`1s..=32s` via `INACCESSIBLE_RESTORE_RETRY_MAX_SECS`,
+  resetting on Space change/gesture or paused Space/frontmost change), `GoneCheck`
+  (`Confirmed`/`Listed`/`Unreadable`, keeping Blood's `session_unavailable` guard on empty/absent
+  snapshots), repeated `restore` log and `RestoreAll` journal deduplication, and
+  `WorkerResult.Restored { failed, inaccessible }` so awake-and-unlocked `.Listed` cross-Space
+  windows stay saved in `parked-windows.json` without blocking quit, restart, termination, or
+  update (`#968`); compares `(id, frame)` pairs in `runtime_note_outputs`, compares full
+  `DisplayOutput` equality in `DisplayOutputs.selector_for`, and adds index-based
+  `DisplayOutputs.selector_at` (`#1019`); keeps raw `left_window` (including own-process Settings)
+  in `focus_workspace_entry`'s `request_focus`, preserves prior `departed` and
+  `modal_rescue_pending` when an own-process report keeps the same guarded `(window, app)`, and
+  guards `move_focused_follow`'s failed-switch focus handoff with
+  `!is_workspace_visible(runtime, target, outputs)`; surfaces `UPDATE_FAILED_PREFIX` install errors
+  on `Ready` updates in Settings (warning ink, optional `update_detail` on
+  `SM_SETTINGS_UPDATE_READY`); and adds elapsed time for still-open `secure_input_held` spans to
+  `Doctor.Summary.secure_input_held.total_ms`. (The macOS native half of `#1049` is tracked
+  separately.)
 - **Upstream `57be2d0c` (`#1057`, fixing `#1056`):** `park_table_note_escalation` moves a parked
   window's consecutive undone re-park count one past `REPARK_ATTEMPT_LIMIT` so `re-park escalation`
   is logged once per run of undone re-parks (reset when the window stays parked or displays change),

@@ -479,7 +479,7 @@ priv fn park_inactive(
         }
         let ax_frame = match try Backend.frame(window) {
             .Ok(frame) => {
-                let _ = runtime.inaccessible_since.remove(window)
+                clear_inaccessible(mut runtime, window)
                 frame
             }
             .Err(.Gone) => {

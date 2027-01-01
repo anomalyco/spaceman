@@ -2264,3 +2264,142 @@ test "switch_repeat: rapid repeat press on single-window workspace keeps departu
         assert resolve_focus(mut runtime, .Some(w1)) == .Some(w2)
     }
 }
+
+test "switch_repeat: switching while settings is frontmost keeps focus request alive" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let three = test_ws(3)
+        let app_a = SwitchRepeatSuite.distinct_window(10)
+        let app_b = SwitchRepeatSuite.distinct_window(20)
+        let settings = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: FAKE_AGENT_PID.to_i32(), launched_at: 1 }
+            window_id: 901
+        }
+        Backend.TestControl.set_frame(app_a, test_frame(50))
+        Backend.TestControl.set_frame(app_b, test_frame(100))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, app_a)
+        test_bind(mut runtime, two, app_b)
+        SwitchRepeatSuite.report_focus(app_a)
+
+        // Leave App A for empty workspace 3 so the departure guard holds App A.
+        let _ = SwitchRepeatSuite.press(mut runtime, .SwitchWorkspace { workspace: three })
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(app_a)
+
+        // Switch to workspace 2 while Settings is frontmost: the departure guard stays on App A,
+        // and a lagging AX report of Settings keeps the focus request live.
+        SwitchRepeatSuite.report_focus(settings)
+        let _ = SwitchRepeatSuite.press(mut runtime, .SwitchWorkspace { workspace: two })
+        assert focus_tracker_guarded_window(runtime.focus) == .Some(app_a)
+
+        let now = Backend.now()
+        assert focus_tracker_resolve(mut runtime.focus, now, .Some(settings)) == .Some(app_b)
+        assert focus_tracker_in_flight(runtime.focus, now).is_some()
+    }
+}
+
+test "switch_repeat: own-process focus preserves departed and modal_rescue_pending when guard matches" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let two = test_ws(2)
+        let app_a = SwitchRepeatSuite.distinct_window(30)
+        let app_b = SwitchRepeatSuite.distinct_window(40)
+        let settings = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: FAKE_AGENT_PID.to_i32(), launched_at: 1 }
+            window_id: 902
+        }
+        let outputs = test_outputs()
+        let runtime = test_runtime()
+        focus_tracker_guard_departure(
+            mut runtime.focus,
+            DepartureGuard {
+                window: .Some(app_a)
+                app: .Some(app_a.app)
+                modal_rescue_pending: true
+                departed: .Some((app_a, one))
+            },
+        )
+        let empty: Vec<spaceman.PhysicalWindowId> = []
+        let _ = focus_workspace_entry(
+            mut runtime,
+            two,
+            empty.view_of(),
+            .Some(settings),
+            .Some(settings.app),
+            .Keep,
+            outputs,
+        )
+        let .Some(kept) = focus_tracker_guard(runtime.focus) else {
+            assert false
+            return
+        }
+        assert kept.window == .Some(app_a)
+        assert kept.app == .Some(app_a.app)
+        assert kept.modal_rescue_pending
+        assert kept.departed == .Some((app_a, one))
+
+        // When the guarded window is inside `windows`, it is filtered out and stale metadata is
+        // not carried onto the changed `(window, app)` pair.
+        Backend.TestControl.set_frame(app_a, test_frame(50))
+        Backend.TestControl.set_frame(app_b, test_frame(100))
+        let inside: Vec<spaceman.PhysicalWindowId> = [app_a, app_b]
+        let _ = focus_workspace_entry(
+            mut runtime,
+            one,
+            inside.view_of(),
+            .Some(settings),
+            .Some(settings.app),
+            .Keep,
+            outputs,
+        )
+        let .Some(filtered) = focus_tracker_guard(runtime.focus) else {
+            assert false
+            return
+        }
+        assert filtered.window == .None
+        assert filtered.app == .Some(app_a.app)
+        assert !filtered.modal_rescue_pending
+        assert filtered.departed == .None
+
+        // With no prior guard, an own-process report does not install an empty guard.
+        clear_suppressed_focus(mut runtime)
+        let _ = focus_workspace_entry(
+            mut runtime,
+            two,
+            empty.view_of(),
+            .Some(settings),
+            .Some(settings.app),
+            .Keep,
+            outputs,
+        )
+        assert focus_tracker_guard(runtime.focus).is_none()
+    }
+}
+
+test "switch_repeat: move_focused_follow skips source handoff when target became visible before persist error" {
+    provide { Backend.Memory } {
+        let one = spaceman.WorkspaceId.one()
+        let seven = test_ws(7)
+        let stay = SwitchRepeatSuite.distinct_window(50)
+        let moving = SwitchRepeatSuite.distinct_window(60)
+        let outputs = test_outputs()
+        Backend.TestControl.set_frame(stay, test_frame(20))
+        Backend.TestControl.set_frame(moving, test_frame(200))
+        let runtime = test_runtime()
+        test_bind(mut runtime, one, stay)
+        test_bind(mut runtime, one, moving)
+        SwitchRepeatSuite.report_focus(moving)
+
+        // MoveWindowOutcome.run persists once; fail the second persist inside switch_with after
+        // workspace 7 is already active/visible on the secondary display.
+        fake_update_state { mut s =>
+            s.fail_persist_workspace_state_on_call = .Some(2)
+        }
+        let result = try move_focused_follow(mut runtime, seven, outputs.clone())
+        assert result.is_err()
+        assert is_workspace_visible(runtime, one, outputs)
+        assert is_workspace_visible(runtime, seven, outputs)
+        assert Backend.focused_window() == .Some(moving)
+    }
+}

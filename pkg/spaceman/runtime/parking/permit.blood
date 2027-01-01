@@ -257,7 +257,7 @@ priv fn stage_unpark(
     mut runtime: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
 ) -> Option<PendingUnpark> {
-    let _ = runtime.inaccessible_since.remove(window)
+    clear_inaccessible(mut runtime, window)
     match park_table_remove(mut runtime.parked, window) {
         .Some(record) => .Some(PendingUnpark { window, record: move record })
         .None => .None

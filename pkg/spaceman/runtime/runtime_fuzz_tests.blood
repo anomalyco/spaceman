@@ -788,7 +788,7 @@ priv fn RuntimeFuzz.run_park_restore(
     RuntimeFuzz.sync_backend(world)
     let drain_step = steps + 1
     let restored = runtime.execute(.RestoreAll { outputs: .Some(outputs.clone()) })
-    if restored != .Some(.Restored { failed: 0 }) {
+    if restored != .Some(.Restored { failed: 0, inaccessible: 0 }) {
         return RuntimeFuzz.record_failure(
             mut tape,
             drain_step,
@@ -1126,7 +1126,7 @@ priv fn RuntimeFuzz.run_recall_and_topology(
     RuntimeFuzz.clear_faults(mut world)
     RuntimeFuzz.sync_backend(world)
     let restored = runtime.execute(.RestoreAll { outputs: .Some(final_outputs.clone()) })
-    if restored != .Some(.Restored { failed: 0 }) {
+    if restored != .Some(.Restored { failed: 0, inaccessible: 0 }) {
         return RuntimeFuzz.record_failure(
             mut tape,
             drain_step,

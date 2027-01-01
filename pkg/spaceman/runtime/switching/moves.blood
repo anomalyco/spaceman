@@ -74,6 +74,7 @@ priv fn move_focused_follow(
             if source != target
                 && !stays_on_screen(runtime, window)
                 && is_workspace_visible(runtime, source, outputs)
+                && !is_workspace_visible(runtime, target, outputs)
             {
                 MoveWindowOutcome.handoff_focus_after_park(
                     mut runtime,

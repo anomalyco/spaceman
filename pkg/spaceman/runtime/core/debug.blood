@@ -138,7 +138,11 @@ pub fn DebugSnapshot.to_json_str(snapshot: DebugSnapshot) -> str {
 
 /// The result of a restore; `spaceman ctl debug` requests live state on demand.
 priv fn runtime_restored(failed: u64) -> WorkerResult {
-    .Restored { failed }
+    runtime_restored_with(failed, 0)
+}
+
+priv fn runtime_restored_with(failed: u64, inaccessible: u64) -> WorkerResult {
+    .Restored { failed, inaccessible }
 }
 
 priv fn runtime_debug_state(

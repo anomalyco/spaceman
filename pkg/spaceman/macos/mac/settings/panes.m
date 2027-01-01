@@ -245,7 +245,12 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
             break;
         case SM_SETTINGS_UPDATE_READY:
             title = [NSString stringWithFormat:@"Spaceman %@ is ready", m.updateVersion ?: @""];
-            detail = @"Windows are restored before it restarts";
+            if (m.updateDetail.length > 0) {
+                detail = m.updateDetail;
+                detailInk = SmSettingsInkWarning;
+            } else {
+                detail = @"Windows are restored before it restarts";
+            }
             buttonLabel = @"Install & restart";
             buttonTone = SmSettingsButtonAccent;
             buttonCmd = (uint8_t)SM_SETTINGS_CMD_INSTALL_UPDATE;

@@ -829,6 +829,16 @@ test "settings_update_detail_extraction_and_banner_independence" {
     assert settings_update_detail(.Idle, .Some(failed_msg.clone()), .Some(rejected_msg.clone())).is_none()
     assert settings_update_detail(
         .Ready { version: "0.4.0-beta.2" },
+        .Some(failed_msg.clone()),
+        .Some(rejected_msg.clone()),
+    ) == .Some(failed_msg.clone())
+    assert settings_update_detail(
+        .Ready { version: "0.4.0-beta.2" },
+        .Some("hotkey conflict"),
+        .Some(rejected_msg.clone()),
+    ).is_none()
+    assert settings_update_detail(
+        .Ready { version: "0.4.0-beta.2" },
         .Some(reopen_msg.clone()),
         .Some(rejected_msg),
     ).is_none()

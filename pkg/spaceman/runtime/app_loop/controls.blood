@@ -222,6 +222,10 @@ priv fn agent_drain_controls(
                 if agent.automatic {
                     app_loop_queue_action(.Ui { action: .ToggleAutomatic }, "pause queued")
                 } else {
+                    if agent.exit_intent.is_none() {
+                        agent.inaccessible_restore_backoff =
+                            spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+                    }
                     let worker = agent.worker
                     let retry = agent.next_restore_retry
                     let exit_state: ExitState =

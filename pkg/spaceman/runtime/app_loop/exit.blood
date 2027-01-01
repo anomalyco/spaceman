@@ -1,6 +1,7 @@
 /// Bounded restoration before a quit or an AppKit termination.
 ///
-/// Quitting and AppKit termination (logout, restart, shutdown) restore every parked window first.
+/// Quitting and AppKit termination (logout, restart, shutdown) restore every reachable parked
+/// window first (inaccessible ones stay saved in `parked-windows.json` for the next launch).
 /// After `QUIT_RESTORE_DEADLINE_SECS` (plus `QUIT_IN_FLIGHT_GRACE_SECS` if a restore is already in
 /// flight), Spaceman stops retrying and exits anyway, leaving `parked-windows.json` intact for the
 /// next launch. A gone worker exits at once on the same terms. `Restart` and `Update` stay running
@@ -149,9 +150,146 @@ priv fn agent_cancel_unavailable_exit(mut agent: AppLoop) needs { LoopHost } {
     LoopHost.set_status_text("Exit blocked \u{00b7} restoration unavailable")
 }
 
-/// The update could not be installed after windows were restored: stay running and resume tiling
-/// as it was.
-priv fn agent_update_failed(mut agent: AppLoop, error: str) needs { LoopHost } {
+priv fn app_loop_next_inaccessible_backoff(current: std.time.Duration) -> std.time.Duration {
+    let doubled_ms = std.u64.saturating_mul(spaceman.duration_to_ms(current), 2)
+    let max_ms = std.u64.saturating_mul(INACCESSIBLE_RESTORE_RETRY_MAX_SECS, 1_000)
+    spaceman.duration_from_ms(std.num.min(doubled_ms, max_ms))
+}
+
+priv fn app_loop_is_inaccessible_backoff(backoff: std.time.Duration) -> bool {
+    spaceman.duration_lt(spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS), backoff)
+}
+
+/// The update could not be installed after reachable windows were restored: stay running and
+/// resume tiling as it was.
+priv fn agent_update_failed(
+    mut agent: AppLoop,
+    error: str,
+    inaccessible: u64,
+) needs { LoopHost } {
     LoopHost.log("update install failed: $error")
-    agent_finish_update_without_exit(mut agent, "${UPDATE_FAILED_PREFIX}${error}", .Resume)
+    agent_finish_update_without_exit(
+        mut agent,
+        "${UPDATE_FAILED_PREFIX}${error}",
+        .Resume,
+        inaccessible,
+    )
+}
+
+/// Handles a completed `WorkerResult.Restored` for exits, paused inaccessible-only backoff (#968),
+/// and full restoration.
+priv fn agent_handle_restored(
+    mut agent: AppLoop,
+    failed: u64,
+    inaccessible: u64,
+) -> Option<TickOutcome> needs { LoopHost } {
+    if worker_dispatch_is_cancelling_restore(agent.worker) {
+        agent_finish_cancelled_restore(mut agent)
+        return .None
+    }
+    let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+    if failed > 0 {
+        agent.inaccessible_restore_backoff = base
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+        agent.next_restore_retry = .Some(spaceman.instant_add(LoopHost.now(), base))
+        LoopHost.set_status_text("Restoring windows \u{00b7} $failed failed")
+        return .None
+    }
+    if agent.exit_intent is .Some(intent) {
+        if inaccessible > 0 {
+            LoopHost.log(
+                "$inaccessible inaccessible parked window(s) remain saved in parked-windows.json for the next launch",
+            )
+        }
+        agent.next_restore_retry = .None
+        agent.inaccessible_restore_backoff = base
+        return match intent {
+            // Every reachable parked window is back on screen: only now may the bundle be swapped
+            // and Spaceman relaunch into it.
+            .Update => match try LoopHost.updater_install() {
+                .Ok(.Installed { version }) => {
+                    agent_sync_paused_after_update(agent, version)
+                    LoopHost.log("update $version installed; relaunching")
+                    worker_dispatch_stop()
+                    LoopHost.allow_next_termination()
+                    .Some(.Quit)
+                }
+                .Ok(.NeedsReopen { version, error }) => {
+                    agent_sync_paused_after_update(agent, version)
+                    LoopHost.log("update $version installed; manual reopen required: $error")
+                    let message =
+                        "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
+                    agent_finish_update_without_exit(mut agent, message, .StayPaused, inaccessible)
+                    .None
+                }
+                .Err(error) => {
+                    LoopHost.clear_paused_after_update()
+                    agent_update_failed(mut agent, error.message, inaccessible)
+                    .None
+                }
+            }
+            // Every reachable parked window is back: a ready update may now be swapped in for the
+            // next launch.
+            .Terminate => {
+                LoopHost.updater_install_on_quit()
+                worker_dispatch_stop()
+                .Some(.TerminateAppKit)
+            }
+            .Quit | .Restart => {
+                LoopHost.updater_install_on_quit()
+                worker_dispatch_stop()
+                LoopHost.allow_next_termination()
+                .Some(.Quit)
+            }
+        }
+    }
+    if inaccessible > 0 {
+        let delay = agent.inaccessible_restore_backoff
+        agent.inaccessible_restore_backoff = app_loop_next_inaccessible_backoff(delay)
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+        agent.next_restore_retry = .Some(spaceman.instant_add(LoopHost.now(), delay))
+        let status = agent_paused_status(agent)
+        if status == "Paused" {
+            LoopHost.set_status_text("Paused \u{00b7} $inaccessible waiting to restore")
+        } else {
+            LoopHost.set_status_text(status)
+        }
+        agent.ui_dirty = true
+        return .None
+    }
+    agent.next_restore_retry = .None
+    agent.inaccessible_restore_backoff = base
+    worker_dispatch_finish_restore(mut agent.worker)
+    LoopHost.set_status_text(agent_paused_status(agent))
+    agent.ui_dirty = true
+    .None
+}
+
+/// Resets the paused inaccessible-restore backoff and pulls the next retry forward to at most
+/// `RESTORE_RETRY_INTERVAL_SECS` from `now`.
+priv fn agent_reset_inaccessible_restore_backoff(mut agent: AppLoop, now: std.time.Instant) {
+    let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+    agent.inaccessible_restore_backoff = base
+    let prompt = spaceman.instant_add(now, base)
+    agent.next_restore_retry = .Some(match agent.next_restore_retry {
+        .Some(retry) => spaceman.instant_min(retry, prompt)
+        .None => prompt
+    })
+}
+
+/// While paused in an inaccessible-only restore backoff, a macOS Space switch or frontmost-app
+/// change may have exposed the waiting window.
+priv fn agent_maybe_reset_inaccessible_restore_backoff(mut agent: AppLoop) needs { LoopHost } {
+    if !agent.automatic
+        && agent.exit_intent.is_none()
+        && worker_dispatch_is_restoring(agent.worker)
+        && !worker_dispatch_is_busy(agent.worker)
+        && app_loop_is_inaccessible_backoff(agent.inaccessible_restore_backoff)
+    {
+        let space_changed = LoopHost.take_active_space_changed()
+        let frontmost_changed = LoopHost.take_frontmost_changed()
+        if space_changed || frontmost_changed {
+            agent_reset_inaccessible_restore_backoff(mut agent, LoopHost.now())
+        }
+    }
 }

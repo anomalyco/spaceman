@@ -480,19 +480,32 @@ priv fn focus_workspace_entry(
                 }
             }
         }
+    let prior_guard = focus_tracker_guard(runtime.focus)
     let (guard_window, guard_app): (
         Option<spaceman.PhysicalWindowId>,
         Option<spaceman.AppInstanceId>,
-    ) = match focus_tracker_guard(runtime.focus) {
+    ) = match prior_guard {
         .Some(guard) => (guard.window, guard.app)
         .None => (.None, .None)
     }
+    let own_focused = match focused {
+        .Some(window) => is_own_process(window.app.pid)
+        .None => false
+    }
+    let own_frontmost = match frontmost {
+        .Some(app) => is_own_process(app.pid)
+        .None => false
+    }
+    let left_window: Option<spaceman.PhysicalWindowId> = match focused {
+        .Some(window) => .Some(window)
+        .None => guard_window
+    }
     let stale_window: Option<spaceman.PhysicalWindowId> = match focused {
-        .Some(window) => if !is_own_process(window.app.pid) { .Some(window) } else { guard_window }
+        .Some(window) => if !own_focused { .Some(window) } else { guard_window }
         .None => guard_window
     }
     let stale_app: Option<spaceman.AppInstanceId> = match frontmost {
-        .Some(app) => if !is_own_process(app.pid) { .Some(app) } else { guard_app }
+        .Some(app) => if !own_frontmost { .Some(app) } else { guard_app }
         .None => guard_app
     }
     let outcome: WorkspaceFocusOutcome = match workspace_focus {
@@ -506,7 +519,7 @@ priv fn focus_workspace_entry(
                 }
                 ok
             } else {
-                let left: Vec<Option<spaceman.PhysicalWindowId>> = [stale_window]
+                let left: Vec<Option<spaceman.PhysicalWindowId>> = [left_window]
                 request_focus(mut runtime, window, left.view_of())
             }
             if accepted {
@@ -534,11 +547,32 @@ priv fn focus_workspace_entry(
     if reported_inside {
         clear_suppressed_focus(mut runtime)
     } else {
-        guard_departure(
-            mut runtime,
-            stale_window.filter { window => !switching_contains_window(windows, window) },
-            stale_app,
-        )
+        let guarded_window =
+            stale_window.filter { window => !switching_contains_window(windows, window) }
+        if own_focused || own_frontmost {
+            let (departed, modal_rescue_pending): (
+                Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+                bool,
+            ) = match prior_guard {
+                .Some(prior) if guarded_window == prior.window && stale_app == prior.app => {
+                    (prior.departed, prior.modal_rescue_pending)
+                }
+                _ => (.None, false)
+            }
+            if guarded_window.is_some() || stale_app.is_some() || modal_rescue_pending {
+                focus_tracker_guard_departure(
+                    mut runtime.focus,
+                    DepartureGuard {
+                        window: guarded_window
+                        app: stale_app
+                        modal_rescue_pending
+                        departed
+                    },
+                )
+            }
+        } else {
+            guard_departure(mut runtime, guarded_window, stale_app)
+        }
     }
     outcome
 }

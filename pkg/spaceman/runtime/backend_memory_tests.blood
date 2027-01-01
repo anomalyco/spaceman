@@ -237,6 +237,8 @@ pub struct FakeBackendState {
     priv multi_tab_windows: std.BTreeSet<spaceman.PhysicalWindowId>
     priv displays_asleep: bool
     priv screen_locked: bool
+    /// Optional FIFO overrides consumed by `screen_locked()` before falling back to `screen_locked`.
+    priv screen_locked_queue: Vec<bool>
     priv space_gesture_at: Option<std.time.Instant>
     priv mission_control_active: bool
     priv mission_control_at: Option<std.time.Instant>
@@ -355,6 +357,7 @@ priv fn fake_backend_state_new() -> FakeBackendState {
         multi_tab_windows: std.BTreeSet.new()
         displays_asleep: false
         screen_locked: false
+        screen_locked_queue: []
         space_gesture_at: .None
         mission_control_active: false
         mission_control_at: .None
@@ -1261,7 +1264,12 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
     }
 
     fn screen_locked() -> bool {
-        state.with_mutex { s => s.screen_locked }
+        state.with_mutex { mut s =>
+            match fake_pop_front(mut s.screen_locked_queue) {
+                .Some(locked) => locked
+                .None => s.screen_locked
+            }
+        }
     }
 
     fn space_gesture_at() -> Option<std.time.Instant> {
@@ -2204,7 +2212,7 @@ test "WorkspaceRuntime Retile, SwitchWorkspace, and RestoreAll preserve window t
         test_assert_privacy(secret_document, debug_snapshot)
 
         let restored = runtime.execute(.RestoreAll { outputs: .Some(outputs.clone()) })
-        assert restored == .Some(.Restored { failed: 0 })
+        assert restored == .Some(.Restored { failed: 0, inaccessible: 0 })
         assert runtime.parked_len() == 0
         assert !Backend.TestControl.persisted_parked().contains(win)
 

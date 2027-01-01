@@ -407,6 +407,17 @@ test "doctor reports secure input counts and live state" {
     assert report.contains("  secure_input: active (pid 812, 1Password)\n")
     assert report.contains("  modifier_secure_input_immune: false (")
     assert report.contains("  bindings_paused_by_secure_input: 2 ")
+
+    // A still-open secure input hold adds its elapsed duration to both total_ms and longest_ms.
+    let open_lines = [
+        sample_journal_secure_input(base, .Begin, "1Password", .Some(1_500)),
+        sample_journal_secure_input(base + 10_000, .End, "1Password", .Some(11_500)),
+        sample_journal_secure_input(base + 20_000, .Begin, "1Password", .Some(1_500)),
+    ]
+    let open_summary = Doctor.Summary.new(open_lines, 0, base + 50_000)
+    assert open_summary.secure_input_held.open == 1
+    assert open_summary.secure_input_held.longest_ms == 31_500
+    assert open_summary.secure_input_held.total_ms == 43_000
     assert report.contains("  symbolic_cmd_tab_override: active (watchdog pid 9102)\n")
 }
 

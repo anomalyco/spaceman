@@ -269,7 +269,7 @@ priv fn float_liveness_retire_window(
     runtime.workspaces.forget_floating(window)
     let _ = runtime.omitted_windows.remove(window)
     park_table_forget_heals(mut runtime.parked, window)
-    let _ = runtime.inaccessible_since.remove(window)
+    clear_inaccessible(mut runtime, window)
     let _ = runtime.float_frames.remove(window)
 }
 

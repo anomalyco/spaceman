@@ -125,7 +125,7 @@ priv fn settings_build_display_choices(
         let raw = snapshot.displays()
         for i in 0..raw.len() {
             let item = raw[i]
-            let selector = snapshot.selector_for(item).to_str()
+            let selector = snapshot.selector_at(i).to_str()
             let is_secondary = selector == SETTINGS_SELECTOR_SECONDARY
             ordered.push(ConnectedDisplayEntry {
                 selector

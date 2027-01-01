@@ -117,11 +117,13 @@ priv fn sync_display_pools(
             PerDisplayRollback.rehome_disconnected_pool(mut runtime, pool, outputs)
         }
     }
-    for display in outputs.displays() {
+    let raw_displays = outputs.displays()
+    for i in 0..raw_displays.len() {
+        let display = raw_displays[i]
         if display.is_main {
             continue
         }
-        if !runtime.scope.manages_selector(outputs.selector_for(display)) {
+        if !runtime.scope.manages_selector(outputs.selector_at(i)) {
             continue
         }
         let selector: spaceman.DisplaySelector = .Preferred(display.id.clone())

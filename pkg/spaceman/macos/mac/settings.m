@@ -204,7 +204,8 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
             || m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN
             || m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
         bool requiresDetail = m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
-        bool allowsDetail = m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN
+        bool allowsDetail = m.updateStatus == SM_SETTINGS_UPDATE_READY
+            || m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN
             || m.updateStatus == SM_SETTINGS_UPDATE_FAILED
             || m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
         if ((m.updateVersion != nil) != wantsVersion

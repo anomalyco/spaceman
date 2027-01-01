@@ -1286,7 +1286,7 @@ test "AppLoop boots automatic, answers ctl status JSON, and quits cleanly after 
         assert quit_commands[0] is .RestoreAll
 
         // Completing RestoreAll sends Stop, allows termination, and returns Quit.
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent.tick() == .Quit
         let stop_commands = LoopHost.TestControl.take_worker_commands()
         assert stop_commands.len() == 1
@@ -1351,7 +1351,7 @@ test "AppLoop enforces restart 45s cancel, Terminate upgrade, quit 15s+5s grace,
         assert agent.tick() == .Continue
         assert LoopHost.TestControl.control_response(11) == .Some(.Ok("restart queued"))
         let _ = LoopHost.TestControl.take_worker_commands()
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1, inaccessible: 0 })
         assert agent.tick() == .Continue
 
         LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(45))
@@ -1455,7 +1455,7 @@ test "AppLoop RestartKeepParked refuses while busy or stopping and exits without
         LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
         assert agent.tick() == .Continue
         let _ = LoopHost.TestControl.take_worker_commands()
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1, inaccessible: 0 })
         assert agent.tick() == .Continue
         LoopHost.TestControl.push_control(32, .RestartKeepParked)
         assert agent.tick() == .Continue

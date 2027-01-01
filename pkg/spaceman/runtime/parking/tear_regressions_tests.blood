@@ -566,7 +566,7 @@ test "tear: restore_all command moves recovery frames onto the current displays"
 
         let result = runtime.execute(.RestoreAll { outputs: .Some(TearSuite.main_only()) })
 
-        assert result is .Some(.Restored { failed: 0 })
+        assert result is .Some(.Restored { failed: 0, inaccessible: 0 })
         assert park_table_is_empty(runtime.parked)
         let at = test_frame_of(window)
         assert at == test_rect(600, normal.y, normal.width, normal.height)

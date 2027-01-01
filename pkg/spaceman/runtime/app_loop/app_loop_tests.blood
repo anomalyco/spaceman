@@ -84,7 +84,7 @@ priv fn AppLoopSuite.paused_agent() -> AppLoop needs { LoopHost, LoopHost.TestCo
     init.paused_after_skip = true
     let agent = AppLoop.new(move init)
     let _ = LoopHost.TestControl.take_worker_commands()
-    LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+    LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
     assert agent.tick() == .Continue
     let _ = LoopHost.TestControl.take_worker_commands()
     let _ = AppLoopSuite.take_ghost_updates()
@@ -329,7 +329,7 @@ test "app_loop: terminate and restored in same tick upgrades update before relau
             worker_dispatch_request_restore(mut agent.worker, .Restore)
 
             LoopHost.TestControl.push_action(.Terminate)
-            LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+            LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
 
             let outcome = if use_fast_path {
                 agent.drain_fast_actions()
@@ -373,7 +373,7 @@ test "app_loop: finish update without exit and clear update failed keep reopen n
 
         let reopen =
             "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
-        agent_finish_update_without_exit(mut agent, reopen, .StayPaused)
+        agent_finish_update_without_exit(mut agent, reopen, .StayPaused, 0)
         assert agent.exit_intent == .None
         assert agent.pending_restart == .None
         assert !agent.resume_after_update
@@ -389,7 +389,7 @@ test "app_loop: finish update without exit and clear update failed keep reopen n
         agent.exit_intent = .Some(.Update)
         agent.resume_after_update = true
         worker_dispatch_request_restore(mut agent.worker, .Restore)
-        agent_update_failed(mut agent, "swap refused")
+        agent_update_failed(mut agent, "swap refused", 0)
         assert agent.pending_automatic_start
         assert agent.last_error == .Some("Update failed: swap refused")
         agent_clear_update_failed_error(mut agent)
@@ -3108,7 +3108,7 @@ test "app_loop: coalesced restore clears next_restore_retry once started and com
         worker_dispatch_request_restore(mut agent.worker, .Restore)
         let _ = LoopHost.TestControl.take_worker_commands()
 
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 1 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1, inaccessible: 0 })
         assert agent_drain_results(mut agent) == .None
         assert agent.next_restore_retry == .None
         let second = LoopHost.TestControl.take_worker_commands()
@@ -3117,7 +3117,7 @@ test "app_loop: coalesced restore clears next_restore_retry once started and com
 
         agent.next_restore_retry =
             .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(1)))
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent_drain_results(mut agent) == .None
         assert agent.next_restore_retry == .None
         assert agent.worker.lifecycle == .Idle
@@ -3208,7 +3208,7 @@ test "app_loop: ToggleAutomatic during setup_tour_open opens arrange while ctl r
         assert LoopHost.TestControl.snapshot_host().opened_arrange == 0
 
         let _ = LoopHost.TestControl.take_worker_commands()
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent.tick() == .Continue
 
         // UI ToggleAutomatic routes to open_arrange and preserves the first-run hold.
@@ -3408,7 +3408,7 @@ test "app_loop: ctl subscribe coalesces, dedupes, streams mode changes, and clea
         assert pause_cmds[0] is .RestoreAll
         assert LoopHost.TestControl.take_published_control_states() == [restoring_json]
 
-        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent.tick() == .Continue
         assert LoopHost.TestControl.take_published_control_states() == [paused_json.clone()]
         let post_restore = LoopHost.TestControl.take_worker_commands()
@@ -3464,7 +3464,7 @@ priv fn AppLoopSuite.finish_restore(
     mut agent: AppLoop,
 ) -> TickOutcome needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
     let _ = LoopHost.TestControl.take_worker_commands()
-    LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+    LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
     agent.tick()
 }
 
@@ -3885,5 +3885,195 @@ test "app_loop_paused_after_update_undo_arrangement_tracks_manual_pause_unless_s
         LoopHost.TestControl.push_action(.Ui { action: .UndoArrangement })
         assert agent.tick() == .Continue
         assert !agent.manually_paused
+    }
+}
+
+test "app_loop: finish_update_without_exit keeps retry when paused with inaccessible windows" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let doubled = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS * 2)
+        let agent = AppLoopSuite.paused_agent()
+        agent.exit_intent = .Some(.Update)
+        agent.resume_after_update = true
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        let now = LoopHost.now()
+        agent_finish_update_without_exit(
+            mut agent,
+            "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman",
+            .StayPaused,
+            2,
+        )
+        assert agent.exit_intent == .None
+        assert !agent.pending_automatic_start
+        assert worker_dispatch_is_pause_retry_due(agent.worker)
+        assert agent.inaccessible_restore_backoff == doubled
+        assert agent.next_restore_retry == .Some(spaceman.instant_add(now, base))
+
+        // Failed update when already paused beforehand also keeps retrying inaccessible windows.
+        AppLoopSuite.stage_update(.Err("no staged bundle"))
+        agent.exit_intent = .Some(.Update)
+        agent.resume_after_update = false
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        let before = LoopHost.now()
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.exit_intent == .None
+        assert !agent.pending_automatic_start
+        assert worker_dispatch_is_pause_retry_due(agent.worker)
+        assert agent.inaccessible_restore_backoff == doubled
+        assert agent.next_restore_retry == .Some(spaceman.instant_add(before, base))
+    }
+}
+
+test "app_loop: restored with inaccessible windows still completes exit intents" {
+    let cases: Vec<(ExitIntent, TickOutcome)> = [
+        (.Quit, .Quit),
+        (.Restart, .Quit),
+        (.Terminate, .TerminateAppKit),
+    ]
+    for (intent, expected) in cases {
+        provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+            let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+            let agent = AppLoopSuite.paused_agent()
+            agent.exit_intent = .Some(intent)
+            agent.next_restore_retry =
+                .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(10)))
+            agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+            worker_dispatch_request_restore(mut agent.worker, .Restore)
+            let _ = LoopHost.TestControl.take_worker_commands()
+
+            LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 2 })
+            assert agent_drain_results(mut agent) == .Some(expected)
+            assert agent.next_restore_retry == .None
+            assert agent.inaccessible_restore_backoff == base
+            let commands = LoopHost.TestControl.take_worker_commands()
+            assert commands.len() == 1
+            assert commands[0] is .Stop
+        }
+    }
+
+    // Update failure when previously automatic clears retry state and resumes tiling.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        AppLoopSuite.stage_update(.Err("no staged bundle"))
+        agent.exit_intent = .Some(.Update)
+        agent.resume_after_update = true
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(10)))
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.exit_intent == .None
+        assert agent.next_restore_retry == .None
+        assert agent.pending_automatic_start
+        assert !worker_dispatch_is_restoring_or_pending(agent.worker)
+    }
+
+    // Update install success unblocks and quits with inaccessible windows left on disk.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoopSuite.paused_agent()
+        AppLoopSuite.stage_update(.Ok(.Installed { version: "0.4.0-beta.2" }))
+        agent.exit_intent = .Some(.Update)
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .Some(.Quit)
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] is .Stop
+    }
+}
+
+test "app_loop: paused inaccessible restore backs off, resets on space/frontmost change, and clears" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let idle_tolerance = std.time.nanos(APP_LOOP_IDLE_TIMER_TOLERANCE_NS)
+        let agent = AppLoopSuite.paused_agent()
+        let expected_secs: Vec<u64> = [1, 2, 4, 8, 16, 32, 32]
+        for secs in expected_secs {
+            worker_dispatch_request_restore(mut agent.worker, .Restore)
+            let now = LoopHost.now()
+            LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+            assert agent_drain_results(mut agent) == .None
+            assert agent.next_restore_retry
+                == .Some(spaceman.instant_add(now, spaceman.duration_from_secs(secs)))
+            assert worker_dispatch_is_pause_retry_due(agent.worker)
+            assert agent.timer_tolerance() == idle_tolerance
+            assert LoopHost.TestControl.current_status_text()
+                == .Some("Paused \u{00b7} 1 waiting to restore")
+        }
+
+        // Active Space change pulls the 32s retry forward, resets backoff to 1s, and drains a
+        // simultaneous frontmost-app flag so it cannot cause a stale second reset later.
+        let host = LoopHost.TestControl.snapshot_host()
+        host.active_space_changed = true
+        host.frontmost_changed = true
+        LoopHost.TestControl.replace_host(move host)
+        let reset_at = LoopHost.now()
+        agent_maybe_reset_inaccessible_restore_backoff(mut agent)
+        assert agent.inaccessible_restore_backoff == base
+        assert agent.next_restore_retry == .Some(spaceman.instant_add(reset_at, base))
+        assert !LoopHost.TestControl.snapshot_host().frontmost_changed
+
+        // Frontmost-app change also resets an active paused backoff.
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(reset_at, spaceman.duration_from_secs(16)))
+        let host2 = LoopHost.TestControl.snapshot_host()
+        host2.frontmost_changed = true
+        LoopHost.TestControl.replace_host(move host2)
+        agent_maybe_reset_inaccessible_restore_backoff(mut agent)
+        assert agent.inaccessible_restore_backoff == base
+        assert agent.next_restore_retry == .Some(spaceman.instant_add(reset_at, base))
+
+        // A real restore failure resets backoff to 1s and keeps 0 ms timer tolerance.
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(16)
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.inaccessible_restore_backoff == base
+        assert agent.timer_tolerance() == spaceman.duration_from_ms(0)
+        assert LoopHost.TestControl.current_status_text()
+            == .Some("Restoring windows \u{00b7} 1 failed")
+
+        // Full completion clears any stale next_restore_retry and resets backoff.
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(5)))
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(8)
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.next_restore_retry == .None
+        assert agent.inaccessible_restore_backoff == base
+        assert !worker_dispatch_is_restoring_or_pending(agent.worker)
+
+        // Cancelling an in-flight restore also clears next_restore_retry and resets backoff.
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        worker_dispatch_cancel_restore(mut agent.worker)
+        agent.next_restore_retry =
+            .Some(spaceman.instant_add(LoopHost.now(), spaceman.duration_from_secs(5)))
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(8)
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 1, inaccessible: 0 })
+        assert agent_drain_results(mut agent) == .None
+        assert agent.next_restore_retry == .None
+        assert agent.inaccessible_restore_backoff == base
+        assert !worker_dispatch_is_restoring_or_pending(agent.worker)
+
+        // Quitting during a 32s paused inaccessible backoff dispatches RestoreAll immediately
+        // instead of waiting for next_restore_retry, and exits once only inaccessible ones remain.
+        worker_dispatch_request_restore(mut agent.worker, .Restore)
+        agent.inaccessible_restore_backoff = spaceman.duration_from_secs(32)
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .None
+        assert worker_dispatch_is_pause_retry_due(agent.worker)
+        let _ = LoopHost.TestControl.take_worker_commands()
+        agent_begin_exit(mut agent, .Quit)
+        assert agent.next_restore_retry == .None
+        assert agent.inaccessible_restore_backoff == base
+        let quit_commands = LoopHost.TestControl.take_worker_commands()
+        assert quit_commands.len() == 1
+        assert quit_commands[0] is .RestoreAll
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 1 })
+        assert agent_drain_results(mut agent) == .Some(.Quit)
     }
 }

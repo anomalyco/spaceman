@@ -1184,7 +1184,7 @@ test "float_drag: pause reports debug without the restored floats recovery frame
         assert FloatDragSuite.debug_parked_frame(parked, floated).is_some()
 
         let restored = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
-        assert restored == .Some(.Restored { failed: 0 })
+        assert restored == .Some(.Restored { failed: 0, inaccessible: 0 })
         let .Some(.Debug { snapshot: .Some(debug) }) = runtime.execute(.Debug { outputs: .None }) else {
             assert false
             return

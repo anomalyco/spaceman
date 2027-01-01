@@ -646,7 +646,7 @@ test "scratchpad: settled summon confirms translated target after display remova
         let _ = ScratchpadParitySuite.run_on_ok(mut runtime, .Retile, main_only.clone())
         assert test_frame_of(w) == dragged
         let restored = runtime.execute(.RestoreAll { outputs: .Some(move main_only) })
-        assert restored == .Some(.Restored { failed: 0 })
+        assert restored == .Some(.Restored { failed: 0, inaccessible: 0 })
         assert test_frame_of(w) == dragged
     }
 }

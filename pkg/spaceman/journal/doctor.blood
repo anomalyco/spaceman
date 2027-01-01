@@ -172,10 +172,15 @@ pub fn Doctor.Summary.new(lines: [JournalLine], since_ms: u64, now_ms: u64) -> D
         summary.anomalies.insert(kind, move totals)
     }
     if secure_input_since is .Some(began) {
+        let elapsed = std.u64.saturating_sub(now_ms, began)
         summary.secure_input_held.open += 1
+        summary.secure_input_held.total_ms = std.u64.saturating_add(
+            summary.secure_input_held.total_ms,
+            elapsed,
+        )
         summary.secure_input_held.longest_ms = std.num.max(
             summary.secure_input_held.longest_ms,
-            std.u64.saturating_sub(now_ms, began),
+            elapsed,
         )
     }
     summary

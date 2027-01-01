@@ -64,12 +64,16 @@ priv fn agent_start_automatic(
             let status = message.clone()
             agent.last_error = .Some(move message)
             agent.ui_dirty = true
+            agent.next_restore_retry = .None
+            agent.inaccessible_restore_backoff =
+                spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
             worker_dispatch_request_restore(mut agent.worker, .Restore)
             LoopHost.set_status_text(status)
             return
         }
     }
     agent.automatic = true
+    agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
     agent.session_lock_noted = false
     agent.pending_session_lock_at = .None
     let _ = LoopHost.take_session_locked()

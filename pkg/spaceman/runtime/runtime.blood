@@ -58,6 +58,8 @@ pub struct WorkspaceRuntime {
     priv parked_app_dialogs: std.BTreeMap<u32, spaceman.PhysicalWindowId>
     priv inaccessible_since: std.BTreeMap<spaceman.PhysicalWindowId, std.time.Instant>
     priv inaccessible_checked: std.BTreeMap<spaceman.PhysicalWindowId, std.time.Instant>
+    /// Consecutive refuted restore writes per `inaccessible_since` window (#968).
+    priv inaccessible_restore_failures: std.BTreeMap<spaceman.PhysicalWindowId, u32>
     priv unmovable_stale: UnmovableStale
 
     // Omission, tabs, and sizing
@@ -162,6 +164,7 @@ pub fn WorkspaceRuntime.new(
         parked_app_dialogs: std.BTreeMap.new()
         inaccessible_since: std.BTreeMap.new()
         inaccessible_checked: std.BTreeMap.new()
+        inaccessible_restore_failures: std.BTreeMap.new()
         unmovable_stale: unmovable_stale_default()
         omitted_windows: std.BTreeMap.new()
         settled_omissions: std.BTreeMap.new()
@@ -427,14 +430,28 @@ pub fn WorkspaceRuntime.execute(
             }
             abandon_gesture(mut runtime, outputs_view)
             let requested = park_table_len(runtime.parked)
+            let all_inaccessible = requested > 0
+            for window in park_table_keys(runtime.parked) {
+                if !runtime.inaccessible_since.contains(window) {
+                    all_inaccessible = false
+                    break
+                }
+            }
             cancel_scratchpad_summons(mut runtime)
             clear_all_pending_launches(mut runtime)
             departed_spaces_clear(mut runtime.space_transition.departed_layouts)
-            let failed = restore_all_parked(mut runtime)
+            let outcome = restore_all_parked_outcome(mut runtime)
             clear_restored_scratchpad(mut runtime)
-            runtime_journal_restore(mut runtime, "restore all", requested, failed)
+            let prior: PriorInaccessible = if all_inaccessible { .All } else { .SomeReachable }
+            runtime_journal_restore_all(
+                mut runtime,
+                requested,
+                outcome.failed,
+                outcome.inaccessible,
+                prior,
+            )
             flush_workspace_state(mut runtime)
-            return .Some(runtime_restored(failed))
+            return .Some(runtime_restored_with(outcome.failed, outcome.inaccessible))
         }
         .UndoArrangement { outputs } => {
             let outputs_view: Option<view DisplayOutputs> = match outputs {
@@ -914,7 +931,7 @@ priv fn forget_window_on(
     frame_state_remove_window(mut runtime.frame_state[index], window)
     let _ = runtime.omitted_windows.remove(window)
     park_table_forget_heals(mut runtime.parked, window)
-    let _ = runtime.inaccessible_since.remove(window)
+    clear_inaccessible(mut runtime, window)
     let _ = runtime.minimum_sizes.remove(window)
     let _ = runtime.float_frames.remove(window)
     departed_spaces_forget_window(mut runtime.space_transition.departed_layouts, window)

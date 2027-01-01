@@ -1544,7 +1544,7 @@ test "displays: restore-all sends a window from an unplugged display to main" {
                 remaining.frame = displays[1].frame
             }
             let connected = test_outputs_from([displays[0].clone(), move remaining])
-            assert runtime.execute(.RestoreAll { outputs: .Some(move connected) }) == .Some(.Restored { failed: 0 })
+            assert runtime.execute(.RestoreAll { outputs: .Some(move connected) }) == .Some(.Restored { failed: 0, inaccessible: 0 })
             assert !Backend.TestControl.persisted_parked().contains(win)
             assert all.main().frame.contains_center(DisplaysSuite.must_frame(win))
         }

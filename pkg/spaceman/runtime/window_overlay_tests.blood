@@ -1023,7 +1023,7 @@ test "window_overlay: scratchpad pause restores hidden windows without leaks" {
 
         let result = runtime.execute(.RestoreAll { outputs: .Some(test_outputs()) })
 
-        assert result == .Some(.Restored { failed: 0 })
+        assert result == .Some(.Restored { failed: 0, inaccessible: 0 })
         assert runtime.parked_len() == 0
         assert Backend.TestControl.persisted_parked().is_empty()
         assert runtime.workspaces.scratchpad().is_empty()

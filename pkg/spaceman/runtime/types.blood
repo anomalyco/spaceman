@@ -23,6 +23,8 @@ priv const FRONTMOST_FALLBACK_INTERVAL_SECS: u64 = 2
 priv const APPLICATION_REFRESH_INTERVAL_SECS: u64 = 1
 priv const ACCESSIBILITY_POLL_INTERVAL_MS: u64 = 120
 priv const RESTORE_RETRY_INTERVAL_SECS: u64 = 1
+/// Maximum backoff delay between restore retries for an inaccessible parked window (seconds).
+priv const INACCESSIBLE_RESTORE_RETRY_MAX_SECS: u64 = 32
 priv const APPLICATION_ACTIVATION_SETTLE_MS: u64 = 50
 /// How long after macOS changes the active Space background cycles hold layout (ms).
 priv const SPACE_TRANSITION_SETTLE_MS: u64 = 700
@@ -427,8 +429,29 @@ pub fn DisplayOutputs.selector_for(
     if display.is_main {
         return .Main
     }
-    if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+    if outputs.secondary() is .Some(secondary) && secondary == display {
         return .Secondary
+    }
+    .Preferred(display.id.clone())
+}
+
+/// The canonical `config.toml` selector for `outputs.displays()[index]`, distinguishing the first
+/// non-main display by position even when two displays share identical IDs and geometry.
+pub fn DisplayOutputs.selector_at(
+    outputs: DisplayOutputs,
+    index: u64,
+) -> spaceman.DisplaySelector {
+    let display = outputs.displays[index]
+    if display.is_main {
+        return .Main
+    }
+    for i in 0..outputs.displays.len() {
+        if !outputs.displays[i].is_main {
+            if i == index {
+                return .Secondary
+            }
+            break
+        }
     }
     .Preferred(display.id.clone())
 }
@@ -888,7 +911,7 @@ pub enum WorkerResult {
         /// enabled and not mid-drag-preview; `.None` otherwise.
         switcher: Option<UiSwitcherSnapshot>
     }
-    Restored { failed: u64 }
+    Restored { failed: u64, inaccessible: u64 }
     Inventory { inventory: spaceman.OnboardingPlan.Inventory }
     Debug { snapshot: Option<DebugSnapshot> }
     State { snapshot: Option<StateSnapshot> }
