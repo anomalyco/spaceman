@@ -330,7 +330,7 @@ priv fn MemoryRecording.collect_observed_window(
     resolved_frame: ResolvedMemoryFrame,
     window: spaceman.PhysicalWindowId,
     workspace: spaceman.WorkspaceId,
-    kind: MemoryWindowKind,
+    kind: spaceman.RememberedWindow.Placement,
 ) {
     let _ = recording.live_windows.insert(window)
     let .Some(bundle_id) = runtime.memory.bundles.get_cloned(window.app) else {
@@ -500,12 +500,14 @@ priv fn MemoryRecording.carry_unobserved_identities(
         if !entry.identity_observed {
             continue
         }
+        let placement: spaceman.RememberedWindow.Placement =
+            if entry.floating { .Floating } else { .Tiled }
         for i in 0..remembered.windows.len() {
             if !used[i]
                 && remembered.windows[i].matches_borrowed(
                     entry.workspace,
                     entry.frame,
-                    entry.floating,
+                    placement,
                     entry.tile,
                     entry.document,
                     entry.title,
@@ -582,11 +584,13 @@ priv fn MemoryRecording.matches_saved(
     for i in 0..entries.len() {
         let saved = remembered.windows[i]
         let entry = entries[i]
+        let placement: spaceman.RememberedWindow.Placement =
+            if entry.floating { .Floating } else { .Tiled }
         let matched = if keep_identity {
             saved.matches_borrowed(
                 entry.workspace,
                 entry.frame,
-                entry.floating,
+                placement,
                 entry.tile,
                 entry.document,
                 entry.title,
@@ -595,7 +599,7 @@ priv fn MemoryRecording.matches_saved(
             saved.matches_borrowed(
                 entry.workspace,
                 entry.frame,
-                entry.floating,
+                placement,
                 entry.tile,
                 .None,
                 .None,

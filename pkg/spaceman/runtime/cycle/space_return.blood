@@ -847,7 +847,7 @@ priv fn DepartedSpaces.apply_snapshot_restore(
             runtime.workspaces.with_engine(workspace) { engine =>
                 engine.remember_insertion_focus(focused)
             }
-            if runtime.workspaces.deck(workspace).is_monocle() {
+            if runtime.workspaces.deck(workspace) is .Monocle {
                 runtime.workspaces.remember_focus(workspace, focused)
             }
         }

@@ -25,10 +25,6 @@ pub struct UiSwitcherSnapshot {
     pub displays: Vec<UiSwitcherDisplay> = []
 }
 
-pub fn UiSwitcherSnapshot.default() -> UiSwitcherSnapshot {
-    UiSwitcherSnapshot {}
-}
-
 impl std.Default for UiSwitcherSnapshot {
     fn default() -> UiSwitcherSnapshot { UiSwitcherSnapshot {} }
 }
@@ -132,10 +128,6 @@ pub struct UiSwitcherState {
     pub apps: Vec<UiSwitcherApp> = []
     /// The snapshot the session chooses from.
     pub snapshot: UiSwitcherSnapshot = UiSwitcherSnapshot {}
-}
-
-pub fn UiSwitcherState.default() -> UiSwitcherState {
-    UiSwitcherState {}
 }
 
 impl std.Default for UiSwitcherState {

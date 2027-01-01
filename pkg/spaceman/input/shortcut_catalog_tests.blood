@@ -245,7 +245,7 @@ test "shortcut catalog workspace_switch_hint and defaults-off behavior" {
 }
 
 test "shortcut recorder resolves modifiers, cancel, unbind, keypad, number row, and layout keys" {
-    let none = Modifiers.default()
+    let none = Modifiers {}
     let shift_only = Modifiers { shift: true }
     let alt = Modifiers.OPTION
     let ctrl_alt = Modifiers { control: true, option: true }
@@ -423,8 +423,8 @@ test "shortcut_catalog: workspace steps have no built-in chord and name their bi
             return
         }
         assert row.keycaps.is_empty()
-        assert std.text.ends_with(row.title, " on display")
-        assert !std.text.starts_with(row.title, back_row.title)
+        assert row.title.ends_with(" on display")
+        assert !row.title.starts_with(back_row.title)
     }
 
     let bound = ShortcutCatalogSuite.parse_shortcuts([("ctrl+alt+n", "switch next")])?

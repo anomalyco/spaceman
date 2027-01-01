@@ -1,13 +1,13 @@
 /// Shared filesystem, bounded process, and JSON comparison primitives for `spaceman-dev` parity runners.
 namespace spaceman_dev
 
-/// `std.sys.RawCommand` in Blood v0.0.26 has no `timeout_ns`, so raw non-UTF-8 arguments are
+/// `std.sys.RawCommand` in Blood v0.0.27 has no `timeout_ns`, so raw non-UTF-8 arguments are
 /// encoded as POSIX `%b` octal `\0NNN` escapes, decoded via `printf -v`, and passed to `exec` so
 /// `std.sys.run_bytes` owns and kills the process group on timeout.
 priv const RAW_ARG_SCRIPT: str =
     "printf -v p '%b' \"\x243\"; exec \"\x241\" \"\x242\" \"\x24p\""
 
-/// `std.sys.Stream` in Blood v0.0.26 has no `Fd` or `ClosedPipe` variant. The right-hand subshell
+/// `std.sys.Stream` in Blood v0.0.27 has no `Fd` or `ClosedPipe` variant. The right-hand subshell
 /// closes its read end (`0<&-`) before touching the ready marker so the left-hand subshell always
 /// execs `binary` with stdout wired to an already-closed pipe.
 priv const EPIPE_PRE_CLOSED_SCRIPT: str =

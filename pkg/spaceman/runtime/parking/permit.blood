@@ -43,14 +43,6 @@ pub fn ParkPermit.window(permit: ParkPermit) -> spaceman.PhysicalWindowId {
     permit.window
 }
 
-pub fn ParkPermit.target(permit: ParkPermit) -> spaceman.Rect {
-    permit.target
-}
-
-pub fn ParkPermit.recovery(permit: ParkPermit) -> spaceman.Rect {
-    permit.recovery
-}
-
 /// Consumed exclusively by `Backend.set_parked_position` implementations.
 pub fn ParkPermit.into_write(move permit: ParkPermit) -> ParkPermit.Write {
     match move permit {

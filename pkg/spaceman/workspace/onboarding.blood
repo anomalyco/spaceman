@@ -344,7 +344,7 @@ priv fn OnboardingPlan.category_role(category: str) -> OnboardingPlan.Role {
         "social-networking" | "business" => .Chat
         "productivity" | "graphics-design" | "photography" | "reference" | "education" | "finance" | "news" | "medical" | "lifestyle" => .Docs
         "music" | "video" | "entertainment" | "sports" => .Media
-        _ => if std.text.ends_with(kind, "games") { .Media } else { .Other }
+        _ => if kind.ends_with("games") { .Media } else { .Other }
     }
 }
 

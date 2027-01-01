@@ -17,12 +17,8 @@ pub struct LiveInput {
     pub command_tab: str = ""
 }
 
-pub fn LiveInput.default() -> LiveInput {
-    LiveInput {}
-}
-
 impl std.Default for LiveInput {
-    fn default() -> LiveInput { LiveInput.default() }
+    fn default() -> LiveInput { LiveInput {} }
 }
 
 /// Record from `command-tab.json` showing that Spaceman turned native Command-Tab off and which

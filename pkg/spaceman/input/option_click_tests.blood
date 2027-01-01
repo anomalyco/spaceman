@@ -449,7 +449,7 @@ test "option_click respects option_key and option_side" {
     let windows: Vec<HitWindow> = [
         sample_option_app_window(SAMPLE_OPTION_OTHER_PID, 0, Rect.new(100, 100, 800, 600)),
     ]
-    let sides: [OptionSide; 5] = [.None, .Left, .Right, .Both, .Unknown]
+    let sides: [OptionSide; 5] = [.Neither, .Left, .Right, .Both, .Unknown]
     for side in sides {
         let both_context = OptionClickContext {
             enabled: true

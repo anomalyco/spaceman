@@ -22,7 +22,7 @@ priv fn swipe_test_sample(
         natural_scroll: direction is .Natural
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(pts, began, .None, ids)
+        report: spaceman.TouchReport.new(pts, began, .Steady, ids)
     }
 }
 
@@ -95,7 +95,7 @@ test "SwipeGate does not emit redundant Hold note on empty partial report" {
         natural_scroll: false
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(empty, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(empty, 0, .Steady, no_ids)
     }
     let outcome = gate.sample(partial)
     assert outcome.step is .None
@@ -123,7 +123,7 @@ test "SwipeGate resets in-band on tap_reset sample" {
         pointer_pressed: false
         pointer_released: false
         tap_reset: true
-        report: spaceman.TouchReport.new(empty, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(empty, 0, .Steady, no_ids)
     }
     let outcome = gate.sample(reset_sample)
     assert outcome.step is .None
@@ -153,7 +153,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: true
         pointer_released: false
-        report: spaceman.TouchReport.new(empty, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(empty, 0, .Steady, no_ids)
     }
     let _ = gate.sample(right_down)
     assert gate.sample(swipe_test_sample(3.03, 0.7, 0, .Natural, .Up)).step is .None
@@ -168,7 +168,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(start_pts, 3, .None, no_ids)
+        report: spaceman.TouchReport.new(start_pts, 3, .Steady, no_ids)
     }
     let fresh_move = TouchSample {
         at_sec: 3.15
@@ -177,7 +177,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(move_pts, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(move_pts, 0, .Steady, no_ids)
     }
     let _ = gate.sample(fresh_start)
     assert gate.sample(fresh_move).step is .Some(_)
@@ -193,7 +193,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: true
         pointer_released: false
-        report: spaceman.TouchReport.new(empty, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(empty, 0, .Steady, no_ids)
     }
     let _ = gate2.sample(left_down)
     let empty_up = TouchSample {
@@ -203,7 +203,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(empty, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(empty, 0, .Steady, no_ids)
     }
     let _ = gate2.sample(empty_up)
     let retry_start = TouchSample {
@@ -213,7 +213,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(start_pts, 3, .None, no_ids)
+        report: spaceman.TouchReport.new(start_pts, 3, .Steady, no_ids)
     }
     let retry_move = TouchSample {
         at_sec: 4.15
@@ -222,7 +222,7 @@ test "SwipeGate only latches cached_pointer_down when button_down is set and cle
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(move_pts, 0, .None, no_ids)
+        report: spaceman.TouchReport.new(move_pts, 0, .Steady, no_ids)
     }
     let _ = gate2.sample(retry_start)
     assert gate2.sample(retry_move).step is .Some(_)
@@ -255,7 +255,7 @@ test "SwipeGate restores latched scroll direction after stale-gap and replacemen
         natural_scroll: false
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(swipe_test_three(0.2), 3, .None, new_ids)
+        report: spaceman.TouchReport.new(swipe_test_three(0.2), 3, .Steady, new_ids)
     }
     let replace_move = TouchSample {
         at_sec: 10.10
@@ -264,7 +264,7 @@ test "SwipeGate restores latched scroll direction after stale-gap and replacemen
         natural_scroll: true
         pointer_pressed: false
         pointer_released: false
-        report: spaceman.TouchReport.new(swipe_test_three(0.6), 0, .None, new_ids)
+        report: spaceman.TouchReport.new(swipe_test_three(0.6), 0, .Steady, new_ids)
     }
     assert gate2.sample(replace_start).step is .None
     let replaced = gate2.sample(replace_move)
@@ -288,7 +288,7 @@ priv fn SwipeGateParitySuite.fingers(x: f64, y: f64, count: u64) -> Vec<(f64, f6
 
 priv fn SwipeGateParitySuite.touching(touches: [(f64, f64)], began: u64) -> spaceman.TouchReport {
     let no_ids: [u64; 0] = []
-    spaceman.TouchReport.new(touches, began, .None, no_ids)
+    spaceman.TouchReport.new(touches, began, .Steady, no_ids)
 }
 
 priv fn SwipeGateParitySuite.sweep(
@@ -563,7 +563,7 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
     assert gate.should_suppress_scroll(0.012, spaceman.ScrollEvent {
         is_continuous: true
         phase: .Began
-        momentum: .None
+        momentum: .Idle
         delta_x: -14.0
         delta_y: 1.0
     })
@@ -573,7 +573,7 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
     assert gate.should_suppress_scroll(0.025, spaceman.ScrollEvent {
         is_continuous: true
         phase: .Changed
-        momentum: .None
+        momentum: .Idle
         delta_x: -18.0
         delta_y: 2.0
     })
@@ -585,14 +585,14 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
     assert gate.report_event(0.06, lift, .Up) is .None
     assert gate.should_suppress_scroll(0.10, spaceman.ScrollEvent {
         is_continuous: true
-        phase: .None
+        phase: .Idle
         momentum: .Continue
         delta_x: -9.0
         delta_y: 0.0
     })
     assert gate.should_suppress_scroll(0.30, spaceman.ScrollEvent {
         is_continuous: true
-        phase: .None
+        phase: .Idle
         momentum: .End
         delta_x: 0.0
         delta_y: 0.0
@@ -602,12 +602,12 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
     // All-new two-finger identities after a missed lift and landing disarm at 0 ms.
     let first_ids: [u64; 3] = [1u64, 2u64, 3u64]
     let second_ids: [u64; 2] = [4u64, 5u64]
-    let start_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.6, 0.5, 3), 3, .None, first_ids)
+    let start_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.6, 0.5, 3), 3, .Steady, first_ids)
     assert gate.report_event(0.50, start_report, .Up) is .None
-    let fire_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.4, 0.5, 3), 0, .None, first_ids)
+    let fire_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.4, 0.5, 3), 0, .Steady, first_ids)
     assert gate.report_event(0.53, fire_report, .Up) == .Some(.Step { swipe: .Left, fingers: .Three })
     assert gate.is_scroll_armed()
-    let fresh_two = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.5, 0.5, 2), 0, .None, second_ids)
+    let fresh_two = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.5, 0.5, 2), 0, .Steady, second_ids)
     assert gate.report_event(0.56, fresh_two, .Up) is .None
     assert !gate.is_scroll_armed()
 
@@ -626,7 +626,7 @@ priv fn SwipeGateParitySuite.horiz(
     spaceman.ScrollEvent {
         is_continuous: true
         phase
-        momentum: .None
+        momentum: .Idle
         delta_x
         delta_y: 0.0
     }
@@ -638,7 +638,7 @@ priv fn SwipeGateParitySuite.coast(
 ) -> spaceman.ScrollEvent {
     spaceman.ScrollEvent {
         is_continuous: true
-        phase: .None
+        phase: .Idle
         momentum
         delta_x
         delta_y: 0.0
@@ -715,14 +715,14 @@ test "swipes: scrub mode fails open on cancel pointer drag fresh two finger scro
     let start = spaceman.TouchReport.new(
         SwipeGateParitySuite.fingers(0.70, 0.5, 3),
         3,
-        .None,
+        .Steady,
         first_ids,
     )
     assert gate.report_event(2.0, start, .Up) is .None
     let moved = spaceman.TouchReport.new(
         SwipeGateParitySuite.fingers(0.40, 0.5, 3),
         0,
-        .None,
+        .Steady,
         first_ids,
     )
     assert gate.report_event(2.02, moved, .Up)
@@ -730,7 +730,7 @@ test "swipes: scrub mode fails open on cancel pointer drag fresh two finger scro
     let fresh = spaceman.TouchReport.new(
         SwipeGateParitySuite.fingers(0.70, 0.5, 3),
         3,
-        .None,
+        .Steady,
         second_ids,
     )
     assert gate.report_event(2.10, fresh, .Up) == .Some(.Scrub { event: .Cancel })
@@ -749,14 +749,14 @@ test "swipes: scrub motionless pause then peel off commits while fresh two finge
     let land = spaceman.TouchReport.new(
         SwipeGateParitySuite.fingers(0.75, 0.5, 3),
         3,
-        .None,
+        .Steady,
         ids_three,
     )
     assert gate.report_event(0.0, land, .Up) is .None
     let move_one = spaceman.TouchReport.new(
         SwipeGateParitySuite.fingers(0.45, 0.5, 3),
         0,
-        .None,
+        .Steady,
         ids_three,
     )
     assert gate.report_event(0.02, move_one, .Up)
@@ -785,14 +785,14 @@ test "swipes: scrub motionless pause then peel off commits while fresh two finge
         let s_land = spaceman.TouchReport.new(
             SwipeGateParitySuite.fingers(0.75, 0.5, 3),
             3,
-            .None,
+            .Steady,
             scrub_ids,
         )
         assert gate.report_event(start, s_land, .Up) is .None
         let s_move = spaceman.TouchReport.new(
             SwipeGateParitySuite.fingers(0.45, 0.5, 3),
             0,
-            .None,
+            .Steady,
             scrub_ids,
         )
         assert gate.report_event(start + 0.02, s_move, .Up)
@@ -801,7 +801,7 @@ test "swipes: scrub motionless pause then peel off commits while fresh two finge
         let two = spaceman.TouchReport.new(
             SwipeGateParitySuite.fingers(0.50, 0.5, 2),
             2,
-            .None,
+            .Steady,
             scroll_ids,
         )
         assert gate.report_event(at, two, .Up) == .Some(.Scrub { event: .Cancel })

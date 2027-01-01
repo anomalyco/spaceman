@@ -49,7 +49,7 @@ priv fn gesture_active_drag_outline(
     if workspaces.workspace_of(gesture.window) != .Some(gesture.workspace) {
         return .None
     }
-    let source_is_monocle = workspaces.deck(gesture.workspace).is_monocle()
+    let source_is_monocle = workspaces.deck(gesture.workspace) is .Monocle
     if !source_is_monocle && started_in_fullscreen {
         return .None
     }
@@ -312,7 +312,7 @@ priv fn resize_window(
     }
     let output = output_for(runtime.workspaces, workspace, outputs)
     let settings = layout_settings(runtime, output)
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         // Fullscreen Layout has no split to resize: the tile keeps its display-sized frame once the
         // button is released.
         let current_source: Option<spaceman.WorkspaceId> = match phase {

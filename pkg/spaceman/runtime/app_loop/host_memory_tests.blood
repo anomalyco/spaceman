@@ -328,7 +328,7 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
     }
 
     fn set_control_stopping(next: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.control_stopping = next.is_on() }
+        state.with_mutex { mut s => s.control_stopping = next is .On }
     }
 
     fn send_worker(move command: WorkerCommand) -> bool {
@@ -359,7 +359,7 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
     }
 
     fn set_cancelled(next: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.cancelled = next.is_on() }
+        state.with_mutex { mut s => s.cancelled = next is .On }
     }
 
     // --- LoopHost: background probe and post-skip pause marker ---
@@ -948,7 +948,7 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
     }
 
     fn set_trusted(next: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.trusted = next.is_on() }
+        state.with_mutex { mut s => s.trusted = next is .On }
     }
 
     fn set_outputs(move next: DisplayOutputs) {
@@ -973,7 +973,7 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
     }
 
     fn set_worker_disconnected(next: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.worker_disconnected = next.is_on() }
+        state.with_mutex { mut s => s.worker_disconnected = next is .On }
     }
 }
 
@@ -1006,7 +1006,7 @@ priv fn fake_app_loop_input_state_new() -> FakeAppLoopInputState {
         secure: false
         holder: .None
         pointer: spaceman.InputPort.PointerModifiers {
-            modifiers: spaceman.Modifiers.default()
+            modifiers: spaceman.Modifiers {}
             mouse: .Up
         }
         logs: []
@@ -1164,7 +1164,7 @@ pub layer AppLoopInputPort.Memory: spaceman.InputPort, AppLoopInputPort.TestCont
     }
 
     fn set_secure_input(next: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.secure = next.is_on() }
+        state.with_mutex { mut s => s.secure = next is .On }
     }
 
     fn set_secure_holder(holder: Option<spaceman.SecureInputHolder>) {
@@ -1209,7 +1209,7 @@ priv fn app_loop_test_ok_status(move active: Vec<spaceman.WorkspaceId>) -> Worke
     status.active = move active
     .Status {
         result: .Ok(move status)
-        focus_cues: UiFocusCues.default()
+        focus_cues: UiFocusCues {}
         scrub_displays: .None
         switcher: .None
     }
@@ -1257,9 +1257,9 @@ priv fn app_loop_test_settle_boot(
 priv fn app_loop_test_assert_healthy_logs(logs: [str]) {
     for line in logs {
         let lower = std.text.ascii_lower_str(line)
-        assert !std.text.contains(lower, "panic")
-        assert !std.text.contains(lower, "error")
-        assert !std.text.contains(lower, "fatal")
+        assert !lower.contains("panic")
+        assert !lower.contains("error")
+        assert !lower.contains("fatal")
     }
 }
 
@@ -1512,9 +1512,9 @@ priv fn app_loop_test_run_e2e_pump(
             assert false
             return
         }
-        assert std.text.contains(debug_json, "\"displays\"")
-        assert !std.text.contains(debug_json, secret_title)
-        assert !std.text.contains(debug_json, secret_document)
+        assert debug_json.contains("\"displays\"")
+        assert !debug_json.contains(secret_title)
+        assert !debug_json.contains(secret_document)
 
         // Switch to workspace 2 through `ctl` so the window is parked durably.
         LoopHost.TestControl.push_control(
@@ -1570,7 +1570,7 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
         status.window_overlay = .Some(snapshot.clone())
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move status)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -1583,7 +1583,7 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
 
         // Release chord -> Hide.
         AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
-            modifiers: spaceman.Modifiers.default()
+            modifiers: spaceman.Modifiers {}
             mouse: .Up
         })
         assert agent.tick() == .Continue
@@ -1606,7 +1606,7 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
 priv fn app_loop_test_error_status(move error: Error) -> WorkerResult {
     .Status {
         result: .Err(move error)
-        focus_cues: UiFocusCues.default()
+        focus_cues: UiFocusCues {}
         scrub_displays: .None
         switcher: .None
     }
@@ -1709,7 +1709,7 @@ priv fn app_loop_test_snapshot_status(
     status.workspace_snapshot = move snapshot
     .Status {
         result: .Ok(move status)
-        focus_cues: UiFocusCues.default()
+        focus_cues: UiFocusCues {}
         scrub_displays: .None
         switcher: .None
     }

@@ -234,7 +234,7 @@ priv fn recall_place_in_node(
             let (w_existing, w_new) = recall_pair_weights(steps[cursor].share_bps, matched_bps)
             let built = recall_split_two(
                 steps[cursor].axis,
-                steps[cursor].auto_axis,
+                if steps[cursor].auto_axis { .Auto } else { .Fixed },
                 order,
                 slot,
                 w_new,
@@ -339,7 +339,7 @@ priv fn recall_place_in_node(
                         return (
                             recall_split_two(
                                 steps[cursor].axis,
-                                steps[cursor].auto_axis,
+                                if steps[cursor].auto_axis { .Auto } else { .Fixed },
                                 order,
                                 slot,
                                 w_new,
@@ -382,7 +382,7 @@ priv fn recall_place_in_node(
                 let (w_existing, w_new) = recall_pair_weights(steps[cursor].share_bps, matched_bps)
                 let built = recall_split_two(
                     steps[cursor].axis,
-                    steps[cursor].auto_axis,
+                    if steps[cursor].auto_axis { .Auto } else { .Fixed },
                     order,
                     slot,
                     w_new,
@@ -739,7 +739,7 @@ priv fn recall_normalize_split_weights(move children: Vec<LayoutChild>) -> Vec<L
 
 priv fn recall_split_two(
     axis: Axis,
-    auto_axis: bool,
+    axis_mode: SplitAxisMode,
     order: RecallPairOrder,
     slot: SlotId,
     w_new: u32,
@@ -748,7 +748,7 @@ priv fn recall_split_two(
 ) -> LayoutNode {
     .Split {
         axis
-        auto_axis
+        auto_axis: axis_mode is .Auto
         children: recall_ordered_pair(order, slot, w_new, move existing, w_existing)
     }
 }

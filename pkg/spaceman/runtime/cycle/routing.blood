@@ -102,7 +102,7 @@ priv fn route_before_reconcile(
             _ => {}
         }
         if policy.visible_workspaces.contains(target)
-            && runtime.workspaces.deck(target).is_monocle()
+            && runtime.workspaces.deck(target) is .Monocle
         {
             policy.fullscreen_hud = .Some(target)
         }

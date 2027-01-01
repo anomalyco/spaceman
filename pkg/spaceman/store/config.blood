@@ -85,9 +85,9 @@ priv fn parse_config_for_path(path: str, source: str) -> spaceman.config.Config 
     }
 }
 
-priv fn decode_config_utf8(shown: str, bytes: Vec<u8>) -> str fails { Error } {
+priv fn decode_config_utf8(shown: str, bytes: [u8]) -> str fails { Error } {
     try {
-        std.text.from_utf8(bytes)?
+        std.text.from_utf8_slice(bytes)?
     } catch {
         std.Malformed { .. } => fail Error {
             kind: .Invalid
@@ -103,7 +103,7 @@ pub fn load_config_at(path: str) -> spaceman.config.Config needs { std.sys.Fs } 
     } catch {
         error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
     }
-    let source = decode_config_utf8(path, bytes)?
+    let source = decode_config_utf8(path, bytes.view_of())?
     parse_config_for_path(path, source)?
 }
 
@@ -117,7 +117,7 @@ pub fn load_config_os_at(
     } catch {
         error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
     }
-    let source = decode_config_utf8(shown, bytes)?
+    let source = decode_config_utf8(shown, bytes.view_of())?
     parse_config_for_path(shown, source)?
 }
 
@@ -144,7 +144,7 @@ pub fn read_config_source_at(path: str) -> Option<str> needs { std.sys.Fs } fail
     let .Some(bytes) = move maybe_bytes else {
         return .None
     }
-    .Some(decode_config_utf8(path, bytes)?)
+    .Some(decode_config_utf8(path, bytes.view_of())?)
 }
 
 @derive(Copy, Eq)
@@ -157,7 +157,7 @@ priv enum ConfigWritePolicy {
 /// [`write_config_atomic`], preserving the symlink-depth message encoded in `error.path` and
 /// otherwise delegating to [`format_os_error`].
 pub fn format_config_error(error: std.sys.IoError) -> str {
-    if error.kind is .Invalid && std.text.starts_with(error.path, SYMLINK_DEPTH_PREFIX) {
+    if error.kind is .Invalid && error.path.starts_with(SYMLINK_DEPTH_PREFIX) {
         return error.path.clone()
     }
     format_os_error(error)

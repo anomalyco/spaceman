@@ -66,7 +66,7 @@ priv fn switch_for_offscreen_modal(
     move outputs: DisplayOutputs,
     dialog: spaceman.PhysicalWindowId,
 ) -> CycleStatus needs { Backend } fails { Error } {
-    switch_impl(
+    execute_workspace_switch(
         mut runtime,
         workspace,
         move outputs,
@@ -172,7 +172,7 @@ priv fn rescue_switch_modals(
     } else {
         prune_parked_app_dialogs(mut runtime, .Some(outputs))
         clear_departure_guard_for_returning_apps(mut runtime, rescue_apps)
-        modal_rescue_offscreen_app_windows_inner(
+        rescue_offscreen_app_windows_filtered(
             mut runtime,
             rescue_apps,
             outputs,
@@ -181,7 +181,7 @@ priv fn rescue_switch_modals(
         )
     }
     let ModalRescueOutcome { failed, confirmed, .. } = move batch
-    // If `modal_rescue_offscreen_app_windows_inner` did not attempt the explicit follow target
+    // If `rescue_offscreen_app_windows_filtered` did not attempt the explicit follow target
     // (parent closed/set aside during reveal, or skipped by `parked_app_dialogs`), validate
     // and rescue the focused dialog itself onto `output` without adding `dialog.app` to
     // `recently_restored_apps` or touching any sibling windows parked on other workspaces.
@@ -319,7 +319,7 @@ priv fn rescue_blocking_modals(
             eligible_parents: move filter_parents
             explicit_modal: offscreen_modal
         }
-        let batch = modal_rescue_offscreen_app_windows_inner(
+        let batch = rescue_offscreen_app_windows_filtered(
             mut runtime,
             rescue_apps,
             outputs,

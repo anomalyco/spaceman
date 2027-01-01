@@ -244,8 +244,8 @@ priv fn parse_doctor_hours(raw_hours: str) -> Option<u64> needs { std.sys.Stdio 
     }
 }
 
-priv fn run_replay_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { Error } {
-    let path = std.path.OsPath.from_bytes(raw_path.view_of())
+priv fn run_replay_path(raw_path: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_bytes(raw_path)
     let shown = path.to_str_lossy()
     let bytes = try {
         std.sys.Fs.read_os(path)?
@@ -274,8 +274,8 @@ priv fn run_replay_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.Fs } f
     }
 }
 
-priv fn run_config_check_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { Error } {
-    let path = std.path.OsPath.from_bytes(raw_path.view_of())
+priv fn run_config_check_path(raw_path: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_bytes(raw_path)
     try {
         let _ = spaceman.store.load_config_os_at(path)?
     } catch {
@@ -284,8 +284,8 @@ priv fn run_config_check_path(raw_path: std.bytes.Bytes) -> str needs { std.sys.
     "configuration is valid"
 }
 
-priv fn is_raw_help_flag(raw: std.bytes.Bytes) -> bool {
-    match try raw.to_str() {
+priv fn is_raw_help_flag(raw: [u8]) -> bool {
+    match try std.text.from_utf8_slice(raw) {
         .Ok(text) => is_help_flag(text)
         .Err(_) => false
     }
@@ -327,12 +327,12 @@ priv fn prepare_invocation_with_version(
     }
 
     // Preserve lossless raw OS paths for `replay <path>` and `config-check <path>`.
-    if args.len() == 2 && !is_raw_help_flag(args[1]) {
+    if args.len() == 2 && !is_raw_help_flag(args[1].view_of()) {
         if command == "replay" {
-            return .Handled { exit_code: emit_command_result(try run_replay_path(args[1])) }
+            return .Handled { exit_code: emit_command_result(try run_replay_path(args[1].view_of())) }
         }
         if command == "config-check" {
-            return .Handled { exit_code: emit_command_result(try run_config_check_path(args[1])) }
+            return .Handled { exit_code: emit_command_result(try run_config_check_path(args[1].view_of())) }
         }
     }
 
@@ -366,17 +366,10 @@ priv fn finish_unmatched_command(executable: str, command: str) -> u8 needs { st
     2
 }
 
-/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) using `"spaceman"` as executable.
+/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) with an optional `executable` name.
 pub fn run_raw(
     args: [std.bytes.Bytes],
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    run_raw_as("spaceman", args)
-}
-
-/// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) with an explicit `executable` name.
-pub fn run_raw_as(
-    executable: str,
-    args: [std.bytes.Bytes],
+    executable: str = "spaceman",
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (command, rest) = match prepare_invocation(executable, args) {
         .Handled { exit_code } => return exit_code
@@ -539,7 +532,7 @@ priv fn run_live_macos_with_version(
 }
 
 /// Runs the CLI against raw OS-byte argv (excluding `argv[0]`) with live control-socket and macOS
-/// platform services. On non-macOS targets, delegates directly to `run_raw_as` so all 9 macOS-only
+/// platform services. On non-macOS targets, delegates directly to `run_raw` so all 9 macOS-only
 /// commands remain absent and exit `2`.
 pub fn run_live_as(
     executable: str,
@@ -556,10 +549,7 @@ pub fn run_live_as(
     spaceman.macos.Platform,
 } {
     if !(std.os.target() is .MacOs) {
-        if executable == "spaceman" {
-            return run_raw(args)
-        }
-        return run_raw_as(executable, args)
+        return run_raw(args, executable)
     }
 
     let version = if is_version_or_root_help_invocation(args) {

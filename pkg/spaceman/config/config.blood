@@ -71,7 +71,7 @@ priv struct AppSettings {
 
 priv fn AppSettings.default() -> AppSettings {
     AppSettings {
-        trackpad_swipe_threshold: spaceman.Swipe.Threshold.default()
+        trackpad_swipe_threshold: spaceman.Swipe.Threshold.normal()
     }
 }
 
@@ -259,7 +259,7 @@ priv fn validate_swipe_threshold(raw: SettingsDocument) -> spaceman.Swipe.Thresh
         } catch {
             spaceman.Swipe.Error { message } => fail Error { kind: .Invalid, message }
         }
-        .None => spaceman.Swipe.Threshold.default()
+        .None => spaceman.Swipe.Threshold.normal()
     }
 }
 
@@ -904,7 +904,7 @@ priv fn WindowMatcher.matches_with(
             lower_title = .Some(spaceman.lowercased_unicode(actual))
         }
         if lower_title is .Some(lowered) {
-            return std.text.contains(lowered, needle)
+            return lowered.contains(needle)
         }
         return false
     }

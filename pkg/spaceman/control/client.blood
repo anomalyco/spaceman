@@ -197,7 +197,7 @@ pub fn Subscription.close(move subscription: Subscription) needs { std.sys.Net, 
 }
 
 priv fn validate_one_shot_command(command: str) fails { Error } {
-    if std.text.contains(command, "\n") {
+    if command.contains("\n") {
         fail Error { kind: .Framing, message: "control command must not contain a newline" }
     }
     if command.len() >= MAX_REQUEST_BYTES {

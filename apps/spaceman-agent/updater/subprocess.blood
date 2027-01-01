@@ -267,7 +267,7 @@ priv fn read_stage_command() -> str needs { std.sys.Stdio } {
     }
     let end = text.find("\n") ?? text.len()
     let first_line = text[0u64..end].clone()
-    std.text.trim(first_line)
+    first_line.trim()
 }
 
 priv fn build_release_install(

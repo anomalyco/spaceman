@@ -155,37 +155,37 @@ test "CommandTab.validate_marker_path and parse_watchdog_args enforce strict pat
     let plain = CommandTab.parse_watchdog_args([
         "--symbolic-hotkey-watchdog",
         "/private/tmp/command-tab.json",
-    ])
-    assert plain == .Ok(CommandTab.WatchdogOptions {
+    ])?
+    assert plain == CommandTab.WatchdogOptions {
         marker_path: "/private/tmp/command-tab.json"
         dry_run_record: .None
-    })
+    }
 
     let dry = CommandTab.parse_watchdog_args([
         "--symbolic-hotkey-watchdog",
         "/private/tmp/command-tab.json",
         "--dry-run-record",
         "/private/tmp/restored.log",
-    ])
-    assert dry == .Ok(CommandTab.WatchdogOptions {
+    ])?
+    assert dry == CommandTab.WatchdogOptions {
         marker_path: "/private/tmp/command-tab.json"
         dry_run_record: .Some("/private/tmp/restored.log")
-    })
+    }
 
-    assert CommandTab.parse_watchdog_args([]).is_err()
-    assert CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog"]).is_err()
-    assert CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog", "rel"]).is_err()
-    assert CommandTab.parse_watchdog_args([
+    assert (try CommandTab.parse_watchdog_args([])).is_err()
+    assert (try CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog"])).is_err()
+    assert (try CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog", "rel"])).is_err()
+    assert (try CommandTab.parse_watchdog_args([
         "--symbolic-hotkey-watchdog",
         "/private/tmp/command-tab.json",
         "--dry-run-record",
-    ]).is_err()
-    assert CommandTab.parse_watchdog_args([
+    ])).is_err()
+    assert (try CommandTab.parse_watchdog_args([
         "--symbolic-hotkey-watchdog",
         "/private/tmp/command-tab.json",
         "--unknown",
         "/private/tmp/restored.log",
-    ]).is_err()
+    ])).is_err()
 }
 
 test "CommandTab arm and recovery decoders match oracle wording and status codes" {
@@ -346,7 +346,7 @@ test "native command-tab key mapping and marker parser match Blood" {
             CommandTab.LetterKeys.empty(),
         ]
         for letters in layouts {
-            let raw = letters.to_raw()
+            let raw = letters.raw()
             let shifts: [u8; 2] = [0u8, 1u8]
             let code: i64 = -1i64
             while code <= 128i64 {

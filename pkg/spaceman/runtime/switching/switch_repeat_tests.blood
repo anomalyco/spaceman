@@ -23,7 +23,7 @@ priv enum SwitchRepeatSuite.SecondaryPlacement {
 }
 
 priv fn SwitchRepeatSuite.named(text: str) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.parse(text)) {
+    match try spaceman.WorkspaceId.parse(text) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -65,7 +65,7 @@ priv fn SwitchRepeatSuite.run_clean(
 priv fn SwitchRepeatSuite.observe_cycle(
     mut runtime: WorkspaceRuntime,
 ) -> CycleStatus needs { Backend } {
-    match (try cycle_workspace(mut runtime, test_outputs())) {
+    match try cycle_workspace(mut runtime, test_outputs()) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -159,7 +159,7 @@ priv fn SwitchRepeatSuite.report_focus(
 }
 
 priv fn SwitchRepeatSuite.deck_for(fullscreen: spaceman.ToggleState) -> spaceman.DeckMode {
-    if fullscreen.is_on() { .Monocle } else { .Split }
+    if fullscreen is .On { .Monocle } else { .Split }
 }
 
 priv fn SwitchRepeatSuite.stale_focus_setup(
@@ -177,7 +177,7 @@ priv fn SwitchRepeatSuite.stale_focus_setup(
     test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
     test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
     test_bind(mut runtime, spaceman.WorkspaceId.two(), other)
-    if fullscreen.is_on() {
+    if fullscreen is .On {
         let _ = SwitchRepeatSuite.press(mut runtime, .ToggleFullscreenLayout)
     }
     let _ = SwitchRepeatSuite.press(mut runtime, .Focus { direction: .Right })
@@ -238,7 +238,7 @@ priv fn SwitchRepeatSuite.side_by_side() -> DisplayOutputs {
         displays.push(move display)
         bounds.push(test_rect(rect.x, rect.y - 30, rect.width, rect.height + 30))
     }
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -669,7 +669,7 @@ test "switch_repeat: repeat press toggles between lone fullscreen tile and float
         let _ = SwitchRepeatSuite.press(mut runtime, .SwitchWorkspace { workspace: four })
         assert test_focused() == .Some(tile)
         let _ = SwitchRepeatSuite.press(mut runtime, .ToggleFullscreenLayout)
-        assert runtime.workspaces.deck(four).is_monocle()
+        assert runtime.workspaces.deck(four) is .Monocle
 
         let _ = SwitchRepeatSuite.press(mut runtime, .SwitchWorkspace { workspace: four })
         assert test_focused() == .Some(floating)

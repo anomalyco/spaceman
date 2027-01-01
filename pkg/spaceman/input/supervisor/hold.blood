@@ -152,7 +152,7 @@ pub fn InputSupervisor.hold(
         .Some(next) => return InputSupervisor.replace_table(mut supervisor, move next)
         .None => ()
     }
-    match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+    match try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts) {
         .Ok(plan) => supervisor_reregister(mut supervisor, move plan)
         .Err(error) => {
             let message = "Hotkeys unavailable: ${error.message}"
@@ -207,7 +207,7 @@ priv fn InputSupervisor.replace_table(
     mut supervisor: InputSupervisor,
     move next: Shortcuts,
 ) -> InputSupervisor.Upkeep needs { InputPort } {
-    let planned = match (try InputPort.plan(supervisor.workspaces.view_of(), next)) {
+    let planned = match try InputPort.plan(supervisor.workspaces.view_of(), next) {
         .Ok(plan) => move plan
         .Err(error) => {
             if supervisor.keys is .Live {
@@ -216,7 +216,7 @@ priv fn InputSupervisor.replace_table(
             return InputSupervisor.restore_table(mut supervisor, move error.message)
         }
     }
-    match (try supervisor_register(mut supervisor, move planned, "reloaded")) {
+    match try supervisor_register(mut supervisor, move planned, "reloaded") {
         .Ok(_) => {
             supervisor.shortcuts = move next
             .Applied
@@ -229,14 +229,14 @@ priv fn InputSupervisor.restore_table(
     mut supervisor: InputSupervisor,
     move rejected: str,
 ) -> InputSupervisor.Upkeep needs { InputPort } {
-    let plan = match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+    let plan = match try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts) {
         .Ok(planned) => move planned
         .Err(error) => {
             InputPort.log("hotkeys: could not restore the previous shortcuts: ${error.message}")
             return .RejectedLost { error: move error.message, rejected: move rejected }
         }
     }
-    match (try supervisor_register(mut supervisor, move plan, "reloaded")) {
+    match try supervisor_register(mut supervisor, move plan, "reloaded") {
         .Ok(_) => .Rejected { reason: move rejected }
         .Err(error) => {
             InputPort.log("hotkeys: could not restore the previous shortcuts: ${error.message}")

@@ -902,7 +902,7 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     let key_code = WireFuzz.u32_value(mut tape)
     let key_mods = WireFuzz.u32_value(mut tape)
     let key_side_raw = tape.pick(5u64).to_u8()
-    let key_side = option_side_from_wire(key_side_raw) ?? .None
+    let key_side = option_side_from_wire(key_side_raw) ?? .Neither
     let p_key = Vec.with_capacity_u8(10u64)
     wire_write_u8(mut p_key, key_sub)
     wire_write_u32(mut p_key, key_code)
@@ -1094,7 +1094,7 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
             .MenuClosed { slot } => hud_sub == SM_HUD_EV_MENU_CLOSED && slot == hud_slot
             .MenuPick { slot, workspace, action, bundle_id } => {
                 hud_sub == SM_HUD_EV_MENU_PICK && slot == hud_slot && workspace == hud_ws
-                    && action.to_raw() == hud_val && bundle_id == hud_bundle
+                    && action.raw() == hud_val && bundle_id == hud_bundle
             }
             .Drawn { slot } => hud_sub == SM_HUD_EV_DRAWN && slot == hud_slot
             .DisplayDisconnected { slot } => hud_sub == SM_HUD_EV_DISPLAY_DISCONNECTED && slot == hud_slot
@@ -1327,7 +1327,7 @@ priv fn WireFuzz.random_focus_cues(mut tape: std.Tape) -> spaceman.runtime.UiFoc
 }
 
 priv fn WireFuzz.random_status_snapshot(mut tape: std.Tape) -> StatusItem.Snapshot {
-    let snap = StatusItem.Snapshot.default()
+    let snap = StatusItem.Snapshot {}
     snap.visible = tape.bool()
     snap.automatic = tape.bool()
     snap.hud_enabled = tape.bool()
@@ -1436,7 +1436,7 @@ priv fn WireFuzz.random_onboarding_snapshot(mut tape: std.Tape) -> OnboardingWin
         2 => .Arrange
         _ => .TryIt
     }
-    snap.direction = match tape.pick(3u64) { 0 => .None, 1 => .Forward, _ => .Backward }
+    snap.direction = match tape.pick(3u64) { 0 => .Still, 1 => .Forward, _ => .Backward }
     let step_count = tape.pick(5u64).to_u8()
     snap.step_count = step_count
     snap.step_index = if step_count == 0u8 { 0u8 } else { tape.pick(step_count.to_u64()).to_u8() }

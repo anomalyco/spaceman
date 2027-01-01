@@ -3,7 +3,7 @@
 /// Uses `SyncMode.Ordered` on both the staging file and the parent directory (`fdatasync` on
 /// Linux, `F_BARRIERFSYNC` with `fsync` fallback on macOS). We publish through
 /// `AtomicFile.into_parts` instead of `AtomicFile.commit_durable` for two reasons:
-/// 1. In Blood `v0.0.22`, `commit_durable(..., .Ordered)` still flushes the parent directory via
+/// 1. In Blood `v0.0.27`, `commit_durable(..., .Ordered)` still flushes the parent directory via
 ///    `Fs.sync_dir_os`, which calls `F_FULLFSYNC` on macOS and can stall workspace switches for
 ///    seconds under unrelated disk load (tracked in `docs/blood-gaps.md`).
 /// 2. `KeepExisting` applies the existing target's exact `07777` mode bits via `set_file_mode`
@@ -75,7 +75,7 @@ priv fn publish_staged_ordered(
     existing_mode: Option<u32>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     errdefer {
-        let _ = try std.sys.Fs.remove_os(tmp)
+        std.sys.Fs.remove_os(tmp) ?? ()
     }
     let stage_err: Option<std.sys.IoError> = try {
         if existing_mode is .Some(bits) {

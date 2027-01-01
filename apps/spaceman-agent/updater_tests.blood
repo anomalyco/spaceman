@@ -57,10 +57,10 @@ priv fn updater_test_write_bytes(
 
 priv fn updater_test_read_requirement() -> Option<str> needs { std.sys.Fs } {
     if test_read_text("app/update-requirement.txt") is .Some(text) {
-        return .Some(std.text.trim(text))
+        return .Some(text.trim())
     }
     if test_read_text("../../app/update-requirement.txt") is .Some(text) {
-        return .Some(std.text.trim(text))
+        return .Some(text.trim())
     }
     .None
 }
@@ -125,7 +125,7 @@ priv fn updater_test_unpack_stored_zip(
 
 @derive(Copy, Eq)
 priv enum UpdaterTestRollbackMarker {
-    None
+    Absent
     RejectInstalled
 }
 
@@ -1258,7 +1258,7 @@ test "updater_cleanup_stale_staging_and_fetches" {
 
 @derive(Copy, Eq, Show)
 priv enum UpdaterTestConfirm {
-    None
+    Unconfirmed
     Match
     Wrong
 }
@@ -1271,7 +1271,7 @@ priv struct UpdaterTestStageCase {
     priv target_channel: Updater.Channel = .Beta
     priv target_version: str = "0.4.0-beta.2"
     priv bundle_version: Option<str> = .None
-    priv confirm: UpdaterTestConfirm = .None
+    priv confirm: UpdaterTestConfirm = .Unconfirmed
     priv host_os: str
     priv marker: UpdaterTestRollbackMarker
     priv stdin_text: str
@@ -1320,7 +1320,7 @@ priv fn updater_test_run_stage_case(
     let zip_sha = std.enc.hex_32(std.crypto.sha256(archive.view_of()))
     let zip_len = archive.len()
     let confirmed_sha256: Option<str> = match case.confirm {
-        .None => .None
+        .Unconfirmed => .None
         .Match => .Some(zip_sha.clone())
         .Wrong => .Some(TEST_SHA_B)
     }
@@ -1447,7 +1447,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "apply"
                 min_os: .Some("15.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert c_ok == 0u8
@@ -1461,7 +1461,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "discard"
                 min_os: .Some("15.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "DISCARD\n"
             })?
             assert c_disc == 0u8
@@ -1474,7 +1474,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "minos-hi"
                 min_os: .Some("26.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert c_hi == 1u8
@@ -1487,7 +1487,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "minos-miss"
                 min_os: .None
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert c_miss == 1u8
@@ -1500,7 +1500,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 min_os: .Some("15.0")
                 channel: .None
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert c_ch_miss == 1u8
@@ -1513,7 +1513,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 min_os: .Some("15.0")
                 channel: .Some("stable")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert c_ch_bad == 1u8
@@ -1540,7 +1540,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "plutil-eagain"
                 min_os: .Some("15.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 fail_plutil_key: .Some("LSMinimumSystemVersion")
             })?
@@ -1568,7 +1568,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "ditto-fail"
                 min_os: .Some("15.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 fail_ditto: true
             })?
@@ -1586,7 +1586,7 @@ test "updater_subprocess_check_and_stage_with_fakes" {
                 label: "preswap-corrupt"
                 min_os: .Some("15.0")
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 initial_retained: .Some("broken\n")
             })?
@@ -1940,9 +1940,9 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 home_channel: .Beta
                 target_channel: .Stable
                 target_version: "0.3.11"
-                confirm: .None
+                confirm: .Unconfirmed
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 initial_beta_override: .Some(.Stable)
                 expect_beta_override_after: .Some(.Stable)
@@ -1960,7 +1960,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.3.11"
                 confirm: .Wrong
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_wrong == 1u8
@@ -1977,7 +1977,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.3.11"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 initial_beta_override: .Some(.Stable)
                 expect_beta_override_after: .None
@@ -1998,7 +1998,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.0.0-dev-7"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_rust_dev == 0u8
@@ -2016,7 +2016,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.3.11"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_empty == 1u8
@@ -2032,7 +2032,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.3.11"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
                 wrong_type_plutil_key: .Some("SpacemanReleaseChannel")
             })?
@@ -2049,7 +2049,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.3.11"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_mis_s == 1u8
@@ -2064,7 +2064,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.0.0-dev-7"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_mis_d == 1u8
@@ -2078,9 +2078,9 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 home_channel: .Stable
                 target_channel: .Stable
                 target_version: "0.4.0"
-                confirm: .None
+                confirm: .Unconfirmed
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_same_miss == 1u8
@@ -2095,9 +2095,9 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_channel: .Dev
                 target_version: "0.0.0-dev-448"
                 bundle_version: .Some("0.3.11")
-                confirm: .None
+                confirm: .Unconfirmed
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_same_dev == 1u8
@@ -2113,7 +2113,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.4.0-beta.2"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_same_conf == 1u8
@@ -2131,7 +2131,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 bundle_version: .Some("0.3.11")
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_leg_ok == 0u8
@@ -2151,7 +2151,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 bundle_version: .Some("0.3.11")
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_leg_stamped == 1u8
@@ -2168,7 +2168,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 bundle_version: .Some("0.3.11")
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_leg_stable == 1u8
@@ -2183,9 +2183,9 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_channel: .Beta
                 target_version: "0.0.0-dev-448"
                 bundle_version: .Some("0.3.11")
-                confirm: .None
+                confirm: .Unconfirmed
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_leg_beta == 1u8
@@ -2200,9 +2200,9 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_channel: .Beta
                 target_version: "0.0.0-dev-448"
                 bundle_version: .Some("0.3.11")
-                confirm: .None
+                confirm: .Unconfirmed
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_leg_beta_st == 1u8
@@ -2218,7 +2218,7 @@ test "updater_subprocess_channel_switch_and_stamp_policy" {
                 target_version: "0.4.0-dev.1"
                 confirm: .Match
                 host_os: "15.4.0"
-                marker: .None
+                marker: .Absent
                 stdin_text: "APPLY\n"
             })?
             assert s_sd == 0u8
@@ -3194,7 +3194,7 @@ test "updater_same_group_and_abort_kills_grandchild" {
             ["-o", "pgid=", "-p", "$self_pid"],
             "",
         )?
-        let parent_pgid = std.text.trim(parent_out.stdout)
+        let parent_pgid = parent_out.stdout.trim()
         assert !parent_pgid.is_empty()
 
         // Under `Process.SameGroup`, a command with `timeout_ns > 0` stays in the caller's pgid.
@@ -3205,7 +3205,7 @@ test "updater_same_group_and_abort_kills_grandchild" {
             cmd.timeout_ns = 30_000_000_000u64
             let out = std.sys.Process.run_status(cmd)?
             assert out.status is .Code { code: 0 }
-            std.text.trim(out.stdout)
+            out.stdout.trim()
         }
         assert child_pgid == parent_pgid
 
@@ -3262,7 +3262,7 @@ test "updater_same_group_and_abort_kills_grandchild" {
             assert false
             return
         }
-        let gpid = std.num.parse_u64(std.text.trim(line)) ?? 0u64
+        let gpid = std.num.parse_u64(line.trim()) ?? 0u64
         assert gpid > 1u64
         assert find_newline_byte(ready.view_of()).is_some()
 

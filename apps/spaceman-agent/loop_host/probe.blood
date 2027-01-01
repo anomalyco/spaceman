@@ -20,7 +20,7 @@ priv fn apply_login_request(
         .Refresh => try spaceman.macos.Platform.login_item_status()
         .Toggle => try spaceman.macos.Platform.login_item_set(.Toggle)
         .Set { state } => {
-            let op: spaceman.macos.LoginItemOperation = if state.is_on() {
+            let op: spaceman.macos.LoginItemOperation = if state is .On {
                 .Enable
             } else {
                 .Disable

@@ -465,7 +465,7 @@ priv fn CycleReconcileOutcome.follow_hidden_focus(
     match move followed {
         .Ok(status) => status
         .Err(error) => {
-            if error.is_cancelled() {
+            if error is .Cancelled {
                 clear_suppressed_focus(mut runtime)
             } else {
                 focus_tracker_follow_failed(mut runtime.focus, follow_started)
@@ -594,7 +594,7 @@ priv fn CycleReconcileOutcome.settle_post_reconcile_focus(
                     engine.remember_insertion_focus(focused_window)
                 }
                 let is_visible = visible.any { resolved => resolved.workspace == workspace }
-                if runtime.workspaces.deck(workspace).is_monocle()
+                if runtime.workspaces.deck(workspace) is .Monocle
                     && !attempted_focus_restore.contains(workspace)
                     && is_visible
                 {
@@ -977,7 +977,7 @@ priv fn CycleReconcileOutcome.record_inserted_windows(
             server_frames,
         )
     }
-    if !inserted.is_empty() && runtime.workspaces.deck(workspace).is_monocle() {
+    if !inserted.is_empty() && runtime.workspaces.deck(workspace) is .Monocle {
         outcome.fullscreen_hud = .Some(workspace)
     }
 }

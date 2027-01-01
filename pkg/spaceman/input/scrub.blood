@@ -88,7 +88,7 @@ pub fn ScrubTracker.new(fingers: Fingers, threshold: Swipe.Threshold) -> ScrubTr
 }
 
 pub fn ScrubTracker.default() -> ScrubTracker {
-    ScrubTracker.new(.Three, Swipe.Threshold.default())
+    ScrubTracker.new(.Three, Swipe.Threshold.normal())
 }
 
 impl std.Default for ScrubTracker {
@@ -100,11 +100,6 @@ impl std.Default for ScrubTracker {
 /// Configured workspace-swipe finger count.
 pub fn ScrubTracker.fingers(tracker: ScrubTracker) -> Fingers {
     tracker.fingers
-}
-
-/// Configured half-step travel threshold.
-pub fn ScrubTracker.threshold(tracker: ScrubTracker) -> Swipe.Threshold {
-    tracker.threshold
 }
 
 /// Whether a horizontal scrub is currently engaged (HUD picker active).
@@ -173,28 +168,19 @@ priv fn ScrubTracker.finish(target_offset: i64) -> ScrubEvent {
     }
 }
 
-/// Feeds one accepted touch frame at `at` (seconds) without an explicit lift signal.
+/// Feeds one accepted touch frame at `at` (seconds); `touches` are the contacts on
+/// the trackpad, each `(x, y)` normalized in `0..=1`, and `lift` reports whether
+/// AppKit reported any contact ending or cancelling in this report.
 pub fn ScrubTracker.frame(
     mut tracker: ScrubTracker,
     at: f64,
     touches: [(f64, f64)],
-) -> Option<ScrubEvent> {
-    tracker.frame_with_lift(at, touches, .None)
-}
-
-/// Feeds one accepted touch frame at `at` (seconds); `touches` are the contacts on
-/// the trackpad, each `(x, y)` normalized in `0..=1`, and `lift` reports whether
-/// AppKit reported any contact ending or cancelling in this report.
-pub fn ScrubTracker.frame_with_lift(
-    mut tracker: ScrubTracker,
-    at: f64,
-    touches: [(f64, f64)],
-    lift: TouchLift,
+    lift: TouchLift = .Steady,
 ) -> Option<ScrubEvent> {
     tracker.frame_outcome(at, touches, lift).0
 }
 
-/// Like `ScrubTracker.frame_with_lift`, also reporting whether an engaged scrub ended
+/// Like `ScrubTracker.frame`, also reporting whether an engaged scrub ended
 /// via finger release or peel-off (even when `target_offset == 0`), as opposed to a
 /// stale timeout, extra contact, or lost lift.
 pub fn ScrubTracker.frame_outcome(

@@ -14,7 +14,7 @@ priv const BUILTIN_AUTO_PAUSE_SAMPLES: u8 = 2
 
 @derive(Copy, Eq, Ord, Hash, Show)
 priv enum BuiltinDisplayAction {
-    None
+    Unchanged
     AutoPause
     AutoResume
 }
@@ -66,16 +66,16 @@ priv fn builtin_display_evaluate(
     if !sample.enabled {
         policy.auto_paused_for_builtin = false
         policy.builtin_only_samples = 0
-        return .None
+        return .Unchanged
     }
     if sample.automatic && sample.topology.is_builtin_only() {
         if policy.manual_resume_topology == .Some(sample.topology) {
             policy.builtin_only_samples = 0
-            return .None
+            return .Unchanged
         }
         policy.builtin_only_samples = std.u8.saturating_add(policy.builtin_only_samples, 1)
         if policy.builtin_only_samples < BUILTIN_AUTO_PAUSE_SAMPLES {
-            return .None
+            return .Unchanged
         }
         policy.builtin_only_samples = 0
         policy.auto_paused_for_builtin = true
@@ -84,13 +84,13 @@ priv fn builtin_display_evaluate(
     policy.builtin_only_samples = 0
     if !sample.automatic && policy.auto_paused_for_builtin && sample.topology.has_external() {
         if !sample.trusted || sample.restoring {
-            return .None
+            return .Unchanged
         }
         policy.auto_paused_for_builtin = false
         policy.manual_resume_topology = .None
         return .AutoResume
     }
-    .None
+    .Unchanged
 }
 
 /// Startup gate: when `state` is `.On` and only a built-in display is connected at launch, start
@@ -105,7 +105,7 @@ priv fn builtin_display_should_start_auto_paused(
         .Some(current) => current.is_builtin_only()
         .None => false
     }
-    if state.is_on() && builtin_only {
+    if state is .On && builtin_only {
         policy.auto_paused_for_builtin = true
         true
     } else {
@@ -162,7 +162,7 @@ priv fn builtin_display_on_manual_resume(
 ) {
     policy.auto_paused_for_builtin = false
     policy.builtin_only_samples = 0
-    policy.manual_resume_topology = if state.is_on() {
+    policy.manual_resume_topology = if state is .On {
         match topology {
             .Some(current) if current.is_builtin_only() => .Some(current)
             _ => .None
@@ -176,7 +176,7 @@ priv fn builtin_display_on_manual_resume(
 priv fn builtin_display_on_setting_changed(mut policy: BuiltinDisplayPolicy, state: spaceman.ToggleState) {
     policy.manual_resume_topology = .None
     policy.builtin_only_samples = 0
-    if !state.is_on() {
+    if !(state is .On) {
         policy.auto_paused_for_builtin = false
     }
 }
@@ -185,7 +185,7 @@ priv fn agent_set_pause_on_builtin_display(
     mut agent: AppLoop,
     state: spaceman.ToggleState,
 ) needs { LoopHost } {
-    let enabled = state.is_on()
+    let enabled = state is .On
     if agent.pause_on_builtin_display == enabled {
         return
     }
@@ -229,7 +229,7 @@ priv fn agent_tick_builtin_display(
         topology
     }
     match builtin_display_evaluate(mut agent.builtin_display, sample) {
-        .None => {}
+        .Unchanged => {}
         .AutoPause => {
             agent.awaiting_accessibility = false
             agent_stop_automatic_and_restore(mut agent, .Restore)

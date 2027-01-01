@@ -147,7 +147,7 @@ priv fn first_stderr_summary(err_buffer: [u8]) -> str {
     }
     let text = std.text.from_utf8_lossy(err_buffer)
     let end = text.find("\n") ?? text.len()
-    std.text.trim(text[0u64..end].clone())
+    text[0u64..end].clone().trim()
 }
 
 /// Minimal environment for `--internal-update-{check,stage}` so `AgentPaths.resolve` resolves the

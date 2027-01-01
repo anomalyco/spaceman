@@ -1,0 +1,892 @@
+/// Automated parity gate verifying every `SM_*` constant in `pkg/spaceman/macos/**/*.blood`
+/// against `pkg/spaceman/macos/mac/spaceman_mac.h`.
+namespace spaceman_dev
+
+priv const ABI_BLOOD_REL: str = "pkg/spaceman/macos/abi.blood"
+priv const ABI_MANIFEST_REL: str = "pkg/spaceman/macos/package.blood"
+priv const ABI_MAX_EVAL_DEPTH: u64 = 16
+priv const ABI_BLOOD_SUFFIXES: [str; 10] = [
+    "usize",
+    "isize",
+    "u64",
+    "u32",
+    "u16",
+    "u8",
+    "i64",
+    "i32",
+    "i16",
+    "i8",
+]
+priv const ABI_C_SUFFIXES: [str; 7] = ["ull", "llu", "ll", "ul", "lu", "u", "l"]
+
+@derive(Copy, Eq)
+priv enum AbiInt {
+    NonNegative { value: u64 }
+    Negative { magnitude: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum AbiSign {
+    Signed
+    Unsigned
+}
+
+@derive(Copy, Eq)
+priv enum AbiWidth {
+    W32
+    W64
+}
+
+@derive(Copy, Eq)
+priv struct AbiValue {
+    priv number: AbiInt
+    priv sign: AbiSign
+    priv width: AbiWidth
+}
+
+@derive(Copy, Eq)
+priv enum AbiCastKind {
+    U8
+    U16
+    U32
+    U64
+    I8
+    I16
+    I32
+    I64
+}
+
+@derive(Copy, Eq)
+priv enum AbiSuffix {
+    Unsuffixed
+    U8
+    U16
+    U32
+    U64
+    I8
+    I16
+    I32
+    I64
+    CUnsigned
+    CLong
+    CUnsignedLong
+    CLongLong
+    CUnsignedLongLong
+}
+
+@derive(Copy, Eq)
+priv enum AbiRadix {
+    Decimal
+    Hex
+}
+
+@derive(Copy, Eq)
+priv enum AbiNegation {
+    Positive
+    Negated
+}
+
+priv struct AbiConst {
+    priv rel: str
+    priv line_no: u64
+    priv name: str
+    priv expr: str
+}
+
+priv struct AbiDuplicate {
+    priv line_no: u64
+    priv name: str
+    priv first: str
+    priv second: str
+}
+
+priv struct AbiMatchers {
+    priv blood_const: regex.Matcher
+    priv blood_head: regex.Matcher
+    priv c_define: regex.Matcher
+    priv c_enum: regex.Matcher
+}
+
+priv fn AbiMatchers.build() -> AbiMatchers fails { std.sys.IoError } {
+    AbiMatchers {
+        blood_const: canon_compile_ascii("abi.blood_const", "^(?:pub|priv)\\s+const\\s+(SM_[A-Z0-9_]+)\\s*:\\s*\\S+\\s*=\\s*(.+)$")?,
+        blood_head: canon_compile_ascii("abi.blood_head", "^(?:@[A-Za-z0-9_.]+(?:\\([^)]*\\))?\\s+)*(?:pub|priv)\\s+const\\s+(?:[A-Za-z0-9_]+\\.)*SM_[A-Za-z0-9_]*")?,
+        c_define: canon_compile_ascii("abi.c_define", "^#\\s*define\\s+(SM_[A-Z0-9_]+)(.*)$")?,
+        c_enum: canon_compile_ascii("abi.c_enum", "^(SM_[A-Z0-9_]+)\\s*=\\s*([^,}]*)")?,
+    }
+}
+
+priv fn AbiInt.negated(value: AbiInt) -> AbiInt {
+    match value {
+        .NonNegative { value: n } => {
+            if n == 0u64 { .NonNegative { value: 0u64 } } else { .Negative { magnitude: n } }
+        }
+        .Negative { magnitude: n } => .NonNegative { value: n }
+    }
+}
+
+priv fn AbiInt.to_str(value: AbiInt) -> str {
+    match value {
+        .NonNegative { value: n } => "$n"
+        .Negative { magnitude: n } => "-$n"
+    }
+}
+
+priv fn AbiValue.is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn AbiValue.is_ident_continue(b: u8) -> bool {
+    AbiValue.is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn AbiValue.is_ident(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || !AbiValue.is_ident_start(text.byte(0)) { return false }
+    for i in 1..n {
+        if !AbiValue.is_ident_continue(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn AbiValue.has_outer_parens(text: str) -> bool {
+    let n = text.len()
+    if n < 2 || text.byte(0) != '(' || text.byte(n - 1) != ')' { return false }
+    let depth: u64 = 0
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 && i + 1 < n { return false }
+        }
+    }
+    depth == 0
+}
+
+priv fn AbiValue.has_unparenthesized_op(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0 || AbiValue.has_outer_parens(trimmed) { return false }
+    if trimmed.byte(0) == '-' { return true }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && b == '|' {
+            return true
+        } else if depth == 0 && b == '<' && i + 1 < n && trimmed.byte(i + 1) == '<' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn AbiValue.macro_operand_error(operand: str, env: std.BTreeMap<str, str>) -> Option<str> {
+    let current = operand.trim()
+    let steps: u64 = 0
+    while steps < ABI_MAX_EVAL_DEPTH && AbiValue.is_ident(current) {
+        let .Some(target) = env.get_cloned(current) else { return .None }
+        if AbiValue.has_unparenthesized_op(target) {
+            return .Some("unparenthesized macro reference in operator operand: $current")
+        }
+        current = target.trim()
+        steps += 1
+    }
+    .None
+}
+
+priv fn AbiValue.after_prefix(text: str, prefix: str) -> Option<str> {
+    if text.starts_with(prefix) {
+        .Some(canon_slice(text, prefix.len(), text.len()))
+    } else {
+        .None
+    }
+}
+
+priv fn AbiValue.strip_leading_cast(expr: str) -> Option<(AbiCastKind, str)> {
+    if AbiValue.after_prefix(expr, "(uint8_t)") is .Some(rest) { return .Some((.U8, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(uint16_t)") is .Some(rest) { return .Some((.U16, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(uint32_t)") is .Some(rest) { return .Some((.U32, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(uint64_t)") is .Some(rest) { return .Some((.U64, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(size_t)") is .Some(rest) { return .Some((.U64, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(int8_t)") is .Some(rest) { return .Some((.I8, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(int16_t)") is .Some(rest) { return .Some((.I16, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(int32_t)") is .Some(rest) { return .Some((.I32, rest.clone())) }
+    if AbiValue.after_prefix(expr, "(int64_t)") is .Some(rest) { return .Some((.I64, rest.clone())) }
+    .None
+}
+
+priv fn AbiValue.cast_unsigned(number: AbiInt, max: u64, width: AbiWidth, label: str) -> std.Result<AbiValue, str> {
+    match number {
+        .Negative => .Err("unsigned cast of negative value")
+        .NonNegative { value } => {
+            if value > max {
+                .Err("cast value out of range for $label")
+            } else {
+                .Ok(AbiValue { number, sign: .Unsigned, width })
+            }
+        }
+    }
+}
+
+priv fn AbiValue.cast_signed(number: AbiInt, max_pos: u64, max_neg: u64, width: AbiWidth, label: str) -> std.Result<AbiValue, str> {
+    let fits = match number {
+        .NonNegative { value } => value <= max_pos
+        .Negative { magnitude } => magnitude <= max_neg
+    }
+    if !fits {
+        return .Err("cast value out of range for $label")
+    }
+    .Ok(AbiValue { number, sign: .Signed, width })
+}
+
+priv fn AbiValue.apply_cast(kind: AbiCastKind, val: AbiValue) -> std.Result<AbiValue, str> {
+    match kind {
+        .U8 => AbiValue.cast_unsigned(val.number, 255u64, .W32, "uint8_t")
+        .U16 => AbiValue.cast_unsigned(val.number, 65535u64, .W32, "uint16_t")
+        .U32 => AbiValue.cast_unsigned(val.number, 0xFFFF_FFFFu64, .W32, "uint32_t")
+        .U64 => AbiValue.cast_unsigned(val.number, 0xFFFF_FFFF_FFFF_FFFFu64, .W64, "uint64_t")
+        .I8 => AbiValue.cast_signed(val.number, 127u64, 128u64, .W32, "int8_t")
+        .I16 => AbiValue.cast_signed(val.number, 32767u64, 32768u64, .W32, "int16_t")
+        .I32 => AbiValue.cast_signed(val.number, 2147483647u64, 2147483648u64, .W32, "int32_t")
+        .I64 => AbiValue.cast_signed(val.number, 0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64, .W64, "int64_t")
+    }
+}
+
+priv fn AbiValue.suffix_from_blood(suffix: str) -> AbiSuffix {
+    if suffix == "u8" { return .U8 }
+    if suffix == "u16" { return .U16 }
+    if suffix == "u32" { return .U32 }
+    if suffix == "u64" || suffix == "usize" { return .U64 }
+    if suffix == "i8" { return .I8 }
+    if suffix == "i16" { return .I16 }
+    if suffix == "i32" { return .I32 }
+    .I64
+}
+
+priv fn AbiValue.suffix_from_c(suffix: str) -> AbiSuffix {
+    if suffix == "ull" || suffix == "llu" { return .CUnsignedLongLong }
+    if suffix == "ll" { return .CLongLong }
+    if suffix == "ul" || suffix == "lu" { return .CUnsignedLong }
+    if suffix == "u" { return .CUnsigned }
+    .CLong
+}
+
+priv fn AbiValue.strip_literal_suffix(text: str) -> (str, AbiSuffix) {
+    for suffix in ABI_BLOOD_SUFFIXES {
+        if text.ends_with(suffix) {
+            return (canon_slice(text, 0, text.len() - suffix.len()), AbiValue.suffix_from_blood(suffix))
+        }
+    }
+    let lowered = std.text.lower(text)
+    for suffix in ABI_C_SUFFIXES {
+        if lowered.ends_with(suffix) {
+            return (canon_slice(text, 0, text.len() - suffix.len()), AbiValue.suffix_from_c(suffix))
+        }
+    }
+    (text.clone(), .Unsuffixed)
+}
+
+priv fn AbiValue.signed_literal(
+    acc: u64,
+    max_pos: u64,
+    max_neg: u64,
+    width: AbiWidth,
+    negation: AbiNegation,
+    raw: str,
+) -> std.Result<AbiValue, str> {
+    let limit = if negation is .Negated { max_neg } else { max_pos }
+    if acc > limit {
+        return .Err("integer literal overflows suffix: $raw")
+    }
+    .Ok(AbiValue { number: .NonNegative { value: acc }, sign: .Signed, width })
+}
+
+priv fn AbiValue.unsigned_literal(acc: u64, max: u64, width: AbiWidth, raw: str) -> std.Result<AbiValue, str> {
+    if acc > max {
+        return .Err("integer literal overflows suffix: $raw")
+    }
+    .Ok(AbiValue { number: .NonNegative { value: acc }, sign: .Unsigned, width })
+}
+
+priv fn AbiValue.classify_literal(
+    acc: u64,
+    suffix: AbiSuffix,
+    radix: AbiRadix,
+    negation: AbiNegation,
+    raw: str,
+) -> std.Result<AbiValue, str> {
+    let number: AbiInt = .NonNegative { value: acc }
+    match suffix {
+        .U8 => AbiValue.unsigned_literal(acc, 255u64, .W32, raw)
+        .U16 => AbiValue.unsigned_literal(acc, 65535u64, .W32, raw)
+        .U32 => AbiValue.unsigned_literal(acc, 0xFFFF_FFFFu64, .W32, raw)
+        .U64 | .CUnsignedLong | .CUnsignedLongLong => .Ok(AbiValue { number, sign: .Unsigned, width: .W64 })
+        .I8 => AbiValue.signed_literal(acc, 127u64, 128u64, .W32, negation, raw)
+        .I16 => AbiValue.signed_literal(acc, 32767u64, 32768u64, .W32, negation, raw)
+        .I32 => AbiValue.signed_literal(acc, 2147483647u64, 2147483648u64, .W32, negation, raw)
+        .I64 => AbiValue.signed_literal(acc, 0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64, .W64, negation, raw)
+        .CUnsigned => {
+            let width: AbiWidth = if acc <= 0xFFFF_FFFFu64 { .W32 } else { .W64 }
+            .Ok(AbiValue { number, sign: .Unsigned, width })
+        }
+        .CLong | .CLongLong => {
+            if acc <= 0x7FFF_FFFF_FFFF_FFFFu64 || ((negation is .Negated) && acc == 0x8000_0000_0000_0000u64) {
+                .Ok(AbiValue { number, sign: .Signed, width: .W64 })
+            } else if radix is .Hex {
+                .Ok(AbiValue { number, sign: .Unsigned, width: .W64 })
+            } else {
+                .Err("signed literal overflows i64: $raw")
+            }
+        }
+        .Unsuffixed => {
+            if acc <= 0x7FFF_FFFFu64 {
+                .Ok(AbiValue { number, sign: .Signed, width: .W32 })
+            } else if (radix is .Hex) && acc <= 0xFFFF_FFFFu64 {
+                .Ok(AbiValue { number, sign: .Unsigned, width: .W32 })
+            } else if acc <= 0x7FFF_FFFF_FFFF_FFFFu64 || ((negation is .Negated) && acc == 0x8000_0000_0000_0000u64) {
+                .Ok(AbiValue { number, sign: .Signed, width: .W64 })
+            } else {
+                .Ok(AbiValue { number, sign: .Unsigned, width: .W64 })
+            }
+        }
+    }
+}
+
+priv fn AbiValue.hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10u64) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10u64) }
+    .None
+}
+
+priv fn AbiValue.parse_literal(raw: str, negation: AbiNegation) -> std.Result<AbiValue, str> {
+    let (core, suffix) = AbiValue.strip_literal_suffix(raw)
+    let n = core.len()
+    if n == 0 {
+        return .Err("invalid integer literal: $raw")
+    }
+    if core.starts_with("0x") || core.starts_with("0X") {
+        let acc: u64 = 0
+        let saw_digit = false
+        for i in 2..n {
+            let b = core.byte(i)
+            if b == '_' { continue }
+            let .Some(digit) = AbiValue.hex_digit(b) else {
+                return .Err("invalid hex literal: $raw")
+            }
+            if acc > (std.u64.MAX >> 4u64) {
+                return .Err("hex literal overflows u64: $raw")
+            }
+            acc = (acc << 4u64) | digit
+            saw_digit = true
+        }
+        if !saw_digit {
+            return .Err("invalid hex literal: $raw")
+        }
+        return AbiValue.classify_literal(acc, suffix, .Hex, negation, raw)
+    }
+    let acc: u64 = 0
+    let digit_count: u64 = 0
+    let first_digit: u8 = 0
+    for i in 0..n {
+        let b = core.byte(i)
+        if b == '_' { continue }
+        if b < '0' || b > '9' {
+            return .Err("invalid integer literal: $raw")
+        }
+        if digit_count == 0 {
+            first_digit = b
+        }
+        digit_count += 1
+        let digit = (b - '0').to_u64()
+        if acc > 1_844_674_407_370_955_161u64
+            || (acc == 1_844_674_407_370_955_161u64 && digit > 5u64)
+        {
+            return .Err("integer literal overflows u64: $raw")
+        }
+        acc = acc * 10u64 + digit
+    }
+    if digit_count == 0 {
+        return .Err("invalid integer literal: $raw")
+    }
+    if digit_count > 1 && first_digit == '0' {
+        return .Err("octal integer literal is unsupported: $raw")
+    }
+    AbiValue.classify_literal(acc, suffix, .Decimal, negation, raw)
+}
+
+priv fn AbiValue.shift_left(lhs_val: AbiValue, rhs_val: AbiValue) -> std.Result<AbiValue, str> {
+    let lhs = match lhs_val.number {
+        .NonNegative { value } => value
+        .Negative => return .Err("left shift of negative operand")
+    }
+    let shift = match rhs_val.number {
+        .NonNegative { value } => value
+        .Negative => return .Err("negative shift count")
+    }
+    match (lhs_val.width, lhs_val.sign) {
+        (.W32, .Unsigned) => {
+            if shift >= 32u64 {
+                return .Err("shift count out of range for 32-bit unsigned: $shift")
+            }
+            if lhs > (0xFFFF_FFFFu64 >> shift) {
+                return .Err("left shift overflows u32")
+            }
+        }
+        (.W32, .Signed) => {
+            if shift >= 32u64 || (lhs != 0u64 && shift >= 31u64) {
+                return .Err("shift count out of range for 32-bit signed: $shift")
+            }
+            if lhs > (0x7FFF_FFFFu64 >> shift) {
+                return .Err("left shift overflows i32")
+            }
+        }
+        (.W64, .Unsigned) => {
+            if shift >= 64u64 {
+                return .Err("shift count out of range for 64-bit unsigned: $shift")
+            }
+            if lhs > (std.u64.MAX >> shift) {
+                return .Err("left shift overflows u64")
+            }
+        }
+        (.W64, .Signed) => {
+            if shift >= 64u64 || (lhs != 0u64 && shift >= 63u64) {
+                return .Err("shift count out of range for 64-bit signed: $shift")
+            }
+            if lhs > (0x7FFF_FFFF_FFFF_FFFFu64 >> shift) {
+                return .Err("left shift overflows i64")
+            }
+        }
+    }
+    .Ok(AbiValue {
+        number: .NonNegative { value: lhs << shift },
+        sign: lhs_val.sign,
+        width: lhs_val.width,
+    })
+}
+
+priv fn AbiValue.eval(raw: str, env: std.BTreeMap<str, str>, depth: u64) -> std.Result<AbiValue, str> {
+    if depth > ABI_MAX_EVAL_DEPTH {
+        return .Err("expression recursion limit exceeded (possible cycle)")
+    }
+    let expr = raw.trim()
+    while AbiValue.has_outer_parens(expr) {
+        expr = canon_slice(expr, 1, expr.len() - 1).trim()
+    }
+    let n = expr.len()
+    if n == 0 {
+        return .Err("empty expression")
+    }
+
+    // Top-level bitwise OR (lowest precedence among supported operators).
+    let paren_depth: u64 = 0
+    let or_parts = Vec.new<str>()
+    let part_start: u64 = 0
+    let last_shift: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let b = expr.byte(i)
+        if b == '(' {
+            paren_depth += 1
+        } else if b == ')' {
+            if paren_depth == 0 {
+                return .Err("unbalanced parentheses")
+            }
+            paren_depth -= 1
+        } else if paren_depth == 0 && b == '|' {
+            if i + 1 < n && expr.byte(i + 1) == '|' {
+                return .Err("unsupported logical operator '||'")
+            }
+            or_parts.push(canon_slice(expr, part_start, i))
+            part_start = i + 1
+        } else if paren_depth == 0 && b == '<' && i + 1 < n && expr.byte(i + 1) == '<' {
+            last_shift = .Some(i)
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if paren_depth != 0 {
+        return .Err("unbalanced parentheses")
+    }
+
+    if !or_parts.is_empty() {
+        or_parts.push(canon_slice(expr, part_start, n))
+        let acc: u64 = 0
+        let width: AbiWidth = .W32
+        let sign: AbiSign = .Signed
+        for p in 0..or_parts.len() {
+            match AbiValue.eval(or_parts[p], env, depth + 1) {
+                .Ok(part) => {
+                    match part.number {
+                        .NonNegative { value } => acc = acc | value
+                        .Negative => return .Err("bitwise '|' on negative operand")
+                    }
+                    if (part.width is .W64) && (width is .W32) {
+                        width = .W64
+                        sign = part.sign
+                    } else if part.width == width && (part.sign is .Unsigned) {
+                        sign = .Unsigned
+                    }
+                }
+                .Err(why) => return .Err(why.clone())
+            }
+        }
+        return .Ok(AbiValue { number: .NonNegative { value: acc }, sign, width })
+    }
+
+    // Top-level left shift (left-associative via the rightmost operator).
+    if last_shift is .Some(pos) {
+        let lhs_text = canon_slice(expr, 0, pos)
+        let rhs_text = canon_slice(expr, pos + 2, n)
+        if AbiValue.macro_operand_error(lhs_text, env) is .Some(why) {
+            return .Err(why.clone())
+        }
+        if AbiValue.macro_operand_error(rhs_text, env) is .Some(why) {
+            return .Err(why.clone())
+        }
+        let lhs_val = match AbiValue.eval(lhs_text, env, depth + 1) {
+            .Ok(val) => val
+            .Err(why) => return .Err(why.clone())
+        }
+        let rhs_val = match AbiValue.eval(rhs_text, env, depth + 1) {
+            .Ok(val) => val
+            .Err(why) => return .Err(why.clone())
+        }
+        return AbiValue.shift_left(lhs_val, rhs_val)
+    }
+
+    // Leading C integer cast.
+    if AbiValue.strip_leading_cast(expr) is .Some((kind, rest)) {
+        if AbiValue.macro_operand_error(rest, env) is .Some(why) {
+            return .Err(why.clone())
+        }
+        return match AbiValue.eval(rest, env, depth + 1) {
+            .Ok(val) => AbiValue.apply_cast(kind, val)
+            .Err(why) => .Err(why)
+        }
+    }
+
+    // Unary minus.
+    if expr.byte(0) == '-' {
+        let rest = canon_slice(expr, 1, n).trim()
+        if AbiValue.macro_operand_error(rest, env) is .Some(why) {
+            return .Err(why.clone())
+        }
+        let operand = if !rest.is_empty() && rest.byte(0) >= '0' && rest.byte(0) <= '9' {
+            AbiValue.parse_literal(rest, .Negated)
+        } else {
+            AbiValue.eval(rest, env, depth + 1)
+        }
+        return match operand {
+            .Ok(val) => {
+                if val.sign is .Unsigned {
+                    .Err("unary '-' on unsigned operand")
+                } else {
+                    .Ok(AbiValue {
+                        number: AbiInt.negated(val.number),
+                        sign: .Signed,
+                        width: val.width,
+                    })
+                }
+            }
+            .Err(why) => .Err(why)
+        }
+    }
+
+    // Constant identifier reference.
+    if AbiValue.is_ident(expr) {
+        let .Some(target) = env.get_cloned(expr) else {
+            return .Err("unknown identifier: $expr")
+        }
+        return AbiValue.eval(target, env, depth + 1)
+    }
+
+    AbiValue.parse_literal(expr, .Positive)
+}
+
+priv fn AbiMatchers.strip_c_comments(text: str) -> std.Result<str, str> {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i < n {
+                if text.byte(i) == '*' && i + 1 < n && text.byte(i + 1) == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                return .Err("unterminated block comment in $SPACEMAN_MAC_HEADER")
+            }
+            out.push_byte(' ')
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let quote = b
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let ch = text.byte(i)
+                out.push_byte(ch)
+                i += 1
+                if ch == '\\' && i < n {
+                    out.push_byte(text.byte(i))
+                    i += 1
+                } else if ch == quote {
+                    break
+                }
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn AbiMatchers.strip_blood_comment(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            return canon_slice(line, 0, i)
+        }
+        if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            while i < n {
+                let ch = line.byte(i)
+                i += 1
+                if ch == '\\' && i < n {
+                    i += 1
+                } else if ch == quote {
+                    break
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn AbiMatchers.record_header_const(
+    mut header_exprs: std.BTreeMap<str, str>,
+    mut duplicates: Vec<AbiDuplicate>,
+    line_no: u64,
+    move name: str,
+    move expr: str,
+) {
+    match header_exprs.get_cloned(name) {
+        .Some(first) => {
+            if first != expr {
+                duplicates.push(AbiDuplicate {
+                    line_no,
+                    name: move name,
+                    first: move first,
+                    second: move expr,
+                })
+            }
+        }
+        .None => {
+            header_exprs.insert(move name, move expr)
+        }
+    }
+}
+
+priv fn AbiMatchers.parse_header(
+    mut report: CanonReport,
+    matchers: AbiMatchers,
+    text: str,
+) -> std.BTreeMap<str, str> {
+    let header_exprs = std.BTreeMap.new<str, str>()
+    let duplicates = Vec.new<AbiDuplicate>()
+    let cleaned = match AbiMatchers.strip_c_comments(text) {
+        .Ok(stripped) => stripped
+        .Err(why) => {
+            report.errors.push(why.clone())
+            return header_exprs
+        }
+    }
+    let lines = std.text.lines(cleaned)
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let line_no = i + 1
+        if matchers.c_define.captures(line) is .Some(cap) {
+            let .Some(name_span) = cap.get(1) else { continue }
+            let name = canon_slice(line, name_span.lo, name_span.hi)
+            let rest = match cap.get(2) { .Some(span) => canon_slice(line, span.lo, span.hi), .None => "" }
+            if rest.is_empty() { continue }
+            let first = rest.byte(0)
+            if first == '\\' && rest.trim() == "\\" {
+                report.errors.push("unsupported line continuation in $SPACEMAN_MAC_HEADER:$line_no: $name")
+                continue
+            }
+            // Skip function-like macros (`#define SM_FOO(x)`) and mixed-case names.
+            if first != ' ' && first != '\t' { continue }
+            let expr = rest.trim()
+            if expr.is_empty() { continue }
+            if expr.ends_with("\\") {
+                report.errors.push("unsupported line continuation in $SPACEMAN_MAC_HEADER:$line_no: $name")
+                continue
+            }
+            AbiMatchers.record_header_const(mut header_exprs, mut duplicates, line_no, move name, move expr)
+            continue
+        }
+        if matchers.c_enum.captures(line) is .Some(cap) {
+            let .Some(name_span) = cap.get(1) else { continue }
+            let name = canon_slice(line, name_span.lo, name_span.hi)
+            let raw_expr = match cap.get(2) { .Some(span) => canon_slice(line, span.lo, span.hi), .None => "" }
+            let expr = raw_expr.trim()
+            if expr.starts_with("=") { continue }
+            AbiMatchers.record_header_const(mut header_exprs, mut duplicates, line_no, move name, move expr)
+        }
+    }
+
+    for i in 0..duplicates.len() {
+        let dup = duplicates[i]
+        let same = match (AbiValue.eval(dup.first, header_exprs, 0), AbiValue.eval(dup.second, header_exprs, 0)) {
+            (.Ok(left), .Ok(right)) => left.number == right.number
+            _ => false
+        }
+        if !same {
+            report.errors.push("conflicting duplicate SM_* constant in $SPACEMAN_MAC_HEADER:${dup.line_no}: ${dup.name}")
+        }
+    }
+    header_exprs
+}
+
+priv fn AbiMatchers.parse_blood_file(
+    mut report: CanonReport,
+    mut entries: Vec<AbiConst>,
+    mut abi_exprs: std.BTreeMap<str, str>,
+    matchers: AbiMatchers,
+    rel: str,
+    text: str,
+) -> u64 {
+    let count: u64 = 0
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        let code = AbiMatchers.strip_blood_comment(lines[i]).trim()
+        if code.is_empty() { continue }
+        let line_no = i + 1
+        if matchers.blood_const.captures(code) is .Some(cap) {
+            let .Some(name_span) = cap.get(1) else { continue }
+            let .Some(expr_span) = cap.get(2) else { continue }
+            let name = canon_slice(code, name_span.lo, name_span.hi)
+            let raw_expr = canon_slice(code, expr_span.lo, expr_span.hi)
+            let expr = raw_expr.trim()
+            count += 1
+            if abi_exprs.get_cloned(name) is .Some(_) {
+                report.errors.push("duplicate SM_* constant: $rel:$line_no: $name")
+                continue
+            }
+            abi_exprs.insert(name.clone(), expr.clone())
+            entries.push(AbiConst { rel: rel.clone(), line_no, name: move name, expr: move expr })
+        } else if regex.is_match(matchers.blood_head, code) {
+            report.errors.push("unparseable SM_* declaration: $rel:$line_no: $code")
+        }
+    }
+    count
+}
+
+/// Checks `SM_*` constant parity between `pkg/spaceman/macos/**/*.blood` and `spaceman_mac.h`.
+/// Skips only when neither `pkg/spaceman/macos/abi.blood` nor `pkg/spaceman/macos/package.blood`
+/// exists so minimal synthetic canon fixtures work.
+priv fn check_abi_constants(
+    mut report: CanonReport,
+    root: str,
+    macos_blood_files: [str],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abi_full = std.path.join(root, ABI_BLOOD_REL)
+    let has_abi = std.sys.Fs.exists(abi_full)?
+    let manifest_full = std.path.join(root, ABI_MANIFEST_REL)
+    let has_manifest = std.sys.Fs.exists(manifest_full)?
+    if !has_abi && !has_manifest { return }
+    if !has_abi {
+        report.errors.push("missing macOS ABI constants file: $ABI_BLOOD_REL (required by $ABI_MANIFEST_REL)")
+        return
+    }
+
+    let header_full = std.path.join(root, SPACEMAN_MAC_HEADER)
+    if !std.sys.Fs.exists(header_full)? {
+        report.errors.push("missing macOS ABI header: $SPACEMAN_MAC_HEADER (required by $ABI_BLOOD_REL)")
+        return
+    }
+
+    let matchers = AbiMatchers.build()?
+    let header_text = canon_read_lossy(header_full)?
+    let header_exprs = AbiMatchers.parse_header(mut report, matchers, header_text)
+
+    let entries = Vec.new<AbiConst>()
+    let abi_exprs = std.BTreeMap.new<str, str>()
+    let abi_text = canon_read_lossy(abi_full)?
+    let abi_count = AbiMatchers.parse_blood_file(mut report, mut entries, mut abi_exprs, matchers, ABI_BLOOD_REL, abi_text)
+    if abi_count == 0 {
+        report.errors.push("no SM_* constants found in $ABI_BLOOD_REL")
+    }
+
+    for rel in macos_blood_files {
+        if rel == ABI_BLOOD_REL { continue }
+        let text = canon_read_lossy(std.path.join(root, rel))?
+        let _ = AbiMatchers.parse_blood_file(mut report, mut entries, mut abi_exprs, matchers, rel, text)
+    }
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let abi_result = AbiValue.eval(entry.expr, abi_exprs, 0)
+        let header_raw = header_exprs.get_cloned(entry.name)
+        let .Some(header_expr) = header_raw else {
+            report.errors.push("SM_* constant missing in $SPACEMAN_MAC_HEADER: ${entry.rel}:${entry.line_no}: ${entry.name}")
+            if abi_result is .Err(why) {
+                report.errors.push("unparseable SM_* constant in ${entry.rel}:${entry.line_no}: ${entry.name} = ${entry.expr} ($why)")
+            }
+            continue
+        }
+        let header_result = AbiValue.eval(header_expr, header_exprs, 0)
+        match (abi_result, header_result) {
+            (.Ok(abi_val), .Ok(header_val)) => {
+                if abi_val.number != header_val.number {
+                    let left = AbiInt.to_str(abi_val.number)
+                    let right = AbiInt.to_str(header_val.number)
+                    report.errors.push("SM_* constant mismatch for ${entry.name}: ${entry.rel}:${entry.line_no} is $left, $SPACEMAN_MAC_HEADER is $right")
+                }
+            }
+            (.Err(why), .Ok(_)) => {
+                report.errors.push("unparseable SM_* constant in ${entry.rel}:${entry.line_no}: ${entry.name} = ${entry.expr} ($why)")
+            }
+            (.Ok(_), .Err(why)) => {
+                report.errors.push("unparseable SM_* constant in $SPACEMAN_MAC_HEADER: ${entry.name} = $header_expr ($why)")
+            }
+            (.Err(abi_why), .Err(header_why)) => {
+                report.errors.push("unparseable SM_* constant in ${entry.rel}:${entry.line_no}: ${entry.name} = ${entry.expr} ($abi_why)")
+                report.errors.push("unparseable SM_* constant in $SPACEMAN_MAC_HEADER: ${entry.name} = $header_expr ($header_why)")
+            }
+        }
+    }
+}

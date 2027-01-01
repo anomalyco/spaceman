@@ -145,7 +145,7 @@ test "persisted state restores focus and fullscreen layout" {
     restored.restore(move state)
 
     assert restored.preferred_focus(WorkspaceId.one()) == .Some(second)
-    assert restored.deck(WorkspaceId.one()).is_monocle()
+    assert restored.deck(WorkspaceId.one()) is .Monocle
 }
 
 test "persisted empty workspace cannot restore fullscreen layout" {
@@ -155,7 +155,7 @@ test "persisted empty workspace cannot restore fullscreen layout" {
 
     restored.restore(move state)
 
-    assert !restored.deck(WorkspaceId.one()).is_monocle()
+    assert !(restored.deck(WorkspaceId.one()) is .Monocle)
 }
 
 test "fullscreen layout survives until the final slot is removed" {
@@ -169,10 +169,10 @@ test "fullscreen layout survives until the final slot is removed" {
     workspaces.set_deck(WorkspaceId.one(), .Monocle)
 
     workspaces.forget_window(WorkspaceId.one(), first)
-    assert workspaces.deck(WorkspaceId.one()).is_monocle()
+    assert workspaces.deck(WorkspaceId.one()) is .Monocle
     workspaces.forget_window(WorkspaceId.one(), second)
 
-    assert !workspaces.deck(WorkspaceId.one()).is_monocle()
+    assert !(workspaces.deck(WorkspaceId.one()) is .Monocle)
 }
 
 test "legacy maximize intent migrates to fullscreen layout" {
@@ -182,7 +182,7 @@ test "legacy maximize intent migrates to fullscreen layout" {
 
     workspaces.restore(WorkspaceState.from_json_str(raw)?)
 
-    assert workspaces.deck(WorkspaceId.one()).is_monocle()
+    assert workspaces.deck(WorkspaceId.one()) is .Monocle
     assert workspaces.preferred_focus(WorkspaceId.one()) == .Some(first)
 }
 
@@ -353,7 +353,7 @@ test "moving preserves the logical slot" {
     let third = WorkspaceId.new(3)?
     assert workspaces.move_window(win, third) == .Some(WorkspaceId.one())
     assert workspaces.engine(WorkspaceId.one()).is_empty()
-    assert !workspaces.deck(WorkspaceId.one()).is_monocle()
+    assert !(workspaces.deck(WorkspaceId.one()) is .Monocle)
     let slots = workspaces.engine(third).slots()
     assert slots[0].id == SlotId.new(7)
     assert slots[0].bound_window() == .Some(win)
@@ -567,14 +567,14 @@ test "retain named clears layout deck and assignment when disabling empty worksp
         engine.insert_slot(Slot.bound(SlotId.new(1), tile))
     }
     workspaces.set_deck(named_a, .Monocle)
-    assert workspaces.deck(named_a).is_monocle()
+    assert workspaces.deck(named_a) is .Monocle
     workspaces.forget_window(named_a, tile)
     // Simulate a persisted/pre-existing monocle deck on an emptied named workspace.
     workspaces.set_deck(named_a, .Monocle)
     workspaces.retain_named { _ => false }
     assert !workspaces.is_enabled(named_a)
-    assert !workspaces.deck(named_a).is_monocle()
-    assert workspaces.assignment(named_a) == Workspaces.default_assignment(named_a)
+    assert !(workspaces.deck(named_a) is .Monocle)
+    assert workspaces.assignment(named_a) == DisplaySelector.default_for(named_a)
 }
 
 test "per display named previous survives restart and disable pool resets empty layout" {

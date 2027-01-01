@@ -27,9 +27,9 @@ priv fn sample_edit_lost_comments(source: str, saved: str) -> Vec<str> {
     let lines = std.text.lines(source)
     for line in lines {
         let trimmed_start = std.text.trim_start(line)
-        if std.text.starts_with(trimmed_start, "#") {
+        if trimmed_start.starts_with("#") {
             let trimmed = spaceman.trimmed_unicode(line)
-            if !std.text.contains(saved, trimmed) {
+            if !saved.contains(trimmed) {
                 lost.push(move trimmed)
             }
         }
@@ -63,8 +63,8 @@ test "detached_comments handles CRLF and ignores attached comments" {
 test "dotted subtable detached comment stays before next section when table is removed" {
     let source = "version = 1\n\n[settings]\n\n# Gap notes\n\ngaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
     let rendered = remove_path(source, "settings", .V1_1)?
-    assert !std.text.contains(rendered, "[settings]")
-    assert !std.text.contains(rendered, "gaps.inner")
+    assert !rendered.contains("[settings]")
+    assert !rendered.contains("gaps.inner")
     let note_pos = std.text.find(rendered, "# Gap notes")?
     let shortcuts_pos = std.text.find(rendered, "[shortcuts]")?
     assert note_pos < shortcuts_pos
@@ -73,7 +73,7 @@ test "dotted subtable detached comment stays before next section when table is r
 test "root dotted key detached comment stays before first following table" {
     let source = "version = 1\n\n# Root gap note\n\nsettings.gaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
     let rendered = remove_path(source, "settings", .V1_1)?
-    assert !std.text.contains(rendered, "settings.gaps.inner")
+    assert !rendered.contains("settings.gaps.inner")
     let note_pos = std.text.find(rendered, "# Root gap note")?
     let shortcuts_pos = std.text.find(rendered, "[shortcuts]")?
     assert note_pos < shortcuts_pos
@@ -82,9 +82,9 @@ test "root dotted key detached comment stays before first following table" {
 test "removing a table preserves blank line between detached comment and EOF comment" {
     let source = "version = 1\n\n# Detached\n\n[labs]\nscratchpad = true\n# Footer\n"
     let rendered = remove_path(source, "labs", .V1_1)?
-    assert !std.text.contains(rendered, "[labs]")
-    assert !std.text.contains(rendered, "scratchpad")
-    assert std.text.contains(rendered, "# Detached\n\n# Footer\n")
+    assert !rendered.contains("[labs]")
+    assert !rendered.contains("scratchpad")
+    assert rendered.contains("# Detached\n\n# Footer\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -98,7 +98,7 @@ test "moving a workspace and back keeps comments" {
     ]
     let saved = sample_edit_apply(SAMPLE_EDIT_COMMENTED, steps.view_of())?
     assert sample_edit_lost_comments(SAMPLE_EDIT_COMMENTED, saved[0]).is_empty()
-    assert std.text.contains(saved[0], "[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n")
+    assert saved[0].contains("[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n")
     assert saved[1] == SAMPLE_EDIT_COMMENTED
 }
 
@@ -108,7 +108,7 @@ test "editing an existing entry keeps its comments and removes attached ones on 
         (spaceman.WorkspaceId.two(), spaceman.DisplaySelector.parse("left")),
     ]
     let edited = sample_edit_apply(source, edit_steps.view_of())?
-    assert std.text.contains(edited[0], "monitor = \"left\" # for now")
+    assert edited[0].contains("monitor = \"left\" # for now")
     assert sample_edit_lost_comments(source, edited[0]).is_empty()
 
     let remove_steps: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = [
@@ -116,10 +116,10 @@ test "editing an existing entry keeps its comments and removes attached ones on 
         (spaceman.WorkspaceId.three(), .Main),
     ]
     let removed = sample_edit_apply(source, remove_steps.view_of())?
-    assert std.text.contains(removed[0], "# Office layout.")
-    assert std.text.contains(removed[0], "# Notes.")
-    assert !std.text.contains(removed[0], "# Left desk.")
-    assert !std.text.contains(removed[0], "# Left screen.")
+    assert removed[0].contains("# Office layout.")
+    assert removed[0].contains("# Notes.")
+    assert !removed[0].contains("# Left desk.")
+    assert !removed[0].contains("# Left screen.")
     let _ = Config.parse(removed[0])?
     assert removed[1] == "version = 1\n\n# Office layout.\n"
 }
@@ -131,11 +131,11 @@ test "inline workspaces keep their form" {
         (spaceman.WorkspaceId.two(), .Main),
     ]
     let saved = sample_edit_apply(source, steps.view_of())?
-    assert std.text.contains(saved[0], "{ workspace = 3, monitor = \"secondary\" }")
+    assert saved[0].contains("{ workspace = 3, monitor = \"secondary\" }")
     assert sample_edit_lost_comments(source, saved[0]).is_empty()
-    assert !std.text.contains(saved[1], "workspace = 2")
-    assert std.text.contains(saved[1], "# desks")
-    assert !std.text.contains(saved[1], "# left desk")
+    assert !saved[1].contains("workspace = 2")
+    assert saved[1].contains("# desks")
+    assert !saved[1].contains("# left desk")
     for text in saved {
         let _ = Config.parse(text)?
     }
@@ -149,11 +149,11 @@ test "removing the last inline entry keeps comments set off from it" {
 
     let with_inside = "version = 1\n\n# Display note.\n\nworkspaces = [\n  # spare\n\n  # desk\n  { workspace = 1, monitor = \"secondary\" },\n  # later\n]\n\n[settings]\nlayout = \"columns\"\n"
     let hoisted = apply_edit(with_inside, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?.source
-    assert !std.text.contains(hoisted, "workspaces")
-    assert !std.text.contains(hoisted, "# desk")
-    assert std.text.contains(hoisted, "# Display note.\n")
-    assert std.text.contains(hoisted, "# spare\n")
-    assert std.text.contains(hoisted, "# later\n")
+    assert !hoisted.contains("workspaces")
+    assert !hoisted.contains("# desk")
+    assert hoisted.contains("# Display note.\n")
+    assert hoisted.contains("# spare\n")
+    assert hoisted.contains("# later\n")
     let later_pos = std.text.find(hoisted, "# later")?
     let settings_pos = std.text.find(hoisted, "[settings]")?
     assert later_pos < settings_pos
@@ -170,21 +170,21 @@ test "a named workspace without a route keeps its entry" {
     let a = spaceman.WorkspaceId.parse("A")?
     let source = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"secondary\"\n"
     let kept = apply_edit(source, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
-    assert std.text.contains(kept, "workspace = \"A\"\nmonitor = \"main\"")
+    assert kept.contains("workspace = \"A\"\nmonitor = \"main\"")
 
     let routed = "$source\n[[rules]]\nbundle_id = \"com.example.x\"\naction = \"route\"\nworkspace = \"A\"\n"
     let cleared = apply_edit(routed, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
-    assert !std.text.contains(cleared, "[[workspaces]]")
+    assert !cleared.contains("[[workspaces]]")
 }
 
 test "saving a workspace monitor keeps title_contains rules" {
     let source = "version = 1\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work\"\naction = \"float\"\n"
     let saved = apply_edit(source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?.source
-    assert std.text.contains(saved, "title_contains = \"Work\"")
-    assert std.text.contains(saved, "monitor = \"secondary\"")
+    assert saved.contains("title_contains = \"Work\"")
+    assert saved.contains("monitor = \"secondary\"")
 
     let from_example = apply_edit(SAMPLE_EDIT_CONFIG_EXAMPLE, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Secondary })?.source
-    assert std.text.contains(from_example, "title_contains = \"Work \u{2014}\"")
+    assert from_example.contains("title_contains = \"Work \u{2014}\"")
 }
 
 test "config.example.toml round-trips keeping every comment and commented rules" {
@@ -195,12 +195,12 @@ test "config.example.toml round-trips keeping every comment and commented rules"
     let saved = sample_edit_apply(SAMPLE_EDIT_CONFIG_EXAMPLE, steps.view_of())?
     for text in saved {
         assert sample_edit_lost_comments(SAMPLE_EDIT_CONFIG_EXAMPLE, text).is_empty()
-        assert std.text.contains(text, "# [shortcuts]")
-        assert std.text.contains(text, "# [labs]")
+        assert text.contains("# [shortcuts]")
+        assert text.contains("# [labs]")
         let _ = Config.parse(text)?
     }
-    assert std.text.contains(saved[0], "workspace = 1\nmonitor = \"secondary\"\n")
-    assert !std.text.contains(saved[1], "workspace = 1\nmonitor = \"secondary\"")
+    assert saved[0].contains("workspace = 1\nmonitor = \"secondary\"\n")
+    assert !saved[1].contains("workspace = 1\nmonitor = \"secondary\"")
     assert saved[1] == SAMPLE_EDIT_CONFIG_EXAMPLE
 }
 
@@ -212,19 +212,19 @@ test "clearing monitor preserves launch in both array-of-tables and inline form"
     let a = spaceman.WorkspaceId.parse("A")?
     let aot = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nlaunch = \"com.example.app\"\nmonitor = \"secondary\"\n"
     let aot_cleared = apply_edit(aot, .SetWorkspaceMonitor { workspace: a, selector: .Main })?.source
-    assert std.text.contains(aot_cleared, "[[workspaces]]")
-    assert std.text.contains(aot_cleared, "launch = \"com.example.app\"")
-    assert !std.text.contains(aot_cleared, "monitor")
+    assert aot_cleared.contains("[[workspaces]]")
+    assert aot_cleared.contains("launch = \"com.example.app\"")
+    assert !aot_cleared.contains("monitor")
     let aot_set = apply_edit(aot_cleared, .SetWorkspaceMonitor { workspace: a, selector: .Secondary })?.source
-    assert std.text.contains(aot_set, "launch = \"com.example.app\"")
-    assert std.text.contains(aot_set, "monitor = \"secondary\"")
+    assert aot_set.contains("launch = \"com.example.app\"")
+    assert aot_set.contains("monitor = \"secondary\"")
 
     let inline = "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\", launch = \"com.example.app\" }]\n"
     let inline_cleared = apply_edit(inline, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.two(), selector: .Main })?.source
     assert inline_cleared == "version = 1\nworkspaces = [{ workspace = 2, launch = \"com.example.app\" }]\n"
     let inline_set = apply_edit(inline_cleared, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.two(), selector: .Secondary })?.source
-    assert std.text.contains(inline_set, "launch = \"com.example.app\"")
-    assert std.text.contains(inline_set, "monitor = \"secondary\"")
+    assert inline_set.contains("launch = \"com.example.app\"")
+    assert inline_set.contains("monitor = \"secondary\"")
 
     // Default for workspace 6 is secondary.
     let ws6 = spaceman.WorkspaceId.six()
@@ -249,7 +249,7 @@ test "apply_edit SetWorkspaceMonitor refuses invalid input and invalid rendered 
     assert rendered_res.is_err()
     if rendered_res.err() is .Some(error) {
         assert error.kind == .Invalid
-        assert std.text.starts_with(error.to_str(), "refusing to write invalid config.toml: ")
+        assert error.to_str().starts_with("refusing to write invalid config.toml: ")
     }
 }
 
@@ -313,21 +313,21 @@ test "insert_array_table and remove_array_table handle inline array variants" {
     assert std.text.find(multi_head, "# section")? < std.text.find(multi_head, "workspace = 1")?
     assert std.text.find(multi_head, "workspace = 1")? < std.text.find(multi_head, "# attached")?
     let multi_tail = insert_array_table(multi, "workspaces", 1, f3.view_of(), .V1_1)?
-    assert std.text.contains(multi_tail, "{ workspace = 2, monitor = \"secondary\" },\n  { workspace = 3, monitor = \"secondary\" },\n")
+    assert multi_tail.contains("{ workspace = 2, monitor = \"secondary\" },\n  { workspace = 3, monitor = \"secondary\" },\n")
 
     // Removing first item keeps `# open` on the `[` line.
     let open_only = "version = 1\nworkspaces = [ # open\n  { workspace = 1, monitor = \"secondary\" },\n  { workspace = 2, monitor = \"secondary\" },\n]\n"
     let after_open = remove_array_table(open_only, "workspaces", 0, .V1_1)?
-    assert std.text.contains(after_open, "workspaces = [ # open\n")
-    assert !std.text.contains(after_open, "workspace = 1")
-    assert std.text.contains(after_open, "workspace = 2")
+    assert after_open.contains("workspaces = [ # open\n")
+    assert !after_open.contains("workspace = 1")
+    assert after_open.contains("workspace = 2")
 }
 
 test "array-table and empty-table edits preserve CRLF line endings" {
     let source = "version = 1\r\n\r\n# Section\r\n\r\n# Attached\r\n[[rules]]\r\nbundle_id = \"com.one\"\r\naction = \"float\"\r\n"
     let f2: Vec<(str, str)> = [("bundle_id", "\"com.two\""), ("action", "\"float\"")]
     let added = insert_array_table(source, "rules", 1, f2.view_of(), .V1_1)?
-    assert std.text.contains(added, "action = \"float\"\r\n\r\n[[rules]]\r\nbundle_id = \"com.two\"\r\naction = \"float\"\r\n")
+    assert added.contains("action = \"float\"\r\n\r\n[[rules]]\r\nbundle_id = \"com.two\"\r\naction = \"float\"\r\n")
     let back = remove_array_table(added, "rules", 1, .V1_1)?
     assert back == source
     let cleared = remove_array_table(back, "rules", 0, .V1_1)?
@@ -339,7 +339,7 @@ test "array-table and empty-table edits preserve CRLF line endings" {
     let inline_crlf = "version = 1\r\nworkspaces = [\r\n  { workspace = 1, monitor = \"secondary\" },\r\n]\r\n"
     let f_ws: Vec<(str, str)> = [("workspace", "2"), ("monitor", "\"secondary\"")]
     let inline_added = insert_array_table(inline_crlf, "workspaces", 1, f_ws.view_of(), .V1_1)?
-    assert std.text.contains(inline_added, "  { workspace = 2, monitor = \"secondary\" },\r\n")
+    assert inline_added.contains("  { workspace = 2, monitor = \"secondary\" },\r\n")
 }
 
 test "remove_table_if_empty preserves detached comments and keeps non-empty tables" {
@@ -389,8 +389,7 @@ test "inserting the first [[workspaces]] block keeps trailing detached EOF comme
     let ws_pos = std.text.find(edited.source, "[[workspaces]]")?
     let footer_pos = std.text.find(edited.source, "# Disabled for now:")?
     assert ws_pos < footer_pos
-    assert std.text.contains(
-        edited.source,
+    assert edited.source.contains(
         "layout = \"columns\"\n\n[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n\n# Disabled for now:\n",
     )
     let reverted = apply_edit(edited.source, .SetWorkspaceMonitor { workspace: spaceman.WorkspaceId.one(), selector: .Main })?

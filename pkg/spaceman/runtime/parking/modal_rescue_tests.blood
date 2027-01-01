@@ -2122,11 +2122,11 @@ test "modal_rescue: reject logs report title-free reasons, deduplicate, and boun
 
         let logs = Backend.TestControl.take_logs()
         assert logs.len() == 5
-        assert std.text.contains(logs[0], "reason=no-modal-layer-entry")
-        assert std.text.contains(logs[1], "reason=bounds")
-        assert std.text.contains(logs[2], "reason=not-rescuable")
-        assert std.text.contains(logs[3], "reason=ignore-rule")
-        assert std.text.contains(logs[4], "reason=ax-unavailable")
+        assert logs[0].contains("reason=no-modal-layer-entry")
+        assert logs[1].contains("reason=bounds")
+        assert logs[2].contains("reason=not-rescuable")
+        assert logs[3].contains("reason=ignore-rule")
+        assert logs[4].contains("reason=ax-unavailable")
 
         // Overflow past 256 clears the dedup set and records the new entry.
         rt.modal_reject_logged.clear()
@@ -2145,6 +2145,6 @@ test "modal_rescue: reject logs report title-free reasons, deduplicate, and boun
         assert rt.modal_reject_logged.len() == 1u64
         let overflow_logs = Backend.TestControl.take_logs()
         assert overflow_logs.len() == 1
-        assert std.text.contains(overflow_logs[0], "reason=ax-gone")
+        assert overflow_logs[0].contains("reason=ax-gone")
     }
 }

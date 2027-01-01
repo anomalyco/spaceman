@@ -75,7 +75,7 @@ priv fn onboarding_build_live_snapshot(
     std.sys.Fs,
 } {
     let context = onboarding_read_live_context(state, paths)
-    let reduce_motion = spaceman.macos.Host.motion_policy().is_reduced()
+    let reduce_motion = spaceman.macos.Host.motion_policy() is .Reduced
     let permission_list_name = spaceman.macos.Platform.permission_list_name()
     let drag_support = spaceman.macos.Platform.permission_drag_support()
     let permission_waiting_hint = spaceman.macos.PermissionGuide.instructions(

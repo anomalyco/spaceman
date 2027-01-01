@@ -118,10 +118,6 @@ impl std.Default for DeckMode {
     fn default() -> DeckMode { .Split }
 }
 
-pub fn DeckMode.is_monocle(mode: DeckMode) -> bool {
-    mode is .Monocle
-}
-
 pub fn DeckMode.toggled(mode: DeckMode) -> DeckMode {
     match mode {
         .Split => .Monocle

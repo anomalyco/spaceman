@@ -67,7 +67,7 @@ priv fn set_hud_flows_enabled_in_state(
     now_ms: u64,
     motion: spaceman.macos.MotionPolicy,
 ) -> Option<spaceman.macos.Hud.Command> {
-    let next = toggle.is_on()
+    let next = toggle is .On
     s.hud_config.motion = motion
     if s.hud_enabled == next {
         return .None
@@ -98,7 +98,7 @@ priv fn set_hud_flows_enabled(
     log_path: str,
     toggle: spaceman.ToggleState,
 ) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
-    let next = toggle.is_on()
+    let next = toggle is .On
     if (state.with_mutex { s => s.hud_enabled == next }) {
         return
     }

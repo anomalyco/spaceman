@@ -48,7 +48,7 @@ priv fn fake_input_state_new() -> FakeInputState {
         listening: false
         secure_input: .Inactive
         holder: .None
-        pointer: InputPort.PointerModifiers { modifiers: Modifiers.default(), mouse: .Up }
+        pointer: InputPort.PointerModifiers { modifiers: Modifiers {}, mouse: .Up }
         logs: []
         journal: []
         toasts: []
@@ -89,7 +89,7 @@ priv layer InputPort.Memory: InputPort, InputPort.TestControl {
                 .None => sample_supervisor_layout()
             }
         }
-        match (try HotkeyPlan.build(current, workspaces, shortcuts)) {
+        match try HotkeyPlan.build(current, workspaces, shortcuts) {
             .Ok(plan) => move plan
             .Err(error) => fail InputPort.Error { kind: .Plan, message: move error.message }
         }
@@ -495,7 +495,7 @@ test "a respelled or untouched table is no change" {
 
 test "a blip shorter than the threshold changes nothing" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     let resolved = 0u64
     let millis = 0u64
     while millis <= 125 {
@@ -520,7 +520,7 @@ test "a blip shorter than the threshold changes nothing" {
 
 test "a long episode reports once then its end" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     // macOS first names the frontmost app, then the real holder once it settles.
     assert watch.needs_holder_on_poll(start, .Active)
     assert watch.apply_poll(start, .Active, sample_supervisor_holder("Safari")) == .None
@@ -531,7 +531,7 @@ test "a long episode reports once then its end" {
     assert watch.needs_holder_on_poll(at_long, .Active)
     let expected_long: Option<SecureInputWatch.Change> = .Some(.Long {
         holder: sample_supervisor_holder("1Password")
-        held: secure_input_indicator_after()
+        held: secure_input_long()
     })
     assert watch.apply_poll(at_long, .Active, sample_supervisor_holder("1Password")) == expected_long
     let expected_holder: Option<Option<SecureInputHolder>> =
@@ -556,7 +556,7 @@ test "a long episode reports once then its end" {
 
 test "an option press under secure input toasts when shortcuts pause" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     assert !watch.needs_holder_on_option(.Inactive, OPTION_KEY, .Pauses)
     assert watch.apply_option_pressed(start, .Inactive, OPTION_KEY, .Pauses, .None) == .None
     assert !watch.needs_holder_on_option(.Active, OPTION_KEY, .Immune)
@@ -586,7 +586,7 @@ test "an option press under secure input toasts when shortcuts pause" {
 
 test "repeated presses toast once per cooldown and journal once per episode" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     let unexpected_calls = 0u64
     assert watch.needs_holder_on_poll(start, .Active)
     let _ = watch.apply_poll(start, .Active, sample_supervisor_holder("Ghostty"))
@@ -608,7 +608,7 @@ test "repeated presses toast once per cooldown and journal once per episode" {
 
 test "a long episode keeps its first holder when the second reading names none" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     assert watch.needs_holder_on_poll(start, .Active)
     let _ = watch.apply_poll(start, .Active, sample_supervisor_holder("Ghostty"))
     let at_long = sample_supervisor_at(start, 2_000)
@@ -640,7 +640,7 @@ test "copy names the holder and hedges when macos cannot tell" {
 
 test "ui state ignores blips and reports sustained or blocked episodes" {
     let start = sample_supervisor_start_instant()
-    let watch = SecureInputWatch.default()
+    let watch = SecureInputWatch.new()
     assert watch.ui_state() == .None
 
     // A short blip stays invisible to Settings.
@@ -718,9 +718,9 @@ test "a hotkey while paused or for a replaced table runs nothing" {
         let start = sample_supervisor_start_instant()
         let input = sample_supervisor_started(Shortcuts.default())?
         let id = sample_supervisor_id_for(input, SUPERVISOR_KEY_1, OPTION_KEY)?
-        assert input.hotkey(start, id, .Paused) == InputSupervisor.Pressed.default()
+        assert input.hotkey(start, id, .Paused) == InputSupervisor.Pressed {}
         assert InputPort.TestControl.logged("switch workspace 1 ignored: tiling is paused")
-        assert input.hotkey(start, 9_999, .Active) == InputSupervisor.Pressed.default()
+        assert input.hotkey(start, 9_999, .Active) == InputSupervisor.Pressed {}
         assert InputPort.TestControl.logged("dropped id 9999")
         input.refuse_hotkey(id, "Spaceman is quitting")
         assert InputPort.TestControl.logged("switch workspace 1 ignored: Spaceman is quitting")
@@ -1196,7 +1196,7 @@ test "the overlay chord shows when held alone and hides on a hotkey" {
             mouse: .Up
         }
         let none = InputPort.PointerModifiers {
-            modifiers: Modifiers.default()
+            modifiers: Modifiers {}
             mouse: .Up
         }
         InputPort.TestControl.set_pointer(option_shift)
@@ -1326,9 +1326,9 @@ test "sided option_key keeps ctrl+alt on either side, gates overlay, and rolls b
         // Release and switch to ctrl+alt (still option_key = left): either side works for both
         // overlay and DeliveryWatch.
         InputPort.TestControl.set_pointer(InputPort.PointerModifiers {
-            modifiers: Modifiers.default()
+            modifiers: Modifiers {}
             mouse: .Up
-            option_side: .None
+            option_side: .Neither
         })
         let _ = input.tick(sample_supervisor_at(start, 5_200), .Active)
         let ctrl_alt_mods = Modifiers { control: true, option: true }

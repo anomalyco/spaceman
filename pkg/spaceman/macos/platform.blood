@@ -86,7 +86,7 @@ pub fn modifiers_from_carbon(bits: u32) -> spaceman.Modifiers {
 /// Decodes which physical Option key(s) are held from `spaceman_mac_held_modifiers()` bits.
 pub fn option_side_from_held(bits: u32) -> spaceman.OptionSide {
     if (bits & spaceman.OPTION_KEY) == 0 {
-        return .None
+        return .Neither
     }
     let left = (bits & SM_HELD_OPTION_LEFT) != 0
     let right = (bits & SM_HELD_OPTION_RIGHT) != 0
@@ -366,7 +366,7 @@ priv fn platform_observe_raw(
         }
         if rc == SM_ERR_PERMISSION {
             let list_name = platform_permission_list_name()
-            let message = spaceman.runtime.SnapshotError.format_with_list_name(
+            let message = spaceman.runtime.SnapshotError.to_str(
                 .AccessibilityPermissionRequired,
                 list_name,
             )
@@ -551,7 +551,7 @@ pub layer Platform.Live: Platform needs { WorkerNative } {
 
     fn set_cancelled(state: spaceman.ToggleState) {
         if !(std.os.target() is .MacOs) { return }
-        WorkerNative.cancel_set(if state.is_on() { 1u8 } else { 0u8 })
+        WorkerNative.cancel_set(if state is .On { 1u8 } else { 0u8 })
     }
 
     fn is_cancelled() -> bool {

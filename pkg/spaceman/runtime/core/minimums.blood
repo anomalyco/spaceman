@@ -58,7 +58,7 @@ priv fn minimums_fit_sizes(
     output: spaceman.Rect,
     results: [ApplyResult],
 ) -> bool needs { Backend } {
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         return false
     }
     // A minimum has to be a size the layout can actually give the window. A window clamped to the

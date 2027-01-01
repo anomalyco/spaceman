@@ -18,8 +18,8 @@ test "WindowRuleProbe Show omits title" {
         resolved: true
     }
     let rendered = "$probe"
-    assert std.text.contains(rendered, "com.example.app")
-    assert !std.text.contains(rendered, "secret-private-title")
+    assert rendered.contains("com.example.app")
+    assert !rendered.contains("secret-private-title")
 }
 
 test "DisplayTopology classifies builtin-only and external displays" {

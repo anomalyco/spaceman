@@ -55,7 +55,7 @@ test "new window joins the focused nested split" {
     assert engine.move_window_relative(windows[0], windows[1], .Up)
     engine.remember_insertion_focus(windows[0])
     let ticket = engine.begin_cycle()
-    let columns = sample_engine_settings().with_layout(.Columns)
+    let columns = Settings { layout: .Columns, ..sample_engine_settings() }
     let _ = engine.accept(ticket, sample_engine_observation(ticket.cycle, 4), columns)?
     let output = Rect { width: 1200, height: 800 }
     let tiles = engine.layout().placements(output)

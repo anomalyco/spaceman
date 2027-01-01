@@ -8,8 +8,9 @@
 /// Parity contract: this module is the declared pure-Blood reference spec for the live
 /// C implementation in `pkg/spaceman/macos/mac/swipes.m`, differentially verified in
 /// `pkg/spaceman/macos/native_tests.blood`. The C copy exists because `CGEventTap`
-/// callbacks must decide synchronously on the tap thread; Blood v0.0.22 `@c_fn`/`@export`
-/// cannot hold mutable Blood state without `std.Unsafe` or accept `Vec`/`str` directly
+/// callbacks must decide synchronously on the tap thread; Blood v0.0.27 `@c_fn`/`@export`
+/// has no mutable globals and cannot take `Vec`/`str` directly, and `spaceman.macos` stays
+/// at zero C-to-Blood callbacks (avoiding `allow_callbacks` and tap-thread re-entry).
 /// (see `docs/blood-gaps.md`).
 namespace spaceman
 
@@ -19,7 +20,7 @@ namespace spaceman
 priv const SCROLL_LOCK_DISTANCE: f64 = 0.01
 
 /// Maximum time after a recognized workspace swipe ends during which residual
-/// inertial momentum (`MomentumPhase != .None`) may be suppressed before failing open.
+/// inertial momentum (`MomentumPhase != .Idle`) may be suppressed before failing open.
 priv const SCROLL_MOMENTUM_DEADLINE_SECONDS: f64 = 0.6
 
 /// Short post-lift tail / cross-stream timestamp skew tolerance (`50 ms`).
@@ -48,7 +49,7 @@ pub enum TouchFreshness {
 /// on the current frame.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum SwipeFire {
-    None
+    Unfired
     Fired
 }
 
@@ -57,7 +58,7 @@ pub enum SwipeFire {
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum ScrollPhase {
     /// No direct-touch phase (`0`, e.g. inertial momentum or discrete wheels).
-    None
+    Idle
     /// Contacts resting before scroll direction commits (`kCGScrollPhaseMayBegin = 128`).
     MayBegin
     /// Direct trackpad scroll started (`kCGScrollPhaseBegan = 1`).
@@ -72,20 +73,16 @@ pub enum ScrollPhase {
     Other(u32)
 }
 
-pub fn ScrollPhase.default() -> ScrollPhase {
-    .None
-}
-
 impl std.Default for ScrollPhase {
     fn default() -> ScrollPhase {
-        .None
+        .Idle
     }
 }
 
 /// Maps a raw `CGScrollPhase` integer field value to `ScrollPhase`.
 pub fn ScrollPhase.from_raw(raw: u32) -> ScrollPhase {
     match raw {
-        0 => .None
+        0 => .Idle
         1 => .Began
         2 => .Changed
         4 => .Ended
@@ -100,7 +97,7 @@ pub fn ScrollPhase.from_raw(raw: u32) -> ScrollPhase {
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum MomentumPhase {
     /// Not a momentum event (`kCGMomentumScrollPhaseNone = 0`).
-    None
+    Idle
     /// First inertial frame after contacts lifted (`kCGMomentumScrollPhaseBegin = 1`).
     Begin
     /// Ongoing inertial coasting (`kCGMomentumScrollPhaseContinue = 2`).
@@ -111,20 +108,16 @@ pub enum MomentumPhase {
     Other(u32)
 }
 
-pub fn MomentumPhase.default() -> MomentumPhase {
-    .None
-}
-
 impl std.Default for MomentumPhase {
     fn default() -> MomentumPhase {
-        .None
+        .Idle
     }
 }
 
 /// Maps a raw `CGMomentumScrollPhase` integer field value to `MomentumPhase`.
 pub fn MomentumPhase.from_raw(raw: u32) -> MomentumPhase {
     match raw {
-        0 => .None
+        0 => .Idle
         1 => .Begin
         2 => .Continue
         3 => .End
@@ -139,17 +132,13 @@ pub struct ScrollEvent {
     /// discrete notched mouse wheels, which always pass through untouched.
     pub is_continuous: bool = false
     /// Direct-touch scroll phase.
-    pub phase: ScrollPhase = .None
+    pub phase: ScrollPhase = .Idle
     /// Post-lift inertial scroll phase.
-    pub momentum: MomentumPhase = .None
+    pub momentum: MomentumPhase = .Idle
     /// Horizontal pixel delta.
     pub delta_x: f64 = 0.0
     /// Vertical pixel delta.
     pub delta_y: f64 = 0.0
-}
-
-pub fn ScrollEvent.default() -> ScrollEvent {
-    ScrollEvent {}
 }
 
 impl std.Default for ScrollEvent {
@@ -257,11 +246,6 @@ pub fn ScrollSuppressor.reset(mut suppressor: ScrollSuppressor) {
     suppressor.scrub_hold = false
     suppressor.momentum_window = .None
     suppressor.unclosed_scroll_began = false
-}
-
-/// Immediately fails open when a pointer button is pressed or dragged.
-pub fn ScrollSuppressor.pointer_pressed(mut suppressor: ScrollSuppressor) {
-    suppressor.reset()
 }
 
 /// Inspects the raw `TouchReport` before `TouchFilter`'s partial-report hold:
@@ -503,7 +487,7 @@ pub fn ScrollSuppressor.should_suppress_scroll(
     }
     suppressor.expire_stale(at)
 
-    if event.momentum != .None {
+    if event.momentum != .Idle {
         if suppressor.momentum_window.is_some() {
             if event.momentum == .End {
                 suppressor.momentum_window = .None
@@ -530,7 +514,7 @@ pub fn ScrollSuppressor.should_suppress_scroll(
 
     if suppressor.touch is .Active(active) {
         let next = active
-        if !(event.phase is .None | .MayBegin) {
+        if !(event.phase is .Idle | .MayBegin) {
             suppressor.momentum_window = .None
         }
         if (event.phase is .MayBegin | .Began) && (next.peeling_since.is_some() || next.saw_scroll_began) {

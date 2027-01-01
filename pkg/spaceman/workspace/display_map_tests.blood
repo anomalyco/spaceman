@@ -338,7 +338,7 @@ test "saved slot projects weight from layout tree with fallback to 1" {
 }
 
 test "workspace state omits empty optional fields in JSON" {
-    let empty = WorkspaceState.default()
+    let empty = WorkspaceState {}
     empty.validate()?
     let json = empty.to_json_str()
     assert json == "{\"active\":[],\"slots\":[]}"
@@ -402,10 +402,10 @@ test "workspace state round-trips all fields including legacy maximized and disp
     state.validate()?
 
     let compact = state.to_json_str()
-    assert std.text.contains(compact, "{\"Preferred\":\"LG-1\"}")
-    assert std.text.contains(compact, "\"state\":\"unresolved\"")
-    assert std.text.contains(compact, "\"maximized\":[1]")
-    assert std.text.contains(compact, "\"selector\":\"Secondary\",\"active\":1,\"slots\":[]}")
+    assert compact.contains("{\"Preferred\":\"LG-1\"}")
+    assert compact.contains("\"state\":\"unresolved\"")
+    assert compact.contains("\"maximized\":[1]")
+    assert compact.contains("\"selector\":\"Secondary\",\"active\":1,\"slots\":[]}")
     assert WorkspaceState.from_json_str(compact)? == state
 
     let pretty = state.to_json_pretty()?

@@ -505,7 +505,7 @@ priv fn MoveWindowOutcome.run(
             }
             fail .Message("Window could not be moved")
         }
-        if drop is .Some(drop_target) && !runtime.workspaces.deck(target).is_monocle() {
+        if drop is .Some(drop_target) && !(runtime.workspaces.deck(target) is .Monocle) {
             runtime.workspaces.with_engine(target) { engine =>
                 apply_cross_display_drop(mut engine, window, drop_target)
             }
@@ -639,7 +639,7 @@ priv fn MoveWindowOutcome.run(
                 if stays_on_screen(runtime, window) {
                     let _ = note_requested_shown_focus(mut runtime, window, target, outputs)
                 }
-                if !is_floating && runtime.workspaces.deck(target).is_monocle() {
+                if !is_floating && runtime.workspaces.deck(target) is .Monocle {
                     runtime.workspaces.remember_focus(target, window)
                 }
                 // Focus followed the window to the workspace on screen elsewhere; Option+Tab goes
@@ -699,7 +699,7 @@ priv fn MoveWindowOutcome.handoff_focus_after_park(
         outputs,
     )
     if outcome is .Focused { window: next } {
-        if runtime.workspaces.deck(source).is_monocle() {
+        if runtime.workspaces.deck(source) is .Monocle {
             runtime.workspaces.remember_focus(source, next)
         }
         let source_output = output_for(runtime.workspaces, source, outputs)

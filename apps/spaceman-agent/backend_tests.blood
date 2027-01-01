@@ -576,11 +576,11 @@ test "loop_host_title_spinners_coalesce_into_one_refresh_per_interval" {
 
 priv fn backend_test_host_state(now: std.time.Instant) -> MainHostState {
     main_host_state_new(MainHostInit {
-        status: spaceman.macos.StatusItem.Snapshot.default()
+        status: spaceman.macos.StatusItem.Snapshot {}
         hud_config: spaceman.macos.Hud.Config {}
         hud_state: .On
         swipe_fingers: spaceman.Fingers.default()
-        swipe_threshold: spaceman.Swipe.Threshold.default()
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
         launch_status: .Ok(.Disabled)
         update_status: .SourceBuild
         build_version: VERSION
@@ -855,7 +855,7 @@ test "backend_live_flush_state_distinguishes_failed_write_from_timeout" {
                 Backend.Live(move paths, move writer),
             } {
                 assert (try spaceman.runtime.Backend.persist_workspace_state(
-                    spaceman.WorkspaceState.default(),
+                    spaceman.WorkspaceState {},
                 )).is_ok()
                 spaceman.runtime.Backend.flush_state()
             }

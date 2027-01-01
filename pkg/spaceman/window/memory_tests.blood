@@ -573,7 +573,7 @@ test "assign_with restricts candidates and matches_borrowed ignores unread count
     assert remembered[0].matches_borrowed(
         WorkspaceId.one(),
         sample_memory_frame(0),
-        false,
+        .Tiled,
         .None,
         .None,
         .Some("  inbox (99+) - gmail "),
@@ -581,7 +581,7 @@ test "assign_with restricts candidates and matches_borrowed ignores unread count
     assert !remembered[0].matches_borrowed(
         WorkspaceId.one(),
         sample_memory_frame(0),
-        true,
+        .Floating,
         .None,
         .None,
         .Some("Inbox (3) - Gmail"),

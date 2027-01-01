@@ -381,7 +381,7 @@ priv fn fake_pop_front<T>(mut queue: Vec<T>) -> Option<T> {
     if queue.is_empty() {
         return .None
     }
-    match (try queue.remove(0)) {
+    match try queue.remove(0) {
         .Ok(item) => .Some(move item)
         .Err(_) => .None
     }
@@ -821,14 +821,16 @@ priv fn FakeBackendState.apply_managed(
 
 priv fn FakeBackendState.assert_no_leaked_secret(state: FakeBackendState, secret: str) {
     for line in state.logs {
-        assert !std.text.contains(line, secret)
+        assert !line.contains(secret)
     }
     for entry in state.journal_lines {
-        assert !std.text.contains(entry.to_json_str(), secret)
-        assert !std.text.contains("$entry", secret)
+        assert !entry.to_json_str().contains(secret)
+        let rendered = "$entry"
+        assert !rendered.contains(secret)
     }
     for event in state.journal {
-        assert !std.text.contains("$event", secret)
+        let rendered = "$event"
+        assert !rendered.contains(secret)
     }
 }
 
@@ -1480,13 +1482,13 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
                 let edit_error: Option<str> = match existing_toml {
                     .None => .None
                     .Some(source) => {
-                        match (try spaceman.config.apply_edit(
+                        match try spaceman.config.apply_edit(
                             source,
                             .SetWorkspaceMonitor {
                                 workspace
                                 selector: selector.clone()
                             },
-                        )) {
+                        ) {
                             .Ok(edited) => {
                                 s.config_toml = .Some(move edited.source)
                                 .None
@@ -1565,7 +1567,7 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
     }
 
     fn set_cancelled_flag(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.cancelled = flag.is_on() }
+        state.with_mutex { mut s => s.cancelled = flag is .On }
     }
 
     fn set_observation(move observation: Option<spaceman.NativeObservation>) {
@@ -1629,19 +1631,19 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
     }
 
     fn set_persist_parked_fail(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.fail_persist_parked = flag.is_on() }
+        state.with_mutex { mut s => s.fail_persist_parked = flag is .On }
     }
 
     fn set_persist_workspace_state_fail(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.fail_persist_workspace_state = flag.is_on() }
+        state.with_mutex { mut s => s.fail_persist_workspace_state = flag is .On }
     }
 
     fn set_persist_window_memory_fail(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.fail_persist_window_memory = flag.is_on() }
+        state.with_mutex { mut s => s.fail_persist_window_memory = flag is .On }
     }
 
     fn set_persist_workspace_monitor_fail(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.fail_persist_workspace_monitor = flag.is_on() }
+        state.with_mutex { mut s => s.fail_persist_workspace_monitor = flag is .On }
     }
 
     fn set_pointer(point: Option<(i32, i32)>) {
@@ -1649,11 +1651,11 @@ pub layer Backend.Memory: Backend, Backend.TestControl {
     }
 
     fn set_mouse_down(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.mouse_down = flag.is_on() }
+        state.with_mutex { mut s => s.mouse_down = flag is .On }
     }
 
     fn set_other_button_down(flag: spaceman.ToggleState) {
-        state.with_mutex { mut s => s.other_button_down = flag.is_on() }
+        state.with_mutex { mut s => s.other_button_down = flag is .On }
     }
 
     fn answer_again(app: spaceman.AppInstanceId) {
@@ -1735,7 +1737,7 @@ priv fn test_rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect {
 }
 
 priv fn test_ws(number: u8) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.new(number)) {
+    match try spaceman.WorkspaceId.new(number) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -1966,14 +1968,15 @@ priv fn test_assert_privacy(
 ) needs { Backend.TestControl } {
     Backend.TestControl.assert_no_leaked_secret(secret)
     if debug is .Some(snapshot) {
-        assert !std.text.contains(snapshot.to_json_str(), secret)
-        assert !std.text.contains("$snapshot", secret)
+        assert !snapshot.to_json_str().contains(secret)
+        let rendered = "$snapshot"
+        assert !rendered.contains(secret)
     }
 }
 
 /// Parses a test TOML configuration, failing the test on any parse error.
 priv fn test_parse_config(source: str) -> spaceman.config.Config {
-    match (try spaceman.config.Config.parse(source)) {
+    match try spaceman.config.Config.parse(source) {
         .Ok(config) => config
         .Err(_) => {
             assert false
@@ -2005,7 +2008,7 @@ priv fn test_cycle_ok(
     mut runtime: WorkspaceRuntime,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try cycle_workspace(mut runtime, move outputs)) {
+    match try cycle_workspace(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false

@@ -383,7 +383,7 @@ test "switcher: nothing to switch to commits nothing" {
     assert lone.command_up().command == .None
 
     let empty = Switcher.default()
-    let empty_press = empty.press(start, .Forward, .Up) { Switcher.Choices.default() }
+    let empty_press = empty.press(start, .Forward, .Up) { Switcher.Choices {} }
     assert empty_press.command == .None
 
     // A focused window on a hidden workspace is not active: a quick tap goes back to it.

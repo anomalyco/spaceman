@@ -7,7 +7,7 @@ namespace spaceman.runtime
 /// dialog rescue (covering brief post-restore modal creation and multi-pass `restore_all`).
 priv const RECENT_RESTORE_WINDOW_SECS: u64 = 5
 
-/// How `modal_rescue_offscreen_app_windows_inner` respects departure guards and
+/// How `rescue_offscreen_app_windows_filtered` respects departure guards and
 /// `parked_app_dialogs`.
 priv enum DepartureFilter {
     /// Skip both `DepartureGuard` windows and any `parked_app_dialogs` entry.
@@ -19,10 +19,10 @@ priv enum DepartureFilter {
         explicit_modal: Option<spaceman.PhysicalWindowId>
     }
     /// Unconditional rescue (pause/quit `restore_all`).
-    None
+    Unconditional
 }
 
-/// Summary returned by `modal_rescue_offscreen_app_windows_inner`.
+/// Summary returned by `rescue_offscreen_app_windows_filtered`.
 priv struct ModalRescueOutcome {
     priv failed: u64
     priv confirmed: std.BTreeSet<u32>
@@ -41,12 +41,7 @@ priv fn modal_rescue_contains_window(
     windows: [spaceman.PhysicalWindowId],
     target: spaceman.PhysicalWindowId,
 ) -> bool {
-    for window in windows {
-        if window == target {
-            return true
-        }
-    }
-    false
+    windows.any { window => window == target }
 }
 
 priv fn modal_rescue_any_screen_contains_center(
@@ -878,7 +873,7 @@ priv fn rescue_offscreen_app_windows(
     outputs: DisplayOutputs,
     mut already_rescued: std.BTreeSet<u32>,
 ) -> u64 needs { Backend } {
-    let batch = modal_rescue_offscreen_app_windows_inner(
+    let batch = rescue_offscreen_app_windows_filtered(
         mut runtime,
         apps,
         outputs,
@@ -894,17 +889,17 @@ priv fn rescue_offscreen_app_windows_unconditional(
     outputs: DisplayOutputs,
     mut already_rescued: std.BTreeSet<u32>,
 ) -> u64 needs { Backend } {
-    let batch = modal_rescue_offscreen_app_windows_inner(
+    let batch = rescue_offscreen_app_windows_filtered(
         mut runtime,
         apps,
         outputs,
         mut already_rescued,
-        .None,
+        .Unconditional,
     )
     batch.failed
 }
 
-priv fn modal_rescue_offscreen_app_windows_inner(
+priv fn rescue_offscreen_app_windows_filtered(
     mut runtime: WorkspaceRuntime,
     apps: std.BTreeMap<spaceman.AppInstanceId, spaceman.Rect>,
     outputs: DisplayOutputs,
@@ -940,7 +935,7 @@ priv fn modal_rescue_offscreen_app_windows_inner(
                     .None => true
                 }
             }
-            .None => true
+            .Unconditional => true
         }
         if !allowed || !apps.contains(candidate.window.app) {
             continue

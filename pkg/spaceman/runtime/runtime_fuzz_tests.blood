@@ -403,8 +403,8 @@ priv fn RuntimeFuzz.is_live_window(
 }
 
 priv fn RuntimeFuzz.contains_canary(text: str) -> bool {
-    std.text.contains(text, RUNTIME_FUZZ_CANARY_TITLE)
-        || std.text.contains(text, RUNTIME_FUZZ_CANARY_DOCUMENT)
+    text.contains(RUNTIME_FUZZ_CANARY_TITLE)
+        || text.contains(RUNTIME_FUZZ_CANARY_DOCUMENT)
 }
 
 priv fn RuntimeFuzz.record_failure(

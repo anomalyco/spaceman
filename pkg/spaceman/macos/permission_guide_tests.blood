@@ -28,12 +28,12 @@ test "PermissionGuide.decode_settings_focus reads bits 1 and 2" {
 
 test "PermissionGuide instructions follow 27.0 and 27.3 tiers" {
     let renamed = PermissionGuide.instructions(PERMISSION_LIST_27_0, .Supported)
-    assert std.text.contains(renamed, "Drag Spaceman into the Device Control and Data Access list")
+    assert renamed.contains("Drag Spaceman into the Device Control and Data Access list")
 
     let protected = PermissionGuide.instructions(PERMISSION_LIST_27_3, .Protected)
-    assert !std.text.contains(protected, "Drag")
-    assert std.text.contains(protected, "Privacy & Security notification")
-    assert std.text.contains(protected, PERMISSION_LIST_27_3)
+    assert !protected.contains("Drag")
+    assert protected.contains("Privacy & Security notification")
+    assert protected.contains(PERMISSION_LIST_27_3)
 }
 
 test "PermissionGuide running system copy matches list name and drag support" {
@@ -45,8 +45,8 @@ test "PermissionGuide running system copy matches list name and drag support" {
             || name == PERMISSION_LIST_27_0
             || name == PERMISSION_LIST_27_3
         assert (drag is .Supported) == (name != PERMISSION_LIST_27_3)
-        assert std.text.contains(copy, name)
-        assert std.text.contains(copy, "Drag") == (drag is .Supported)
+        assert copy.contains(name)
+        assert copy.contains("Drag") == (drag is .Supported)
         assert PermissionGuide.required_error_for(name) == "$name permission is required"
         assert PermissionGuide.paused_status_for(name) == "Paused \u{00b7} $name required"
     }

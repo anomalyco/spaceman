@@ -517,7 +517,7 @@ priv fn agent_dispatch_pending_input_with(
             }
             if worker_dispatch_send(mut agent.worker, move command) {
                 agent.worker_gesture_in_flight = is_gesture
-                agent.retile_in_flight = if is_retile { .Regular } else { .None }
+                agent.retile_in_flight = if is_retile { .Regular } else { .Idle }
                 if is_overlay {
                     agent.window_overlay.in_flight_generation =
                         .Some(agent.window_overlay.generation)

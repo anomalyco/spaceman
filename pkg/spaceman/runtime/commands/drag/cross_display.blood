@@ -37,7 +37,7 @@ priv fn drag_resolve_cross_display_drop(
     tiles: [spaceman.NavigationTile],
     outputs: DisplayOutputs,
 ) -> CrossDisplayDrop {
-    if runtime.workspaces.deck(target).is_monocle()
+    if runtime.workspaces.deck(target) is .Monocle
         || runtime.workspaces.engine(target).bound_windows().is_empty()
     {
         return .Default
@@ -79,7 +79,7 @@ priv fn drag_preview_cross_display_drop(
     outputs: DisplayOutputs,
 ) -> (u64, Option<spaceman.WorkspaceId>, Option<UiDragOutline>) needs { Backend } {
     let failed: u64 = 0
-    if !runtime.workspaces.deck(source).is_monocle() {
+    if !(runtime.workspaces.deck(source) is .Monocle) {
         let source_engine = runtime.workspaces.engine(source).to_owned()
         let _ = source_engine.take_slot_with(
             window,
@@ -111,7 +111,7 @@ priv fn drag_preview_cross_display_drop(
     let target_screen = visible[idx].screen
     let target_output = visible[idx].output
     let target_settings = layout_settings(runtime, target_output)
-    if runtime.workspaces.deck(target).is_monocle() {
+    if runtime.workspaces.deck(target) is .Monocle {
         let outline = UiDragOutline {
             display_id: move target_display_id
             screen: target_screen

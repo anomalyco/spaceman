@@ -8,7 +8,7 @@ namespace spaceman_dev
 priv const CLI_CASE_TIMEOUT_NS: u64 = 30_000_000_000
 priv const CLI_EPIPE_TIMEOUT_NS: u64 = 15_000_000_000
 
-/// `std.sys.Command` in Blood v0.0.26 has no separate `argv0` field and `std.sys.ProcSys` is a
+/// `std.sys.Command` in Blood v0.0.27 has no separate `argv0` field and `std.sys.ProcSys` is a
 /// foreign service requiring `Cap.Ffi` (unavailable under `caps: [.Env, .Fs, .Stdio, .Process,
 /// .Clock]`), so `exec -a` via `/bin/bash` sets `argv[0]` and replaces the shell directly.
 priv const CLI_EXEC_ARGV0_SCRIPT: str =
@@ -121,7 +121,7 @@ priv fn CliRunner.prepare_env(
     }
 
     match item.setup {
-        .None => {}
+        .Plain => {}
         .Journal { now_ms } => cli_write_journal_fixture(env_root, now_ms)?
     }
 
@@ -164,7 +164,7 @@ priv fn CliRunner.run_case_bin(
     let config_dir = std.path.join(env_root, "cfg")
     let resolved_args = Vec.with_capacity<str>(item.args.len())
     for arg in item.args {
-        resolved_args.push(std.text.replace(arg, "{ROOT}", env_root))
+        resolved_args.push(arg.replace("{ROOT}", env_root))
     }
     let output = CliRunner.spawn_with_argv0(
         binary,
@@ -329,7 +329,7 @@ priv fn CliRunner.validate_catalog(cases: [CliCase]) -> Option<str> {
         if !names.contains(key) {
             unknown.push(key.clone())
         }
-        if std.text.trim(reason).is_empty() {
+        if reason.trim().is_empty() {
             return .Some("empty ALLOWED_NON_EXACT reason for $key")
         }
     }

@@ -34,7 +34,7 @@ priv fn DragParitySuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -703,7 +703,7 @@ test "drag_path: edge band leaves lone tile and fullscreen layout unchanged" {
         let fullscreen_before = DragParitySuite.path_layout(fullscreen)
         fullscreen.workspaces.set_deck(one, .Monocle)
         DragParitySuite.drag_tracked(mut fullscreen, 10, (1280, 45), [], (10, 45))
-        assert fullscreen.workspaces.deck(one).is_monocle()
+        assert fullscreen.workspaces.deck(one) is .Monocle
         fullscreen.workspaces.set_deck(one, .Split)
         assert DragParitySuite.path_layout(fullscreen) == fullscreen_before
     }
@@ -905,7 +905,7 @@ test "drag_rows: toggling split mid drag after starting in fullscreen does not d
             action: .ToggleFullscreenLayout
             outputs: displays.clone()
         })
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
 
         // Begin dragging window 10 while Fullscreen Layout is active (button held).
         Backend.TestControl.set_mouse_down(.On)
@@ -919,7 +919,7 @@ test "drag_rows: toggling split mid drag after starting in fullscreen does not d
             action: .ToggleFullscreenLayout
             outputs: displays.clone()
         })
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         Backend.TestControl.set_mouse_down(.Off)
         let _ = runtime.execute(.Gesture {
             gesture: FinalGesture.drop(test_window(10), (1080, 1200))

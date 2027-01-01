@@ -13,12 +13,6 @@ namespace spaceman.macos
 pub const COMMAND_TAB_WATCHDOG_FLAG: str = "--symbolic-hotkey-watchdog"
 /// Test-only watchdog flag that writes `restored\n` to a file instead of calling SkyLight.
 pub const COMMAND_TAB_DRY_RUN_FLAG: str = "--dry-run-record"
-/// Marker filename stored at mode `0600` inside Application Support while Spaceman owns Command-Tab.
-pub const COMMAND_TAB_MARKER_FILE: str = "command-tab.json"
-/// WindowServer symbolic hotkey ID for the Dock's Command-Tab.
-pub const COMMAND_TAB_SYMBOLIC_FORWARD: u32 = 1u32
-/// WindowServer symbolic hotkey ID for the Dock's Command-Shift-Tab.
-pub const COMMAND_TAB_SYMBOLIC_BACKWARD: u32 = 2u32
 /// Sentinel virtual key code representing an unmapped switcher letter key.
 pub const COMMAND_TAB_KEY_NONE: u16 = 0xFFFFu16
 /// Maximum marker path byte length leaving room for `.tmp.<pid>.XXXXXX` inside Darwin `PATH_MAX`.
@@ -188,7 +182,7 @@ pub fn CommandTab.validate_marker_path(path: str) fails { Error } {
     if !path.starts_with("/") || path.ends_with("/") {
         fail Error.new(.Invalid, "command-tab path must be an absolute file path")
     }
-    if std.text.contains(path, "\u{0000}") {
+    if path.contains("\u{0000}") {
         fail Error.new(.Invalid, "command-tab path must not contain NUL bytes")
     }
 }
@@ -196,33 +190,27 @@ pub fn CommandTab.validate_marker_path(path: str) fails { Error } {
 /// Parses `args` starting with `--symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]`.
 pub fn CommandTab.parse_watchdog_args(
     args: [str],
-) -> std.Result<CommandTab.WatchdogOptions, str> {
+) -> CommandTab.WatchdogOptions fails { Error } {
     if args.is_empty() || args[0u64] != COMMAND_TAB_WATCHDOG_FLAG {
-        return .Err("expected --symbolic-hotkey-watchdog")
+        fail Error.new(.Invalid, "expected --symbolic-hotkey-watchdog")
     }
     if args.len() < 2u64 {
-        return .Err("--symbolic-hotkey-watchdog requires a marker path")
+        fail Error.new(.Invalid, "--symbolic-hotkey-watchdog requires a marker path")
     }
     let marker_path = args[1u64].clone()
-    match try CommandTab.validate_marker_path(marker_path) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(error.message.clone())
-    }
+    CommandTab.validate_marker_path(marker_path)?
     if args.len() == 2u64 {
-        return .Ok(CommandTab.WatchdogOptions { marker_path, dry_run_record: .None })
+        return CommandTab.WatchdogOptions { marker_path, dry_run_record: .None }
     }
     if args.len() == 4u64 && args[2u64] == COMMAND_TAB_DRY_RUN_FLAG {
         let record_path = args[3u64].clone()
-        match try CommandTab.validate_marker_path(record_path) {
-            .Ok(_) => {}
-            .Err(error) => return .Err(error.message.clone())
-        }
-        return .Ok(CommandTab.WatchdogOptions {
+        CommandTab.validate_marker_path(record_path)?
+        return CommandTab.WatchdogOptions {
             marker_path
             dry_run_record: .Some(record_path)
-        })
+        }
     }
-    .Err("usage: --symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]")
+    fail Error.new(.Invalid, "usage: --symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]")
 }
 
 /// Decodes the status and out-parameters returned by `spaceman_mac_command_tab_arm`.
@@ -435,7 +423,7 @@ pub fn CommandTab.LetterKeys.quit_key(keys: CommandTab.LetterKeys) -> Option<u16
 }
 
 /// Exports the 9 raw `u16` slots (`grave, d, f, h, j, k, l, m, q`) with `0xFFFF` for unmapped.
-pub fn CommandTab.LetterKeys.to_raw(keys: CommandTab.LetterKeys) -> [u16; 9] {
+pub fn CommandTab.LetterKeys.raw(keys: CommandTab.LetterKeys) -> [u16; 9] {
     [
         keys.grave,
         keys.this_desk,
@@ -619,7 +607,7 @@ pub fn SymbolicGuard.note_disarmed(mut guard: SymbolicGuard) {
 pub fn SymbolicGuard.note_tap(mut guard: SymbolicGuard, toggle: spaceman.ToggleState) {
     match guard.state {
         .Armed { watchdog_pid, tap, tap_enabled: _ } => {
-            guard.state = .Armed { watchdog_pid, tap, tap_enabled: toggle.is_on() }
+            guard.state = .Armed { watchdog_pid, tap, tap_enabled: toggle is .On }
         }
         .Disarmed | .AlreadyDisabled | .Unavailable => {}
     }

@@ -229,7 +229,7 @@ priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -
         17 => {
             let threshold = match try spaceman.Swipe.Threshold.check(tape.uint_span(3, 40).to_i64()) {
                 .Ok(value) => value
-                .Err(_) => spaceman.Swipe.Threshold.default()
+                .Err(_) => spaceman.Swipe.Threshold.normal()
             }
             .SetSwipeThreshold { threshold }
         }
@@ -400,7 +400,7 @@ priv fn ConfigFuzz.check_postcondition(
     after_source: str,
 ) -> bool {
     match edit {
-        .SetHud { state } => after.hud() == state.is_on()
+        .SetHud { state } => after.hud() == (state is .On)
         .SetHudMode { mode } => match mode {
             .Off => !after.hud()
             .Icons => after.hud() && after.hud_style() == .Icons
@@ -409,14 +409,14 @@ priv fn ConfigFuzz.check_postcondition(
         .SetHudPosition { position } => after.hud_position() == position
         .SetMenuBarIcon { icon } => after.menu_bar_icon() == icon
         .SetMouseFollowsFocus { mode } => after.mouse_follows_focus() == mode
-        .SetPauseOnBuiltinDisplay { state } => after.pause_on_builtin_display() == state.is_on()
+        .SetPauseOnBuiltinDisplay { state } => after.pause_on_builtin_display() == (state is .On)
         .SetLayout { mode } => after.layout() == mode
         .SetUpdateChannel { channel } => match channel {
             .Some(value) => after.update_channel() == value && after.update_channel_explicit()
             .None => after.update_channel() == .Stable && !after.update_channel_explicit()
         }
         .SetSpacing { spacing } => after.spacing() == spacing
-        .SetPerDisplayWorkspaces { state } => after.per_display_workspaces() == state.is_on()
+        .SetPerDisplayWorkspaces { state } => after.per_display_workspaces() == (state is .On)
         .SetWorkspaceMonitor { workspace, selector, absent_default } => {
             let expected = spaceman.DisplaySelector.parse(selector.to_str())
             if after.workspace_monitor(workspace) != expected { return false }
@@ -489,7 +489,7 @@ priv fn ConfigFuzz.check_postcondition(
             .Some(expected) => after.trackpad_swipe() && after.swipe_fingers() == expected
         }
         .SetSwipeThreshold { threshold } => after.trackpad_swipe_threshold() == threshold
-        .SetLab { feature, state } => after.labs().is_enabled(feature) == state.is_on()
+        .SetLab { feature, state } => after.labs().is_enabled(feature) == (state is .On)
         .SetShortcutModifier { modifier } => after.shortcuts().modifier == modifier
         .SetShortcutOptionKey { option_key } => after.shortcuts().option_key == option_key
             && (!(option_key is .Both) || !after_source.contains("option_key"))

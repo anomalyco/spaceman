@@ -27,10 +27,6 @@ pub enum MotionPolicy {
     Reduced
 }
 
-pub fn MotionPolicy.is_reduced(policy: MotionPolicy) -> bool {
-    policy is .Reduced
-}
-
 /// Visual configuration shared by all HUD panels.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Hud.Config {
@@ -124,7 +120,7 @@ pub struct Hud.Flow {
 
 pub fn Hud.Flow.new(state: spaceman.ToggleState) -> Hud.Flow {
     Hud.Flow {
-        enabled: state.is_on()
+        enabled: state is .On
         stage: .Hidden
         content: .None
         from: .None
@@ -138,15 +134,9 @@ pub fn Hud.Flow.new(state: spaceman.ToggleState) -> Hud.Flow {
     }
 }
 
-pub fn Hud.Flow.default() -> Hud.Flow {
-    Hud.Flow.new(.On)
-}
-
 impl std.Default for Hud.Flow {
     fn default() -> Hud.Flow { Hud.Flow.new(.On) }
 }
-
-pub fn Hud.Flow.is_enabled(flow: Hud.Flow) -> bool { flow.enabled }
 
 pub fn Hud.Flow.is_up(flow: Hud.Flow) -> bool {
     !(flow.stage is .Hidden)
@@ -169,16 +159,6 @@ pub fn Hud.Flow.is_held(flow: Hud.Flow) -> bool {
 /// Marks that the native panel has drawn its initial frame at `from`.
 pub fn Hud.Flow.mark_drawn(mut flow: Hud.Flow) {
     flow.drawn = true
-}
-
-/// Current workspace row, if the capsule holds workspaces (including while leaving).
-pub fn Hud.Flow.current(
-    flow: Hud.Flow,
-) -> Option<view spaceman.runtime.UiHudEvent.Display> from { flow } {
-    match flow.content {
-        .Some(.Workspaces { row }) => .Some(row)
-        _ => .None
-    }
 }
 
 priv fn Hud.Flow.workspace_is_empty(
@@ -303,10 +283,10 @@ pub fn Hud.Flow.toast_snapshot(
 
 priv fn Hud.Flow.finish_hold_update(
     mut flow: Hud.Flow,
-    was_active: bool,
-    active: bool,
+    state: spaceman.ToggleState,
     now_ms: u64,
 ) -> bool {
+    let active = state is .On
     let resurrected = if active && flow.stage is .Leaving {
         flow.stage = .Shown { hide_at_ms: std.u64.saturating_add(now_ms, HUD_HOLD_MS) }
         true
@@ -319,7 +299,7 @@ priv fn Hud.Flow.finish_hold_update(
             flow.stage = .Shown { hide_at_ms: std.num.max(hide_at_ms, resumed) }
         }
     }
-    resurrected || was_active != flow.is_held()
+    resurrected
 }
 
 /// Updates pointer hover over the capsule. Hovering pauses auto-dismiss and resurrects a leaving
@@ -334,9 +314,9 @@ pub fn Hud.Flow.set_hovered(
         return false
     }
     let was_active = flow.is_held()
-    let active = state.is_on()
-    flow.hovered = active
-    Hud.Flow.finish_hold_update(mut flow, was_active, active, now_ms)
+    flow.hovered = state is .On
+    let resurrected = Hud.Flow.finish_hold_update(mut flow, state, now_ms)
+    resurrected || was_active != flow.is_held()
 }
 
 /// Tracks an open per-app context menu so the capsule stays visible while the menu tracks.
@@ -345,7 +325,7 @@ pub fn Hud.Flow.set_menu_open(
     state: spaceman.ToggleState,
     now_ms: u64,
 ) -> bool {
-    let active = state.is_on()
+    let active = state is .On
     let has_workspaces = flow.content is .Some(.Workspaces)
     if flow.stage is .Hidden || (active && !has_workspaces) {
         flow.menu_open = false
@@ -353,7 +333,8 @@ pub fn Hud.Flow.set_menu_open(
     }
     let was_active = flow.is_held()
     flow.menu_open = active
-    Hud.Flow.finish_hold_update(mut flow, was_active, active, now_ms)
+    let resurrected = Hud.Flow.finish_hold_update(mut flow, state, now_ms)
+    resurrected || was_active != flow.is_held()
 }
 
 /// Shows or updates the workspace capsule for `row`.
@@ -590,7 +571,7 @@ pub fn Hud.Flow.set_enabled(
     state: spaceman.ToggleState,
     now_ms: u64,
 ) -> bool {
-    let enabled = state.is_on()
+    let enabled = state is .On
     if flow.enabled == enabled {
         return false
     }
@@ -651,7 +632,7 @@ pub enum Hud.MenuAction {
     ClearRoute
 }
 
-pub fn Hud.MenuAction.to_raw(action: Hud.MenuAction) -> u8 {
+pub fn Hud.MenuAction.raw(action: Hud.MenuAction) -> u8 {
     match action {
         .ToggleFloat => SM_HUD_MENU_TOGGLE_FLOAT
         .TogglePin => SM_HUD_MENU_TOGGLE_PIN

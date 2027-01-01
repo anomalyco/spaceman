@@ -125,7 +125,7 @@ pub fn append_agent_log(path: str, line: str) needs { std.sys.Fs } {
     append_agent_log_with_limit(path, line, AGENT_LOG_LIMIT)
 }
 
-priv fn append_agent_log_inner(
+priv fn append_agent_log_locked(
     path: str,
     line: str,
     limit: u64,
@@ -152,7 +152,5 @@ priv fn append_agent_log_inner(
 
 /// Like [`append_agent_log`], with an explicit rotation threshold in bytes.
 pub fn append_agent_log_with_limit(path: str, line: str, limit: u64) needs { std.sys.Fs } {
-    if (try append_agent_log_inner(path, line, limit)).is_err() {
-        return
-    }
+    append_agent_log_locked(path, line, limit) ?? ()
 }

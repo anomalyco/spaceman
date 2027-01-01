@@ -31,7 +31,7 @@ priv fn onboarding_controller_set_launch_at_login(
     mut outcome: OnboardingOutcome,
     toggle: spaceman.ToggleState,
 ) {
-    if toggle.is_on() {
+    if toggle is .On {
         controller.login_status = match controller.login_status {
             .NeedsApproval => .NeedsApproval
             .Off | .On | .Failed => .On
@@ -246,7 +246,7 @@ priv fn onboarding_controller_apply_effect(
     mut outcome: OnboardingOutcome,
 ) needs { std.sys.Fs } {
     match effect {
-        .None => {}
+        .Idle => {}
         .OpenAccessibility => outcome.ui_actions.push(.OpenAccessibility)
         .SetLaunchAtLogin { state: toggle } =>
             onboarding_controller_set_launch_at_login(mut controller, mut outcome, toggle)
@@ -402,7 +402,7 @@ priv fn onboarding_sound_to_window(
     cue: spaceman.OnboardingDemo.SoundCue,
 ) -> spaceman.macos.OnboardingWindow.SoundCue {
     match cue {
-        .None => .None
+        .Silent => .Silent
         .Lesson => .Tick
         .Complete => .Chime
     }

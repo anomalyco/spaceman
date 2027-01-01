@@ -419,19 +419,19 @@ test "option_key parses, formats, matches sides, and participates in differs_fro
     }
     assert bad.to_str() == "option_key must be \"both\", \"left\", or \"right\", got \"middle\""
 
-    assert !OptionKey.Both.matches(.None)
+    assert !OptionKey.Both.matches(.Neither)
     assert OptionKey.Both.matches(.Left)
     assert OptionKey.Both.matches(.Right)
     assert OptionKey.Both.matches(.Both)
     assert OptionKey.Both.matches(.Unknown)
 
-    assert !OptionKey.Left.matches(.None)
+    assert !OptionKey.Left.matches(.Neither)
     assert OptionKey.Left.matches(.Left)
     assert !OptionKey.Left.matches(.Right)
     assert !OptionKey.Left.matches(.Both)
     assert !OptionKey.Left.matches(.Unknown)
 
-    assert !OptionKey.Right.matches(.None)
+    assert !OptionKey.Right.matches(.Neither)
     assert !OptionKey.Right.matches(.Left)
     assert OptionKey.Right.matches(.Right)
     assert !OptionKey.Right.matches(.Both)

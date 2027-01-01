@@ -111,7 +111,7 @@ priv fn CycleSuite.with_resizable(
     target: spaceman.PhysicalWindowId,
     resizable: spaceman.ToggleState,
 ) -> spaceman.NativeObservation {
-    let flag = resizable.is_on()
+    let flag = resizable is .On
     let cycle_num = obs.cycle
     let mouse_down = obs.mouse_down
     let updated: Vec<spaceman.AppObservation> = []
@@ -178,7 +178,7 @@ priv fn CycleSuite.switch_to(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+    match try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -192,7 +192,7 @@ priv fn CycleSuite.toggle_fullscreen(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try toggle_fullscreen_layout(mut runtime, move outputs)) {
+    match try toggle_fullscreen_layout(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -206,7 +206,7 @@ priv fn CycleSuite.toggle_float_ok(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try toggle_float(mut runtime, move outputs)) {
+    match try toggle_float(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -220,7 +220,7 @@ priv fn CycleSuite.toggle_pin_ok(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try toggle_pin(mut runtime, move outputs)) {
+    match try toggle_pin(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -235,7 +235,7 @@ priv fn CycleSuite.move_focused_ok(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try move_focused(mut runtime, target, move outputs)) {
+    match try move_focused(mut runtime, target, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -432,7 +432,7 @@ test "cycle: ghostty native tab replacement preserves workspace and fullscreen l
         let _ = test_cycle_ok(mut runtime, test_outputs())
 
         assert runtime.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.one())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.one()) == .Some(replacement)
         assert test_frame_of(replacement) == test_outputs().main().frame
         assert !park_table_contains(runtime.parked, replacement)
@@ -456,14 +456,14 @@ test "cycle: fullscreen layout toggles without changing tile order" {
         let entered = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
         assert test_frame_of(first) == outputs.main().frame
         assert test_frame_of(second) == outputs.main().frame
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert entered.layouts[0].mode is .Fullscreen
         assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [first, second]
 
         let exited = CycleSuite.toggle_fullscreen(mut runtime, outputs)
         assert test_frame_of(first).width == 500
         assert test_frame_of(second).x == 500
-        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert !(runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle)
         assert exited.layouts[0].mode is .Split
         assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows() == [first, second]
     }
@@ -489,7 +489,7 @@ test "cycle: removing the last window exits fullscreen layout" {
         }
         let status = test_cycle_ok(mut runtime, outputs)
 
-        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert !(runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle)
         assert runtime.focus.fullscreen_restore.is_empty()
         assert status.layouts[0].mode is .Split
     }
@@ -654,7 +654,7 @@ test "cycle: switching away and back restores fullscreen layout focus" {
         let _ = CycleSuite.switch_to(mut runtime, target, outputs.clone())
         let _ = CycleSuite.switch_to(mut runtime, spaceman.WorkspaceId.one(), outputs.clone())
 
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == outputs.main().frame
         assert test_frame_of(focused) == outputs.main().frame
         assert Backend.focused_window() == .Some(focused)
@@ -752,7 +752,7 @@ test "cycle: directional focus steps through a fullscreen stack then crosses dis
             }
             assert current.window_id == expected_id
         }
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
     }
 }
 
@@ -769,7 +769,7 @@ test "cycle: opening a new tiled window keeps fullscreen layout and emits hud" {
         let runtime = test_runtime()
         let _ = test_cycle_ok(mut runtime, outputs.clone())
         let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == outputs.main().frame
 
         fake_update_state { mut s =>
@@ -783,7 +783,7 @@ test "cycle: opening a new tiled window keeps fullscreen layout and emits hud" {
         }
         let status = test_cycle_ok(mut runtime, outputs.clone())
 
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert status.layouts[0].mode is .Fullscreen
         assert test_frame_of(first) == outputs.main().frame
         assert test_frame_of(second) == outputs.main().frame
@@ -846,7 +846,7 @@ test "cycle: opening a floating window preserves fullscreen layout" {
         let runtime = test_runtime()
         let _ = test_cycle_ok(mut runtime, outputs.clone())
         let _ = CycleSuite.toggle_fullscreen(mut runtime, outputs.clone())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
 
         let observed = CycleSuite.with_resizable(
             test_observation_for_windows(
@@ -861,7 +861,7 @@ test "cycle: opening a floating window preserves fullscreen layout" {
         Backend.TestControl.set_observation(.Some(move observed))
         let _ = test_cycle_ok(mut runtime, outputs.clone())
 
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(tiled) == outputs.main().frame
         assert test_frame_of(dialog) == test_frame(300)
         assert runtime.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.one())
@@ -891,7 +891,7 @@ test "cycle: reappearing parked tile keeps fullscreen layout and emits hud" {
         test_bind(mut runtime, test_ws(2), returning)
         let _ = test_cycle_ok(mut runtime, test_outputs())
         let _ = CycleSuite.toggle_fullscreen(mut runtime, test_outputs())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == test_frame_of(second)
 
         fake_update_state { mut s =>
@@ -909,7 +909,7 @@ test "cycle: reappearing parked tile keeps fullscreen layout and emits hud" {
         assert runtime.workspaces.workspace_of(returning) == .Some(spaceman.WorkspaceId.one())
         assert !park_table_contains(runtime.parked, returning)
         assert runtime.workspaces.engine(spaceman.WorkspaceId.one()).bound_windows().len() == 3
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         for id in [first, second, returning] {
             assert test_frame_of(id) == test_outputs().main().frame
         }
@@ -946,7 +946,7 @@ test "cycle: reappearing parked floating window preserves fullscreen layout" {
         runtime.workspaces.own_floating(floating, test_ws(2))
         let _ = test_cycle_ok(mut runtime, test_outputs())
         let _ = CycleSuite.toggle_fullscreen(mut runtime, test_outputs())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
 
         let returned = CycleSuite.with_resizable(
             test_observation_for_windows(
@@ -965,7 +965,7 @@ test "cycle: reappearing parked floating window preserves fullscreen layout" {
 
         assert runtime.workspaces.floating_workspace_of(floating) == .Some(spaceman.WorkspaceId.one())
         assert !park_table_contains(runtime.parked, floating)
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == test_outputs().main().frame
         assert test_frame_of(second) == test_outputs().main().frame
     }
@@ -1037,7 +1037,7 @@ test "cycle: routing moving and unfloating preserve fullscreen layout" {
 
         // 1. Routing onto visible Fullscreen Layout workspace 6 keeps Monocle and cues HUD.
         let routed_status = test_cycle_ok(mut runtime, outputs.clone())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()) is .Monocle
         assert runtime.workspaces.workspace_of(routed) == .Some(spaceman.WorkspaceId.six())
         assert test_frame_of(routed) == secondary_frame
         assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.six()) == .Some(existing)
@@ -1056,7 +1056,7 @@ test "cycle: routing moving and unfloating preserve fullscreen layout" {
             spaceman.WorkspaceId.six(),
             outputs.clone(),
         )
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()) is .Monocle
         assert runtime.workspaces.workspace_of(moved) == .Some(spaceman.WorkspaceId.six())
         assert test_frame_of(moved) == secondary_frame
         let .Some(moved_hud) = moved_status.hud else {
@@ -1069,7 +1069,7 @@ test "cycle: routing moving and unfloating preserve fullscreen layout" {
         Backend.TestControl.set_focused(.Some(unfloated))
         Backend.TestControl.set_frontmost(.Some(unfloated.app))
         let unfloat_status = CycleSuite.toggle_float_ok(mut runtime, outputs)
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.six()) is .Monocle
         assert runtime.workspaces.workspace_of(unfloated) == .Some(spaceman.WorkspaceId.six())
         assert test_frame_of(unfloated) == secondary_frame
         assert runtime.workspaces.preferred_focus(spaceman.WorkspaceId.six()) == .Some(unfloated)
@@ -1105,7 +1105,7 @@ test "cycle: routing onto a hidden fullscreen workspace preserves mode without h
 
         let status = test_cycle_ok(mut runtime, test_outputs())
 
-        assert runtime.workspaces.deck(two).is_monocle()
+        assert runtime.workspaces.deck(two) is .Monocle
         assert runtime.workspaces.workspace_of(routed) == .Some(two)
         assert status.hud.is_none()
     }
@@ -2891,7 +2891,7 @@ priv fn CycleSuite.fullscreen_pair(
     test_bind(mut runtime, spaceman.WorkspaceId.one(), second)
     let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
     let _ = CycleSuite.toggle_fullscreen(mut runtime, CycleSuite.studio_display())
-    assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+    assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
     (move runtime, first, second)
 }
 
@@ -3282,7 +3282,7 @@ test "cycle: hiding every fullscreen tile keeps fullscreen layout for their retu
             [("com.example.First", first), ("com.example.Second", second)],
         )
 
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         for win in [first, second] {
             assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
             assert test_frame_of(win) == CycleSuite.column(0, 2560)
@@ -3296,13 +3296,13 @@ test "cycle: a different window arriving first ends the set aside fullscreen hol
         let other = CycleSuite.app_window(30, 1, 300)
 
         CycleSuite.bring_back(mut runtime, [("com.example.Other", other)])
-        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert !(runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle)
 
         CycleSuite.bring_back(
             mut runtime,
             [("com.example.Other", other), ("com.example.First", first)],
         )
-        assert !runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert !(runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle)
     }
 }
 
@@ -3317,7 +3317,7 @@ test "cycle: fullscreen tiles minimized one at a time resume fullscreen layout" 
         )
         let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
         assert runtime.workspaces.workspace_of(first) == .None
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
 
         Backend.TestControl.set_focused(.None)
         CycleSuite.set_aside_window(second)
@@ -3326,14 +3326,14 @@ test "cycle: fullscreen tiles minimized one at a time resume fullscreen layout" 
         assert runtime.workspaces.workspace_of(second) == .None
 
         CycleSuite.bring_back(mut runtime, [("com.example.First", first)])
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == full
 
         CycleSuite.bring_back(
             mut runtime,
             [("com.example.First", first), ("com.example.Second", second)],
         )
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         for win in [first, second] {
             assert runtime.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.one())
             assert test_frame_of(win) == full
@@ -3364,7 +3364,7 @@ test "cycle: fullscreen tiles minimized while away resume fullscreen layout" {
         }
 
         CycleSuite.bring_back(mut runtime, [("com.example.First", first)])
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == CycleSuite.column(0, 2560)
     }
 }
@@ -3393,7 +3393,7 @@ test "cycle: a set aside tile routed back while hidden resumes fullscreen layout
             CycleSuite.studio_display(),
         )
         let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(first) == CycleSuite.column(0, 2560)
     }
 }
@@ -3409,7 +3409,7 @@ test "cycle: leaving native fullscreen resumes fullscreen layout" {
         )
         let _ = test_cycle_ok(mut runtime, CycleSuite.studio_display())
         assert runtime.workspaces.workspace_of(first) == .None
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
 
         fake_update_state { mut s =>
             let _ = s.frames.remove(second)
@@ -3429,7 +3429,7 @@ test "cycle: leaving native fullscreen resumes fullscreen layout" {
         CycleSuite.bring_back(mut runtime, [("com.example.Second", second)])
 
         assert runtime.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.one())
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert test_frame_of(second) == full
     }
 }
@@ -4097,8 +4097,8 @@ test "cycle: retired slot of exited app logs departing bundle id instead of unkn
 
         let logged = fake_inspect_state { s =>
             s.logs.any { line =>
-                std.text.contains(line, "retired slot")
-                    && std.text.contains(line, "com.example.Departing absent")
+                line.contains("retired slot")
+                    && line.contains("com.example.Departing absent")
             }
         }
         assert logged

@@ -175,10 +175,13 @@ test "equal weights give equal windows with gaps" {
 test "fullscreen layout uses the padded and capped single frame" {
     let output = sample_spacing_output()
     let base = sample_spacing_value(16, [10, 10, 10, 10])
-    let settings = Settings.for_output(output).with_spacing(Spacing {
-        single_window_max_width: 720
-        ..base
-    })
+    let settings = Settings {
+        spacing: Spacing {
+            single_window_max_width: 720
+            ..base
+        }
+        ..Settings.for_output(output)
+    }
     let usable = settings.usable()
     let frame = settings.single()
     assert frame.width == 720
@@ -191,11 +194,14 @@ test "fullscreen layout uses the padded and capped single frame" {
 test "a height cap centers the lone tile on both axes" {
     let output = sample_spacing_output()
     let base = sample_spacing_value(0, [20, 0, 0, 0])
-    let both = Settings.for_output(output).with_spacing(Spacing {
-        single_window_max_width: 600
-        single_window_max_height: 500
-        ..base
-    })
+    let both = Settings {
+        spacing: Spacing {
+            single_window_max_width: 600
+            single_window_max_height: 500
+            ..base
+        }
+        ..Settings.for_output(output)
+    }
     let usable = both.usable()
     let frame = both.single()
     assert frame.width == 600
@@ -204,16 +210,22 @@ test "a height cap centers the lone tile on both axes" {
     assert frame.y == usable.y + (usable.height - 500) / 2
 
     let plain = Spacing.none()
-    let tall = Settings.for_output(output).with_spacing(Spacing {
-        single_window_max_height: 400
-        ..plain
-    })
+    let tall = Settings {
+        spacing: Spacing {
+            single_window_max_height: 400
+            ..plain
+        }
+        ..Settings.for_output(output)
+    }
     assert tall.single() == Rect.new(output.x, output.y + (output.height - 400) / 2, output.width, 400)
 
-    let past = Settings.for_output(output).with_spacing(Spacing {
-        single_window_max_height: output.height + 1
-        ..plain
-    })
+    let past = Settings {
+        spacing: Spacing {
+            single_window_max_height: output.height + 1
+            ..plain
+        }
+        ..Settings.for_output(output)
+    }
     assert past.single() == output
 }
 
@@ -311,8 +323,10 @@ test "directional focus crosses inner gaps" {
 }
 
 test "resizing a gapped window moves the boundary by the drag" {
-    let settings = Settings.for_output(sample_spacing_output())
-        .with_spacing(sample_spacing_value(20, [10, 10, 10, 10]))
+    let settings = Settings {
+        spacing: sample_spacing_value(20, [10, 10, 10, 10])
+        ..Settings.for_output(sample_spacing_output())
+    }
     let (engine, windows) = sample_spacing_engine_with(2)
     let before = engine.placements(settings)
     let no_minimums = sample_spacing_no_minimums()
@@ -328,8 +342,10 @@ test "resizing a gapped window moves the boundary by the drag" {
 }
 
 test "keyboard resize and balance stay inside the usable rect" {
-    let settings = Settings.for_output(sample_spacing_output())
-        .with_spacing(sample_spacing_value(8, [0, 0, 50, 50]))
+    let settings = Settings {
+        spacing: sample_spacing_value(8, [0, 0, 50, 50])
+        ..Settings.for_output(sample_spacing_output())
+    }
     let (engine, windows) = sample_spacing_engine_with(3)
     let no_minimums = sample_spacing_no_minimums()
     assert engine.resize_focused_tile(windows[0], .Grow, 60, settings, no_minimums)
@@ -348,8 +364,10 @@ test "keyboard resize and balance stay inside the usable rect" {
 }
 
 test "resize to sets the window frame through gaps" {
-    let settings = Settings.for_output(sample_spacing_output())
-        .with_spacing(sample_spacing_value(9, [0, 0, 30, 30]))
+    let settings = Settings {
+        spacing: sample_spacing_value(9, [0, 0, 30, 30])
+        ..Settings.for_output(sample_spacing_output())
+    }
     let (engine, windows) = sample_spacing_engine_with(3)
     let no_minimums = sample_spacing_no_minimums()
     assert engine.resize_focused_tile_to(windows[1], .Horizontal, 500, settings, no_minimums)

@@ -94,7 +94,7 @@ pub fn OnboardingConflict.key(conflict: OnboardingConflict) -> str {
 /// Whether a `com.apple.WindowManager` switch is on: its stored value, or `unset` when it was
 /// never touched.
 pub fn OnboardingConflict.switch_on(stored: Option<bool>, unset: ToggleState) -> bool {
-    stored ?? unset.is_on()
+    stored ?? (unset is .On)
 }
 
 /// Whether macOS 15+ edge tiling is active: any of its edge, top, or Option-drag switches is on

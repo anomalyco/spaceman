@@ -113,7 +113,7 @@ priv fn drain_control_replies(
                 latest_state = .Some(move json)
             }
             .Stopping { state } => {
-                let message: Option<str> = if state.is_on() {
+                let message: Option<str> = if state is .On {
                     .Some(spaceman.runtime.CONTROL_STOPPING_MESSAGE)
                 } else {
                     .None

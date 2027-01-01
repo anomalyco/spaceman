@@ -32,7 +32,7 @@ priv struct CommandTab {
 
 priv fn command_tab_new(lab: spaceman.ToggleState) -> CommandTab {
     CommandTab {
-        lab: lab.is_on()
+        lab: lab is .On
         suspended: false
         failed: false
         guard: .Disarmed
@@ -44,7 +44,7 @@ priv fn command_tab_new(lab: spaceman.ToggleState) -> CommandTab {
 /// What a session chooses from: the worker's latest snapshot, title-free.
 priv fn command_tab_choices(snapshot: Option<UiSwitcherSnapshot>) -> spaceman.Switcher.Choices {
     let .Some(current_snapshot) = snapshot else {
-        return spaceman.Switcher.Choices.default()
+        return spaceman.Switcher.Choices {}
     }
     let windows: Vec<spaceman.Switcher.Choice> = []
     for window in current_snapshot.recent {
@@ -160,7 +160,7 @@ priv fn agent_disable_switcher_tap_best_effort(mut agent: AppLoop) needs { LoopH
 }
 
 priv fn agent_hide_switcher_best_effort() needs { LoopHost } {
-    match try LoopHost.publish_switcher(UiSwitcherState.default()) {
+    match try LoopHost.publish_switcher(UiSwitcherState {}) {
         .Ok(()) => {}
         .Err(error) => LoopHost.log(
             "command tab: could not hide switcher panel: ${error.message}",
@@ -291,7 +291,7 @@ priv fn agent_set_command_tab_lab(
     mut agent: AppLoop,
     state: spaceman.ToggleState,
 ) needs { LoopHost } {
-    let on = state.is_on()
+    let on = state is .On
     if agent.command_tab.lab != on {
         agent.command_tab.lab = on
         agent.command_tab.suspended = false
@@ -339,7 +339,7 @@ priv fn agent_command_tab_pressed(
     let initial: spaceman.Switcher.Choices = if !agent.command_tab.switcher.is_active() {
         command_tab_choices(agent.switcher_snapshot)
     } else {
-        spaceman.Switcher.Choices.default()
+        spaceman.Switcher.Choices {}
     }
     let outcome = agent.command_tab.switcher.press(now, direction, command) {
         initial.clone()
@@ -547,7 +547,7 @@ priv fn agent_publish_switcher_state(
         }
         let base_snapshot: UiSwitcherSnapshot = match agent.switcher_snapshot {
             .Some(snapshot) => snapshot.clone()
-            .None => UiSwitcherSnapshot.default()
+            .None => UiSwitcherSnapshot {}
         }
         let drawn = command_tab_drawn(move base_snapshot, selected, choices.windows.view_of())
         UiSwitcherState {
@@ -559,7 +559,7 @@ priv fn agent_publish_switcher_state(
             snapshot: move drawn
         }
     } else {
-        UiSwitcherState.default()
+        UiSwitcherState {}
     }
     LoopHost.publish_switcher(move state)?
 }

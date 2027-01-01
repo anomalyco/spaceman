@@ -83,17 +83,6 @@ priv fn onboarding_demo_desk_to_window(
     spaceman.macos.OnboardingWindow.DemoDesk { mode, focus }
 }
 
-priv fn onboarding_login_status_to_window(
-    status: spaceman.runtime.UiLaunchAtLogin,
-) -> spaceman.macos.OnboardingWindow.LoginStatus {
-    match status {
-        .Off => .Off
-        .On => .On
-        .NeedsApproval => .NeedsApproval
-        .Failed { message } => .Failed { message: message.clone() }
-    }
-}
-
 priv fn onboarding_controller_build_snapshot(
     controller: OnboardingController,
     options: OnboardingSnapshotOptions,
@@ -113,7 +102,7 @@ priv fn onboarding_controller_build_snapshot(
     } else if flow_view.direction < 0i32 {
         .Backward
     } else {
-        .None
+        .Still
     }
     let accessibility: spaceman.macos.OnboardingWindow.PermissionState =
         match flow_view.accessibility {
@@ -214,7 +203,7 @@ priv fn onboarding_controller_build_snapshot(
         launch_at_login: flow_view.launch_at_login
         float_window: flow_view.step is .TryIt
         nothing_to_arrange: tour.board.is_nothing_to_arrange()
-        login_status: onboarding_login_status_to_window(controller.login_status)
+        login_status: controller.login_status.clone()
         permission_list_name: options.permission_list_name.clone()
         permission_waiting_hint: options.permission_waiting_hint.clone()
         undo_notice: tour.undo_notice.clone()

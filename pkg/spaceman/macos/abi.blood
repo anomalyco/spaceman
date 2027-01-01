@@ -220,7 +220,7 @@ priv fn option_key_from_wire(raw: u8) -> Option<spaceman.OptionKey> {
 
 priv fn option_side_to_wire(side: spaceman.OptionSide) -> u8 {
     match side {
-        .None => SM_OPTION_SIDE_NONE
+        .Neither => SM_OPTION_SIDE_NONE
         .Left => SM_OPTION_SIDE_LEFT
         .Right => SM_OPTION_SIDE_RIGHT
         .Both => SM_OPTION_SIDE_BOTH
@@ -229,7 +229,7 @@ priv fn option_side_to_wire(side: spaceman.OptionSide) -> u8 {
 }
 
 priv fn option_side_from_wire(raw: u8) -> Option<spaceman.OptionSide> {
-    if raw == SM_OPTION_SIDE_NONE { .Some(.None) }
+    if raw == SM_OPTION_SIDE_NONE { .Some(.Neither) }
     else if raw == SM_OPTION_SIDE_LEFT { .Some(.Left) }
     else if raw == SM_OPTION_SIDE_RIGHT { .Some(.Right) }
     else if raw == SM_OPTION_SIDE_BOTH { .Some(.Both) }

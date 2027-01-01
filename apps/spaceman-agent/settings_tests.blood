@@ -720,7 +720,7 @@ test "settings_activity_poll_paths_tails_prunes_and_reloads_on_rotation_or_trunc
 }
 
 priv fn settings_test_restore_mode_and_close(move fd: std.os.Fd) needs { std.sys.Fs } {
-    let _ = (try std.sys.set_file_mode(fd, 0o600u32)).is_ok()
+    std.sys.set_file_mode(fd, 0o600u32) ?? ()
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -1362,7 +1362,7 @@ test "settings_action_shortcut_recording_conflict_commit_unbind_and_cancel" {
             .RecordShortcut {
                 command: "balance"
                 key_code: 0x33u16
-                modifiers: spaceman.Modifiers.default()
+                modifiers: spaceman.Modifiers {}
                 characters: ""
             },
         )
@@ -1386,7 +1386,7 @@ test "settings_action_shortcut_recording_conflict_commit_unbind_and_cancel" {
             .RecordShortcut {
                 command: "balance"
                 key_code: 0x35u16
-                modifiers: spaceman.Modifiers.default()
+                modifiers: spaceman.Modifiers {}
                 characters: ""
             },
         )

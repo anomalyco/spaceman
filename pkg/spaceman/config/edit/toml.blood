@@ -214,7 +214,7 @@ pub fn remove_path(source: str, path: str, spec: toml.Spec) -> str fails { Error
                     error => fail from_edit_error(error)
                 }
                 return rendered
-            } else if rem.len() < ek.len() && segs_match_key_prefix(rem, ek) {
+            } else if rem.len() < ek.len() && segments_match_key_prefix(rem, ek) {
                 let start = attached_entry_start(items, ii)
                 spans.push(ByteSpan { start, end: entry.line_span.end })
             }
@@ -253,7 +253,7 @@ pub fn remove_table_if_empty(source: str, table_path: str, spec: toml.Spec) -> s
 
     let target_si: Option<u64> = .None
     for si in 1..document.sections.len() {
-        if document.sections[si].kind == .Table && addr_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
+        if document.sections[si].kind == .Table && address_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
             target_si = .Some(si)
             break
         }
@@ -266,7 +266,7 @@ pub fn remove_table_if_empty(source: str, table_path: str, spec: toml.Spec) -> s
             }
         }
         for other in 1..document.sections.len() {
-            if other != si && addr_starts_with_plain_keys(document.sections[other].addr.view_of(), key_slice) {
+            if other != si && address_starts_with_plain_keys(document.sections[other].addr.view_of(), key_slice) {
                 return source.clone()
             }
         }
@@ -282,7 +282,7 @@ pub fn remove_table_if_empty(source: str, table_path: str, spec: toml.Spec) -> s
     // Also drop a comment-free empty inline table entry matching `table_path` (e.g. `labs = {}`).
     for si in 0..document.sections.len() {
         let addr = document.sections[si].addr.view_of()
-        if addr.len() >= key_slice.len() || !addr_is_plain_prefix_of(addr, key_slice) {
+        if addr.len() >= key_slice.len() || !address_is_plain_prefix_of(addr, key_slice) {
             continue
         }
         let rem = key_slice[addr.len()..key_slice.len()]
@@ -336,7 +336,7 @@ priv fn remove_empty_table_header(source: str, table_path: str, spec: toml.Spec)
     let document = parse_cst(source, spec)?
     let key_slice = keys.view_of()
     for si in 1..document.sections.len() {
-        if document.sections[si].kind == .Table && addr_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
+        if document.sections[si].kind == .Table && address_equals_plain_keys(document.sections[si].addr.view_of(), key_slice) {
             if !document.sections[si].leading_comments.is_empty() || document.sections[si].header_inline_comment.is_some() {
                 return source.clone()
             }
@@ -369,17 +369,6 @@ priv fn has_empty_nested_inline_table(value: toml.CstValue, rem: [str]) -> bool 
         }
     }
     false
-}
-
-/// Sets (`.Some`) or clears (`.None`) `workspace`'s `monitor` entry in `workspaces`, preserving
-/// either `[[workspaces]]` or inline `workspaces = [...]` form, comments, and any `launch` key.
-pub fn set_workspace_monitor_toml(
-    source: str,
-    workspace: spaceman.WorkspaceId,
-    monitor: Option<str>,
-) -> str fails { Error } {
-    let root = parse_value(source, TOML_SPEC)?
-    set_workspace_monitor_in(source, root, workspace, monitor)?
 }
 
 priv fn set_workspace_monitor_in(
@@ -501,10 +490,10 @@ priv fn set_subtable_raw(
     let parent_si: Option<u64> = .None
     for si in 1..document.sections.len() {
         let addr = document.sections[si].addr.view_of()
-        if addr_starts_with_plain_keys(addr, child_slice) {
+        if address_starts_with_plain_keys(addr, child_slice) {
             return set_toml_raw(source, path, raw_value)?
         }
-        if document.sections[si].kind == .Table && addr_equals_plain_keys(addr, parent_slice) {
+        if document.sections[si].kind == .Table && address_equals_plain_keys(addr, parent_slice) {
             parent_si = .Some(si)
         }
     }
@@ -523,7 +512,7 @@ priv fn set_subtable_raw(
     }
     let last_si = owner_si
     for si in (owner_si + 1)..document.sections.len() {
-        if addr_starts_with_plain_keys(document.sections[si].addr.view_of(), parent_slice) {
+        if address_starts_with_plain_keys(document.sections[si].addr.view_of(), parent_slice) {
             last_si = si
         } else {
             break
@@ -868,7 +857,7 @@ priv fn remove_inline_array_entry(
     }
 }
 
-priv fn addr_prefix_matches(a: [toml.AddrPart], b: [toml.AddrPart], depth: u64) -> bool {
+priv fn address_prefix_matches(a: [toml.AddrPart], b: [toml.AddrPart], depth: u64) -> bool {
     for k in 0..depth {
         if a[k].key != b[k].key || a[k].aot_index != b[k].aot_index {
             return false
@@ -877,12 +866,12 @@ priv fn addr_prefix_matches(a: [toml.AddrPart], b: [toml.AddrPart], depth: u64) 
     true
 }
 
-priv fn aot_count_at(document: toml.CstDoc, addr: [toml.AddrPart], depth: u64) -> u64 {
+priv fn array_table_count_at(document: toml.CstDoc, addr: [toml.AddrPart], depth: u64) -> u64 {
     let max_seen: u64 = 0
     for si in 1..document.sections.len() {
         let other = document.sections[si].addr.view_of()
         if other.len() <= depth { continue }
-        if addr_prefix_matches(other, addr, depth) && other[depth].key == addr[depth].key {
+        if address_prefix_matches(other, addr, depth) && other[depth].key == addr[depth].key {
             if other[depth].aot_index is .Some(idx) {
                 if idx + 1 > max_seen { max_seen = idx + 1 }
             }
@@ -895,7 +884,7 @@ priv fn index_matches(document: toml.CstDoc, addr: [toml.AddrPart], depth: u64, 
     if raw >= 0 {
         return raw.to_u64() == actual
     }
-    let count = aot_count_at(document, addr, depth)
+    let count = array_table_count_at(document, addr, depth)
     toml.resolve_array_index(raw, count) == .Some(actual)
 }
 
@@ -944,7 +933,7 @@ priv fn keys_match_segs(keys: [toml.KeySegment], segs: [toml.PathSeg]) -> bool {
     true
 }
 
-priv fn segs_match_key_prefix(segs: [toml.PathSeg], keys: [toml.KeySegment]) -> bool {
+priv fn segments_match_key_prefix(segs: [toml.PathSeg], keys: [toml.KeySegment]) -> bool {
     if segs.len() > keys.len() { return false }
     for i in 0..segs.len() {
         let .Key(name) = segs[i] else { return false }
@@ -953,7 +942,7 @@ priv fn segs_match_key_prefix(segs: [toml.PathSeg], keys: [toml.KeySegment]) -> 
     true
 }
 
-priv fn addr_equals_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
+priv fn address_equals_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
     if addr.len() != keys.len() { return false }
     for i in 0..keys.len() {
         if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
@@ -963,7 +952,7 @@ priv fn addr_equals_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
     true
 }
 
-priv fn addr_starts_with_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
+priv fn address_starts_with_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool {
     if addr.len() < keys.len() { return false }
     for i in 0..keys.len() {
         if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
@@ -973,7 +962,7 @@ priv fn addr_starts_with_plain_keys(addr: [toml.AddrPart], keys: [str]) -> bool 
     true
 }
 
-priv fn addr_is_plain_prefix_of(addr: [toml.AddrPart], keys: [str]) -> bool {
+priv fn address_is_plain_prefix_of(addr: [toml.AddrPart], keys: [str]) -> bool {
     if addr.len() > keys.len() { return false }
     for i in 0..addr.len() {
         if addr[i].aot_index.is_some() || addr[i].key != keys[i] {
@@ -994,7 +983,7 @@ priv fn keys_equal_strs(keys: [toml.KeySegment], names: [str]) -> bool {
 priv fn has_dotted_descendant(document: toml.CstDoc, keys: [str]) -> bool {
     for si in 0..document.sections.len() {
         let addr = document.sections[si].addr.view_of()
-        if addr.len() >= keys.len() || !addr_is_plain_prefix_of(addr, keys) {
+        if addr.len() >= keys.len() || !address_is_plain_prefix_of(addr, keys) {
             continue
         }
         let rem = keys[addr.len()..keys.len()]

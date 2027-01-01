@@ -3,8 +3,9 @@
 /// Parity contract: this module is the declared pure-Blood reference spec for the live
 /// C implementation in `pkg/spaceman/macos/mac/input.m`, differentially verified in
 /// `pkg/spaceman/macos/native_tests.blood`. The C copy exists because `CGEventTap`
-/// callbacks must decide synchronously on the tap thread; Blood v0.0.22 `@c_fn`/`@export`
-/// cannot hold mutable Blood state without `std.Unsafe` or accept `Vec`/`str` directly
+/// callbacks must decide synchronously on the tap thread; Blood v0.0.27 `@c_fn`/`@export`
+/// has no mutable globals and cannot take `Vec`/`str` directly, and `spaceman.macos` stays
+/// at zero C-to-Blood callbacks (avoiding `allow_callbacks` and tap-thread re-entry).
 /// (see `docs/blood-gaps.md`).
 namespace spaceman
 

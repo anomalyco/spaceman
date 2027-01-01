@@ -1650,17 +1650,17 @@ test "space_return_layout: fullscreen layout mode survives round trip without sp
         let a2 = rig.a2
         let b1 = rig.b1
         assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
-        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert rig.runtime.workspaces.deck(one) is .Monocle
         assert test_frame_of(a1) == SpaceReturnSuite.builtin()
         assert test_frame_of(a2) == SpaceReturnSuite.builtin()
         assert test_frame_of(b1) == SpaceReturnSuite.builtin()
 
         let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
         assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
-        assert !rig.runtime.workspaces.deck(one).is_monocle()
+        assert !(rig.runtime.workspaces.deck(one) is .Monocle)
 
         let status = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
-        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert rig.runtime.workspaces.deck(one) is .Monocle
         assert status.hud.is_none()
         assert !rig.runtime.fullscreen_set_aside.contains(one)
         assert rig.runtime.workspaces.preferred_focus(one) == .Some(a1)
@@ -1672,10 +1672,10 @@ test "space_return_layout: fullscreen layout mode survives round trip without sp
         // Direction B: Desktop 1 in Split -> Desktop 2 toggled to Fullscreen -> return restores Split.
         let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
         assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
-        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert rig.runtime.workspaces.deck(one) is .Monocle
 
         status = SpaceReturnSuite.swipe_back_all(mut rig, .Trackpad)
-        assert !rig.runtime.workspaces.deck(one).is_monocle()
+        assert !(rig.runtime.workspaces.deck(one) is .Monocle)
         assert status.hud.is_none()
         assert !rig.runtime.fullscreen_set_aside.contains(one)
         SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
@@ -1866,7 +1866,7 @@ test "space_return_layout: nested dwindle and fullscreen layout keep saved struc
         assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
         let _ = SpaceReturnSuite.swipe_to_c1(mut rig, .Trackpad)
         assert SpaceReturnSuite.run_action(mut rig.runtime, .ToggleFullscreenLayout).failed == 0
-        assert !rig.runtime.workspaces.deck(one).is_monocle()
+        assert !(rig.runtime.workspaces.deck(one) is .Monocle)
 
         Backend.TestControl.set_frame(d1, d1_spawn)
         a1_f = test_frame_of(a1)
@@ -1894,7 +1894,7 @@ test "space_return_layout: nested dwindle and fullscreen layout keep saved struc
             [a1, a2, b1, d1],
             .Trackpad,
         )
-        assert rig.runtime.workspaces.deck(one).is_monocle()
+        assert rig.runtime.workspaces.deck(one) is .Monocle
         match status.hud {
             .Some(hud) => {
                 assert hud.kind == .Fullscreen { enabled: true }
@@ -2997,7 +2997,7 @@ test "space_return_layout: deferred space return expires after hold and drops on
         let _ = SpaceReturnSuite.cycle(mut edited.runtime)
         let edited_frames = SpaceReturnSuite.return_with_b_unavailable(mut edited, "slow app")
         assert SpaceReturnSuite.run_action(mut edited.runtime, .ToggleFullscreenLayout).failed == 0
-        assert edited.runtime.workspaces.deck(one).is_monocle()
+        assert edited.runtime.workspaces.deck(one) is .Monocle
 
         Backend.TestControl.advance(spaceman.duration_from_secs(3))
         SpaceReturnSuite.observe_b_then_a(
@@ -3009,7 +3009,7 @@ test "space_return_layout: deferred space return expires after hold and drops on
             edited_frames.2,
         )
         let _ = SpaceReturnSuite.cycle(mut edited.runtime)
-        assert edited.runtime.workspaces.deck(one).is_monocle()
+        assert edited.runtime.workspaces.deck(one) is .Monocle
 
         // Part C: engine structural edit (ToggleLayout, changing revision without deck) also
         // invalidates.
@@ -3235,7 +3235,7 @@ test "space_return_layout: swiping away mid return clears transient state and pr
             )
             SpaceReturnSuite.assert_dwindle_frames(a1, a2, b1)
             assert SpaceReturnSuite.layout_of(rig.runtime) == saved_layout
-            assert !rig.runtime.workspaces.deck(one).is_monocle()
+            assert !(rig.runtime.workspaces.deck(one) is .Monocle)
         }
     }
 }

@@ -17,11 +17,6 @@ priv const TAP_REPORT_INTERVAL_MS: i64 = 60_000
 /// Apps macOS names when it cannot tell who holds Secure Input.
 priv const UNRELIABLE_HOLDERS: [str; 2] = ["loginwindow", "Finder"]
 
-/// A Secure Input episode this long shows in the menu bar and is journaled.
-pub fn secure_input_indicator_after() -> std.time.Duration {
-    secure_input_long()
-}
-
 /// The least time between two toasts, so repeated presses do not flash one after another.
 pub fn secure_input_toast_cooldown() -> std.time.Duration {
     std.time.millis(SECURE_INPUT_TOAST_COOLDOWN_MS)
@@ -56,7 +51,7 @@ pub enum SecureInputSensitivity {
 priv struct SecureInputEpisode {
     priv began: std.time.Instant
     priv holder: Option<SecureInputHolder>
-    /// It has lasted `secure_input_indicator_after()`.
+    /// It has lasted `secure_input_long()`.
     priv long: bool
     /// An Option press during it was journaled.
     priv blocked: bool
@@ -69,11 +64,11 @@ pub struct SecureInputWatch {
     priv last_toast: Option<std.time.Instant>
 }
 
-/// A change worth logging and journaling. Blips that end before `secure_input_indicator_after()`
+/// A change worth logging and journaling. Blips that end before `secure_input_long()`
 /// produce none.
 @derive(Eq, Show)
 pub enum SecureInputWatch.Change {
-    /// Held for `secure_input_indicator_after()`: `held` so far.
+    /// Held for `secure_input_long()`: `held` so far.
     Long {
         holder: Option<SecureInputHolder>
         held: std.time.Duration
@@ -102,10 +97,6 @@ pub fn SecureInputWatch.new() -> SecureInputWatch {
     }
 }
 
-pub fn SecureInputWatch.default() -> SecureInputWatch {
-    SecureInputWatch.new()
-}
-
 impl std.Default for SecureInputWatch {
     fn default() -> SecureInputWatch { SecureInputWatch.new() }
 }
@@ -114,7 +105,8 @@ impl std.Default for SecureInputWatch {
 /// episode starts and when it becomes long: the first reading may have named whoever was frontmost
 /// as it started.
 ///
-/// Split from `apply_poll` because Blood `v0.0.22` closure types cannot carry `needs { InputPort }`.
+/// Split from `apply_poll` so callers perform the `InputPort` lookup only when needed, without
+/// passing an effectful closure.
 pub fn SecureInputWatch.needs_holder_on_poll(
     watch: SecureInputWatch,
     now: std.time.Instant,
@@ -127,7 +119,7 @@ pub fn SecureInputWatch.needs_holder_on_poll(
         .None => true
         .Some(episode) => {
             !episode.long
-                && elapsed_since(episode.began, now) >= secure_input_indicator_after()
+                && elapsed_since(episode.began, now) >= secure_input_long()
         }
     }
 }
@@ -166,7 +158,7 @@ pub fn SecureInputWatch.apply_poll(
         }
     }
     let held = elapsed_since(episode.began, now)
-    if episode.long || held < secure_input_indicator_after() {
+    if episode.long || held < secure_input_long() {
         watch.episode = .Some(move episode)
         return .None
     }
@@ -259,7 +251,7 @@ pub fn SecureInputWatch.is_active(watch: SecureInputWatch) -> bool {
     watch.episode.is_some()
 }
 
-/// Whether the current episode has lasted `secure_input_indicator_after()`, without cloning its
+/// Whether the current episode has lasted `secure_input_long()`, without cloning its
 /// holder.
 priv fn SecureInputWatch.is_long(watch: SecureInputWatch) -> bool {
     match watch.episode {
@@ -268,7 +260,7 @@ priv fn SecureInputWatch.is_long(watch: SecureInputWatch) -> bool {
     }
 }
 
-/// The holder of an episode that has lasted `secure_input_indicator_after()`, while it lasts.
+/// The holder of an episode that has lasted `secure_input_long()`, while it lasts.
 pub fn SecureInputWatch.long_holder(
     watch: SecureInputWatch,
 ) -> Option<Option<SecureInputHolder>> {
@@ -284,7 +276,7 @@ pub fn SecureInputWatch.long_holder(
     }
 }
 
-/// Live Secure Input state once an episode has lasted `secure_input_indicator_after()` or
+/// Live Secure Input state once an episode has lasted `secure_input_long()` or
 /// swallowed an Option press; `.None` while off or during a brief routine blip.
 pub fn SecureInputWatch.ui_state(watch: SecureInputWatch) -> Option<UiSecureInput> {
     match watch.episode {

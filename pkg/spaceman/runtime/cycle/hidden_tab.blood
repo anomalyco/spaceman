@@ -14,7 +14,7 @@ namespace spaceman.runtime
 
 @derive(Copy, Eq, Show)
 priv enum HiddenTabClaim {
-    None
+    Unclaimed
     Claimed { workspace: spaceman.WorkspaceId }
     PendingPersist
 }
@@ -35,10 +35,10 @@ priv fn claim_hidden_tab_tile(
     mut onscreen: CachedServerFrames,
 ) -> HiddenTabClaim needs { Backend } {
     if !is_unowned_tab_at(runtime, bundle_id, incoming, incoming.frame) {
-        return .None
+        return .Unclaimed
     }
     let visible = context.visible.view_of()
-    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let tolerance = spaceman.FRAME_TOLERANCE
     let incoming_id = incoming.id
     let incoming_frame = incoming.frame
     let pending_outgoing = runtime.pending_hidden_tab_handoffs.get_cloned(incoming_id)
@@ -73,13 +73,13 @@ priv fn claim_hidden_tab_tile(
                 continue
             }
             if candidate.is_some() {
-                return .None
+                return .Unclaimed
             }
             candidate = .Some((workspace, window))
         }
     }
     let .Some((workspace, outgoing)) = candidate else {
-        return .None
+        return .Unclaimed
     }
     // Only one unowned window of the app may sit at that origin: the incoming tab.
     for other in windows {
@@ -88,7 +88,7 @@ priv fn claim_hidden_tab_tile(
             && runtime.workspaces.residency(other.id).is_none()
             && !park_table_contains(runtime.parked, other.id)
         {
-            return .None
+            return .Unclaimed
         }
     }
     // A parked window is still on screen to the window server, just off every display; an inactive
@@ -99,10 +99,10 @@ priv fn claim_hidden_tab_tile(
         return .PendingPersist
     }
     if outgoing_on_screen != .Some(false) || Backend.confirms_set_aside(outgoing) {
-        return .None
+        return .Unclaimed
     }
     if !is_pending_retry && !has_positive_tab_evidence(mut runtime, incoming_id, focused) {
-        return .None
+        return .Unclaimed
     }
     let can_hand_slot = match runtime.workspaces.workspace_of(outgoing) {
         .Some(owner) => runtime.workspaces.engine(owner).slot_for_window(outgoing).is_some()
@@ -110,7 +110,7 @@ priv fn claim_hidden_tab_tile(
             && runtime.workspaces.floating_workspace_of(outgoing).is_some()
     }
     if !can_hand_slot {
-        return .None
+        return .Unclaimed
     }
     // Any recovery record the outgoing tab has was written by this cycle's parking from the frame
     // Pause had just restored, which its group now shows through the incoming tab; selecting the
@@ -127,7 +127,7 @@ priv fn claim_hidden_tab_tile(
     }
     let _ = runtime.pending_hidden_tab_handoffs.remove(incoming_id)
     if !hand_slot_to(mut runtime, outgoing, incoming_id) {
-        return .None
+        return .Unclaimed
     }
     Backend.log(
         "native tab $incoming_id takes the tile of $outgoing on hidden workspace $workspace",

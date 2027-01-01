@@ -11,7 +11,7 @@ priv const APP_LOOP_SETUP_IN_PROGRESS_STATUS: str =
 /// the #770 pass that must finish before held focused input runs.
 @derive(Copy, Eq, Show)
 priv enum InFlightRetile {
-    None
+    Idle
     Regular
     BeforeInput
 }
@@ -210,7 +210,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         && !start_auto_paused
         && !start_paused_after_update
     let worker = worker_dispatch_new()
-    let initial_retile: InFlightRetile = .None
+    let initial_retile: InFlightRetile = .Idle
 
     LoopHost.set_status_automatic(if automatic { .On } else { .Off })
     if automatic {
@@ -274,8 +274,8 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         last_ghost_displays: []
         focus_border: labs.focus_border
         dim_inactive_displays: labs.dim_inactive_displays
-        latest_focus_cues: UiFocusCues.default()
-        published_focus_cues: UiFocusCues.default()
+        latest_focus_cues: UiFocusCues {}
+        published_focus_cues: UiFocusCues {}
         worker_gesture_in_flight: false
         switch_in_flight: .None
         user_switch_in_flight: false
@@ -359,10 +359,10 @@ priv fn app_loop_switch_failure_toast(message: str) -> Option<str> {
     if message == "No previous workspace" {
         return .None
     }
-    if std.text.starts_with(message, "Workspace ")
-        && !std.text.contains(message, "/")
-        && !std.text.contains(message, "\n")
-        && !std.text.contains(message, " has no ")
+    if message.starts_with("Workspace ")
+        && !message.contains("/")
+        && !message.contains("\n")
+        && !message.contains(" has no ")
     {
         .Some(message.clone())
     } else {
@@ -583,7 +583,7 @@ priv fn agent_drain_results(
                 } else {
                     worker_dispatch_finish_command(mut agent.worker)
                     agent.worker_gesture_in_flight = false
-                    agent.retile_in_flight = .None
+                    agent.retile_in_flight = .Idle
                     agent.window_overlay.in_flight_generation = .None
                     agent.switch_in_flight = .None
                     agent.user_switch_in_flight = false
@@ -658,7 +658,7 @@ priv fn agent_handle_automatic_status(
         agent_clear_session_locked(mut agent)
     }
     agent.worker_gesture_in_flight = false
-    let retile_kind = std.mem.replace(mut agent.retile_in_flight, .None)
+    let retile_kind = std.mem.replace(mut agent.retile_in_flight, .Idle)
     let switch = agent.switch_in_flight.take()
     let user_switch = std.mem.replace(mut agent.user_switch_in_flight, false)
     let hold_until: Option<std.time.Instant> = match result {
@@ -735,7 +735,7 @@ priv fn agent_handle_automatic_status(
             // Only `.Retile` evaluates `active_space_hold`; non-retile commands such as
             // `WindowOverlay(.Snapshot)` or `MarkWrong` report `.None` and must not clear an
             // active activation-detected Space-slide hold.
-            if retile_kind != .None {
+            if retile_kind != .Idle {
                 agent.space_hold_until = status.space_hold_until
             } else {
                 let combined = spaceman.instant_optional_max(
@@ -870,7 +870,7 @@ priv fn AppLoop.teardown_automatic(
     agent.switcher_snapshot = .None
     input_queue_clear(mut agent.pending_inputs)
     agent.retile_before_input = false
-    agent.retile_in_flight = .None
+    agent.retile_in_flight = .Idle
     agent.space_hold_until = .None
     agent.session_lock_noted = false
     agent.pending_session_lock_at = .None

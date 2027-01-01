@@ -305,7 +305,7 @@ pub fn KeyboardLayout.option_only_character(
         return .None
     }
     let narrow = key_code.to_u16()
-    let want_shift = shift.is_shifted()
+    let want_shift = shift is .Shifted
     let found: Option<std.text.Char> = .None
     for output in layout.option {
         if output.key_code == narrow && output.shift == want_shift {

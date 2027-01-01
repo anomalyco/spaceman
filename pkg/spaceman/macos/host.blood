@@ -123,7 +123,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
 
     fn set_dock_icon(state: spaceman.ToggleState) {
         if !(std.os.target() is .MacOs) { return }
-        MainNative.app_set_dock_icon(if state.is_on() { 1u8 } else { 0u8 })
+        MainNative.app_set_dock_icon(if state is .On { 1u8 } else { 0u8 })
     }
 
     fn pump(timeout_ms: u32, tolerance_ms: u32) fails { Error } {
@@ -495,7 +495,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
 
     fn set_key_tap(state: spaceman.ToggleState) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
-        let rc = MainNative.keys_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        let rc = MainNative.keys_set_enabled(if state is .On { 1u8 } else { 0u8 })
         if rc != SM_OK { fail error_from_status(rc, "keys_set_enabled") }
     }
 
@@ -505,7 +505,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
     ) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
         let rc = MainNative.option_click_set_enabled(
-            if state.is_on() { 1u8 } else { 0u8 },
+            if state is .On { 1u8 } else { 0u8 },
             option_key_to_wire(option_key),
         )
         if rc != SM_OK { fail error_from_status(rc, "option_click_set_enabled") }
@@ -572,7 +572,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
 
     fn set_command_tab_tap(state: spaceman.ToggleState) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
-        let rc = MainNative.command_tab_tap_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        let rc = MainNative.command_tab_tap_set_enabled(if state is .On { 1u8 } else { 0u8 })
         if rc != SM_OK { fail error_from_status(rc, "command_tab_tap_set_enabled") }
     }
 
@@ -650,7 +650,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         motion: MotionPolicy,
     ) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
-        let reduced = if motion.is_reduced() { SM_DRAG_FLAG_REDUCE_MOTION } else { 0u32 }
+        let reduced = if motion is .Reduced { SM_DRAG_FLAG_REDUCE_MOTION } else { 0u32 }
         let rc = match outline {
             .Some(value) => {
                 let raw = SmDragOutline {
@@ -748,7 +748,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
 
     fn play_onboarding_sound(cue: OnboardingWindow.SoundCue) {
         if !(std.os.target() is .MacOs) { return }
-        if cue is .None { return }
+        if cue is .Silent { return }
         MainNative.onboarding_play_sound(cue.to_wire())
     }
 

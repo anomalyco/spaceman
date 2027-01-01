@@ -107,13 +107,6 @@ pub linear struct Server {
     priv next_id: u64
 }
 
-/// Binds the control server at the default Application Support `control.sock` path.
-pub fn Server.listen(
-) -> Server needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
-    let path = socket_path()?
-    Server.listen_at(path)?
-}
-
 /// Binds the control server at `path`, acquiring the sibling `.lock` file exclusively and
 /// tightening parent (`0700`), lock (`0600`), and socket (`0600`) permissions.
 pub fn Server.listen_at(
@@ -261,7 +254,7 @@ pub fn Server.poll_once(
         Vec.with_capacity<SubscriberSlot>(MAX_SUBSCRIBERS),
     )
     for slot in move current_subs {
-        let ready = Server.readiness_for(events, slot.id.raw)
+        let ready = Server.readiness_for(events.view_of(), slot.id.raw)
         let kept = SubscriberSlot.advance(move slot, mut server.poller, ready, now_ns)
         match move kept {
             .Some(alive) => server.subscribers.push(move alive)
@@ -276,12 +269,12 @@ pub fn Server.poll_once(
         Vec.with_capacity<ClientSlot>(MAX_CONCURRENT_CLIENTS),
     )
     for slot in move current {
-        let ready = Server.readiness_for(events, slot.id.raw)
+        let ready = Server.readiness_for(events.view_of(), slot.id.raw)
         let stepped = ClientSlot.advance(move slot, mut server.poller, ready, now_ns, mut requests)
         Server.record_client_step(mut server, move stepped, now_ns, mut requests)
     }
 
-    let listener_ready = Server.readiness_for(events, LISTENER_TOKEN.raw)
+    let listener_ready = Server.readiness_for(events.view_of(), LISTENER_TOKEN.raw)
     if listener_ready.readable || listener_ready.closed {
         Server.accept_ready(mut server, now_ns, mut requests)
     }
@@ -469,7 +462,7 @@ pub fn Server.flush_writes(
         )
         for slot in move current {
             if slot.phase is .Writing {
-                let ready = Server.readiness_for(events, slot.id.raw)
+                let ready = Server.readiness_for(events.view_of(), slot.id.raw)
                 if ready.writable || ready.closed {
                     let kept = ClientSlot.flush_write(move slot, mut server.poller)
                     match move kept {
@@ -489,7 +482,7 @@ pub fn Server.flush_writes(
         )
         for slot in move current_subs {
             if slot.tx_offset < slot.tx.len() {
-                let ready = Server.readiness_for(events, slot.id.raw)
+                let ready = Server.readiness_for(events.view_of(), slot.id.raw)
                 if ready.writable || ready.readable || ready.closed {
                     let kept = SubscriberSlot.advance(move slot, mut server.poller, ready, step_now_ns)
                     match move kept {
@@ -729,7 +722,7 @@ priv fn Server.compute_wait_ns(
     wait_ns
 }
 
-priv fn Server.readiness_for(events: Vec<std.sys.PollEvent>, raw_token: u64) -> SlotReadiness {
+priv fn Server.readiness_for(events: [std.sys.PollEvent], raw_token: u64) -> SlotReadiness {
     let ready = SlotReadiness {}
     for event in events {
         if event.token.raw == raw_token {

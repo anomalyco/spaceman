@@ -676,7 +676,7 @@ test "compute_hotkey_workspaces_filters_by_scope_and_deduplicates_named" {
     let ws_m = spaceman.WorkspaceId.named('M')?
     let ws_r = spaceman.WorkspaceId.named('R')?
 
-    let saved = spaceman.WorkspaceState.default()
+    let saved = spaceman.WorkspaceState {}
     saved.active.push((.Main, ws_r))
     saved.previous.push((.Secondary, ws_m))
 
@@ -793,7 +793,7 @@ test "publish_channel_tracks_first_failure_per_streak_independently" {
                 s.fail_status = true
                 s.fail_hud = true
             }
-            let status_snap = spaceman.macos.StatusItem.Snapshot.default()
+            let status_snap = spaceman.macos.StatusItem.Snapshot {}
             apply_status_item_quiet(state, paths.agent_log, status_snap)
             apply_status_item_quiet(state, paths.agent_log, status_snap)
             apply_hud_quiet(state, paths.agent_log, .SetConfig { config: spaceman.macos.Hud.Config {} })

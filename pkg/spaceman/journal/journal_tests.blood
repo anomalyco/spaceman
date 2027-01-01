@@ -124,7 +124,7 @@ test "diff reports added, removed, and material changes only" {
 }
 
 test "anomalies are debounced and report their duration" {
-    let tracker = Anomaly.Tracker.default()
+    let tracker = Anomaly.Tracker.new()
     assert tracker.update(sample_journal_instant(0), [sample_journal_anomaly(.Leaked, 9)]).is_empty()
     // A transient that clears before settling is never journaled.
     let with_transient: Vec<Anomaly> = [
@@ -143,7 +143,7 @@ test "anomalies are debounced and report their duration" {
 }
 
 test "still open anomaly keeps the time before it was journaled" {
-    let tracker = Anomaly.Tracker.default()
+    let tracker = Anomaly.Tracker.new()
     let base: u64 = 100_000
     let lines: Vec<JournalLine> = []
     for second in 0u64..4u64 {
@@ -378,7 +378,7 @@ test "every anomaly kind has prose meaning distinct from its label" {
         .ParkingExempt,
     ]
     for kind in kinds {
-        assert kind.meaning() != kind.label()
+        assert kind.meaning() != kind.to_str()
         assert kind.meaning().contains(" ")
         assert !kind.display_label().is_empty()
     }
@@ -855,7 +855,7 @@ test "describe_command_tab_override matches oracle wording across all states" {
 }
 
 test "anomaly tracker backfills blank bundle_id on active anomaly" {
-    let tracker = Anomaly.Tracker.default()
+    let tracker = Anomaly.Tracker.new()
     let blank = sample_journal_anomaly(.Leaked, 42)
     blank.bundle_id = ""
     assert tracker.update(sample_journal_instant(0), [blank.clone()]).is_empty()

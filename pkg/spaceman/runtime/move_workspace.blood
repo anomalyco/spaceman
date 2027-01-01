@@ -261,7 +261,7 @@ priv fn move_workspace_to_display(
     match plan.source_replacement {
         .Some(replacement) => {
             runtime.workspaces.show_on(plan.source_display_id, replacement)
-            if runtime.workspaces.deck(replacement).is_monocle() {
+            if runtime.workspaces.deck(replacement) is .Monocle {
                 if runtime.workspaces.preferred_focus(replacement) is .Some(front) {
                     if !Backend.confirms_set_aside(front) {
                         let _ = Backend.raise_window(front)

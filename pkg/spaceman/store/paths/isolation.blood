@@ -64,7 +64,7 @@ priv fn check_same_or_inside_dir(candidate: str, directory: str) -> GuardCheck n
         return .Inside
     }
     let prefix = if directory_folded == "/" { "/" } else { "$directory_folded/" }
-    if std.text.starts_with(candidate_folded, prefix) {
+    if candidate_folded.starts_with(prefix) {
         return .Inside
     }
     let directory_id = guard_file_id(directory_resolved)

@@ -154,7 +154,7 @@ priv fn retain_reorient_dwindle(move node: LayoutNode, frame: Rect) -> LayoutNod
     }
 }
 
-priv fn retain_collapse(axis: Axis, auto_axis: bool, move children: Vec<LayoutChild>) -> Option<LayoutNode> {
+priv fn retain_collapse(axis: Axis, axis_mode: SplitAxisMode, move children: Vec<LayoutChild>) -> Option<LayoutNode> {
     if children.is_empty() {
         .None
     } else if children.len() == 1 {
@@ -162,7 +162,7 @@ priv fn retain_collapse(axis: Axis, auto_axis: bool, move children: Vec<LayoutCh
         let (_, node) = layout_child_into_parts(move only)
         .Some(move node)
     } else {
-        .Some(.Split { axis, auto_axis, children: move children })
+        .Some(.Split { axis, auto_axis: axis_mode is .Auto, children: move children })
     }
 }
 
@@ -195,7 +195,7 @@ priv fn layout_extract(move node: LayoutNode, slot: SlotId) -> (Option<LayoutNod
                 }
             }
             if extracted.is_some() {
-                (retain_collapse(axis, auto_axis, move out), move extracted)
+                (retain_collapse(axis, if auto_axis { .Auto } else { .Fixed }, move out), move extracted)
             } else {
                 (.Some(.Split { axis, auto_axis, children: move out }), .None)
             }

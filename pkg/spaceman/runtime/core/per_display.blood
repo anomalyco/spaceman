@@ -486,7 +486,7 @@ priv fn move_per_display_workspace(
     if windows.is_empty() {
         return .Some(runtime_status(runtime, 0, outputs))
     }
-    let was_monocle = runtime.workspaces.deck(source_workspace).is_monocle()
+    let was_monocle = runtime.workspaces.deck(source_workspace) is .Monocle
     let target_deck_before = runtime.workspaces.deck(target_workspace)
     let source_intent_before = runtime.workspaces.focus_intent(source_workspace)
     let target_intent_before = runtime.workspaces.focus_intent(target_workspace)

@@ -42,7 +42,7 @@ priv fn WindowOverlaySuite.run_overlay(
     mut runtime: WorkspaceRuntime,
     command: spaceman.WindowOverlayCommand,
 ) -> UiWindowOverlay needs { Backend } {
-    let status = match (try window_overlay_command(mut runtime, command, test_outputs())) {
+    let status = match try window_overlay_command(mut runtime, command, test_outputs()) {
         .Ok(value) => value
         .Err(_) => {
             assert false
@@ -338,7 +338,8 @@ test "window_overlay: snapshot lists each visible window title-free with its swa
         assert six.apps.is_empty()
         assert left.focused && !right.focused
         // Nothing a window shows but its app: Show carries no title field at all.
-        assert !std.text.contains("$overlay", "title")
+        let rendered = "$overlay"
+        assert !rendered.contains("title")
     }
 }
 
@@ -437,7 +438,7 @@ test "window_overlay: fullscreen layout from a card puts that window in front an
             .ToggleFullscreen { window: test_window(20) },
         )
 
-        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()).is_monocle()
+        assert runtime.workspaces.deck(spaceman.WorkspaceId.one()) is .Monocle
         assert overlay.displays[0].fullscreen
         let shown: Vec<spaceman.PhysicalWindowId> = []
         for entry in overlay.displays[0].windows {
@@ -1080,7 +1081,7 @@ test "window_overlay: scratchpad does nothing while the lab is off" {
             let message = WindowOverlaySuite.expect_error(
                 WindowOverlaySuite.scratchpad(mut runtime, command),
             )
-            assert std.text.starts_with(message, "Scratchpad is off")
+            assert message.starts_with("Scratchpad is off")
         }
 
         assert runtime.workspaces.scratchpad().is_empty()
@@ -1379,7 +1380,7 @@ test "window_overlay: move_tab failed press reports an error and arms nothing" {
             WindowOverlaySuite.run_move_tab(mut runtime, spaceman.WorkspaceId.two(), .Stay),
         )
 
-        assert std.text.contains(message, "Move Tab to New Window failed")
+        assert message.contains("Move Tab to New Window failed")
         assert runtime.tab_detach.is_none()
         assert runtime.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.one())
     }

@@ -186,13 +186,13 @@ test "parity-replay SortInitialUnresolved red witness rejects unsorted and mutat
     let unsorted_diff = replay_compare_outputs("unsorted", oracle_initial, blood_unsorted, .SortInitialUnresolved, one_obs)
     assert unsorted_diff is .Some
     if unsorted_diff is .Some(message) {
-        assert std.text.contains(message, "not deterministically sorted")
+        assert message.contains("not deterministically sorted")
     }
 
     let mutated_diff = replay_compare_outputs("mutated", oracle_initial, blood_mutated, .SortInitialUnresolved, one_obs)
     assert mutated_diff is .Some
     if mutated_diff is .Some(message) {
-        assert std.text.contains(message, "structural mismatch")
+        assert message.contains("structural mismatch")
     }
 
     // After a subsequent complete observation, exact observation order is enforced.

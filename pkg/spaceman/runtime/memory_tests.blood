@@ -33,7 +33,7 @@ priv fn MemorySuite.switch_ok(
     workspace: spaceman.WorkspaceId,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+    match try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -48,7 +48,7 @@ priv fn MemorySuite.move_window_ok(
     workspace: spaceman.WorkspaceId,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try move_window(mut runtime, window, workspace, move outputs)) {
+    match try move_window(mut runtime, window, workspace, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -61,7 +61,7 @@ priv fn MemorySuite.toggle_float_ok(
     mut runtime: WorkspaceRuntime,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try toggle_float(mut runtime, move outputs)) {
+    match try toggle_float(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -76,7 +76,7 @@ priv fn MemorySuite.resize_focused_to_ok(
     points: i32,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try resize_focused_to(mut runtime, axis, points, move outputs)) {
+    match try resize_focused_to(mut runtime, axis, points, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -565,8 +565,8 @@ priv fn MemorySuite.build_five_app_ultrawide() -> MemorySuite.Ultrawide needs { 
 
     // Privacy invariant: single-window apps never persist titles or AXDocument paths.
     let serialized = runtime.memory.memory.to_json_str()
-    assert !std.text.contains(serialized, "title")
-    assert !std.text.contains(serialized, "document")
+    assert !serialized.contains("title")
+    assert !serialized.contains("document")
 
     let expected = std.BTreeMap.new<str, spaceman.Rect>()
     let aside_rect = test_frame_of(wins[0])
@@ -679,7 +679,7 @@ priv fn MemorySuite.residency_monitors() -> DisplayOutputs {
         test_rect(left.x, left.y - 30, left.width, left.height + 30),
         test_rect(right.x, right.y - 30, right.width, right.height + 30),
     ]
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -1444,8 +1444,8 @@ test "memory: a lone window stores no title or document beyond its placement" {
         let shown = "${runtime.memory.memory}"
         let serialized = persisted.to_json_str()
         for rendered in [shown, serialized] {
-            assert !std.text.contains(rendered, "Private document")
-            assert !std.text.contains(rendered, "private/notes.md")
+            assert !rendered.contains("Private document")
+            assert !rendered.contains("private/notes.md")
         }
     }
 }
@@ -1508,8 +1508,8 @@ test "memory: a multi-window app keeps titles to disambiguate and drops them at 
             return
         }
         let serialized = persisted.to_json_str()
-        assert !std.text.contains(serialized, "first.rs \u{2014} Editor")
-        assert !std.text.contains(serialized, "second.rs \u{2014} Editor")
+        assert !serialized.contains("first.rs \u{2014} Editor")
+        assert !serialized.contains("second.rs \u{2014} Editor")
     }
 }
 
@@ -1662,8 +1662,8 @@ test "memory: reopened notes find their workspaces by size" {
         assert park_table_contains(runtime.parked, wide)
         assert park_table_contains(runtime.parked, tall)
         let persisted = runtime.memory.memory.to_json_str()
-        assert !std.text.contains(persisted, "title")
-        assert !std.text.contains(persisted, "document")
+        assert !persisted.contains("title")
+        assert !persisted.contains("document")
     }
 }
 
@@ -1729,9 +1729,9 @@ test "memory: same-size reopened windows match by document and fuzzy title in re
         for event in Backend.TestControl.recorded_journal() {
             let line = spaceman.JournalLine { t: 1_000, event: event.clone() }
             let json = line.to_json_str()
-            assert !std.text.contains(json, "Gmail")
-            assert !std.text.contains(json, "spaceman \u{2014}")
-            assert !std.text.contains(json, "file:///Users/example")
+            assert !json.contains("Gmail")
+            assert !json.contains("spaceman \u{2014}")
+            assert !json.contains("file:///Users/example")
         }
     }
 }
@@ -2667,15 +2667,15 @@ test "memory: journal lines never contain window titles or documents" {
         for event in Backend.TestControl.recorded_journal() {
             let line = spaceman.JournalLine { t: 1_000, event: event.clone() }
             let json = line.to_json_str()
-            assert !std.text.contains(json, "Private document")
-            assert !std.text.contains(json, "title")
-            assert !std.text.contains(json, "secret.rs")
-            assert !std.text.contains(json, "document")
+            assert !json.contains("Private document")
+            assert !json.contains("title")
+            assert !json.contains("secret.rs")
+            assert !json.contains("document")
             lines.push(move line)
         }
         let doctor = spaceman.Doctor.summarize(lines.view_of(), 0, 2_000, 0)
-        assert !std.text.contains(doctor, "Private document")
-        assert !std.text.contains(doctor, "secret.rs")
+        assert !doctor.contains("Private document")
+        assert !doctor.contains("secret.rs")
     }
 }
 
@@ -3494,12 +3494,12 @@ test "memory: restored app with empty known_apps seeds bundle once while locked 
 
         let logged_real = fake_inspect_state { s =>
             s.logs.any { line =>
-                std.text.contains(line, "retired slot")
-                    && std.text.contains(line, "com.example.Visible absent")
+                line.contains("retired slot")
+                    && line.contains("com.example.Visible absent")
             }
         }
         let logged_unknown = fake_inspect_state { s =>
-            s.logs.any { line => std.text.contains(line, "unknown absent") }
+            s.logs.any { line => line.contains("unknown absent") }
         }
         assert logged_real
         assert !logged_unknown
@@ -4415,7 +4415,7 @@ test "memory: persist_window_memory failure is advisory and does not retry until
         let after_record = Backend.TestControl.snapshot_state()
         assert after_record.persist_window_memory_count == 1
         assert after_record.logs.any { line =>
-            std.text.starts_with(line, "failed to persist window memory:")
+            line.starts_with("failed to persist window memory:")
         }
 
         // Unchanged memory is not retried on the next cycle.

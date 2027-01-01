@@ -48,14 +48,6 @@ pub fn StickyFlags.is_empty(flags: StickyFlags) -> bool {
         && !flags.power_off
 }
 
-/// One normalized trackpad contact inside a `TouchSample`.
-@derive(Copy, Show)
-pub struct TouchContact {
-    pub x: f64
-    pub y: f64
-    pub id_hash: u64
-}
-
 /// One gesture or pointer-button sample delivered by the listen-only swipe tap (`mac/swipes.m`).
 pub struct TouchSample {
     pub at_sec: f64
@@ -258,7 +250,7 @@ priv fn events_decode_touch(
     let lift: spaceman.TouchLift = if (flags & SM_TOUCH_FLAG_LIFTED) != 0 {
         .Lifted
     } else {
-        .None
+        .Steady
     }
     let report = spaceman.TouchReport.new(positions, began, lift, identities)
     TouchSample {

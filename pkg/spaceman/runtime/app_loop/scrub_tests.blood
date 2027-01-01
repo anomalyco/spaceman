@@ -203,7 +203,7 @@ test "scrub: AppLoop wires swipe_scrub with passive HUD off, idle cancel, hotkey
         status.active = [ws1, test_ws(6)]
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move status)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws1, 4)])
             switcher: .None
         })
@@ -255,7 +255,7 @@ test "scrub: AppLoop wires swipe_scrub with passive HUD off, idle cancel, hotkey
         settled.active = [ws3, test_ws(6)]
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move settled)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws3, 4)])
             switcher: .None
         })
@@ -325,7 +325,7 @@ test "scrub: externally cancelled gesture stays spent until lift or idle timeout
         status.active = [ws1, test_ws(6)]
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move status)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws1, 4)])
             switcher: .None
         })

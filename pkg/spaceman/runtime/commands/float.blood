@@ -119,9 +119,9 @@ priv fn float_target_frame(
     if runtime.float_frames.get_cloned(window) is .Some(remembered) {
         return .Some(spaceman.Rect.clamped_to(remembered, area))
     }
-    let tiled: Option<spaceman.Rect> = match (try Backend.frame(window)).ok() {
-        .Some(frame) => .Some(frame)
-        .None => Backend.window_server_frame(window)
+    let tiled: Option<spaceman.Rect> = match try Backend.frame(window) {
+        .Ok(frame) => .Some(frame)
+        .Err(_) => Backend.window_server_frame(window)
     }
     let .Some(frame) = tiled else {
         return .None
@@ -195,7 +195,7 @@ priv fn tile_in_place(
     let anchor = runtime.workspaces.engine(workspace).insertion_focus()
     let mode = runtime.config.layout()
     runtime.workspaces.adopt_tile(window, workspace, mode, canvas, anchor)
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         runtime.workspaces.remember_focus(workspace, window)
     }
     let status = commands_relayout_persist(mut runtime, workspace, outputs)?

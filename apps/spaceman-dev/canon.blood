@@ -1,25 +1,29 @@
 /// Pure-Blood static gate for Blood Canon, lexicon, folder shape, sealed linear-token boundaries,
-/// zero-Python policy, hygiene, and typography.
+/// macOS `SM_*` ABI constant parity, zero-Python policy, hygiene, and typography.
 ///
 /// Delegation to `blood lint` (`blood-lint.json` sets `lexicon: true`, `allow: []`; in Blood
-/// v0.0.26 `compiler/lint/std_naming.blood` checks `pub` items on non-test paths outside
+/// v0.0.27 `compiler/lint/std_naming.blood` checks `pub` items on non-test paths outside
 /// `blood.*`):
 /// - `pub` `*Opts` / `*Cfg` types -> `BannedKnobName` (kept: `Ctx|Ctrl|Doc|Cmd|Buf|Mgr`).
 /// - `pub` `of_*` and pure, value-returning `make_*` fns -> `LexOfPrefix` / `LexMakeConstructor`
 ///   (kept: `priv` and `io_*`).
 /// - `pub` non-`c_*` `*_fast` / `*_exn` fns -> `LexBannedSuffix`, which skips `c_*` wrappers
 ///   (kept: `priv` `*_fast`/`*_exn`, `pub` `c_*` `*_fast`/`*_exn`, and all other banned suffixes).
-/// All remaining naming, syntax, `priv`, and trailing-`bool` checks stay here (`BoolParamFlag` is
-/// `pub`-only and skips single-parameter functions).
+/// All remaining naming, syntax, `priv`, `bool`-parameter, enum-`None`, `pub const DEFAULT_*`,
+/// `to_raw`, `try`-form, test-sleep, and `SM_*` ABI parity checks stay here (`BoolParamFlag` is
+/// `pub`-only and skips single-parameter functions; non-test `pub`/`priv fn` reject any `bool`
+/// parameter while `*_tests.blood` keeps the trailing-`bool` check).
 ///
 /// Vendored packages under `vendor/` are checked for zero-Python (`.py`, `__pycache__`), em/en
 /// dashes, private references, test-hook boundaries, and a strict zero-FFI/zero-unsafe rule
 /// (including `package.blood` manifests; files under `vendor/**/testdata/` skip content scans while
-/// still rejecting `.py` and `__pycache__`). Spaceman-only naming, trailing-`bool`, struct-field,
-/// and folder-shape rules do not run on `vendor/` so upstream API signatures stay intact.
+/// still rejecting `.py` and `__pycache__`). Spaceman-only naming, `bool`-parameter, enum-`None`,
+/// struct-field, test-sleep, and folder-shape rules do not run on `vendor/` so upstream API
+/// signatures stay intact.
 namespace spaceman_dev
 
 priv const AGENTS_MAX_BYTES: u64 = 8192
+priv const SPACEMAN_MAC_HEADER: str = "pkg/spaceman/macos/mac/spaceman_mac.h"
 priv const CANON_TARGETS: [str; 12] = [
     "pkg",
     "apps",
@@ -56,8 +60,10 @@ priv struct CanonRules {
     priv legacy_len: regex.Matcher
     priv fn_head: regex.Matcher
     priv fn_tail: regex.Matcher
-    priv trailing_bool: regex.Matcher
+    priv match_try: regex.Matcher
     priv struct_head: regex.Matcher
+    priv enum_head: regex.Matcher
+    priv clock_sleep: regex.Matcher
     priv dash: regex.Matcher
     priv private_ref: regex.Matcher
     priv vendor_ffi: regex.Matcher
@@ -69,6 +75,8 @@ priv struct CanonRules {
     priv test_hook: str
     priv into_write_label: str
     priv legacy_len_label: str
+    priv clock_sleep_label: str
+    priv match_try_label: str
 }
 
 priv struct CanonReport {
@@ -83,17 +91,17 @@ priv fn CanonRules.compile_with(label: str, pattern: str, options: regex.Compile
     }
 }
 
-priv fn CanonRules.compile_ascii(label: str, pattern: str) -> regex.Matcher fails { std.sys.IoError } {
+priv fn canon_compile_ascii(label: str, pattern: str) -> regex.Matcher fails { std.sys.IoError } {
     CanonRules.compile_with(label, pattern, regex.CompileOptions { unicode: false, budget: .Runtime })?
 }
 
 priv fn CanonRules.push_rule(mut out: Vec<LineRule>, move label: str, pattern: str, scope: UnsafeScope) fails { std.sys.IoError } {
-    let matcher = CanonRules.compile_ascii(label, pattern)?
+    let matcher = canon_compile_ascii(label, pattern)?
     out.push(LineRule { label: move label, matcher: move matcher, scope })
 }
 
 priv fn CanonRules.build() -> CanonRules fails { std.sys.IoError } {
-    let line_rules = Vec.with_capacity<LineRule>(21)
+    let line_rules = Vec.with_capacity<LineRule>(24)
     let attr_label = std.text.concat(std.text.concat("legacy @", "attr"), std.text.concat("(k ", "= v)"))
     CanonRules.push_rule(mut line_rules, std.text.concat("let ", "mut"), "\\blet\\s+mut\\b", .Forbidden)?
     CanonRules.push_rule(mut line_rules, "trailing semicolon", ";\\s*$", .Forbidden)?
@@ -116,32 +124,39 @@ priv fn CanonRules.build() -> CanonRules fails { std.sys.IoError } {
     CanonRules.push_rule(mut line_rules, "banned _opt_ in fn name", "^(?:pub|priv)\\s+fn\\s+[A-Za-z0-9_.]*_opt_[a-z]", .Forbidden)?
     CanonRules.push_rule(mut line_rules, std.text.concat("abbreviated identifier (cfg/c", "tx)"), "\\b(?:[c]fg_[a-z0-9_]+|[a-z0-9_]+_[c]fg|[c]tx)\\b", .Forbidden)?
     CanonRules.push_rule(mut line_rules, "cap() (use capacity)", "^(?:pub|priv)\\s+fn\\s+(?:[A-Za-z0-9_]+\\.)*cap\\s*\\(", .Forbidden)?
+    CanonRules.push_rule(mut line_rules, std.text.concat("pub const ", "DEFAULT_*"), "^pub\\s+const\\s+(?:[A-Za-z0-9_]+\\.)*DEFAULT_", .Forbidden)?
+    CanonRules.push_rule(mut line_rules, "to_raw fn (use raw())", "^(?:pub|priv)\\s+fn\\s+(?:[A-Za-z0-9_]+\\.)*to_raw\\b", .Forbidden)?
+    CanonRules.push_rule(mut line_rules, std.text.concat("let _ = ", "try"), "\\blet\\s+_\\s*=\\s*\\(?\\s*try\\b", .Forbidden)?
 
     let unicode_options = regex.CompileOptions { unicode: true, budget: .Runtime }
 
     CanonRules {
         line_rules: move line_rules,
-        try_fn: CanonRules.compile_ascii("try_fn", "^(?:pub|priv)\\s+fn\\s+(?:[A-Za-z0-9_]+\\.)*try_([A-Za-z0-9_]*)")?,
-        legacy_len: CanonRules.compile_ascii("legacy_len", "\\b([a-z_][a-z0-9_]*)\\.len\\b")?,
-        fn_head: CanonRules.compile_ascii("fn_head", "(?m)^(?:pub|priv)\\s+fn\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\(")?,
-        fn_tail: CanonRules.compile_ascii("fn_tail", "^\\s*(?:->|needs|fails|\\{)")?,
-        trailing_bool: CanonRules.compile_ascii("trailing_bool", ":\\s*bool\\s*$")?,
-        struct_head: CanonRules.compile_ascii("struct_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?struct\\s+([A-Za-z0-9_.]+)\\s*\\{")?,
+        try_fn: canon_compile_ascii("try_fn", "^(?:pub|priv)\\s+fn\\s+(?:[A-Za-z0-9_]+\\.)*try_([A-Za-z0-9_]*)")?,
+        legacy_len: canon_compile_ascii("legacy_len", "\\b([a-z_][a-z0-9_]*)\\.len\\b")?,
+        fn_head: canon_compile_ascii("fn_head", "(?m)^(?:pub|priv)\\s+fn\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\s*\\(")?,
+        fn_tail: canon_compile_ascii("fn_tail", "^\\s*(?:->|needs|fails|where|requires|ensures|from|\\{)")?,
+        match_try: canon_compile_ascii("match_try", "\\bmatch\\s*\\(\\s*try\\b")?,
+        struct_head: canon_compile_ascii("struct_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?struct\\s+([A-Za-z0-9_.]+)\\s*\\{")?,
+        enum_head: canon_compile_ascii("enum_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?enum\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\s*\\{")?,
+        clock_sleep: canon_compile_ascii("clock_sleep", "\\bClock\\.sleep\\b")?,
         dash: CanonRules.compile_with("dash", "[\\u2013\\u2014]", unicode_options)?,
-        private_ref: CanonRules.compile_ascii("private_ref", "\\.ts\\.net\\b|\\.exe\\.xyz\\b|\\btail[0-9a-f]{6,}\\b|ses_[0-9a-f]{8}")?,
-        vendor_ffi: CanonRules.compile_ascii("vendor_ffi", "^\\s*ffi\\s*:")?,
-        python_token: CanonRules.compile_ascii("python_token", "(?i)\\bpython[0-9]*\\b")?,
-        file_line: CanonRules.compile_ascii("file_line", "\\b[A-Za-z0-9_./-]+\\.(?:blood|rs|m|c|h|py|sh):[0-9]+\\b")?,
-        permit_lit: CanonRules.compile_ascii("permit_lit", "\\b(?:ParkPermit|PendingUnpark)\\s*\\{")?,
-        into_write: CanonRules.compile_ascii("into_write", "(?:\\bParkPermit\\.into_write\\b|\\.into_write\\s*\\()")?,
-        ns_field: CanonRules.compile_ascii("ns_field", "\\.ns\\b")?,
+        private_ref: canon_compile_ascii("private_ref", "\\.ts\\.net\\b|\\.exe\\.xyz\\b|\\btail[0-9a-f]{6,}\\b|ses_[0-9a-f]{8}")?,
+        vendor_ffi: canon_compile_ascii("vendor_ffi", "^\\s*ffi\\s*:")?,
+        python_token: canon_compile_ascii("python_token", "(?i)\\bpython[0-9]*\\b")?,
+        file_line: canon_compile_ascii("file_line", "\\b[A-Za-z0-9_./-]+\\.(?:blood|rs|m|c|h|py|sh):[0-9]+\\b")?,
+        permit_lit: canon_compile_ascii("permit_lit", "\\b(?:ParkPermit|PendingUnpark)\\s*\\{")?,
+        into_write: canon_compile_ascii("into_write", "(?:\\bParkPermit\\.into_write\\b|\\.into_write\\s*\\()")?,
+        ns_field: canon_compile_ascii("ns_field", "\\.ns\\b")?,
         test_hook: std.text.concat("spaceman_mac_", "test_"),
         into_write_label: std.text.concat(std.text.concat("Park", "Permit."), std.text.concat("into_", "write")),
         legacy_len_label: std.text.concat("legacy .len field (use .len", "())"),
+        clock_sleep_label: std.text.concat("Clock.", "sleep in test file"),
+        match_try_label: std.text.concat("match (", "try"),
     }
 }
 
-priv fn CanonReport.slice(text: str, start: u64, end: u64) -> str {
+priv fn canon_slice(text: str, start: u64, end: u64) -> str {
     let part: view str = text[start..end]
     part.to_owned()
 }
@@ -184,7 +199,7 @@ priv fn CanonReport.has_disallowed_home_prefix(line: str, prefix: str, allowed: 
             while end < n && CanonReport.is_home_segment_byte(line.byte(end)) {
                 end += 1
             }
-            let name = std.text.lower(CanonReport.slice(line, start, end))
+            let name = std.text.lower(canon_slice(line, start, end))
             if !CanonReport.contains_str(allowed, name) {
                 return true
             }
@@ -203,7 +218,7 @@ priv fn CanonReport.has_private_home_path(line: str) -> bool {
 
 priv fn CanonReport.strip_line_comment(raw: str) -> str {
     match try std.text.find(raw, "//") {
-        .Ok(index) => CanonReport.slice(raw, 0, index)
+        .Ok(index) => canon_slice(raw, 0, index)
         .Err(_) => raw.clone()
     }
 }
@@ -243,6 +258,39 @@ priv fn CanonReport.has_legacy_len_field(rules: CanonRules, code: str) -> bool {
     false
 }
 
+priv fn CanonReport.skip_quoted(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let quote = text.byte(start)
+    let j = start + 1
+    while j < n {
+        let b = text.byte(j)
+        j += 1
+        if b == '\\' && j < n {
+            j += 1
+        } else if b == quote {
+            return j
+        }
+    }
+    n
+}
+
+priv fn CanonReport.is_ident_start(byte: u8) -> bool {
+    CanonReport.is_ascii_letter(byte) || byte == '_'
+}
+
+priv fn CanonReport.is_ident_continue(byte: u8) -> bool {
+    CanonReport.is_ident_start(byte) || (byte >= '0' && byte <= '9')
+}
+
+priv fn CanonReport.line_number_at(text: str, offset: u64) -> u64 {
+    let limit = if offset < text.len() { offset } else { text.len() }
+    let line_no: u64 = 1
+    for i in 0..limit {
+        if text.byte(i) == '\n' { line_no += 1 }
+    }
+    line_no
+}
+
 priv fn CanonReport.find_matching_paren(text: str, start: u64) -> Option<u64> {
     let n = text.len()
     let depth: u64 = 1
@@ -251,6 +299,10 @@ priv fn CanonReport.find_matching_paren(text: str, start: u64) -> Option<u64> {
         let b = text.byte(j)
         if b == '/' && j + 1 < n && text.byte(j + 1) == '/' {
             j = std.text.find_byte_in(text, j + 2, n, '\n')
+            continue
+        }
+        if b == '"' || b == '\'' {
+            j = CanonReport.skip_quoted(text, j)
             continue
         }
         if b == '(' {
@@ -264,9 +316,151 @@ priv fn CanonReport.find_matching_paren(text: str, start: u64) -> Option<u64> {
     .None
 }
 
-priv fn CanonReport.check_trailing_bool_params(mut report: CanonReport, rules: CanonRules, rel: str, text: str) {
+priv fn CanonReport.has_top_level_comma(text: str, start: u64, end: u64) -> bool {
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == '"' || b == '\'' {
+            i = CanonReport.skip_quoted(text, i)
+            continue
+        }
+        if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren > 0 { paren -= 1 }
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' {
+            if bracket > 0 { bracket -= 1 }
+        } else if b == '{' {
+            brace += 1
+        } else if b == '}' {
+            if brace > 0 { brace -= 1 }
+        } else if b == ',' && paren == 0 && bracket == 0 && brace == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn CanonReport.has_non_tuple_match_try(rules: CanonRules, code: str) -> bool {
+    let matches = rules.match_try.captures_all(code)
+    for i in 0..matches.len() {
+        let cap = matches[i]
+        let .Some(whole) = cap.get(0) else { continue }
+        let open = std.text.find_byte_in(code, whole.lo, whole.hi, '(')
+        if open >= whole.hi { continue }
+        let end = match CanonReport.find_matching_paren(code, open + 1) {
+            .Some(close) => close
+            .None => code.len()
+        }
+        if !CanonReport.has_top_level_comma(code, open + 1, end) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn CanonReport.strip_param_comments(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' {
+            i = std.text.find_byte_in(raw, i + 2, n, '\n')
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = CanonReport.skip_quoted(raw, i)
+            for k in i..end { out.push_byte(raw.byte(k)) }
+            i = end
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn CanonReport.split_top_level_params(raw: str) -> Vec<str> {
+    let cleaned = CanonReport.strip_param_comments(raw)
+    let n = cleaned.len()
+    let parts = Vec.new<str>()
+    let paren: u64 = 0
+    let angle: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let in_default = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = cleaned.byte(i)
+        if b == '"' || b == '\'' {
+            i = CanonReport.skip_quoted(cleaned, i)
+            continue
+        }
+        if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren > 0 { paren -= 1 }
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' {
+            if bracket > 0 { bracket -= 1 }
+        } else if b == '{' {
+            brace += 1
+        } else if b == '}' {
+            if brace > 0 { brace -= 1 }
+        } else if b == '=' && !in_default && paren == 0 && angle == 0 && bracket == 0 && brace == 0 {
+            let prev_op = i > 0 && (
+                cleaned.byte(i - 1) == '='
+                    || cleaned.byte(i - 1) == '!'
+                    || cleaned.byte(i - 1) == '<'
+                    || cleaned.byte(i - 1) == '>'
+            )
+            let next_op = i + 1 < n && (cleaned.byte(i + 1) == '=' || cleaned.byte(i + 1) == '>')
+            if !prev_op && !next_op {
+                in_default = true
+            }
+        } else if b == '<' && !in_default {
+            if i + 1 < n && (cleaned.byte(i + 1) == '<' || cleaned.byte(i + 1) == '=') {
+                i += 2
+                continue
+            }
+            angle += 1
+        } else if b == '>' && !in_default {
+            let is_arrow = i > 0 && (cleaned.byte(i - 1) == '-' || cleaned.byte(i - 1) == '=')
+            if !is_arrow && angle > 0 { angle -= 1 }
+        } else if b == ',' && paren == 0 && angle == 0 && bracket == 0 && brace == 0 {
+            let part = canon_slice(cleaned, start, i).trim()
+            if !part.is_empty() { parts.push(move part) }
+            start = i + 1
+            in_default = false
+        }
+        i += 1
+    }
+    let tail = canon_slice(cleaned, start, n).trim()
+    if !tail.is_empty() { parts.push(move tail) }
+    parts
+}
+
+priv fn CanonReport.is_bool_param(param: str) -> bool {
+    let .Ok(colon) = try std.text.find(param, ":") else { return false }
+    let after = canon_slice(param, colon + 1, param.len()).trim()
+    if !after.starts_with("bool") { return false }
+    let rest = canon_slice(after, 4, after.len()).trim()
+    rest.is_empty() || (rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>"))
+}
+
+priv fn CanonReport.check_bool_params(mut report: CanonReport, rules: CanonRules, rel: str, text: str) {
     let n = text.len()
     let hay: [u8] = text
+    let is_test = rel.ends_with("_tests.blood")
     let matches = rules.fn_head.captures_all(text)
     for i in 0..matches.len() {
         let cap = matches[i]
@@ -274,18 +468,117 @@ priv fn CanonReport.check_trailing_bool_params(mut report: CanonReport, rules: C
         let .Some(name) = cap.text(text, 1) else { continue }
         let .Some(close) = CanonReport.find_matching_paren(text, head.hi) else { continue }
         if !regex.is_match_bytes(rules.fn_tail, hay[close + 1..n]) { continue }
-        let raw_params = std.text.trim(CanonReport.slice(text, head.hi, close))
-        let end = raw_params.len()
-        while end > 0 && raw_params.byte(end - 1) == ',' { end -= 1 }
-        let params = CanonReport.slice(raw_params, 0, end)
-        if regex.is_match(rules.trailing_bool, params) {
-            report.errors.push("trailing bool param: $rel: $name($params)")
+        let raw_params = canon_slice(text, head.hi, close)
+        let params = CanonReport.split_top_level_params(raw_params)
+        if is_test {
+            if !params.is_empty() && CanonReport.is_bool_param(params[params.len() - 1]) {
+                let shown = raw_params.trim()
+                report.errors.push("trailing bool param: $rel: $name($shown)")
+            }
+            continue
+        }
+        for p in 0..params.len() {
+            let param = params[p]
+            if CanonReport.is_bool_param(param) {
+                report.errors.push("bool param: $rel: $name: $param")
+            }
+        }
+    }
+}
+
+priv fn CanonReport.check_enum_none_variants(mut report: CanonReport, rules: CanonRules, rel: str, text: str) {
+    let n = text.len()
+    let matches = rules.enum_head.captures_all(text)
+    for i in 0..matches.len() {
+        let cap = matches[i]
+        let .Some(head) = cap.get(0) else { continue }
+        let .Some(name) = cap.text(text, 1) else { continue }
+        let brace_depth: u64 = 0
+        let paren_depth: u64 = 0
+        let bracket_depth: u64 = 0
+        let expect_variant = true
+        let j = head.hi
+        while j < n {
+            let b = text.byte(j)
+            if b == '/' && j + 1 < n && text.byte(j + 1) == '/' {
+                j = std.text.find_byte_in(text, j + 2, n, '\n')
+                continue
+            }
+            if b == '"' || b == '\'' {
+                j = CanonReport.skip_quoted(text, j)
+                continue
+            }
+            if b == '{' {
+                brace_depth += 1
+                expect_variant = false
+                j += 1
+                continue
+            }
+            if b == '}' {
+                if brace_depth == 0 { break }
+                brace_depth -= 1
+                j += 1
+                continue
+            }
+            if b == '(' {
+                paren_depth += 1
+                j += 1
+                continue
+            }
+            if b == ')' {
+                if paren_depth > 0 { paren_depth -= 1 }
+                j += 1
+                continue
+            }
+            if b == '[' {
+                bracket_depth += 1
+                j += 1
+                continue
+            }
+            if b == ']' {
+                if bracket_depth > 0 { bracket_depth -= 1 }
+                j += 1
+                continue
+            }
+            if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                if b == ',' || b == '\n' {
+                    expect_variant = true
+                    j += 1
+                    continue
+                }
+                if b == '=' {
+                    expect_variant = false
+                    j += 1
+                    continue
+                }
+                if b == '@' {
+                    j += 1
+                    while j < n && (CanonReport.is_ident_continue(text.byte(j)) || text.byte(j) == '.') {
+                        j += 1
+                    }
+                    continue
+                }
+                if CanonReport.is_ident_start(b) {
+                    let end = j + 1
+                    while end < n && CanonReport.is_ident_continue(text.byte(end)) {
+                        end += 1
+                    }
+                    if expect_variant && canon_slice(text, j, end) == "None" {
+                        let line_no = CanonReport.line_number_at(text, j)
+                        report.errors.push("enum None variant: $rel:$line_no: ${name}.None")
+                    }
+                    expect_variant = false
+                    j = end
+                    continue
+                }
+            }
+            j += 1
         }
     }
 }
 
 priv fn CanonReport.check_struct_field_line(mut report: CanonReport, owner: str, line: str) {
-    let trimmed = std.text.trim(line)
+    let trimmed = line.trim()
     if trimmed.is_empty() || trimmed.starts_with("//") { return }
     if !trimmed.starts_with("pub ") && !trimmed.starts_with("priv ") {
         report.errors.push("bare struct field: ${owner}.${trimmed}")
@@ -304,24 +597,24 @@ priv fn CanonReport.check_struct_fields(mut report: CanonReport, rules: CanonRul
             .Ok(pos) => pos
             .Err(_) => n
         }
-        let first_line = CanonReport.slice(text, head.hi, line_end)
+        let first_line = canon_slice(text, head.hi, line_end)
         let first_code = match try std.text.find(first_line, "//") {
-            .Ok(pos) => CanonReport.slice(first_line, 0, pos)
+            .Ok(pos) => canon_slice(first_line, 0, pos)
             .Err(_) => first_line
         }
         if (try std.text.find(first_code, "}")) is .Ok(close_col) {
-            CanonReport.check_struct_field_line(mut report, owner, CanonReport.slice(first_code, 0, close_col))
+            CanonReport.check_struct_field_line(mut report, owner, canon_slice(first_code, 0, close_col))
             continue
         }
         let .Ok(close_pos) = try std.text.find_from(text, "\n}", line_end) else { continue }
-        let body = CanonReport.slice(text, head.hi, close_pos)
+        let body = canon_slice(text, head.hi, close_pos)
         for line in std.text.lines(body) {
             CanonReport.check_struct_field_line(mut report, owner, line)
         }
     }
 }
 
-priv fn CanonReport.read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn canon_read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
     std.text.from_utf8_lossy(bytes.view_of())
 }
@@ -360,7 +653,7 @@ priv fn CanonReport.check_agents_file(mut report: CanonReport, rules: CanonRules
     if stat.len > AGENTS_MAX_BYTES {
         report.errors.push("AGENTS.md exceeds 8 KiB (${stat.len} bytes)")
     }
-    let lines = std.text.lines(CanonReport.read_lossy(full)?)
+    let lines = std.text.lines(canon_read_lossy(full)?)
     for i in 0..lines.len() {
         if regex.is_match(rules.file_line, lines[i]) {
             let line_no = i + 1
@@ -383,7 +676,7 @@ priv fn CanonReport.check_blood_file(
     if base.ends_with("_test.blood") {
         report.errors.push("singular test file (use *_tests.blood): $rel")
     }
-    let stem = CanonReport.slice(base, 0, base.len() - 6)
+    let stem = canon_slice(base, 0, base.len() - 6)
     let parent = match try std.path.parent(rel) { .Ok(found) => found, .Err(_) => "" }
     let parent_name = match try std.path.file_name(parent) { .Ok(found) => found, .Err(_) => parent.clone() }
     if CanonReport.has_banned_segment(rel, stem) {
@@ -400,6 +693,8 @@ priv fn CanonReport.check_blood_file(
         }
     }
 
+    let is_test = base.ends_with("_tests.blood")
+    let is_first_party = rel.starts_with("pkg/") || rel.starts_with("apps/")
     let is_macos = rel.starts_with("pkg/spaceman/macos/")
     let is_runtime = rel.starts_with("pkg/spaceman/runtime/")
     let is_permit_file = rel == "pkg/spaceman/runtime/parking/permit.blood"
@@ -419,6 +714,12 @@ priv fn CanonReport.check_blood_file(
                 report.errors.push("${rule.label}: $rel:$line_no: $shown")
             }
         }
+        if is_test && is_first_party && regex.is_match(rules.clock_sleep, code) {
+            report.errors.push("${rules.clock_sleep_label}: $rel:$line_no: $shown")
+        }
+        if CanonReport.has_non_tuple_match_try(rules, code) {
+            report.errors.push("${rules.match_try_label}: $rel:$line_no: $shown")
+        }
         if CanonReport.has_banned_try_prefix(rules, code) {
             report.errors.push("try_ prefix on fn: $rel:$line_no: $shown")
         }
@@ -436,7 +737,10 @@ priv fn CanonReport.check_blood_file(
         }
     }
 
-    CanonReport.check_trailing_bool_params(mut report, rules, rel, text)
+    CanonReport.check_bool_params(mut report, rules, rel, text)
+    if is_first_party {
+        CanonReport.check_enum_none_variants(mut report, rules, rel, text)
+    }
     CanonReport.check_struct_fields(mut report, rules, rel, text)
 }
 
@@ -445,7 +749,7 @@ priv fn CanonReport.check_folder_shape(mut report: CanonReport, mut prod_by_dir:
         let prefixes = std.BTreeMap.new<str, u64>()
         for stem in stems {
             if (try std.text.find(stem, "_")) is .Ok(underscore) {
-                let prefix = CanonReport.slice(stem, 0, underscore)
+                let prefix = canon_slice(stem, 0, underscore)
                 let count = match prefixes.get_cloned(prefix) { .Some(prev) => prev + 1, .None => 1u64 }
                 prefixes.insert(move prefix, count)
             }
@@ -487,11 +791,11 @@ priv fn CanonReport.check_vendor_blood_file(
 priv fn CanonRules.compile_extra(patterns: [str]) -> Vec<regex.Matcher> fails { std.sys.IoError } {
     let matchers = Vec.new<regex.Matcher>()
     for i in 0..patterns.len() {
-        let pattern = std.text.trim(patterns[i])
+        let pattern = patterns[i].trim()
         if pattern.is_empty() || pattern.starts_with("#") {
             continue
         }
-        matchers.push(CanonRules.compile_ascii("extra_private_ref[$i]", pattern)?)
+        matchers.push(canon_compile_ascii("extra_private_ref[$i]", pattern)?)
     }
     matchers
 }
@@ -529,7 +833,7 @@ priv fn check_canon_with_patterns(
     let extra_matchers = CanonRules.compile_extra(extra_patterns)?
     let report = CanonReport { errors: Vec.new<str>() }
     let prod_by_dir = std.BTreeMap.new<str, Vec<str>>()
-    let mac_header = "pkg/spaceman/macos/mac/spaceman_mac.h"
+    let macos_blood_files = Vec.new<str>()
     let found_targets: u64 = 0
 
     CanonReport.check_agents_file(mut report, rules, root)?
@@ -555,10 +859,10 @@ priv fn check_canon_with_patterns(
             if CanonReport.is_skipped_extension(rel) { continue }
             let is_vendor = rel.starts_with("vendor/")
             if is_vendor && rel.contains("/testdata/") { continue }
-            let text = CanonReport.read_lossy(std.path.join(root, rel))?
+            let text = canon_read_lossy(std.path.join(root, rel))?
             let lines = std.text.lines(text)
             let base = match try std.path.file_name(rel) { .Ok(found) => found, .Err(_) => rel.clone() }
-            let check_test_hook = rel == mac_header || rel == "workspace.blood"
+            let check_test_hook = rel == SPACEMAN_MAC_HEADER || rel == "workspace.blood"
                 || ((rel.starts_with("pkg/") || rel.starts_with("apps/") || is_vendor)
                     && rel.ends_with(".blood") && !base.ends_with("_tests.blood"))
             let check_dash = rel != "config.example.toml"
@@ -592,6 +896,9 @@ priv fn check_canon_with_patterns(
                 continue
             }
             if base == "package.blood" || base == "workspace.blood" { continue }
+            if rel.starts_with("pkg/spaceman/macos/") {
+                macos_blood_files.push(rel.clone())
+            }
             CanonReport.check_blood_file(mut report, mut prod_by_dir, rules, root, rel, lines.view_of(), text)?
         }
     }
@@ -600,6 +907,7 @@ priv fn check_canon_with_patterns(
         report.errors.push("no canon targets found under $root")
     }
 
+    check_abi_constants(mut report, root, macos_blood_files.view_of())?
     CanonReport.check_folder_shape(mut report, mut prod_by_dir)
     report
 }

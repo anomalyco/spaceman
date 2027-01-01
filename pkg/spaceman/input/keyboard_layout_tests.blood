@@ -250,7 +250,7 @@ test "main keyboard slash precedes keypad even when shifted" {
     let cases: [(u16, ShiftLayer); 2] = [(0x2a, .Shifted), (0x2c, .Base)]
     let fallback: [KeyboardLayout.KeyOutput; 1] = [sample_keyboard_output(0x2c, '/')]
     for (key_code, layer) in cases {
-        let shift = layer.is_shifted()
+        let shift = layer is .Shifted
         let primary: [KeyboardLayout.KeyOutput; 4] = [
             KeyboardLayout.KeyOutput { key_code, character: std.text.Char('/'), shift },
             sample_keyboard_output(0x4b, '/'),

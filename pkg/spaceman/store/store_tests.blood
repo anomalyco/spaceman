@@ -1185,7 +1185,7 @@ test "append_journal_handles_aliased_rotated_path_and_reports_open_as_write" {
             return
         }
         assert open_err.kind == .Write
-        assert std.text.starts_with(open_err.message, "failed to write journal: ")
+        assert open_err.message.starts_with("failed to write journal: ")
     }
 }
 

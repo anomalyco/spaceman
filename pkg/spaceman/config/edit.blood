@@ -181,7 +181,7 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
         }
         .SetSwipeMode { fingers } => Edit.apply_swipe_mode(source, fingers)?
         .SetSwipeThreshold { threshold } => {
-            let raw: Option<str> = if threshold == spaceman.Swipe.Threshold.default() {
+            let raw: Option<str> = if threshold == spaceman.Swipe.Threshold.normal() {
                 .None
             } else {
                 .Some("${threshold.percent()}")

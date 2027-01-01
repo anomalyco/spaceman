@@ -10,7 +10,7 @@ priv struct MemoryRecallSuite {
 priv fn MemoryRecallSuite.remembered_window(
     workspace: u8,
     frame: spaceman.Rect,
-    kind: MemoryWindowKind,
+    kind: spaceman.RememberedWindow.Placement,
     move title: Option<str>,
     move document: Option<str>,
 ) -> spaceman.RememberedWindow {

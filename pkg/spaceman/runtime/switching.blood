@@ -15,10 +15,10 @@ priv fn switch_with(
     repeat: RepeatSwitch,
     origin: CommandOrigin,
 ) -> CycleStatus needs { Backend } fails { Error } {
-    switch_impl(mut runtime, workspace, move outputs, repeat, origin, .None)?
+    execute_workspace_switch(mut runtime, workspace, move outputs, repeat, origin, .None)?
 }
 
-/// Incoming window sets tracked across the reveal, layout, and park phases of `switch_impl`.
+/// Incoming window sets tracked across the reveal, layout, and park phases of `execute_workspace_switch`.
 priv struct SwitchReveal {
     priv incoming: Vec<spaceman.PhysicalWindowId>
     priv restored: Vec<spaceman.PhysicalWindowId>
@@ -29,7 +29,7 @@ priv struct SwitchReveal {
     priv revealed: Vec<spaceman.PhysicalWindowId>
 }
 
-priv fn switch_impl(
+priv fn execute_workspace_switch(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     move outputs: DisplayOutputs,
@@ -227,7 +227,7 @@ priv fn SwitchReveal.reselect_visible(
         return status
     }
     let windows = shown_focus_candidates(mut runtime, workspace)
-    if runtime.workspaces.deck(workspace).is_monocle()
+    if runtime.workspaces.deck(workspace) is .Monocle
         && focused is .Some(focused_window)
         && runtime.workspaces.workspace_of(focused_window) == .Some(workspace)
     {
@@ -707,7 +707,7 @@ priv fn release_set_aside(
             candidates.push(window)
         }
     }
-    let fullscreen = runtime.workspaces.deck(workspace).is_monocle()
+    let fullscreen = runtime.workspaces.deck(workspace) is .Monocle
     let released: Vec<spaceman.PhysicalWindowId> = []
     let floats: Vec<spaceman.PhysicalWindowId> = []
     for window in candidates {

@@ -36,7 +36,7 @@ priv fn InaccessibleRestoreSuite.restore_log_count() -> u64 needs { Backend.Test
     fake_inspect_state { s =>
         let count: u64 = 0
         for line in s.logs {
-            if std.text.starts_with(line, "restore: ") {
+            if line.starts_with("restore: ") {
                 count += 1
             }
         }

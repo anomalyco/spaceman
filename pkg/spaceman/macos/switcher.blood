@@ -75,13 +75,6 @@ pub enum SwitcherWindow.DropPlacement {
     Floating
 }
 
-pub fn SwitcherWindow.DropPlacement.to_wire(placement: SwitcherWindow.DropPlacement) -> u8 {
-    match placement {
-        .Tiled => SWITCHER_PLACEMENT_TILED
-        .Floating => SWITCHER_PLACEMENT_FLOATING
-    }
-}
-
 /// A window dragged and dropped onto a workspace desk (tiled) or the float orbs (floating).
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct SwitcherWindow.Drop {

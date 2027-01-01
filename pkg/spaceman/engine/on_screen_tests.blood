@@ -121,7 +121,7 @@ test "open windows that fill the display stay put over older memory" {
         ..Spacing.none().with_edges(8)
     }
     for spacing in [Spacing.none(), gaps] {
-        let settings = Settings.for_output(ON_SCREEN_TEST_OUTPUT).with_spacing(spacing)
+        let settings = Settings { spacing, ..Settings.for_output(ON_SCREEN_TEST_OUTPUT) }
         let canvas = settings.canvas()
         let half = canvas.width / 2
         let middle = canvas.height / 2

@@ -39,7 +39,7 @@ priv struct SwitchingSuite.Departure {
 }
 
 priv fn SwitchingSuite.named(text: str) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.parse(text)) {
+    match try spaceman.WorkspaceId.parse(text) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -106,7 +106,7 @@ priv fn SwitchingSuite.back_and_forth_ok(
     mut runtime: WorkspaceRuntime,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try workspace_back_and_forth(mut runtime, move outputs)) {
+    match try workspace_back_and_forth(mut runtime, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -122,7 +122,7 @@ priv fn SwitchingSuite.swipe_ok(
     point: (i32, i32),
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try swipe_workspace(mut runtime, swipe, fingers, point, move outputs)) {
+    match try swipe_workspace(mut runtime, swipe, fingers, point, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -136,7 +136,7 @@ priv fn SwitchingSuite.step_ok(
     step: spaceman.WorkspaceStep,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try step_workspace(mut runtime, step, move outputs)) {
+    match try step_workspace(mut runtime, step, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -151,7 +151,7 @@ priv fn SwitchingSuite.move_step_ok(
     follow: spaceman.FollowMode,
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
-    match (try move_focused_step(mut runtime, step, follow, move outputs)) {
+    match try move_focused_step(mut runtime, step, follow, move outputs) {
         .Ok(status) => status
         .Err(_) => {
             assert false
@@ -175,7 +175,7 @@ priv fn SwitchingSuite.action_ok(
 }
 
 priv fn SwitchingSuite.outputs_new(move displays: Vec<DisplayOutput>) -> DisplayOutputs {
-    match (try DisplayOutputs.new(move displays)) {
+    match try DisplayOutputs.new(move displays) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -214,7 +214,7 @@ priv fn SwitchingSuite.menu_entry(
 ) -> MenuWorkspace {
     MenuWorkspace {
         workspace
-        current: current.is_on()
+        current: current is .On
         apps: std.slice.to_vec(apps)
     }
 }
@@ -379,7 +379,7 @@ priv fn SwitchingSuite.stepping_runtime(
 ) -> WorkspaceRuntime needs { Backend.TestControl } {
     Backend.TestControl.reset_state()
     let tiled = test_window(10)
-    if focused.is_on() {
+    if focused is .On {
         Backend.TestControl.set_focused(.Some(tiled))
     }
     Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(50))))
@@ -398,7 +398,7 @@ priv fn SwitchingSuite.side_display_runtime(
     Backend.TestControl.reset_state()
     let tiled = test_window(20)
     let eight = test_ws(8)
-    if focused.is_on() {
+    if focused is .On {
         Backend.TestControl.set_focused(.Some(tiled))
     }
     Backend.TestControl.set_observation(.Some(test_observation(tiled, test_frame(1050))))

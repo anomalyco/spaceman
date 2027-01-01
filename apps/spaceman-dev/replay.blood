@@ -264,7 +264,7 @@ priv fn ReplayRunner.execute_all(oracle: str, blood: str) -> ReplayRunner needs 
     })
 
     for fixture in fixtures {
-        let safe_name = std.text.replace(fixture.name, ":", "_")
+        let safe_name = fixture.name.replace(":", "_")
         let ro = std.path.join(tmp, "env-o-$safe_name")
         let rb = std.path.join(tmp, "env-b-$safe_name")
         std.sys.Fs.make_dir_all(ro)?
@@ -275,8 +275,8 @@ priv fn ReplayRunner.execute_all(oracle: str, blood: str) -> ReplayRunner needs 
         let brc = exit_to_code(b.status)
         if fixture.expected is .Succeed {
             if orc != 0 || brc != 0 {
-                let oerr = std.text.trim(std.text.from_utf8_lossy(o.stderr.view_of()))
-                let berr = std.text.trim(std.text.from_utf8_lossy(b.stderr.view_of()))
+                let oerr = std.text.from_utf8_lossy(o.stderr.view_of()).trim()
+                let berr = std.text.from_utf8_lossy(b.stderr.view_of()).trim()
                 runner.failures.push("${fixture.name}: rc oracle=$orc ($oerr) blood=$brc ($berr)")
                 continue
             }

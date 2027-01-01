@@ -294,7 +294,7 @@ pub fn OnboardingTour.filter_snapshot_automatic(
             return false
         }
     }
-    automatic.is_on()
+    automatic is .On
 }
 
 /// Arms the 700 ms post-grant auto-advance timer after `OnboardingFlow.Effect.AdvanceSoon`.
@@ -432,7 +432,7 @@ pub fn OnboardingTour.press(
     let pressed = tour.play.press(action, now)
     let _ = tour.play.sync_chords(chords)
     let sound: OnboardingDemo.SoundCue = if !pressed.learned {
-        .None
+        .Silent
     } else if tour.play.demo.is_complete() {
         .Complete
     } else {
@@ -459,13 +459,13 @@ pub fn OnboardingTour.finish_outcome(
     if tour.flow.is_manual() {
         return .Manual
     }
-    if start_tiling.is_on() {
+    if start_tiling is .On {
         return .StartTiling
     }
     if tour.started {
         return .AlreadyStarted
     }
-    let tiling_live = tour.pending_undo_ack.is_none() && live_tiling.is_on()
+    let tiling_live = tour.pending_undo_ack.is_none() && (live_tiling is .On)
     if tour.flow.snapshot().tiling || tiling_live {
         .StartTiling
     } else {

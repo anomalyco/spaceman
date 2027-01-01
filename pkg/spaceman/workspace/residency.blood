@@ -50,12 +50,8 @@ pub struct Pin {
     pub by_rule: bool = false
 }
 
-pub fn Pin.default() -> Pin {
-    Pin {}
-}
-
 impl std.Default for Pin {
-    fn default() -> Pin { Pin.default() }
+    fn default() -> Pin { Pin {} }
 }
 
 /// Where a window lives.
@@ -193,7 +189,7 @@ pub fn Workspaces.float(
     }
     let pin = match ws.residency_table.get(window) {
         .Some(.Floating { pin, .. }) => pin
-        _ => Pin.default()
+        _ => Pin {}
     }
     ws.clear_float_focus(window, .Some(workspace))
     ws.residency_table.set(window, .Floating { workspace, cause, pin })

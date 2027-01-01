@@ -393,7 +393,7 @@ pub enum Anomaly.Kind {
     ParkingExempt
 }
 
-pub fn Anomaly.Kind.label(kind: Anomaly.Kind) -> str {
+pub fn Anomaly.Kind.to_str(kind: Anomaly.Kind) -> str {
     match kind {
         .Leaked => "leaked"
         .Stranded => "stranded"
@@ -404,10 +404,6 @@ pub fn Anomaly.Kind.label(kind: Anomaly.Kind) -> str {
         .Missing => "missing"
         .ParkingExempt => "parking_exempt"
     }
-}
-
-pub fn Anomaly.Kind.to_str(kind: Anomaly.Kind) -> str {
-    kind.label()
 }
 
 pub fn Anomaly.Kind.parse(value: str) -> Option<Anomaly.Kind> {

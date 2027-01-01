@@ -171,7 +171,7 @@ priv fn ReliabilityParitySuite.cues_two_outputs() -> DisplayOutputs {
         test_rect(0, 0, 2560, 1440),
         test_rect(2560, 0, 2560, 1440),
     ]
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -189,7 +189,7 @@ priv fn ReliabilityParitySuite.execute_cues(
         .Some(.Status { focus_cues, .. }) => move focus_cues
         _ => {
             assert false
-            UiFocusCues.default()
+            UiFocusCues {}
         }
     }
 }
@@ -244,7 +244,7 @@ priv fn ReliabilityParitySuite.assert_clean_persisted_state(
     }
     assert (try round_tripped.validate()) is .Ok(_)
     let ghost_bit_text = "${spaceman.GHOST_SLOT_BIT}"
-    assert !std.text.contains(json, ghost_bit_text)
+    assert !json.contains(ghost_bit_text)
     for workspace in spaceman.WorkspaceId.all_slots() {
         let engine = runtime.workspaces.engine(workspace)
         assert (try engine.layout().validate(engine.slots())) is .Ok(_)
@@ -829,7 +829,7 @@ test "focus_cues: disabled labs emit empty cues" {
         let runtime = test_runtime_with_config(test_parse_config("version = 1\n"))
         let outs = ReliabilityParitySuite.cues_two_outputs()
         let cues = focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None)
-        assert cues == UiFocusCues.default()
+        assert cues == UiFocusCues {}
     }
 }
 
@@ -1433,7 +1433,7 @@ test "ghost_slots: fullscreen layout with live tile does not overlay ghost slots
         runtime.workspaces.set_deck(two, .Monocle)
 
         let status = ReliabilityParitySuite.press(mut runtime, .SwitchWorkspace { workspace: two })
-        assert runtime.workspaces.deck(two).is_monocle()
+        assert runtime.workspaces.deck(two) is .Monocle
         assert pending_launch_workspace(runtime, RELIABILITY_PARITY_NOTES) == .Some(two)
         assert status.ghost_displays.is_empty()
         assert test_frame_of(terminal) == main_frame
