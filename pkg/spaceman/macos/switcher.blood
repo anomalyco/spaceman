@@ -9,57 +9,67 @@
 /// bundle identifiers only; workspace labels are derived strictly from `WorkspaceId.to_str()`.
 namespace spaceman.macos
 
+// Strict wire count and string caps (mirrored from `mac/switcher_shared.h`).
+priv const SM_SWITCHER_MAX_DISPLAYS: u64 = 8u64
+priv const SM_SWITCHER_MAX_WORKSPACES: u64 = 36u64
+priv const SM_SWITCHER_MAX_TILES: u64 = 32u64
+priv const SM_SWITCHER_MAX_FLOATING: u64 = 16u64
+priv const SM_SWITCHER_MAX_APPS: u64 = 32u64
+priv const SM_SWITCHER_MAX_APP_WINDOWS: u64 = 32u64
+priv const SM_SWITCHER_MAX_STRING_BYTES: u64 = 256u64
+priv const SM_SWITCHER_MAX_LABEL_BYTES: u64 = 16u64
+
 /// Maximum number of displays encoded or decoded in one switcher snapshot.
-pub const SWITCHER_MAX_DISPLAYS: u64 = 8u64
+pub const SWITCHER_MAX_DISPLAYS: u64 = SM_SWITCHER_MAX_DISPLAYS
 /// Maximum number of workspace cards encoded or decoded per display.
-pub const SWITCHER_MAX_WORKSPACES: u64 = 36u64
+pub const SWITCHER_MAX_WORKSPACES: u64 = SM_SWITCHER_MAX_WORKSPACES
 /// Maximum number of tiled windows encoded or decoded per workspace card.
-pub const SWITCHER_MAX_TILES: u64 = 32u64
+pub const SWITCHER_MAX_TILES: u64 = SM_SWITCHER_MAX_TILES
 /// Maximum number of floating windows encoded or decoded per workspace card.
-pub const SWITCHER_MAX_FLOATING: u64 = 16u64
+pub const SWITCHER_MAX_FLOATING: u64 = SM_SWITCHER_MAX_FLOATING
 /// Maximum number of app cells encoded or decoded in the top `Cmd+Tab` pill.
-pub const SWITCHER_MAX_APPS: u64 = 32u64
+pub const SWITCHER_MAX_APPS: u64 = SM_SWITCHER_MAX_APPS
 /// Maximum number of window selections encoded or decoded per app cell.
-pub const SWITCHER_MAX_APP_WINDOWS: u64 = 32u64
+pub const SWITCHER_MAX_APP_WINDOWS: u64 = SM_SWITCHER_MAX_APP_WINDOWS
 /// Maximum UTF-8 byte length for a display UUID or bundle identifier on the wire.
-pub const SWITCHER_MAX_STRING_BYTES: u64 = 256u64
+pub const SWITCHER_MAX_STRING_BYTES: u64 = SM_SWITCHER_MAX_STRING_BYTES
 /// Maximum UTF-8 byte length for a workspace badge label on the wire.
-pub const SWITCHER_MAX_LABEL_BYTES: u64 = 16u64
+pub const SWITCHER_MAX_LABEL_BYTES: u64 = SM_SWITCHER_MAX_LABEL_BYTES
 /// Normalized landscape preview width shared with the Workspace HUD (`1500 x 1100`).
 pub const SWITCHER_PREVIEW_WIDTH: i32 = 1500i32
 /// Normalized landscape preview height shared with the Workspace HUD (`1500 x 1100`).
 pub const SWITCHER_PREVIEW_HEIGHT: i32 = 1100i32
 
 // `SM_WIRE_SWITCHER` (kind 18) operation tags.
-priv const SWITCHER_OP_SHOW: u8 = 0u8
-priv const SWITCHER_OP_UPDATE: u8 = 1u8
-priv const SWITCHER_OP_HIDE: u8 = 2u8
+priv const SM_SWITCHER_OP_SHOW: u8 = 0u8
+priv const SM_SWITCHER_OP_UPDATE: u8 = 1u8
+priv const SM_SWITCHER_OP_HIDE: u8 = 2u8
 
 // `SM_WIRE_SWITCHER` snapshot flags bitmask.
-priv const SWITCHER_FLAG_REDUCE_MOTION: u8 = 1u8
-priv const SWITCHER_FLAG_CURRENT_ONLY: u8 = 2u8
-priv const SWITCHER_FLAG_IN_DESKS: u8 = 4u8
-priv const SWITCHER_FLAG_ALL: u8 = 7u8
+priv const SM_SWITCHER_FLAG_REDUCE_MOTION: u8 = 1u8
+priv const SM_SWITCHER_FLAG_CURRENT_ONLY: u8 = 2u8
+priv const SM_SWITCHER_FLAG_IN_DESKS: u8 = 4u8
+priv const SM_SWITCHER_FLAG_ALL: u8 = 7u8
 
 // `SwitchWindowTarget` wire tags (shared by `SM_WIRE_SWITCHER` and `SM_EVENT_SWITCHER_ACTION`).
-priv const SWITCHER_TARGET_NONE: u8 = 0u8
-priv const SWITCHER_TARGET_SLOT: u8 = 1u8
-priv const SWITCHER_TARGET_WINDOW: u8 = 2u8
+priv const SM_SWITCHER_TARGET_NONE: u8 = 0u8
+priv const SM_SWITCHER_TARGET_SLOT: u8 = 1u8
+priv const SM_SWITCHER_TARGET_WINDOW: u8 = 2u8
 
 // `SwitcherWindow.DropTarget` wire tags (used by `preview_drag`).
-priv const SWITCHER_DROP_TARGET_NONE: u8 = 0u8
-priv const SWITCHER_DROP_TARGET_DESK: u8 = 1u8
-priv const SWITCHER_DROP_TARGET_FLOAT: u8 = 2u8
+priv const SM_SWITCHER_DROP_TARGET_NONE: u8 = 0u8
+priv const SM_SWITCHER_DROP_TARGET_DESK: u8 = 1u8
+priv const SM_SWITCHER_DROP_TARGET_FLOAT: u8 = 2u8
 
 // `SwitcherWindow.DropPlacement` wire tags.
-priv const SWITCHER_PLACEMENT_TILED: u8 = 0u8
-priv const SWITCHER_PLACEMENT_FLOATING: u8 = 1u8
+priv const SM_SWITCHER_PLACEMENT_TILED: u8 = 0u8
+priv const SM_SWITCHER_PLACEMENT_FLOATING: u8 = 1u8
 
 // `SM_EVENT_SWITCHER_ACTION` (kind 10) command tags.
-priv const SWITCHER_ACTION_HOVER: u8 = 1u8
-priv const SWITCHER_ACTION_COMMIT: u8 = 2u8
-priv const SWITCHER_ACTION_DROP: u8 = 3u8
-priv const SWITCHER_ACTION_DISMISS: u8 = 4u8
+priv const SM_SWITCHER_ACTION_HOVER: u8 = 1u8
+priv const SM_SWITCHER_ACTION_COMMIT: u8 = 2u8
+priv const SM_SWITCHER_ACTION_DROP: u8 = 3u8
+priv const SM_SWITCHER_ACTION_DISMISS: u8 = 4u8
 
 /// A workspace and, unless selecting an empty desk or whole workspace, the window on it.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -215,14 +225,14 @@ priv fn switcher_write_optional_bounded_str(
 
 priv fn switcher_write_target(mut out: Vec<u8>, target: Option<spaceman.SwitchWindowTarget>) {
     match target {
-        .None => wire_write_u8(mut out, SWITCHER_TARGET_NONE)
+        .None => wire_write_u8(mut out, SM_SWITCHER_TARGET_NONE)
         .Some(inner) => match inner {
             .Slot(slot) => {
-                wire_write_u8(mut out, SWITCHER_TARGET_SLOT)
+                wire_write_u8(mut out, SM_SWITCHER_TARGET_SLOT)
                 wire_write_u64(mut out, slot.raw)
             }
             .Window(window_id) => {
-                wire_write_u8(mut out, SWITCHER_TARGET_WINDOW)
+                wire_write_u8(mut out, SM_SWITCHER_TARGET_WINDOW)
                 wire_write_u32(mut out, window_id)
             }
         }
@@ -294,9 +304,9 @@ priv fn switcher_write_snapshot(
     wire_write_u8(mut out, snapshot.appearance.to_wire())
 
     let flags: u8 = 0u8
-    if snapshot.reduce_motion { flags = flags | SWITCHER_FLAG_REDUCE_MOTION }
-    if snapshot.current_only { flags = flags | SWITCHER_FLAG_CURRENT_ONLY }
-    if snapshot.in_desks { flags = flags | SWITCHER_FLAG_IN_DESKS }
+    if snapshot.reduce_motion { flags = flags | SM_SWITCHER_FLAG_REDUCE_MOTION }
+    if snapshot.current_only { flags = flags | SM_SWITCHER_FLAG_CURRENT_ONLY }
+    if snapshot.in_desks { flags = flags | SM_SWITCHER_FLAG_IN_DESKS }
     wire_write_u8(mut out, flags)
 
     wire_write_optional_workspace(mut out, snapshot.active_workspace)
@@ -343,16 +353,16 @@ priv fn switcher_write_snapshot(
             switcher_write_optional_bounded_str(mut out, drag.bundle_id, SWITCHER_MAX_STRING_BYTES)
             match drag.target {
                 .None => {
-                    wire_write_u8(mut out, SWITCHER_DROP_TARGET_NONE)
+                    wire_write_u8(mut out, SM_SWITCHER_DROP_TARGET_NONE)
                     wire_write_u8(mut out, 0u8)
                 }
                 .Some(target) => match target {
                     .Desk { workspace } => {
-                        wire_write_u8(mut out, SWITCHER_DROP_TARGET_DESK)
+                        wire_write_u8(mut out, SM_SWITCHER_DROP_TARGET_DESK)
                         wire_write_workspace(mut out, workspace)
                     }
                     .Float => {
-                        wire_write_u8(mut out, SWITCHER_DROP_TARGET_FLOAT)
+                        wire_write_u8(mut out, SM_SWITCHER_DROP_TARGET_FLOAT)
                         wire_write_u8(mut out, 0u8)
                     }
                 }
@@ -367,17 +377,17 @@ priv fn switcher_encode(command: SwitcherWindow.Command) -> Vec<u8> {
     match command {
         .Hide => {
             let out = wire_begin(SM_WIRE_SWITCHER, 16u64)
-            wire_write_u8(mut out, SWITCHER_OP_HIDE)
+            wire_write_u8(mut out, SM_SWITCHER_OP_HIDE)
             out
         }
         .Show { snapshot } => {
             let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
-            switcher_write_snapshot(mut out, SWITCHER_OP_SHOW, snapshot)
+            switcher_write_snapshot(mut out, SM_SWITCHER_OP_SHOW, snapshot)
             out
         }
         .Update { snapshot } => {
             let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
-            switcher_write_snapshot(mut out, SWITCHER_OP_UPDATE, snapshot)
+            switcher_write_snapshot(mut out, SM_SWITCHER_OP_UPDATE, snapshot)
             out
         }
     }
@@ -386,7 +396,7 @@ priv fn switcher_encode(command: SwitcherWindow.Command) -> Vec<u8> {
 /// Encodes a `SwitcherWindow.Snapshot` for `SM_PREVIEW_SWITCHER` (always as `.Show`).
 priv fn switcher_encode_preview(snapshot: SwitcherWindow.Snapshot) -> Vec<u8> {
     let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
-    switcher_write_snapshot(mut out, SWITCHER_OP_SHOW, snapshot)
+    switcher_write_snapshot(mut out, SM_SWITCHER_OP_SHOW, snapshot)
     out
 }
 
@@ -399,12 +409,12 @@ priv fn switcher_read_optional_target(
     mut cursor: WireCursor,
 ) -> Option<spaceman.SwitchWindowTarget> fails { Error } {
     let kind = wire_read_u8(data, mut cursor)?
-    if kind == SWITCHER_TARGET_NONE {
+    if kind == SM_SWITCHER_TARGET_NONE {
         .None
-    } else if kind == SWITCHER_TARGET_SLOT {
+    } else if kind == SM_SWITCHER_TARGET_SLOT {
         let raw = wire_read_u64(data, mut cursor)?
         .Some(.Slot(spaceman.SlotId.new(raw)))
-    } else if kind == SWITCHER_TARGET_WINDOW {
+    } else if kind == SM_SWITCHER_TARGET_WINDOW {
         let window_id = wire_read_u32(data, mut cursor)?
         .Some(.Window(window_id))
     } else {
@@ -428,13 +438,13 @@ priv fn switcher_decode_action(payload: [u8]) -> SwitcherWindow.Action fails { E
     }
     let cursor = wire_cursor_new()
     let command = wire_read_u8(payload, mut cursor)?
-    let action: SwitcherWindow.Action = if command == SWITCHER_ACTION_HOVER {
+    let action: SwitcherWindow.Action = if command == SM_SWITCHER_ACTION_HOVER {
         let selection = switcher_read_selection(payload, mut cursor)?
         .Hover { selection }
-    } else if command == SWITCHER_ACTION_COMMIT {
+    } else if command == SM_SWITCHER_ACTION_COMMIT {
         let selection = switcher_read_selection(payload, mut cursor)?
         .Commit { selection }
-    } else if command == SWITCHER_ACTION_DROP {
+    } else if command == SM_SWITCHER_ACTION_DROP {
         let workspace = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
         let target = match switcher_read_optional_target(payload, mut cursor)? {
             .Some(inner) => inner
@@ -442,9 +452,9 @@ priv fn switcher_decode_action(payload: [u8]) -> SwitcherWindow.Action fails { E
         }
         let to = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
         let raw_placement = wire_read_u8(payload, mut cursor)?
-        let placement: SwitcherWindow.DropPlacement = if raw_placement == SWITCHER_PLACEMENT_TILED {
+        let placement: SwitcherWindow.DropPlacement = if raw_placement == SM_SWITCHER_PLACEMENT_TILED {
             .Tiled
-        } else if raw_placement == SWITCHER_PLACEMENT_FLOATING {
+        } else if raw_placement == SM_SWITCHER_PLACEMENT_FLOATING {
             .Floating
         } else {
             fail Error.wire("unknown switcher drop placement $raw_placement")
@@ -452,7 +462,7 @@ priv fn switcher_decode_action(payload: [u8]) -> SwitcherWindow.Action fails { E
         .Drop {
             drop: SwitcherWindow.Drop { workspace, target, to, placement }
         }
-    } else if command == SWITCHER_ACTION_DISMISS {
+    } else if command == SM_SWITCHER_ACTION_DISMISS {
         .Dismiss
     } else {
         fail Error.wire("unknown switcher action command $command")

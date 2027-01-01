@@ -137,7 +137,7 @@ priv fn CanonRules.build() -> CanonRules fails { std.sys.IoError } {
         fn_head: canon_compile_ascii("fn_head", "(?m)^(?:pub|priv)\\s+fn\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\s*\\(")?,
         fn_tail: canon_compile_ascii("fn_tail", "^\\s*(?:->|needs|fails|where|requires|ensures|from|\\{)")?,
         match_try: canon_compile_ascii("match_try", "\\bmatch\\s*\\(\\s*try\\b")?,
-        struct_head: canon_compile_ascii("struct_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?struct\\s+([A-Za-z0-9_.]+)\\s*\\{")?,
+        struct_head: canon_compile_ascii("struct_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?struct\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\s*\\{")?,
         enum_head: canon_compile_ascii("enum_head", "(?m)^(?:pub|priv)\\s+(?:linear\\s+)?enum\\s+([A-Za-z0-9_.]+)\\s*(?:<[^>]*>)?\\s*\\{")?,
         clock_sleep: canon_compile_ascii("clock_sleep", "\\bClock\\.sleep\\b")?,
         dash: CanonRules.compile_with("dash", "[\\u2013\\u2014]", unicode_options)?,
@@ -216,11 +216,21 @@ priv fn CanonReport.has_private_home_path(line: str) -> bool {
         || CanonReport.has_disallowed_home_prefix(line, "/home/", ALLOWED_LINUX_USERS)
 }
 
-priv fn CanonReport.strip_line_comment(raw: str) -> str {
-    match try std.text.find(raw, "//") {
-        .Ok(index) => canon_slice(raw, 0, index)
-        .Err(_) => raw.clone()
+priv fn canon_strip_blood_comment(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            return canon_slice(line, 0, i)
+        }
+        if CanonReport.skip_literal(line, i) is .Some(next) {
+            i = next
+            continue
+        }
+        i += 1
     }
+    line.clone()
 }
 
 priv fn CanonReport.has_banned_segment(rel: str, stem: str) -> bool {
@@ -274,6 +284,47 @@ priv fn CanonReport.skip_quoted(text: str, start: u64) -> u64 {
     n
 }
 
+priv fn CanonReport.skip_raw_string(text: str, start: u64) -> Option<u64> {
+    if start > 0 && CanonReport.is_ident_continue(text.byte(start - 1)) {
+        return .None
+    }
+    let n = text.len()
+    let j = start + 1
+    let hashes: u64 = 0
+    while j < n && text.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || text.byte(j) != '"' {
+        return .None
+    }
+    j += 1
+    while j < n {
+        if text.byte(j) == '"' {
+            let matched: u64 = 0
+            while matched < hashes && j + 1 + matched < n && text.byte(j + 1 + matched) == '#' {
+                matched += 1
+            }
+            if matched == hashes {
+                return .Some(j + 1 + hashes)
+            }
+        }
+        j += 1
+    }
+    .Some(n)
+}
+
+priv fn CanonReport.skip_literal(text: str, start: u64) -> Option<u64> {
+    let b = text.byte(start)
+    if b == '"' || b == '\'' {
+        return .Some(CanonReport.skip_quoted(text, start))
+    }
+    if b == 'r' {
+        return CanonReport.skip_raw_string(text, start)
+    }
+    .None
+}
+
 priv fn CanonReport.is_ident_start(byte: u8) -> bool {
     CanonReport.is_ascii_letter(byte) || byte == '_'
 }
@@ -301,8 +352,8 @@ priv fn CanonReport.find_matching_paren(text: str, start: u64) -> Option<u64> {
             j = std.text.find_byte_in(text, j + 2, n, '\n')
             continue
         }
-        if b == '"' || b == '\'' {
-            j = CanonReport.skip_quoted(text, j)
+        if CanonReport.skip_literal(text, j) is .Some(next) {
+            j = next
             continue
         }
         if b == '(' {
@@ -323,8 +374,8 @@ priv fn CanonReport.has_top_level_comma(text: str, start: u64, end: u64) -> bool
     let i = start
     while i < end {
         let b = text.byte(i)
-        if b == '"' || b == '\'' {
-            i = CanonReport.skip_quoted(text, i)
+        if CanonReport.skip_literal(text, i) is .Some(next) {
+            i = next
             continue
         }
         if b == '(' {
@@ -375,10 +426,9 @@ priv fn CanonReport.strip_param_comments(raw: str) -> str {
             i = std.text.find_byte_in(raw, i + 2, n, '\n')
             continue
         }
-        if b == '"' || b == '\'' {
-            let end = CanonReport.skip_quoted(raw, i)
-            for k in i..end { out.push_byte(raw.byte(k)) }
-            i = end
+        if CanonReport.skip_literal(raw, i) is .Some(next) {
+            for k in i..next { out.push_byte(raw.byte(k)) }
+            i = next
             continue
         }
         out.push_byte(b)
@@ -400,8 +450,8 @@ priv fn CanonReport.split_top_level_params(raw: str) -> Vec<str> {
     let i: u64 = 0
     while i < n {
         let b = cleaned.byte(i)
-        if b == '"' || b == '\'' {
-            i = CanonReport.skip_quoted(cleaned, i)
+        if CanonReport.skip_literal(cleaned, i) is .Some(next) {
+            i = next
             continue
         }
         if b == '(' {
@@ -504,8 +554,8 @@ priv fn CanonReport.check_enum_none_variants(mut report: CanonReport, rules: Can
                 j = std.text.find_byte_in(text, j + 2, n, '\n')
                 continue
             }
-            if b == '"' || b == '\'' {
-                j = CanonReport.skip_quoted(text, j)
+            if CanonReport.skip_literal(text, j) is .Some(next) {
+                j = next
                 continue
             }
             if b == '{' {
@@ -585,6 +635,27 @@ priv fn CanonReport.check_struct_field_line(mut report: CanonReport, owner: str,
     }
 }
 
+priv fn CanonReport.find_matching_brace(text: str) -> Option<u64> {
+    let n = text.len()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if CanonReport.skip_literal(text, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let b = text.byte(i)
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            if depth == 0 { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
 priv fn CanonReport.check_struct_fields(mut report: CanonReport, rules: CanonRules, rel: str, text: str) {
     let n = text.len()
     let matches = rules.struct_head.captures_all(text)
@@ -598,12 +669,12 @@ priv fn CanonReport.check_struct_fields(mut report: CanonReport, rules: CanonRul
             .Err(_) => n
         }
         let first_line = canon_slice(text, head.hi, line_end)
-        let first_code = match try std.text.find(first_line, "//") {
-            .Ok(pos) => canon_slice(first_line, 0, pos)
-            .Err(_) => first_line
-        }
-        if (try std.text.find(first_code, "}")) is .Ok(close_col) {
-            CanonReport.check_struct_field_line(mut report, owner, canon_slice(first_code, 0, close_col))
+        let first_code = canon_strip_blood_comment(first_line)
+        if CanonReport.find_matching_brace(first_code) is .Some(close_col) {
+            let fields = CanonReport.split_top_level_params(canon_slice(first_code, 0, close_col))
+            for f in 0..fields.len() {
+                CanonReport.check_struct_field_line(mut report, owner, fields[f])
+            }
             continue
         }
         let .Ok(close_pos) = try std.text.find_from(text, "\n}", line_end) else { continue }
@@ -705,7 +776,7 @@ priv fn CanonReport.check_blood_file(
     for i in 0..lines.len() {
         let raw = lines[i]
         let line_no = i + 1
-        let code = CanonReport.strip_line_comment(raw)
+        let code = canon_strip_blood_comment(raw)
         let shown = std.text.trim_end(raw)
         for r in 0..rules.line_rules.len() {
             let rule = rules.line_rules[r]
@@ -773,7 +844,7 @@ priv fn CanonReport.check_vendor_blood_file(
     for i in 0..lines.len() {
         let raw = lines[i]
         let line_no = i + 1
-        let code = CanonReport.strip_line_comment(raw)
+        let code = canon_strip_blood_comment(raw)
         let shown = std.text.trim_end(raw)
         for r in 0..rules.line_rules.len() {
             let rule = rules.line_rules[r]

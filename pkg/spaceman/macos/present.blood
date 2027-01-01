@@ -5,14 +5,14 @@
 /// Display identifiers are encoded as length-prefixed UTF-8 UUID strings (resolved by `displays.m`).
 namespace spaceman.macos
 
-priv const STATUS_MAX_NUMBERS: u64 = 106
+priv const STATUS_MAX_NUMBERS: u64 = SM_WORKSPACE_MAX
 priv const STATUS_MAX_LAYOUTS: u64 = 32
 priv const STATUS_MAX_TILES: u64 = 256
 priv const STATUS_MAX_SECTIONS: u64 = 32
-priv const STATUS_MAX_ROWS: u64 = 106
+priv const STATUS_MAX_ROWS: u64 = SM_WORKSPACE_MAX
 priv const STATUS_MAX_PIDS: u64 = 256
 priv const OVERLAY_MAX_DISPLAYS: u64 = 8
-priv const OVERLAY_MAX_WORKSPACES: u64 = 106
+priv const OVERLAY_MAX_WORKSPACES: u64 = SM_WORKSPACE_MAX
 priv const OVERLAY_MAX_APPS: u64 = 4
 priv const OVERLAY_MAX_WINDOWS: u64 = 32
 priv const GHOST_MAX_DISPLAYS: u64 = 8

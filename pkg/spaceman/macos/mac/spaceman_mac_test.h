@@ -662,6 +662,48 @@ SM_TEST_HOOK int32_t spaceman_mac_test_settings_parse_modifier(
 SM_TEST_HOOK int32_t spaceman_mac_test_settings_slider_snap(
     double raw, int32_t min_value, int32_t max_value, int32_t step, uint8_t format
 );
+/* Pure Permission Guide open-wait deadline hook (`permission_guide.m`; zero windows, zero NSApp).
+ * Checks 15.0 s wait expiry (0, 14.99, 15.0, 15.01 s), `saw_window`, reopen reset, `opened_at <= 0`,
+ * clock skew, and NaN/Inf. Returns SM_OK (0) or a positive failing check index (1..9). */
+SM_TEST_HOOK int32_t spaceman_mac_test_permission_guide_deadline(void);
+/* Runtime bundle-id, pump wait-mode, termination-gate, and isolated log-rotation hook (`runtime.m`;
+ * zero windows, zero NSApp, does not touch stderr or `g_log_fd`). Uses a temporary `mkdtemp`
+ * directory and cleans it up before returning. Returns SM_OK (0) or failing check index (1..26). */
+SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void);
+/* Icon-cache TTL, LRU, and icon-bearing eviction hook (`icons.m`; zero NSWorkspace lookups, zero
+ * windows, saves and restores `g_icon_cache` under `g_icon_lock`).
+ * Returns SM_OK (0) or a positive failing check index (1..15). */
+SM_TEST_HOOK int32_t spaceman_mac_test_icon_cache(void);
+/* Scriptable swipe-monitor orchestration hook (`swipes.m`; saves and restores `g_swipe`, zero taps,
+ * never pushes to the live event ring or sets live sticky bits). LE `ops` (no SMW1 header, no
+ * trailing bytes): `u32 op_count` (<= 4096), then `op_count` tagged ops:
+ *   0: configure(u8 active, u8 fingers (3|4), u8 suppress, u8 scrub, u8 in_place, f64 threshold)
+ *   1: set_env(u8 flags [bit0=natural_scroll, bit1=fail_push], i32 ptr_x, i32 ptr_y)
+ *   2: gesture(f64 at, u8 began, u8 flags [bit0=lifted, bit1=identified, bit2=live_down],
+ *              u8 count (0..16), count x { f64 x, f64 y, u64 id })
+ *   3: feed_frame(f64 at, u8 flags [bit0=pointer_down, bit1=lifted], u8 count (0..16),
+ *                 count x { f64 x, f64 y })
+ *   4: pointer_pressed(f64 at)
+ *   5: mouse(u8 kind [0=left_down, 1=left_dragged, 2=left_up, 3=other_down], f64 at)
+ *   6: tap_reset(f64 at)
+ *   7: scroll(f64 at, u8 is_continuous, u32 phase, u32 momentum, f64 delta_x, f64 delta_y)
+ *   8: note(u8 kind [0..SM_SWIPE_NOTE_RESET], f64 at)
+ *   9: snapshot()
+ * Writes LE `u32 record_count` followed by tagged records (1=report, 2=sticky, 3=space_gesture,
+ * 4=reenable_taps, 5=natural_scroll, 6=scroll, 7=snapshot). Sets *out_len on SM_OK and
+ * SM_ERR_BUFFER_TOO_SMALL; returns SM_ERR_MAIN_THREAD off the main thread, SM_ERR_INVALID on
+ * malformed input, or SM_ERR_FAILED on OOM. */
+SM_TEST_HOOK int32_t spaceman_mac_test_swipe_orchestration(
+    const uint8_t *ops,
+    uint64_t ops_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+);
+/* Mocked Command-Tab arm/disarm/rollback/recover lifecycle hook (`command_tab.m`; zero SkyLight,
+ * zero child processes, zero taps, zero `sm_log` output).
+ * Returns SM_OK (0) or a positive failing check index (1..16). */
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_lifecycle(void);
 
 #ifdef __cplusplus
 }

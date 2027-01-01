@@ -25,7 +25,7 @@ priv fn native_parity_write_bad_utf8(mut out: Vec<u8>) {
 
 priv fn native_parity_onboarding_prefix() -> Vec<u8> {
     let out = wire_begin(SM_WIRE_ONBOARDING, 96u64)
-    wire_write_u8(mut out, ONBOARDING_OP_OPEN)
+    wire_write_u8(mut out, SM_ONBOARDING_OP_OPEN)
     wire_write_u8(mut out, SM_SETTINGS_APPEARANCE_DARK)
     wire_write_u8(mut out, 0u8) // step = Welcome
     wire_write_u8(mut out, 0u8) // direction = None
@@ -351,14 +351,14 @@ test "native switcher decoder and layout invariants" {
 
         let hide = switcher_encode(.Hide)
         assert TestNative.test_switcher_decode(hide, mut counts) == SM_OK
-        assert counts[0u64] == SWITCHER_OP_HIDE.to_u32()
+        assert counts[0u64] == SM_SWITCHER_OP_HIDE.to_u32()
         assert counts[1u64] == 0u32
         assert counts[2u64] == 0u32
 
         let show = switcher_encode(.Show { snapshot: switcher_test_full_snapshot() })
         assert TestNative.test_switcher_decode(show, mut small) == SM_ERR_BUFFER_TOO_SMALL
         assert TestNative.test_switcher_decode(show, mut counts) == SM_OK
-        assert counts[0u64] == SWITCHER_OP_SHOW.to_u32()
+        assert counts[0u64] == SM_SWITCHER_OP_SHOW.to_u32()
         // reduceMotion (1) | inDesks (4) | hasSelected (8) | previewDrag (16)
         assert counts[1u64] == 29u32
         assert counts[2u64] == 4u32
@@ -373,7 +373,7 @@ test "native switcher decoder and layout invariants" {
         update_snap.preview_drag = .None
         let update = switcher_encode(.Update { snapshot: update_snap })
         assert TestNative.test_switcher_decode(update, mut counts) == SM_OK
-        assert counts[0u64] == SWITCHER_OP_UPDATE.to_u32()
+        assert counts[0u64] == SM_SWITCHER_OP_UPDATE.to_u32()
         assert counts[1u64] == 15u32
 
         // Empty, truncated, trailing byte, wrong kind, and non-0/1 hasSelected (offset 13).
@@ -390,7 +390,7 @@ test "native switcher decoder and layout invariants" {
 
         // Invalid UTF-8 in display ID and over-cap app/display counts.
         let bad_utf8 = wire_begin(SM_WIRE_SWITCHER, 48u64)
-        wire_write_u8(mut bad_utf8, SWITCHER_OP_SHOW)
+        wire_write_u8(mut bad_utf8, SM_SWITCHER_OP_SHOW)
         wire_write_u8(mut bad_utf8, SM_SETTINGS_APPEARANCE_DARK)
         wire_write_u8(mut bad_utf8, 0u8) // flags
         wire_write_u8(mut bad_utf8, 0u8) // activeWorkspace
@@ -406,7 +406,7 @@ test "native switcher decoder and layout invariants" {
         assert TestNative.test_switcher_decode(bad_utf8, mut counts) == SM_ERR_INVALID
 
         let over_apps = wire_begin(SM_WIRE_SWITCHER, 32u64)
-        wire_write_u8(mut over_apps, SWITCHER_OP_SHOW)
+        wire_write_u8(mut over_apps, SM_SWITCHER_OP_SHOW)
         wire_write_u8(mut over_apps, SM_SETTINGS_APPEARANCE_DARK)
         wire_write_u8(mut over_apps, 0u8)
         wire_write_u8(mut over_apps, 0u8)
@@ -416,7 +416,7 @@ test "native switcher decoder and layout invariants" {
         assert TestNative.test_switcher_decode(over_apps, mut counts) == SM_ERR_INVALID
 
         let over_displays = wire_begin(SM_WIRE_SWITCHER, 32u64)
-        wire_write_u8(mut over_displays, SWITCHER_OP_SHOW)
+        wire_write_u8(mut over_displays, SM_SWITCHER_OP_SHOW)
         wire_write_u8(mut over_displays, SM_SETTINGS_APPEARANCE_DARK)
         wire_write_u8(mut over_displays, 0u8)
         wire_write_u8(mut over_displays, 0u8)
@@ -442,26 +442,26 @@ test "native onboarding decoder accepts valid snapshots and rejects malformed by
 
         let close = onboarding_encode(.Close)
         assert TestNative.test_onboarding_decode(close, mut counts) == SM_OK
-        assert counts[0u64] == ONBOARDING_OP_CLOSE.to_u32()
+        assert counts[0u64] == SM_ONBOARDING_OP_CLOSE.to_u32()
 
         let open = onboarding_encode(.Open { snapshot: onboarding_test_full_snapshot() })
         assert TestNative.test_onboarding_decode(open, mut small) == SM_ERR_BUFFER_TOO_SMALL
         assert TestNative.test_onboarding_decode(open, mut counts) == SM_OK
-        assert counts[0u64] == ONBOARDING_OP_OPEN.to_u32()
+        assert counts[0u64] == SM_ONBOARDING_OP_OPEN.to_u32()
         assert counts[1u64] == 2u32 // Arrange
         assert counts[2u64] == 3u32 // conflicts
         assert counts[3u64] == 2u32 // workspaces
         assert counts[4u64] == 3u32 // total_tiles
         assert counts[5u64] == 1u32 // floating
         assert counts[6u64] == 3u32 // prompt_keycaps
-        let expected_f0 = (ONBOARDING_F0_REDUCE_MOTION
-            | ONBOARDING_F0_READY
-            | ONBOARDING_F0_CAN_GO_BACK
-            | ONBOARDING_F0_MANUAL
-            | ONBOARDING_F0_LAUNCH_AT_LOGIN
-            | ONBOARDING_F0_FLOAT_WINDOW).to_u32()
+        let expected_f0 = (SM_ONBOARDING_F0_REDUCE_MOTION
+            | SM_ONBOARDING_F0_READY
+            | SM_ONBOARDING_F0_CAN_GO_BACK
+            | SM_ONBOARDING_F0_MANUAL
+            | SM_ONBOARDING_F0_LAUNCH_AT_LOGIN
+            | SM_ONBOARDING_F0_FLOAT_WINDOW).to_u32()
         let expected_packed = expected_f0
-            | (ONBOARDING_F1_SHOW_MODIFIER_PICKER.to_u32() << 8)
+            | (SM_ONBOARDING_F1_SHOW_MODIFIER_PICKER.to_u32() << 8)
             | (2u32 << 16)
             | (SM_SETTINGS_LOGIN_FAILED.to_u32() << 24)
         assert counts[7u64] == expected_packed
@@ -477,7 +477,7 @@ test "native onboarding decoder accepts valid snapshots and rejects malformed by
         ]
         let filtered = onboarding_encode(.Update { snapshot: filtered_snap })
         assert TestNative.test_onboarding_decode(filtered, mut counts) == SM_OK
-        assert counts[0u64] == ONBOARDING_OP_UPDATE.to_u32()
+        assert counts[0u64] == SM_ONBOARDING_OP_UPDATE.to_u32()
         assert counts[2u64] == 2u32
 
         // Empty, truncated, trailing byte, and wrong header kind.
@@ -497,7 +497,7 @@ test "native onboarding decoder accepts valid snapshots and rejects malformed by
             wire_write_str(mut raw, "Hint")
             wire_write_u8(mut raw, 0u8) // undoNotice
             wire_write_u16(mut raw, 1u16)
-            wire_write_u8(mut raw, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+            wire_write_u8(mut raw, SM_ONBOARDING_CONFLICT_WINDOW_MANAGER)
             let pid = if case_index == 0u64 { 0i32 } else if case_index == 1u64 { 1i32 } else { 50i32 }
             let name = if case_index == 2u64 { "" } else { "AeroSpace" }
             wire_write_i32(mut raw, pid)
@@ -616,15 +616,15 @@ test "native onboarding conflicts match Blood OnboardingConflict spec" {
             let req = Vec.with_capacity_u8(32u64)
             match item {
                 .StageManager => {
-                    wire_write_u8(mut req, ONBOARDING_CONFLICT_STAGE_MANAGER)
+                    wire_write_u8(mut req, SM_ONBOARDING_CONFLICT_STAGE_MANAGER)
                     wire_write_str(mut req, "")
                 }
                 .EdgeTiling => {
-                    wire_write_u8(mut req, ONBOARDING_CONFLICT_EDGE_TILING)
+                    wire_write_u8(mut req, SM_ONBOARDING_CONFLICT_EDGE_TILING)
                     wire_write_str(mut req, "")
                 }
                 .OtherWindowManager { name, .. } => {
-                    wire_write_u8(mut req, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+                    wire_write_u8(mut req, SM_ONBOARDING_CONFLICT_WINDOW_MANAGER)
                     wire_write_str(mut req, name)
                 }
             }
@@ -643,7 +643,7 @@ test "native onboarding conflicts match Blood OnboardingConflict spec" {
             assert action == item.action()
         }
         let empty_wm = Vec.with_capacity_u8(8u64)
-        wire_write_u8(mut empty_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+        wire_write_u8(mut empty_wm, SM_ONBOARDING_CONFLICT_WINDOW_MANAGER)
         wire_write_str(mut empty_wm, "")
         assert TestNative.test_onboarding_conflicts(2u8, empty_wm, mut out, mut out_len) == SM_OK
         let ec = wire_cursor_new()
@@ -707,11 +707,11 @@ test "native onboarding conflicts match Blood OnboardingConflict spec" {
                             let want_edge = major >= spaceman.EDGE_TILING_SINCE_MAJOR
                                 && spaceman.OnboardingConflict.edge_tiling_on(edges.view_of())
                             let want_flags = (if want_stage {
-                                ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER
+                                SM_ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER
                             } else {
                                 0u8
                             }) | (if want_edge {
-                                ONBOARDING_CONFLICT_FLAG_EDGE_TILING
+                                SM_ONBOARDING_CONFLICT_FLAG_EDGE_TILING
                             } else {
                                 0u8
                             })
@@ -2341,5 +2341,694 @@ test "native SmScrubTracker matches Blood ScrubTracker" {
         assert TestNative.test_scrub_tracker(payload, mut tiny) == SM_ERR_BUFFER_TOO_SMALL
         let bad_fingers: [u8; 5] = [2u8, 0u8, 0u8, 0u8, 0u8]
         assert TestNative.test_scrub_tracker(bad_fingers, mut out) == SM_ERR_INVALID
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Permission guide, runtime log/bundle, icon cache, and Command-Tab lifecycle
+// ---------------------------------------------------------------------------
+
+test "native permission guide open-wait deadline" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_permission_guide_deadline() == SM_OK
+    }
+}
+
+test "native runtime log rotation, bundle id, pump wait, and termination gate" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_runtime_log_and_bundle() == SM_OK
+    }
+}
+
+test "native icon cache TTL, LRU, and icon-bearing eviction" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_icon_cache() == SM_OK
+    }
+}
+
+test "native command-tab arm, disarm, rollback, and recover lifecycle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        assert TestNative.test_command_tab_lifecycle() == SM_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scriptable `swipes.m` orchestration & differential `SwipeGate` parity
+// ---------------------------------------------------------------------------
+
+priv const ORCH_BIT_ACTIVE: u16 = 1u16 << 0
+priv const ORCH_BIT_SUPPRESS_SCROLL: u16 = 1u16 << 1
+priv const ORCH_BIT_SCRUB_MODE: u16 = 1u16 << 2
+priv const ORCH_BIT_LEFT_DOWN: u16 = 1u16 << 3
+priv const ORCH_BIT_FWD_LEFT_DOWN: u16 = 1u16 << 4
+priv const ORCH_BIT_FWD_TOUCH_SEQ: u16 = 1u16 << 5
+priv const ORCH_BIT_TOUCHING: u16 = 1u16 << 6
+priv const ORCH_BIT_SUPPRESSED: u16 = 1u16 << 7
+priv const ORCH_BIT_SLIDING_SPACES: u16 = 1u16 << 8
+priv const ORCH_BIT_HAS_LAST_SCROLL_RESET: u16 = 1u16 << 11
+priv const ORCH_BIT_HAS_LAST_SCRUB_COMMIT: u16 = 1u16 << 12
+priv const ORCH_BIT_SCROLL_ARMED: u16 = 1u16 << 13
+
+@derive(Copy)
+priv struct SwipeOrchReport {
+    priv accepted: u8
+    priv priority: u8
+    priv flags: u8
+    priv began: u8
+    priv count: u8
+    priv at_sec: f64
+    priv ptr_x: i32
+    priv ptr_y: i32
+}
+
+@derive(Copy)
+priv struct SwipeOrchSnapshot {
+    priv bits: u16
+    priv scroll_kind: u8
+    priv scroll_fingers: u8
+    priv fire_state: u8
+    priv scrub_state: u8
+    priv last_touch_count: u8
+    priv active_fired: u8
+    priv reset_gen: u64
+    priv last_frame: f64
+    priv last_scroll_reset_at: f64
+    priv last_scrub_commit_at: f64
+}
+
+@derive(Copy)
+priv enum SwipeOrchRecord {
+    Report { report: SwipeOrchReport }
+    Sticky { bits: u32 }
+    SpaceGesture
+    ReenableTaps
+    NaturalScroll { sequence_start: u8 }
+    Scroll { drop: u8 }
+    Snapshot { snapshot: SwipeOrchSnapshot }
+}
+
+@derive(Copy)
+priv struct SwipeOrchExpect {
+    priv touching: bool
+    priv suppressed: bool
+    priv sliding_spaces: bool
+    priv scroll_armed: bool
+    priv space_notes: u64
+}
+
+priv struct SwipeOrchScript {
+    priv ops: Vec<u8>
+    priv op_count: u32
+}
+
+priv fn SwipeOrchScript.new() -> SwipeOrchScript {
+    SwipeOrchScript { ops: Vec.with_capacity_u8(512u64), op_count: 0u32 }
+}
+
+priv fn SwipeOrchScript.configure(
+    mut script: SwipeOrchScript,
+    active: u8,
+    fingers: u8,
+    suppress_scroll: u8,
+    scrub_mode: u8,
+    in_place: u8,
+    threshold: f64,
+) {
+    wire_write_u8(mut script.ops, 0u8)
+    wire_write_u8(mut script.ops, active)
+    wire_write_u8(mut script.ops, fingers)
+    wire_write_u8(mut script.ops, suppress_scroll)
+    wire_write_u8(mut script.ops, scrub_mode)
+    wire_write_u8(mut script.ops, in_place)
+    wire_write_f64(mut script.ops, threshold)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.set_env(mut script: SwipeOrchScript, flags: u8, ptr_x: i32, ptr_y: i32) {
+    wire_write_u8(mut script.ops, 1u8)
+    wire_write_u8(mut script.ops, flags)
+    wire_write_i32(mut script.ops, ptr_x)
+    wire_write_i32(mut script.ops, ptr_y)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.gesture(
+    mut script: SwipeOrchScript,
+    at: f64,
+    began: u8,
+    flags: u8,
+    points: [(f64, f64)],
+    ids: [u64],
+) {
+    wire_write_u8(mut script.ops, 2u8)
+    wire_write_f64(mut script.ops, at)
+    wire_write_u8(mut script.ops, began)
+    wire_write_u8(mut script.ops, flags)
+    wire_write_u8(mut script.ops, points.len().to_u8())
+    for i in 0..points.len() {
+        wire_write_f64(mut script.ops, points[i].0)
+        wire_write_f64(mut script.ops, points[i].1)
+        let id = if i < ids.len() { ids[i] } else { 0u64 }
+        wire_write_u64(mut script.ops, id)
+    }
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.feed_frame(
+    mut script: SwipeOrchScript,
+    at: f64,
+    flags: u8,
+    points: [(f64, f64)],
+) {
+    wire_write_u8(mut script.ops, 3u8)
+    wire_write_f64(mut script.ops, at)
+    wire_write_u8(mut script.ops, flags)
+    wire_write_u8(mut script.ops, points.len().to_u8())
+    for pt in points {
+        wire_write_f64(mut script.ops, pt.0)
+        wire_write_f64(mut script.ops, pt.1)
+    }
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.pointer_pressed(mut script: SwipeOrchScript, at: f64) {
+    wire_write_u8(mut script.ops, 4u8)
+    wire_write_f64(mut script.ops, at)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.mouse(mut script: SwipeOrchScript, kind: u8, at: f64) {
+    wire_write_u8(mut script.ops, 5u8)
+    wire_write_u8(mut script.ops, kind)
+    wire_write_f64(mut script.ops, at)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.tap_reset(mut script: SwipeOrchScript, at: f64) {
+    wire_write_u8(mut script.ops, 6u8)
+    wire_write_f64(mut script.ops, at)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.scroll(
+    mut script: SwipeOrchScript,
+    at: f64,
+    continuous: u8,
+    phase: u32,
+    momentum: u32,
+    delta_x: f64,
+    delta_y: f64,
+) {
+    wire_write_u8(mut script.ops, 7u8)
+    wire_write_f64(mut script.ops, at)
+    wire_write_u8(mut script.ops, continuous)
+    wire_write_u32(mut script.ops, phase)
+    wire_write_u32(mut script.ops, momentum)
+    wire_write_f64(mut script.ops, delta_x)
+    wire_write_f64(mut script.ops, delta_y)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.note(mut script: SwipeOrchScript, kind: u8, at: f64) {
+    wire_write_u8(mut script.ops, 8u8)
+    wire_write_u8(mut script.ops, kind)
+    wire_write_f64(mut script.ops, at)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.snapshot(mut script: SwipeOrchScript) {
+    wire_write_u8(mut script.ops, 9u8)
+    script.op_count += 1u32
+}
+
+priv fn SwipeOrchScript.encode(script: SwipeOrchScript) -> Vec<u8> {
+    let payload = Vec.with_capacity_u8(script.ops.len() + 4u64)
+    wire_write_u32(mut payload, script.op_count)
+    payload.push_bytes(script.ops)
+    payload
+}
+
+priv fn SwipeOrchScript.decode_records(data: [u8]) -> Vec<SwipeOrchRecord> fails { Error } {
+    let cursor = wire_cursor_new()
+    let count = wire_read_u32(data, mut cursor)?.to_u64()
+    let records = Vec.with_capacity<SwipeOrchRecord>(count)
+    for _ in 0..count {
+        let tag = wire_read_u8(data, mut cursor)?
+        if tag == 1u8 {
+            let accepted = wire_read_u8(data, mut cursor)?
+            let priority = wire_read_u8(data, mut cursor)?
+            let at_sec = wire_read_f64(data, mut cursor)?
+            let ptr_x = wire_read_i32(data, mut cursor)?
+            let ptr_y = wire_read_i32(data, mut cursor)?
+            let flags = wire_read_u8(data, mut cursor)?
+            let began = wire_read_u8(data, mut cursor)?
+            let n = wire_read_u8(data, mut cursor)?
+            records.push(.Report {
+                report: SwipeOrchReport {
+                    accepted, priority, flags, began, count: n, at_sec, ptr_x, ptr_y,
+                }
+            })
+        } else if tag == 2u8 {
+            records.push(.Sticky { bits: wire_read_u32(data, mut cursor)? })
+        } else if tag == 3u8 {
+            records.push(.SpaceGesture)
+        } else if tag == 4u8 {
+            records.push(.ReenableTaps)
+        } else if tag == 5u8 {
+            records.push(.NaturalScroll { sequence_start: wire_read_u8(data, mut cursor)? })
+        } else if tag == 6u8 {
+            records.push(.Scroll { drop: wire_read_u8(data, mut cursor)? })
+        } else if tag == 7u8 {
+            let bits = wire_read_u16(data, mut cursor)?
+            let scroll_kind = wire_read_u8(data, mut cursor)?
+            let scroll_fingers = wire_read_u8(data, mut cursor)?
+            let fire_state = wire_read_u8(data, mut cursor)?
+            let scrub_state = wire_read_u8(data, mut cursor)?
+            let last_touch_count = wire_read_u8(data, mut cursor)?
+            let active_fired = wire_read_u8(data, mut cursor)?
+            let reset_gen = wire_read_u64(data, mut cursor)?
+            let last_frame = wire_read_f64(data, mut cursor)?
+            let last_scroll_reset_at = wire_read_f64(data, mut cursor)?
+            let last_scrub_commit_at = wire_read_f64(data, mut cursor)?
+            records.push(.Snapshot {
+                snapshot: SwipeOrchSnapshot {
+                    bits, scroll_kind, scroll_fingers, fire_state, scrub_state,
+                    last_touch_count, active_fired, reset_gen, last_frame,
+                    last_scroll_reset_at, last_scrub_commit_at,
+                }
+            })
+        } else {
+            fail Error.wire("unknown swipe orchestration record tag $tag")
+        }
+    }
+    if wire_remaining(data, cursor) != 0u64 {
+        fail Error.wire("trailing bytes in swipe orchestration output")
+    }
+    records
+}
+
+priv fn SwipeOrchScript.run(
+    script: SwipeOrchScript,
+) -> Vec<SwipeOrchRecord> needs { TestNative } fails { Error } {
+    if !(std.os.target() is .MacOs) {
+        return []
+    }
+    let payload = script.encode()
+    provide { std.mem.Arena } {
+        let out: [u8] = std.slice.new<u8>(4096u64, 0u8)
+        let out_len: u64 = 0u64
+        let rc = TestNative.test_swipe_orchestration(payload, mut out, mut out_len)
+        if rc == SM_OK {
+            assert out_len <= 4096u64
+            return SwipeOrchScript.decode_records(out[0u64..out_len])?
+        }
+        assert rc == SM_ERR_BUFFER_TOO_SMALL
+        let grown: [u8] = std.slice.new<u8>(out_len, 0u8)
+        let retry_len: u64 = 0u64
+        assert TestNative.test_swipe_orchestration(payload, mut grown, mut retry_len) == SM_OK
+        assert retry_len == out_len
+        SwipeOrchScript.decode_records(grown[0u64..retry_len])?
+    }
+}
+
+priv struct SwipeOrchDiff {
+    priv script: SwipeOrchScript
+    priv gate: SwipeGate
+    priv expected_scrolls: Vec<u8>
+    priv expected_snaps: Vec<SwipeOrchExpect>
+    priv space_notes: u64
+}
+
+priv fn SwipeOrchDiff.new(
+    fingers: spaceman.Fingers,
+    threshold: spaceman.Swipe.Threshold,
+) -> SwipeOrchDiff {
+    let script = SwipeOrchScript.new()
+    let raw_fingers: u8 = if fingers is .Four { 4u8 } else { 3u8 }
+    script.configure(1u8, raw_fingers, 1u8, 0u8, 0u8, threshold.fraction())
+    SwipeOrchDiff {
+        script: move script
+        gate: SwipeGate.new(fingers, threshold)
+        expected_scrolls: []
+        expected_snaps: []
+        space_notes: 0u64
+    }
+}
+
+priv fn SwipeOrchDiff.gesture(
+    mut diff: SwipeOrchDiff,
+    at: f64,
+    began: u64,
+    lift: spaceman.TouchLift,
+    pointer: spaceman.MouseButton,
+    points: [(f64, f64)],
+    ids: [u64],
+) {
+    let flags: u8 = 0u8
+    if lift is .Lifted { flags = flags | 1u8 }
+    if !ids.is_empty() && ids.len() == points.len() { flags = flags | 2u8 }
+    if pointer is .Down { flags = flags | 4u8 }
+    diff.script.gesture(at, began.to_u8(), flags, points, ids)
+    let report = spaceman.TouchReport.new(points, began, lift, ids)
+    let _ = diff.gate.report_event(at, report, pointer)
+    if diff.gate.take_space_gesture_note() {
+        diff.space_notes += 1u64
+    }
+}
+
+priv fn SwipeOrchDiff.scroll(
+    mut diff: SwipeOrchDiff,
+    at: f64,
+    phase: u32,
+    momentum: u32,
+    delta_x: f64,
+    delta_y: f64,
+) {
+    diff.script.scroll(at, 1u8, phase, momentum, delta_x, delta_y)
+    let event = spaceman.ScrollEvent {
+        is_continuous: true
+        phase: spaceman.ScrollPhase.from_raw(phase)
+        momentum: spaceman.MomentumPhase.from_raw(momentum)
+        delta_x
+        delta_y
+    }
+    let drop = if diff.gate.is_scroll_armed() {
+        diff.gate.should_suppress_scroll(at, event)
+    } else {
+        false
+    }
+    diff.expected_scrolls.push(if drop { 1u8 } else { 0u8 })
+}
+
+priv fn SwipeOrchDiff.check(mut diff: SwipeOrchDiff) {
+    diff.script.snapshot()
+    diff.expected_snaps.push(SwipeOrchExpect {
+        touching: diff.gate.touching
+        suppressed: diff.gate.suppressed
+        sliding_spaces: diff.gate.may_slide_spaces()
+        scroll_armed: diff.gate.is_scroll_armed()
+        space_notes: diff.space_notes
+    })
+}
+
+test "native swipe orchestration matches Blood SwipeGate" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative } {
+        let normal = spaceman.Swipe.Threshold.normal()
+        let short = spaceman.Swipe.Threshold.short()
+        let diff = SwipeOrchDiff.new(.Three, normal)
+        let empty_pts: [(f64, f64); 0] = []
+        let empty_ids: [u64; 0] = []
+        let ids3: [u64; 3] = [11u64, 12u64, 13u64]
+        let ids2_peel: [u64; 2] = [11u64, 12u64]
+        let ids2_fresh: [u64; 2] = [91u64, 92u64]
+        let ids4: [u64; 4] = [21u64, 22u64, 23u64, 24u64]
+
+        // 1. 3-finger horizontal swipe: space slide, fire, scroll + momentum suppression.
+        diff.gesture(1.00, 3u64, .Steady, .Up, native_touch_row(3u64, 0.70, 0.50), ids3)
+        diff.check()
+        diff.gesture(1.02, 0u64, .Steady, .Up, native_touch_row(3u64, 0.66, 0.50), ids3)
+        diff.check()
+        diff.gesture(1.04, 0u64, .Steady, .Up, native_touch_row(3u64, 0.35, 0.50), ids3)
+        diff.check()
+        diff.scroll(1.05, 1u32, 0u32, -10.0, 0.0) // Began
+        diff.scroll(1.06, 2u32, 0u32, -8.0, 0.0)  // Changed
+        diff.gesture(1.08, 0u64, .Lifted, .Up, empty_pts, empty_ids)
+        diff.check()
+        diff.scroll(1.10, 0u32, 1u32, -6.0, 0.0)  // Momentum Begin
+        diff.scroll(1.14, 0u32, 2u32, -4.0, 0.0)  // Momentum Continue
+        diff.scroll(1.18, 0u32, 3u32, -2.0, 0.0)  // Momentum End
+        diff.check()
+
+        // 2. Mid-gesture pointer press suppresses until lift, then next swipe works cleanly.
+        diff.gesture(2.00, 3u64, .Steady, .Up, native_touch_row(3u64, 0.30, 0.50), ids3)
+        diff.script.pointer_pressed(2.01)
+        let _ = diff.gate.pointer_pressed()
+        diff.check()
+        diff.gesture(2.03, 0u64, .Steady, .Down, native_touch_row(3u64, 0.70, 0.50), ids3)
+        diff.scroll(2.04, 1u32, 0u32, 12.0, 0.0)
+        diff.check()
+        diff.gesture(2.06, 0u64, .Lifted, .Up, empty_pts, empty_ids)
+        diff.check()
+
+        // 3. In-place reconfigure to scrub mode: engage, reverse, peel-off, lift, momentum.
+        diff.script.configure(1u8, 3u8, 1u8, 1u8, 1u8, normal.fraction())
+        let _ = diff.gate.set_scrub_mode(.On)
+        diff.gesture(3.00, 3u64, .Steady, .Up, native_touch_row(3u64, 0.70, 0.50), ids3)
+        diff.gesture(3.02, 0u64, .Steady, .Up, native_touch_row(3u64, 0.55, 0.50), ids3)
+        diff.scroll(3.03, 1u32, 0u32, -10.0, 0.0)
+        diff.gesture(3.10, 0u64, .Steady, .Up, native_touch_row(3u64, 0.70, 0.50), ids3)
+        diff.scroll(3.11, 2u32, 0u32, 5.0, 0.0)
+        diff.gesture(3.20, 0u64, .Lifted, .Up, native_touch_row(2u64, 0.70, 0.50), ids2_peel)
+        diff.check()
+        diff.scroll(3.22, 2u32, 0u32, 3.0, 0.0)
+        diff.gesture(3.25, 0u64, .Lifted, .Up, empty_pts, empty_ids)
+        diff.scroll(3.27, 0u32, 1u32, 4.0, 0.0)
+        diff.scroll(3.30, 0u32, 3u32, 2.0, 0.0)
+        diff.check()
+
+        // 4. Active scrub interrupted by a fresh 2-finger gesture with all-new IDs fails open.
+        diff.gesture(5.00, 3u64, .Steady, .Up, native_touch_row(3u64, 0.70, 0.50), ids3)
+        diff.gesture(5.02, 0u64, .Steady, .Up, native_touch_row(3u64, 0.50, 0.50), ids3)
+        diff.gesture(5.10, 2u64, .Steady, .Up, native_touch_row(2u64, 0.50, 0.50), ids2_fresh)
+        diff.check()
+        diff.scroll(5.11, 1u32, 0u32, -8.0, 0.0)
+        diff.gesture(5.15, 0u64, .Lifted, .Up, empty_pts, empty_ids)
+
+        // 5. In-place reconfigure to 4 fingers, scrub off, short threshold, then tap_reset.
+        diff.script.configure(1u8, 4u8, 1u8, 0u8, 1u8, short.fraction())
+        let _ = diff.gate.set_fingers(.Four)
+        diff.gate.set_threshold(short)
+        let _ = diff.gate.set_scrub_mode(.Off)
+        diff.gesture(7.00, 4u64, .Steady, .Up, native_touch_row(4u64, 0.50, 0.50), ids4)
+        diff.gesture(7.02, 0u64, .Steady, .Up, native_touch_row(4u64, 0.50 + short.fraction() + 0.02, 0.50), ids4)
+        diff.check()
+        diff.scroll(7.03, 1u32, 0u32, 10.0, 0.0)
+        diff.script.tap_reset(7.05)
+        let _ = diff.gate.reset()
+        diff.check()
+        diff.scroll(7.06, 2u32, 0u32, 10.0, 0.0)
+
+        let records = diff.script.run()?
+        let scroll_idx: u64 = 0u64
+        let snap_idx: u64 = 0u64
+        let seen_space_notes: u64 = 0u64
+        for rec in records {
+            match rec {
+                .SpaceGesture => seen_space_notes += 1u64
+                .Scroll { drop } => {
+                    assert scroll_idx < diff.expected_scrolls.len()
+                    assert drop == diff.expected_scrolls[scroll_idx]
+                    scroll_idx += 1u64
+                }
+                .Snapshot { snapshot } => {
+                    assert snap_idx < diff.expected_snaps.len()
+                    let exp = diff.expected_snaps[snap_idx]
+                    assert ((snapshot.bits & ORCH_BIT_TOUCHING) != 0u16) == exp.touching
+                    assert ((snapshot.bits & ORCH_BIT_SUPPRESSED) != 0u16) == exp.suppressed
+                    assert ((snapshot.bits & ORCH_BIT_SLIDING_SPACES) != 0u16) == exp.sliding_spaces
+                    assert ((snapshot.bits & ORCH_BIT_SCROLL_ARMED) != 0u16) == exp.scroll_armed
+                    assert seen_space_notes == exp.space_notes
+                    snap_idx += 1u64
+                }
+                .Report | .Sticky | .ReenableTaps | .NaturalScroll => {}
+            }
+        }
+        assert scroll_idx == diff.expected_scrolls.len()
+        assert snap_idx == diff.expected_snaps.len()
+        assert seen_space_notes == diff.space_notes
+    }
+}
+
+test "native swipe orchestration forwarding, backpressure, notes, and wire validation" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let threshold = spaceman.Swipe.Threshold.normal().fraction()
+        let empty_pts: [(f64, f64); 0] = []
+        let empty_ids: [u64; 0] = []
+        let ids2: [u64; 2] = [1u64, 2u64]
+        let ids3: [u64; 3] = [1u64, 2u64, 3u64]
+
+        // 1. Fresh run starts zeroed; inactive monitor ignores gestures, mouse, and tap_reset.
+        let idle = SwipeOrchScript.new()
+        idle.snapshot()
+        idle.gesture(1.0, 3u8, 2u8, native_touch_row(3u64, 0.5, 0.5), ids3)
+        idle.mouse(0u8, 1.1)
+        idle.tap_reset(1.2)
+        idle.scroll(1.3, 1u8, 1u32, 0u32, -5.0, 0.0)
+        let idle_recs = idle.run()?
+        assert idle_recs.len() == 2u64
+        match idle_recs[0u64] {
+            .Snapshot { snapshot } => assert snapshot.bits == 0u16
+            _ => assert false
+        }
+        match idle_recs[1u64] {
+            .Scroll { drop } => assert drop == 0u8
+            _ => assert false
+        }
+
+        // 2. Forwarding gate (2-finger skipped, 3-finger opens, peel-off forwarded, lift closes),
+        //    mouse dedup, right/other-down flag omission, and tap_reset backpressure.
+        let s = SwipeOrchScript.new()
+        s.configure(1u8, 3u8, 1u8, 0u8, 0u8, threshold)
+        s.set_env(1u8, 320i32, -40i32) // natural_scroll = 1, fail_push = 0
+        s.gesture(1.00, 2u8, 2u8, native_touch_row(2u64, 0.5, 0.5), ids2) // not forwarded
+        s.mouse(3u8, 1.01) // other_down while idle: not forwarded
+        s.gesture(1.02, 0u8, 1u8, empty_pts, empty_ids) // lift clears suppressed
+        s.gesture(2.00, 3u8, 2u8, native_touch_row(3u64, 0.5, 0.5), ids3) // opens seq
+        s.gesture(2.02, 0u8, 2u8, native_touch_row(3u64, 0.505, 0.5), ids3) // continues seq
+        s.mouse(3u8, 2.03) // other_down while open: POINTER_PRESSED without BUTTON_DOWN
+        s.gesture(2.04, 0u8, 3u8, native_touch_row(2u64, 0.505, 0.5), ids2) // peel-off forwarded
+        s.gesture(2.06, 0u8, 1u8, empty_pts, empty_ids) // lift closes seq
+        s.mouse(0u8, 3.00) // left_down -> forwarded
+        s.mouse(1u8, 3.01) // left_dragged -> deduplicated
+        s.mouse(2u8, 3.02) // left_up -> forwarded
+        s.tap_reset(4.00)  // accepted priority report, no sticky
+        s.set_env(3u8, 0i32, 0i32) // fail_push = 1
+        s.tap_reset(4.10)  // rejected priority report -> sticky SM_STICKY_SWIPE_TAP_DISABLED
+        s.snapshot()
+
+        let recs = s.run()?
+        let reports: Vec<SwipeOrchReport> = []
+        let nat_starts: Vec<u8> = []
+        let stickies: Vec<u32> = []
+        let reenables: u64 = 0u64
+        let final_bits: u16 = 0u16
+        for rec in recs {
+            match rec {
+                .Report { report } => reports.push(report)
+                .NaturalScroll { sequence_start } => nat_starts.push(sequence_start)
+                .Sticky { bits } => stickies.push(bits)
+                .ReenableTaps => reenables += 1u64
+                .Snapshot { snapshot } => final_bits = snapshot.bits
+                .SpaceGesture | .Scroll => {}
+            }
+        }
+        assert nat_starts.len() == 4u64
+        assert nat_starts[0u64] == 1u8
+        assert nat_starts[1u64] == 0u8
+        assert reports.len() == 9u64
+        assert reports[0u64].ptr_x == 320i32 && reports[0u64].ptr_y == -40i32
+        assert reports[0u64].flags == (SM_TOUCH_FLAG_NATURAL_SCROLL | SM_TOUCH_FLAG_HAS_IDS)
+        assert reports[0u64].began == 3u8 && reports[0u64].count == 3u8
+        assert reports[2u64].flags == SM_TOUCH_FLAG_POINTER_PRESSED
+        assert reports[3u64].count == 2u8
+        assert reports[4u64].count == 0u8
+        assert reports[5u64].flags == (SM_TOUCH_FLAG_POINTER_PRESSED | SM_TOUCH_FLAG_BUTTON_DOWN)
+        assert reports[6u64].flags == SM_TOUCH_FLAG_POINTER_RELEASED
+        assert reports[7u64].accepted == 1u8 && reports[7u64].priority == 1u8
+        assert reports[7u64].flags == SM_TOUCH_FLAG_TAP_RESET
+        assert reports[8u64].accepted == 0u8 && reports[8u64].priority == 1u8
+        assert reports[8u64].flags == SM_TOUCH_FLAG_TAP_RESET
+        assert reenables == 2u64
+        assert stickies.len() == 1u64 && stickies[0u64] == SM_STICKY_SWIPE_TAP_DISABLED
+        assert (final_bits & ORCH_BIT_ACTIVE) != 0u16
+        assert (final_bits & ORCH_BIT_SUPPRESS_SCROLL) != 0u16
+        assert (final_bits & (ORCH_BIT_LEFT_DOWN | ORCH_BIT_FWD_LEFT_DOWN | ORCH_BIT_FWD_TOUCH_SEQ)) == 0u16
+        assert (final_bits & ORCH_BIT_HAS_LAST_SCROLL_RESET) != 0u16
+
+        // 3. `feed_frame` + `note` staleness guards (HOLD, SCRUB_COMMIT, RESET).
+        let notes = SwipeOrchScript.new()
+        notes.configure(1u8, 3u8, 1u8, 1u8, 0u8, threshold)
+        notes.feed_frame(10.00, 0u8, native_touch_row(3u64, 0.70, 0.50))
+        notes.feed_frame(10.02, 0u8, native_touch_row(3u64, 0.55, 0.50))
+        notes.note(SM_SWIPE_NOTE_HOLD, 9.00) // older than active.last_at -> ignored
+        notes.snapshot()
+        notes.note(SM_SWIPE_NOTE_SCRUB_COMMIT, 10.01) // older than last_frame -> ignored
+        notes.snapshot()
+        notes.note(SM_SWIPE_NOTE_SCRUB_COMMIT, 10.05) // fresh -> recorded
+        notes.snapshot()
+        notes.note(SM_SWIPE_NOTE_SCRUB_COMMIT, 10.05) // duplicate -> ignored
+        notes.note(SM_SWIPE_NOTE_RESET, 10.10)        // resets and records scroll reset
+        notes.note(SM_SWIPE_NOTE_SCRUB_COMMIT, 10.10) // <= last_scroll_reset_at -> ignored
+        notes.snapshot()
+        let note_recs = notes.run()?
+        let snaps: Vec<SwipeOrchSnapshot> = []
+        for rec in note_recs {
+            match rec {
+                .Snapshot { snapshot } => snaps.push(snapshot)
+                _ => {}
+            }
+        }
+        assert snaps.len() == 4u64
+        assert (snaps[0u64].bits & ORCH_BIT_SCRUB_MODE) != 0u16
+        assert (snaps[0u64].bits & ORCH_BIT_SCROLL_ARMED) != 0u16
+        assert snaps[0u64].scroll_fingers == 3u8
+        assert (snaps[1u64].bits & ORCH_BIT_HAS_LAST_SCRUB_COMMIT) == 0u16
+        assert (snaps[2u64].bits & ORCH_BIT_HAS_LAST_SCRUB_COMMIT) != 0u16
+        assert snaps[2u64].last_scrub_commit_at == 10.05
+        assert (snaps[3u64].bits & ORCH_BIT_SCROLL_ARMED) == 0u16
+        assert snaps[3u64].last_scrub_commit_at == 10.05
+
+        // 4. `SM_ERR_BUFFER_TOO_SMALL` reports exact required length; malformed inputs fail closed.
+        let encoded = idle.encode()
+        let tiny: [u8] = std.slice.new<u8>(2u64, 0u8)
+        let needed: u64 = 0u64
+        assert TestNative.test_swipe_orchestration(encoded, mut tiny, mut needed) == SM_ERR_BUFFER_TOO_SMALL
+        assert needed == 4u64 + 41u64 + 2u64
+
+        let scratch: [u8] = std.slice.new<u8>(128u64, 0u8)
+        let out_len: u64 = 0u64
+        let empty: [u8; 0] = []
+        assert TestNative.test_swipe_orchestration(empty, mut scratch, mut out_len) == SM_ERR_INVALID
+        let over_count: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+        assert TestNative.test_swipe_orchestration(over_count, mut scratch, mut out_len) == SM_ERR_INVALID
+        let trailing: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 9u8]
+        assert TestNative.test_swipe_orchestration(trailing, mut scratch, mut out_len) == SM_ERR_INVALID
+        let bad_tag: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 99u8]
+        assert TestNative.test_swipe_orchestration(bad_tag, mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_fingers = SwipeOrchScript.new()
+        bad_fingers.configure(1u8, 2u8, 1u8, 0u8, 0u8, threshold)
+        assert TestNative.test_swipe_orchestration(bad_fingers.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_threshold = SwipeOrchScript.new()
+        bad_threshold.configure(1u8, 3u8, 1u8, 0u8, 0u8, 0.0)
+        assert TestNative.test_swipe_orchestration(bad_threshold.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_bool = SwipeOrchScript.new()
+        bad_bool.configure(2u8, 3u8, 1u8, 0u8, 0u8, threshold)
+        assert TestNative.test_swipe_orchestration(bad_bool.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_env = SwipeOrchScript.new()
+        bad_env.set_env(0x04u8, 0i32, 0i32)
+        assert TestNative.test_swipe_orchestration(bad_env.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_gesture_flag = SwipeOrchScript.new()
+        bad_gesture_flag.gesture(1.0, 0u8, 0x08u8, empty_pts, empty_ids)
+        assert TestNative.test_swipe_orchestration(bad_gesture_flag.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_count = Vec.with_capacity_u8(16u64)
+        wire_write_u32(mut bad_count, 1u32)
+        wire_write_u8(mut bad_count, 2u8)
+        wire_write_f64(mut bad_count, 1.0)
+        wire_write_u8(mut bad_count, 0u8)
+        wire_write_u8(mut bad_count, 0u8)
+        wire_write_u8(mut bad_count, 17u8)
+        assert TestNative.test_swipe_orchestration(bad_count, mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_mouse = SwipeOrchScript.new()
+        bad_mouse.mouse(4u8, 1.0)
+        assert TestNative.test_swipe_orchestration(bad_mouse.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
+
+        let bad_note = SwipeOrchScript.new()
+        bad_note.note(3u8, 1.0)
+        assert TestNative.test_swipe_orchestration(bad_note.encode(), mut scratch, mut out_len) == SM_ERR_INVALID
     }
 }

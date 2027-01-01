@@ -196,17 +196,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.bundle_id(mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_SMALL_BUFFER_BYTES {
-                    fail Error.wire("bundle_id exceeded buffer capacity")
-                }
-                return wire_utf8_to_str(buf[0u64..out_len], "bundle_id")?
+            match platform_finish_pending_plain(rc, buf, out_len, "bundle_id")? {
+                .Inline => wire_utf8_to_str(buf[0u64..out_len], "bundle_id")?
+                .Spill(raw) => wire_utf8_to_str(raw.view_of(), "bundle_id")?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "bundle_id")?
-                return wire_utf8_to_str(raw, "bundle_id")?
-            }
-            fail error_from_status(rc, "bundle_id")
         }
     }
 
@@ -216,17 +209,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.bundle_path(mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_SMALL_BUFFER_BYTES {
-                    fail Error.wire("bundle_path exceeded buffer capacity")
-                }
-                return wire_utf8_to_str(buf[0u64..out_len], "bundle_path")?
+            match platform_finish_pending_plain(rc, buf, out_len, "bundle_path")? {
+                .Inline => wire_utf8_to_str(buf[0u64..out_len], "bundle_path")?
+                .Spill(raw) => wire_utf8_to_str(raw.view_of(), "bundle_path")?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "bundle_path")?
-                return wire_utf8_to_str(raw, "bundle_path")?
-            }
-            fail error_from_status(rc, "bundle_path")
         }
     }
 
@@ -239,17 +225,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             if rc == SM_ERR_NOT_FOUND {
                 return .None
             }
-            if rc == SM_OK {
-                if out_len > HOST_SMALL_BUFFER_BYTES {
-                    fail Error.wire("bundle_info_string exceeded buffer capacity")
-                }
-                return .Some(wire_utf8_to_str(buf[0u64..out_len], "bundle_info_string")?)
+            match platform_finish_pending_plain(rc, buf, out_len, "bundle_info_string")? {
+                .Inline => .Some(wire_utf8_to_str(buf[0u64..out_len], "bundle_info_string")?)
+                .Spill(raw) => .Some(wire_utf8_to_str(raw.view_of(), "bundle_info_string")?)
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "bundle_info_string")?
-                return .Some(wire_utf8_to_str(raw, "bundle_info_string")?)
-            }
-            fail error_from_status(rc, "bundle_info_string")
         }
     }
 
@@ -312,21 +291,24 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.app_name(bundle_id, mut buf, mut out_len)
-            if rc == SM_OK && out_len > 0 && out_len <= HOST_SMALL_BUFFER_BYTES {
-                match try std.bytes.to_str(buf[0u64..out_len]) {
-                    .Ok(name) => return name
-                    .Err(_) => {}
-                }
-            } else if rc == SM_ERR_BUFFER_TOO_SMALL {
-                match try platform_copy_pending_plain(out_len, "app_name") {
-                    .Ok(raw) => match try std.bytes.to_str(raw) {
-                        .Ok(name) => {
-                            if !name.is_empty() { return name }
+            match try platform_finish_pending_plain(rc, buf, out_len, "app_name") {
+                .Ok(.Inline) => {
+                    if out_len > 0 {
+                        match try std.bytes.to_str(buf[0u64..out_len]) {
+                            .Ok(name) => return name
+                            .Err(_) => {}
                         }
-                        .Err(_) => {}
                     }
-                    .Err(_) => {}
                 }
+                .Ok(.Spill(raw)) => {
+                    if !raw.is_empty() {
+                        match try std.bytes.to_str(raw.view_of()) {
+                            .Ok(name) => return name
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .Err(_) => {}
             }
             host_fallback_app_name(bundle_id)
         }
@@ -338,23 +320,16 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.displays_snapshot(mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_DEFAULT_BUFFER_BYTES {
-                    fail Error.wire("displays_snapshot exceeded buffer capacity")
-                }
-                return observe_decode_displays(buf[0u64..out_len])?
-            }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "displays_snapshot")?
-                return observe_decode_displays(raw)?
-            }
             if rc == SM_ERR_UNAVAILABLE {
                 fail Error.new(
                     .Unavailable,
                     spaceman.runtime.SnapshotError.MainScreenUnavailable.to_str(),
                 )
             }
-            fail error_from_status(rc, "displays_snapshot")
+            match platform_finish_pending_plain(rc, buf, out_len, "displays_snapshot")? {
+                .Inline => observe_decode_displays(buf[0u64..out_len])?
+                .Spill(raw) => observe_decode_displays(raw.view_of())?
+            }
         }
     }
 
@@ -459,17 +434,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.keyboard_layout(0u8, mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_DEFAULT_BUFFER_BYTES {
-                    fail Error.wire("keyboard_layout exceeded buffer capacity")
-                }
-                return observe_decode_keyboard_layout(buf[0u64..out_len])?
+            match platform_finish_pending_plain(rc, buf, out_len, "keyboard_layout")? {
+                .Inline => observe_decode_keyboard_layout(buf[0u64..out_len])?
+                .Spill(raw) => observe_decode_keyboard_layout(raw.view_of())?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "keyboard_layout")?
-                return observe_decode_keyboard_layout(raw)?
-            }
-            fail error_from_status(rc, "keyboard_layout")
         }
     }
 
@@ -479,17 +447,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buf: [u8] = std.slice.new<u8>(HOST_SMALL_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.keyboard_layout(1u8, mut buf, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_SMALL_BUFFER_BYTES {
-                    fail Error.wire("keyboard_layout_fingerprint exceeded buffer capacity")
-                }
-                return observe_decode_layout_fingerprint(buf[0u64..out_len])?
+            match platform_finish_pending_plain(rc, buf, out_len, "keyboard_layout_fingerprint")? {
+                .Inline => observe_decode_layout_fingerprint(buf[0u64..out_len])?
+                .Spill(raw) => observe_decode_layout_fingerprint(raw.view_of())?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "keyboard_layout_fingerprint")?
-                return observe_decode_layout_fingerprint(raw)?
-            }
-            fail error_from_status(rc, "keyboard_layout_fingerprint")
         }
     }
 
@@ -726,17 +687,10 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             let buffer: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
             let out_len: u64 = 0
             let rc = MainNative.onboarding_read_conflicts(mut buffer, mut out_len)
-            if rc == SM_OK {
-                if out_len > HOST_DEFAULT_BUFFER_BYTES {
-                    fail Error.wire("onboarding_read_conflicts exceeded buffer capacity")
-                }
-                return onboarding_decode_conflicts(buffer[0u64..out_len])?
+            match platform_finish_pending_plain(rc, buffer, out_len, "onboarding_read_conflicts")? {
+                .Inline => onboarding_decode_conflicts(buffer[0u64..out_len])?
+                .Spill(raw) => onboarding_decode_conflicts(raw.view_of())?
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                let raw = platform_copy_pending_plain(out_len, "onboarding_read_conflicts")?
-                return onboarding_decode_conflicts(raw)?
-            }
-            fail error_from_status(rc, "onboarding_read_conflicts")
         }
     }
 
@@ -797,18 +751,14 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
                 mut buf,
                 mut out_len,
             )
-            if rc == SM_OK {
-                if out_len > HOST_PREVIEW_BUFFER_BYTES {
-                    fail Error.wire("render_preview_png exceeded buffer capacity")
+            match platform_finish_pending_plain(rc, buf, out_len, "render_preview_png")? {
+                .Inline => {
+                    let out = Vec.with_capacity_u8(out_len)
+                    out.push_bytes(buf[0u64..out_len])
+                    out
                 }
-                let out = Vec.with_capacity_u8(out_len)
-                out.push_bytes(buf[0u64..out_len])
-                return out
+                .Spill(raw) => raw
             }
-            if rc == SM_ERR_BUFFER_TOO_SMALL {
-                return platform_copy_pending_plain(out_len, "render_preview_png")?
-            }
-            fail error_from_status(rc, "render_preview_png")
         }
     }
 }

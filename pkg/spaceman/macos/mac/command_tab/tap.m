@@ -74,49 +74,41 @@ static bool sm_ct_hash_source_id(TISInputSourceRef source, uint64_t *io_hash) {
     return ok;
 }
 
+typedef struct SmCtKeySink {
+    SmCtKeyOutput *out;
+    size_t count;
+} SmCtKeySink;
+
+static void sm_ct_collect_output_entry(
+    void *visitor_ctx,
+    uint16_t key_code,
+    bool shift,
+    bool dead,
+    uint32_t scalar
+) {
+    SmCtKeySink *sink = (SmCtKeySink *)visitor_ctx;
+    sink->out[sink->count++] = (SmCtKeyOutput){
+        .key_code = key_code,
+        .shift = shift,
+        .dead = dead,
+        .scalar = scalar,
+    };
+}
+
 static bool sm_ct_collect_outputs(
     const uint8_t *layout_bytes,
     UInt32 keyboard_type,
     SmCtKeyOutput *out,
     size_t *out_count
 ) {
-    size_t count = 0u;
-    for (uint16_t key_code = 0u; key_code < SM_VIRTUAL_KEY_COUNT; key_code++) {
-        for (uint32_t s = 0u; s < 2u; s++) {
-            bool shift = (s == 1u);
-            uint32_t state = shift ? SM_UC_SHIFT_STATE : 0u;
-            bool has_scalar = false;
-            uint32_t scalar = 0u;
-            uint32_t ignored_dead = 0u;
-            if (!sm_uc_translate_raw(
-                    layout_bytes, key_code, state, (uint32_t)keyboard_type,
-                    (uint32_t)kUCKeyTranslateNoDeadKeysMask,
-                    &has_scalar, &scalar, &ignored_dead
-                )) {
-                return false;
-            }
-            if (!has_scalar) {
-                continue;
-            }
-            bool ignored_has = false;
-            uint32_t ignored_scalar = 0u;
-            uint32_t dead_state = 0u;
-            if (!sm_uc_translate_raw(
-                    layout_bytes, key_code, state, (uint32_t)keyboard_type,
-                    0u,
-                    &ignored_has, &ignored_scalar, &dead_state
-                )) {
-                return false;
-            }
-            out[count++] = (SmCtKeyOutput){
-                .key_code = key_code,
-                .shift = shift,
-                .dead = (dead_state != 0u),
-                .scalar = scalar,
-            };
-        }
+    SmCtKeySink sink = { .out = out, .count = 0u };
+    if (!sm_scan_layout_keys(
+            sm_uc_translate_raw, layout_bytes, 0u, (uint32_t)keyboard_type,
+            sm_ct_collect_output_entry, &sink
+        )) {
+        return false;
     }
-    *out_count = count;
+    *out_count = sink.count;
     return true;
 }
 

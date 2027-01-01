@@ -46,11 +46,11 @@ priv fn switcher_test_decode_command(data: [u8]) -> SwitcherWindow.Command fails
     let cursor = wire_cursor_new()
     wire_read_header(data, mut cursor, SM_WIRE_SWITCHER)?
     let operation = wire_read_u8(data, mut cursor)?
-    if operation == SWITCHER_OP_HIDE {
+    if operation == SM_SWITCHER_OP_HIDE {
         wire_expect_end(data, cursor)?
         return .Hide
     }
-    if operation != SWITCHER_OP_SHOW && operation != SWITCHER_OP_UPDATE {
+    if operation != SM_SWITCHER_OP_SHOW && operation != SM_SWITCHER_OP_UPDATE {
         fail Error.wire("unknown switcher operation $operation")
     }
 
@@ -66,7 +66,7 @@ priv fn switcher_test_decode_command(data: [u8]) -> SwitcherWindow.Command fails
     }
 
     let flags = wire_read_u8(data, mut cursor)?
-    if flags > SWITCHER_FLAG_ALL {
+    if flags > SM_SWITCHER_FLAG_ALL {
         fail Error.wire("invalid switcher flags $flags")
     }
     let active_workspace = switcher_test_read_optional_workspace(data, mut cursor)?
@@ -200,14 +200,14 @@ priv fn switcher_test_decode_command(data: [u8]) -> SwitcherWindow.Command fails
         )?
         let target_kind = wire_read_u8(data, mut cursor)?
         let target_ws = wire_read_u8(data, mut cursor)?
-        let target: Option<SwitcherWindow.DropTarget> = if target_kind == SWITCHER_DROP_TARGET_NONE {
+        let target: Option<SwitcherWindow.DropTarget> = if target_kind == SM_SWITCHER_DROP_TARGET_NONE {
             if target_ws != 0u8 {
                 fail Error.wire("non-zero workspace for empty drop target")
             }
             .None
-        } else if target_kind == SWITCHER_DROP_TARGET_DESK {
+        } else if target_kind == SM_SWITCHER_DROP_TARGET_DESK {
             .Some(.Desk { workspace: wire_decode_workspace(target_ws)? })
-        } else if target_kind == SWITCHER_DROP_TARGET_FLOAT {
+        } else if target_kind == SM_SWITCHER_DROP_TARGET_FLOAT {
             if target_ws != 0u8 {
                 fail Error.wire("non-zero workspace for float drop target")
             }
@@ -223,9 +223,9 @@ priv fn switcher_test_decode_command(data: [u8]) -> SwitcherWindow.Command fails
     wire_expect_end(data, cursor)?
     let snapshot = SwitcherWindow.Snapshot {
         appearance
-        reduce_motion: (flags & SWITCHER_FLAG_REDUCE_MOTION) != 0u8
-        current_only: (flags & SWITCHER_FLAG_CURRENT_ONLY) != 0u8
-        in_desks: (flags & SWITCHER_FLAG_IN_DESKS) != 0u8
+        reduce_motion: (flags & SM_SWITCHER_FLAG_REDUCE_MOTION) != 0u8
+        current_only: (flags & SM_SWITCHER_FLAG_CURRENT_ONLY) != 0u8
+        in_desks: (flags & SM_SWITCHER_FLAG_IN_DESKS) != 0u8
         active_workspace
         focused_visible_workspace
         selected
@@ -233,7 +233,7 @@ priv fn switcher_test_decode_command(data: [u8]) -> SwitcherWindow.Command fails
         displays
         preview_drag
     }
-    if operation == SWITCHER_OP_SHOW {
+    if operation == SM_SWITCHER_OP_SHOW {
         .Show { snapshot }
     } else {
         .Update { snapshot }
@@ -417,7 +417,7 @@ test "switcher_wire_rejects_truncated_trailing_and_invalid_utf8" {
     assert (try switcher_test_decode_command(bad_op)).is_err()
 
     let bad_appearance = wire_begin(SM_WIRE_SWITCHER, 32u64)
-    wire_write_u8(mut bad_appearance, SWITCHER_OP_SHOW)
+    wire_write_u8(mut bad_appearance, SM_SWITCHER_OP_SHOW)
     wire_write_u8(mut bad_appearance, 3u8)
     wire_write_u8(mut bad_appearance, 0u8)
     wire_write_u8(mut bad_appearance, 0u8)
@@ -429,7 +429,7 @@ test "switcher_wire_rejects_truncated_trailing_and_invalid_utf8" {
     assert (try switcher_test_decode_command(bad_appearance)).is_err()
 
     let bad_flags = wire_begin(SM_WIRE_SWITCHER, 32u64)
-    wire_write_u8(mut bad_flags, SWITCHER_OP_SHOW)
+    wire_write_u8(mut bad_flags, SM_SWITCHER_OP_SHOW)
     wire_write_u8(mut bad_flags, SM_SETTINGS_APPEARANCE_SYSTEM)
     wire_write_u8(mut bad_flags, 8u8)
     wire_write_u8(mut bad_flags, 0u8)
@@ -442,7 +442,7 @@ test "switcher_wire_rejects_truncated_trailing_and_invalid_utf8" {
 
     // Invalid UTF-8 in display UUID must fail.
     let bad_utf8 = wire_begin(SM_WIRE_SWITCHER, 64u64)
-    wire_write_u8(mut bad_utf8, SWITCHER_OP_SHOW)
+    wire_write_u8(mut bad_utf8, SM_SWITCHER_OP_SHOW)
     wire_write_u8(mut bad_utf8, SM_SETTINGS_APPEARANCE_DARK)
     wire_write_u8(mut bad_utf8, 0u8) // flags
     wire_write_u8(mut bad_utf8, 0u8) // active_workspace
@@ -461,7 +461,7 @@ test "switcher_wire_rejects_truncated_trailing_and_invalid_utf8" {
 
     // Over-cap app count must fail.
     let bad_cap = wire_begin(SM_WIRE_SWITCHER, 32u64)
-    wire_write_u8(mut bad_cap, SWITCHER_OP_SHOW)
+    wire_write_u8(mut bad_cap, SM_SWITCHER_OP_SHOW)
     wire_write_u8(mut bad_cap, SM_SETTINGS_APPEARANCE_SYSTEM)
     wire_write_u8(mut bad_cap, 0u8)
     wire_write_u8(mut bad_cap, 0u8)
@@ -563,9 +563,9 @@ test "switcher_decode_action_round_trips_all_variants" {
     let ws1 = spaceman.WorkspaceId.one()
     let ws2 = spaceman.WorkspaceId.two()
 
-    let hover_slot: Vec<u8> = [SWITCHER_ACTION_HOVER]
+    let hover_slot: Vec<u8> = [SM_SWITCHER_ACTION_HOVER]
     wire_write_workspace(mut hover_slot, ws1)
-    wire_write_u8(mut hover_slot, SWITCHER_TARGET_SLOT)
+    wire_write_u8(mut hover_slot, SM_SWITCHER_TARGET_SLOT)
     wire_write_u64(mut hover_slot, 42u64)
     assert switcher_decode_action(hover_slot)? == .Hover {
         selection: SwitcherWindow.Selection {
@@ -574,9 +574,9 @@ test "switcher_decode_action_round_trips_all_variants" {
         }
     }
 
-    let commit_window: Vec<u8> = [SWITCHER_ACTION_COMMIT]
+    let commit_window: Vec<u8> = [SM_SWITCHER_ACTION_COMMIT]
     wire_write_workspace(mut commit_window, ws2)
-    wire_write_u8(mut commit_window, SWITCHER_TARGET_WINDOW)
+    wire_write_u8(mut commit_window, SM_SWITCHER_TARGET_WINDOW)
     wire_write_u32(mut commit_window, 777u32)
     assert switcher_decode_action(commit_window)? == .Commit {
         selection: SwitcherWindow.Selection {
@@ -585,17 +585,17 @@ test "switcher_decode_action_round_trips_all_variants" {
         }
     }
 
-    let commit_ws: Vec<u8> = [SWITCHER_ACTION_COMMIT, ws2.unique_key(), SWITCHER_TARGET_NONE]
+    let commit_ws: Vec<u8> = [SM_SWITCHER_ACTION_COMMIT, ws2.unique_key(), SM_SWITCHER_TARGET_NONE]
     assert switcher_decode_action(commit_ws)? == .Commit {
         selection: SwitcherWindow.Selection { workspace: ws2, target: .None }
     }
 
-    let drop_tile: Vec<u8> = [SWITCHER_ACTION_DROP]
+    let drop_tile: Vec<u8> = [SM_SWITCHER_ACTION_DROP]
     wire_write_workspace(mut drop_tile, ws1)
-    wire_write_u8(mut drop_tile, SWITCHER_TARGET_SLOT)
+    wire_write_u8(mut drop_tile, SM_SWITCHER_TARGET_SLOT)
     wire_write_u64(mut drop_tile, 99u64)
     wire_write_workspace(mut drop_tile, ws2)
-    wire_write_u8(mut drop_tile, SWITCHER_PLACEMENT_TILED)
+    wire_write_u8(mut drop_tile, SM_SWITCHER_PLACEMENT_TILED)
     assert switcher_decode_action(drop_tile)? == .Drop {
         drop: SwitcherWindow.Drop {
             workspace: ws1
@@ -605,12 +605,12 @@ test "switcher_decode_action_round_trips_all_variants" {
         }
     }
 
-    let drop_float: Vec<u8> = [SWITCHER_ACTION_DROP]
+    let drop_float: Vec<u8> = [SM_SWITCHER_ACTION_DROP]
     wire_write_workspace(mut drop_float, ws1)
-    wire_write_u8(mut drop_float, SWITCHER_TARGET_WINDOW)
+    wire_write_u8(mut drop_float, SM_SWITCHER_TARGET_WINDOW)
     wire_write_u32(mut drop_float, 55u32)
     wire_write_workspace(mut drop_float, ws1)
-    wire_write_u8(mut drop_float, SWITCHER_PLACEMENT_FLOATING)
+    wire_write_u8(mut drop_float, SM_SWITCHER_PLACEMENT_FLOATING)
     assert switcher_decode_action(drop_float)? == .Drop {
         drop: SwitcherWindow.Drop {
             workspace: ws1
@@ -620,7 +620,7 @@ test "switcher_decode_action_round_trips_all_variants" {
         }
     }
 
-    assert switcher_decode_action([SWITCHER_ACTION_DISMISS])? == .Dismiss
+    assert switcher_decode_action([SM_SWITCHER_ACTION_DISMISS])? == .Dismiss
 }
 
 test "switcher_decode_action_rejects_malformed_truncated_and_trailing" {
@@ -630,23 +630,23 @@ test "switcher_decode_action_rejects_malformed_truncated_and_trailing" {
     assert (try switcher_decode_action([255u8])).is_err()
 
     // Trailing bytes
-    assert (try switcher_decode_action([SWITCHER_ACTION_DISMISS, 0u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 1u8, 0u8, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_DISMISS, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 1u8, 0u8, 0u8])).is_err()
 
     // Truncated payloads
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 1u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 1u8, SWITCHER_TARGET_SLOT, 1u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_COMMIT, 1u8, SWITCHER_TARGET_WINDOW, 1u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_DROP, 1u8, SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 2u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 1u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 1u8, SM_SWITCHER_TARGET_SLOT, 1u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_COMMIT, 1u8, SM_SWITCHER_TARGET_WINDOW, 1u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_DROP, 1u8, SM_SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 2u8])).is_err()
 
     // Invalid workspace keys, target tags, and drop placement
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 0u8, 0u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 200u8, 0u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_HOVER, 1u8, 3u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_DROP, 1u8, SWITCHER_TARGET_NONE, 2u8, 0u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_DROP, 1u8, SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])).is_err()
-    assert (try switcher_decode_action([SWITCHER_ACTION_DROP, 1u8, SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 2u8, 2u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 0u8, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 200u8, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_HOVER, 1u8, 3u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_DROP, 1u8, SM_SWITCHER_TARGET_NONE, 2u8, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_DROP, 1u8, SM_SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try switcher_decode_action([SM_SWITCHER_ACTION_DROP, 1u8, SM_SWITCHER_TARGET_WINDOW, 1u8, 0u8, 0u8, 0u8, 2u8, 2u8])).is_err()
 
     // Oversized payload (> 4096 bytes)
     let huge = Vec.filled<u8>(SM_EVENT_MAX_PAYLOAD + 1u64, 0u8)
