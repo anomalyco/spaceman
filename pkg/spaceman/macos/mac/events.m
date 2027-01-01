@@ -199,6 +199,14 @@ static void sm_ax_event_callback(
         if (app_hidden || app_shown) {
             sm_schedule_visibility_recheck();
         }
+        if (CFEqual(notification, CFSTR("AXFocusedWindowChanged"))
+            && element != NULL
+            && sm_focus_border_window_id() != 0u) {
+            pid_t pid = 0;
+            if (AXUIElementGetPid(element, &pid) == kAXErrorSuccess && pid > 0) {
+                sm_focus_border_note_app_focus((int32_t)pid);
+            }
+        }
     }
 
     if (window_created && observer != NULL && element != NULL) {
@@ -832,8 +840,14 @@ static void sm_install_workspace_observers(void) {
                     object:nil
                      queue:nil
                 usingBlock:^(NSNotification *note) {
-                    (void)note;
                     sm_sticky_set(SM_STICKY_FRONTMOST_CHANGED);
+                    if (sm_focus_border_window_id() != 0u) {
+                        id raw = note.userInfo[NSWorkspaceApplicationKey];
+                        if ([raw isKindOfClass:[NSRunningApplication class]]) {
+                            sm_focus_border_note_app_focus(
+                                (int32_t)((NSRunningApplication *)raw).processIdentifier);
+                        }
+                    }
                 }]];
 
     [tokens addObject:[center

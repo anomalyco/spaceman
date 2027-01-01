@@ -93,6 +93,10 @@ uint32_t sm_own_key_window_id(void);
  * thread-safe. The border sits at its target window's layer (0..23) rather than
  * SM_LAYER_CLICK_THROUGH (#1007), so WindowServer scans exclude it by (own PID, window ID). */
 uint32_t sm_focus_border_window_id(void);
+/* Thread-safe, coalesced hints that re-check focus-border stacking after a raise or focus change
+ * for the currently bordered window or its owning app (#1007). Single atomic load when hidden. */
+void sm_focus_border_note_window_raised(uint32_t window_id);
+void sm_focus_border_note_app_focus(int32_t pid);
 void sm_status_item_cancel_tracking(void);
 void sm_hud_cancel_menu_tracking(void);
 void sm_settings_cancel_tracking(void);
