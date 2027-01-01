@@ -13,7 +13,7 @@ Package {
         Dep { name: "spaceman.runtime" }
         Dep { name: "spaceman.control", caps: [.Fs, .Env, .Net, .Clock] }
         Dep { name: "spaceman.macos", allow_ffi: true }
-        // Only pure `release.is_version` is called; Blood v0.0.26 requires granting the dep's declared caps.
+        // Only pure `release.is_version` is called; Blood v0.0.27 requires granting the dep's declared caps.
         Dep { name: "release", caps: [.Clock, .Fs, .Process, .Random] }
         Dep { name: "toml", source: .Blood }
     ]

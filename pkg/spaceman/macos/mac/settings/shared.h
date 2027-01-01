@@ -21,6 +21,7 @@
 #import <Foundation/Foundation.h>
 
 #define SM_SETTINGS_UNUSED(x) ((void)(x))
+#define SM_SETTINGS_HIDDEN __attribute__((visibility("hidden")))
 
 /* ------------------------------------------------------------------------- */
 /* Layout rails (points, flipped: y = 0 at the top)                          */
@@ -372,8 +373,15 @@ typedef struct SmSettingsSliderRange {
 @end
 
 /* ------------------------------------------------------------------------- */
-/* `SM_EVENT_SETTINGS_ACTION` emitters (`settings.m`)                        */
+/* Decoder & `SM_EVENT_SETTINGS_ACTION` emitters (`settings/decode.m`)       */
 /* ------------------------------------------------------------------------- */
+
+/* True while rendering headless previews (every emitter becomes a no-op). */
+extern SM_SETTINGS_HIDDEN bool sm_settings_preview_emit_suppressed;
+
+SM_SETTINGS_HIDDEN uint16_t sm_settings_read_count(SmReader *r, bool *ok, uint16_t cap);
+/* Strict, thread-safe decoder (touches no NSApp state). Returns nil when malformed. */
+SM_SETTINGS_HIDDEN SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len);
 
 /* Every emitter returns true once the action is queued; false when it was dropped
  * (oversize, unencodable, ring full, or previewing), so callers skip optimistic state. */
@@ -474,15 +482,52 @@ NSImage *sm_settings_menu_icon(NSString *bundle_id);
 /* Controls (`settings/controls.m`)                                          */
 /* ------------------------------------------------------------------------- */
 
+#define SM_SETTINGS_SLIDER_KNOB 16.0
+
+typedef struct SmSettingsSegmentLayout {
+    NSUInteger count;
+    CGFloat w[SM_DS_SEG_MAX];
+    CGFloat total;
+} SmSettingsSegmentLayout;
+
+SM_SETTINGS_HIDDEN CGFloat sm_settings_clamp(CGFloat v, CGFloat lo, CGFloat hi);
+/* Equal widths keep short controls calm; long ones fall back to content widths. */
+SM_SETTINGS_HIDDEN SmSettingsSegmentLayout sm_settings_segment_layout(
+    NSArray<NSString *> *labels, SmSettingsSegmentStyle style
+);
+
 CGFloat sm_settings_segmented_w(NSArray<NSString *> *labels, SmSettingsSegmentStyle style);
 CGFloat sm_settings_button_w(NSString *symbol, NSString *label);
 CGFloat sm_settings_keycaps_w(NSArray<NSString *> *glyphs, SmSettingsKeycapSize size);
 
 NSFont *sm_settings_section_font(void);
 
+SM_SETTINGS_HIDDEN void sm_settings_draw_card(
+    CGContextRef ctx, NSRect r, CGFloat radius, SmSettingsPalette pal, CGFloat scale
+);
 /* Raised control surface (buttons, pop-ups, chips) with its hover or press wash. */
 void sm_settings_draw_bezel(
     CGContextRef ctx, NSRect r, CGFloat radius, SmSettingsInteract fx, SmSettingsPalette pal, CGFloat scale
+);
+SM_SETTINGS_HIDDEN void sm_settings_draw_switch(
+    CGContextRef ctx, NSRect r, CGFloat t, CGFloat vel, SmSettingsInteract fx, SmSettingsPalette pal, CGFloat scale
+);
+/* `lift` raises a quiet control to full chrome (always 1 for the regular style). */
+SM_SETTINGS_HIDDEN void sm_settings_draw_segmented(
+    CGContextRef ctx, NSRect r, NSArray<NSString *> *labels, SmSettingsSegmentStyle style, CGFloat thumb, BOOL has_thumb,
+    NSInteger hover, CGFloat lift, SmSettingsPalette pal, CGFloat scale
+);
+SM_SETTINGS_HIDDEN void sm_settings_draw_slider(
+    CGContextRef ctx, NSRect track, CGFloat fraction, SmSettingsInteract fx, BOOL focused,
+    SmSettingsPalette pal, CGFloat scale
+);
+SM_SETTINGS_HIDDEN void sm_settings_draw_hover_pill(
+    CGContextRef ctx, NSRect row, SmSettingsInteract fx, SmSettingsPalette pal
+);
+SM_SETTINGS_HIDDEN void sm_settings_draw_section_label(NSRect block, NSString *title, SmSettingsPalette pal);
+SM_SETTINGS_HIDDEN void sm_settings_draw_row_text(
+    CGContextRef ctx, NSRect row, CGFloat text_w, NSString *symbol, NSString *title, NSString *subtitle,
+    SmDrawColor subtitle_color, SmSettingsPalette pal
 );
 void sm_settings_draw_button(
     CGContextRef ctx, NSRect r, NSString *symbol, NSString *label, SmSettingsButtonTone tone,
@@ -552,6 +597,11 @@ typedef void (^SmSettingsDragBlock)(SmSettingsPaneView *v, NSPoint p, NSInteger 
 @property(nonatomic, copy) SmSettingsDrawBlock draw;
 @end
 
+@interface SmSettingsSliderSpec : NSObject
+@property(nonatomic, assign) SmSettingsSliderRange range;
+@property(nonatomic, copy) SmSettingsCommitBlock commit;
+@end
+
 @interface SmSettingsPaneView : NSView
 @property(nonatomic, weak) SmSettingsRootView *root;
 @property(nonatomic, strong) SmSettingsModel *model;
@@ -569,6 +619,15 @@ typedef void (^SmSettingsDragBlock)(SmSettingsPaneView *v, NSPoint p, NSInteger 
 @property(nonatomic, assign) NSInteger blockCount;
 /* Left inset of the current card's row separators: its rows' text spine. */
 @property(nonatomic, assign) CGFloat separatorInset;
+/* Internal card/disclosure/slider state shared with `settings/builders.m`. */
+@property(nonatomic, strong) NSMutableDictionary<NSString *, SmSettingsSliderSpec *> *sliderSpecs;
+@property(nonatomic, assign) CGFloat cardTop;
+@property(nonatomic, assign) NSUInteger cardNodeIndex;
+@property(nonatomic, assign) NSInteger cardRowCount;
+@property(nonatomic, copy) NSString *cardTitle;
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *cardSeparators;
+@property(nonatomic, assign) NSRect buildClip;
+@property(nonatomic, assign) CGFloat buildAlpha;
 @property(nonatomic, strong) NSMutableArray<SmSettingsNode *> *nodes;
 @property(nonatomic, strong) NSMutableArray<SmSettingsHit *> *hits;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *anchors;
@@ -645,7 +704,7 @@ typedef void (^SmSettingsDragBlock)(SmSettingsPaneView *v, NSPoint p, NSInteger 
 - (NSArray<NSRunningApplication *> *)runningRegularApps;
 @end
 
-/* Builder helpers (`settings/controls.m`). Rows use the card started by `sm_b_begin_card`,
+/* Builder helpers (`settings/builders.m`). Rows use the card started by `sm_b_begin_card`,
  * which also resets `separatorInset` to the spine of rows with a leading icon. */
 CGFloat sm_b_begin_card(SmSettingsPaneView *v, NSString *title);
 NSRect sm_b_row(SmSettingsPaneView *v, CGFloat h);
@@ -726,14 +785,52 @@ BOOL sm_settings_rules_add_filtered(NSString *bundle_id, NSString *value, uint8_
 void sm_settings_rules_draw_drag(SmSettingsPaneView *v, CGContextRef ctx);
 
 /* ------------------------------------------------------------------------- */
-/* Root view & window (`settings.m`)                                         */
+/* Search catalog & modal (`settings/search.m`, `settings/modal.m`)          */
 /* ------------------------------------------------------------------------- */
+
+@interface SmSearchItem : NSObject
+@property(nonatomic, assign) NSInteger pane;
+@property(nonatomic, copy) NSString *slug;
+@property(nonatomic, copy) NSString *title;
+@property(nonatomic, copy) NSString *context;
+@property(nonatomic, copy) NSString *haystack;
+@end
+
+SM_SETTINGS_HIDDEN NSArray<SmSearchItem *> *sm_settings_search_filter(SmSettingsModel *m, NSString *query);
 
 typedef NS_ENUM(NSInteger, SmSettingsModalKind) {
     SmSettingsModalNone = 0,
     SmSettingsModalSearch = 1,
     SmSettingsModalFilter = 2,
 };
+
+@interface SmSettingsModalView : NSView <NSTextFieldDelegate>
+@property(nonatomic, weak) SmSettingsRootView *root;
+@property(nonatomic, assign) SmSettingsModalKind kind;
+@property(nonatomic, assign) BOOL previewMode;
+@property(nonatomic, copy) NSString *query;
+@property(nonatomic, strong) NSArray<SmSearchItem *> *results;
+@property(nonatomic, assign) NSInteger selected;
+@property(nonatomic, assign) NSInteger hoverRow;
+@property(nonatomic, copy) NSString *hoverKey;
+@property(nonatomic, strong) NSTextField *field;
+/* Edit mode: the rule whose filter changes. Add mode: nil, with the app and target below. */
+@property(nonatomic, strong) SmSettingsRule *rule;
+@property(nonatomic, copy) NSString *bundleId;
+@property(nonatomic, assign) uint8_t addAction;
+@property(nonatomic, assign) uint8_t addWorkspace;
+@property(nonatomic, assign) BOOL duplicate;
+@property(nonatomic, strong) NSTrackingArea *trackingArea;
+- (void)installFieldIfNeeded;
+/* Restyles the field and its live field editor (text, caret, placeholder) from `root.pal`. */
+- (void)applyFieldStyle;
+- (void)relayout;
+- (void)refilter;
+@end
+
+/* ------------------------------------------------------------------------- */
+/* Root view & window (`settings/root_view.m`, `settings.m`)                 */
+/* ------------------------------------------------------------------------- */
 
 @interface SmSettingsRootView : NSView
 @property(nonatomic, strong) SmSettingsModel *model;
@@ -743,6 +840,7 @@ typedef NS_ENUM(NSInteger, SmSettingsModalKind) {
 @property(nonatomic, strong) SmSettingsPaneView *paneView;
 @property(nonatomic, assign) SmSettingsModalKind modalKind;
 
+- (instancetype)initWithFrame:(NSRect)frame previewMode:(BOOL)preview;
 - (void)applyModel:(SmSettingsModel *)model opening:(BOOL)opening;
 - (void)selectPane:(NSInteger)pane notify:(BOOL)notify;
 - (void)relayoutChildren;
@@ -758,4 +856,7 @@ typedef NS_ENUM(NSInteger, SmSettingsModalKind) {
 - (void)updateEdgeFades;
 /* Rebuilds Rules after a deferred app launch/quit once interaction and modals end. */
 - (void)flushPendingRulesRefresh;
+- (void)cancelInteraction;
+- (void)clearHover;
+- (void)resetForClose;
 @end

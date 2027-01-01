@@ -33,12 +33,7 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
                                              blue:1.0
                                             alpha:kSmDragBorderAlpha].CGColor;
     layer.contentsScale = MAX(1.0, contentsScale);
-    layer.actions = @{
-        @"position": NSNull.null,
-        @"bounds": NSNull.null,
-        @"opacity": NSNull.null,
-        @"cornerRadius": NSNull.null,
-    };
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 

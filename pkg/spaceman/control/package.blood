@@ -1,7 +1,7 @@
 /// Local Unix-domain control socket (`control.sock` and `control.lock`, mode `0600`) with bounded
 /// 4 KiB newline-framed requests and non-blocking `std.sys.Poll` multiplexing.
 /// Declares `.Net` solely because `std.sys.Unix` and `std.sys.Net.shutdown_write` require it in
-/// Blood `v0.0.26`. Zero FFI, zero unsafe.
+/// Blood `v0.0.27`. Zero FFI, zero unsafe.
 Package {
     name: "spaceman.control"
     version: "0.3.11"

@@ -93,65 +93,6 @@ validate_release_version() {
     "$dev_bin" check-version "$version" || exit 1
 }
 
-validate_release_env() {
-    local target="$1"
-    local unsigned="${SPACEMAN_RELEASE_UNSIGNED:-}"
-    local channel="${SPACEMAN_RELEASE_CHANNEL:-}"
-    local version="${SPACEMAN_RELEASE_VERSION:-}"
-    local build_number="${SPACEMAN_BUILD_NUMBER:-}"
-
-    case "$unsigned" in
-        ""|1) ;;
-        *)
-            echo "SPACEMAN_RELEASE_UNSIGNED must be 1 or unset, not '$unsigned'." >&2
-            exit 1
-            ;;
-    esac
-
-    if [ "$target" = "dev" ] || [ "$target" = "previews" ]; then
-        if [ -n "$channel" ] || [ -n "$version" ] || [ -n "$build_number" ]; then
-            echo "SPACEMAN_RELEASE_CHANNEL, SPACEMAN_RELEASE_VERSION, and SPACEMAN_BUILD_NUMBER are not allowed for $target builds." >&2
-            exit 1
-        fi
-        return 0
-    fi
-
-    case "$channel" in
-        ""|beta|stable|dev) ;;
-        *)
-            echo "invalid SPACEMAN_RELEASE_CHANNEL: '$channel' (expected beta, stable, or dev)." >&2
-            exit 1
-            ;;
-    esac
-
-    if [ -n "$build_number" ]; then
-        local build_re='^[1-9][0-9]*$'
-        case "$build_number" in
-            *$'\n'*)
-                echo "invalid SPACEMAN_BUILD_NUMBER: '$build_number' (expected positive integer without leading zeros)." >&2
-                exit 1
-                ;;
-        esac
-        if ! (LC_ALL=C; [[ "$build_number" =~ $build_re ]]); then
-            echo "invalid SPACEMAN_BUILD_NUMBER: '$build_number' (expected positive integer without leading zeros)." >&2
-            exit 1
-        fi
-    fi
-
-    if [ -n "$channel" ] && [ -z "$version" ]; then
-        echo "SPACEMAN_RELEASE_CHANNEL requires SPACEMAN_RELEASE_VERSION." >&2
-        exit 1
-    fi
-    if [ -z "$channel" ] && [ -n "$version" ]; then
-        echo "SPACEMAN_RELEASE_VERSION requires SPACEMAN_RELEASE_CHANNEL." >&2
-        exit 1
-    fi
-    if [ -n "$build_number" ] && [ -z "$channel" ]; then
-        echo "SPACEMAN_BUILD_NUMBER requires SPACEMAN_RELEASE_CHANNEL." >&2
-        exit 1
-    fi
-}
-
 resolve_signing_identity() {
     local identity="${SPACEMAN_CODESIGN_IDENTITY:-}"
     if [ -z "$identity" ]; then
@@ -176,20 +117,16 @@ resolve_signing_identity() {
 }
 
 build_tools_local() {
-    spaceman_find_blood "$root" "build-macos.sh"
+    spaceman_bootstrap_blood "$root" "build-macos.sh"
     local blood="$SPACEMAN_BLOOD_BIN"
-    export BLOOD_TOOLCHAIN=local
 
     local deployment_target sdk_version
-    deployment_target="$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$root/app/Info.plist")"
+    deployment_target="$(spaceman_plist_value LSMinimumSystemVersion "$root/app/Info.plist")"
     sdk_version="$(/usr/bin/xcrun --sdk macosx --show-sdk-version)"
 
     local build_dir="$root/.build/macos-tools"
     mkdir -p "$build_dir" "$root/out"
     rm -f "$build_dir/spaceman-dev" "$build_dir/spaceman-dev.deployment-target"
-    cd "$root"
-    "$blood" --version >&2
-    "$blood" pkg fetch >&2
     "$blood" build spaceman_dev.main -o "$build_dir/spaceman-dev" >&2
 
     local patched="$build_dir/spaceman-dev.deployment-target"
@@ -203,17 +140,16 @@ build_tools_local() {
 
 build_bundle_local() {
     local flavor="$1"
-    validate_release_env "$flavor"
+    spaceman_validate_release_env "$flavor" || exit 1
     validate_release_version
     local release_channel="${SPACEMAN_RELEASE_CHANNEL:-}"
     local release_version="${SPACEMAN_RELEASE_VERSION:-}"
     local build_number="${SPACEMAN_BUILD_NUMBER:-}"
-    spaceman_find_blood "$root" "build-macos.sh"
+    spaceman_bootstrap_blood "$root" "build-macos.sh"
     local blood="$SPACEMAN_BLOOD_BIN"
-    export BLOOD_TOOLCHAIN=local
 
     local deployment_target sdk_version
-    deployment_target="$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$root/app/Info.plist")"
+    deployment_target="$(spaceman_plist_value LSMinimumSystemVersion "$root/app/Info.plist")"
     sdk_version="$(/usr/bin/xcrun --sdk macosx --show-sdk-version)"
 
     local build_dir="$root/.build/macos-$flavor"
@@ -236,9 +172,6 @@ build_bundle_local() {
     mkdir -p "$build_dir" "$root/out"
     rm -f "$build_dir/spaceman" "$build_dir/spaceman-agent" \
         "$build_dir/spaceman.deployment-target" "$build_dir/spaceman-agent.deployment-target"
-    cd "$root"
-    "$blood" --version >&2
-    "$blood" pkg fetch >&2
     "$blood" build spaceman_cli.main -o "$build_dir/spaceman" "${build_flags[@]+"${build_flags[@]}"}" >&2
     "$blood" build spaceman_agent.main -o "$build_dir/spaceman-agent" "${build_flags[@]+"${build_flags[@]}"}" >&2
 
@@ -283,11 +216,7 @@ build_bundle_local() {
         /usr/bin/plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes.0 -string "$url_scheme" "$bundle/Contents/Info.plist"
         /usr/bin/plutil -replace SUEnableAutomaticChecks -bool false "$bundle/Contents/Info.plist"
     elif [ "$flavor" = "release" ] && [ -n "$release_channel" ]; then
-        /usr/bin/plutil -replace CFBundleShortVersionString -string "$release_version" "$bundle/Contents/Info.plist"
-        /usr/bin/plutil -replace SpacemanReleaseChannel -string "$release_channel" "$bundle/Contents/Info.plist"
-        if [ -n "$build_number" ]; then
-            /usr/bin/plutil -replace CFBundleVersion -string "$build_number" "$bundle/Contents/Info.plist"
-        fi
+        spaceman_stamp_release_plist "$bundle/Contents/Info.plist" "$release_channel" "$release_version" "$build_number" || exit 1
     fi
 
     /usr/bin/xcrun actool "$root/app/AppIcon.icon" \
@@ -350,7 +279,7 @@ case "$mode" in
         printf '%s\n' "$built_bundle"
         ;;
     release)
-        validate_release_env release
+        spaceman_validate_release_env release || exit 1
         resolved_identity=""
         if [ "${SPACEMAN_RELEASE_UNSIGNED:-}" != "1" ]; then
             resolve_signing_identity
@@ -369,12 +298,8 @@ case "$mode" in
         printf '%s\n' "$built_tools"
         ;;
     test)
-        spaceman_find_blood "$root" "build-macos.sh"
+        spaceman_bootstrap_blood "$root" "build-macos.sh"
         blood="$SPACEMAN_BLOOD_BIN"
-        export BLOOD_TOOLCHAIN=local
-        cd "$root"
-        "$blood" --version >&2
-        "$blood" pkg fetch
         "$blood" check
         "$blood" test "${extra_args[@]+"${extra_args[@]}"}"
         ;;
