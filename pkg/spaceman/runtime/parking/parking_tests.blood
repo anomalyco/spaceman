@@ -1212,11 +1212,10 @@ test "parking: repark_drifted_window escalation matches edge-straddling window a
 
         // Unmatched (no visible workspace covers it): throttles so a second call stays quiet.
         let no_visible: Vec<ResolvedWorkspace> = []
+        let drifted = DriftedWindow { window: win, original, output: main }
         assert repark_drifted_window(
             mut runtime,
-            win,
-            original,
-            main,
+            drifted,
             context,
             server_frames,
             no_visible.view_of(),
@@ -1225,9 +1224,7 @@ test "parking: repark_drifted_window escalation matches edge-straddling window a
         assert ParkingSuite.count_logs("re-park escalation") == 1
         assert repark_drifted_window(
             mut runtime,
-            win,
-            original,
-            main,
+            drifted,
             context,
             server_frames,
             no_visible.view_of(),
@@ -1239,9 +1236,7 @@ test "parking: repark_drifted_window escalation matches edge-straddling window a
             Backend.TestControl.advance(spaceman.duration_from_secs(3))
             assert repark_drifted_window(
                 mut runtime,
-                win,
-                original,
-                main,
+                drifted,
                 context,
                 server_frames,
                 no_visible.view_of(),
@@ -1256,9 +1251,7 @@ test "parking: repark_drifted_window escalation matches edge-straddling window a
         let visible = visible_workspaces(runtime, outputs)
         let _ = repark_drifted_window(
             mut runtime,
-            win,
-            original,
-            main,
+            drifted,
             context,
             server_frames,
             visible.view_of(),
@@ -1363,9 +1356,10 @@ test "parking: stale parked unreadable title logs once and still logs first move
         let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
         let already_rescued = std.BTreeSet.new<u32>()
 
-        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        let server_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(server_frames)
+        recover_stale_parked_windows(mut runtime, outputs, server_view, parked_before, already_rescued)
         Backend.TestControl.advance(spaceman.duration_from_secs(60))
-        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        recover_stale_parked_windows(mut runtime, outputs, server_view, parked_before, already_rescued)
         assert ParkingSuite.count_logs("title unreadable for its rules") == 1
 
         // Once the title resolves to a non-ignored window, the first move attempt is still logged.
@@ -1380,8 +1374,81 @@ test "parking: stale parked unreadable title logs once and still logs first move
             )
         }
         Backend.TestControl.advance(spaceman.duration_from_secs(60))
-        recover_stale_parked_windows(mut runtime, outputs, server_frames, parked_before, already_rescued)
+        recover_stale_parked_windows(mut runtime, outputs, server_view, parked_before, already_rescued)
         assert ParkingSuite.count_logs("recover stale parked window:") == 1
+    }
+}
+
+test "parking: stale parked backoff and ignore caches survive unreadable window server snapshot" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let retrying = test_window(91)
+        let ignored = test_window(92)
+        let retrying_edge = test_main_parked_frame(test_frame(50))
+        let ignored_edge = test_main_parked_frame(test_frame(60))
+        fake_update_state { mut s =>
+            s.frames.insert(retrying, retrying_edge)
+            s.frames.insert(ignored, ignored_edge)
+            s.rule_probes.insert(
+                retrying.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .None
+                    resolved: false
+                },
+            )
+            s.rule_probes.insert(
+                ignored.window_id,
+                WindowRuleProbe {
+                    bundle_id: "com.example.Test"
+                    title: .Some("Keep")
+                    resolved: true
+                },
+            )
+        }
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Keep'\naction = 'ignore'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let server_frames = ParkingSuite.require_server_frames()
+        let server_view: Option<view std.BTreeMap<u32, spaceman.Rect>> = .Some(server_frames)
+        let parked_before = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+        let already_rescued = std.BTreeSet.new<u32>()
+
+        recover_stale_parked_windows(mut runtime, outputs, server_view, parked_before, already_rescued)
+        let .Some(recorded_failure) = runtime.unmovable_stale.windows.get_cloned(retrying.window_id) else {
+            assert false
+            return
+        }
+        assert recorded_failure.attempts == 1u32
+        assert runtime.unmovable_stale.ignored.get_cloned(ignored.window_id) == .Some(ignored_edge)
+
+        // Direct `.None` snapshot must not clear retry-backoff or ignore verdicts.
+        recover_stale_parked_windows(mut runtime, outputs, .None, parked_before, already_rescued)
+        assert runtime.unmovable_stale.windows.get_cloned(retrying.window_id) == .Some(recorded_failure)
+        assert runtime.unmovable_stale.ignored.get_cloned(ignored.window_id) == .Some(ignored_edge)
+
+        // A full cycle whose `window_server_frames()` returns `.None` must preserve both caches too.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = true
+        }
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: []
+        }))
+        assert (try cycle_workspace(mut runtime, outputs.clone())) is .Ok(_)
+        assert runtime.unmovable_stale.windows.get_cloned(retrying.window_id) == .Some(recorded_failure)
+        assert runtime.unmovable_stale.ignored.get_cloned(ignored.window_id) == .Some(ignored_edge)
+
+        // Once the snapshot is readable again, the still-active backoff and ignore verdict hold.
+        fake_update_state { mut s =>
+            s.server_snapshot_unavailable = false
+        }
+        recover_stale_parked_windows(mut runtime, outputs, server_view, parked_before, already_rescued)
+        assert runtime.unmovable_stale.windows.get_cloned(retrying.window_id) == .Some(recorded_failure)
+        assert runtime.unmovable_stale.ignored.get_cloned(ignored.window_id) == .Some(ignored_edge)
+        assert ParkingSuite.count_logs("title unreadable for its rules") == 1
     }
 }
 

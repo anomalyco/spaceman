@@ -99,8 +99,8 @@ pub fn HotkeyPlan.build(
             && is_built_in_chord(binding.chord, shortcuts.modifier, named)
         {
             builder.unbound.push((
-                HotkeyPlan.logical_key(binding.chord.key),
-                HotkeyPlan.carbon_modifiers(binding.chord.modifiers),
+                shortcut_logical_key(binding.chord.key),
+                hotkey_carbon_modifiers(binding.chord.modifiers),
             ))
             continue
         }
@@ -111,7 +111,7 @@ pub fn HotkeyPlan.build(
             mut builder,
             layout,
             workspaces,
-            HotkeyPlan.carbon_modifiers(shortcuts.modifier),
+            hotkey_carbon_modifiers(shortcuts.modifier),
         )
     }
     if shortcuts.scratchpad {
@@ -157,7 +157,7 @@ pub fn HotkeyPlan.warnings(plan: HotkeyPlan) -> [str] from { plan } {
 /// The virtual key and Carbon modifiers `chord` is pressed as on `layout`: the key a shortcut
 /// with nothing else on it registers. `.None` when the layout has no key for it.
 pub fn HotkeyPlan.key_press(layout: KeyboardLayout, chord: Chord) -> Option<(u32, u32)> {
-    let .Ok(candidates) = (try layout.candidates(HotkeyPlan.logical_key(chord.key))) else {
+    let .Ok(candidates) = (try layout.candidates(shortcut_logical_key(chord.key))) else {
         return .None
     }
     if candidates.is_empty() {
@@ -165,7 +165,7 @@ pub fn HotkeyPlan.key_press(layout: KeyboardLayout, chord: Chord) -> Option<(u32
     }
     let key = candidates[0]
     let shift: u32 = if key.shift { SHIFT_KEY } else { 0 }
-    .Some((key.key_code, HotkeyPlan.carbon_modifiers(chord.modifiers) | shift))
+    .Some((key.key_code, hotkey_carbon_modifiers(chord.modifiers) | shift))
 }
 
 /// The worker action a `[shortcuts]` command queues.
@@ -259,114 +259,25 @@ priv fn HotkeyPlan.push_defaults(
             "move window to workspace $workspace",
         )
     }
-    let directions: [(std.text.Char, Direction, str); 4] = [
-        (std.text.Char('h'), .Left, "left"),
-        (std.text.Char('j'), .Down, "down"),
-        (std.text.Char('k'), .Up, "up"),
-        (std.text.Char('l'), .Right, "right"),
-    ]
-    for (character, direction, name) in directions {
-        if HotkeyPlan.contains_char(claimed_letters, character) {
-            continue
+    for entry in BUILT_IN_ACTION_DEFAULTS {
+        let command = match try Shortcuts.Command.parse(entry.command) {
+            .Ok(.Some(parsed)) => parsed
+            .Ok(.None) | .Err(_) => continue
         }
-        PlanBuilder.push(
+        let modifiers = match entry.shift {
+            .Base => base
+            .Shifted => base | SHIFT_KEY
+        }
+        PlanBuilder.push_if_unclaimed(
             mut builder,
             layout,
-            .Character(character),
-            base,
-            .Focus(direction),
-            "focus $name",
-        )
-        PlanBuilder.push(
-            mut builder,
-            layout,
-            .Character(character),
-            base | SHIFT_KEY,
-            .Reorder(direction),
-            "move window $name",
+            claimed_letters,
+            shortcut_logical_key(entry.key),
+            modifiers,
+            command.to_worker_action(),
+            command.description(),
         )
     }
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('f')),
-        base | SHIFT_KEY,
-        .ToggleFullscreenLayout,
-        "toggle fullscreen layout",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Semantic(.Space),
-        base | SHIFT_KEY,
-        .ToggleFloat,
-        "toggle floating window",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('/')),
-        base,
-        .ToggleLayout,
-        "toggle layout",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('`')),
-        base,
-        .CycleFocus,
-        "cycle workspace windows",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('`')),
-        base | SHIFT_KEY,
-        .CycleFocusPrevious,
-        "cycle workspace windows backward",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Semantic(.Tab),
-        base,
-        .WorkspaceBackAndForth,
-        "workspace back-and-forth",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Semantic(.Tab),
-        base | SHIFT_KEY,
-        .MoveWorkspaceToDisplay(.Next),
-        "move workspace to next display",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('-')),
-        base,
-        .Resize(.Shrink),
-        "shrink layout",
-    )
-    PlanBuilder.push_if_unclaimed(
-        mut builder,
-        layout,
-        claimed_letters,
-        .Character(std.text.Char('=')),
-        base,
-        .Resize(.Grow),
-        "grow layout",
-    )
 }
 
 /// The Scratchpad Lab's shortcuts, planned only while `[labs] scratchpad` is on so a default
@@ -391,7 +302,8 @@ priv fn HotkeyPlan.push_scratchpad(mut builder: PlanBuilder, layout: KeyboardLay
     )
 }
 
-priv fn HotkeyPlan.logical_key(key: Key) -> LogicalKey {
+/// Maps a parsed shortcut `Key` to the `LogicalKey` queried against a `KeyboardLayout`.
+priv fn shortcut_logical_key(key: Key) -> LogicalKey {
     match key {
         .Character(character) => .Character(character)
         .Number(number) => .Semantic(.Workspace(number))
@@ -405,10 +317,6 @@ priv fn HotkeyPlan.logical_key(key: Key) -> LogicalKey {
 
 /// Package-internal helper converting `Modifiers` into Carbon hotkey modifier bits.
 priv fn hotkey_carbon_modifiers(modifiers: Modifiers) -> u32 {
-    HotkeyPlan.carbon_modifiers(modifiers)
-}
-
-priv fn HotkeyPlan.carbon_modifiers(modifiers: Modifiers) -> u32 {
     let bits: u32 = 0
     if modifiers.command { bits |= COMMAND_KEY }
     if modifiers.control { bits |= CONTROL_KEY }
@@ -454,14 +362,14 @@ priv fn PlanBuilder.push_binding(
     enabled: [WorkspaceId],
 ) {
     let source = binding.source
-    let candidates = match try layout.candidates(HotkeyPlan.logical_key(binding.chord.key)) {
+    let candidates = match try layout.candidates(shortcut_logical_key(binding.chord.key)) {
         .Ok(found) => found
         .Err(error) => {
             builder.warnings.push("skipped shortcut $source: ${error.to_str()}")
             return
         }
     }
-    let base = HotkeyPlan.carbon_modifiers(binding.chord.modifiers)
+    let base = hotkey_carbon_modifiers(binding.chord.modifiers)
     let chosen: Option<(u32, u32)> = .None
     for candidate in candidates {
         let shift: u32 = if candidate.shift { SHIFT_KEY } else { 0 }

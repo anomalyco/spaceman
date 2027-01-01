@@ -200,16 +200,31 @@ priv fn ordered_out_tab_awaits_successor(
     true
 }
 
+@derive(Copy, Eq, Show)
+priv enum OmissionSiblingProbe {
+    Eligible
+    Ineligible
+}
+
+/// Target window and probe eligibility for an ordered-out omission check.
+@derive(Copy, Eq, Show)
+priv struct OrderedOutWindow {
+    priv workspace: spaceman.WorkspaceId
+    priv window: spaceman.PhysicalWindowId
+    priv sibling_probe: OmissionSiblingProbe
+    priv now: std.time.Instant
+}
+
 priv fn Omission.ordered_out_window_is_settling(
     mut runtime: WorkspaceRuntime,
-    workspace: spaceman.WorkspaceId,
-    window: spaceman.PhysicalWindowId,
-    sibling_visible_without_drag: bool,
+    target: OrderedOutWindow,
     server_frames: std.BTreeMap<u32, spaceman.Rect>,
-    now: std.time.Instant,
     mut close_recheck: Option<std.time.Instant>,
     mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
 ) -> bool needs { Backend } {
+    let workspace = target.workspace
+    let window = target.window
+    let now = target.now
     // A synthesized empty app snapshot retires every slot for that app on this workspace. Limit
     // early confirmation to one bound tile, and leave native tab replacement to its settling
     // policy.
@@ -230,7 +245,7 @@ priv fn Omission.ordered_out_window_is_settling(
         .Some(bundle) => bundle != "com.mitchellh.ghostty"
         .None => false
     }
-    let probe = sibling_visible_without_drag
+    let probe = target.sibling_probe is .Eligible
         && !park_table_contains(runtime.parked, window)
         && owned_count == 1
         && first_bound == .Some(window)
@@ -780,13 +795,12 @@ priv fn apps_with_window_server_evidence(
             let _ = apps.insert(window.app)
             continue
         }
+        let sibling_probe: OmissionSiblingProbe =
+            if sibling_on_screen && !observation.mouse_down { .Eligible } else { .Ineligible }
         if Omission.ordered_out_window_is_settling(
             mut runtime,
-            workspace,
-            window,
-            sibling_on_screen && !observation.mouse_down,
+            OrderedOutWindow { workspace, window, sibling_probe, now },
             server,
-            now,
             mut close_recheck,
             mut window_owners,
         ) {

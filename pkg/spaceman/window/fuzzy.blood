@@ -118,20 +118,10 @@ priv fn strip_unread_counters(raw: str) -> str {
         let code: u32 = ch
         if code == '(' || code == '[' {
             let close: u32 = if code == '(' { ')' } else { ']' }
-            let close_idx: Option<u64> = for j in (i + 1)..chars.len() {
-                let candidate: u32 = chars[j]
-                if candidate == close {
-                    break .Some(j)
-                }
-            } else {
-                .None
-            }
-            if close_idx is .Some(end_idx) {
-                if is_unread_counter(chars, i + 1, end_idx) {
-                    std.text.push_byte(mut out, ' ')
-                    i = end_idx + 1
-                    continue
-                }
+            if find_unread_counter_end(chars, i + 1, close) is .Some(end_idx) {
+                std.text.push_byte(mut out, ' ')
+                i = end_idx + 1
+                continue
             }
         }
         std.text.push_char(mut out, ch)
@@ -140,28 +130,41 @@ priv fn strip_unread_counters(raw: str) -> str {
     collapse_unicode_whitespace(out)
 }
 
-priv fn is_unread_counter(chars: [std.text.Char], start: u64, end: u64) -> bool {
-    let trimmed: Vec<std.text.Char> = []
-    for idx in start..end {
-        let ch = chars[idx]
-        if !std.text.is_whitespace(ch) {
-            trimmed.push(ch)
+/// Returns the index of the matching `close` bracket when `chars[start..]`
+/// holds a valid unread counter (1 to 3 ASCII digits with an optional trailing
+/// `+`, ignoring Unicode whitespace). Stops on the first disallowed character
+/// (including another opening bracket) so `strip_unread_counters` stays
+/// strictly linear in `chars.len()`.
+priv fn find_unread_counter_end(chars: [std.text.Char], start: u64, close: u32) -> Option<u64> {
+    let digits: u64 = 0
+    let saw_plus = false
+    for j in start..chars.len() {
+        let ch = chars[j]
+        let code: u32 = ch
+        if code == close {
+            return if digits >= 1 { .Some(j) } else { .None }
+        }
+        if std.text.is_whitespace(ch) {
+            continue
+        }
+        if saw_plus {
+            return .None
+        }
+        if code == '+' {
+            if digits == 0 {
+                return .None
+            }
+            saw_plus = true
+        } else if is_ascii_digit_char(ch) {
+            if digits == 3 {
+                return .None
+            }
+            digits += 1
+        } else {
+            return .None
         }
     }
-    if trimmed.is_empty() {
-        return false
-    }
-    let last_code: u32 = trimmed[trimmed.len() - 1]
-    let digit_len = if last_code == '+' { trimmed.len() - 1 } else { trimmed.len() }
-    if digit_len < 1 || digit_len > 3 {
-        return false
-    }
-    for idx in 0..digit_len {
-        if !is_ascii_digit_char(trimmed[idx]) {
-            return false
-        }
-    }
-    true
+    .None
 }
 
 priv fn split_title_segments(cleaned: str) -> Vec<str> {

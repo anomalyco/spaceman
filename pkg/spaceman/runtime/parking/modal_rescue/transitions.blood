@@ -76,17 +76,58 @@ priv fn switch_for_offscreen_modal(
     )?
 }
 
+/// Window sets participating in a completed workspace switch's modal rescue and focus handoff.
+@derive(Eq, Show)
+priv struct SwitchModalWindows {
+    priv parked_outgoing: Vec<spaceman.PhysicalWindowId>
+    priv restored: Vec<spaceman.PhysicalWindowId>
+    priv live_incoming: Vec<spaceman.PhysicalWindowId>
+}
+
+/// Focus snapshot and explicit modal target entering `focus_after_switch_modals` (exceeds the
+/// 64-byte `Copy` budget).
+@derive(Eq, Show)
+priv struct SwitchModalFocus {
+    priv workspace: spaceman.WorkspaceId
+    priv offscreen_modal: Option<spaceman.PhysicalWindowId>
+    priv reported_focused_before: Option<spaceman.PhysicalWindowId>
+    priv frontmost_before: Option<spaceman.AppInstanceId>
+}
+
+/// Rollback blocking-modal rescue inputs after a failed switch, workspace move, or Scratchpad
+/// summon.
+@derive(Eq, Show)
+priv struct BlockingModalRescue {
+    priv windows: Vec<spaceman.PhysicalWindowId> = []
+    priv required_in: Option<Vec<spaceman.PhysicalWindowId>> = .None
+    priv exclude: Vec<spaceman.PhysicalWindowId> = []
+    priv offscreen_modal: Option<spaceman.PhysicalWindowId> = .None
+    priv output: spaceman.Rect
+}
+
+/// Window sets and display endpoints for reconciling modals after moving a workspace.
+@derive(Eq, Show)
+priv struct MovedWorkspaceModals {
+    priv restored_source: Vec<spaceman.PhysicalWindowId>
+    priv restored_moved_floating: Vec<spaceman.PhysicalWindowId>
+    priv parked_displaced: Vec<spaceman.PhysicalWindowId>
+    priv moved_workspace: spaceman.WorkspaceId
+    priv source_output: spaceman.Rect
+    priv target_output: spaceman.Rect
+}
+
 /// Rescues off-screen modals for apps whose windows were restored during a workspace switch
 /// (plus an explicit off-screen modal follow target, if any), returning `(rescued_ids, failed)`.
 priv fn rescue_switch_modals(
     mut runtime: WorkspaceRuntime,
-    parked_outgoing: [spaceman.PhysicalWindowId],
-    restored: [spaceman.PhysicalWindowId],
-    live_incoming: [spaceman.PhysicalWindowId],
+    windows: SwitchModalWindows,
     offscreen_modal: Option<spaceman.PhysicalWindowId>,
     output: spaceman.Rect,
     outputs: DisplayOutputs,
 ) -> (std.BTreeSet<u32>, u64) needs { Backend } {
+    let parked_outgoing = windows.parked_outgoing.view_of()
+    let restored = windows.restored.view_of()
+    let live_incoming = windows.live_incoming.view_of()
     prune_parked_app_dialogs(mut runtime, .Some(outputs))
     for parked in parked_outgoing {
         clear_recently_restored_if_hidden(mut runtime, parked.app, outputs)
@@ -242,19 +283,19 @@ priv fn preserve_rescued_dialog_focus(
 /// reconciles `recently_restored_apps` so rolled-back apps do not linger.
 priv fn rescue_blocking_modals(
     mut runtime: WorkspaceRuntime,
-    windows: [spaceman.PhysicalWindowId],
-    required_in: Option<[spaceman.PhysicalWindowId]>,
-    exclude: [spaceman.PhysicalWindowId],
-    offscreen_modal: Option<spaceman.PhysicalWindowId>,
-    output: spaceman.Rect,
+    request: BlockingModalRescue,
     outputs: DisplayOutputs,
 ) needs { Backend } {
+    let windows = request.windows.view_of()
+    let exclude = request.exclude.view_of()
+    let offscreen_modal = request.offscreen_modal
+    let output = request.output
     let rescue_apps = std.BTreeMap.new<spaceman.AppInstanceId, spaceman.Rect>()
     let eligible_windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
     let filter_parents = std.BTreeSet.new<spaceman.PhysicalWindowId>()
     for window in windows {
-        let allowed = match required_in {
-            .Some(required) => modal_rescue_contains_window(required, window)
+        let allowed = match request.required_in {
+            .Some(required) => modal_rescue_contains_window(required.view_of(), window)
             .None => true
         }
         if allowed
@@ -331,14 +372,15 @@ priv fn rescue_blocking_modals(
 /// on `moved_workspace`.
 priv fn reconcile_moved_workspace_modals(
     mut runtime: WorkspaceRuntime,
-    restored_source: [spaceman.PhysicalWindowId],
-    restored_moved_floating: [spaceman.PhysicalWindowId],
-    parked_displaced: [spaceman.PhysicalWindowId],
-    moved_workspace: spaceman.WorkspaceId,
-    source_output: spaceman.Rect,
-    target_output: spaceman.Rect,
+    moved: MovedWorkspaceModals,
     outputs: DisplayOutputs,
 ) -> u64 needs { Backend } {
+    let restored_source = moved.restored_source.view_of()
+    let restored_moved_floating = moved.restored_moved_floating.view_of()
+    let parked_displaced = moved.parked_displaced.view_of()
+    let moved_workspace = moved.moved_workspace
+    let source_output = moved.source_output
+    let target_output = moved.target_output
     prune_parked_app_dialogs(mut runtime, .Some(outputs))
     for window in parked_displaced {
         clear_recently_restored_if_hidden(mut runtime, window.app, outputs)
@@ -387,16 +429,18 @@ priv fn reconcile_moved_workspace_modals(
 /// rescue transiently failed.
 priv fn focus_after_switch_modals(
     mut runtime: WorkspaceRuntime,
-    workspace: spaceman.WorkspaceId,
-    live_incoming: [spaceman.PhysicalWindowId],
-    restored: [spaceman.PhysicalWindowId],
-    parked_outgoing: [spaceman.PhysicalWindowId],
-    offscreen_modal: Option<spaceman.PhysicalWindowId>,
+    windows: SwitchModalWindows,
+    focus: SwitchModalFocus,
     rescued_dialogs: std.BTreeSet<u32>,
-    reported_focused_before: Option<spaceman.PhysicalWindowId>,
-    frontmost_before: Option<spaceman.AppInstanceId>,
     outputs: DisplayOutputs,
 ) -> WorkspaceFocusOutcome needs { Backend } {
+    let workspace = focus.workspace
+    let live_incoming = windows.live_incoming.view_of()
+    let restored = windows.restored.view_of()
+    let parked_outgoing = windows.parked_outgoing.view_of()
+    let offscreen_modal = focus.offscreen_modal
+    let reported_focused_before = focus.reported_focused_before
+    let frontmost_before = focus.frontmost_before
     let incoming_modal_reported = match reported_focused_before {
         .Some(reported) => if offscreen_modal == .Some(reported) {
             true

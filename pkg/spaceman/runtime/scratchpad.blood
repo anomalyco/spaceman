@@ -222,15 +222,9 @@ priv fn summon_scratchpad(
         outcome => {
             commit_unpark(mut runtime, move pending_unpark)
             if outcome is .Unavailable {
-                let single: Vec<spaceman.PhysicalWindowId> = [window]
-                let empty_windows: Vec<spaceman.PhysicalWindowId> = []
                 rescue_blocking_modals(
                     mut runtime,
-                    single.view_of(),
-                    .None,
-                    empty_windows.view_of(),
-                    .None,
-                    target.output,
+                    BlockingModalRescue { windows: [window], output: target.output },
                     outputs,
                 )
             }

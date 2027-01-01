@@ -239,9 +239,7 @@ priv fn agent_drain_controls(
             .Resume => {
                 if agent.exit_intent.is_some() {
                     .Err("Spaceman agent is stopping")
-                } else if worker_dispatch_is_restoring_or_pending(agent.worker)
-                    && !worker_dispatch_is_pause_retry_due(agent.worker)
-                {
+                } else if worker_dispatch_blocks_resume(agent.worker) {
                     .Err("windows are still being restored")
                 } else if agent.automatic {
                     .Ok("already automatic")

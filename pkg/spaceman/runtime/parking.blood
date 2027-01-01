@@ -184,19 +184,28 @@ priv fn is_expose_thumbnail(
         && !(displays.any { display => display.contains_center(server) })
 }
 
+/// A parked window paired with its recorded recovery frame and fallback display.
+@derive(Copy, Eq, Show)
+priv struct DriftedWindow {
+    priv window: spaceman.PhysicalWindowId
+    priv original: spaceman.Rect
+    priv output: spaceman.Rect
+}
+
 /// A parked window observed on-screen in the background re-asserted its saved
 /// bounds (Electron does this on screen-parameter changes). Push it back to its
 /// parked spot; the recovery frame is already recorded. A frontmost app's
 /// window is left for heal to re-home instead.
 priv fn repark_drifted_window(
     mut runtime: WorkspaceRuntime,
-    window: spaceman.PhysicalWindowId,
-    original: spaceman.Rect,
-    output: spaceman.Rect,
+    drifted: DriftedWindow,
     context: ParkContext,
     server_frames: std.BTreeMap<u32, spaceman.Rect>,
     visible: [ResolvedWorkspace],
 ) -> Option<spaceman.WorkspaceId> needs { Backend } {
+    let window = drifted.window
+    let original = drifted.original
+    let output = drifted.output
     if park_table_awaits_display(runtime.parked, window) {
         return .None
     }
@@ -420,11 +429,10 @@ priv fn park_inactive(
             continue
         }
         if park_table_get(runtime.parked, window) is .Some(original) {
+            let drifted = DriftedWindow { window, original, output: outputs.main().frame }
             if repark_drifted_window(
                 mut runtime,
-                window,
-                original,
-                outputs.main().frame,
+                drifted,
                 context,
                 server_frames,
                 visible,
@@ -464,11 +472,10 @@ priv fn park_inactive(
             {
                 continue
             }
+            let drifted = DriftedWindow { window, original, output }
             if repark_drifted_window(
                 mut runtime,
-                window,
-                original,
-                output,
+                drifted,
                 context,
                 server_frames,
                 visible,

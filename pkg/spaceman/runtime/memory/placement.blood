@@ -1,0 +1,74 @@
+/// Recent window-placement tracking and hand-move correction learning for window memory.
+namespace spaceman.runtime
+
+/// Remember why a newly seen window landed on `workspace`.
+priv fn note_placement(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.PlacementSource,
+    workspace: spaceman.WorkspaceId,
+) needs { Backend } {
+    let now = Backend.now()
+    let limit = spaceman.correction_window()
+    let tracked = runtime.memory.placements.keys_cloned()
+    for key in tracked {
+        let keep = match runtime.memory.placements.get_cloned(key) {
+            .Some(placement) => spaceman.duration_lt(
+                spaceman.elapsed_since(placement.at, now),
+                limit,
+            )
+            .None => false
+        }
+        if !keep {
+            let _ = runtime.memory.placements.remove(key)
+        }
+    }
+    runtime.memory.placements.insert(
+        window,
+        RecordedPlacement { source, workspace, at: now },
+    )
+}
+
+/// The user moved `window` from `from` to `to` by hand. Soon after Spaceman placed it there, that
+/// placement was wrong: journal it, and when the window had opened on the active workspace, make
+/// its app return to its remembered placements from now on.
+priv fn note_hand_move(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.WorkspaceId,
+    to: spaceman.WorkspaceId,
+) needs { Backend } {
+    let .Some(placement) = runtime.memory.placements.remove(window) else {
+        return
+    }
+    let elapsed = spaceman.elapsed_since(placement.at, Backend.now())
+    if spaceman.duration_ge(elapsed, spaceman.correction_window()) || placement.workspace != from {
+        return
+    }
+    let bundle_id = runtime_bundle_id(runtime, window.app).unwrap_or("")
+    let after_ms = spaceman.duration_to_ms(elapsed)
+    Backend.log(
+        "wrong placement: $window ($bundle_id, ${placement.source}) moved by hand ${from.to_str()} -> ${to.to_str()} after ${after_ms}ms",
+    )
+    journal_event(
+        mut runtime,
+        .WrongPlacement {
+            bundle_id: bundle_id.clone()
+            window: window.window_id
+            source: placement.source
+            placed: from
+            moved_to: to
+            after_ms
+        },
+    )
+    if placement.source == .Active
+        && memory_is_rememberable_bundle_id(bundle_id)
+        && runtime.memory.memory.mark_returning(bundle_id)
+    {
+        Backend.log("$bundle_id now returns to its remembered workspace on every launch")
+        match try Backend.persist_window_memory(runtime.memory.memory) {
+            .Ok(()) => {}
+            .Err(error) => Backend.log("failed to persist window memory: ${error.to_str()}")
+        }
+    }
+}

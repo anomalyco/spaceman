@@ -18,6 +18,17 @@ priv fn switch_with(
     switch_impl(mut runtime, workspace, move outputs, repeat, origin, .None)?
 }
 
+/// Incoming window sets tracked across the reveal, layout, and park phases of `switch_impl`.
+priv struct SwitchReveal {
+    priv incoming: Vec<spaceman.PhysicalWindowId>
+    priv restored: Vec<spaceman.PhysicalWindowId>
+    priv gone: Vec<spaceman.PhysicalWindowId>
+    priv unreachable: Vec<spaceman.PhysicalWindowId>
+    priv late_floats: Vec<spaceman.PhysicalWindowId>
+    priv set_aside_floats: Vec<spaceman.PhysicalWindowId>
+    priv revealed: Vec<spaceman.PhysicalWindowId>
+}
+
 priv fn switch_impl(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
@@ -42,67 +53,16 @@ priv fn switch_impl(
     let departing_focus = effective_focus(runtime, reported)
     remember_departing_visible_focus(mut runtime, departing_focus, workspace, previous, outputs)
     if previous == workspace {
-        // A repeat press steps from the window the previous press focused, which Accessibility may
-        // not report yet. Every other request trusts the reported focus exactly as before.
-        let focused: Option<spaceman.PhysicalWindowId> = if repeat == .CycleFocus {
-            if holds_empty_choice(mut runtime, reported) {
-                .None
-            } else {
-                resolve_focus(mut runtime, reported)
-            }
-        } else {
-            reported
-        }
-        // A repeat press of the shortcut for the workspace already up and focused walks its tiles.
-        // With focus somewhere else (another display's workspace, an unmanaged window) the press
-        // keeps its old job of bringing focus back to this workspace, and only the press after
-        // that cycles.
-        if repeat == .CycleFocus
-            && focused is .Some(focused_window)
-            && runtime.workspaces.workspace_of_any(focused_window) == .Some(workspace)
-            && cycle_focus_on_repeat(mut runtime, workspace, focused_window, outputs, origin)?
-        {
-            let status = runtime_status(runtime, 0, outputs)
-            status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
-            return status
-        }
-        let windows = shown_focus_candidates(mut runtime, workspace)
-        if runtime.workspaces.deck(workspace).is_monocle()
-            && focused is .Some(focused_window)
-            && runtime.workspaces.workspace_of(focused_window) == .Some(workspace)
-        {
-            runtime.workspaces.remember_focus(workspace, focused_window)
-            focus_tracker_note_shown_focus(mut runtime.focus, focused_window, workspace)
-            record_focused_workspace(mut runtime, workspace)
-            focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
-            let frame = focus_window_frame(mut runtime, focused_window, workspace, output)
-            follow_pointer_to(mut runtime, origin, display_id, output, frame, outputs)
-            persist_workspace_state_if_changed(mut runtime)?
-            let status = runtime_status(runtime, 0, outputs)
-            status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
-            return status
-        }
-        let frontmost = Backend.frontmost_application()
-        // A tile of this workspace that already has focus keeps it; only focus elsewhere moves to
-        // the remembered tile. Pass the raw report so a repeat press while focus is still in flight
-        // keeps the departure guard on the stale window Accessibility reports.
-        let outcome = focus_workspace_entry(
+        return SwitchReveal.reselect_visible(
             mut runtime,
             workspace,
-            windows.view_of(),
+            display_id,
+            output,
             reported,
-            frontmost,
-            .Keep,
+            repeat,
+            origin,
             outputs,
-        )
-        follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
-        // Selecting a workspace that is already up still moves focus there when it lives on another
-        // display, so it belongs in the history.
-        record_focused_workspace(mut runtime, workspace)
-        persist_workspace_state_if_changed(mut runtime)?
-        let status = runtime_status(runtime, 0, outputs)
-        status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
-        return status
+        )?
     }
     // The focus before the switch. A keyboard switch trusts an in-flight focus command over a
     // stale Accessibility report; a selection (menu, HUD, swipe, back-and-forth) remembers the
@@ -145,6 +105,175 @@ priv fn switch_impl(
         .Some(previous),
         outputs,
     )
+    let reveal = SwitchReveal.reveal_incoming(
+        mut runtime,
+        workspace,
+        move incoming,
+        incoming_originals,
+        offscreen_modal,
+        output,
+        outputs,
+    )?
+    let layout = SwitchReveal.layout_incoming(
+        mut runtime,
+        workspace,
+        reveal,
+        incoming_originals,
+        offscreen_modal,
+        output,
+        outputs,
+    )?
+    let parked_done = SwitchReveal.park_outgoing_or_rollback(
+        mut runtime,
+        previous,
+        outgoing.view_of(),
+        reveal,
+        incoming_originals,
+        offscreen_modal,
+        output,
+        outputs,
+    )?
+    let focus_already_in_workspace = (match reported_focused_before {
+        .Some(window) => runtime.workspaces.workspace_of_any(window) == .Some(workspace)
+        .None => false
+    }) || (match frontmost_before {
+        .Some(app) => runtime.workspaces.workspace_for_app(app) == .Some(workspace)
+        .None => false
+    })
+    runtime.workspaces.switch_on(display_id, workspace, .Some(previous))
+    record_focused_workspace(mut runtime, workspace)
+    // Re-read incoming windows after reveal/layout so a tile retired as Gone during restore is
+    // never chosen over a surviving tile (#308).
+    let live_incoming: Vec<spaceman.PhysicalWindowId> = []
+    for window in runtime.workspaces.windows(workspace) {
+        if !reveal.set_aside_floats.contains(window)
+            && !reveal.unreachable.contains(window)
+            && !layout.gone.contains(window)
+            && !layout.unavailable.contains(window)
+            && !reveal.late_floats.contains(window)
+            && !Backend.is_app_accessibility_blocked(window.app)
+        {
+            live_incoming.push(window)
+        }
+    }
+    record_parked_app_dialogs(mut runtime, move departing_dialogs, parked_done.view_of())
+    let modal_windows = SwitchModalWindows {
+        parked_outgoing: move parked_done
+        restored: move reveal.restored
+        live_incoming: move live_incoming
+    }
+    let (rescued_dialogs, rescue_failed) = rescue_switch_modals(
+        mut runtime,
+        modal_windows,
+        offscreen_modal,
+        output,
+        outputs,
+    )
+    let outcome = focus_after_switch_modals(
+        mut runtime,
+        modal_windows,
+        SwitchModalFocus {
+            workspace
+            offscreen_modal
+            reported_focused_before
+            frontmost_before
+        },
+        rescued_dialogs,
+        outputs,
+    )
+    if origin == .Explicit || (origin == .Direct && !focus_already_in_workspace) {
+        follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
+    }
+    persist_workspace_state_if_changed(mut runtime)?
+    let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(switch_started, Backend.now()))
+    Backend.log("switch complete: workspace ${workspace.to_str()} in ${elapsed_ms}ms")
+    let status = runtime_status(runtime, layout.failed + rescue_failed, outputs)
+    status.hud = .Some(hud_for(runtime, workspace, .Workspace, .Some(previous), outputs))
+    status
+}
+
+priv fn SwitchReveal.reselect_visible(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    display_id: str,
+    output: spaceman.Rect,
+    reported: Option<spaceman.PhysicalWindowId>,
+    repeat: RepeatSwitch,
+    origin: CommandOrigin,
+    outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    // A repeat press steps from the window the previous press focused, which Accessibility may
+    // not report yet. Every other request trusts the reported focus exactly as before.
+    let focused: Option<spaceman.PhysicalWindowId> = if repeat == .CycleFocus {
+        if holds_empty_choice(mut runtime, reported) {
+            .None
+        } else {
+            resolve_focus(mut runtime, reported)
+        }
+    } else {
+        reported
+    }
+    // A repeat press of the shortcut for the workspace already up and focused walks its tiles.
+    // With focus somewhere else (another display's workspace, an unmanaged window) the press
+    // keeps its old job of bringing focus back to this workspace, and only the press after
+    // that cycles.
+    if repeat == .CycleFocus
+        && focused is .Some(focused_window)
+        && runtime.workspaces.workspace_of_any(focused_window) == .Some(workspace)
+        && cycle_focus_on_repeat(mut runtime, workspace, focused_window, outputs, origin)?
+    {
+        let status = runtime_status(runtime, 0, outputs)
+        status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+        return status
+    }
+    let windows = shown_focus_candidates(mut runtime, workspace)
+    if runtime.workspaces.deck(workspace).is_monocle()
+        && focused is .Some(focused_window)
+        && runtime.workspaces.workspace_of(focused_window) == .Some(workspace)
+    {
+        runtime.workspaces.remember_focus(workspace, focused_window)
+        focus_tracker_note_shown_focus(mut runtime.focus, focused_window, workspace)
+        record_focused_workspace(mut runtime, workspace)
+        focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
+        let frame = focus_window_frame(mut runtime, focused_window, workspace, output)
+        follow_pointer_to(mut runtime, origin, display_id, output, frame, outputs)
+        persist_workspace_state_if_changed(mut runtime)?
+        let status = runtime_status(runtime, 0, outputs)
+        status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+        return status
+    }
+    let frontmost = Backend.frontmost_application()
+    // A tile of this workspace that already has focus keeps it; only focus elsewhere moves to
+    // the remembered tile. Pass the raw report so a repeat press while focus is still in flight
+    // keeps the departure guard on the stale window Accessibility reports.
+    let outcome = focus_workspace_entry(
+        mut runtime,
+        workspace,
+        windows.view_of(),
+        reported,
+        frontmost,
+        .Keep,
+        outputs,
+    )
+    follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
+    // Selecting a workspace that is already up still moves focus there when it lives on another
+    // display, so it belongs in the history.
+    record_focused_workspace(mut runtime, workspace)
+    persist_workspace_state_if_changed(mut runtime)?
+    let status = runtime_status(runtime, 0, outputs)
+    status.hud = .Some(hud_for(runtime, workspace, .Workspace, .None, outputs))
+    status
+}
+
+priv fn SwitchReveal.reveal_incoming(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    move incoming: Vec<spaceman.PhysicalWindowId>,
+    incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    offscreen_modal: Option<spaceman.PhysicalWindowId>,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> SwitchReveal needs { Backend } fails { Error } {
     // One window-server read and one persist for every restore (#628).
     let reveal = restore_incoming(mut runtime, incoming.view_of(), outputs)
     let SwitchBatch {
@@ -190,14 +319,13 @@ priv fn switch_impl(
             } else {
                 []
             }
-            let empty: Vec<spaceman.PhysicalWindowId> = []
             rescue_blocking_modals(
                 mut runtime,
-                blockers.view_of(),
-                .None,
-                empty.view_of(),
-                offscreen_modal,
-                output,
+                BlockingModalRescue {
+                    windows: move blockers
+                    offscreen_modal
+                    output
+                },
                 outputs,
             )
             fail .Message("Workspace ${workspace.to_str()} could not restore all of its windows")
@@ -237,11 +365,12 @@ priv fn switch_impl(
         }
         rescue_blocking_modals(
             mut runtime,
-            pending.view_of(),
-            .None,
-            reveal_gone.view_of(),
-            offscreen_modal,
-            output,
+            BlockingModalRescue {
+                windows: move pending
+                exclude: move reveal_gone
+                offscreen_modal
+                output
+            },
             outputs,
         )
         fail .Message(
@@ -253,13 +382,33 @@ priv fn switch_impl(
     for window in late_floats {
         revealed.push(window)
     }
+    SwitchReveal {
+        incoming: move incoming
+        restored: move restored
+        gone: move reveal_gone
+        unreachable: move reveal_unreachable
+        late_floats: move late_floats
+        set_aside_floats: move set_aside_floats
+        revealed: move revealed
+    }
+}
+
+priv fn SwitchReveal.layout_incoming(
+    mut runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    reveal: SwitchReveal,
+    incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    offscreen_modal: Option<spaceman.PhysicalWindowId>,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> LayoutStatus needs { Backend } fails { Error } {
     let layout = layout_workspace(mut runtime, workspace, output)
     if runtime_is_cancelled(runtime) {
         Backend.log("switch cancelled while laying out incoming windows")
         rollback_switch(
             mut runtime,
             [],
-            revealed.view_of(),
+            reveal.revealed.view_of(),
             incoming_originals,
             output,
             outputs,
@@ -279,7 +428,7 @@ priv fn switch_impl(
     } else {
         false
     }
-    let has_laid_out_tile = incoming.any { window =>
+    let has_laid_out_tile = reveal.incoming.any { window =>
         runtime.workspaces.workspace_of(window) == .Some(workspace)
             && !layout.gone.contains(window)
             && !layout.unavailable.contains(window)
@@ -302,14 +451,14 @@ priv fn switch_impl(
         Backend.log(
             "switch rollback: workspace ${workspace.to_str()} layout blocked (cut_short=${layout.cut_short}, gone=${layout.gone}, unavailable=${layout.unavailable})",
         )
-        let exclude = reveal_gone.clone()
-        for window in set_aside_floats {
+        let exclude = reveal.gone.clone()
+        for window in reveal.set_aside_floats {
             exclude.push(window)
         }
         rollback_switch(
             mut runtime,
             [],
-            revealed.view_of(),
+            reveal.revealed.view_of(),
             incoming_originals,
             output,
             outputs,
@@ -322,20 +471,35 @@ priv fn switch_impl(
         }
         rescue_blocking_modals(
             mut runtime,
-            rescue_blockers.view_of(),
-            .Some(incoming.view_of()),
-            exclude.view_of(),
-            offscreen_modal,
-            output,
+            BlockingModalRescue {
+                windows: move rescue_blockers
+                required_in: .Some(reveal.incoming.clone())
+                exclude: move exclude
+                offscreen_modal
+                output
+            },
             outputs,
         )
         fail .Message(
             "Workspace ${workspace.to_str()} stayed inactive because its windows could not be laid out",
         )
     }
+    layout
+}
+
+priv fn SwitchReveal.park_outgoing_or_rollback(
+    mut runtime: WorkspaceRuntime,
+    previous: spaceman.WorkspaceId,
+    outgoing: [spaceman.PhysicalWindowId],
+    reveal: SwitchReveal,
+    incoming_originals: std.BTreeMap<spaceman.PhysicalWindowId, ParkRecord>,
+    offscreen_modal: Option<spaceman.PhysicalWindowId>,
+    output: spaceman.Rect,
+    outputs: DisplayOutputs,
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } fails { Error } {
     // Every outgoing recovery frame is durable, in one persist, before the first window moves off
     // screen (#628).
-    let parks = park_outgoing(mut runtime, outgoing.view_of(), output, outputs)
+    let parks = park_outgoing(mut runtime, outgoing, output, outputs)
     let SwitchBatch {
         done: parked_done,
         gone: parked_gone,
@@ -352,7 +516,7 @@ priv fn switch_impl(
             rollback_switch(
                 mut runtime,
                 move parked_done,
-                revealed.view_of(),
+                reveal.revealed.view_of(),
                 incoming_originals,
                 output,
                 outputs,
@@ -364,19 +528,17 @@ priv fn switch_impl(
             rollback_switch(
                 mut runtime,
                 move parked_done,
-                revealed.view_of(),
+                reveal.revealed.view_of(),
                 incoming_originals,
                 output,
                 outputs,
             )
-            let empty: Vec<spaceman.PhysicalWindowId> = []
             rescue_blocking_modals(
                 mut runtime,
-                empty.view_of(),
-                .None,
-                empty.view_of(),
-                offscreen_modal,
-                output,
+                BlockingModalRescue {
+                    offscreen_modal
+                    output
+                },
                 outputs,
             )
             fail .Message(
@@ -384,60 +546,7 @@ priv fn switch_impl(
             )
         }
     }
-    let focus_already_in_workspace = (match reported_focused_before {
-        .Some(window) => runtime.workspaces.workspace_of_any(window) == .Some(workspace)
-        .None => false
-    }) || (match frontmost_before {
-        .Some(app) => runtime.workspaces.workspace_for_app(app) == .Some(workspace)
-        .None => false
-    })
-    runtime.workspaces.switch_on(display_id, workspace, .Some(previous))
-    record_focused_workspace(mut runtime, workspace)
-    // Re-read incoming windows after reveal/layout so a tile retired as Gone during restore is
-    // never chosen over a surviving tile (#308).
-    let live_incoming: Vec<spaceman.PhysicalWindowId> = []
-    for window in runtime.workspaces.windows(workspace) {
-        if !set_aside_floats.contains(window)
-            && !reveal_unreachable.contains(window)
-            && !layout.gone.contains(window)
-            && !layout.unavailable.contains(window)
-            && !late_floats.contains(window)
-            && !Backend.is_app_accessibility_blocked(window.app)
-        {
-            live_incoming.push(window)
-        }
-    }
-    record_parked_app_dialogs(mut runtime, move departing_dialogs, parked_done.view_of())
-    let (rescued_dialogs, rescue_failed) = rescue_switch_modals(
-        mut runtime,
-        parked_done.view_of(),
-        restored.view_of(),
-        live_incoming.view_of(),
-        offscreen_modal,
-        output,
-        outputs,
-    )
-    let outcome = focus_after_switch_modals(
-        mut runtime,
-        workspace,
-        live_incoming.view_of(),
-        restored.view_of(),
-        parked_done.view_of(),
-        offscreen_modal,
-        rescued_dialogs,
-        reported_focused_before,
-        frontmost_before,
-        outputs,
-    )
-    if origin == .Explicit || (origin == .Direct && !focus_already_in_workspace) {
-        follow_pointer_for_workspace(mut runtime, origin, workspace, output, outcome, outputs)
-    }
-    persist_workspace_state_if_changed(mut runtime)?
-    let elapsed_ms = spaceman.duration_to_ms(spaceman.elapsed_since(switch_started, Backend.now()))
-    Backend.log("switch complete: workspace ${workspace.to_str()} in ${elapsed_ms}ms")
-    let status = runtime_status(runtime, layout.failed + rescue_failed, outputs)
-    status.hud = .Some(hud_for(runtime, workspace, .Workspace, .Some(previous), outputs))
-    status
+    parked_done
 }
 
 /// Focus the workspace's entry window and suppress focus follow for the focus left behind. That

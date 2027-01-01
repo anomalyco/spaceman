@@ -626,3 +626,100 @@ test "exact title matching truncates overlong candidates to saved title limit" {
     let expected: Vec<(u32, u64)> = [(10, 1), (20, 0)]
     assert WindowMemory.assign(remembered, candidates) == expected
 }
+
+test "strip_unread_counters handles long unclosed brackets and whitespace parity" {
+    let parens = std.text.repeat("(", 20_000)
+    assert strip_unread_counters("${parens}Alpha (3)") == "${parens}alpha"
+    let brackets = std.text.repeat("[", 20_000)
+    assert strip_unread_counters("${brackets}Beta [99+]") == "${brackets}beta"
+
+    // Matches oracle `is_unread_counter`, which ignores all Unicode whitespace inside brackets.
+    assert strip_unread_counters("Inbox ( 12 ) - Mail") == "inbox - mail"
+    assert strip_unread_counters("Inbox (1 2) - Mail") == "inbox - mail"
+    assert strip_unread_counters("Inbox (99 + ) - Mail") == "inbox - mail"
+    assert strip_unread_counters("Inbox (1 2 3 4) - Mail") == "inbox (1 2 3 4) - mail"
+    assert strip_unread_counters("Inbox (1 + 2) - Mail") == "inbox (1 + 2) - mail"
+    assert strip_unread_counters("Inbox (+ 1) - Mail") == "inbox (+ 1) - mail"
+    assert strip_unread_counters("Inbox ( ) - Mail") == "inbox ( ) - mail"
+    assert strip_unread_counters("Report (2024)") == "report (2024)"
+    assert strip_unread_counters("Nested ((3))") == "nested ( )"
+}
+
+test "fuzzy tier-3 matching bounds overlong candidate titles via normalize_title" {
+    let padding = std.text.repeat("q", MEMORY_MAX_TITLE_LEN)
+    let tail = std.text.repeat("(", 10_000)
+    let same = sample_memory_frame(0)
+    let remembered: Vec<RememberedWindow> = [
+        sample_memory_placed_with(1, 0, .None, .Some("Unrelated - Alpha"))?,
+        sample_memory_placed_with(2, 0, .None, .Some("Project - Anchor"))?,
+    ]
+    // The matching `Project - Anchor` suffix sits past `MEMORY_MAX_TITLE_LEN`, so Tier 3 must
+    // ignore it and fall through to creation order rather than scanning the unbounded tail.
+    let overlong_suffix = "${padding} - Project - Anchor ${tail}"
+    let candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, same, .None, .Some(move overlong_suffix)),
+    ]
+    let fallback_expected: Vec<(u32, u64)> = [(10, 0)]
+    assert WindowMemory.assign(remembered, candidates) == fallback_expected
+
+    // A matching leading segment inside `MEMORY_MAX_TITLE_LEN` still matches in Tier 3 even with
+    // a huge trailing payload.
+    let overlong_prefix = "Project (7) - ${padding}${tail}"
+    let prefix_candidates: Vec<WindowCandidate<u32>> = [
+        sample_memory_cand(10, same, .None, .Some(move overlong_prefix)),
+    ]
+    let matched_expected: Vec<(u32, u64)> = [(10, 1)]
+    assert WindowMemory.assign(remembered, prefix_candidates) == matched_expected
+}
+
+test "WindowMemory.to_json_str_bounded preserves small payloads and evicts deterministically" {
+    let ws1 = WorkspaceId.one()
+    let frame = sample_memory_frame(0)
+    let memory = WindowMemory.default()
+    assert memory.record("com.example.alpha", [RememberedWindow { workspace: ws1, frame }], 100u64)
+    assert memory.record("com.example.beta", [RememberedWindow { workspace: ws1, frame }], 100u64)
+    assert memory.record("com.example.gamma", [RememberedWindow { workspace: ws1, frame }], 200u64)
+    assert memory.mark_returning("com.example.alpha")
+    assert memory.mark_returning("com.example.gamma")
+    assert memory.mark_returning("com.example.orphan-a")
+    assert memory.mark_returning("com.example.orphan-b")
+
+    let full = memory.to_json_str()
+    assert memory.to_json_str_bounded(full.len()) == full
+    assert memory.to_json_str_bounded(full.len() + 64) == full
+
+    // Equal `updated_at` evicts `alpha` (and its `returning` entry) before `beta`.
+    let after_alpha = memory.to_json_str_bounded(full.len() - 1)
+    assert after_alpha.len() < full.len()
+    let decoded_alpha = WindowMemory.from_json_str(after_alpha)?
+    assert decoded_alpha.to_json_str() == after_alpha
+    assert decoded_alpha.get("com.example.alpha").is_none()
+    assert !decoded_alpha.returns("com.example.alpha")
+    assert decoded_alpha.get("com.example.beta").is_some()
+    assert decoded_alpha.get("com.example.gamma").is_some()
+    assert decoded_alpha.returns("com.example.gamma")
+
+    // Next eviction drops `beta` (older than `gamma`).
+    let after_beta = memory.to_json_str_bounded(after_alpha.len() - 1)
+    let decoded_beta = WindowMemory.from_json_str(after_beta)?
+    assert decoded_beta.get("com.example.beta").is_none()
+    assert decoded_beta.get("com.example.gamma").is_some()
+
+    // Once all apps are evicted, remaining `returning` entries drop in ascending bundle-ID order.
+    let only_orphans = memory.to_json_str_bounded(after_beta.len() - 1)
+    let decoded_orphans = WindowMemory.from_json_str(only_orphans)?
+    assert decoded_orphans.is_empty()
+    assert !decoded_orphans.returns("com.example.gamma")
+    assert decoded_orphans.returns("com.example.orphan-a")
+    assert decoded_orphans.returns("com.example.orphan-b")
+
+    let one_orphan = memory.to_json_str_bounded(only_orphans.len() - 1)
+    let decoded_one = WindowMemory.from_json_str(one_orphan)?
+    assert !decoded_one.returns("com.example.orphan-a")
+    assert decoded_one.returns("com.example.orphan-b")
+
+    // Exact empty limit and below-empty limit both return the empty `WindowMemory` JSON.
+    let empty_json = WindowMemory.default().to_json_str()
+    assert memory.to_json_str_bounded(empty_json.len()) == empty_json
+    assert memory.to_json_str_bounded(0) == empty_json
+}

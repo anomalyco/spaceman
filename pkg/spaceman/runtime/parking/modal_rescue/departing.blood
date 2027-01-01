@@ -34,79 +34,42 @@ priv fn DepartingDialog.is_workspace_hidden(
     }
 }
 
+/// Dialog geometry and display scope for finding the nearest non-parking sibling window.
+@derive(Copy, Eq, Show)
+priv struct StayingSiblingQuery {
+    priv app: spaceman.AppInstanceId
+    priv dialog_frame: spaceman.Rect
+    priv display: spaceman.Rect
+    priv departing_workspace: Option<spaceman.WorkspaceId>
+}
+
 priv fn DepartingDialog.nearest_staying_sibling_dist(
     mut runtime: WorkspaceRuntime,
-    app: spaceman.AppInstanceId,
-    dialog_frame: spaceman.Rect,
+    query: StayingSiblingQuery,
     parking: [spaceman.PhysicalWindowId],
-    display: spaceman.Rect,
-    departing_workspace: Option<spaceman.WorkspaceId>,
     visible: [ResolvedWorkspace],
     mut server_frames: CachedServerFrames,
     outputs: DisplayOutputs,
 ) -> Option<i64> needs { Backend } {
-    let scratchpad = runtime.workspaces.scratchpad()
-    let siblings: Vec<spaceman.PhysicalWindowId> = []
-    for resolved in visible {
-        if resolved.output != display {
-            continue
-        }
-        for window in runtime.workspaces.windows(resolved.workspace) {
-            if window.app == app
-                && !modal_rescue_contains_window(parking, window)
-                && !stays_on_screen(runtime, window)
-            {
-                siblings.push(window)
-            }
-        }
-        if departing_workspace != .Some(resolved.workspace) {
-            for entry in scratchpad.entries() {
-                if entry.shown_on == .Some(resolved.workspace)
-                    && entry.window.app == app
-                    && !modal_rescue_contains_window(parking, entry.window)
-                {
-                    siblings.push(entry.window)
-                }
-            }
-        }
-    }
-    let live_siblings: Vec<spaceman.PhysicalWindowId> = []
-    for window in siblings {
-        if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
-            live_siblings.push(window)
-        }
-    }
-    for workspace in spaceman.WorkspaceId.all_slots() {
-        let pinned: Vec<spaceman.PhysicalWindowId> = []
-        for window in runtime.workspaces.windows(workspace) {
-            if window.app == app
-                && !modal_rescue_contains_window(parking, window)
-                && stays_on_screen(runtime, window)
-            {
-                pinned.push(window)
-            }
-        }
-        for window in pinned {
-            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames)
-                && pinned_window_display_cached(
-                    mut runtime,
-                    window,
-                    workspace,
-                    .None,
-                    mut server_frames,
-                    outputs,
-                ) == display
-            {
-                live_siblings.push(window)
-            }
-        }
-    }
+    let live_siblings = visible_unhidden_app_windows_cached(
+        mut runtime,
+        VisibleAppWindowQuery {
+            app: query.app
+            display: .Some(query.display)
+            skip_scratchpad_on: query.departing_workspace
+        },
+        parking,
+        visible,
+        .None,
+        mut server_frames,
+        outputs,
+    )
     let min_dist: Option<i64> = .None
-    for window in live_siblings {
-        let .Some(frame) = modal_rescue_cached_window_frame(window, mut server_frames) else {
+    for sibling in live_siblings {
+        let .Some(frame) = modal_rescue_cached_window_frame(sibling.window, mut server_frames) else {
             continue
         }
-        let dist = squared_center_dist(frame, dialog_frame)
+        let dist = squared_center_dist(frame, query.dialog_frame)
         min_dist = match min_dist {
             .Some(current) => .Some(if dist < current { dist } else { current })
             .None => .Some(dist)
@@ -255,11 +218,13 @@ priv fn capture_departing_app_dialogs(
         }
         let min_staying_dist = DepartingDialog.nearest_staying_sibling_dist(
             mut runtime,
-            dialog.app,
-            candidate.frame,
+            StayingSiblingQuery {
+                app: dialog.app
+                dialog_frame: candidate.frame
+                display
+                departing_workspace
+            },
             actual_parking.view_of(),
-            display,
-            departing_workspace,
             visible.view_of(),
             mut server_frames,
             outputs,
@@ -375,58 +340,18 @@ priv fn has_visible_unhidden_window_of_app_on_display_cached(
     outputs: DisplayOutputs,
 ) -> bool needs { Backend } {
     let visible = visible_workspaces(runtime, outputs)
-    let scratchpad = runtime.workspaces.scratchpad()
-    let candidates: Vec<spaceman.PhysicalWindowId> = []
-    for resolved in visible {
-        if resolved.output != display {
-            continue
-        }
-        for window in runtime.workspaces.windows(resolved.workspace) {
-            if window.app == app
-                && exclude != .Some(window)
-                && !stays_on_screen(runtime, window)
-            {
-                candidates.push(window)
-            }
-        }
-        for entry in scratchpad.entries() {
-            if entry.shown_on == .Some(resolved.workspace)
-                && entry.window.app == app
-                && exclude != .Some(entry.window)
-            {
-                candidates.push(entry.window)
-            }
-        }
+    let excluded: Vec<spaceman.PhysicalWindowId> = match exclude {
+        .Some(window) => [window]
+        .None => []
     }
-    for window in candidates {
-        if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames) {
-            return true
-        }
-    }
-    for workspace in spaceman.WorkspaceId.all_slots() {
-        let pinned: Vec<spaceman.PhysicalWindowId> = []
-        for window in runtime.workspaces.windows(workspace) {
-            if window.app == app
-                && exclude != .Some(window)
-                && stays_on_screen(runtime, window)
-            {
-                pinned.push(window)
-            }
-        }
-        for window in pinned {
-            if is_visible_unhidden_window_cached(mut runtime, window, .None, mut server_frames)
-                && pinned_window_display_cached(
-                    mut runtime,
-                    window,
-                    workspace,
-                    .None,
-                    mut server_frames,
-                    outputs,
-                ) == display
-            {
-                return true
-            }
-        }
-    }
-    false
+    let hits = visible_unhidden_app_windows_cached(
+        mut runtime,
+        VisibleAppWindowQuery { app, display: .Some(display), limit: .First },
+        excluded.view_of(),
+        visible.view_of(),
+        .None,
+        mut server_frames,
+        outputs,
+    )
+    !hits.is_empty()
 }

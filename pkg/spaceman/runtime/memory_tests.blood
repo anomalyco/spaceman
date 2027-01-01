@@ -4369,3 +4369,67 @@ test "memory: per_display_workspaces recall checks the resolved pool against Man
         assert !main_rt.memory.recalls.contains(skipped_sec.app)
     }
 }
+
+test "memory: note_departure evicts oldest entries past MAX_DEPARTED_APPS" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let total = MAX_DEPARTED_APPS + 3
+        let pid: i32 = 1_000
+        for i in 0..total {
+            let app = test_app_launch(pid, i + 1)
+            pid += 1
+            runtime.memory.bundles.insert(app, "com.example.Departed$i")
+            note_departure(mut runtime, app)
+            Backend.TestControl.advance(spaceman.duration_from_ms(10))
+        }
+        assert runtime.memory.departed.len() == MAX_DEPARTED_APPS
+        assert !runtime.memory.departed.contains("com.example.Departed0")
+        assert !runtime.memory.departed.contains("com.example.Departed1")
+        assert !runtime.memory.departed.contains("com.example.Departed2")
+        assert runtime.memory.departed.contains("com.example.Departed3")
+        let newest = total - 1
+        assert runtime.memory.departed.contains("com.example.Departed$newest")
+    }
+}
+
+test "memory: persist_window_memory failure is advisory and does not retry until memory changes" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(11)
+        MemorySuite.seed_backend_with([
+            (first, test_frame(50)),
+            (second, test_frame(500)),
+        ])
+        let runtime = test_runtime()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        MemorySuite.age_pending(mut runtime)
+
+        Backend.TestControl.set_persist_window_memory_fail(.On)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let .Some(remembered) = runtime.memory.memory.get(MEMORY_SUITE_BUNDLE) else {
+            assert false
+            return
+        }
+        assert remembered.windows.len() == 2
+        assert Backend.TestControl.persisted_window_memory().is_none()
+        let after_record = Backend.TestControl.snapshot_state()
+        assert after_record.persist_window_memory_count == 1
+        assert after_record.logs.any { line =>
+            std.text.starts_with(line, "failed to persist window memory:")
+        }
+
+        // Unchanged memory is not retried on the next cycle.
+        Backend.TestControl.set_persist_window_memory_fail(.Off)
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert Backend.TestControl.snapshot_state().persist_window_memory_count == 1
+        assert Backend.TestControl.persisted_window_memory().is_none()
+
+        // A hand-move correction still updates in-memory returning state when persistence fails.
+        Backend.TestControl.set_persist_window_memory_fail(.On)
+        note_placement(mut runtime, first, .Active, test_ws(1))
+        note_hand_move(mut runtime, first, test_ws(1), test_ws(2))
+        assert runtime.memory.memory.returns(MEMORY_SUITE_BUNDLE)
+        assert Backend.TestControl.snapshot_state().persist_window_memory_count == 2
+        assert Backend.TestControl.persisted_window_memory().is_none()
+    }
+}

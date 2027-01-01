@@ -1,0 +1,664 @@
+/// Opening, matching, rehoming, and closing window-memory recalls.
+///
+/// Privacy invariant: `RecallCandidates` intentionally omits `@derive(Show)` because `items` holds
+/// `WindowCandidate` values containing local titles and `AXDocument` strings.
+namespace spaceman.runtime
+
+/// Classified unowned windows of one observed application awaiting recall assignment.
+priv struct RecallCandidates {
+    priv items: Vec<spaceman.WindowCandidate<spaceman.PhysicalWindowId>>
+    priv required_workspace: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.WorkspaceId>
+    priv candidate_homes: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.WorkspaceId>
+    priv first_tiled_route: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    priv fixed_size_floats: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv floating_candidates: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv promoted_auto_floats: std.BTreeSet<spaceman.PhysicalWindowId>
+    priv manual_float_eligible: std.BTreeSet<spaceman.PhysicalWindowId>
+}
+
+priv fn memory_recalled(
+    state: MemoryState,
+    window: spaceman.PhysicalWindowId,
+) -> Option<view RecalledPlacement> from { state } {
+    match state.recalls.get_view(window.app) {
+        .Some(recall) => recall.claimed.get_view(window)
+        .None => .None
+    }
+}
+
+/// Whether `rules`/`patch` block an unowned window from adopting an arranged or recalled manual
+/// float (shared by recall assignment and affinity classification).
+priv fn recall_float_blocked(
+    config: spaceman.config.Config,
+    rules: spaceman.DispositionPatch,
+    patch: spaceman.DispositionPatch,
+) -> bool {
+    if config.float_new_windows() {
+        patch.floats()
+    } else {
+        rules.floats()
+    }
+}
+
+/// Whether an open recall claim for `app` (other than `excluding`), including an outstanding claim
+/// from an earlier cycle whose window is temporarily omitted, reserves the first-window route to
+/// `target`.
+priv fn memory_reserves_route(
+    runtime: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    excluding: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    let .Some(recall) = runtime.memory.recalls.get_view(app) else {
+        return false
+    }
+    RecallCandidates.recall_reserves_route(runtime, recall, excluding, target)
+}
+
+/// Rehomes open recall claims targeting `source` onto `target`, clamping claimed frames onto
+/// `main_output` when provided.
+priv fn memory_rehome_workspace(
+    mut state: MemoryState,
+    source: spaceman.WorkspaceId,
+    target: spaceman.WorkspaceId,
+    main_output: Option<spaceman.Rect>,
+) {
+    let empty: Vec<spaceman.Rect> = []
+    for app in state.recalls.keys_cloned() {
+        let .Some(recall) = state.recalls.remove(app) else {
+            continue
+        }
+        for window in recall.claimed.keys_cloned() {
+            let .Some(placement) = recall.claimed.remove(window) else {
+                continue
+            }
+            if placement.workspace == source {
+                placement.workspace = target
+                if main_output is .Some(main_frame) {
+                    placement.frame = spaceman.Rect.onto_displays(
+                        placement.frame,
+                        empty.view_of(),
+                        main_frame,
+                    )
+                }
+            }
+            recall.claimed.insert(window, move placement)
+        }
+        state.recalls.insert(app, move recall)
+    }
+}
+
+/// Close recalls whose window lapsed, whose placements are all claimed and joined, or whose
+/// process exited. A claimed window no workspace holds yet (its first park failed) keeps the
+/// recall open so a later cycle sends it to the placement it claimed instead of the workspace on
+/// screen (#689).
+priv fn close_recalls(mut runtime: WorkspaceRuntime) needs { Backend } {
+    let now = Backend.now()
+    let pause_expiry = memory_session_locked() || runtime.memory.lock_started_at.is_some()
+    let recall_window = spaceman.duration_from_secs(RECALL_WINDOW_SECS)
+    let apps = runtime.memory.recalls.keys_cloned()
+    let closed: Vec<Recall> = []
+    for app in apps {
+        let done_locally = match runtime.memory.recalls.get_view(app) {
+            .Some(recall) => {
+                let expired = !pause_expiry && spaceman.duration_ge(
+                    spaceman.elapsed_since(recall.opened, now),
+                    recall_window,
+                )
+                let all_joined = if recall.remaining.is_empty() {
+                    let claimed_windows = recall.claimed.keys_cloned()
+                    claimed_windows.all { window =>
+                        runtime.workspaces.workspace_of_any(window).is_some()
+                    }
+                } else {
+                    false
+                }
+                expired || all_joined
+            }
+            .None => continue
+        }
+        if done_locally || !Backend.is_process_running(app) {
+            if runtime.memory.recalls.remove(app) is .Some(recall)
+                && !recall.remaining.is_empty()
+            {
+                closed.push(move recall)
+            }
+        }
+    }
+    for recall in move closed {
+        let unclaimed = recall.remaining.len()
+        Backend.log(
+            "recall closed: ${recall.bundle_id} left $unclaimed remembered placement(s) unclaimed",
+        )
+        journal_event(
+            mut runtime,
+            .RecallExpired {
+                bundle_id: move recall.bundle_id
+                unclaimed
+            },
+        )
+    }
+}
+
+/// Decide whether an observed application instance is a relaunch that may recall remembered
+/// placements, and assign them to its unowned windows.
+priv fn prepare_recall(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) needs { Backend } {
+    memory_record_app_bundle(mut runtime, app.id, app.bundle_id)
+    let managed_count: u64 = 0
+    for window in windows {
+        if RecallCandidates.on_managed_display(runtime, window.frame, visible)
+            && !runtime.config.patch(app.bundle_id, window).is_ignored()
+        {
+            managed_count += 1
+        }
+    }
+    if managed_count == 0 {
+        return
+    }
+    let _ = runtime.memory.seeded_bundles.remove(app.id)
+    if pending_launch_workspace(runtime, app.bundle_id).is_some() {
+        return
+    }
+    if runtime.memory.considered.insert(app.id) {
+        let first_seen = runtime.memory.seen_bundles.insert(app.bundle_id.clone())
+        let sighting: MemoryBundleSighting = if first_seen { .FirstSeen } else { .SeenBefore }
+        RecallCandidates.open_recall(mut runtime, app, sighting, managed_count)
+    }
+    let .Some(recall) = runtime.memory.recalls.remove(app.id) else {
+        return
+    }
+    let candidates = RecallCandidates.collect(runtime, recall, app, windows, visible)
+    if candidates.items.is_empty() {
+        runtime.memory.recalls.insert(app.id, move recall)
+        return
+    }
+    // Resolve each remaining placement's target pool once so `assign_with` does not clone
+    // `DisplayOutputs` for every candidate-placement pair under `per_display_workspaces`.
+    let eligible_targets: Vec<(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)> = []
+    for entry in recall.remaining {
+        let target = RecallCandidates.recall_workspace(runtime, entry.workspace, entry.frame)
+        if memory_can_recall_to(runtime, target) {
+            eligible_targets.push((entry.workspace, entry.frame, target))
+        }
+    }
+    let assignments = RecallCandidates.resolve_assignments(
+        mut candidates,
+        recall.remaining.view_of(),
+        eligible_targets.view_of(),
+    )
+    let events = RecallCandidates.apply_assignments(
+        mut recall,
+        candidates,
+        eligible_targets.view_of(),
+        move assignments,
+    )
+    runtime.memory.recalls.insert(app.id, move recall)
+    for event in move events {
+        journal_event(mut runtime, move event)
+    }
+}
+
+priv fn RecallCandidates.collect(
+    runtime: WorkspaceRuntime,
+    recall: Recall,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace],
+) -> RecallCandidates {
+    let app_has_window = runtime.workspaces.app_owns_windows(app.id) || !recall.claimed.is_empty()
+    let app_has_tiled = runtime.workspaces.app_holds_route(app.id)
+    let collected = RecallCandidates {
+        items: []
+        required_workspace: std.BTreeMap.new()
+        candidate_homes: std.BTreeMap.new()
+        first_tiled_route: .None
+        fixed_size_floats: std.BTreeSet.new()
+        floating_candidates: std.BTreeSet.new()
+        promoted_auto_floats: std.BTreeSet.new()
+        manual_float_eligible: std.BTreeSet.new()
+    }
+    for window in windows {
+        if recall.claimed.contains(window.id)
+            || !runtime.workspaces.replacement_workspaces(window.id).is_empty()
+        {
+            continue
+        }
+        let promotable_auto_float = if runtime.workspaces.workspace_of_any(window.id).is_some() {
+            let is_auto = match runtime.workspaces.residency(window.id) {
+                .Some(.Floating { cause: .Automatic, .. }) =>
+                    !runtime.workspaces.is_former_tile(window.id)
+                _ => false
+            }
+            if !is_auto {
+                continue
+            }
+            true
+        } else {
+            false
+        }
+        if !RecallCandidates.on_managed_display(runtime, window.frame, visible) {
+            continue
+        }
+        let rules = runtime.config.patch(app.bundle_id, window)
+        let traits = spaceman.DispositionPatch.from_traits(spaceman.WindowTraits {
+            resizable: window.resizable
+            tiled: false
+        })
+        let patch = rules.over(traits)
+        if patch.is_ignored() {
+            continue
+        }
+        if promotable_auto_float {
+            if patch.floats() {
+                continue
+            }
+            let _ = collected.promoted_auto_floats.insert(window.id)
+        }
+        let fixed_size_float = !rules.floats() && patch.floats()
+        if fixed_size_float {
+            let _ = collected.fixed_size_floats.insert(window.id)
+        }
+        let can_manual_float = rules.management.is_none()
+            && !recall_float_blocked(runtime.config, rules, patch)
+        if can_manual_float {
+            let _ = collected.manual_float_eligible.insert(window.id)
+        }
+        let floats = patch.floats()
+        if floats {
+            let _ = collected.floating_candidates.insert(window.id)
+        }
+        let routes_all = runtime.config.routes_every_window(app.bundle_id, window)
+        if (!floats || can_manual_float) && patch.home is .Some(home) {
+            collected.candidate_homes.insert(window.id, home.canonical())
+        }
+        if patch.home is .Some(target) {
+            let canonical_target = target.canonical()
+            if routes_all || (floats && !app_has_window) {
+                collected.required_workspace.insert(window.id, canonical_target)
+            } else if !floats
+                && !app_has_tiled
+                && !RecallCandidates.recall_reserves_route(
+                    runtime,
+                    recall,
+                    window.id,
+                    canonical_target,
+                )
+            {
+                collected.first_tiled_route = .Some((window.id, canonical_target))
+            }
+        }
+        app_has_window = true
+        if !floats {
+            app_has_tiled = true
+        }
+        collected.items.push(spaceman.WindowCandidate {
+            id: window.id
+            frame: window.frame
+            document: window.document.clone()
+            title: window.title.clone()
+        })
+    }
+    collected
+}
+
+priv fn RecallCandidates.resolve_assignments(
+    mut candidates: RecallCandidates,
+    remaining: [spaceman.RememberedWindow],
+    eligible_targets: [(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)],
+) -> Vec<(spaceman.PhysicalWindowId, u64)> {
+    if candidates.first_tiled_route is .Some((first_id, target)) {
+        let matching_count: u64 = 0
+        for candidate in candidates.items {
+            if candidates.candidate_homes.get_cloned(candidate.id) == .Some(target) {
+                matching_count += 1
+            }
+        }
+        let has_eligible_target = eligible_targets.any { item => item.0.canonical() == target }
+        if matching_count >= 2 && has_eligible_target {
+            let unpinned = RecallCandidates.assign_recall(remaining, candidates, eligible_targets)
+            let satisfied = unpinned.any { pair =>
+                let win = pair.0
+                let idx = pair.1
+                let holds = if remaining[idx].floating {
+                    candidates.manual_float_eligible.contains(win)
+                } else {
+                    !candidates.floating_candidates.contains(win)
+                }
+                candidates.candidate_homes.get_cloned(win) == .Some(target)
+                    && remaining[idx].workspace.canonical() == target
+                    && holds
+            }
+            if satisfied {
+                return unpinned
+            }
+        }
+        candidates.required_workspace.insert(first_id, target)
+    }
+    RecallCandidates.assign_recall(remaining, candidates, eligible_targets)
+}
+
+priv fn RecallCandidates.apply_assignments(
+    mut recall: Recall,
+    candidates: RecallCandidates,
+    eligible_targets: [(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)],
+    move assignments: Vec<(spaceman.PhysicalWindowId, u64)>,
+) -> Vec<spaceman.JournalEvent> needs { Backend } {
+    let claimed_windows = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    let claimed_indices: Vec<u64> = []
+    let events: Vec<spaceman.JournalEvent> = []
+    for (window, index) in assignments {
+        let entry_workspace = recall.remaining[index].workspace
+        let entry_frame = recall.remaining[index].frame
+        let entry_floating = recall.remaining[index].floating
+        let entry_tile = recall.remaining[index].tile.clone()
+        let workspace = entry_workspace
+        for item in eligible_targets {
+            if item.0 == entry_workspace && item.1 == entry_frame {
+                workspace = item.2
+                break
+            }
+        }
+        let holds_route = if entry_floating {
+            candidates.manual_float_eligible.contains(window)
+        } else {
+            !candidates.floating_candidates.contains(window)
+        }
+        let reserved_route: Option<spaceman.WorkspaceId> = if holds_route {
+            match candidates.candidate_homes.get_cloned(window) {
+                .Some(home) if workspace.canonical() == home => .Some(home)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let placement = RecalledPlacement {
+            workspace
+            frame: entry_frame
+            floating: entry_floating
+            reserved_route
+            tile: move entry_tile
+        }
+        let suffix = if placement.floating { " (floating)" } else { "" }
+        Backend.log(
+            "recall: $window (${recall.bundle_id}) -> workspace ${placement.workspace.to_str()}$suffix",
+        )
+        events.push(.Recall {
+            bundle_id: recall.bundle_id.clone()
+            window: window.window_id
+            workspace: placement.workspace
+            floating: placement.floating
+        })
+        let _ = claimed_windows.insert(window)
+        recall.claimed.insert(window, move placement)
+        claimed_indices.push(index)
+    }
+    // Each window routed by a rule to a different workspace than memory held displaces one
+    // remembered placement, so the rule override does not leave the recall open to expire as an
+    // anomaly. A fixed-size splash never displaces a tiled placement.
+    for candidate in candidates.items {
+        if claimed_windows.contains(candidate.id) {
+            continue
+        }
+        let .Some(routed) = candidates.required_workspace.get_cloned(candidate.id) else {
+            continue
+        }
+        let is_fixed_splash = candidates.fixed_size_floats.contains(candidate.id)
+        for idx in 0..recall.remaining.len() {
+            if !claimed_indices.contains(idx)
+                && recall.remaining[idx].workspace != routed
+                && (!is_fixed_splash || recall.remaining[idx].floating)
+            {
+                claimed_indices.push(idx)
+                break
+            }
+        }
+    }
+    claimed_indices.sort_unstable()
+    let cursor = claimed_indices.len()
+    while cursor > 0 {
+        cursor -= 1
+        let _ = recall.remaining.try_remove(claimed_indices[cursor])
+    }
+    events
+}
+
+priv fn RecallCandidates.recall_reserves_route(
+    runtime: WorkspaceRuntime,
+    recall: Recall,
+    excluding: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+) -> bool {
+    let canonical_target = target.canonical()
+    let found = false
+    recall.claimed.for_each { window, claimed =>
+        if window != excluding
+            && claimed.reserved_route == .Some(canonical_target)
+            && claimed.workspace.canonical() == canonical_target
+            && memory_can_recall_to(runtime, claimed.workspace)
+        {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn RecallCandidates.on_managed_display(
+    runtime: WorkspaceRuntime,
+    frame: spaceman.Rect,
+    visible: [ResolvedWorkspace],
+) -> bool {
+    visible.any { resolved =>
+        runtime.scope.manages_selector(resolved.selector)
+            && resolved.screen.contains_center(frame)
+    }
+}
+
+priv fn RecallCandidates.assign_recall(
+    remaining: [spaceman.RememberedWindow],
+    candidates: RecallCandidates,
+    eligible_targets: [(spaceman.WorkspaceId, spaceman.Rect, spaceman.WorkspaceId)],
+) -> Vec<(spaceman.PhysicalWindowId, u64)> {
+    spaceman.WindowMemory.assign_with(
+        remaining,
+        candidates.items.view_of(),
+    ) { candidate, entry =>
+        (!candidates.fixed_size_floats.contains(candidate.id) || entry.floating)
+            && (!candidates.promoted_auto_floats.contains(candidate.id) || !entry.floating)
+            && (eligible_targets.any { item =>
+                item.0 == entry.workspace && item.1 == entry.frame
+            })
+            && match candidates.required_workspace.get_cloned(candidate.id) {
+                .Some(target) => entry.workspace.canonical() == target.canonical()
+                .None => true
+            }
+    }
+}
+
+/// Whether a new instance replaces one of its bundle: another instance quit within
+/// `RELAUNCH_WINDOW_SECS`, or still owns windows (a relaunch that starts the new process before
+/// quitting the old one).
+priv fn RecallCandidates.relaunched(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+) -> bool needs { Backend } {
+    let now = Backend.now()
+    let relaunch_window = spaceman.duration_from_secs(RELAUNCH_WINDOW_SECS)
+    let prune_window = if memory_session_locked() || runtime.memory.lock_started_at.is_some() {
+        memory_locked_departure_retain_window()
+    } else {
+        relaunch_window
+    }
+    let departed_keys = runtime.memory.departed.keys_cloned()
+    for bundle_id in departed_keys {
+        let keep = match runtime.memory.departed.get_cloned(bundle_id) {
+            .Some(entry) => match departed_app_window_start(entry) {
+                .Some(start) => spaceman.duration_lt(
+                    spaceman.elapsed_since(start, now),
+                    prune_window,
+                )
+                .None => true
+            }
+            .None => false
+        }
+        if !keep {
+            let _ = runtime.memory.departed.remove(bundle_id)
+        }
+    }
+    if runtime.workspaces.app_owns_windows(app.id) {
+        return false
+    }
+    if runtime.memory.departed.get_cloned(app.bundle_id) is .Some(entry) {
+        let matched = match entry.lock_state {
+            .Unlocked => spaceman.duration_lt(spaceman.elapsed_since(entry.at, now), relaunch_window)
+            .Locked => departed_app_matches_locked_launch(
+                entry,
+                app.id.launched_at,
+                now,
+                relaunch_window,
+            )
+            .UnlockedAt { at } =>
+                spaceman.duration_lt(spaceman.elapsed_since(at, now), relaunch_window)
+                    && departed_app_matches_locked_launch(
+                        entry,
+                        app.id.launched_at,
+                        now,
+                        relaunch_window,
+                    )
+        }
+        if matched {
+            return true
+        }
+    }
+    let sibling_owns = false
+    runtime.memory.bundles.for_each { other, bundle_id =>
+        if other != app.id
+            && bundle_id == app.bundle_id
+            && runtime.workspaces.app_owns_windows(other)
+        {
+            sibling_owns = true
+        }
+    }
+    sibling_owns
+}
+
+/// Open a recall for an instance that owns no windows yet and whose bundle has remembered
+/// placements it may claim: one seen for the first time during startup, a relaunch, any new
+/// instance of a returning app, or one restoring a multi-workspace arrangement however long it
+/// was closed.
+priv fn RecallCandidates.open_recall(
+    mut runtime: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    sighting: MemoryBundleSighting,
+    presented: u64,
+) needs { Backend } {
+    if !memory_is_rememberable_bundle_id(app.bundle_id) {
+        return
+    }
+    let now = Backend.now()
+    let startup = sighting == .FirstSeen && memory_in_startup(runtime.memory, now)
+    let returning = runtime.memory.memory.returns(app.bundle_id)
+    let restoring = RecallCandidates.restores_arrangement(runtime, app.bundle_id, presented)
+    let eligible = startup || returning || restoring || RecallCandidates.relaunched(mut runtime, app)
+    if !eligible || pending_launch_workspace(runtime, app.bundle_id).is_some() {
+        return
+    }
+    if runtime.workspaces.app_owns_windows(app.id) {
+        return
+    }
+    let _ = runtime.memory.departed.remove(app.bundle_id)
+    let remembered: Vec<spaceman.RememberedWindow> = []
+    if runtime.memory.memory.get(app.bundle_id) is .Some(saved) {
+        for placement in saved.windows {
+            let target =
+                RecallCandidates.recall_workspace(runtime, placement.workspace, placement.frame)
+            if memory_can_recall_to(runtime, target) {
+                remembered.push(placement.clone())
+            }
+        }
+    }
+    if remembered.is_empty() {
+        return
+    }
+    Backend.log(
+        "recall: ${app.bundle_id} launched as ${app.id}; ${remembered.len()} remembered placement(s) available",
+    )
+    runtime.memory.recalls.insert(
+        app.id,
+        Recall {
+            bundle_id: app.bundle_id.clone()
+            opened: now
+            remaining: move remembered
+            claimed: std.BTreeMap.new()
+        },
+    )
+}
+
+/// Whether a new instance presenting `presented` windows at once is macOS restoring a
+/// multi-workspace arrangement: it opened two or more windows together and its memory spans two or
+/// more workspaces. A cold launch opens one window, which stays on the active workspace.
+priv fn RecallCandidates.restores_arrangement(
+    runtime: WorkspaceRuntime,
+    bundle_id: str,
+    presented: u64,
+) -> bool {
+    if presented < 2 {
+        return false
+    }
+    let .Some(remembered) = runtime.memory.memory.get(bundle_id) else {
+        return false
+    }
+    if remembered.windows.len() < 2 {
+        return false
+    }
+    let first: Option<spaceman.WorkspaceId> = .None
+    for placement in remembered.windows {
+        let target =
+            RecallCandidates.recall_workspace(runtime, placement.workspace, placement.frame)
+        if !memory_can_recall_to(runtime, target) {
+            continue
+        }
+        match first {
+            .Some(seen) => {
+                if target != seen {
+                    return true
+                }
+            }
+            .None => {
+                first = .Some(target)
+            }
+        }
+    }
+    false
+}
+
+priv fn RecallCandidates.recall_workspace(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    frame: spaceman.Rect,
+) -> spaceman.WorkspaceId {
+    let pool_mode: spaceman.WorkspacePoolMode = if runtime.config.per_display_workspaces() {
+        .PerDisplay
+    } else {
+        .Shared
+    }
+    workspace_for_known_frame(
+        pool_mode,
+        runtime.workspaces,
+        display_watch_known_outputs(runtime.displays),
+        workspace,
+        frame,
+    )
+}
+
+priv fn memory_can_recall_to(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> bool {
+    runtime.workspaces.is_enabled(workspace)
+        && runtime.scope.manages_selector(runtime.workspaces.assignment(workspace))
+}

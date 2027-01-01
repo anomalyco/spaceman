@@ -463,9 +463,12 @@ priv fn recover_stranded_visible(
     mut runtime: WorkspaceRuntime,
     outputs: DisplayOutputs,
     visible: [ResolvedWorkspace],
-    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
     mut failed: u64,
 ) needs { Backend } {
+    let .Some(server_frames) = server_snapshot else {
+        return
+    }
     if runtime_is_cancelled(runtime) || Backend.mouse_down() {
         return
     }

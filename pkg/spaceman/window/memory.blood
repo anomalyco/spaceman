@@ -476,28 +476,209 @@ pub fn WindowMemory.record(
     true
 }
 
-pub fn WindowMemory.write_json(memory: WindowMemory, mut w: std.json.Writer) {
+priv struct BoundedMemoryApp {
+    priv bundle_id: str
+    priv updated_at: u64
+    priv entry_bytes: u64
+    priv kept: bool
+}
+
+priv struct BoundedReturningEntry {
+    priv bundle_id: str
+    priv encoded_bytes: u64
+    priv kept: bool
+}
+
+priv fn WindowMemory.write_json_excluding(
+    memory: WindowMemory,
+    excluded_apps: std.BTreeSet<str>,
+    excluded_returning: std.BTreeSet<str>,
+    mut w: std.json.Writer,
+) {
     w.object { w =>
         w.field_object("apps") { w =>
             memory.apps.for_each { bundle_id, app =>
-                w.key(bundle_id)
-                app.write_json(mut w)
+                if !excluded_apps.contains(bundle_id) {
+                    w.key(bundle_id)
+                    app.write_json(mut w)
+                }
             }
         }
-        if !memory.returning.is_empty() {
+        let has_returning = false
+        memory.returning.for_each { bundle_id =>
+            if !excluded_returning.contains(bundle_id) {
+                has_returning = true
+            }
+        }
+        if has_returning {
             w.field_array("returning") { w =>
                 memory.returning.for_each { bundle_id =>
-                    w.str(bundle_id)
+                    if !excluded_returning.contains(bundle_id) {
+                        w.str(bundle_id)
+                    }
                 }
             }
         }
     }
 }
 
+priv fn WindowMemory.json_str_len(text: str) -> u64 {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish().len()
+}
+
+priv fn WindowMemory.bounded_json_len(
+    shell_len: u64,
+    returning_overhead: u64,
+    apps: [BoundedMemoryApp],
+    returning: [BoundedReturningEntry],
+) -> u64 {
+    let total = shell_len
+    let kept_apps: u64 = 0
+    for app in apps {
+        if app.kept {
+            if kept_apps > 0 {
+                total += 1
+            }
+            total += app.entry_bytes
+            kept_apps += 1
+        }
+    }
+    let kept_returning: u64 = 0
+    for item in returning {
+        if item.kept {
+            if kept_returning == 0 {
+                total += returning_overhead
+            } else {
+                total += 1
+            }
+            total += item.encoded_bytes
+            kept_returning += 1
+        }
+    }
+    total
+}
+
+priv fn WindowMemory.oldest_kept_app(apps: [BoundedMemoryApp]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_at: u64 = 0
+    for i in 0..apps.len() {
+        if apps[i].kept {
+            // `apps` is already sorted by `bundle_id` (`BTreeMap`), so strict `<`
+            // breaks ties by smallest `bundle_id`.
+            if best.is_none() || apps[i].updated_at < best_at {
+                best = .Some(i)
+                best_at = apps[i].updated_at
+            }
+        }
+    }
+    best
+}
+
+pub fn WindowMemory.write_json(memory: WindowMemory, mut w: std.json.Writer) {
+    let empty = std.BTreeSet.new<str>()
+    WindowMemory.write_json_excluding(memory, empty, empty, mut w)
+}
+
 pub fn WindowMemory.to_json_str(memory: WindowMemory) -> str {
     let w = std.json.Writer.new()
     memory.write_json(mut w)
     w.finish()
+}
+
+/// Encodes `memory` as compact JSON, returning output byte-identical to
+/// `WindowMemory.to_json_str` when it fits within `max_bytes`. When larger,
+/// deterministically evicts the oldest applications (by `updated_at`, then
+/// `bundle_id`, along with their `returning` entries), and then any remaining
+/// `returning` entries in ascending `bundle_id` order, until the encoded JSON
+/// fits. Returns the empty `WindowMemory` JSON when even that exceeds
+/// `max_bytes`.
+pub fn WindowMemory.to_json_str_bounded(memory: WindowMemory, max_bytes: u64) -> str {
+    let encoded = memory.to_json_str()
+    if encoded.len() <= max_bytes {
+        return encoded
+    }
+    let empty_json = WindowMemory.default().to_json_str()
+    if max_bytes < empty_json.len() {
+        return empty_json
+    }
+    let apps = Vec.with_capacity<BoundedMemoryApp>(memory.apps.len())
+    let all_apps = std.BTreeSet.new<str>()
+    memory.apps.for_each { bundle_id, app =>
+        let app_writer = std.json.Writer.new()
+        app.write_json(mut app_writer)
+        let entry_bytes = WindowMemory.json_str_len(bundle_id) + 1 + app_writer.finish().len()
+        let _ = all_apps.insert(bundle_id.clone())
+        apps.push(BoundedMemoryApp {
+            bundle_id: bundle_id.clone()
+            updated_at: app.updated_at
+            entry_bytes
+            kept: true
+        })
+    }
+    let returning = Vec.with_capacity<BoundedReturningEntry>(memory.returning.len())
+    let all_returning = std.BTreeSet.new<str>()
+    memory.returning.for_each { bundle_id =>
+        let encoded_bytes = WindowMemory.json_str_len(bundle_id)
+        let _ = all_returning.insert(bundle_id.clone())
+        returning.push(BoundedReturningEntry {
+            bundle_id: bundle_id.clone()
+            encoded_bytes
+            kept: true
+        })
+    }
+    let shell_writer = std.json.Writer.new()
+    WindowMemory.write_json_excluding(memory, all_apps, all_returning, mut shell_writer)
+    let shell_len = shell_writer.finish().len()
+    let sample_returning = WindowMemory.default()
+    let _ = sample_returning.returning.insert("")
+    let returning_overhead = sample_returning.to_json_str().len() - empty_json.len() - 2
+
+    while WindowMemory.bounded_json_len(shell_len, returning_overhead, apps, returning) > max_bytes {
+        if WindowMemory.oldest_kept_app(apps) is .Some(index) {
+            apps[index].kept = false
+            let evicted = apps[index].bundle_id.clone()
+            for j in 0..returning.len() {
+                if returning[j].kept && returning[j].bundle_id == evicted {
+                    returning[j].kept = false
+                }
+            }
+            continue
+        }
+        let dropped_returning = for j in 0..returning.len() {
+            if returning[j].kept {
+                returning[j].kept = false
+                break true
+            }
+        } else {
+            false
+        }
+        if !dropped_returning {
+            break
+        }
+    }
+
+    let excluded_apps = std.BTreeSet.new<str>()
+    for app in move apps {
+        if !app.kept {
+            let _ = excluded_apps.insert(move app.bundle_id)
+        }
+    }
+    let excluded_returning = std.BTreeSet.new<str>()
+    for item in move returning {
+        if !item.kept {
+            let _ = excluded_returning.insert(move item.bundle_id)
+        }
+    }
+    let out_writer = std.json.Writer.new()
+    WindowMemory.write_json_excluding(memory, excluded_apps, excluded_returning, mut out_writer)
+    let out = out_writer.finish()
+    if out.len() <= max_bytes {
+        out
+    } else {
+        empty_json
+    }
 }
 
 pub fn WindowMemory.to_json_pretty(memory: WindowMemory) -> str fails { JsonError } {
@@ -671,17 +852,14 @@ pub fn WindowMemory.assign_with<K: std.Ord + std.Clone>(
         },
     )
 
-    // Tier 3: fuzzy title similarity match.
+    // Tier 3: fuzzy title similarity match (bounded via `normalize_title`, matching Tier 2).
     let has_pending = cand_claimed.any { is_claimed => !is_claimed }
     let has_unclaimed = rem_claimed.any { is_claimed => !is_claimed }
     if has_pending && has_unclaimed {
         let cand_segs = Vec.with_capacity<Option<Vec<str>>>(pending.len())
         for idx in 0..pending.len() {
             let segs: Option<Vec<str>> = if !cand_claimed[idx] {
-                match pending[idx].title {
-                    .Some(raw) => clean_title_segments(raw)
-                    .None => .None
-                }
+                WindowMemory.bounded_title_segments(pending[idx].title)
             } else {
                 .None
             }
@@ -690,10 +868,7 @@ pub fn WindowMemory.assign_with<K: std.Ord + std.Clone>(
         let rem_segs = Vec.with_capacity<Option<Vec<str>>>(rem_len)
         for idx in 0..rem_len {
             let segs: Option<Vec<str>> = if !rem_claimed[idx] {
-                match remembered[idx].title {
-                    .Some(raw) => clean_title_segments(raw)
-                    .None => .None
-                }
+                WindowMemory.bounded_title_segments(remembered[idx].title)
             } else {
                 .None
             }
@@ -829,6 +1004,12 @@ priv fn claim_best_pairs<K: std.Clone>(
         rem_claimed[pair.rem_idx] = true
         assignments.push((pending[pair.cand_idx].id.clone(), pair.rem_idx))
     }
+}
+
+priv fn WindowMemory.bounded_title_segments(raw: Option<str>) -> Option<Vec<str>> {
+    let .Some(text) = raw else { return .None }
+    let .Some(bounded) = normalize_title(text) else { return .None }
+    clean_title_segments(bounded)
 }
 
 priv fn memory_frame_distance(left: Rect, right: Rect) -> u64 {
