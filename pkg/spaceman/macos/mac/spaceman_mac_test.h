@@ -375,13 +375,17 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
     uint32_t *out_counts, uint64_t out_cap
 );
 /* Focus border outset geometry, layer guard, and deferred panel constraint hook (`focus_overlay.m`).
- * Never orders a window onscreen. Returns a bitmask (0x3f on main thread):
+ * Never orders a window onscreen. Returns a bitmask (0x3ff on main thread):
  *   bit 0: 2 pt outset rect on all 4 sides
  *   bit 1: 2 pt outset rect flush with menu bar (y = 25) and screen edges
  *   bit 2: concentric outer radius (14 pt) and border width (2 pt)
  *   bit 3: wants_border rejects window_id == 0 and accepts non-zero
  *   bit 4: layer guard allows 0, 3, 8 and rejects -1, 24, 25
- *   bit 5: deferred SmFocusBorderPanel keeps constrainFrameRect:toScreen: unchanged and flags set. */
+ *   bit 5: deferred SmFocusBorderPanel keeps constrainFrameRect:toScreen: unchanged and flags set
+ *   bit 6: front-to-back 3-state z-order relation (below, drifted, target missing, guards)
+ *   bit 7: reorder decision (skip, drift, level change, unassigned border ID, missing, hiding)
+ *   bit 8: bounded 50/150/400 ms settle schedule (no early stop, stale gen, re-arm, cancel)
+ *   bit 9: raise/app-focus notification filters (no main-queue dispatch while inactive). */
 SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_rules(void);
 /* Pure WindowServer/hover self-exclusion hook for the behind-window focus border (`ax.m`).
  * Returns 0x0f: bit 0 hover skips own border (layers 0/3/8), bit 1 other own-PID window still

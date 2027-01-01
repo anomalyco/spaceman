@@ -712,7 +712,10 @@ uint8_t spaceman_mac_raise_window(const SmWindowId *window) {
         return 0u;
     }
     @autoreleasepool {
-        return sm_raise_window_with_focus(*window, false, NULL) == SM_OK ? 1u : 0u;
+        bool ok = sm_raise_window_with_focus(*window, false, NULL) == SM_OK;
+        /* Notify even on failure: a partial raise can still change z-order. */
+        sm_focus_border_note_window_raised(window->window_id);
+        return ok ? 1u : 0u;
     }
 }
 
@@ -728,7 +731,10 @@ uint8_t spaceman_mac_focus_window(const SmWindowId *window) {
     ops.is_frontmost = sm_live_is_frontmost;
     ops.sleep_ms = sm_live_sleep_ms;
     ops.context = &id;
-    return sm_focus_window_with(&ops, NULL) ? 1u : 0u;
+    bool ok = sm_focus_window_with(&ops, NULL);
+    /* Notify even on failure: a partial raise or activation can still change z-order. */
+    sm_focus_border_note_window_raised(id.window_id);
+    return ok ? 1u : 0u;
 }
 
 /* ------------------------------------------------------------------------- */
