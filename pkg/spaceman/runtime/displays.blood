@@ -3,6 +3,26 @@
 /// frames recorded on a removed display would restore off every screen.
 namespace spaceman.runtime
 
+/// Backoff state for a parked window whose display-change re-park returned `ApplyOutcome.Gone`
+/// while WindowServer still lists it (#968).
+@derive(Copy, Eq, Show)
+priv struct UnreachableRepark {
+    priv since: std.time.Instant
+    priv attempted_at: std.time.Instant
+    priv late_attempts: u32
+}
+
+priv fn UnreachableRepark.is_waiting(
+    attempts: UnreachableRepark,
+    now: std.time.Instant,
+) -> bool {
+    if attempts.late_attempts == 0u32 {
+        return false
+    }
+    let delay = inaccessible_retry_delay(attempts.late_attempts)
+    spaceman.duration_lt(spaceman.elapsed_since(attempts.attempted_at, now), delay)
+}
+
 /// The displays the runtime last saw. Which hidden windows still need a re-park
 /// since they changed is the park table's to say.
 @derive(Eq, Show)
@@ -15,10 +35,18 @@ priv struct DisplayWatch {
     /// hidden there by its app, so it still needs a recovery frame and a park write
     /// (#589).
     priv lost: Vec<spaceman.Rect>
+    /// Parked windows whose display-change re-park returned `Gone` while still listed by
+    /// WindowServer, keyed for exponential backoff and repeat-log suppression (#968).
+    priv unreachable: std.BTreeMap<spaceman.PhysicalWindowId, UnreachableRepark>
 }
 
 priv fn display_watch_default() -> DisplayWatch {
-    DisplayWatch { known: .None, previous: .None, lost: [] }
+    DisplayWatch {
+        known: .None
+        previous: .None
+        lost: []
+        unreachable: std.BTreeMap.new()
+    }
 }
 
 /// The displays the runtime last saw.
@@ -200,6 +228,7 @@ priv fn runtime_note_outputs(
         } else {
             runtime.displays.known.clone()
         }
+        runtime.displays.unreachable.clear()
         // macOS moves windows off a removed display, and Spaceman parks and
         // restores them: a frame read back against a target applied before
         // the change says nothing about what the app accepts, so it must
@@ -354,8 +383,10 @@ priv fn follow_displays(
     }
     let due = park_table_awaiting_display(runtime.parked)
     if due.is_empty() {
+        runtime.displays.unreachable.clear()
         return
     }
+    DisplayWatch.prune_unreachable(mut runtime.displays, due.view_of())
     let visible = std.BTreeSet.new<spaceman.WorkspaceId>()
     for resolved in visible_workspaces(runtime, outputs) {
         let _ = visible.insert(resolved.workspace)
@@ -400,6 +431,7 @@ priv fn follow_displays(
         }
         if settled {
             park_table_display_settled(mut runtime.parked, window)
+            let _ = runtime.displays.unreachable.remove(window)
         }
     }
 }
@@ -443,17 +475,95 @@ priv fn DisplayWatch.repark_for_displays(
     {
         return true
     }
+    let now = Backend.now()
+    if runtime.displays.unreachable.get_cloned(window) is .Some(attempts) {
+        if space_moved_since(
+            attempts.attempted_at,
+            Backend.active_space_changed_at(),
+            Backend.space_gesture_at(),
+        ) {
+            let _ = runtime.displays.unreachable.remove(window)
+        } else if UnreachableRepark.is_waiting(attempts, now) {
+            return false
+        }
+    }
     let .Some(permit) = acquire_repark_permit(mut runtime, window, target) else {
         return false
     }
     let outcome = Backend.set_parked_position(move permit)
-    Backend.log("displays changed: re-park $window at $target ($outcome)")
+    let history = DisplayWatch.note_repark_reach(mut runtime, window, outcome, now)
+    if history == .Fresh {
+        Backend.log("displays changed: re-park $window at $target ($outcome)")
+    }
     if outcome != .Applied {
         return false
     }
     park_table_park_applied(mut runtime.parked, window, Backend.now())
     let _ = runtime.omitted_windows.remove(window)
     true
+}
+
+priv fn DisplayWatch.prune_unreachable(
+    mut watch: DisplayWatch,
+    due: [spaceman.PhysicalWindowId],
+) {
+    if watch.unreachable.is_empty() {
+        return
+    }
+    let due_set = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in due {
+        let _ = due_set.insert(window)
+    }
+    let stale: Vec<spaceman.PhysicalWindowId> = []
+    watch.unreachable.for_each { candidate, _ =>
+        if !due_set.contains(candidate) {
+            stale.push(candidate)
+        }
+    }
+    for candidate in stale {
+        let _ = watch.unreachable.remove(candidate)
+    }
+}
+
+priv fn DisplayWatch.note_repark_reach(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outcome: ApplyOutcome,
+    now: std.time.Instant,
+) -> InaccessibleHistory {
+    if outcome != .Gone {
+        let _ = runtime.displays.unreachable.remove(window)
+        return .Fresh
+    }
+    if runtime.displays.unreachable.get_cloned(window) is .Some(attempts) {
+        let interval = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let late_attempts = if spaceman.duration_ge(
+            spaceman.elapsed_since(attempts.since, now),
+            interval,
+        ) {
+            std.u32.saturating_add(attempts.late_attempts, 1u32)
+        } else {
+            attempts.late_attempts
+        }
+        runtime.displays.unreachable.insert(
+            window,
+            UnreachableRepark {
+                since: attempts.since
+                attempted_at: now
+                late_attempts
+            },
+        )
+        return .Repeat
+    }
+    runtime.displays.unreachable.insert(
+        window,
+        UnreachableRepark {
+            since: now
+            attempted_at: now
+            late_attempts: 0u32
+        },
+    )
+    .Fresh
 }
 
 /// Recover visible, non-parked owned windows whose on-screen window-server
