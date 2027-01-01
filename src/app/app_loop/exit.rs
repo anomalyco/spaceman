@@ -322,7 +322,7 @@ impl MainThreadAgent {
             && self.worker.is_restoring()
             && !self.worker.is_busy()
             && self.inaccessible_restore_backoff > RESTORE_RETRY_INTERVAL
-            && (macos::take_active_space_changed() || self.events.take_frontmost_changed())
+            && (macos::take_space_signal().is_some() || self.events.take_frontmost_changed())
         {
             self.reset_inaccessible_restore_backoff(Instant::now());
         }

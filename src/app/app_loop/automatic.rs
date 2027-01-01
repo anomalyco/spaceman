@@ -29,7 +29,7 @@ impl MainThreadAgent {
                 self.cancelled.store(true, Ordering::Release);
             }
         }
-        if macos::take_active_space_changed() {
+        if let Some(signal) = macos::take_space_signal() {
             // A desktop or fullscreen slide, or fingers that may be swiping
             // to another desktop (#513): a background cycle under way would
             // lay out both Spaces' windows together, so stop it, and retile
@@ -37,7 +37,11 @@ impl MainThreadAgent {
             self.last_activity = Instant::now();
             self.set_drag_outline(None);
             self.clear_ghost_displays();
-            self.clear_focus_cues();
+            // Held fingers signal repeatedly, often with no Space change to
+            // follow, so clearing the cues for them makes the cues blink (#1097).
+            if signal == macos::SpaceSignal::Changed {
+                self.clear_focus_cues();
+            }
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
             }

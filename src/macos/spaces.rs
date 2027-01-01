@@ -12,7 +12,7 @@
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,8 +27,35 @@ static GESTURE_AT: AtomicU64 = AtomicU64::new(0);
 static MISSION_CONTROL_AT: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds after `EPOCH` of the latest application unhide, plus one.
 static UNHIDDEN_AT: AtomicU64 = AtomicU64::new(0);
-/// Set by each change or touch until the main thread takes it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// The strongest [`SpaceSignal`] since the main thread last took it (zero means none).
+static PENDING: AtomicU8 = AtomicU8::new(0);
+
+/// Why windows from two Spaces may be on screen together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpaceSignal {
+    /// Three or four fingers are sliding on the trackpad. Repeats while they
+    /// stay down, whether or not macOS ever changes Space.
+    Gesture,
+    /// macOS reported an active-Space change.
+    Changed,
+}
+
+/// Leaves `signal` pending; a reported change outranks a gesture.
+fn raise(pending: &AtomicU8, signal: SpaceSignal) {
+    let rank = match signal {
+        SpaceSignal::Gesture => 1,
+        SpaceSignal::Changed => 2,
+    };
+    pending.fetch_max(rank, Ordering::AcqRel);
+}
+
+fn take(pending: &AtomicU8) -> Option<SpaceSignal> {
+    match pending.swap(0, Ordering::AcqRel) {
+        0 => None,
+        1 => Some(SpaceSignal::Gesture),
+        _ => Some(SpaceSignal::Changed),
+    }
+}
 
 fn epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
@@ -37,11 +64,6 @@ fn epoch() -> Instant {
 fn record_timestamp(into: &AtomicU64) {
     let elapsed = u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
     into.store(elapsed.saturating_add(1), Ordering::Release);
-}
-
-fn store_now(into: &AtomicU64) {
-    record_timestamp(into);
-    PENDING.store(true, Ordering::Release);
 }
 
 fn load(from: &AtomicU64) -> Option<Instant> {
@@ -53,13 +75,15 @@ fn load(from: &AtomicU64) -> Option<Instant> {
 
 /// Records an active-Space change happening now.
 pub(super) fn note_active_space_change() {
-    store_now(&CHANGED_AT);
+    record_timestamp(&CHANGED_AT);
+    raise(&PENDING, SpaceSignal::Changed);
 }
 
 /// Records three or four fingers on the trackpad now: macOS may be sliding
 /// between desktops before it reports any Space change.
 pub(super) fn note_space_gesture() {
-    store_now(&GESTURE_AT);
+    record_timestamp(&GESTURE_AT);
+    raise(&PENDING, SpaceSignal::Gesture);
 }
 
 /// When macOS last changed the active Space, if it has since launch.
@@ -97,8 +121,35 @@ pub fn last_application_unhide() -> Option<Instant> {
 }
 
 /// Whether the active Space changed, or a desktop swipe may be under way,
-/// since the last call.
+/// since the last call. A reported change wins when both happened.
 #[must_use]
-pub fn take_active_space_changed() -> bool {
-    PENDING.swap(false, Ordering::AcqRel)
+pub fn take_space_signal() -> Option<SpaceSignal> {
+    take(&PENDING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_gesture_never_reads_as_or_hides_a_space_change() {
+        let pending = AtomicU8::new(0);
+        assert_eq!(take(&pending), None);
+
+        raise(&pending, SpaceSignal::Gesture);
+        raise(&pending, SpaceSignal::Gesture);
+        assert_eq!(take(&pending), Some(SpaceSignal::Gesture));
+        assert_eq!(take(&pending), None);
+
+        for order in [
+            [SpaceSignal::Gesture, SpaceSignal::Changed],
+            [SpaceSignal::Changed, SpaceSignal::Gesture],
+        ] {
+            for signal in order {
+                raise(&pending, signal);
+            }
+            assert_eq!(take(&pending), Some(SpaceSignal::Changed));
+            assert_eq!(take(&pending), None);
+        }
+    }
 }
