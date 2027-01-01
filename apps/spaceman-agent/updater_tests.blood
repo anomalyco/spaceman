@@ -3164,6 +3164,277 @@ test "updater_live_install_without_staged_marks_failed_and_quit_stays_quiet" {
     }
 }
 
+test "updater_start_stage_and_promote_replaces_existing_staged_child" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("stage-promote")?
+        defer updater_test_remove_tree(root)
+        let apps_dir = std.path.join(root, "Applications")
+        let bundle_path = std.path.join(apps_dir, "Spaceman.app")
+        std.sys.Fs.make_dir_all(bundle_path)?
+        let updates_dir = std.path.join(root, "updates")
+        let log_path = std.path.join(root, "agent.log")
+        let config_path = std.path.join(root, "config.toml")
+        let stage_old = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.2-111111111111111111111111")
+        let stage_new = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.3-222222222222222222222222")
+        let args_file = std.path.join(root, "stage-args.txt")
+        let old_cmd_file = std.path.join(root, "old-cmd.txt")
+        let new_cmd_file = std.path.join(root, "new-cmd.txt")
+
+        let helper = std.path.join(root, "stage-helper.sh")
+        updater_test_write_bytes(
+            helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$$*\" > \"$args_file\"\nprintf 'STAGED\\t0.4.0-beta.3\\t$TEST_SHA_B\\t$TEST_SHA_C\\t$stage_new\\n'\nread cmd\nprintf '%s\\n' \"$$cmd\" > \"$new_cmd_file\"\nif [ \"$$cmd\" = \"APPLY\" ]; then printf 'APPLIED\\t0.4.0-beta.3\\n'; fi\n",
+        )?
+        assert test_set_mode(helper, 0o700u32)
+
+        let t0 = monotonic_now()
+        let init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: bundle_path.clone()
+            exe_path: helper
+            updates_dir: updates_dir.clone()
+            agent_log: log_path.clone()
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            config_path: .Some(config_path.clone())
+            has_path_override: true
+        }
+        let active_slot = new_updater_child_slot()
+        defer release_updater_slot(move active_slot)
+        let staged_slot = new_updater_child_slot()
+        defer release_updater_slot(move staged_slot)
+        let core = new_updater_core(init)
+        defer release_updater_core(move core)
+
+        // 1. Unparseable `config.toml` refuses to spawn `--internal-update-stage`.
+        updater_test_write_bytes(config_path, "not valid = [toml\n")?
+        updater_start_stage(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c => (c.active_kind is .Idle) && (c.status() == .Failed) }
+        assert !std.sys.Fs.exists(args_file)?
+
+        // 2. Valid config spawns stage helper and `PromoteActiveToStaged` replaces and discards
+        // the previously staged child cleanly.
+        updater_test_write_bytes(config_path, "version = 1\n")?
+        let old_child = updater_test_spawn_sh(
+            "read cmd; printf '%s\\n' \"$$cmd\" > \"$$1\"",
+            [old_cmd_file.clone()],
+        )?
+        put_slot_child(staged_slot, move old_child)
+        core.with_mutex { mut c =>
+            c.staged = .Some(Updater.StagedMeta {
+                channel: .Beta
+                version: "0.4.0-beta.2"
+                sha256: TEST_SHA_A
+                exe_sha256: TEST_SHA_B
+                stage_dir: stage_old.clone()
+            })
+            c.cleanup_done = true
+        }
+        updater_start_stage(init, core, active_slot, staged_slot, t0)
+        assert core.with_mutex { c => c.active_kind is .Stage }
+        assert updater_test_poll_until_idle(init, core, active_slot, staged_slot, t0)
+
+        assert core.with_mutex { c =>
+            let matches_meta = match c.staged {
+                .Some(meta) => meta.version == "0.4.0-beta.3"
+                    && meta.sha256 == TEST_SHA_B
+                    && meta.exe_sha256 == TEST_SHA_C
+                    && meta.stage_dir == stage_new
+                .None => false
+            }
+            matches_meta
+                && c.cleanup_done
+                && (c.status() == .Ready { version: "0.4.0-beta.3" })
+        }
+        assert (test_read_text(old_cmd_file) ?? "").trim() == "DISCARD"
+        let recorded_args = test_read_text(args_file) ?? ""
+        assert recorded_args.contains(INTERNAL_UPDATE_STAGE_FLAG)
+        assert recorded_args.contains("--channel beta")
+
+        // 3. `updater_apply_staged` promotes the replacement child through `APPLIED` and writes
+        // the owner-only `installed.json` receipt.
+        let applied = updater_apply_staged(init, core, active_slot, staged_slot, 5_000u64, .Install)
+        assert applied == .Ok("0.4.0-beta.3")
+        assert (test_read_text(new_cmd_file) ?? "").trim() == "APPLY"
+
+        let receipt_path = std.path.join(updates_dir, UPDATER_RECEIPT_FILE)
+        assert test_file_mode(receipt_path) == .Some(0o600u16)
+        let receipt_bytes = std.sys.Fs.read(receipt_path)?
+        match decode_installed_receipt(receipt_bytes.view_of()) {
+            .Some(receipt) => {
+                assert receipt.sha256 == TEST_SHA_B
+                assert receipt.version == "0.4.0-beta.3"
+                assert receipt.executable == TEST_SHA_C
+            }
+            .None => assert false
+        }
+
+        core.with_mutex { mut c => c.note_installed() }
+        assert core.with_mutex { c =>
+            c.staged.is_none() && c.stop && (c.status() == .Installing)
+        }
+        let pid = std.sys.Process.pid()
+        let relaunch = updater_relaunch_command(pid, bundle_path)
+        assert relaunch.program == "/bin/sh"
+        assert relaunch.args.len() == 5u64
+        assert relaunch.args[3u64] == "$pid"
+        assert relaunch.args[4u64] == bundle_path
+
+        let log_text = test_read_text(log_path) ?? ""
+        assert log_text.contains("skipping stage because configured update channel could not be read")
+    }
+}
+
+test "updater_live_install_and_install_on_quit_apply_staged" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let root = updater_test_scratch("live-apply")?
+        defer updater_test_remove_tree(root)
+        let apps_dir = std.path.join(root, "Applications")
+        let bundle_path = std.path.join(apps_dir, "Spaceman.app")
+        std.sys.Fs.make_dir_all(bundle_path)?
+        let stage_dir = std.path.join(apps_dir, ".spaceman-update-0.4.0-beta.2-444444444444444444444444")
+        let url = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+
+        // 1. `Updater.Live.install` with `has_path_override: true` drives check -> stage ->
+        // `APPLIED`, writes the receipt, and records `note_needs_reopen` without spawning a
+        // detached `/usr/bin/open` relauncher.
+        let check_fifo_1 = std.path.join(root, "check1.fifo")
+        let stage_fifo_1 = std.path.join(root, "stage1.fifo")
+        assert updater_test_run_cmd("mkfifo", [check_fifo_1.clone()], "")?.status is .Code { code: 0 }
+        assert updater_test_run_cmd("mkfifo", [stage_fifo_1.clone()], "")?.status is .Code { code: 0 }
+        let helper_1 = std.path.join(root, "helper1.sh")
+        updater_test_write_bytes(
+            helper_1,
+            "#!/bin/sh\nif [ \"$$1\" = \"$INTERNAL_UPDATE_CHECK_FLAG\" ]; then\n  printf 'AVAILABLE\\t0.4.0-beta.2\\t$TEST_SHA_A\\t$url\\n'\n  printf 'r\\n' > \"$check_fifo_1\"\nelse\n  printf 'STAGED\\t0.4.0-beta.2\\t$TEST_SHA_A\\t$TEST_SHA_B\\t$stage_dir\\n'\n  printf 'r\\n' > \"$stage_fifo_1\"\n  read cmd\n  if [ \"$$cmd\" = \"APPLY\" ]; then printf 'APPLIED\\t0.4.0-beta.2\\n'; fi\nfi\n",
+        )?
+        assert test_set_mode(helper_1, 0o700u32)
+
+        let updates_1 = std.path.join(root, "updates-1")
+        let log_1 = std.path.join(root, "agent-1.log")
+        let init_1 = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: bundle_path.clone()
+            exe_path: helper_1
+            updates_dir: updates_1.clone()
+            agent_log: log_1.clone()
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: monotonic_now()
+            has_path_override: true
+        }
+        provide { Updater.Live(move init_1) } {
+            Updater.check_now()
+            assert updater_test_wait_fifo(check_fifo_1)
+            let t1 = spaceman.instant_add(
+                monotonic_now(),
+                spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS),
+            )
+            assert Updater.step(t1)
+            assert updater_test_wait_fifo(stage_fifo_1)
+            let t2 = spaceman.instant_add(t1, spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS))
+            assert Updater.step(t2)
+            assert Updater.is_ready()
+            assert Updater.status() == .Ready { version: "0.4.0-beta.2" }
+
+            let outcome = Updater.install()?
+            assert outcome is .NeedsReopen { version, error }
+                && version == "0.4.0-beta.2"
+                && error.contains("SPACEMAN_APPLICATION_SUPPORT")
+            assert Updater.status() == .NeedsReopen { version: "0.4.0-beta.2" }
+            assert !Updater.is_ready()
+            Updater.shutdown()
+        }
+        let receipt_1 = std.sys.Fs.read(std.path.join(updates_1, UPDATER_RECEIPT_FILE))?
+        match decode_installed_receipt(receipt_1.view_of()) {
+            .Some(receipt) => {
+                assert receipt.sha256 == TEST_SHA_A
+                assert receipt.version == "0.4.0-beta.2"
+                assert receipt.executable == TEST_SHA_B
+            }
+            .None => assert false
+        }
+        assert (test_read_text(log_1) ?? "").contains(
+            "installed Spaceman 0.4.0-beta.2, reopen required:",
+        )
+
+        // 2. `Updater.Live.install_on_quit` drives `APPLIED`, writes the receipt, and records
+        // `note_installed` (`.Installing`).
+        let check_fifo_2 = std.path.join(root, "check2.fifo")
+        let stage_fifo_2 = std.path.join(root, "stage2.fifo")
+        assert updater_test_run_cmd("mkfifo", [check_fifo_2.clone()], "")?.status is .Code { code: 0 }
+        assert updater_test_run_cmd("mkfifo", [stage_fifo_2.clone()], "")?.status is .Code { code: 0 }
+        let helper_2 = std.path.join(root, "helper2.sh")
+        updater_test_write_bytes(
+            helper_2,
+            "#!/bin/sh\nif [ \"$$1\" = \"$INTERNAL_UPDATE_CHECK_FLAG\" ]; then\n  printf 'AVAILABLE\\t0.4.0-beta.2\\t$TEST_SHA_A\\t$url\\n'\n  printf 'r\\n' > \"$check_fifo_2\"\nelse\n  printf 'STAGED\\t0.4.0-beta.2\\t$TEST_SHA_A\\t$TEST_SHA_B\\t$stage_dir\\n'\n  printf 'r\\n' > \"$stage_fifo_2\"\n  read cmd\n  if [ \"$$cmd\" = \"APPLY\" ]; then printf 'APPLIED\\t0.4.0-beta.2\\n'; fi\nfi\n",
+        )?
+        assert test_set_mode(helper_2, 0o700u32)
+
+        let updates_2 = std.path.join(root, "updates-2")
+        let log_2 = std.path.join(root, "agent-2.log")
+        let init_2 = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: bundle_path.clone()
+            exe_path: helper_2
+            updates_dir: updates_2.clone()
+            agent_log: log_2.clone()
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: monotonic_now()
+            has_path_override: true
+        }
+        provide { Updater.Live(move init_2) } {
+            Updater.check_now()
+            assert updater_test_wait_fifo(check_fifo_2)
+            let t1 = spaceman.instant_add(
+                monotonic_now(),
+                spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS),
+            )
+            assert Updater.step(t1)
+            assert updater_test_wait_fifo(stage_fifo_2)
+            let t2 = spaceman.instant_add(t1, spaceman.duration_from_ms(UPDATER_ACTIVE_POLL_MS))
+            assert Updater.step(t2)
+            assert Updater.is_ready()
+
+            Updater.install_on_quit()
+            assert Updater.status() == .Installing
+            assert !Updater.is_ready()
+            Updater.shutdown()
+        }
+        let receipt_2 = std.sys.Fs.read(std.path.join(updates_2, UPDATER_RECEIPT_FILE))?
+        match decode_installed_receipt(receipt_2.view_of()) {
+            .Some(receipt) => {
+                assert receipt.sha256 == TEST_SHA_A
+                assert receipt.version == "0.4.0-beta.2"
+                assert receipt.executable == TEST_SHA_B
+            }
+            .None => assert false
+        }
+        assert (test_read_text(log_2) ?? "").contains("installed Spaceman 0.4.0-beta.2 on quit")
+    }
+}
+
 test "updater_relaunch_command_argv_and_escaping" {
     let tricky = "/Applications/My \"Weird\" 'Dir' $$HOME `id`/Spaceman.app"
     let command = updater_relaunch_command(4242u32, tricky)

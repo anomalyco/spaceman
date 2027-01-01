@@ -14,6 +14,9 @@ SPACEMAN_BLOOD_VERSION=""
 SPACEMAN_BLOOD_BIN=""
 _sm_bootstrapped_root=""
 _sm_bootstrapped_blood_env=""
+_sm_bootstrapped_raw_blood_env=""
+_sm_bootstrapped_path=""
+_sm_bootstrapped_post_cwd=""
 _sm_blood_fetched_root=""
 _sm_blood_fetched_bin=""
 
@@ -33,8 +36,26 @@ spaceman_find_blood() {
         exit 1
     fi
     if [ -n "${BLOOD_BIN:-}" ]; then
-        if [ -f "$BLOOD_BIN" ] && [ -x "$BLOOD_BIN" ]; then
-            SPACEMAN_BLOOD_BIN="$BLOOD_BIN"
+        _sm_bin="$BLOOD_BIN"
+        case "$_sm_bin" in
+            */*) ;;
+            *)
+                _sm_bin="$(command -v -- "$_sm_bin" 2>/dev/null || true)"
+                case "$_sm_bin" in
+                    */*) ;;
+                    *) _sm_bin="" ;;
+                esac
+                ;;
+        esac
+        if [ -n "$_sm_bin" ] && [ -f "$_sm_bin" ] && [ -x "$_sm_bin" ]; then
+            case "$_sm_bin" in
+                /*) ;;
+                *)
+                    _sm_dir=$(CDPATH='' cd -- "$(dirname -- "$_sm_bin")" && pwd) || exit 1
+                    _sm_bin="${_sm_dir%/}/$(basename -- "$_sm_bin")"
+                    ;;
+            esac
+            SPACEMAN_BLOOD_BIN="$_sm_bin"
             return 0
         fi
         echo "BLOOD_BIN is not an executable file: $BLOOD_BIN" >&2
@@ -71,19 +92,54 @@ spaceman_find_blood() {
 spaceman_bootstrap_blood() {
     _sm_repo_root="$1"
     _sm_caller="$2"
-    _sm_blood_env="${BLOOD_BIN:-}"
+    _sm_raw_blood_env="${BLOOD_BIN:-}"
+    _sm_cwd="${PWD:-$(pwd)}"
+    _sm_path="${PATH:-}"
+    case "$_sm_raw_blood_env" in
+        ''|/*) _sm_blood_env="$_sm_raw_blood_env" ;;
+        */*) _sm_blood_env="rel:${#_sm_cwd}:${_sm_cwd}:${_sm_raw_blood_env}" ;;
+        *) _sm_blood_env="cmd:${#_sm_cwd}:${_sm_cwd}:${#_sm_path}:${_sm_path}:${_sm_raw_blood_env}" ;;
+    esac
     if [ "$_sm_bootstrapped_root" != "$_sm_repo_root" ] || [ -z "$SPACEMAN_BLOOD_VERSION" ]; then
         spaceman_read_toolchain_version "$_sm_repo_root"
         SPACEMAN_BLOOD_BIN=""
     fi
-    if [ "$_sm_bootstrapped_root" != "$_sm_repo_root" ] || [ "$_sm_bootstrapped_blood_env" != "$_sm_blood_env" ] || [ -z "$SPACEMAN_BLOOD_BIN" ]; then
-        spaceman_find_blood "$_sm_repo_root" "$_sm_caller"
+    _sm_need_find=0
+    if [ "$_sm_bootstrapped_root" != "$_sm_repo_root" ] || [ -z "$SPACEMAN_BLOOD_BIN" ]; then
+        _sm_need_find=1
+    elif [ "$_sm_bootstrapped_blood_env" != "$_sm_blood_env" ]; then
+        # Reuse the resolved path on a repeat call in the same shell (such as
+        # build-macos.sh --release) after an earlier bootstrap cd'd into
+        # _sm_repo_root, unless the caller moved elsewhere, changed BLOOD_BIN,
+        # or (for a bare command name) changed PATH.
+        case "$_sm_raw_blood_env" in
+            ''|/*) _sm_need_find=1 ;;
+            */*)
+                if [ "$_sm_bootstrapped_raw_blood_env" != "$_sm_raw_blood_env" ] \
+                    || [ "$_sm_cwd" != "$_sm_bootstrapped_post_cwd" ]; then
+                    _sm_need_find=1
+                fi
+                ;;
+            *)
+                if [ "$_sm_bootstrapped_raw_blood_env" != "$_sm_raw_blood_env" ] \
+                    || [ "$_sm_bootstrapped_path" != "$_sm_path" ] \
+                    || [ "$_sm_cwd" != "$_sm_bootstrapped_post_cwd" ]; then
+                    _sm_need_find=1
+                fi
+                ;;
+        esac
     fi
-    _sm_bootstrapped_root="$_sm_repo_root"
-    _sm_bootstrapped_blood_env="$_sm_blood_env"
+    if [ "$_sm_need_find" -eq 1 ]; then
+        spaceman_find_blood "$_sm_repo_root" "$_sm_caller"
+        _sm_bootstrapped_root="$_sm_repo_root"
+        _sm_bootstrapped_blood_env="$_sm_blood_env"
+        _sm_bootstrapped_raw_blood_env="$_sm_raw_blood_env"
+        _sm_bootstrapped_path="$_sm_path"
+    fi
     BLOOD_TOOLCHAIN=local
     export BLOOD_TOOLCHAIN
     CDPATH='' cd -- "$_sm_repo_root" || exit 1
+    _sm_bootstrapped_post_cwd="${PWD:-$(pwd)}"
     if [ "$_sm_blood_fetched_root" != "$_sm_repo_root" ] || [ "$_sm_blood_fetched_bin" != "$SPACEMAN_BLOOD_BIN" ]; then
         "$SPACEMAN_BLOOD_BIN" --version >&2 || exit 1
         "$SPACEMAN_BLOOD_BIN" pkg fetch >&2 || exit 1

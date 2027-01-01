@@ -138,33 +138,14 @@ pub fn read_journal(paths: [str]) -> JournalRead needs { std.sys.Fs } fails { Er
         let .Some(bytes) = maybe_bytes else {
             continue
         }
-        let raw = bytes.view_of()
-        let len = raw.len()
-        let start: u64 = 0
-        while start < len {
-            let nl = std.bytes.find_byte(raw, start, len, '\n')
-            let end = if nl < len && nl > start && raw[nl - 1] == '\r' { nl - 1 } else { nl }
-            let line_bytes = raw[start..end]
-            let decoded: Option<str> = try {
-                .Some(std.text.from_utf8_slice(line_bytes)?)
-            } catch {
-                std.Malformed { .. } => .None
-            }
-            match move decoded {
-                .Some(text) => {
-                    if !spaceman.trimmed_unicode(text).is_empty() {
-                        match try spaceman.JournalLine.from_json_str(text) {
-                            .Ok(line) => lines.push(move line)
-                            .Err(_) => skipped += 1
-                        }
-                    }
+        let chunk = spaceman.JournalLine.parse_chunk(bytes.view_of(), .IncludeTrailing)
+        match move chunk {
+            spaceman.JournalLine.Chunk { lines: parsed, skipped: chunk_skipped, consumed: _ } => {
+                for line in move parsed {
+                    lines.push(move line)
                 }
-                .None => skipped += 1
+                skipped += chunk_skipped
             }
-            if nl == len {
-                break
-            }
-            start = nl + 1
         }
     }
     JournalRead { lines: move lines, skipped }
@@ -179,7 +160,7 @@ pub fn read_journal_from(
     offset: u64,
 ) -> JournalTail needs { std.sys.Fs } fails { Error } {
     let fd = try {
-        std.sys.Fs.open(path, .Read)?
+        std.sys.Fs.open(path, .ReadNonBlock)?
     } catch {
         error => {
             if error.kind is .NotFound {
@@ -190,11 +171,20 @@ pub fn read_journal_from(
     }
     defer std.sys.Fs.close_quiet(move fd)
 
-    let size = try {
-        std.sys.Fs.size(fd)?
+    let meta = try {
+        std.sys.Fs.stat_fd(fd)?
     } catch {
         error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
     }
+    if meta.kind is .Dir {
+        let is_dir = std.sys.io(.IsDir, path)
+        fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(is_dir)}" }
+    }
+    if !(meta.kind is .File) {
+        let invalid = std.sys.io(.Invalid, path)
+        fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(invalid)}" }
+    }
+    let size = meta.len
     if size <= offset {
         return JournalTail { lines: [], skipped: 0, offset }
     }

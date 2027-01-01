@@ -289,7 +289,13 @@ priv fn ReplayRunner.execute_all(oracle: str, blood: str) -> ReplayRunner needs 
                 continue
             }
             let obs_list = if fixture.order is .SortInitialUnresolved {
-                replay_observations_from_file(fixture.path)
+                match try replay_observations_from_file(fixture.path) {
+                    .Ok(items) => items
+                    .Err(error) => {
+                        runner.failures.push("${fixture.name}: failed to load observations: $error")
+                        continue
+                    }
+                }
             } else {
                 Vec.new<std.json.Value>()
             }

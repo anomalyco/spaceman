@@ -138,6 +138,7 @@ priv fn pump_control_server(
     std.sys.Poll,
     std.sys.Clock,
 } {
+    let poll_failure_logged = false
     loop {
         drain_control_replies(mut server, handles.replies)
         sync_subscriber_flag(server, handles.has_subscribers)
@@ -147,6 +148,7 @@ priv fn pump_control_server(
         }
         match try server.poll_once(.None) {
             .Ok(batch) => {
+                poll_failure_logged = false
                 // Publish subscriber presence before queueing `.Subscribe` and waking main so
                 // `AppLoop` always sees `has_state_subscribers() == true` when draining it.
                 sync_subscriber_flag(server, handles.has_subscribers)
@@ -201,10 +203,13 @@ priv fn pump_control_server(
                 if stopping {
                     break
                 }
-                append_agent_log_line(
-                    handles.log_path,
-                    "control socket poll paused: ${error.to_str()}",
-                )
+                if !poll_failure_logged {
+                    poll_failure_logged = true
+                    append_agent_log_line(
+                        handles.log_path,
+                        "control socket poll paused: ${error.to_str()}",
+                    )
+                }
                 std.sys.Clock.sleep(spaceman.duration_from_ms(CONTROL_RETRY_SLEEP_MS))
             }
         }

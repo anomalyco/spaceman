@@ -50,7 +50,7 @@ pub fn write_atomic_as(
     }
 
     let existing_mode: Option<u32> = match mode {
-        .OwnerOnly => .None
+        .OwnerOnly => .Some(OWNER_ONLY_FILE_MODE)
         .KeepExisting => match try stat_follow(path) {
             .Ok(meta) => .Some((meta.mode & FULL_MODE_BITS_MASK).to_u32())
             .Err(_) => .None

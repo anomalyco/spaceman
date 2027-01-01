@@ -10,7 +10,7 @@ priv struct HudMenuSection {
 
 /// Resolves the currently focused visible workspace from in-memory focus tracking (live shown
 /// focus, including pinned/unmanaged windows, falling back to workspace focus history), with zero
-/// Accessibility IPC. Shared by `workspace_menu` and `runtime_workspace_change_snapshot`.
+/// Accessibility IPC. Shared by `workspace_menu`, `status_layouts`, and `runtime_workspace_change_snapshot`.
 priv fn current_focused_visible_workspace(
     runtime: WorkspaceRuntime,
     visible: [ResolvedWorkspace],
@@ -116,7 +116,7 @@ priv fn status_layouts(
     }
     if runtime.config.menu_bar_icon() == .Compact {
         // One glyph: the focused workspace's display, or the first one before any focus.
-        let focused = runtime.focus.history.current
+        let focused = current_focused_visible_workspace(runtime, visible, outputs)
         let keep = (shown.find_index { index => focused == .Some(visible[index].workspace) })
             .unwrap_or(0)
         if keep < shown.len() {

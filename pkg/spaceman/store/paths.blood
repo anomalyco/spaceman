@@ -102,8 +102,16 @@ priv const STATE_READ_INITIAL_CAP: u64 = 4 * 1024 * 1024
 /// returning `.None` when missing, `.IsDir` for directories, `.Invalid` for other non-regular
 /// files (without blocking on FIFOs), and `EFBIG` when it exceeds the cap.
 priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_optional_bytes_os(std.path.OsPath.from_str(path), path)?
+}
+
+/// Lossless `OsPath` variant of [`read_optional_bytes`], attaching `shown` to synthesized errors.
+priv fn read_optional_bytes_os(
+    path: std.path.OsPath,
+    shown: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = try {
-        std.sys.Fs.open(path, .ReadNonBlock)?
+        std.sys.Fs.open_mode_os(path, .ReadNonBlock, 0u32)?
     } catch {
         error => {
             if error.kind is .NotFound {
@@ -115,13 +123,13 @@ priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } f
     defer std.sys.Fs.close_quiet(move fd)
     let fd_meta = std.sys.Fs.stat_fd(fd)?
     if fd_meta.kind is .Dir {
-        fail std.sys.io(.IsDir, path)
+        fail std.sys.io(.IsDir, shown)
     }
     if !(fd_meta.kind is .File) {
-        fail std.sys.io(.Invalid, path)
+        fail std.sys.io(.Invalid, shown)
     }
     if fd_meta.len > MAX_STATE_FILE_BYTES {
-        fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+        fail std.sys.io(.Other { code: std.os.EFBIG }, shown)
     }
     let bytes = try {
         std.sys.Fs.read_regular_bounded_fd(fd, MAX_STATE_FILE_BYTES)?
@@ -130,7 +138,7 @@ priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } f
             // `read_regular_bounded_fd` reports concurrent growth past the cap on a regular file
             // as `.Invalid`.
             if error.kind is .Invalid {
-                fail std.sys.io(.Other { code: std.os.EFBIG }, path)
+                fail std.sys.io(.Other { code: std.os.EFBIG }, shown)
             }
             fail error
         }

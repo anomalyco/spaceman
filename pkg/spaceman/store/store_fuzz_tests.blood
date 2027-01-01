@@ -630,8 +630,13 @@ priv fn StoreFuzz.decoders_trial(mut tape: std.Tape) -> bool {
         tape.show("failure", "JournalLine.parse_chunk mismatch")
         return false
     }
+    let trailing = spaceman.JournalLine.parse_chunk(raw.view_of(), .IncludeTrailing)
+    if trailing.consumed != raw.len() {
+        tape.show("failure", "JournalLine.parse_chunk IncludeTrailing did not consume all bytes")
+        return false
+    }
     let lossy = std.text.from_utf8_lossy(raw.view_of())
-    let _ = spaceman.JournalLine.parse_lines(lossy)
+    let _ = spaceman.JournalLine.parse_chunk(std.bytes.of_str(lossy), .IncludeTrailing)
 
     // Pure command-tab marker cursor checks.
     let agent_pid = StoreFuzz.draw_u32(mut tape)

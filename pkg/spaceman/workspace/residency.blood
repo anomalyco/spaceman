@@ -330,6 +330,9 @@ pub fn Workspaces.hand_float_to(
     if ws.workspace_of(target).is_some() {
         return false
     }
+    if source != target && ws.residency_table.get(target).is_some() {
+        return false
+    }
     let .Some(residency) = ws.residency_table.get(source) else {
         return false
     }

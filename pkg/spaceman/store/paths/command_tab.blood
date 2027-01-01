@@ -58,7 +58,7 @@ priv fn has_unique_object_keys(cursor: std.json.Cursor) -> bool {
 pub fn read_command_tab_marker_at(
     path: str,
 ) -> Option<spaceman.CommandTabMarker> needs { std.sys.Fs } {
-    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Ok(.Some(bytes)) = try read_optional_bytes(path) else { return .None }
     let raw = bytes.view_of()
     let scan = std.json.Cursor.new(raw)
     let .Ok(.Some(_)) = try scan.next_doc() else { return .None }

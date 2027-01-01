@@ -1076,42 +1076,36 @@ test "settings_update_detail_extraction_and_banner_independence" {
 }
 
 test "settings_preview_scenes_all_49_resolve" {
-    assert PREVIEW_SCENE_NAMES.len() == 49u64
-    for name in PREVIEW_SCENE_NAMES {
-        let spec = build_preview_spec(name)
-        assert spec.is_some()
+    assert PREVIEW_SCENES.len() == 49u64
+    for scene in PREVIEW_SCENES {
+        let name = preview_scene_name(scene)
+        let found = build_preview_scene(scene)
         if name.starts_with("settings-") {
-            if spec is .Some(found) {
-                assert found.width_pt == 860u32
-                assert found.height_pt == 660u32
-            }
+            assert found.width_pt == 860u32
+            assert found.height_pt == 660u32
         }
         if name.starts_with("onboarding-") {
-            if spec is .Some(found) {
-                assert found.width_pt == 860u32
-                assert found.height_pt == 640u32
-                assert found.scene is .Onboarding
-            }
+            assert found.width_pt == 860u32
+            assert found.height_pt == 640u32
+            assert found.scene is .Onboarding
         }
         if name == "switcher" || name.starts_with("switcher-") {
-            if spec is .Some(found) {
-                assert found.width_pt == 1280u32
-                assert found.height_pt == 760u32
-                assert found.scene is .Switcher
-            }
+            assert found.width_pt == 1280u32
+            assert found.height_pt == 760u32
+            assert found.scene is .Switcher
         }
     }
-    assert build_preview_spec("onboarding-welcome").is_some()
-    assert build_preview_spec("onboarding-welcome-light").is_some()
-    assert build_preview_spec("onboarding-setup").is_some()
-    assert build_preview_spec("onboarding-setup-waiting").is_some()
-    assert build_preview_spec("onboarding-arrange").is_some()
-    assert build_preview_spec("onboarding-try-it").is_some()
-    assert build_preview_spec("onboarding-try-it-done").is_some()
-    assert build_preview_spec("switcher").is_some()
-    assert build_preview_spec("switcher-light").is_some()
-    assert build_preview_spec("switcher-multi").is_some()
-    assert build_preview_spec("switcher-drag").is_some()
+    assert preview_scene_from_name("onboarding-welcome").is_some()
+    assert preview_scene_from_name("onboarding-welcome-light").is_some()
+    assert preview_scene_from_name("onboarding-setup").is_some()
+    assert preview_scene_from_name("onboarding-setup-waiting").is_some()
+    assert preview_scene_from_name("onboarding-arrange").is_some()
+    assert preview_scene_from_name("onboarding-try-it").is_some()
+    assert preview_scene_from_name("onboarding-try-it-done").is_some()
+    assert preview_scene_from_name("switcher").is_some()
+    assert preview_scene_from_name("switcher-light").is_some()
+    assert preview_scene_from_name("switcher-multi").is_some()
+    assert preview_scene_from_name("switcher-drag").is_some()
 }
 
 test "settings_action_run_setup_enqueues_open_setup" {
@@ -1599,6 +1593,1175 @@ test "settings_action_rule_swipe_layout_and_config_file_actions" {
 
             assert !handle_settings_action(shared, missing_paths, .RevealConfig)
             assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+        }
+    }
+}
+
+priv struct SettingsHostSpyState {
+    priv apply_settings_calls: u64
+    priv commands: Vec<spaceman.macos.SettingsWindow.Command>
+    priv fail_apply_settings: bool
+    priv hud_commands: Vec<spaceman.macos.Hud.Command>
+    priv opened_files: Vec<str>
+    priv fail_open_file: bool
+    priv revealed_files: Vec<str>
+    priv fail_reveal_file: bool
+    priv motion: spaceman.macos.MotionPolicy
+    priv outputs: Option<spaceman.runtime.DisplayOutputs>
+    priv outputs_calls: u64
+}
+
+priv fn settings_host_spy_state_new() -> SettingsHostSpyState {
+    SettingsHostSpyState {
+        apply_settings_calls: 0u64
+        commands: []
+        fail_apply_settings: false
+        hud_commands: []
+        opened_files: []
+        fail_open_file: false
+        revealed_files: []
+        fail_reveal_file: false
+        motion: .Full
+        outputs: .None
+        outputs_calls: 0u64
+    }
+}
+
+priv fn release_settings_host_spy_state(
+    move state: std.sync.Shared<std.sync.Mutex<SettingsHostSpyState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer Host.SettingsTestSpy(
+    move state: std.sync.Shared<std.sync.Mutex<SettingsHostSpyState>>,
+): spaceman.macos.Host needs { spaceman.macos.Host } {
+    defer release_settings_host_spy_state(move state)
+
+    fn open_file(path: str) fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.opened_files.push(path.clone())
+            s.fail_open_file
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    fn reveal_file(path: str) fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.revealed_files.push(path.clone())
+            s.fail_reveal_file
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    fn motion_policy() -> spaceman.macos.MotionPolicy {
+        state.with_mutex { s => s.motion }
+    }
+
+    fn outputs() -> spaceman.runtime.DisplayOutputs fails { spaceman.macos.Error } {
+        let found: Option<spaceman.runtime.DisplayOutputs> = state.with_mutex { mut s =>
+            s.outputs_calls += 1u64
+            s.outputs.clone()
+        }
+        match move found {
+            .Some(value) => value
+            .None => fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    fn keyboard_layout() -> spaceman.KeyboardLayout fails { spaceman.macos.Error } {
+        fail spaceman.macos.Error.unsupported()
+    }
+
+    fn apply_hud(command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
+        let copied = command.clone()
+        state.with_mutex { mut s =>
+            s.hud_commands.push(copied.clone())
+        }
+    }
+
+    fn apply_settings(
+        command: spaceman.macos.SettingsWindow.Command,
+    ) fails { spaceman.macos.Error } {
+        let copied = command.clone()
+        let should_fail = state.with_mutex { mut s =>
+            s.apply_settings_calls += 1u64
+            if !s.fail_apply_settings {
+                s.commands.push(copied.clone())
+            }
+            s.fail_apply_settings
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+
+    ..
+}
+
+priv struct SettingsPlatformSpyState {
+    priv accessibility: bool
+    priv permission_list_name: str
+    priv topology: Option<spaceman.runtime.DisplayTopology>
+    priv login_operations: Vec<spaceman.macos.LoginItemOperation>
+    priv fail_login_set: bool
+}
+
+priv fn settings_platform_spy_state_new() -> SettingsPlatformSpyState {
+    SettingsPlatformSpyState {
+        accessibility: true
+        permission_list_name: "Accessibility"
+        topology: .None
+        login_operations: []
+        fail_login_set: false
+    }
+}
+
+priv fn release_settings_platform_spy_state(
+    move state: std.sync.Shared<std.sync.Mutex<SettingsPlatformSpyState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer Platform.SettingsTestSpy(
+    move state: std.sync.Shared<std.sync.Mutex<SettingsPlatformSpyState>>,
+): spaceman.macos.Platform needs { spaceman.macos.Platform } {
+    defer release_settings_platform_spy_state(move state)
+
+    fn wake_main() {}
+    fn log_write(_formatted: str) -> bool { false }
+    fn accessibility_trusted() -> bool {
+        state.with_mutex { s => s.accessibility }
+    }
+    fn permission_list_name() -> str {
+        state.with_mutex { s => s.permission_list_name.clone() }
+    }
+    fn display_topology() -> Option<spaceman.runtime.DisplayTopology> {
+        state.with_mutex { s => s.topology }
+    }
+    fn login_item_set(
+        operation: spaceman.macos.LoginItemOperation,
+    ) -> spaceman.runtime.LoginItemStatus fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.login_operations.push(operation)
+            s.fail_login_set
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+        .Disabled
+    }
+
+    ..
+}
+
+priv fn settings_test_command_snapshot(
+    command: spaceman.macos.SettingsWindow.Command,
+) -> Option<spaceman.macos.SettingsWindow.Snapshot> {
+    match command {
+        .Open { snapshot, .. } => .Some(snapshot.clone())
+        .Update { snapshot } => .Some(snapshot.clone())
+        .Close => .None
+    }
+}
+
+priv fn settings_test_backdate(now: std.time.Instant, ms: u64) -> std.time.Instant {
+    let delta_ns = ms * 1_000_000u64
+    let ns = if now.ns > delta_ns { now.ns - delta_ns } else { 0u64 }
+    std.time.Instant { ns }
+}
+
+test "settings_read_config_cached_retries_transient_read_error_and_caches_parse_errors" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-cfg-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        // Missing file is cacheable.
+        let missing_load = read_settings_config_uncached(paths.config)
+        assert missing_load.cacheability == .Cacheable
+        assert missing_load.data.parse_error.is_none()
+
+        // Seed a valid config and a stale missing-file cache entry.
+        spaceman.store.write_atomic_owner_only(
+            paths.config,
+            "version = 1\n[settings]\nlayout = \"columns\"\n",
+        )?
+        let before_stamp = settings_file_stamp(paths.config)
+        assert before_stamp is .Present
+        shared.with_mutex { mut s =>
+            s.settings.config_cache = .Some(SettingsConfigCache {
+                stamp: .None
+                data: SettingsConfigRead {
+                    config: spaceman.config.Config.default()
+                    rules: []
+                    has_custom_shortcuts: false
+                    revision: spaceman.config.MISSING_CONFIG_REVISION
+                    parse_error: .None
+                }
+            })
+        }
+
+        // Keep an open descriptor so fchmod restores 0600 without altering (file_id, modified, size).
+        {
+            let fd = std.sys.Fs.open(paths.config, .Read)?
+            defer settings_test_restore_mode_and_close(move fd)
+            std.sys.set_file_mode(fd, 0o000u32)?
+
+            let probe_open = try std.sys.Fs.open(paths.config, .Read)
+            let unreadable = match move probe_open {
+                .Ok(probe_fd) => {
+                    std.sys.Fs.close_quiet(move probe_fd)
+                    false
+                }
+                .Err(_) => true
+            }
+            if unreadable {
+                let failed = read_settings_config_cached(shared, paths.config)
+                assert failed.parse_error.is_some()
+                assert failed.config.layout() == .Dwindle
+                assert shared.with_mutex { s => s.settings.config_cache.is_none() }
+                assert settings_file_stamp(paths.config) == before_stamp
+
+                std.sys.set_file_mode(fd, 0o600u32)?
+                assert settings_file_stamp(paths.config) == before_stamp
+
+                let recovered = read_settings_config_cached(shared, paths.config)
+                assert recovered.parse_error.is_none()
+                assert recovered.config.layout() == .Columns
+                let expected_stamp = file_stamp_option(before_stamp)
+                assert shared.with_mutex { s =>
+                    s.settings.config_cache is .Some(entry) && entry.stamp == expected_stamp
+                }
+            }
+        }
+
+        // Parse errors stay cached for the same stamp (no re-parse on hit).
+        spaceman.store.write_atomic_owner_only(paths.config, "version = [\n")?
+        let bad_stamp = file_stamp_option(settings_file_stamp(paths.config))
+        let bad = read_settings_config_cached(shared, paths.config)
+        assert bad.parse_error.is_some()
+        assert shared.with_mutex { s =>
+            s.settings.config_cache is .Some(entry)
+                && entry.stamp == bad_stamp
+                && entry.data.parse_error.is_some()
+        }
+        shared.with_mutex { mut s =>
+            if s.settings.config_cache.take() is .Some(entry) {
+                entry.data.parse_error = .Some("cached-sentinel")
+                s.settings.config_cache = .Some(move entry)
+            }
+        }
+        let cached_bad = read_settings_config_cached(shared, paths.config)
+        assert cached_bad.parse_error == .Some("cached-sentinel")
+
+        // Invalid UTF-8 surfaces Error.Kind.Invalid and is also cached for its stamp.
+        let invalid_utf8: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write(paths.config, invalid_utf8)?
+        let utf8_stamp = file_stamp_option(settings_file_stamp(paths.config))
+        assert utf8_stamp != bad_stamp
+        let utf8_read = read_settings_config_cached(shared, paths.config)
+        assert utf8_read.parse_error.is_some()
+        assert shared.with_mutex { s =>
+            s.settings.config_cache is .Some(entry)
+                && entry.stamp == utf8_stamp
+                && entry.data.parse_error.is_some()
+        }
+    }
+}
+
+test "settings_build_live_snapshot_fallback_and_agent_fields" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-live-snap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        paths.home_dir = .Some(tmp.path().clone())
+        spaceman.store.write_atomic_owner_only(
+            paths.config,
+            "version = 1\n[settings]\nhud = false\nlayout = \"columns\"\n",
+        )?
+        let now_ms = spaceman.store.unix_millis()
+        spaceman.store.append_journal(
+            paths.journal,
+            paths.journal_rotated,
+            spaceman.JournalLine { t: now_ms, event: .MarkedWrong },
+        )?
+
+        let outputs = spaceman.runtime.DisplayOutputs.new([
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-main"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+                is_main: true
+            },
+        ])?
+
+        let now = monotonic_now()
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move shared)
+        shared.with_mutex { mut s =>
+            s.settings.open = true
+            s.settings.pane = .General
+            s.settings.build_version = "0.3.11"
+            s.status.automatic = true
+            s.hud_enabled = true
+            s.last_login_status = .Some(.Ok(.Enabled))
+        }
+
+        let host_spy = std.sync.Shared.new_mutex<SettingsHostSpyState>(settings_host_spy_state_new())
+        defer release_settings_host_spy_state(move host_spy)
+        host_spy.with_mutex { mut s =>
+            s.motion = .Reduced
+            s.outputs = .Some(outputs.clone())
+        }
+        let platform_spy = std.sync.Shared.new_mutex<SettingsPlatformSpyState>(
+            settings_platform_spy_state_new(),
+        )
+        defer release_settings_platform_spy_state(move platform_spy)
+        platform_spy.with_mutex { mut s =>
+            s.accessibility = false
+            s.permission_list_name = "Custom Accessibility"
+            s.topology = .Some(spaceman.runtime.DisplayTopology { builtin: 1u64, external: 0u64 })
+        }
+
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+        provide {
+            Host.SettingsTestSpy(move host_for_layer),
+            Platform.SettingsTestSpy(move platform_for_layer),
+        } {
+            // Fallback branch (no UiAgentSnapshot yet): uses platform/host state and skips activity.
+            let fallback = build_live_settings_snapshot(shared, paths, .IfChanged)
+            assert fallback.reduce_motion
+            assert !fallback.accessibility
+            assert fallback.automatic
+            assert fallback.hud_enabled
+            assert fallback.has_builtin_display
+            assert fallback.permission_list_name == "Custom Accessibility"
+            assert fallback.login_status == .On
+            assert fallback.layout_mode == .Columns
+            assert fallback.version == "0.3.11"
+            assert fallback.config_display_path == "~/config.toml"
+            assert fallback.journal_display_path == "~/journal.jsonl"
+            // Main and Secondary are always offered, even with only one connected display.
+            assert fallback.displays.len() == 2u64
+            assert fallback.displays[0].caption == "Built-in Retina Display · Default for 1\u{2013}5"
+            assert fallback.displays[1].caption == "Default for 6\u{2013}10 · main when unplugged"
+            assert fallback.activity.is_none()
+
+            // Live agent snapshot branch: hud_enabled comes from config.hud(), secure input and
+            // update_detail are projected, and `.Force` loads activity even on `.General`.
+            let ws2 = spaceman.WorkspaceId.new(2u8)?
+            let failed_msg = "${spaceman.runtime.UPDATE_FAILED_PREFIX}network down"
+            let agent = spaceman.runtime.UiAgentSnapshot {
+                accessibility: true
+                automatic: false
+                hud: true
+                launch_at_login: .NeedsApproval
+                update: .Failed
+                active_workspaces: [ws2]
+                last_error: .Some(failed_msg.clone())
+                secure_input: .Some(.App { name: "Terminal" })
+            }
+            shared.with_mutex { mut s =>
+                s.settings.last_snapshot = .Some(agent.clone())
+                s.settings.update_switch_sha256 = .Some("deadbeef")
+            }
+            let live = build_live_settings_snapshot(shared, paths, .Force)
+            assert live.accessibility
+            assert !live.automatic
+            assert !live.hud_enabled
+            assert live.login_status == .NeedsApproval
+            assert live.update_status is .Failed
+            assert live.update_detail == .Some(failed_msg.clone())
+            assert live.update_switch_sha256.is_none()
+            assert live.active_workspaces == [ws2]
+            assert live.secure_input_label == .Some("Terminal")
+            assert live.secure_input_pauses
+            assert live.banner is .Some(banner)
+                && banner.kind is .Agent
+                && banner.message == failed_msg
+            assert live.activity is .Some(activity) && activity.total_events == 1u64
+        }
+    }
+}
+
+test "settings_window_open_push_tick_and_agent_snapshot_lifecycle" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lifecycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let one_display = spaceman.runtime.DisplayOutputs.new([
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-main"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+                is_main: true
+            },
+        ])?
+        let two_displays = spaceman.runtime.DisplayOutputs.new([
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-main"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 }
+                is_main: true
+            },
+            spaceman.runtime.DisplayOutput {
+                id: "uuid-ext"
+                name: "External Display"
+                frame: spaceman.Rect { x: 1728, y: 0, width: 2560, height: 1440 }
+                is_main: false
+            },
+        ])?
+
+        let start = monotonic_now()
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let host_spy = std.sync.Shared.new_mutex<SettingsHostSpyState>(settings_host_spy_state_new())
+        defer release_settings_host_spy_state(move host_spy)
+        host_spy.with_mutex { mut s => s.outputs = .Some(one_display.clone()) }
+        let platform_spy = std.sync.Shared.new_mutex<SettingsPlatformSpyState>(
+            settings_platform_spy_state_new(),
+        )
+        defer release_settings_platform_spy_state(move platform_spy)
+
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+        provide {
+            Host.SettingsTestSpy(move host_for_layer),
+            Platform.SettingsTestSpy(move platform_for_layer),
+        } {
+            // While closed, push, tick, note_settings_displays_changed, and agent snapshots do not
+            // call Host.apply_settings.
+            shared.with_mutex { mut s =>
+                s.settings.force_next_update = true
+                s.settings.displays_dirty = false
+            }
+            note_settings_displays_changed(shared)
+            assert shared.with_mutex { s => !s.settings.displays_dirty }
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            tick_settings_if_open(shared, paths, monotonic_now())
+            let initial_agent = spaceman.runtime.UiAgentSnapshot {
+                accessibility: true
+                automatic: true
+            }
+            note_settings_agent_snapshot(shared, paths, initial_agent.clone())
+            assert shared.with_mutex { s => s.settings.last_snapshot.is_some() }
+            assert host_spy.with_mutex { s => s.apply_settings_calls == 0u64 }
+
+            // Failed open_settings_window resets open and last_sent and propagates an error.
+            host_spy.with_mutex { mut s => s.fail_apply_settings = true }
+            let failed_open = try open_settings_window(shared, paths, .Some(.Layout), .Some("gaps"))
+            assert failed_open.is_err()
+            assert shared.with_mutex { s => !s.settings.open && s.settings.last_sent.is_none() }
+
+            // Successful open_settings_window records last_sent and clears force/failure flags.
+            host_spy.with_mutex { mut s => s.fail_apply_settings = false }
+            shared.with_mutex { mut s =>
+                s.settings.force_next_update = true
+                s.settings.failure_logged = true
+            }
+            open_settings_window(shared, paths, .Some(.Layout), .Some("gaps"))?
+            assert shared.with_mutex { s =>
+                s.settings.open
+                    && s.settings.pane is .Layout
+                    && s.settings.last_sent.is_some()
+                    && !s.settings.force_next_update
+                    && !s.settings.failure_logged
+            }
+            let open_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert open_cmds.len() == 1u64
+            match open_cmds[0] {
+                .Open { pane, highlight, .. } => {
+                    assert pane == .Some(.Layout)
+                    assert highlight == .Some("gaps")
+                }
+                _ => assert false
+            }
+
+            // push_settings_update deduplicates unchanged snapshots unless .Force is passed.
+            push_settings_update(shared, paths, .IfChanged, .IfChanged)
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            let forced_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert forced_cmds.len() == 1u64
+            assert forced_cmds[0] is .Update
+
+            // Failure streak logs once to agent.log, resets on success, and logs again on retry.
+            host_spy.with_mutex { mut s => s.fail_apply_settings = true }
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            assert shared.with_mutex { s => s.settings.failure_logged }
+            host_spy.with_mutex { mut s => s.fail_apply_settings = false }
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            assert shared.with_mutex { s => !s.settings.failure_logged }
+            host_spy.with_mutex { mut s => s.fail_apply_settings = true }
+            push_settings_update(shared, paths, .IfChanged, .Force)
+            host_spy.with_mutex { mut s =>
+                s.fail_apply_settings = false
+                s.commands.clear()
+            }
+            let logged = test_read_text(paths.agent_log) ?? ""
+            assert count_lines_containing(logged, "settings window unavailable:") == 2u64
+
+            // tick_settings_if_open defers force_next_update while login requests or probes remain.
+            shared.with_mutex { mut s =>
+                s.settings.pane = .General
+                s.settings.force_next_update = true
+                s.in_flight_login_requests = 1u64
+            }
+            tick_settings_if_open(shared, paths, monotonic_now())
+            assert shared.with_mutex { s => s.settings.force_next_update }
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+
+            shared.with_mutex { mut s =>
+                s.in_flight_login_requests = 0u64
+                s.probes.push(spaceman.runtime.HostProbe {
+                    launch_at_login: .None
+                    login_change_requested: false
+                    config_stamp: .None
+                    config: .None
+                })
+            }
+            tick_settings_if_open(shared, paths, monotonic_now())
+            assert shared.with_mutex { s => s.settings.force_next_update }
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+
+            shared.with_mutex { mut s => s.probes.clear() }
+            tick_settings_if_open(shared, paths, monotonic_now())
+            assert shared.with_mutex { s => !s.settings.force_next_update }
+            let tick_forced = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert tick_forced.len() == 1u64
+
+            // .General pane with nothing dirty ignores even a far-future tick.
+            let far_future = spaceman.instant_add(
+                monotonic_now(),
+                spaceman.duration_from_ms(60_000u64),
+            )
+            tick_settings_if_open(shared, paths, far_future)
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+
+            // note_settings_displays_changed marks displays_dirty and triggers a refresh on tick.
+            host_spy.with_mutex { mut s => s.outputs = .Some(two_displays.clone()) }
+            note_settings_displays_changed(shared)
+            tick_settings_if_open(shared, paths, monotonic_now())
+            let disp_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert disp_cmds.len() == 1u64
+            let disp_snap = settings_test_command_snapshot(disp_cmds[0]).get()?
+            assert disp_snap.displays.len() == 2u64
+
+            // .Workspaces pane refreshes once SETTINGS_DISPLAYS_REFRESH_MS has elapsed.
+            let base_ws = monotonic_now()
+            shared.with_mutex { mut s =>
+                s.settings.pane = .Workspaces
+                s.settings.displays_dirty = false
+                s.settings.last_displays_refresh = base_ws
+            }
+            host_spy.with_mutex { mut s => s.motion = .Reduced }
+            tick_settings_if_open(shared, paths, base_ws)
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+            let due_ws = spaceman.instant_add(
+                base_ws,
+                spaceman.duration_from_ms(SETTINGS_DISPLAYS_REFRESH_MS + 10u64),
+            )
+            tick_settings_if_open(shared, paths, due_ws)
+            let ws_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert ws_cmds.len() == 1u64
+            assert settings_test_command_snapshot(ws_cmds[0]).get()?.reduce_motion
+
+            // .Activity pane refreshes when dirty and again once SETTINGS_ACTIVITY_REFRESH_MS passes.
+            let now_ms = spaceman.store.unix_millis()
+            spaceman.store.append_journal(
+                paths.journal,
+                paths.journal_rotated,
+                spaceman.JournalLine { t: now_ms, event: .MarkedWrong },
+            )?
+            shared.with_mutex { mut s =>
+                s.settings.pane = .Activity
+                s.settings.activity_dirty = true
+            }
+            tick_settings_if_open(shared, paths, monotonic_now())
+            let act_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert act_cmds.len() == 1u64
+            let act_snap = settings_test_command_snapshot(act_cmds[0]).get()?
+            assert act_snap.activity is .Some(activity) && activity.total_events == 1u64
+
+            spaceman.store.append_journal(
+                paths.journal,
+                paths.journal_rotated,
+                spaceman.JournalLine { t: now_ms, event: .Stop },
+            )?
+            let base_act = monotonic_now()
+            shared.with_mutex { mut s =>
+                s.settings.activity_dirty = false
+                s.settings.last_activity_refresh = base_act
+            }
+            tick_settings_if_open(shared, paths, base_act)
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+            if base_act.ns > (SETTINGS_ACTIVITY_REFRESH_MS + 500u64) * 1_000_000u64 {
+                let backdated = settings_test_backdate(base_act, SETTINGS_ACTIVITY_REFRESH_MS + 500u64)
+                shared.with_mutex { mut s => s.settings.last_activity_refresh = backdated }
+                tick_settings_if_open(shared, paths, monotonic_now())
+                let act_cmds_2 = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+                assert act_cmds_2.len() == 1u64
+                let act_snap_2 = settings_test_command_snapshot(act_cmds_2[0]).get()?
+                assert act_snap_2.activity is .Some(activity) && activity.total_events == 2u64
+            }
+
+            // note_settings_agent_snapshot pushes changes, deduplicates identical ones, and flushes
+            // force_next_update only once in-flight login requests and probes are empty.
+            shared.with_mutex { mut s => s.settings.pane = .General }
+            push_settings_update(shared, paths, .IfChanged, .IfChanged)
+            host_spy.with_mutex { mut s => s.commands.clear() }
+
+            let paused_agent = spaceman.runtime.UiAgentSnapshot {
+                accessibility: true
+                automatic: false
+            }
+            note_settings_agent_snapshot(shared, paths, paused_agent.clone())
+            let agent_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert agent_cmds.len() == 1u64
+            assert !settings_test_command_snapshot(agent_cmds[0]).get()?.automatic
+
+            note_settings_agent_snapshot(shared, paths, paused_agent.clone())
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+
+            shared.with_mutex { mut s =>
+                s.settings.force_next_update = true
+                s.in_flight_login_requests = 1u64
+            }
+            note_settings_agent_snapshot(shared, paths, paused_agent.clone())
+            assert shared.with_mutex { s => s.settings.force_next_update }
+            assert host_spy.with_mutex { s => s.commands.is_empty() }
+
+            shared.with_mutex { mut s => s.in_flight_login_requests = 0u64 }
+            note_settings_agent_snapshot(shared, paths, move paused_agent)
+            assert shared.with_mutex { s => !s.settings.force_next_update }
+            let agent_forced = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert agent_forced.len() == 1u64
+        }
+    }
+}
+
+test "settings_action_rules_update_remove_stale_revision_and_default_float" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-rules-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let shared = std.sync.Shared.new_mutex<MainHostState>(
+            backend_test_host_state(monotonic_now()),
+        )
+        defer std.sync.Shared.release_mutex(move shared)
+        let host_spy = std.sync.Shared.new_mutex<SettingsHostSpyState>(settings_host_spy_state_new())
+        defer release_settings_host_spy_state(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<SettingsPlatformSpyState>(
+            settings_platform_spy_state_new(),
+        )
+        defer release_settings_platform_spy_state(move platform_spy)
+
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+        provide {
+            Host.SettingsTestSpy(move host_for_layer),
+            Platform.SettingsTestSpy(move platform_for_layer),
+        } {
+            let default_hud = hud_config_from(spaceman.config.Config.default())
+            shared.with_mutex { mut s => s.hud_config = default_hud }
+
+            open_settings_window(shared, paths, .Some(.Rules), .None)?
+            host_spy.with_mutex { mut s => s.commands.clear() }
+
+            // Add an initial rule through Settings and record its revision.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .AddRule {
+                    bundle_id: "com.apple.Safari"
+                    title_contains: .None
+                    action: .Float
+                },
+            )
+            let add_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert add_cmds.len() == 1u64
+            let initial_snap = settings_test_command_snapshot(add_cmds[0]).get()?
+            assert initial_snap.rules.len() == 1u64
+            let stale_rev = initial_snap.rules_revision
+
+            // Simulate an external CLI edit appending a second rule while Settings stays open.
+            let external = spaceman.store.apply_config_edit_at(
+                paths.config,
+                .AddRule {
+                    bundle_id: "com.apple.Terminal"
+                    title_contains: .None
+                    action: .Pin
+                },
+            )?
+            let external_rev = spaceman.config.source_revision(external.source)
+            assert external_rev != stale_rev
+
+            // Stale UpdateRule is refused, leaves both rules intact, and force-refreshes the open
+            // window with the external CLI's rules, fresh revision, and a UI error banner.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .UpdateRule {
+                    index: 0u32
+                    revision: stale_rev
+                    title_filter: .Set { value: .Some("Preview") }
+                    action: .Tile
+                },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+            assert spaceman.store.read_config_source_at(paths.config)?.get()? == external.source
+            let stale_upd_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert stale_upd_cmds.len() == 1u64
+            let stale_upd_snap = settings_test_command_snapshot(stale_upd_cmds[0]).get()?
+            assert stale_upd_snap.rules.len() == 2u64
+            assert stale_upd_snap.rules_revision == external_rev
+            assert stale_upd_snap.banner is .Some(banner) && banner.kind is .Ui
+
+            // Stale RemoveRule is also refused and still pushes a forced refresh so optimistic UI
+            // controls snap back even when the snapshot is otherwise identical.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .RemoveRule { index: 0u32, revision: stale_rev },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+            assert spaceman.store.read_config_source_at(paths.config)?.get()? == external.source
+            let stale_rm_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert stale_rm_cmds.len() == 1u64
+            assert settings_test_command_snapshot(stale_rm_cmds[0]).get()?.rules.len() == 2u64
+
+            // Valid UpdateRule with the refreshed revision succeeds and clears ui_error.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .UpdateRule {
+                    index: 0u32
+                    revision: external_rev
+                    title_filter: .Set { value: .Some("Picture in Picture") }
+                    action: .Pin
+                },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            let upd_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert upd_cmds.len() == 1u64
+            let upd_snap = settings_test_command_snapshot(upd_cmds[0]).get()?
+            assert upd_snap.banner.is_none()
+            assert upd_snap.rules.len() == 2u64
+            assert upd_snap.rules[0].action == .Pin
+            assert upd_snap.rules[0].title_contains == .Some("Picture in Picture")
+            let updated_rev = upd_snap.rules_revision
+
+            // Valid RemoveRule with the updated revision removes the targeted rule.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .RemoveRule { index: 0u32, revision: updated_rev },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            let rm_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert rm_cmds.len() == 1u64
+            let rm_snap = settings_test_command_snapshot(rm_cmds[0]).get()?
+            assert rm_snap.rules.len() == 1u64
+            assert rm_snap.rules[0].bundle_id == .Some("com.apple.Terminal")
+
+            // SetDefaultFloat toggles a built-in floating app between Tile, Pin, and default Float.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetDefaultFloat { bundle_id: "com.apple.Stickies", mode: .Tile },
+            )
+            let tile_src = spaceman.store.read_config_source_at(paths.config)?.get()?
+            let tile_rules = spaceman.config.inspect_rules(tile_src)?
+            assert spaceman.config.app_wide_rule(tile_rules.view_of(), "com.apple.Stickies")
+                == .Some(.Tile)
+
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetDefaultFloat { bundle_id: "com.apple.Stickies", mode: .Pin },
+            )
+            let pin_src = spaceman.store.read_config_source_at(paths.config)?.get()?
+            let pin_rules = spaceman.config.inspect_rules(pin_src)?
+            assert spaceman.config.app_wide_rule(pin_rules.view_of(), "com.apple.Stickies")
+                == .Some(.Pin)
+
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetDefaultFloat { bundle_id: "com.apple.Stickies", mode: .Float },
+            )
+            let float_src = spaceman.store.read_config_source_at(paths.config)?.get()?
+            let float_rules = spaceman.config.inspect_rules(float_src)?
+            assert spaceman.config.app_wide_rule(float_rules.view_of(), "com.apple.Stickies").is_none()
+        }
+    }
+}
+
+test "settings_action_general_layout_workspace_and_shortcut_edits" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-edit-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(
+            paths.config,
+            "version = 1\n[shortcuts.bindings]\n\"ctrl+alt+b\" = \"balance\"\n",
+        )?
+
+        let shared = std.sync.Shared.new_mutex<MainHostState>(
+            backend_test_host_state(monotonic_now()),
+        )
+        defer std.sync.Shared.release_mutex(move shared)
+        let host_spy = std.sync.Shared.new_mutex<SettingsHostSpyState>(settings_host_spy_state_new())
+        defer release_settings_host_spy_state(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<SettingsPlatformSpyState>(
+            settings_platform_spy_state_new(),
+        )
+        defer release_settings_platform_spy_state(move platform_spy)
+
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+        provide {
+            Host.SettingsTestSpy(move host_for_layer),
+            Platform.SettingsTestSpy(move platform_for_layer),
+        } {
+            let default_hud = hud_config_from(spaceman.config.Config.default())
+            shared.with_mutex { mut s => s.hud_config = default_hud }
+            open_settings_window(shared, paths, .Some(.General), .None)?
+            host_spy.with_mutex { mut s => s.commands.clear() }
+
+            // General & HUD edits.
+            assert handle_settings_action(shared, paths, .SetPauseOnBuiltin { state: .On })
+            assert handle_settings_action(shared, paths, .SetHudMode { mode: .Layouts })
+            assert !handle_settings_action(shared, paths, .SetHudPosition { position: .Top })
+            assert !handle_settings_action(shared, paths, .SetMenuBarIcon { icon: .Compact })
+            assert !handle_settings_action(shared, paths, .SetMouseFollowsFocus { mode: .Window })
+
+            let after_general = spaceman.store.load_config_at(paths.config)?
+            assert after_general.pause_on_builtin_display()
+            assert after_general.hud()
+            assert after_general.hud_style() == .Layouts
+            assert after_general.hud_position() == .Top
+            assert after_general.menu_bar_icon() == .Compact
+            assert after_general.mouse_follows_focus() == .Window
+
+            let hud_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.hud_commands, []) }
+            assert hud_cmds.len() == 2u64
+            assert hud_cmds[0] is .SetConfig { config } && config.style == .Layouts
+            assert hud_cmds[1] is .SetConfig { config } && config.position == .Top
+
+            assert handle_settings_action(shared, paths, .SetHudMode { mode: .Off })
+            assert !spaceman.store.load_config_at(paths.config)?.hud()
+            assert handle_settings_action(shared, paths, .SetHudMode { mode: .Icons })
+            let after_icons = spaceman.store.load_config_at(paths.config)?
+            assert after_icons.hud()
+            assert after_icons.hud_style() == .Icons
+
+            // Spacing, per-display workspaces, workspace monitor, and workspace launch.
+            let spacing = spaceman.Spacing {
+                inner: 12
+                top: 8
+                bottom: 8
+                left: 10
+                right: 10
+            }
+            let ws2 = spaceman.WorkspaceId.new(2u8)?
+            assert handle_settings_action(shared, paths, .SetSpacing { spacing })
+            assert handle_settings_action(shared, paths, .SetPerDisplayWorkspaces { state: .On })
+            assert handle_settings_action(
+                shared,
+                paths,
+                .SetWorkspaceMonitor { workspace: ws2, selector: "secondary" },
+            )
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .ToggleWorkspaceLaunch { workspace: ws2, bundle_id: .Some("com.apple.Terminal") },
+            )
+            assert handle_settings_action(shared, paths, .SetSwipeMode { mode: .Three })
+
+            let after_ws = spaceman.store.load_config_at(paths.config)?
+            assert after_ws.spacing() == spacing
+            assert after_ws.per_display_workspaces()
+            assert after_ws.workspace_monitor(ws2) == .Secondary
+            assert after_ws.workspace_launch(ws2) == .Some("com.apple.Terminal")
+            assert after_ws.trackpad_swipe()
+            assert after_ws.swipe_fingers() == .Three
+
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .ToggleWorkspaceLaunch { workspace: ws2, bundle_id: .None },
+            )
+            assert spaceman.store.load_config_at(paths.config)?.workspace_launch(ws2).is_none()
+
+            let actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+            assert actions.len() == 8u64
+            assert actions[0] is .Ui { action }
+                && action is .SetPauseOnBuiltinDisplay { state: .On }
+            assert actions[1] is .Ui { action } && action is .SetHud { state: .On }
+            assert actions[2] is .Ui { action } && action is .SetHud { state: .Off }
+            assert actions[3] is .Ui { action } && action is .SetHud { state: .On }
+            assert actions[4] is .Ui { action } && action is .Retile
+            assert actions[5] is .Ui { action } && action is .Retile
+            assert actions[6] is .Ui { action } && action is .Retile
+            assert actions[7] is .Ui { action }
+                && action is .SetSwipeMode { fingers: .Some(.Three) }
+
+            // Shortcut unbind, invalid/valid modifier, and reset.
+            assert !handle_settings_action(shared, paths, .UnbindShortcut { command: "balance" })
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            let after_unbind = spaceman.store.read_config_source_at(paths.config)?.get()?
+            assert !after_unbind.contains("\"balance\"")
+
+            host_spy.with_mutex { mut s => s.commands.clear() }
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetShortcutModifier { modifier: "not-a-modifier" },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+            assert host_spy.with_mutex { s => s.commands.len() == 1u64 }
+
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetShortcutModifier { modifier: "ctrl+alt" },
+            )
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            let after_mod = spaceman.store.load_config_at(paths.config)?
+            assert after_mod.shortcuts().modifier.source() == "ctrl+alt"
+
+            assert !handle_settings_action(shared, paths, .ResetShortcuts)
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            let after_reset_src = spaceman.store.read_config_source_at(paths.config)?.get()?
+            assert !spaceman.config.has_custom_shortcuts(after_reset_src)
+            let after_reset = spaceman.store.load_config_at(paths.config)?
+            assert after_reset.shortcuts().modifier == spaceman.Modifiers.OPTION
+        }
+    }
+}
+
+test "settings_action_navigation_system_activity_and_update_arms" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-nav-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let shared = std.sync.Shared.new_mutex<MainHostState>(
+            backend_test_host_state(monotonic_now()),
+        )
+        defer std.sync.Shared.release_mutex(move shared)
+        let host_spy = std.sync.Shared.new_mutex<SettingsHostSpyState>(settings_host_spy_state_new())
+        defer release_settings_host_spy_state(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<SettingsPlatformSpyState>(
+            settings_platform_spy_state_new(),
+        )
+        defer release_settings_platform_spy_state(move platform_spy)
+
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+        provide {
+            Host.SettingsTestSpy(move host_for_layer),
+            Platform.SettingsTestSpy(move platform_for_layer),
+        } {
+            let default_hud = hud_config_from(spaceman.config.Config.default())
+            shared.with_mutex { mut s => s.hud_config = default_hud }
+            open_settings_window(shared, paths, .Some(.Shortcuts), .None)?
+            host_spy.with_mutex { mut s => s.commands.clear() }
+
+            // Direct fast-action arms.
+            assert handle_settings_action(shared, paths, .ToggleAutomatic)
+            assert shared.with_mutex { s => s.settings.force_next_update }
+            shared.with_mutex { mut s => s.settings.force_next_update = false }
+
+            assert handle_settings_action(shared, paths, .ToggleLaunchAtLogin)
+            assert shared.with_mutex { s => s.settings.force_next_update }
+            shared.with_mutex { mut s => s.settings.force_next_update = false }
+
+            assert handle_settings_action(shared, paths, .OpenAccessibility)
+            assert handle_settings_action(shared, paths, .CheckForUpdates)
+            assert handle_settings_action(shared, paths, .InstallUpdate)
+            assert handle_settings_action(shared, paths, .DownloadUpdate)
+            assert handle_settings_action(shared, paths, .SaveSnapshot)
+            assert shared.with_mutex { s => s.settings.activity_dirty }
+            assert handle_settings_action(shared, paths, .Quit)
+
+            let queued = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+            assert queued.len() == 8u64
+            assert queued[0] is .Ui { action } && action is .ToggleAutomatic
+            assert queued[1] is .Ui { action } && action is .ToggleLaunchAtLogin
+            assert queued[2] is .Ui { action } && action is .OpenAccessibility
+            assert queued[3] is .Ui { action } && action is .CheckForUpdates
+            assert queued[4] is .Ui { action } && action is .InstallUpdate
+            assert queued[5] is .Ui { action } && action is .DownloadUpdate
+            assert queued[6] is .Ui { action } && action is .MarkWrong
+            assert queued[7] is .Ui { action } && action is .Quit
+
+            // OpenLoginItems (success and failure).
+            assert !handle_settings_action(shared, paths, .OpenLoginItems)
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            assert platform_spy.with_mutex { s => s.login_operations == [.OpenSettings] }
+
+            platform_spy.with_mutex { mut s => s.fail_login_set = true }
+            assert !handle_settings_action(shared, paths, .OpenLoginItems)
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+            assert !handle_settings_action(shared, paths, .DismissError)
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+
+            // OpenConfig, RevealConfig, and RevealJournal (success and failure) via spy.
+            let fresh_dir = std.path.join(tmp.path(), "fresh-cfg")
+            std.sys.Fs.make_dir_all(fresh_dir)?
+            let fresh_paths = backend_test_paths(fresh_dir)
+            assert !handle_settings_action(shared, fresh_paths, .OpenConfig)
+            assert (try std.sys.Fs.exists(fresh_paths.config)) is .Ok(true)
+            assert !handle_settings_action(shared, paths, .RevealConfig)
+            assert !handle_settings_action(shared, paths, .RevealJournal)
+            assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+            assert host_spy.with_mutex { s =>
+                s.opened_files == [fresh_paths.config.clone()]
+                    && s.revealed_files == [paths.config.clone(), paths.journal.clone()]
+            }
+
+            host_spy.with_mutex { mut s =>
+                s.fail_reveal_file = true
+                s.commands.clear()
+            }
+            assert !handle_settings_action(shared, paths, .RevealJournal)
+            assert shared.with_mutex { s => s.settings.ui_error.is_some() }
+            assert host_spy.with_mutex { s => s.commands.len() == 1u64 }
+            host_spy.with_mutex { mut s => s.fail_reveal_file = false }
+            assert !handle_settings_action(shared, paths, .DismissError)
+
+            // SelectPane leaves .Shortcuts (clearing recording) and loads .Activity; RefreshActivity
+            // reloads newly appended journal rows immediately.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetRecording { state: .On, command: "balance" },
+            )
+            host_spy.with_mutex { mut s => s.commands.clear() }
+            assert !handle_settings_action(shared, paths, .SelectPane { pane: .Activity })
+            assert shared.with_mutex { s =>
+                s.settings.pane is .Activity && !s.settings.recording_active
+            }
+            let select_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert select_cmds.len() == 1u64
+            let select_snap = settings_test_command_snapshot(select_cmds[0]).get()?
+            assert select_snap.activity is .Some(activity) && activity.total_events == 0u64
+
+            let now_ms = spaceman.store.unix_millis()
+            spaceman.store.append_journal(
+                paths.journal,
+                paths.journal_rotated,
+                spaceman.JournalLine { t: now_ms, event: .MarkedWrong },
+            )?
+            assert !handle_settings_action(shared, paths, .RefreshActivity)
+            let refresh_cmds = host_spy.with_mutex { mut s => std.mem.replace(mut s.commands, []) }
+            assert refresh_cmds.len() == 1u64
+            let refresh_snap = settings_test_command_snapshot(refresh_cmds[0]).get()?
+            assert refresh_snap.activity is .Some(activity) && activity.total_events == 1u64
+
+            // SetUpdateChannel for .Stable/.Dev stamped builds and unsupported/unstamped fallback.
+            shared.with_mutex { mut s => s.settings.update_channel = .Some(.Stable) }
+            assert handle_settings_action(shared, paths, .SetUpdateChannel { channel: .Dev })
+            let after_dev = spaceman.store.load_config_at(paths.config)?
+            assert after_dev.update_channel_explicit()
+            assert after_dev.update_channel() == .Dev
+
+            shared.with_mutex { mut s => s.settings.update_channel = .Some(.Dev) }
+            assert handle_settings_action(shared, paths, .SetUpdateChannel { channel: .Stable })
+            assert !spaceman.store.load_config_at(paths.config)?.update_channel_explicit()
+
+            let chan_actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+            assert chan_actions.len() == 2u64
+            assert chan_actions[0] is .Ui { action } && action is .CheckForUpdates
+            assert chan_actions[1] is .Ui { action } && action is .CheckForUpdates
+
+            host_spy.with_mutex { mut s => s.commands.clear() }
+            shared.with_mutex { mut s => s.settings.update_channel = .None }
+            assert !handle_settings_action(shared, paths, .SetUpdateChannel { channel: .Dev })
+            assert shared.with_mutex { s => s.actions.is_empty() }
+            assert host_spy.with_mutex { s => s.commands.len() == 1u64 }
+
+            host_spy.with_mutex { mut s => s.commands.clear() }
+            shared.with_mutex { mut s => s.settings.update_channel = .Some(.Stable) }
+            assert !handle_settings_action(shared, paths, .SetUpdateChannel { channel: .Beta })
+            assert shared.with_mutex { s => s.actions.is_empty() }
+            assert host_spy.with_mutex { s => s.commands.len() == 1u64 }
+
+            // Closed resets open window state and caches.
+            assert !handle_settings_action(
+                shared,
+                paths,
+                .SetRecording { state: .On, command: "balance" },
+            )
+            assert !handle_settings_action(shared, paths, .Closed)
+            assert shared.with_mutex { s =>
+                !s.settings.open
+                    && s.settings.last_sent.is_none()
+                    && s.settings.config_cache.is_none()
+                    && !s.settings.recording_active
+                    && s.settings.activity_dirty
+            }
         }
     }
 }

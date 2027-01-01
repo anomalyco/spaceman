@@ -1,0 +1,481 @@
+/// Main-thread run-loop pumping, display-sleep pacing, background-task shutdown draining, and
+/// linear handle release for `spaceman-agent`.
+///
+/// Zero `ffi:`, zero `extern service`, zero `std.Unsafe`.
+namespace spaceman_agent
+
+priv const CONTROL_SHUTDOWN_WAIT_MS: u64 = 2_000
+priv const PROBE_SHUTDOWN_WAIT_MS: u64 = 2_000
+priv const WORKER_SHUTDOWN_WAIT_MS: u64 = 6_000
+priv const SHUTDOWN_POLL_MS: u64 = 10
+priv const DISPLAY_SLEEP_TICK_MS: u64 = 250u64
+priv const DISPLAY_SLEEP_TOLERANCE_MS: u64 = 100u64
+priv const DISPLAY_SLEEP_PROBE_MS: u64 = 1_000u64
+
+priv fn wait_for_atomic_flag(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = spaceman.instant_add(monotonic_now(), spaceman.duration_from_ms(timeout_ms))
+    loop {
+        if (flag.with { cell => cell.load(.Acquire) }) {
+            return true
+        }
+        if spaceman.instant_ge(monotonic_now(), deadline) {
+            return false
+        }
+        std.sys.Clock.sleep(spaceman.duration_from_ms(SHUTDOWN_POLL_MS))
+    }
+}
+
+priv struct MainLoopLaunch {
+    priv init: spaceman.runtime.AppLoopInit
+    priv initial_target: Option<spaceman.DeepLink.Target>
+    priv initial_step: Option<spaceman.OnboardingStep>
+}
+
+priv linear struct MainLoopHandles {
+    priv main_state: std.sync.Shared<std.sync.Mutex<MainHostState>>
+    priv toast_rx: std.sync.Channel<spaceman.runtime.UiHudEvent.Toast>
+    priv probe_rx: std.sync.Channel<ProbeOutput>
+    priv worker_ready: std.sync.Shared<std.sync.Atomic<bool>>
+    priv control_ready: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct AgentShutdownEnds {
+    priv control_stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv control_done: std.sync.Shared<std.sync.Atomic<bool>>
+    priv control_waker: std.sys.Waker
+    priv control_reply_tx: std.sync.Sink<ControlReply>
+    priv probe_stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv probe_done: std.sync.Shared<std.sync.Atomic<bool>>
+    priv probe_req_tx: std.sync.Sink<spaceman.runtime.LoginRequest>
+    priv worker_cmd_tx: std.sync.Sink<spaceman.runtime.WorkerCommand>
+    priv worker_done: std.sync.Shared<std.sync.Atomic<bool>>
+    priv writer_done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct AgentHandles {
+    priv lock_handoff: std.sync.Channel<spaceman.control.Server.Lock>
+    priv control_handoff: std.sync.Channel<ControlTaskHandles>
+    priv worker_handoff: std.sync.Channel<WorkerHandles>
+    priv probe_init_handoff: std.sync.Channel<ProbeInit>
+    priv probe_state: std.sync.Shared<std.sync.Mutex<MainHostState>>
+    priv probe_req_rx: std.sync.Channel<spaceman.runtime.LoginRequest>
+    priv probe_res_tx: std.sync.Sink<ProbeOutput>
+    priv probe_stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv probe_done: std.sync.Shared<std.sync.Atomic<bool>>
+    priv main_loop: MainLoopHandles
+    priv ends: AgentShutdownEnds
+    priv writer_runner: std.sync.Channel<StateWriter.Runner>
+    priv writer_done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn pump_main_loop(
+    move launch: MainLoopLaunch,
+    paths: AgentPaths,
+    handles: MainLoopHandles,
+) -> spaceman.runtime.TickOutcome needs {
+    spaceman.runtime.LoopHost,
+    spaceman.InputPort,
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    Updater,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let MainLoopLaunch { init, initial_target, initial_step } = move launch
+    let trusted = init.trusted
+    let agent = spaceman.runtime.AppLoop.new(move init)
+    if !trusted {
+        let paused = spaceman.runtime.LoopHost.permission_paused_status()
+        spaceman.runtime.LoopHost.set_status_text(paused)
+    }
+    if initial_step is .Some(step) {
+        let trust: spaceman.AccessibilityTrust = if trusted { .Trusted } else { .Untrusted }
+        match try open_onboarding_launch(handles.main_state, paths, step, trust) {
+            .Ok(()) => {}
+            .Err(error) => {
+                spaceman.runtime.LoopHost.set_status_text(
+                    "Could not open Setup: ${error.message}",
+                )
+                push_host_action(handles.main_state, .Ui { action: .SkipSetup })
+            }
+        }
+    } else if !trusted {
+        match try spaceman.runtime.LoopHost.open_settings() {
+            .Ok(()) => {}
+            .Err(error) => spaceman.runtime.LoopHost.set_status_text(
+                "Could not open Settings: ${error.message}",
+            )
+        }
+    }
+    if move initial_target is .Some(target) {
+        push_host_action(handles.main_state, .OpenTarget { target: move target })
+    }
+
+    let interval = spaceman.runtime.tick_interval()
+    let last_tick = monotonic_now()
+    let first_tick = true
+    let event_poll_failure_logged = false
+    let displays_asleep_cached = false
+    let last_sleep_probe: Option<std.time.Instant> = .None
+    let last_practicing = false
+
+    loop {
+        let summary = match try spaceman.macos.Host.poll_events() {
+            .Ok(batch) => {
+                event_poll_failure_logged = false
+                ingest_host_events(handles.main_state, paths, move batch)
+            }
+            .Err(failure) => {
+                if !event_poll_failure_logged {
+                    event_poll_failure_logged = true
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "event poll unavailable: ${failure.to_str()}",
+                    )
+                }
+                IngestSummary {}
+            }
+        }
+
+        let stop_queued = if spaceman.macos.Host.stop_requested() {
+            let queue_quit = handles.main_state.with_mutex { mut s =>
+                if s.stop_signal_queued {
+                    false
+                } else {
+                    s.stop_signal_queued = true
+                    true
+                }
+            }
+            if queue_quit {
+                push_host_action(handles.main_state, .Ui { action: .Quit })
+            }
+            queue_quit
+        } else {
+            false
+        }
+
+        loop {
+            let .Some(toast) = handles.toast_rx.try_recv().ok() else {
+                break
+            }
+            trigger_hud_toast(handles.main_state, paths.agent_log, move toast)
+        }
+
+        drain_host_probes(handles.main_state, paths, handles.probe_rx)
+
+        let worker_woke = handles.worker_ready.with { flag => flag.swap(false, .AcqRel) }
+        let control_woke = handles.control_ready.with { flag => flag.swap(false, .AcqRel) }
+
+        // Engage the hotkey hold before draining fast actions, and release it only after
+        // AppLoop.tick() consumes any queued HostProbe so a newly saved shortcut table is deferred
+        // and installed in a single Carbon swap on release.
+        let input_sync = take_settings_input_sync(handles.main_state)
+        let practicing_now = is_onboarding_practicing(handles.main_state)
+        let practicing_dirty = practicing_now != last_practicing
+        last_practicing = practicing_now
+        let hold_active = input_sync.recording_active || practicing_now
+        let hold_dirty = input_sync.recording_dirty || practicing_dirty
+        // Only drop cached sleep/lock pacing when waking out of it; while awake, keep the 1 s probe
+        // cadence so normal events never poll CoreGraphics. On a host event with displays already
+        // awake (e.g. screenIsUnlocked or ScreensDidWake), keep one probe interval of grace at
+        // normal cadence so loginwindow can finish handoff without re-entering 250 ms pacing.
+        if displays_asleep_cached
+            && (summary.has_events
+                || summary.has_fast_action
+                || summary.needs_tick
+                || stop_queued
+                || worker_woke
+                || control_woke
+                || hold_dirty
+                || hold_active)
+        {
+            displays_asleep_cached = false
+            last_sleep_probe = if summary.has_events && !spaceman.macos.Platform.displays_asleep() {
+                .Some(monotonic_now())
+            } else {
+                .None
+            }
+        }
+        if hold_active {
+            agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
+                recording: input_sync.recording_active
+                practicing: practicing_now
+            })
+        }
+
+        let watchdog_disarmed = poll_command_tab_watchdog(handles.main_state, paths)
+        if summary.has_fast_action
+            || stop_queued
+            || worker_woke
+            || watchdog_disarmed
+            || has_pending_host_actions(handles.main_state)
+        {
+            let fast_outcome = agent.drain_fast_actions()
+            if !(fast_outcome is .Continue) {
+                return fast_outcome
+            }
+        }
+
+        let now = monotonic_now()
+        let updater_changed = Updater.step(now)
+        if updater_changed {
+            sync_update_rejection(handles.main_state)
+        }
+        let elapsed = spaceman.elapsed_since(last_tick, now)
+        if first_tick
+            || summary.needs_tick
+            || stop_queued
+            || has_pending_host_probes(handles.main_state)
+            || hold_dirty
+            || control_woke
+            || updater_changed
+            || spaceman.duration_ge(elapsed, interval)
+        {
+            first_tick = false
+            last_tick = now
+            let outcome = agent.tick()
+            if !(outcome is .Continue) {
+                return outcome
+            }
+        }
+
+        if hold_dirty && !hold_active {
+            agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
+                recording: false
+                practicing: false
+            })
+        }
+
+        tick_settings_if_open(handles.main_state, paths, now)
+        let onboarding_wait_ms = tick_onboarding_if_open(handles.main_state, paths, now)
+
+        let hud_wait_ms = tick_hud_flows(handles.main_state, paths.agent_log)
+        let ui_wait_ms: Option<u64> = match (hud_wait_ms, onboarding_wait_ms) {
+            (.Some(hud_ms), .Some(tour_ms)) => .Some(std.num.min(hud_ms, tour_ms))
+            (.Some(hud_ms), .None) => .Some(hud_ms)
+            (.None, .Some(tour_ms)) => .Some(tour_ms)
+            (.None, .None) => .None
+        }
+        let wake_pending = has_pending_host_actions(handles.main_state)
+            || (handles.worker_ready.with { flag => flag.load(.Acquire) })
+            || (handles.control_ready.with { flag => flag.load(.Acquire) })
+        let (timeout_ms, tolerance_ms): (u64, u64) = if wake_pending {
+            (0u64, 0u64)
+        } else {
+            let after = monotonic_now()
+            let since_tick = spaceman.duration_to_ms(spaceman.elapsed_since(last_tick, after))
+            let base = if since_tick >= spaceman.runtime.TICK_INTERVAL_MS {
+                0u64
+            } else {
+                spaceman.runtime.TICK_INTERVAL_MS - since_tick
+            }
+            let (chosen, hud_capped) = match ui_wait_ms {
+                .Some(wait_ms) if wait_ms < base => (wait_ms, true)
+                .Some(_) | .None => (base, false)
+            }
+            let tolerance = if chosen == 0u64 || hud_capped {
+                0u64
+            } else {
+                std.num.min(
+                    spaceman.duration_to_ms(agent.timer_tolerance()),
+                    std.u32.MAX.to_u64(),
+                )
+            }
+            let (paced_ms, paced_tolerance) =
+                if !hud_capped && chosen > 0u64 && agent.can_pace_for_sleep() {
+                    let probe_interval_ms = if displays_asleep_cached {
+                        DISPLAY_SLEEP_TICK_MS
+                    } else {
+                        DISPLAY_SLEEP_PROBE_MS
+                    }
+                    let probe_due = match last_sleep_probe {
+                        .Some(probed_at) => spaceman.duration_ge(
+                            spaceman.elapsed_since(probed_at, after),
+                            spaceman.duration_from_ms(probe_interval_ms),
+                        )
+                        .None => true
+                    }
+                    if probe_due {
+                        displays_asleep_cached = spaceman.macos.Platform.displays_asleep()
+                            || (agent.is_session_lock_noted()
+                                && spaceman.macos.Platform.screen_locked())
+                        last_sleep_probe = .Some(after)
+                    }
+                    if displays_asleep_cached {
+                        match ui_wait_ms {
+                            .Some(wait_ms) if wait_ms < DISPLAY_SLEEP_TICK_MS => (wait_ms, 0u64)
+                            .Some(_) | .None => (
+                                DISPLAY_SLEEP_TICK_MS,
+                                DISPLAY_SLEEP_TOLERANCE_MS,
+                            )
+                        }
+                    } else {
+                        (chosen, tolerance)
+                    }
+                } else {
+                    (chosen, tolerance)
+                }
+            (std.num.min(paced_ms, std.u32.MAX.to_u64()), paced_tolerance)
+        }
+
+        let pump_outcome = try spaceman.macos.Host.pump(timeout_ms.to_u32(), tolerance_ms.to_u32())
+        record_publish_outcome(handles.main_state, paths.agent_log, .HostPump, pump_outcome)
+    }
+}
+
+priv fn stop_main_thread_input(
+    main_state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    shutdown_command_tab_quiet(main_state, paths)
+    close_onboarding_window_quiet(main_state)
+    spaceman.macos.Host.events_stop()
+    spaceman.macos.Host.clear_hotkeys()
+    match try spaceman.macos.Host.set_key_tap(.Off) {
+        .Ok(()) | .Err(_) => {}
+    }
+    match try spaceman.macos.Host.set_option_click_guard(.Off, .Both) {
+        .Ok(()) | .Err(_) => {}
+    }
+    match try spaceman.macos.Host.sync_swipe_monitor(spaceman.runtime.SwipeMonitorConfig {
+        mode: .Off
+        fingers: spaceman.Fingers.default()
+        threshold: spaceman.Swipe.Threshold.normal()
+        scrub_mode: false
+    }) {
+        .Ok(()) | .Err(_) => {}
+    }
+}
+
+priv fn drain_background_tasks(
+    log_path: str,
+    ends: AgentShutdownEnds,
+    move writer_closer: StateWriter.Closer,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    // Close the control socket and probe task first so no new client requests arrive and
+    // pending replies flush out; `control.lock` stays held in `lock_handoff` until the worker
+    // and state writer have both stopped and joined.
+    ends.control_stop.with { cell => cell.store(true, .Release) }
+    ends.control_waker.wake()
+    ends.control_reply_tx.close()
+    ends.probe_stop.with { cell => cell.store(true, .Release) }
+    ends.probe_req_tx.close()
+    let control_exited = wait_for_atomic_flag(ends.control_done, CONTROL_SHUTDOWN_WAIT_MS)
+    let probe_exited = wait_for_atomic_flag(ends.probe_done, PROBE_SHUTDOWN_WAIT_MS)
+
+    // Ensure the worker receives `.Stop` (idempotent: it exits after the first `.Stop`).
+    match ends.worker_cmd_tx.send(.Stop) {
+        .Ok(()) | .Err(_) => {}
+    }
+    ends.worker_cmd_tx.close()
+    let worker_exited = wait_for_atomic_flag(ends.worker_done, WORKER_SHUTDOWN_WAIT_MS)
+
+    if !worker_exited {
+        let _ = StateWriter.Closer.flush_and_close(
+            move writer_closer,
+            spaceman.duration_from_ms(STATE_WRITER_FLUSH_TIMEOUT_MS),
+        )
+        append_agent_log_line(
+            log_path,
+            "worker did not stop before deadline; exiting with parked recovery state intact",
+        )
+        spaceman.macos.Host.terminate_reply(.Proceed)
+        spaceman.macos.Host.force_exit(0i32)
+    } else {
+        StateWriter.Closer.close(move writer_closer)
+        let writer_exited = wait_for_atomic_flag(ends.writer_done, STATE_WRITER_FLUSH_TIMEOUT_MS)
+        if !control_exited || !probe_exited || !writer_exited {
+            let stalled: Vec<str> = []
+            if !control_exited { stalled.push("control task") }
+            if !probe_exited { stalled.push("probe task") }
+            if !writer_exited { stalled.push("state writer") }
+            let label = std.text.join(stalled, ", ")
+            append_agent_log_line(
+                log_path,
+                "$label did not stop before deadline; exiting",
+            )
+            spaceman.macos.Host.terminate_reply(.Proceed)
+            spaceman.macos.Host.force_exit(0i32)
+        }
+    }
+}
+
+/// Releases all linear handles owned by `run_agent_with_log` after every background task joins,
+/// releasing `control.lock` first (only once worker and state writer have completely finished).
+priv fn release_agent_handles(
+    move handles: AgentHandles,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let AgentHandles {
+        lock_handoff,
+        control_handoff,
+        worker_handoff,
+        probe_init_handoff,
+        probe_state,
+        probe_req_rx,
+        probe_res_tx,
+        probe_stop,
+        probe_done,
+        main_loop,
+        ends,
+        writer_runner,
+        writer_done,
+    } = move handles
+    let MainLoopHandles {
+        main_state,
+        toast_rx,
+        probe_rx: probe_res_rx,
+        worker_ready,
+        control_ready,
+    } = move main_loop
+    let AgentShutdownEnds {
+        control_stop,
+        control_done,
+        control_waker,
+        control_reply_tx,
+        probe_stop: probe_stop_shutdown,
+        probe_done: probe_done_shutdown,
+        probe_req_tx,
+        worker_cmd_tx,
+        worker_done,
+        writer_done: writer_done_shutdown,
+    } = move ends
+
+    // Release `control.lock` only after worker and state writer have completely finished.
+    let held_locks = std.sync.Channel.into_vec(move lock_handoff)
+    for lock in move held_locks {
+        spaceman.control.Server.Lock.release(move lock)
+    }
+    ControlTaskHandles.release_handoff(move control_handoff)
+    WorkerHandles.release_handoff(move worker_handoff)
+    std.sync.Channel.release(move probe_init_handoff)
+    StateWriter.release_runner(move writer_runner)
+    std.sync.Sink.release(move worker_cmd_tx)
+    std.sync.Channel.release(move toast_rx)
+    std.sync.Sink.release(move probe_req_tx)
+    std.sync.Channel.release(move probe_req_rx)
+    std.sync.Sink.release(move probe_res_tx)
+    std.sync.Channel.release(move probe_res_rx)
+    std.sync.Sink.release(move control_reply_tx)
+    std.sys.Waker.release(move control_waker)
+    std.sync.Shared.release_atomic(move control_ready)
+    std.sync.Shared.release_atomic(move control_stop)
+    std.sync.Shared.release_atomic(move control_done)
+    std.sync.Shared.release_atomic(move probe_stop_shutdown)
+    std.sync.Shared.release_atomic(move probe_stop)
+    std.sync.Shared.release_atomic(move probe_done_shutdown)
+    std.sync.Shared.release_atomic(move probe_done)
+    std.sync.Shared.release_atomic(move worker_ready)
+    std.sync.Shared.release_atomic(move worker_done)
+    std.sync.Shared.release_atomic(move writer_done_shutdown)
+    std.sync.Shared.release_atomic(move writer_done)
+    std.sync.Shared.release_mutex(move probe_state)
+    std.sync.Shared.release_mutex(move main_state)
+}

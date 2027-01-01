@@ -57,6 +57,14 @@ release_channel=${SPACEMAN_RELEASE_CHANNEL:-}
 release_version=${SPACEMAN_RELEASE_VERSION:-}
 build_number=${SPACEMAN_BUILD_NUMBER:-}
 
+expected_team_id=""
+if [ "$metadata_only" -eq 0 ] && [ "$unsigned_only" -eq 0 ]; then
+  expected_team_id="5NZ4Q7NXJ4"
+  if [ -n "${SPACEMAN_TEAM_ID:-}" ] && [ "$SPACEMAN_TEAM_ID" != "$expected_team_id" ]; then
+    fail "SPACEMAN_TEAM_ID '$SPACEMAN_TEAM_ID' does not match expected team $expected_team_id"
+  fi
+fi
+
 work=""
 actual_contents=""
 expected_arch=""
@@ -144,6 +152,13 @@ fi
 [ -s "$bundle/Contents/Resources/AppIcon.icns" ] || fail "built bundle is missing AppIcon.icns"
 [ -s "$bundle/Contents/Resources/Assets.car" ] || fail "built bundle is missing Assets.car"
 
+update_req=""
+if [ "$unsigned_only" -eq 0 ]; then
+  [ -f "$root/app/update-requirement.txt" ] || fail "app/update-requirement.txt is missing"
+  update_req=$(cat "$root/app/update-requirement.txt") || fail "failed to read app/update-requirement.txt"
+  [ -n "$update_req" ] || fail "app/update-requirement.txt is empty"
+fi
+
 for executable in $expected_executables; do
   path="$bundle/Contents/MacOS/$executable"
   if [ ! -f "$path" ] || [ ! -x "$path" ]; then
@@ -171,6 +186,8 @@ for executable in $expected_executables; do
       fail "$executable does not have a readable signature"
     printf '%s\n' "$signature" | grep -q '^Authority=Developer ID Application:' || \
       fail "$executable is not signed with a Developer ID Application identity"
+    printf '%s\n' "$signature" | LC_ALL=C grep -Fxq "TeamIdentifier=$expected_team_id" || \
+      fail "$executable is not signed by team $expected_team_id"
     printf '%s\n' "$signature" | grep -q 'flags=.*runtime' || \
       fail "$executable signature does not enable the hardened runtime"
     printf '%s\n' "$signature" | grep -q '^Timestamp=' || \
@@ -190,13 +207,15 @@ bundle_signature=$(/usr/bin/codesign --display --verbose=4 "$bundle" 2>&1) || \
   fail "bundle does not have a readable signature"
 printf '%s\n' "$bundle_signature" | grep -q '^Authority=Developer ID Application:' || \
   fail "bundle is not signed with a Developer ID Application identity"
+printf '%s\n' "$bundle_signature" | LC_ALL=C grep -Fxq "TeamIdentifier=$expected_team_id" || \
+  fail "bundle is not signed by team $expected_team_id"
 printf '%s\n' "$bundle_signature" | grep -q "^Identifier=$expected_bundle_id$" || \
   fail "signed bundle identifier is incorrect"
 printf '%s\n' "$bundle_signature" | grep -q 'flags=.*runtime' || \
   fail "bundle signature does not enable the hardened runtime"
 printf '%s\n' "$bundle_signature" | grep -q '^Timestamp=' || \
   fail "bundle signature has no trusted timestamp"
-/usr/bin/codesign --verify --deep --strict --all-architectures --verbose=2 "$bundle" || \
+/usr/bin/codesign --verify --deep --strict --all-architectures --verbose=2 -R "=$update_req" "$bundle" || \
   fail "bundle signature verification failed"
 
 xcrun stapler validate "$bundle" || fail "bundle has no valid stapled notarization ticket"
@@ -236,7 +255,11 @@ do
   /usr/bin/cmp "$bundle/$relative_path" "$extracted/Spaceman.app/$relative_path" || \
     fail "packed $relative_path differs from the validated bundle"
 done
-/usr/bin/codesign --verify --deep --strict --all-architectures --verbose=2 "$extracted/Spaceman.app" || \
+packed_signature=$(/usr/bin/codesign --display --verbose=4 "$extracted/Spaceman.app" 2>&1) || \
+  fail "packed bundle does not have a readable signature"
+printf '%s\n' "$packed_signature" | LC_ALL=C grep -Fxq "TeamIdentifier=$expected_team_id" || \
+  fail "packed bundle is not signed by team $expected_team_id"
+/usr/bin/codesign --verify --deep --strict --all-architectures --verbose=2 -R "=$update_req" "$extracted/Spaceman.app" || \
   fail "packed bundle signature verification failed"
 xcrun stapler validate "$extracted/Spaceman.app" || \
   fail "packed bundle has no valid stapled notarization ticket"

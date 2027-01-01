@@ -399,6 +399,23 @@ test "lookup, secure input count, empty keymap, defaults catalog, and command me
     // Non-ASCII Unicode whitespace is trimmed and split like Rust `str::trim` / `split_whitespace`.
     assert Shortcuts.Command.parse("\u{00a0}focus\u{00a0}right\u{00a0}")? == .Some(.Focus(.Right))
     assert Chord.parse("alt\u{00a0}+\u{00a0}h")? == Chord.parse("alt+h")?
+
+    // U+0130 lowercases to "i\u{0307}" (two scalars), matching Rust str::to_lowercase.
+    let .Err(dotted_key) = (try Chord.parse("alt+\u{0130}")) else {
+        assert false
+        return
+    }
+    let expected_key = format_debug_str("i\u{0307}")
+    assert dotted_key.to_str() == "unknown key $expected_key"
+
+    let .Err(dotted_mod) = (try Chord.parse("opt\u{0130}on+a")) else {
+        assert false
+        return
+    }
+    let expected_mod = format_debug_str("opti\u{0307}on")
+    assert dotted_mod.to_str().contains("unknown modifier $expected_mod")
+
+    assert (try OptionKey.parse("r\u{0130}ght")).is_err()
 }
 
 test "option_key parses, formats, matches sides, and participates in differs_from" {

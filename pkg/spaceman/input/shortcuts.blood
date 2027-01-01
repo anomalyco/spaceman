@@ -178,7 +178,7 @@ pub fn OptionKey.to_str(key: OptionKey) -> str {
 
 /// Parses `[shortcuts] option_key`: `"both"`, `"left"`, or `"right"`.
 pub fn OptionKey.parse(raw: str) -> OptionKey fails { Shortcuts.Error } {
-    let normalized = std.text.lower(trimmed_unicode(raw))
+    let normalized = lowercased_unicode(trimmed_unicode(raw))
     if normalized == "both" {
         .Both
     } else if normalized == "left" {
@@ -347,7 +347,7 @@ pub fn Chord.parse(source: str) -> Chord fails { Shortcuts.Error } {
         }
         at += decoded.len
     }
-    let compact = std.text.lower(stripped)
+    let compact = lowercased_unicode(stripped)
     let split: std.text.Pair = if compact.ends_with("++") {
         let prefix: view str = compact[0..(compact.len() - 2)]
         std.text.Pair { before: prefix.to_owned(), after: "+" }

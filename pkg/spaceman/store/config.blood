@@ -96,13 +96,25 @@ priv fn decode_config_utf8(shown: str, bytes: [u8]) -> str fails { Error } {
     }
 }
 
+priv fn read_required_config_bytes(
+    path: std.path.OsPath,
+    shown: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let maybe_bytes = try {
+        read_optional_bytes_os(path, shown)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
+    }
+    let .Some(bytes) = move maybe_bytes else {
+        let missing = std.sys.io(.NotFound, shown)
+        fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(missing)}" }
+    }
+    bytes
+}
+
 /// Reads and parses a `config.toml` file at UTF-8 `path`.
 pub fn load_config_at(path: str) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
-    }
+    let bytes = read_required_config_bytes(std.path.OsPath.from_str(path), path)?
     let source = decode_config_utf8(path, bytes.view_of())?
     parse_config_for_path(path, source)?
 }
@@ -112,11 +124,7 @@ pub fn load_config_os_at(
     path: std.path.OsPath,
 ) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
     let shown = path.to_str_lossy()
-    let bytes = try {
-        std.sys.Fs.read_os(path)?
-    } catch {
-        error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
-    }
+    let bytes = read_required_config_bytes(path, shown)?
     let source = decode_config_utf8(shown, bytes.view_of())?
     parse_config_for_path(shown, source)?
 }

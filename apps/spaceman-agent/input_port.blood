@@ -12,6 +12,10 @@ priv fn input_port_error(
     }
 }
 
+priv fn release_input_port_state(move state: std.sync.Shared<std.sync.Mutex<MainHostState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
 /// Live main-thread `InputPort` implementation driving `spaceman.InputSupervisor`.
 pub layer InputPort.Live(
     move paths: AgentPaths,
@@ -22,6 +26,7 @@ pub layer InputPort.Live(
     std.sys.Fs,
     std.sys.Clock,
 } {
+    defer release_input_port_state(move state)
     let journal_failed: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(false)
     defer release_atomic_bool(move journal_failed)

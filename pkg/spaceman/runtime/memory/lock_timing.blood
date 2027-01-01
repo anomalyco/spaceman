@@ -191,6 +191,9 @@ priv fn note_absent_departures(
 ) needs { Backend } {
     let present = std.BTreeSet.new<spaceman.AppInstanceId>()
     for application in observation.applications {
+        if application is .Terminated {
+            continue
+        }
         let _ = present.insert(application.app_id())
     }
     let known = runtime.memory.bundles.keys_cloned()

@@ -347,3 +347,32 @@ test "workspace_change: runtime captures switch, empty workspace, cross-display 
         assert refreshed.focused == .Some(WorkspaceChangeSuite.focus(secondary_id, "6"))
     }
 }
+
+test "workspace_change: compact menu bar icon tracks live focus and refresh_status_focus" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let config = test_parse_config(
+            "version = 1\n[settings]\nmenu_bar_icon = \"compact\"\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let win_b = test_window_for(test_app(22), 201u32)
+
+        record_focused_workspace(mut runtime, test_ws(1))
+        let status = runtime_status(runtime, 0, outputs)
+        assert status.layouts.len() == 1
+        assert status.layouts[0].workspace == "1"
+
+        // Live shown focus moves to secondary workspace 6 while `focus.history.current` stays on 1:
+        // `refresh_status_focus` must refresh `layouts` via `current_focused_visible_workspace`.
+        focus_tracker_note_shown_focus(mut runtime.focus, win_b, test_ws(6))
+        assert runtime.focus.history.current == .Some(test_ws(1))
+        refresh_status_focus(mut status, runtime, outputs)
+        assert status.layouts.len() == 1
+        assert status.layouts[0].workspace == "6"
+
+        // Non-compact mode still keeps every managed display's visible workspace glyph.
+        runtime.replace_config(test_parse_config("version = 1\n"))
+        refresh_status_focus(mut status, runtime, outputs)
+        assert status.layouts.len() == 2
+    }
+}

@@ -112,59 +112,6 @@ priv const PREVIEW_SCENES: [PreviewSceneId; 49] = [
     .SwitcherDrag,
 ]
 
-/// Scene names kept in 1:1 order with `PREVIEW_SCENES` (verified in `preview_tests.blood`).
-priv const PREVIEW_SCENE_NAMES: [str; 49] = [
-    "status-full",
-    "status-compact",
-    "status-paused",
-    "status-portrait",
-    "hud-icons",
-    "hud-layouts",
-    "hud-empty",
-    "hud-fullscreen",
-    "hud-many",
-    "hud-scrub",
-    "hud-toast-paused",
-    "hud-toast-active",
-    "overlay",
-    "overlay-fullscreen",
-    "overlay-pinned",
-    "drag-outline",
-    "ghost-slots",
-    "focus-border",
-    "focus-dim",
-    "permission-guide-legacy",
-    "permission-guide-protected",
-    "settings-general",
-    "settings-general-light",
-    "settings-general-untrusted",
-    "settings-general-update-ready",
-    "settings-layout",
-    "settings-layout-light",
-    "settings-layout-single",
-    "settings-workspaces",
-    "settings-rules",
-    "settings-rules-dense",
-    "settings-rules-filter",
-    "settings-shortcuts",
-    "settings-shortcuts-recording",
-    "settings-activity",
-    "settings-activity-scrolled",
-    "settings-labs",
-    "settings-search",
-    "onboarding-welcome",
-    "onboarding-welcome-light",
-    "onboarding-setup",
-    "onboarding-setup-waiting",
-    "onboarding-arrange",
-    "onboarding-try-it",
-    "onboarding-try-it-done",
-    "switcher",
-    "switcher-light",
-    "switcher-multi",
-    "switcher-drag",
-]
-
 priv const BUNDLE_SAFARI: str = "com.apple.Safari"
 priv const BUNDLE_TERMINAL: str = "com.apple.Terminal"
 priv const BUNDLE_MESSAGES: str = "com.apple.MobileSMS"
@@ -277,7 +224,7 @@ priv fn preview_scene_from_name(name: str) -> Option<PreviewSceneId> {
     .None
 }
 
-priv fn PreviewSceneId.build(scene: PreviewSceneId) -> PreviewSpec {
+priv fn build_preview_scene(scene: PreviewSceneId) -> PreviewSpec {
     match scene {
         .StatusFull => preview_status_full_scene()
         .StatusCompact => preview_status_compact_scene()
@@ -331,20 +278,13 @@ priv fn PreviewSceneId.build(scene: PreviewSceneId) -> PreviewSpec {
     }
 }
 
-priv fn build_preview_spec(name: str) -> Option<PreviewSpec> {
-    match preview_scene_from_name(name) {
-        .Some(scene) => .Some(PreviewSceneId.build(scene))
-        .None => .None
-    }
-}
-
 priv fn render_one_preview(
     scene: PreviewSceneId,
     out_path: str,
     scale: u32,
 ) -> bool needs { spaceman.macos.Host, std.sys.Fs, std.sys.Stdio } {
     let name = preview_scene_name(scene)
-    let spec = PreviewSceneId.build(scene)
+    let spec = build_preview_scene(scene)
     let png = match try spaceman.macos.Host.render_preview_png(
         spec.scene,
         spec.width_pt,

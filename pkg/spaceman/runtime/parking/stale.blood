@@ -360,10 +360,10 @@ priv fn stale_window_ignored(
     window: spaceman.PhysicalWindowId,
     frame: spaceman.Rect,
 ) -> Option<bool> needs { Backend } {
+    if !runtime.config.has_ignore_rules() {
+        return .Some(false)
+    }
     let .Some(probe) = Backend.window_rule_probe(window) else {
-        if !runtime.config.has_ignore_rules() {
-            return .Some(false)
-        }
         let .Some(bundle_id) = runtime.memory.bundles.get_cloned(window.app) else {
             return .None
         }

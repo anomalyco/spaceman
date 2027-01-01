@@ -72,6 +72,7 @@ priv struct ProbeConfigCursor {
     priv last_edit_generation: u64
     priv revision: u64
     priv stat_failure_logged: bool
+    priv read_failure_logged: bool = false
     priv parse_failure_logged: bool
 }
 
@@ -102,11 +103,12 @@ priv fn commit_probe_config_read(
         }
     }
     let next_mtime = file_stamp_modified(next_file_stamp)
-    cursor.last_file_stamp = next_file_stamp
-    cursor.last_mtime = next_mtime
-    cursor.last_edit_generation = edit_generation
     match move read_outcome {
         .Ok(config) => {
+            cursor.last_file_stamp = next_file_stamp
+            cursor.last_mtime = next_mtime
+            cursor.last_edit_generation = edit_generation
+            cursor.read_failure_logged = false
             cursor.parse_failure_logged = false
             cursor.revision += 1u64
             ProbeConfigRead {
@@ -117,18 +119,47 @@ priv fn commit_probe_config_read(
             }
         }
         .Err(failure) => {
-            if !cursor.parse_failure_logged {
-                cursor.parse_failure_logged = true
-                append_agent_log_line(
-                    log_path,
-                    "config probe kept previous settings: ${failure.to_str()}",
-                )
-            }
-            ProbeConfigRead {
-                stamp: next_mtime
-                loaded_config: .None
-                hud_style: .None
-                hud_position: .None
+            if failure.kind is .Read {
+                cursor.parse_failure_logged = false
+                if !cursor.read_failure_logged {
+                    cursor.read_failure_logged = true
+                    append_agent_log_line(
+                        log_path,
+                        "config probe kept previous settings: ${failure.to_str()}",
+                    )
+                }
+                // Keep the cursor stamp and generation unchanged so a transient read failure (such
+                // as EACCES) retries once readable even when `(file_id, modified, size)` matches.
+                ProbeConfigRead {
+                    stamp: cursor.last_mtime
+                    loaded_config: .None
+                    hud_style: .None
+                    hud_position: .None
+                }
+            } else {
+                cursor.read_failure_logged = false
+                if !cursor.parse_failure_logged {
+                    cursor.parse_failure_logged = true
+                    append_agent_log_line(
+                        log_path,
+                        "config probe kept previous settings: ${failure.to_str()}",
+                    )
+                }
+                let same_mtime = next_mtime == cursor.last_mtime
+                cursor.last_file_stamp = next_file_stamp
+                cursor.last_mtime = next_mtime
+                cursor.last_edit_generation = edit_generation
+                if same_mtime {
+                    // Bump revision so `ProbeState.record` emits a probe and Settings refreshes
+                    // when an invalid replacement shares the previous mtime.
+                    cursor.revision += 1u64
+                }
+                ProbeConfigRead {
+                    stamp: next_mtime
+                    loaded_config: .None
+                    hud_style: .None
+                    hud_position: .None
+                }
             }
         }
     }
@@ -226,6 +257,7 @@ priv fn run_probe_loop(
         } else {
             cursor.stat_failure_logged = false
             if stamp_read is .Missing {
+                cursor.read_failure_logged = false
                 cursor.parse_failure_logged = false
             }
             let next_file_stamp = file_stamp_option(stamp_read)
@@ -356,8 +388,9 @@ priv fn drain_host_probes(
             let config_fresh = config_edit_generation == s.config_edit_generation
             if config_fresh {
                 if next_hud is .Some(candidate) {
-                    if s.hud_config != candidate {
+                    if s.hud_config != candidate || s.hud_config_dirty {
                         s.hud_config = candidate
+                        s.hud_config_dirty = true
                         hud_to_apply = .Some(candidate)
                     }
                 }
@@ -397,6 +430,16 @@ priv fn drain_host_probes(
         if pushed {
             any_probe = true
         }
+    }
+    if hud_to_apply.is_none() {
+        let pending: Option<spaceman.macos.Hud.Config> = state.with_mutex { s =>
+            if s.hud_config_dirty {
+                .Some(s.hud_config)
+            } else {
+                .None
+            }
+        }
+        hud_to_apply = pending
     }
     if hud_to_apply is .Some(config) {
         apply_hud_quiet(state, paths.agent_log, .SetConfig { config })

@@ -958,6 +958,13 @@ test "onboarding conflicts: switches, edge tiling, known window managers, and la
     assert other.action() == "Quit"
     assert other.key() == "wm-aerospace"
 
+    let unnamed = OnboardingConflict.OtherWindowManager {
+        bundle_id: ""
+        name: ""
+        pid: 4243
+    }
+    assert unnamed.label() == "Another app is running"
+
     // Probe orders Stage Manager, Edge Tiling (macOS 15+ only), then sorted/deduped WMs.
     let found = OnboardingConflict.from_probe(OnboardingConflict.Probe {
         stage_manager: .Some(true)
@@ -1007,4 +1014,41 @@ test "onboarding conflicts: switches, edge tiling, known window managers, and la
         running_apps: []
     })
     assert older.is_empty()
+
+    // Non-positive and PID 1 entries are ignored and never shadow a valid running instance.
+    let filtered = OnboardingConflict.from_probe(OnboardingConflict.Probe {
+        stage_manager: .Some(false)
+        edge_tiling: [.Some(false), .Some(false), .Some(false)]
+        macos_major_version: 15
+        running_apps: [
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("bobko.aerospace")
+                executable: .None
+                pid: -1
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("bobko.aerospace")
+                executable: .None
+                pid: 0
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("bobko.aerospace")
+                executable: .None
+                pid: 1
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("bobko.aerospace")
+                executable: .None
+                pid: 2
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .None
+                executable: .Some("yabai")
+                pid: 1
+            },
+        ]
+    })
+    assert filtered == [
+        .OtherWindowManager { bundle_id: "bobko.aerospace", name: "AeroSpace", pid: 2 },
+    ]
 }

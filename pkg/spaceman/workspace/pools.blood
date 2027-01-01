@@ -390,7 +390,22 @@ priv fn workspace_restore_display_pools(
             for index in 0..slot_count {
                 let target = WorkspaceId.from_index(index)
                 let target_was_empty = ws.engines[target.index()].is_empty()
-                workspace_insert_saved_slots(mut ws.engines[target.index()], saved_pool.slots[index].view_of())
+                if target_was_empty
+                    && !saved_pool.slots[index].is_empty()
+                    && index < saved_pool.layouts.len()
+                {
+                    workspace_restore_engine(
+                        mut ws.engines[target.index()],
+                        saved_pool.slots[index].view_of(),
+                        .Some(saved_pool.layouts[index].clone()),
+                        Axis.default(),
+                    )
+                } else {
+                    workspace_insert_saved_slots(
+                        mut ws.engines[target.index()],
+                        saved_pool.slots[index].view_of(),
+                    )
+                }
                 if target_was_empty {
                     let monocle = if index < saved_pool.fullscreen_layout.len() {
                         saved_pool.fullscreen_layout[index]

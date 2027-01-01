@@ -554,3 +554,24 @@ test "Workspaces.hand_float_to preserves last_focused_float on tab replacement" 
     assert ws.hand_float_to(other, first)
     assert ws.preferred_float_focus(one) == .Some(second)
 }
+
+test "Workspaces.hand_float_to refuses to overwrite an already-resident target" {
+    let app = AppInstanceId.new(12, 100)
+    let source = PhysicalWindowId.new(app, 1)
+    let existing = PhysicalWindowId.new(app, 2)
+    let one = WorkspaceId.one()
+    let two = WorkspaceId.two()
+    let ws = Workspaces.default()
+    ws.float(source, one, .Manual)
+    ws.float(existing, two, .Automatic)
+    ws.remember_focus(two, existing)
+
+    assert !ws.hand_float_to(source, existing)
+    assert ws.floating_workspace_of(source) == .Some(one)
+    assert ws.floating_workspace_of(existing) == .Some(two)
+    assert ws.preferred_float_focus(two) == .Some(existing)
+
+    // Handing a float to itself remains a safe no-op that preserves ownership.
+    assert ws.hand_float_to(source, source)
+    assert ws.floating_workspace_of(source) == .Some(one)
+}

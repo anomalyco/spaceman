@@ -949,3 +949,59 @@ test "memory recall: missing post-restore onscreen frame skips bundle without st
         assert kept.windows[1].frame == saved_two
     }
 }
+
+test "memory recall: terminated windowless instance departs before same-observation relaunch" {
+    provide { Backend.Memory } {
+        let frame = test_frame(40)
+        let saved = spaceman.WindowMemory.default()
+        assert saved.record(
+            RECALL_SUITE_BUNDLE,
+            [MemoryRecallSuite.remembered_window(2, frame, .Tiled, .Some("Main"), .None)],
+            1,
+        )
+        let runtime = test_runtime()
+        runtime.restore_window_memory(move saved)
+        Backend.TestControl.advance(spaceman.duration_from_secs(RECALL_WINDOW_SECS + 5))
+
+        let old_app = test_app_launch(98, 1)
+        let new_app = test_app_launch(99, 2)
+        let stale_app = test_app_launch(100, 1)
+        let live_app = test_app_launch(101, 1)
+        let new_win = test_window_for(new_app, 991u32)
+
+        runtime.memory.bundles.insert(old_app, RECALL_SUITE_BUNDLE.clone())
+        runtime.memory.bundle_probed.insert(old_app, .Done)
+        runtime.memory.bundle_probed.insert(stale_app, .Done)
+        runtime.memory.bundle_probed.insert(live_app, .Done)
+        let _ = runtime.memory.seen_bundles.insert(RECALL_SUITE_BUNDLE.clone())
+        MemoryRecallSuite.seed_running([new_app, live_app])
+
+        let obs = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Terminated { app: old_app },
+                .Terminated { app: stale_app },
+                .Terminated { app: live_app },
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: new_app
+                        bundle_id: RECALL_SUITE_BUNDLE.clone()
+                    }
+                    focused: .None
+                    windows: [MemoryRecallSuite.observed(new_win, frame, true, .Some("Main"))]
+                },
+            ]
+        }
+        Backend.TestControl.set_frame(new_win, frame)
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        assert !runtime.memory.bundles.contains(old_app)
+        assert !runtime.memory.bundle_probed.contains(old_app)
+        assert !runtime.memory.bundle_probed.contains(stale_app)
+        // A `.Terminated` entry whose process is still running keeps its probe record.
+        assert runtime.memory.bundle_probed.contains(live_app)
+        assert runtime.workspaces.workspace_of(new_win) == .Some(test_ws(2))
+    }
+}

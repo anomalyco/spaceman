@@ -26,9 +26,11 @@ priv fn trigger_hud_toast(
     let now_ms = monotonic_now_ms()
     let motion = spaceman.macos.Host.motion_policy()
     let slot: Option<spaceman.runtime.UiHudEvent.Toast> = .Some(move toast)
-    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+    let (command, was_toast_up, motion_changed) = state.with_mutex { mut s =>
+        let changed_motion = s.hud_config.motion != motion
         s.hud_config.motion = motion
-        match slot.take() {
+        let previously_up = s.hud_toast_flow.is_up()
+        let next: Option<spaceman.macos.Hud.Command> = match slot.take() {
             .None => .None
             .Some(item) => {
                 let transition = s.hud_toast_flow.trigger_toast(move item, now_ms)
@@ -36,28 +38,40 @@ priv fn trigger_hud_toast(
                     .None
                 } else {
                     match s.hud_toast_flow.toast_snapshot(motion) {
-                        .Some(snapshot) => {
-                            // Keep workspace slot flows and the dedicated toast panel mutually
-                            // exclusive so stale workspace timers cannot fire behind a toast.
-                            for hud_slot in mut s.hud_slots {
-                                if hud_slot.flow.is_up() {
-                                    hud_slot.flow.dismiss()
-                                }
-                            }
-                            .Some(.Toast {
-                                config: s.hud_config
-                                shown: snapshot.shown
-                                toast: move snapshot.toast
-                            })
-                        }
+                        .Some(snapshot) => .Some(.Toast {
+                            config: s.hud_config
+                            shown: snapshot.shown
+                            toast: move snapshot.toast
+                        })
                         .None => .None
                     }
                 }
             }
         }
+        (move next, previously_up, changed_motion)
     }
     if command is .Some(cmd) {
-        apply_hud_quiet(state, log_path, cmd)
+        let outcome = try spaceman.macos.Host.apply_hud(cmd)
+        let applied = outcome.is_ok()
+        record_publish_outcome(state, log_path, .Hud, outcome)
+        state.with_mutex { mut s =>
+            if applied {
+                // Keep workspace slot flows and the dedicated toast panel mutually exclusive so
+                // stale workspace timers cannot fire behind a toast.
+                for hud_slot in mut s.hud_slots {
+                    if hud_slot.flow.is_up() {
+                        hud_slot.flow.dismiss()
+                    }
+                }
+            } else {
+                if !was_toast_up {
+                    s.hud_toast_flow.dismiss()
+                }
+                if motion_changed {
+                    s.hud_config_dirty = true
+                }
+            }
+        }
     }
 }
 
@@ -470,7 +484,8 @@ priv fn handle_hud_event(
             let menu = spaceman.macos.Hud.Menu.build(app_name, workspace, current, default_mode)
             let idx = slot.to_u64()
             let motion = spaceman.macos.Host.motion_policy()
-            let (config, sync_command) = state.with_mutex { mut s =>
+            let (config, sync_command, motion_changed) = state.with_mutex { mut s =>
+                let changed_motion = s.hud_config.motion != motion
                 s.hud_config.motion = motion
                 let command: Option<spaceman.macos.Hud.Command> = if idx < s.hud_slots.len() {
                     let was_shown = s.hud_slots[idx].flow.is_shown()
@@ -483,12 +498,12 @@ priv fn handle_hud_event(
                 } else {
                     .None
                 }
-                (s.hud_config, move command)
+                (s.hud_config, move command, changed_motion)
             }
             if sync_command is .Some(cmd) {
                 apply_hud_quiet(state, paths.agent_log, cmd)
             }
-            apply_hud_quiet(state, paths.agent_log, .ShowAppMenu {
+            let menu_outcome = try spaceman.macos.Host.apply_hud(.ShowAppMenu {
                 config
                 slot
                 x
@@ -497,6 +512,18 @@ priv fn handle_hud_event(
                 bundle_id: move bundle_id
                 menu: move menu
             })
+            let menu_shown = menu_outcome.is_ok()
+            record_publish_outcome(state, paths.agent_log, .Hud, menu_outcome)
+            if !menu_shown {
+                state.with_mutex { mut s =>
+                    if idx < s.hud_slots.len() {
+                        let _ = s.hud_slots[idx].flow.set_menu_open(.Off, now_ms)
+                    }
+                    if motion_changed {
+                        s.hud_config_dirty = true
+                    }
+                }
+            }
             false
         }
         .MenuClosed { slot } => {

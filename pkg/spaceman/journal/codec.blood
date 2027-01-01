@@ -449,7 +449,21 @@ priv fn JournalEvent.decode_fields(cursor: std.json.Cursor) -> JournalEvent fail
     } else if kind == "stop" {
         .Stop
     } else {
-        fail json_fail("unknown journal event kind `$kind`")
+        fail json_fail(json_unknown_variant(kind, [
+            "start",
+            "snapshot",
+            "diff",
+            "anomaly",
+            "recall",
+            "recall_expired",
+            "remembered",
+            "restore",
+            "wrong_placement",
+            "marked_wrong",
+            "secure_input",
+            "event_tap_disabled",
+            "stop",
+        ]))
     }
 }
 
@@ -466,49 +480,34 @@ pub fn JournalLine.from_json_str(text: str) -> JournalLine fails { JsonError } {
     JournalLine.from_json_cursor(root)?
 }
 
-/// Parses all JSONL lines in `text` (including a final line without a trailing `\n`),
-/// ignoring blank lines (Unicode whitespace) and counting malformed lines as skipped.
-pub fn JournalLine.parse_lines(text: str) -> (Vec<JournalLine>, u64) {
-    let lines: Vec<JournalLine> = []
-    let skipped: u64 = 0
-    let len = text.len()
-    let start: u64 = 0
-    while start < len {
-        let nl = std.text.find_byte_in(text, start, len, '\n')
-        let end = if nl < len && nl > start && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
-        let slice: view str = text[start..end]
-        let raw = slice.to_owned()
-        if !trimmed_unicode(raw).is_empty() {
-            match try JournalLine.from_json_str(raw) {
-                .Ok(line) => lines.push(move line)
-                .Err(_) => skipped += 1
-            }
-        }
-        if nl == len {
-            break
-        }
-        start = nl + 1
-    }
-    (lines, skipped)
+/// Whether [`JournalLine.parse_chunk`] parses a final line lacking a trailing `\n`.
+@derive(Copy, Eq, Show)
+pub enum JournalLine.TailPolicy {
+    CompleteOnly
+    IncludeTrailing
 }
 
-/// Parses complete `\n`-terminated JSONL lines from `bytes`, leaving any trailing incomplete
-/// line unconsumed for the next read. Invalid UTF-8 and malformed JSON lines are counted in
-/// `skipped` and consumed; blank lines are consumed without incrementing `skipped`.
-pub fn JournalLine.parse_chunk(bytes: [u8]) -> JournalLine.Chunk {
+/// Parses JSONL lines from `bytes`. Under `.CompleteOnly`, any trailing line without a `\n` is
+/// left unconsumed for the next read; under `.IncludeTrailing`, it is parsed and consumed too.
+/// Invalid UTF-8 and malformed JSON lines are counted in `skipped` and consumed; blank lines
+/// (Unicode whitespace) are consumed without incrementing `skipped`.
+pub fn JournalLine.parse_chunk(
+    bytes: [u8],
+    tail: JournalLine.TailPolicy = .CompleteOnly,
+) -> JournalLine.Chunk {
     let lines: Vec<JournalLine> = []
     let skipped: u64 = 0
     let consumed: u64 = 0
     let len = bytes.len()
     while consumed < len {
         let nl = std.bytes.find_byte(bytes, consumed, len, '\n')
-        if nl == len {
+        if nl == len && tail is .CompleteOnly {
             // Incomplete line still being written; retry from its start next poll.
             break
         }
-        let next = nl + 1
-        let line_bytes = bytes[consumed..next]
-        consumed = next
+        let end = if nl < len && nl > consumed && bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line_bytes = bytes[consumed..end]
+        consumed = if nl < len { nl + 1 } else { len }
         let decoded: Option<str> = try {
             .Some(std.text.from_utf8_slice(line_bytes)?)
         } catch {

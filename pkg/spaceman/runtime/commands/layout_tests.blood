@@ -2207,6 +2207,80 @@ test "layout: the setup inventory carries no titles and counts parked windows" {
     }
 }
 
+test "layout: setup inventory omits ignored observed-and-parked and parked-only windows" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\ntitle = 'IgnoreMe'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.AllIgnored'\naction = 'ignore'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let app = test_app(70)
+        let ignored_app = test_app(71)
+        let frame = test_frame(100)
+        let kept_win = test_window_for(app, 701u32)
+        let obs_ignored = test_window_for(app, 702u32)
+        let parked_title_ignored = test_window_for(app, 703u32)
+        let parked_kept = test_window_for(app, 704u32)
+        let parked_bundle_ignored = test_window_for(ignored_app, 711u32)
+
+        memory_seed_app_bundle(mut runtime, app, "com.example.App")
+        memory_seed_app_bundle(mut runtime, ignored_app, "com.example.AllIgnored")
+        assert record_recovery(mut runtime, obs_ignored, frame)
+        assert record_recovery(mut runtime, parked_title_ignored, frame)
+        assert record_recovery(mut runtime, parked_kept, frame)
+        assert record_recovery(mut runtime, parked_bundle_ignored, frame)
+
+        // Leave `obs_ignored` without a rule probe so `stale_window_ignored` would return `.None`:
+        // it stays excluded only because `observed` records it before the `is_ignored()` filter.
+        fake_update_state { mut s =>
+            s.rule_probes.insert(parked_title_ignored.window_id, WindowRuleProbe {
+                bundle_id: "com.example.App"
+                title: .Some("IgnoreMe")
+                resolved: true
+            })
+            s.rule_probes.insert(parked_kept.window_id, WindowRuleProbe {
+                bundle_id: "com.example.App"
+                title: .Some("Keep")
+                resolved: true
+            })
+        }
+        let obs = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app
+                        bundle_id: "com.example.App"
+                    }
+                    focused: .Some(kept_win)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: kept_win
+                            frame
+                            resizable: true
+                            title: .Some("Keep")
+                            document: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: obs_ignored
+                            frame
+                            resizable: true
+                            title: .Some("IgnoreMe")
+                            document: .None
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let inventory = build_inventory(mut runtime, test_outputs())
+        assert inventory.apps.len() == 1
+        assert inventory.apps[0].bundle_id == "com.example.App"
+        assert inventory.apps[0].windows.len() == 2
+    }
+}
+
 test "layout: arrange persists applied floats when the follow-up cycle fails" {
     provide { Backend.Memory } {
         let _ = LayoutSuite.seed_first_run()

@@ -1141,8 +1141,12 @@ test "parking: confirm_gone_with keeps parked window during sleep lock or unread
         let original = test_frame(100)
         let runtime = test_runtime_with_parked([(win, original)])
 
+        let other_frames = std.BTreeMap.new<u32, spaceman.Rect>()
+        other_frames.insert(999u32, test_frame(200))
+
         fake_update_state { mut s => s.displays_asleep = true }
         assert !confirm_gone(mut runtime, win)
+        assert confirm_gone_outcome(mut runtime, win, .Some(other_frames)) == .Unreadable
         assert !runtime.inaccessible_since.contains(win)
 
         fake_update_state { mut s =>
@@ -1151,6 +1155,7 @@ test "parking: confirm_gone_with keeps parked window during sleep lock or unread
         }
         let empty = std.BTreeMap.new<u32, spaceman.Rect>()
         assert !confirm_gone_with(mut runtime, win, .Some(empty))
+        assert confirm_gone_outcome(mut runtime, win, .Some(other_frames)) == .Unreadable
         assert !runtime.inaccessible_since.contains(win)
 
         fake_update_state { mut s =>
@@ -1164,6 +1169,7 @@ test "parking: confirm_gone_with keeps parked window during sleep lock or unread
 
         // Awake, unlocked, and readable WindowServer confirms a genuinely absent window.
         fake_update_state { mut s => s.server_snapshot_unavailable = false }
+        assert confirm_gone_outcome(mut runtime, win, .Some(other_frames)) == .Confirmed
         assert confirm_gone(mut runtime, win)
         assert !runtime.inaccessible_since.contains(win)
 
@@ -2247,12 +2253,21 @@ test "parking: stale_window_ignored returns none when probe is missing and ignor
         assert stale_window_ignored(mut runtime, all_ignored, frame) == .Some(true)
         assert stale_window_ignored(mut runtime, plain, frame) == .Some(false)
 
-        // Without any ignore rules, a missing probe resolves to `.Some(false)` even with title
-        // rules or an unknown bundle.
+        // Without any ignore rules, a missing or unresolved probe resolves to `.Some(false)`
+        // without calling `Backend.window_rule_probe`, even with title rules or an unknown bundle.
         runtime.replace_config(test_parse_config(
             "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\ntitle = 'Keep'\naction = 'float'\n",
         ))
+        fake_update_state { mut s =>
+            s.rule_probe_calls.clear()
+            s.rule_probes.insert(titled.window_id, WindowRuleProbe {
+                bundle_id: "com.example.App"
+                title: .None
+                resolved: false
+            })
+        }
         assert stale_window_ignored(mut runtime, unknown, frame) == .Some(false)
         assert stale_window_ignored(mut runtime, titled, frame) == .Some(false)
+        assert (fake_inspect_state { s => s.rule_probe_calls.is_empty() })
     }
 }

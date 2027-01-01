@@ -1715,3 +1715,168 @@ test "server_waker_interrupts_blocking_poll_once_across_threads" {
         assert task_result == .Ok(0u64)
     }
 }
+
+test "server_publish_state_ignores_embedded_lf_and_cr" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_socket_temp_dir("sm-nl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let (sub, _) = open_subscription_with_server(sock, mut server)?
+        defer Subscription.close(move sub)
+
+        let s1 = "{\"version\":1,\"seq\":1}"
+        server.publish_state(s1)
+        assert Subscription.next_line(mut sub, .Some(1_000u64))? == .Some(s1.clone())
+
+        server.publish_state("{\"a\":1}\n{\"b\":2}")
+        server.publish_state("{\"a\":1}\r")
+        server.publish_state("{\"a\":1}\r\n")
+        server.publish_state("\n")
+        assert server.latest_state == .Some(s1.clone())
+
+        let s2 = "{\"version\":1,\"seq\":2}"
+        server.publish_state(s2)
+        assert Subscription.next_line(mut sub, .Some(1_000u64))? == .Some(s2)
+    }
+}
+
+test "subscriber_write_timeout_expires_stalled_slot_while_idle_survives" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.reset()
+        let tmp = open_socket_temp_dir("sm-st")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        let t0 = std.sys.Clock.now()
+        let stalled_id = RequestId.from_raw(100u64)
+        let idle_id = RequestId.from_raw(101u64)
+
+        let (stalled_srv, stalled_peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move stalled_peer)
+        server.subscribers.push(SubscriberSlot {
+            id: stalled_id
+            fd: move stalled_srv
+            registered: false
+            want_write: false
+            sent_initial: true
+            tx: bytes_from_str("{\"seq\":1}\n")
+            tx_offset: 0u64
+            pending: .None
+            write_deadline_ns: .Some(deadline_after_ms(t0, SUBSCRIBER_WRITE_TIMEOUT_MS))
+        })
+
+        let (idle_srv, idle_peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move idle_peer)
+        server.subscribers.push(SubscriberSlot {
+            id: idle_id
+            fd: move idle_srv
+            registered: false
+            want_write: false
+            sent_initial: true
+            tx: std.bytes.Bytes.new()
+            tx_offset: 0u64
+            pending: .None
+            write_deadline_ns: .None
+        })
+
+        std.sys.Clock.Test.advance(spaceman.duration_from_ms(SUBSCRIBER_WRITE_TIMEOUT_MS - 1u64))
+        assert server.poll_once(.Some(0u64))?.is_empty()
+        assert server.active_subscribers() == 2u64
+
+        std.sys.Clock.Test.advance(spaceman.duration_from_ms(1u64))
+        assert server.poll_once(.Some(0u64))?.is_empty()
+        assert server.active_subscribers() == 1u64
+        assert server.subscribers[0].id == idle_id
+
+        let stalled_eof = provide { std.sys.Clock.Live } {
+            read_raw_to_eof(stalled_peer, 1_000u64)?
+        }
+        assert stalled_eof == ""
+    }
+}
+
+test "server_accept_error_preserves_ready_requests_then_surfaces_io_error" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+    } {
+        let tmp = open_socket_temp_dir("sm-ae")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), SOCKET_FILE)
+        let server = Server.listen_at(sock)?
+        defer Server.shutdown(move server)
+
+        // Stage a readable client slot with a complete command already buffered in the kernel.
+        let (client_srv, client_peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_peer)
+        let client_id = RequestId.from_raw(50u64)
+        let client_nb = try std.sys.Net.set_nonblocking(client_srv, true)
+        let client_reg = try std.sys.Poll.register_fd(
+            mut server.poller,
+            client_srv.borrow(),
+            std.sys.Token { raw: client_id.raw() },
+            std.sys.Interest.of(.Readable),
+        )
+        let client_registered = client_reg.is_ok()
+        server.clients.push(ClientSlot {
+            id: client_id
+            fd: move client_srv
+            phase: .Reading
+            registered: client_registered
+            rx: std.bytes.Bytes.new()
+            tx: std.bytes.Bytes.new()
+            tx_offset: 0u64
+            deadline_ns: deadline_after_ms(std.sys.Clock.now(), REQUEST_READ_TIMEOUT_MS)
+        })
+        assert client_nb.is_ok()
+        assert client_registered
+        send_raw_open(client_peer, "debug\n")?
+
+        // Replace the listener with a readable non-listening socket so `Unix.accept` fails with
+        // EINVAL (neither WouldBlock nor interrupted).
+        let (bad_listener, bad_peer) = std.sys.Unix.pair()?
+        let bad_nb = try std.sys.Net.set_nonblocking(bad_listener, true)
+        let bad_sent = try send_raw_open(bad_peer, "x")
+        std.sys.Net.close_quiet(move bad_peer)
+        deregister_fd_quiet(mut server.poller, server.listener)
+        server.listener_registered = false
+        let old_listener = std.mem.replace(mut server.listener, move bad_listener)
+        std.sys.Net.close_quiet(move old_listener)
+        assert bad_nb.is_ok()
+        assert bad_sent.is_ok()
+
+        // First poll delivers the already-parsed request instead of dropping it.
+        let first = server.poll_once(.Some(50u64))?
+        assert first.len() == 1u64
+        assert first[0].id == client_id
+        assert first[0].command == .Debug
+
+        // Next poll has no newly parsed requests, so the accept failure surfaces as `.Io`.
+        let second = try server.poll_once(.Some(50u64))
+        assert second.err() is .Some(Error { kind: .Io, .. })
+    }
+}
