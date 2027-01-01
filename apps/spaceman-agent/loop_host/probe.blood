@@ -38,7 +38,9 @@ priv fn apply_login_request(
 /// `config.toml` read or `SMAppService` XPC round trip.
 pub struct ProbeInit {
     pub config_path: str
+    pub log_path: str = ""
     pub config_stamp: Option<std.time.Timestamp>
+    priv config_file_stamp: Option<SettingsFileStamp> = .None
     pub settings: spaceman.runtime.SettingsSnapshot
     pub launch_status: std.Result<spaceman.runtime.LoginItemStatus, str>
     pub started_at: std.time.Instant
@@ -50,6 +52,7 @@ pub struct ProbeOutput {
     pub hud_style: Option<spaceman.HudStyle>
     pub hud_position: Option<spaceman.HudPosition>
     pub handled_login_requests: u64
+    pub config_edit_generation: u64 = 0u64
 }
 
 priv fn finish_probe_task(
@@ -63,15 +66,86 @@ priv fn finish_probe_task(
     spaceman.macos.Platform.wake_main()
 }
 
+priv struct ProbeConfigCursor {
+    priv last_mtime: Option<std.time.Timestamp>
+    priv last_file_stamp: Option<SettingsFileStamp>
+    priv last_edit_generation: u64
+    priv revision: u64
+    priv stat_failure_logged: bool
+    priv parse_failure_logged: bool
+}
+
+priv struct ProbeConfigRead {
+    priv stamp: Option<std.time.Timestamp>
+    priv loaded_config: Option<spaceman.runtime.SettingsSnapshot>
+    priv hud_style: Option<spaceman.HudStyle>
+    priv hud_position: Option<spaceman.HudPosition>
+}
+
+/// Commits a completed `config.toml` read unless a local edit bumped `config_edit_generation`
+/// while the file was being read, in which case the cursor stays unchanged so the next tick
+/// re-reads cleanly at the newer generation.
+priv fn commit_probe_config_read(
+    mut cursor: ProbeConfigCursor,
+    edit_generation: u64,
+    after_generation: u64,
+    next_file_stamp: Option<SettingsFileStamp>,
+    move read_outcome: std.Result<spaceman.config.Config, spaceman.store.Error>,
+    log_path: str,
+) -> ProbeConfigRead needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    if after_generation != edit_generation {
+        return ProbeConfigRead {
+            stamp: cursor.last_mtime
+            loaded_config: .None
+            hud_style: .None
+            hud_position: .None
+        }
+    }
+    let next_mtime = file_stamp_modified(next_file_stamp)
+    cursor.last_file_stamp = next_file_stamp
+    cursor.last_mtime = next_mtime
+    cursor.last_edit_generation = edit_generation
+    match move read_outcome {
+        .Ok(config) => {
+            cursor.parse_failure_logged = false
+            cursor.revision += 1u64
+            ProbeConfigRead {
+                stamp: next_mtime
+                hud_style: .Some(config.hud_style())
+                hud_position: .Some(config.hud_position())
+                loaded_config: .Some(spaceman.runtime.SettingsSnapshot.from_config(config))
+            }
+        }
+        .Err(failure) => {
+            if !cursor.parse_failure_logged {
+                cursor.parse_failure_logged = true
+                append_agent_log_line(
+                    log_path,
+                    "config probe kept previous settings: ${failure.to_str()}",
+                )
+            }
+            ProbeConfigRead {
+                stamp: next_mtime
+                loaded_config: .None
+                hud_style: .None
+                hud_position: .None
+            }
+        }
+    }
+}
+
 priv fn run_probe_loop(
     move init: ProbeInit,
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     requests: std.sync.Channel<spaceman.runtime.LoginRequest>,
     results: std.sync.Sink<ProbeOutput>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let ProbeInit {
         config_path,
+        log_path,
         config_stamp: initial_stamp,
+        config_file_stamp: initial_file_stamp,
         settings: initial_settings,
         launch_status: initial_login,
         started_at,
@@ -80,12 +154,22 @@ priv fn run_probe_loop(
     let probe_state = spaceman.runtime.ProbeState.default()
     let _ = probe_state.record(
         started_at,
-        .Scheduled,
-        .None,
-        initial_stamp,
-        .Some(move initial_settings),
-        .Some(move initial_login),
+        spaceman.runtime.ProbeState.Reading {
+            refresh: .Scheduled
+            config_stamp: initial_stamp
+            config_revision: 0u64
+            loaded_config: .Some(move initial_settings)
+            polled_login: .Some(move initial_login)
+        },
     )
+    let cursor = ProbeConfigCursor {
+        last_mtime: initial_stamp
+        last_file_stamp: initial_file_stamp
+        last_edit_generation: 0u64
+        revision: 0u64
+        stat_failure_logged: false
+        parse_failure_logged: false
+    }
 
     let interval_ns = CONFIG_PROBE_INTERVAL_MS * AGENT_NANOS_PER_MILLI
     loop {
@@ -125,15 +209,52 @@ priv fn run_probe_loop(
         }
 
         let now = monotonic_now()
-        let stamp = config_modified_at(config_path)
+        let edit_generation = state.with_mutex { s => s.config_edit_generation }
+        let stamp_read = settings_file_stamp(config_path)
         let loaded_config: Option<spaceman.runtime.SettingsSnapshot> = .None
         let hud_style: Option<spaceman.HudStyle> = .None
         let hud_position: Option<spaceman.HudPosition> = .None
-        if probe_state.needs_config(stamp) {
-            if (try load_config_or_default_at(config_path)) is .Ok(config) {
-                hud_style = .Some(config.hud_style())
-                hud_position = .Some(config.hud_position())
-                loaded_config = .Some(spaceman.runtime.SettingsSnapshot.from_config(config))
+        let stamp = cursor.last_mtime
+        if stamp_read is .Unreadable {
+            if !cursor.stat_failure_logged {
+                cursor.stat_failure_logged = true
+                append_agent_log_line(
+                    log_path,
+                    "config probe kept previous settings: could not inspect $config_path",
+                )
+            }
+        } else {
+            cursor.stat_failure_logged = false
+            if stamp_read is .Missing {
+                cursor.parse_failure_logged = false
+            }
+            let next_file_stamp = file_stamp_option(stamp_read)
+            let next_mtime = file_stamp_modified(next_file_stamp)
+            let file_changed = next_file_stamp != cursor.last_file_stamp
+            let generation_changed = edit_generation != cursor.last_edit_generation
+            if probe_state.needs_config(next_mtime) || file_changed || generation_changed {
+                let read_outcome = try load_config_or_default_at(config_path)
+                let after_generation = state.with_mutex { s => s.config_edit_generation }
+                let committed = commit_probe_config_read(
+                    mut cursor,
+                    edit_generation,
+                    after_generation,
+                    next_file_stamp,
+                    move read_outcome,
+                    log_path,
+                )
+                let ProbeConfigRead {
+                    stamp: next_stamp,
+                    loaded_config: next_loaded,
+                    hud_style: next_style,
+                    hud_position: next_position,
+                } = move committed
+                stamp = next_stamp
+                loaded_config = move next_loaded
+                hud_style = next_style
+                hud_position = next_position
+            } else {
+                stamp = next_mtime
             }
         }
 
@@ -149,18 +270,22 @@ priv fn run_probe_loop(
 
         let probe = probe_state.record(
             now,
-            refresh,
-            move mutation_result,
-            stamp,
-            move loaded_config,
-            move polled_login,
+            spaceman.runtime.ProbeState.Reading {
+                refresh
+                mutation_result: move mutation_result
+                config_stamp: stamp
+                config_revision: cursor.revision
+                loaded_config: move loaded_config
+                polled_login: move polled_login
+            },
         )
-        if probe.is_some() || handled > 0u64 {
+        if probe.is_some() || hud_style.is_some() || handled > 0u64 {
             let output = ProbeOutput {
                 probe: move probe
                 hud_style
                 hud_position
                 handled_login_requests: handled
+                config_edit_generation: cursor.last_edit_generation
             }
             match results.send(move output) {
                 .Ok(()) => spaceman.macos.Platform.wake_main()
@@ -174,6 +299,7 @@ priv fn run_probe_loop(
 /// via `spaceman.runtime.ProbeState` (30 s TTL, plus immediate `LoginRequest` handling).
 pub fn run_probe_task(
     init_handoff: std.sync.Channel<ProbeInit>,
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     requests: std.sync.Channel<spaceman.runtime.LoginRequest>,
     results: std.sync.Sink<ProbeOutput>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -182,7 +308,7 @@ pub fn run_probe_task(
     defer finish_probe_task(results, done)
     let received: std.Result<ProbeInit, std.sync.ChannelClosed> = try init_handoff.recv()
     match move received {
-        .Ok(init) => run_probe_loop(move init, requests, results, stop)
+        .Ok(init) => run_probe_loop(move init, state, requests, results, stop)
         .Err(_) => {}
     }
 }
@@ -205,7 +331,14 @@ priv fn drain_host_probes(
         let .Some(output) = probe_rx.try_recv().ok() else {
             break
         }
-        let ProbeOutput { probe, hud_style, hud_position, handled_login_requests } = move output
+        let ProbeOutput {
+            probe,
+            hud_style,
+            hud_position,
+            handled_login_requests,
+            config_edit_generation,
+        } = move output
+        let has_hud_style = hud_style.is_some()
         let next_hud: Option<spaceman.macos.Hud.Config> = match (hud_style, hud_position) {
             (.Some(style), .Some(position)) => .Some(spaceman.macos.Hud.Config {
                 style
@@ -220,19 +353,43 @@ priv fn drain_host_probes(
                 s.in_flight_login_requests,
                 handled_login_requests,
             )
-            if next_hud is .Some(candidate) {
-                if s.hud_config != candidate {
-                    s.hud_config = candidate
-                    hud_to_apply = .Some(candidate)
+            let config_fresh = config_edit_generation == s.config_edit_generation
+            if config_fresh {
+                if next_hud is .Some(candidate) {
+                    if s.hud_config != candidate {
+                        s.hud_config = candidate
+                        hud_to_apply = .Some(candidate)
+                    }
                 }
             }
             if probe_slot.take() is .Some(item) {
-                s.last_config_stamp = item.config_stamp
                 if item.launch_at_login is .Some(reading) {
                     s.last_login_status = .Some(reading.clone())
                 }
-                s.probes.push(move item)
-                true
+                if config_fresh {
+                    // `ProbeState.record` attaches its cached `config` on login-only probes, so
+                    // only bump the shared revision when this output actually loaded a new config.
+                    if has_hud_style || (item.config.is_some() && item.launch_at_login.is_none()) {
+                        s.config_revision += 1u64
+                    } else if !has_hud_style && item.launch_at_login.is_some() {
+                        // Never let a cached config attached to a login-only probe revert a newer
+                        // local edit when a stat or parse transiently failed.
+                        item.config = .None
+                    }
+                    item.config_revision = s.config_revision
+                    s.probes.push(move item)
+                    true
+                } else if item.launch_at_login.is_some() {
+                    // Keep the login-item reading from a stale in-flight probe without letting its
+                    // older config snapshot or stamp clobber a newer local edit.
+                    item.config = .None
+                    item.config_stamp = s.edited_config_stamp
+                    item.config_revision = s.config_revision
+                    s.probes.push(move item)
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -242,7 +399,7 @@ priv fn drain_host_probes(
         }
     }
     if hud_to_apply is .Some(config) {
-        apply_hud_quiet(.SetConfig { config })
+        apply_hud_quiet(state, paths.agent_log, .SetConfig { config })
     }
     if any_probe {
         push_settings_update(state, paths, .IfChanged, .IfChanged)

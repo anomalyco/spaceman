@@ -21,8 +21,21 @@ priv fn send_control(
     }
 }
 
+/// Whether a failed `restore-command-tab` control send means the agent is absent, unresponsive, or
+/// stopping/dying mid-request and the CLI should re-enable native Command-Tab directly in this
+/// process.
+priv fn restore_command_tab_should_fallback(error: spaceman.control.Error) -> bool {
+    match error.kind {
+        .Io | .Timeout | .Busy | .Framing => true
+        .Remote => error.message == spaceman.runtime.CONTROL_STOPPING_MESSAGE
+        .Parse => false
+    }
+}
+
 /// `spaceman ctl restore-command-tab`: asks a running agent to release and re-enable native
-/// Command-Tab; if no agent is running or answering, re-enables it directly in this process.
+/// Command-Tab; if no agent is running, answering, or staying alive to finish, re-enables it
+/// directly in this process. Explicit non-stopping agent refusals and parse failures are surfaced
+/// directly.
 priv fn restore_command_tab(
     arguments: [str],
 ) -> str needs {
@@ -36,15 +49,20 @@ priv fn restore_command_tab(
 } fails { Error } {
     match try spaceman.control.send(arguments) {
         .Ok(message) => message
-        .Err(_) => match try spaceman.macos.Platform.restore_command_tab() {
-            .Ok(.Enabled) => {
-                spaceman.store.remove_command_tab_marker()
-                spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE.clone()
+        .Err(error) => {
+            if !restore_command_tab_should_fallback(error) {
+                fail Error { message: error.to_str() }
             }
-            .Ok(.ReadbackOff) => {
-                fail Error { message: spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE.clone() }
+            match try spaceman.macos.Platform.restore_command_tab() {
+                .Ok(.Enabled) => {
+                    spaceman.store.remove_command_tab_marker()
+                    spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE.clone()
+                }
+                .Ok(.ReadbackOff) => {
+                    fail Error { message: spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE.clone() }
+                }
+                .Err(restore_error) => fail Error { message: restore_error.to_str() }
             }
-            .Err(error) => fail Error { message: error.to_str() }
         }
     }
 }
@@ -125,18 +143,6 @@ priv fn run_ctl_subscribe() needs {
     stream_subscription(move subscription)?
 }
 
-priv fn join_control_arguments(arguments: [str]) -> str {
-    let out = ""
-    let first = true
-    for argument in arguments {
-        if !first {
-            out.push(" ")
-        }
-        out.push(argument)
-        first = false
-    }
-    out
-}
 
 /// Sends `spaceman ctl <args...>` over the local control socket, returning `.None` when
 /// `subscribe` streamed its own newline-delimited output directly to stdout.
@@ -152,7 +158,7 @@ priv fn run_ctl(
     std.sys.Stdio,
     spaceman.macos.Platform,
 } fails { Error } {
-    let command = match try spaceman.control.parse_command(join_control_arguments(arguments)) {
+    let command = match try spaceman.control.parse_command(spaceman.control.join_command_arguments(arguments)) {
         .Ok(parsed) => parsed
         .Err(error) => fail Error { message: error.to_str() }
     }

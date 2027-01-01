@@ -1237,12 +1237,6 @@ pub enum ResumePolicy {
     Resume
 }
 
-/// Whether `config.toml` changed alongside a published `UiAgentSnapshot`.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub enum ConfigChange {
-    Unchanged
-    Changed
-}
 
 /// Whether the agent is running normally or draining toward exit.
 @derive(Copy, Eq, Ord, Hash, Show)

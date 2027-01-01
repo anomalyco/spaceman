@@ -6,8 +6,10 @@ namespace spaceman_agent
 
 priv struct HostTestSpyState {
     priv status_calls: u64
+    priv fail_status: bool
     priv last_status: Option<spaceman.macos.StatusItem.Snapshot>
     priv hud_calls: u64
+    priv fail_hud: bool
     priv overlay_calls: u64
     priv fail_overlay: bool
     priv key_tap_calls: u64
@@ -17,8 +19,10 @@ priv struct HostTestSpyState {
 priv fn host_test_spy_state_new() -> HostTestSpyState {
     HostTestSpyState {
         status_calls: 0u64
+        fail_status: false
         last_status: .None
         hud_calls: 0u64
+        fail_hud: false
         overlay_calls: 0u64
         fail_overlay: false
         key_tap_calls: 0u64
@@ -143,14 +147,24 @@ priv layer Host.TestSpy(
         snapshot: spaceman.macos.StatusItem.Snapshot,
     ) fails { spaceman.macos.Error } {
         let copied = snapshot.clone()
-        state.with_mutex { mut s =>
+        let should_fail = state.with_mutex { mut s =>
             s.status_calls += 1u64
-            s.last_status = .Some(copied.clone())
+            if !s.fail_status {
+                s.last_status = .Some(copied.clone())
+            }
+            s.fail_status
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
         }
     }
     fn apply_hud(_command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
-        state.with_mutex { mut s =>
+        let should_fail = state.with_mutex { mut s =>
             s.hud_calls += 1u64
+            s.fail_hud
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
         }
     }
     fn apply_window_overlay(
@@ -688,16 +702,24 @@ test "compute_hotkey_workspaces_filters_by_scope_and_deduplicates_named" {
 }
 
 test "publish_channel_tracks_first_failure_per_streak_independently" {
-    let channels: [PublishChannel; 6] = [
+    let channels: [PublishChannel; 9] = [
         .WorkspaceNotification,
         .WindowOverlay,
         .Switcher,
         .DragOutline,
         .GhostOverlay,
         .FocusCues,
+        .StatusItem,
+        .Hud,
+        .HostPump,
     ]
+    let seen_bits: u16 = 0u16
     let failures = PublishFailures {}
     for channel in channels {
+        let bit = publish_channel_bit(channel)
+        assert bit != 0u16
+        assert (seen_bits & bit) == 0u16
+        seen_bits = seen_bits | bit
         assert mark_publish_failure(mut failures, channel)
         assert !mark_publish_failure(mut failures, channel)
     }
@@ -705,6 +727,11 @@ test "publish_channel_tracks_first_failure_per_streak_independently" {
     assert mark_publish_failure(mut failures, .DragOutline)
     assert !mark_publish_failure(mut failures, .WindowOverlay)
     assert !mark_publish_failure(mut failures, .FocusCues)
+    assert !mark_publish_failure(mut failures, .StatusItem)
+    assert !mark_publish_failure(mut failures, .Hud)
+    assert !mark_publish_failure(mut failures, .HostPump)
+    clear_publish_failure(mut failures, .HostPump)
+    assert mark_publish_failure(mut failures, .HostPump)
 
     provide {
         std.sys.SystemFs,
@@ -760,6 +787,28 @@ test "publish_channel_tracks_first_failure_per_streak_independently" {
             host_spy.with_mutex { mut s => s.fail_overlay = false }
             publish_window_overlay_to_host(state, paths.agent_log, .Hide)
             publish_window_overlay_to_host(state, paths.agent_log, .Hide)
+
+            // `apply_status_item_quiet`, `apply_hud_quiet`, and `.HostPump` also log once per streak.
+            host_spy.with_mutex { mut s =>
+                s.fail_status = true
+                s.fail_hud = true
+            }
+            let status_snap = spaceman.macos.StatusItem.Snapshot.default()
+            apply_status_item_quiet(state, paths.agent_log, status_snap)
+            apply_status_item_quiet(state, paths.agent_log, status_snap)
+            apply_hud_quiet(state, paths.agent_log, .SetConfig { config: spaceman.macos.Hud.Config {} })
+            apply_hud_quiet(state, paths.agent_log, .SetConfig { config: spaceman.macos.Hud.Config {} })
+            record_publish_outcome(state, paths.agent_log, .HostPump, .Err(spaceman.macos.Error.unsupported()))
+            record_publish_outcome(state, paths.agent_log, .HostPump, .Err(spaceman.macos.Error.unsupported()))
+            host_spy.with_mutex { mut s =>
+                s.fail_status = false
+                s.fail_hud = false
+            }
+            apply_status_item_quiet(state, paths.agent_log, status_snap)
+            apply_hud_quiet(state, paths.agent_log, .SetConfig { config: spaceman.macos.Hud.Config {} })
+            record_publish_outcome(state, paths.agent_log, .HostPump, .Ok(()))
+            host_spy.with_mutex { mut s => s.fail_hud = true }
+            apply_hud_quiet(state, paths.agent_log, .SetConfig { config: spaceman.macos.Hud.Config {} })
         }
 
         let overlay_calls = host_spy.with_mutex { s => s.overlay_calls }
@@ -768,6 +817,9 @@ test "publish_channel_tracks_first_failure_per_streak_independently" {
         assert count_lines_containing(logged, "workspace notification unavailable:") == 2u64
         assert count_lines_containing(logged, "command tab switcher unavailable:") == 1u64
         assert count_lines_containing(logged, "window overlay unavailable:") == 1u64
+        assert count_lines_containing(logged, "status item unavailable:") == 1u64
+        assert count_lines_containing(logged, "hud unavailable:") == 2u64
+        assert count_lines_containing(logged, "host event pump unavailable:") == 1u64
 
         std.sync.Shared.release_mutex(move host_spy)
         std.sync.Shared.release_mutex(move state)
@@ -780,14 +832,22 @@ test "update_status_item_applies_only_when_changed" {
     let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
     let host_for_layer = host_spy.share()
 
-    provide { Host.TestSpy(move host_for_layer) } {
-        let unchanged = update_status_item(state, { mut _snapshot: spaceman.macos.StatusItem.Snapshot =>
+    let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+        host_platform_spy_state_new(),
+    )
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        Host.TestSpy(move host_for_layer),
+        Platform.HostTestSpy(move platform_spy),
+    } {
+        let unchanged = update_status_item(state, "", { mut _snapshot: spaceman.macos.StatusItem.Snapshot =>
             false
         })
         assert !unchanged
         assert (host_spy.with_mutex { s => s.status_calls }) == 0u64
 
-        let changed = update_status_item(state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let changed = update_status_item(state, "", { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             snapshot.status_line = .Some("Paused")
             true
         })
@@ -1062,6 +1122,12 @@ test "run_worker_loop_reloads_config_skips_session_lock_and_forwards_undo_toast"
         let after_lock = test_read_text(paths.agent_log) ?? ""
         assert count_lines_containing(after_lock, "reloaded config") == 0u64
 
+        // `.Stop` alone must also skip reloading `config.toml`.
+        let (stop_results, _, _) = run_test_worker_once(paths, .None, [.Stop])
+        assert stop_results.is_empty()
+        let after_stop = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(after_stop, "reloaded config") == 0u64
+
         // A subsequent non-lock command reloads the changed config and stops cleanly on `.Stop`.
         let (state_results, state_ready, state_wakes) = run_test_worker_once(
             paths,
@@ -1135,12 +1201,16 @@ test "run_probe_loop_batches_queued_login_requests_and_reads_changed_config" {
         let res_rx = std.sync.Channel.unbounded<ProbeOutput>()
         let res_tx = res_rx.sink()
         let stop = std.sync.Shared.new_atomic<bool>(false)
+        let host_state = std.sync.Shared.new_mutex<MainHostState>(
+            backend_test_host_state(monotonic_now()),
+        )
         let spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(host_platform_spy_state_new())
         let spy_for_layer = spy.share()
 
         provide { Platform.HostTestSpy(move spy_for_layer) } {
-            run_probe_loop(move init, req_rx, res_tx, stop)
+            run_probe_loop(move init, host_state, req_rx, res_tx, stop)
         }
+        std.sync.Shared.release_mutex(move host_state)
 
         let outputs = std.sync.Channel.into_vec(move res_rx)
         assert outputs.len() == 1u64
@@ -1239,5 +1309,504 @@ test "input_port_live_menu_line_listen_and_error_mapping" {
 
         std.sync.Shared.release_mutex(move host_spy)
         std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "drain_host_probes_ignores_stale_config_after_local_edit_and_keeps_login" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-stale-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        assert test_write_text(paths.config, "version = 1\n")
+
+        let now = std.time.Instant { ns: 1_000_000_000u64 }
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move state)
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let host_for_layer = host_spy.share()
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        let probe_rx = std.sync.Channel.unbounded<ProbeOutput>()
+        defer std.sync.Channel.release(move probe_rx)
+        let probe_tx = probe_rx.sink()
+        defer std.sync.Sink.release(move probe_tx)
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_spy),
+        } {
+            let edited = spaceman.store.apply_config_edit_at(
+                paths.config,
+                .SetHudMode { mode: .Layouts },
+            )?
+            apply_edited_config_to_host(state, paths, edited)
+            let (gen_after_edit, edited_stamp, edit_revision, queued_edit_revision) =
+                state.with_mutex { mut s =>
+                    let first_rev = if s.probes.len() == 1u64 {
+                        s.probes[0].config_revision
+                    } else {
+                        0u64
+                    }
+                    s.probes.clear()
+                    s.in_flight_login_requests = 2u64
+                    (s.config_edit_generation, s.edited_config_stamp, s.config_revision, first_rev)
+                }
+            assert gen_after_edit == 1u64
+            assert edit_revision == 1u64
+            assert queued_edit_revision == 1u64
+            let hud_calls_before = host_spy.with_mutex { s => s.hud_calls }
+
+            let stale_settings = spaceman.runtime.SettingsSnapshot.from_config(
+                spaceman.config.Config.default(),
+            )
+            // 1. Stale config-only probe (generation 0) is dropped without touching HUD or probes.
+            match probe_tx.send(ProbeOutput {
+                probe: .Some(spaceman.runtime.HostProbe {
+                    launch_at_login: .None
+                    login_change_requested: false
+                    config_stamp: .None
+                    config: .Some(stale_settings.clone())
+                })
+                hud_style: .Some(.Icons)
+                hud_position: .Some(.Bottom)
+                handled_login_requests: 0u64
+                config_edit_generation: 0u64
+            }) { .Ok(()) | .Err(_) => {} }
+
+            // 2. Stale probe carrying a login-item reading keeps the login reading and decrements
+            //    in-flight count, while stripping the stale config and keeping `edited_stamp`.
+            match probe_tx.send(ProbeOutput {
+                probe: .Some(spaceman.runtime.HostProbe {
+                    launch_at_login: .Some(.Ok(.Enabled))
+                    login_change_requested: true
+                    config_stamp: .None
+                    config: .Some(stale_settings)
+                })
+                hud_style: .Some(.Icons)
+                hud_position: .Some(.Bottom)
+                handled_login_requests: 2u64
+                config_edit_generation: 0u64
+            }) { .Ok(()) | .Err(_) => {} }
+
+            drain_host_probes(state, paths, probe_rx)
+
+            assert (host_spy.with_mutex { s => s.hud_calls }) == hud_calls_before
+            let (style, in_flight, login, queued) = state.with_mutex { mut s =>
+                (
+                    s.hud_config.style,
+                    s.in_flight_login_requests,
+                    s.last_login_status.clone(),
+                    std.mem.replace(mut s.probes, []),
+                )
+            }
+            assert style == .Layouts
+            assert in_flight == 0u64
+            assert login == .Some(.Ok(.Enabled))
+            assert queued.len() == 1u64
+            assert queued[0].launch_at_login == .Some(.Ok(.Enabled))
+            assert queued[0].config.is_none()
+            assert queued[0].config_stamp == edited_stamp
+            assert queued[0].config_revision == 1u64
+
+            // 3. Fresh probe matching `gen_after_edit` is applied normally and bumps revision.
+            let fresh_settings = spaceman.runtime.SettingsSnapshot.from_config(
+                spaceman.config.Config.default(),
+            )
+            match probe_tx.send(ProbeOutput {
+                probe: .Some(spaceman.runtime.HostProbe {
+                    launch_at_login: .None
+                    login_change_requested: false
+                    config_stamp: edited_stamp
+                    config: .Some(fresh_settings)
+                })
+                hud_style: .Some(.Icons)
+                hud_position: .Some(.Bottom)
+                handled_login_requests: 0u64
+                config_edit_generation: gen_after_edit
+            }) { .Ok(()) | .Err(_) => {} }
+
+            drain_host_probes(state, paths, probe_rx)
+            assert (state.with_mutex { s => s.hud_config.style }) == .Icons
+            let fresh_queued = state.with_mutex { mut s => std.mem.replace(mut s.probes, []) }
+            assert fresh_queued.len() == 1u64
+            assert fresh_queued[0].config_revision == 2u64
+
+            // 4. Fresh login-only probe carrying a cached config (even with a differing stamp)
+            // keeps `config_revision` unchanged and strips the cached config so it cannot revert
+            // a newer local edit in `AppLoop`.
+            let cached_settings = spaceman.runtime.SettingsSnapshot.from_config(
+                spaceman.config.Config.default(),
+            )
+            assert edited_stamp.is_some()
+            let differing_stamp: Option<std.time.Timestamp> = .None
+            match probe_tx.send(ProbeOutput {
+                probe: .Some(spaceman.runtime.HostProbe {
+                    launch_at_login: .Some(.Ok(.Disabled))
+                    login_change_requested: false
+                    config_stamp: differing_stamp
+                    config: .Some(cached_settings)
+                })
+                hud_style: .None
+                hud_position: .None
+                handled_login_requests: 0u64
+                config_edit_generation: gen_after_edit
+            }) { .Ok(()) | .Err(_) => {} }
+
+            drain_host_probes(state, paths, probe_rx)
+            let login_queued = state.with_mutex { mut s => std.mem.replace(mut s.probes, []) }
+            assert login_queued.len() == 1u64
+            assert login_queued[0].launch_at_login == .Some(.Ok(.Disabled))
+            assert login_queued[0].config.is_none()
+            assert login_queued[0].config_revision == 2u64
+        }
+
+    }
+}
+
+test "run_probe_loop_reloads_same_mtime_change_and_bumps_config_revision" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-same-mtime")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), "config.toml")
+        assert test_write_text(
+            config_path,
+            "version = 1\n[settings]\nhud = false\nhud_style = \"layouts\"\n",
+        )
+
+        if file_stamp_option(settings_file_stamp(config_path)) is .Some(actual_stamp) {
+            let prior_stamp = SettingsFileStamp {
+                file_id: actual_stamp.file_id
+                modified: actual_stamp.modified
+                size: actual_stamp.size + 1u64
+            }
+            let initial_config = spaceman.config.Config.parse(
+                "version = 1\n[settings]\nhud = true\n",
+            )?
+            let init = ProbeInit {
+                config_path
+                config_stamp: .Some(actual_stamp.modified)
+                config_file_stamp: .Some(prior_stamp)
+                settings: spaceman.runtime.SettingsSnapshot.from_config(initial_config)
+                launch_status: .Ok(.Disabled)
+                started_at: monotonic_now()
+            }
+            let req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+            let req_tx = req_rx.sink()
+            match req_tx.send(.Refresh) { .Ok(()) | .Err(_) => {} }
+            req_tx.close()
+
+            let res_rx = std.sync.Channel.unbounded<ProbeOutput>()
+            let res_tx = res_rx.sink()
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            let host_state = std.sync.Shared.new_mutex<MainHostState>(
+                backend_test_host_state(monotonic_now()),
+            )
+            let spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+                host_platform_spy_state_new(),
+            )
+            let spy_for_layer = spy.share()
+
+            provide { Platform.HostTestSpy(move spy_for_layer) } {
+                run_probe_loop(move init, host_state, req_rx, res_tx, stop)
+            }
+            std.sync.Shared.release_mutex(move host_state)
+
+            let outputs = std.sync.Channel.into_vec(move res_rx)
+            assert outputs.len() == 1u64
+            assert outputs[0].hud_style == .Some(.Layouts)
+            match outputs[0].probe {
+                .Some(probe) => {
+                    assert probe.config_stamp == .Some(actual_stamp.modified)
+                    assert probe.config_revision == 1u64
+                    match probe.config {
+                        .Some(settings) => assert !settings.hud
+                        .None => assert false
+                    }
+                }
+                .None => assert false
+            }
+
+            std.sync.Sink.release(move req_tx)
+            std.sync.Channel.release(move req_rx)
+            std.sync.Sink.release(move res_tx)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_mutex(move spy)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_probe_loop_reloads_after_edit_generation_bump_and_skips_mid_read_race" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-gen-bump")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), "config.toml")
+        assert test_write_text(
+            config_path,
+            "version = 1\n[settings]\nhud = false\nhud_style = \"layouts\"\n",
+        )
+
+        if file_stamp_option(settings_file_stamp(config_path)) is .Some(actual_stamp) {
+            let initial_config = spaceman.config.Config.parse(
+                "version = 1\n[settings]\nhud = true\n",
+            )?
+            let raced_config = spaceman.config.Config.parse(
+                "version = 1\n[settings]\nhud = false\n",
+            )?
+            let init = ProbeInit {
+                config_path
+                config_stamp: .Some(actual_stamp.modified)
+                config_file_stamp: .Some(actual_stamp)
+                settings: spaceman.runtime.SettingsSnapshot.from_config(initial_config)
+                launch_status: .Ok(.Disabled)
+                started_at: monotonic_now()
+            }
+            let req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+            let req_tx = req_rx.sink()
+            match req_tx.send(.Refresh) { .Ok(()) | .Err(_) => {} }
+            req_tx.close()
+
+            let res_rx = std.sync.Channel.unbounded<ProbeOutput>()
+            let res_tx = res_rx.sink()
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            let host_state = std.sync.Shared.new_mutex<MainHostState>(
+                backend_test_host_state(monotonic_now()),
+            )
+            host_state.with_mutex { mut s =>
+                s.config_edit_generation = 1u64
+            }
+            let spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+                host_platform_spy_state_new(),
+            )
+            let spy_for_layer = spy.share()
+
+            provide { Platform.HostTestSpy(move spy_for_layer) } {
+                // A mid-read local edit leaves the cursor untouched so the next tick re-reads.
+                let cursor = ProbeConfigCursor {
+                    last_mtime: .None
+                    last_file_stamp: .None
+                    last_edit_generation: 0u64
+                    revision: 0u64
+                    stat_failure_logged: false
+                    parse_failure_logged: false
+                }
+                let skipped = commit_probe_config_read(
+                    mut cursor,
+                    0u64,
+                    1u64,
+                    .Some(actual_stamp),
+                    .Ok(raced_config),
+                    "",
+                )
+                assert skipped.stamp.is_none()
+                assert skipped.loaded_config.is_none()
+                assert skipped.hud_style.is_none()
+                assert cursor.last_file_stamp.is_none()
+                assert cursor.last_mtime.is_none()
+                assert cursor.last_edit_generation == 0u64
+                assert cursor.revision == 0u64
+
+                // Even with an identical file stamp, a bumped edit generation forces a reload so
+                // a concurrent external edit dropped as stale is re-emitted at the new generation.
+                run_probe_loop(move init, host_state, req_rx, res_tx, stop)
+            }
+            std.sync.Shared.release_mutex(move host_state)
+
+            let outputs = std.sync.Channel.into_vec(move res_rx)
+            assert outputs.len() == 1u64
+            assert outputs[0].config_edit_generation == 1u64
+            assert outputs[0].hud_style == .Some(.Layouts)
+            match outputs[0].probe {
+                .Some(probe) => {
+                    assert probe.config_revision == 1u64
+                    match probe.config {
+                        .Some(settings) => assert !settings.hud
+                        .None => assert false
+                    }
+                }
+                .None => assert false
+            }
+
+            std.sync.Sink.release(move req_tx)
+            std.sync.Channel.release(move req_rx)
+            std.sync.Sink.release(move res_tx)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_mutex(move spy)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ingest_host_events_ring_loss_cancels_recording_and_forces_open_settings_refresh" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-ring-loss")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let now = std.time.Instant { ns: 1_000_000_000u64 }
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        provide {
+            Host.TestSpy(move host_spy),
+            Platform.HostTestSpy(move platform_spy),
+        } {
+            // Dropped record while Settings is open and recording cancels recording and forces push.
+            state.with_mutex { mut s =>
+                s.settings.open = true
+                settings_state_set_recording(mut s.settings, .On, "balance")
+                s.settings.recording_dirty = false
+                s.settings.recorder_state = .Refused
+                s.settings.recorder_message = .Some("taken")
+                s.settings.force_next_update = false
+            }
+            let seq_before = state.with_mutex { s => s.settings.recorder_seq }
+            let dropped_batch = spaceman.macos.EventBatch {
+                sticky: spaceman.macos.StickyFlags {}
+                dropped: 2u32
+                malformed: 0u32
+                events: []
+            }
+            let summary = ingest_host_events(state, paths, move dropped_batch)
+            assert summary.has_events
+            assert state.with_mutex { s =>
+                !s.settings.recording_active
+                    && s.settings.recording_dirty
+                    && s.settings.recorder_state is .Idle
+                    && s.settings.recorder_command.is_none()
+                    && s.settings.recorder_message.is_none()
+                    && s.settings.recorder_seq == seq_before + 1u32
+                    && s.settings.force_next_update
+            }
+
+            // Malformed record while Settings is closed still clears recording without setting
+            // `force_next_update`.
+            state.with_mutex { mut s =>
+                s.settings.open = false
+                s.settings.force_next_update = false
+                settings_state_set_recording(mut s.settings, .On, "balance")
+                s.settings.recording_dirty = false
+            }
+            let malformed_batch = spaceman.macos.EventBatch {
+                sticky: spaceman.macos.StickyFlags {}
+                dropped: 0u32
+                malformed: 1u32
+                events: []
+            }
+            let _ = ingest_host_events(state, paths, move malformed_batch)
+            assert state.with_mutex { s =>
+                !s.settings.recording_active
+                    && s.settings.recording_dirty
+                    && s.settings.recorder_command.is_none()
+                    && !s.settings.force_next_update
+            }
+
+            // An earlier `.SetRecording(.On)` in the same batch as a dropped record cannot leave
+            // `recording_active` armed after the batch finishes draining.
+            state.with_mutex { mut s =>
+                s.settings.open = true
+                s.settings.recording_active = false
+                s.settings.recording_dirty = false
+                s.settings.force_next_update = false
+            }
+            let seq_before_rearm = state.with_mutex { s => s.settings.recorder_seq }
+            let rearm_batch = spaceman.macos.EventBatch {
+                sticky: spaceman.macos.StickyFlags {}
+                dropped: 1u32
+                malformed: 0u32
+                events: [
+                    .SettingsAction {
+                        action: .SetRecording { state: .On, command: "balance" }
+                    },
+                ]
+            }
+            let _ = ingest_host_events(state, paths, move rearm_batch)
+            assert state.with_mutex { s =>
+                !s.settings.recording_active
+                    && s.settings.recording_dirty
+                    && s.settings.recorder_state is .Idle
+                    && s.settings.recorder_command.is_none()
+                    && s.settings.recorder_seq == seq_before_rearm + 1u32
+                    && s.settings.force_next_update
+            }
+
+            // Ring loss while Settings is open and `recording_active` is already false still resets
+            // the recorder to `.Idle` and bumps `recorder_seq` without dirtying the hotkey hold, so
+            // a dropped `.SetRecording(.On)` clears native `recordingCommand`.
+            state.with_mutex { mut s =>
+                s.settings.open = true
+                s.settings.recording_active = false
+                s.settings.recording_dirty = false
+                s.settings.recorder_state = .Refused
+                s.settings.recorder_command = .Some("balance")
+                s.settings.recorder_message = .Some("taken")
+                s.settings.force_next_update = false
+            }
+            let seq_before_idle = state.with_mutex { s => s.settings.recorder_seq }
+            let idle_loss_batch = spaceman.macos.EventBatch {
+                sticky: spaceman.macos.StickyFlags {}
+                dropped: 1u32
+                malformed: 0u32
+                events: []
+            }
+            let _ = ingest_host_events(state, paths, move idle_loss_batch)
+            assert state.with_mutex { s =>
+                !s.settings.recording_active
+                    && !s.settings.recording_dirty
+                    && s.settings.recorder_state is .Idle
+                    && s.settings.recorder_command.is_none()
+                    && s.settings.recorder_message.is_none()
+                    && s.settings.recorder_seq == seq_before_idle + 1u32
+                    && s.settings.force_next_update
+            }
+        }
+
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+test "ensure_config_file_exists_follows_existing_and_dangling_symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-cfg-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Symlink to an existing file is left untouched.
+        let existing_target = std.path.join(tmp.path(), "existing.toml")
+        assert test_write_text(existing_target, "version = 1\n# keep\n")
+        let existing_link = std.path.join(tmp.path(), "existing-link.toml")
+        std.sys.Fs.symlink(existing_target, existing_link)?
+        ensure_config_file_exists(existing_link)?
+        assert (test_read_text(existing_target) ?? "") == "version = 1\n# keep\n"
+        assert std.sys.Fs.lstat(existing_link)?.kind is .Symlink
+
+        // Dangling symlink creates the target file through the symlink without replacing the link.
+        let dangling_target = std.path.join(tmp.path(), "nested/created.toml")
+        let dangling_link = std.path.join(tmp.path(), "dangling-link.toml")
+        std.sys.Fs.symlink(dangling_target, dangling_link)?
+        ensure_config_file_exists(dangling_link)?
+        assert std.sys.Fs.lstat(dangling_link)?.kind is .Symlink
+        assert (test_read_text(dangling_target) ?? "") == "version = 1\n"
     }
 }

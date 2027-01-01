@@ -255,11 +255,15 @@ priv fn settings_activity_poll_paths(
     mode: ActivityReload,
 ) -> spaceman.macos.SettingsWindow.Activity needs { std.sys.Fs } {
     let cutoff = std.u64.saturating_sub(now_ms, SETTINGS_ACTIVITY_WINDOW_MS)
-    let live_stamp = settings_file_stamp(live_path)
-    let rotated_stamp = settings_file_stamp(rotated_path)
+    let live_read = settings_file_stamp(live_path)
+    let rotated_read = settings_file_stamp(rotated_path)
+    let stamps_readable = !(live_read is .Unreadable) && !(rotated_read is .Unreadable)
+    let live_stamp = file_stamp_option(live_read)
+    let rotated_stamp = file_stamp_option(rotated_read)
     let force = mode is .Force
 
     if !force
+        && stamps_readable
         && cache.loaded
         && cache.read_error.is_none()
         && cache.live_stamp == live_stamp
@@ -272,6 +276,7 @@ priv fn settings_activity_poll_paths(
             .None => 0u64
         }
         let can_tail = !force
+            && stamps_readable
             && cache.loaded
             && cache.read_error.is_none()
             && cache.rotated_stamp == rotated_stamp
@@ -297,7 +302,7 @@ priv fn settings_activity_poll_paths(
                 cache.live_stamp = live_stamp
             }
         } else {
-            cache.loaded = true
+            cache.loaded = stamps_readable
             cache.live_stamp = live_stamp
             cache.rotated_stamp = rotated_stamp
             match try settings_activity_read_full(rotated_path, live_path) {

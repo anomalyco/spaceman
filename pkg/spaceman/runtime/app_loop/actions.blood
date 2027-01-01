@@ -135,6 +135,7 @@ priv fn agent_begin_exit(
         _ => .None
     }
     agent.exit_intent = .Some(intent)
+    LoopHost.set_control_stopping(.On)
     agent_stop_automatic_and_restore(mut agent, .Restore)
     if worker_dispatch_is_busy(agent.worker) {
         let status = match intent {
@@ -297,9 +298,9 @@ priv fn agent_handle_ui_action(
                 agent_begin_exit(mut agent, .Update)
             }
         }
-        .ConfirmUpdateSwitch => {
+        .ConfirmUpdateSwitch { sha256 } => {
             agent_clear_update_failed_error(mut agent)
-            LoopHost.updater_confirm_switch()
+            LoopHost.updater_confirm_switch(sha256)
             agent.ui_dirty = true
         }
         .DownloadUpdate => {
@@ -358,6 +359,26 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
                         LoopHost.set_status_text("Terminating \u{00b7} restoring windows...")
                     }
                 }
+                // An explicit Quit during a Restart or Update supersedes it with the bounded Quit
+                // deadline instead of cancelling back to tiling or relaunching into an update.
+                .Ui { action: .Quit } => {
+                    let intent = agent.exit_intent
+                    let restart = agent.pending_restart
+                    let quit = agent.pending_quit
+                    let upgraded = app_loop_upgrade_exit_to_quit(
+                        LoopHost.now(),
+                        mut intent,
+                        mut restart,
+                        mut quit,
+                    )
+                    if upgraded {
+                        agent.exit_intent = intent
+                        agent.pending_restart = restart
+                        agent.pending_quit = quit
+                        agent.resume_after_update = false
+                        LoopHost.set_status_text("Restoring windows...")
+                    }
+                }
                 .Hotkey { id } => agent.input.refuse_hotkey(id, "Spaceman is quitting")
                 _ => {}
             }
@@ -395,7 +416,7 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
                         // applied along with this value on the next probe reading.
                         agent.hud = next
                         LoopHost.set_status_hud(next_state)
-                        agent_publish_ui(agent, .Changed)
+                        agent_publish_ui(agent)
                     }
                     .Err(error) => LoopHost.set_status_text(
                         "Could not change Workspace HUD: ${error.message}",
@@ -466,6 +487,30 @@ priv fn app_loop_upgrade_exit_to_terminate(
         return false
     }
     exit_intent = .Some(.Terminate)
+    pending_restart = .None
+    if pending_quit.is_none() {
+        pending_quit = .Some(pending_quit_new(now))
+    }
+    true
+}
+
+/// Upgrades an in-flight `Restart` or `Update` exit to `ExitIntent.Quit`, dropping
+/// `pending_restart` and arming a bounded `pending_quit` deadline. Existing `Quit` and `Terminate`
+/// exits stay unchanged so neither a running deadline nor an AppKit termination gate is disturbed.
+priv fn app_loop_upgrade_exit_to_quit(
+    now: std.time.Instant,
+    mut exit_intent: Option<ExitIntent>,
+    mut pending_restart: Option<PendingRestart>,
+    mut pending_quit: Option<PendingQuit>,
+) -> bool {
+    let upgradeable = match exit_intent {
+        .Some(.Restart) | .Some(.Update) => true
+        _ => false
+    }
+    if !upgradeable {
+        return false
+    }
+    exit_intent = .Some(.Quit)
     pending_restart = .None
     if pending_quit.is_none() {
         pending_quit = .Some(pending_quit_new(now))

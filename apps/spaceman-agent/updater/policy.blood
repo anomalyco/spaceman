@@ -16,6 +16,8 @@ priv const UPDATER_LEGACY_STAGE_PREFIX: str = ".Spaceman-update-"
 priv const UPDATER_FETCH_PREFIX: str = ".spaceman-fetch-"
 priv const UPDATER_RELEASE_CHANNEL_KEY: str = "SpacemanReleaseChannel"
 priv const UPDATER_SHORT_VERSION_KEY: str = "CFBundleShortVersionString"
+priv const INTERNAL_UPDATE_CHECK_FLAG: str = "--internal-update-check"
+priv const INTERNAL_UPDATE_STAGE_FLAG: str = "--internal-update-stage"
 
 priv const UPDATER_MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
 priv const UPDATER_MAX_EXE_BYTES: u64 = 134_217_728u64
@@ -766,7 +768,7 @@ priv fn validate_internal_channel_flags(
 /// Accepts only optional `--cleanup`, `--keep <staging-basename>`, `--channel <beta|stable|dev>`,
 /// and `--confirm-sha256 <64-lower-hex>` (requires `--channel`).
 priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOptions, str> {
-    let subcommand = "--internal-update-check"
+    let subcommand = INTERNAL_UPDATE_CHECK_FLAG
     let cleanup: Updater.CleanupMode = .Skip
     let keep_name: Option<str> = .None
     let target = Updater.StageOptions {}
@@ -807,7 +809,7 @@ priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOpt
 /// Accepts only optional `--channel <beta|stable|dev>` and `--confirm-sha256 <64-lower-hex>`
 /// (requires `--channel`).
 priv fn parse_internal_stage_args(decoded: [str]) -> std.Result<Updater.StageOptions, str> {
-    let subcommand = "--internal-update-stage"
+    let subcommand = INTERNAL_UPDATE_STAGE_FLAG
     let target = Updater.StageOptions {}
     let i: u64 = 1u64
     while i < decoded.len() {

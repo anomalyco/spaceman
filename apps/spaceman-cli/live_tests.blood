@@ -542,3 +542,16 @@ test "ctl subscribe watch_sink exits promptly when a real FIFO pipe reader close
         assert server.active_subscribers() == 0u64
     }
 }
+
+test "cli: restore-command-tab falls back only when agent is unreachable, busy, or stopping" {
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Io, message: "io" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Timeout, message: "timeout" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Busy, message: "busy" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Framing, message: "eof" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error {
+        kind: .Remote
+        message: spaceman.runtime.CONTROL_STOPPING_MESSAGE
+    })
+    assert !restore_command_tab_should_fallback(spaceman.control.Error { kind: .Parse, message: "bad" })
+    assert !restore_command_tab_should_fallback(spaceman.control.Error { kind: .Remote, message: "refused" })
+}

@@ -309,7 +309,7 @@ priv fn repark_drifted_window(
         context.screens.view_of(),
         park_size,
     )
-    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
+    let .Some(permit) = acquire_repark_permit(mut runtime, window, target) else {
         return .None
     }
     let outcome = Backend.set_parked_position(move permit)

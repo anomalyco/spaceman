@@ -59,13 +59,13 @@ priv fn parse_launch_args(args: [std.bytes.Bytes]) -> LaunchMode {
                 .Err(message) => .Invalid { message }
             }
         }
-        if decoded[0u64] == "--internal-update-check" {
+        if decoded[0u64] == INTERNAL_UPDATE_CHECK_FLAG {
             return match parse_internal_check_args(decoded.view_of()) {
                 .Ok(options) => .InternalUpdateCheck { options: move options }
                 .Err(message) => .Invalid { message }
             }
         }
-        if decoded[0u64] == "--internal-update-stage" {
+        if decoded[0u64] == INTERNAL_UPDATE_STAGE_FLAG {
             return match parse_internal_stage_args(decoded.view_of()) {
                 .Ok(options) => .InternalUpdateStage { options: move options }
                 .Err(message) => .Invalid { message }
@@ -244,6 +244,7 @@ priv linear struct AgentHandles {
     priv control_handoff: std.sync.Channel<ControlTaskHandles>
     priv worker_handoff: std.sync.Channel<WorkerHandles>
     priv probe_init_handoff: std.sync.Channel<ProbeInit>
+    priv probe_state: std.sync.Shared<std.sync.Mutex<MainHostState>>
     priv probe_req_rx: std.sync.Channel<spaceman.runtime.LoginRequest>
     priv probe_res_tx: std.sync.Sink<ProbeOutput>
     priv probe_stop: std.sync.Shared<std.sync.Atomic<bool>>
@@ -344,7 +345,7 @@ priv fn pump_main_loop(
             let .Some(toast) = handles.toast_rx.try_recv().ok() else {
                 break
             }
-            trigger_hud_toast(handles.main_state, move toast)
+            trigger_hud_toast(handles.main_state, paths.agent_log, move toast)
         }
 
         drain_host_probes(handles.main_state, paths, handles.probe_rx)
@@ -435,7 +436,7 @@ priv fn pump_main_loop(
         tick_settings_if_open(handles.main_state, paths, now)
         let onboarding_wait_ms = tick_onboarding_if_open(handles.main_state, paths, now)
 
-        let hud_wait_ms = tick_hud_flows(handles.main_state)
+        let hud_wait_ms = tick_hud_flows(handles.main_state, paths.agent_log)
         let ui_wait_ms: Option<u64> = match (hud_wait_ms, onboarding_wait_ms) {
             (.Some(hud_ms), .Some(tour_ms)) => .Some(std.num.min(hud_ms, tour_ms))
             (.Some(hud_ms), .None) => .Some(hud_ms)
@@ -504,9 +505,8 @@ priv fn pump_main_loop(
             (std.num.min(paced_ms, std.u32.MAX.to_u64()), paced_tolerance)
         }
 
-        match try spaceman.macos.Host.pump(timeout_ms.to_u32(), tolerance_ms.to_u32()) {
-            .Ok(()) | .Err(_) => {}
-        }
+        let pump_outcome = try spaceman.macos.Host.pump(timeout_ms.to_u32(), tolerance_ms.to_u32())
+        record_publish_outcome(handles.main_state, paths.agent_log, .HostPump, pump_outcome)
     }
 }
 
@@ -533,6 +533,7 @@ priv struct LoadedStartupState {
     priv parked: std.BTreeMap<spaceman.PhysicalWindowId, spaceman.Rect>
     priv config: spaceman.config.Config
     priv config_stamp: Option<std.time.Timestamp>
+    priv config_file_stamp: Option<SettingsFileStamp>
     priv workspace_state: Option<spaceman.WorkspaceState>
     priv window_memory: spaceman.WindowMemory
     priv settings: spaceman.runtime.SettingsSnapshot
@@ -597,7 +598,8 @@ priv fn load_startup_state(
         }
     }
 
-    let config_stamp = config_modified_at(paths.config)
+    let config_file_stamp = file_stamp_option(settings_file_stamp(paths.config))
+    let config_stamp = file_stamp_modified(config_file_stamp)
     let raw_config = try load_config_or_default_at(paths.config)
     let raw_workspace_state = try spaceman.store.load_workspace_state_at(paths.workspace_state)
     let metadata = spaceman.store.recover_startup_metadata(
@@ -630,6 +632,7 @@ priv fn load_startup_state(
         parked: move parked
         config: move config
         config_stamp
+        config_file_stamp
         workspace_state: move workspace_state
         window_memory: move window_memory
         settings: move settings
@@ -680,7 +683,12 @@ priv fn install_initial_host_ui(
         spaceman.macos.Host.terminate_allow_next()
         return false
     }
-    apply_hud_quiet(.SetConfig { config: hud_config })
+    if (try spaceman.macos.Host.apply_hud(.SetConfig { config: hud_config })) is .Err(error) {
+        append_agent_log_line(
+            paths.agent_log,
+            "hud unavailable: ${error.to_str()}",
+        )
+    }
 
     match try spaceman.macos.Host.events_start() {
         .Ok(()) => {}
@@ -784,6 +792,7 @@ priv fn release_agent_handles(
         control_handoff,
         worker_handoff,
         probe_init_handoff,
+        probe_state,
         probe_req_rx,
         probe_res_tx,
         probe_stop,
@@ -841,6 +850,7 @@ priv fn release_agent_handles(
     std.sync.Shared.release_atomic(move worker_done)
     std.sync.Shared.release_atomic(move writer_done_shutdown)
     std.sync.Shared.release_atomic(move writer_done)
+    std.sync.Shared.release_mutex(move probe_state)
     std.sync.Shared.release_mutex(move main_state)
 }
 
@@ -875,6 +885,7 @@ priv fn run_agent_with_log(
         parked,
         config,
         config_stamp,
+        config_file_stamp,
         workspace_state,
         window_memory,
         settings,
@@ -922,7 +933,6 @@ priv fn run_agent_with_log(
         hud_state: hud_toggle
         swipe_fingers: settings.swipe_fingers
         swipe_threshold: settings.swipe_threshold
-        config_stamp
         launch_status: launch_status.clone()
         update_status: move update_status
         build_version: build_version.clone()
@@ -967,7 +977,9 @@ priv fn run_agent_with_log(
     let probe_init_handoff = std.sync.Channel.new<ProbeInit>(1u64)
     match probe_init_handoff.try_send(ProbeInit {
         config_path: paths.config.clone()
+        log_path: paths.agent_log.clone()
         config_stamp
+        config_file_stamp
         settings: settings.clone()
         launch_status: launch_status.clone()
         started_at: now
@@ -982,6 +994,7 @@ priv fn run_agent_with_log(
         parked: move parked
         config: move config
         config_stamp
+        config_file_stamp
         workspace_state: move workspace_state
         window_memory: move window_memory
         initial_outputs: move initial_outputs
@@ -1049,6 +1062,7 @@ priv fn run_agent_with_log(
     }
     let input_paths = paths.clone()
     let input_state = main_state.share()
+    let probe_state = main_state.share()
 
     let main_loop_handles = MainLoopHandles {
         main_state: move main_state
@@ -1081,6 +1095,7 @@ priv fn run_agent_with_log(
         let probe_task = fork {
             run_probe_task(
                 probe_init_handoff,
+                probe_state,
                 probe_req_rx,
                 probe_res_tx,
                 probe_stop,
@@ -1117,6 +1132,7 @@ priv fn run_agent_with_log(
         control_handoff: move control_handoff
         worker_handoff: move worker_handoff
         probe_init_handoff: move probe_init_handoff
+        probe_state: move probe_state
         probe_req_rx: move probe_req_rx
         probe_res_tx: move probe_res_tx
         probe_stop: move probe_stop

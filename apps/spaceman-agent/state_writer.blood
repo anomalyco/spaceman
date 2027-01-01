@@ -17,7 +17,6 @@ pub const STATE_WRITER_SLOW_WRITE_MS: u64 = 500
 /// Default `flush` wait budget (5 s).
 pub const STATE_WRITER_FLUSH_TIMEOUT_MS: u64 = 5_000
 
-priv const STATE_WRITER_NANOS_PER_MILLI: u64 = 1_000_000
 priv const STATE_WRITER_WAIT_SLICE_NS: u64 = 250_000_000
 priv const STATE_WRITER_CLOSER_POLL_MS: u64 = 5
 
@@ -243,17 +242,17 @@ priv fn check_flush_queue(
 }
 
 /// Retries any previously failed snapshots and waits up to `timeout` for every queued write to
-/// land. Returns `false` if any writes remain pending or still failed.
-pub fn StateWriter.flush(
+/// land, returning the final `FlushCheck` observed under the queue lock.
+priv fn state_writer_flush_outcome(
     writer: StateWriter,
     timeout: std.time.Duration,
-) -> bool needs { std.sys.Clock } {
+) -> FlushCheck needs { std.sys.Clock } {
     let deadline = spaceman.instant_add(monotonic_now(), timeout)
     let retry_before = writer.queue.with_mutex { queue => queue.attempts }
     loop {
-        match check_flush_queue(writer.queue, retry_before) {
-            .DoneOk => return true
-            .DoneFailed => return false
+        let status = check_flush_queue(writer.queue, retry_before)
+        match status {
+            .DoneOk | .DoneFailed => return status
             .Waiting { wake } => {
                 if wake {
                     notify_unit_sink(writer.wake_tx)
@@ -262,19 +261,14 @@ pub fn StateWriter.flush(
         }
         let now = monotonic_now()
         if spaceman.instant_ge(now, deadline) {
-            return false
+            return status
         }
         let remaining_ms = spaceman.duration_to_ms(spaceman.elapsed_since(now, deadline))
-        let remaining_ns = std.num.max(1u64, remaining_ms) * STATE_WRITER_NANOS_PER_MILLI
+        let remaining_ns = std.num.max(1u64, remaining_ms) * AGENT_NANOS_PER_MILLI
         let wait_ns = std.num.min(remaining_ns, STATE_WRITER_WAIT_SLICE_NS)
         match writer.done_rx.recv_timeout(wait_ns) {
             .Ok(()) | .Err(.Timeout) => {}
-            .Err(.Closed) => {
-                return match check_flush_queue(writer.queue, retry_before) {
-                    .DoneOk => true
-                    .DoneFailed | .Waiting => false
-                }
-            }
+            .Err(.Closed) => return check_flush_queue(writer.queue, retry_before)
         }
     }
 }
@@ -480,7 +474,7 @@ priv fn run_state_writer_loop(
                     let remaining_ms = spaceman.duration_to_ms(
                         spaceman.elapsed_since(now, retry_at),
                     )
-                    let wait_ns = std.num.max(1u64, remaining_ms) * STATE_WRITER_NANOS_PER_MILLI
+                    let wait_ns = std.num.max(1u64, remaining_ms) * AGENT_NANOS_PER_MILLI
                     match runner.wake_rx.recv_timeout(wait_ns) {
                         .Ok(()) | .Err(.Timeout) | .Err(.Closed) => {}
                     }

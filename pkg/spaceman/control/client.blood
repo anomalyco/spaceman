@@ -197,6 +197,12 @@ pub fn Subscription.close(move subscription: Subscription) needs { std.sys.Net, 
 }
 
 priv fn validate_one_shot_command(command: str) fails { Error } {
+    if std.text.contains(command, "\n") {
+        fail Error { kind: .Framing, message: "control command must not contain a newline" }
+    }
+    if command.len() >= MAX_REQUEST_BYTES {
+        fail Error { kind: .Framing, message: "control command is too large" }
+    }
     let parsed = parse_command(command)?
     if parsed is .Subscribe {
         fail Error { kind: .Parse, message: "subscribe requires a streaming connection" }
@@ -443,7 +449,8 @@ priv fn is_shutdown_peer_closed(error: std.sys.IoError) -> bool {
     }
 }
 
-priv fn join_command_arguments(arguments: [str]) -> str {
+/// Joins control-command CLI arguments with single ASCII spaces into one wire command line.
+pub fn join_command_arguments(arguments: [str]) -> str {
     let out = ""
     let first = true
     for argument in arguments {

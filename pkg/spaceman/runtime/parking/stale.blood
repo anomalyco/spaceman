@@ -361,6 +361,15 @@ priv fn stale_window_ignored(
     frame: spaceman.Rect,
 ) -> Option<bool> needs { Backend } {
     let .Some(probe) = Backend.window_rule_probe(window) else {
+        if !runtime.config.has_ignore_rules() {
+            return .Some(false)
+        }
+        let .Some(bundle_id) = runtime.memory.bundles.get_cloned(window.app) else {
+            return .None
+        }
+        if runtime.config.has_title_rules(bundle_id) {
+            return .None
+        }
         return .Some(match bundle_disposition(runtime, window, frame) {
             .Some(patch) => patch.is_ignored()
             .None => false

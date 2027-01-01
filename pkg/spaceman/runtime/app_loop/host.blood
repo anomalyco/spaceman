@@ -2,6 +2,9 @@
 /// its startup, probe, and tick companion types. Zero capabilities, zero FFI, zero unsafe.
 namespace spaceman.runtime
 
+/// Error reply returned to control-socket callers while the agent is stopping.
+pub const CONTROL_STOPPING_MESSAGE: str = "Spaceman agent is stopping"
+
 /// Category of a `LoopHost` operation failure.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum LoopHost.Error.Kind {
@@ -152,6 +155,8 @@ pub struct HostProbe {
     /// True when `launch_at_login` came from an explicit Toggle/Set request.
     pub login_change_requested: bool = false
     pub config_stamp: Option<std.time.Timestamp> = .None
+    /// Monotonic revision distinguishing same-mtime `config.toml` updates.
+    pub config_revision: u64 = 0u64
     /// The settings read for `config_stamp`, when that config loaded.
     pub config: Option<SettingsSnapshot> = .None
 }
@@ -188,6 +193,7 @@ pub service LoopHost {
     fn respond_control(id: u64, response: std.Result<str, str>)
     fn has_state_subscribers() -> bool
     fn publish_control_state(json: str)
+    fn set_control_stopping(state: spaceman.ToggleState)
     fn send_worker(move command: WorkerCommand) -> bool
     fn try_recv_worker() -> WorkerPoll
     fn set_cancelled(state: spaceman.ToggleState)
@@ -258,7 +264,7 @@ pub service LoopHost {
     fn set_status_menu(menu: [DisplayWorkspaces])
 
     // UI publish and host callbacks
-    fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange)
+    fn publish_snapshot(move snapshot: UiAgentSnapshot)
     fn publish_hud(move event: UiHudEvent)
     fn publish_hud_scrub(move scrub: UiHudScrub)
     fn publish_toast(move toast: UiHudEvent.Toast)
@@ -282,7 +288,7 @@ pub service LoopHost {
     fn updater_revision() -> u64
     fn updater_ready() -> bool
     fn updater_check_now()
-    fn updater_confirm_switch()
+    fn updater_confirm_switch(sha256: str)
     fn updater_open_download()
     fn updater_install() -> InstallOutcome fails { LoopHost.Error }
     fn updater_install_on_quit()

@@ -63,6 +63,28 @@ priv fn persist_park_table(runtime: WorkspaceRuntime) needs { Backend } fails { 
     Backend.persist_parked(park_table_recovery_frames(runtime.parked))?
 }
 
+/// Durably writes `runtime.parked`, tracking `unsynced` so a failed write (including a
+/// post-rename directory-sync failure) forces the next equal-frame fast path or re-park to write
+/// again.
+priv fn sync_park_table(mut runtime: WorkspaceRuntime) needs { Backend } fails { Backend.Error } {
+    if (try persist_park_table(runtime)) is .Err(error) {
+        runtime.parked.unsynced = true
+        fail error
+    }
+    runtime.parked.unsynced = false
+}
+
+priv fn ensure_park_table_synced(mut runtime: WorkspaceRuntime) -> bool needs { Backend } {
+    if !runtime.parked.unsynced {
+        return true
+    }
+    if (try sync_park_table(mut runtime)) is .Err(error) {
+        Backend.log("failed to persist parked window: $error")
+        return false
+    }
+    true
+}
+
 /// Durably records `frame` as `window`'s recovery frame, replacing any earlier one; memory rolls
 /// back when persistence fails.
 priv fn record_recovery(
@@ -71,11 +93,11 @@ priv fn record_recovery(
     frame: spaceman.Rect,
 ) -> bool needs { Backend } {
     if park_table_get(runtime.parked, window) == .Some(frame) {
-        return true
+        return ensure_park_table_synced(mut runtime)
     }
     let display = recovery_display(runtime, frame)
     let previous = park_table_insert(mut runtime.parked, window, frame, move display)
-    if (try persist_park_table(runtime)) is .Err(error) {
+    if (try sync_park_table(mut runtime)) is .Err(error) {
         match move previous {
             .Some(record) => park_table_put(mut runtime.parked, window, move record)
             .None => {
@@ -96,10 +118,10 @@ priv fn reinstate_parked(
     record: ParkRecord,
 ) -> bool needs { Backend } {
     if park_table_contains(runtime.parked, window) {
-        return true
+        return ensure_park_table_synced(mut runtime)
     }
     park_table_put(mut runtime.parked, window, park_record_resting(record.clone()))
-    if (try persist_park_table(runtime)) is .Err(error) {
+    if (try sync_park_table(mut runtime)) is .Err(error) {
         let _ = park_table_remove(mut runtime.parked, window)
         Backend.log("failed to persist parked window: $error")
         return false
@@ -114,7 +136,7 @@ priv fn mark_parked(
     frame: spaceman.Rect,
 ) -> bool needs { Backend } {
     if park_table_contains(runtime.parked, window) {
-        return true
+        return ensure_park_table_synced(mut runtime)
     }
     record_recovery(mut runtime, window, frame)
 }
@@ -152,8 +174,8 @@ priv fn acquire_park_permits(
         let record = park_table_insert(mut runtime.parked, plan.window, plan.recovery, move display)
         previous.push((plan.window, move record))
     }
-    if !previous.is_empty() {
-        if (try persist_park_table(runtime)) is .Err(error) {
+    if !previous.is_empty() || (!plans.is_empty() && runtime.parked.unsynced) {
+        if (try sync_park_table(mut runtime)) is .Err(error) {
             loop {
                 let .Some((window, record)) = previous.try_pop() else {
                     break
@@ -184,12 +206,16 @@ priv fn acquire_park_permits(
 }
 
 /// Issues a `ParkPermit` for a window already recorded in `parked` with zero extra disk writes
-/// (used for `park_from_recovery`, drift re-park, and display-change re-park).
+/// when `parked` is synced on disk; returns `.None` while `parked.unsynced` is set so callers
+/// cannot move a window off-screen against an unsynced `parked-windows.json`.
 priv fn repark_permit(
     parked: ParkTable,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
 ) -> Option<ParkPermit> {
+    if parked.unsynced {
+        return .None
+    }
     let .Some(original) = park_table_get(parked, window) else {
         return .None
     }
@@ -201,6 +227,22 @@ priv fn repark_permit(
         recovery: original
         target
     })
+}
+
+/// Issues a `ParkPermit` for a window already recorded in `runtime.parked`, re-persisting first
+/// only when an earlier `persist_parked` failure left `runtime.parked.unsynced` set.
+priv fn acquire_repark_permit(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+) -> Option<ParkPermit> needs { Backend } {
+    if !park_table_contains(runtime.parked, window) {
+        return .None
+    }
+    if !ensure_park_table_synced(mut runtime) {
+        return .None
+    }
+    repark_permit(runtime.parked, window, target)
 }
 
 /// Consumes leftover permits after a stopped batch: removes `!was_parked` entries in one
@@ -233,7 +275,7 @@ priv fn discard_unmoved_permits(
     if rollback.is_empty() {
         return
     }
-    if (try persist_park_table(runtime)) is .Err(error) {
+    if (try sync_park_table(mut runtime)) is .Err(error) {
         loop {
             let .Some((window, record)) = rollback.try_pop() else {
                 break
@@ -281,7 +323,7 @@ priv fn commit_unparks(
     if restored.is_empty() {
         return
     }
-    if (try persist_park_table(runtime)) is .Err(error) {
+    if (try sync_park_table(mut runtime)) is .Err(error) {
         for (window, record) in move restored {
             park_table_put(mut runtime.parked, window, park_record_resting(move record))
         }

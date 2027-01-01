@@ -13,23 +13,29 @@ priv enum PublishChannel {
     DragOutline
     GhostOverlay
     FocusCues
+    StatusItem
+    Hud
+    HostPump
 }
 
 /// Compact bitmask recording which `PublishChannel`s have already logged the first failure of
 /// their active failure streak.
 @derive(Copy, Eq, Show)
 priv struct PublishFailures {
-    priv logged_mask: u8 = 0u8
+    priv logged_mask: u16 = 0u16
 }
 
-priv fn publish_channel_bit(channel: PublishChannel) -> u8 {
+priv fn publish_channel_bit(channel: PublishChannel) -> u16 {
     match channel {
-        .WorkspaceNotification => 1u8
-        .WindowOverlay => 2u8
-        .Switcher => 4u8
-        .DragOutline => 8u8
-        .GhostOverlay => 16u8
-        .FocusCues => 32u8
+        .WorkspaceNotification => 1u16
+        .WindowOverlay => 2u16
+        .Switcher => 4u16
+        .DragOutline => 8u16
+        .GhostOverlay => 16u16
+        .FocusCues => 32u16
+        .StatusItem => 64u16
+        .Hud => 128u16
+        .HostPump => 256u16
     }
 }
 
@@ -41,19 +47,22 @@ priv fn publish_channel_label(channel: PublishChannel) -> str {
         .DragOutline => "drag outline"
         .GhostOverlay => "ghost overlay"
         .FocusCues => "focus cues"
+        .StatusItem => "status item"
+        .Hud => "hud"
+        .HostPump => "host event pump"
     }
 }
 
 /// Clears the active failure streak for `channel`.
 priv fn clear_publish_failure(mut failures: PublishFailures, channel: PublishChannel) {
     let bit = publish_channel_bit(channel)
-    failures.logged_mask = failures.logged_mask & (0xFFu8 ^ bit)
+    failures.logged_mask = failures.logged_mask & (0xFFFFu16 ^ bit)
 }
 
 /// Marks `channel` as failed and returns `true` only on the first failure of a streak.
 priv fn mark_publish_failure(mut failures: PublishFailures, channel: PublishChannel) -> bool {
     let bit = publish_channel_bit(channel)
-    if (failures.logged_mask & bit) != 0u8 {
+    if (failures.logged_mask & bit) != 0u16 {
         false
     } else {
         failures.logged_mask = failures.logged_mask | bit

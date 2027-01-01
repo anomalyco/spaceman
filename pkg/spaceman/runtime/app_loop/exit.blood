@@ -127,7 +127,7 @@ priv fn agent_check_quit_deadline(
 }
 
 /// The worker cannot take the restoration an exit waits on. A quit or termination still exits (on
-/// the next tick, through `agent_check_quit_deadline`) with `parked-windows.json` untouched; a
+/// the same or next tick, through `agent_check_quit_deadline`) with `parked-windows.json` untouched; a
 /// restart or update stays running.
 priv fn agent_cancel_unavailable_exit(mut agent: AppLoop) needs { LoopHost } {
     if app_loop_exits_without_worker(agent.exit_intent, agent.worker) {
@@ -142,6 +142,9 @@ priv fn agent_cancel_unavailable_exit(mut agent: AppLoop) needs { LoopHost } {
     agent.pending_restart = .None
     agent.resume_after_update = false
     let previous_intent = agent.exit_intent.take()
+    if previous_intent.is_some() {
+        LoopHost.set_control_stopping(.Off)
+    }
     if previous_intent == .Some(.Terminate) {
         LoopHost.cancel_pending_termination()
     }
@@ -183,6 +186,7 @@ priv fn agent_handle_restored(
     failed: u64,
     inaccessible: u64,
 ) -> Option<TickOutcome> needs { LoopHost } {
+    agent.restore_deferred_for_sleep = false
     if worker_dispatch_is_cancelling_restore(agent.worker) {
         agent_finish_cancelled_restore(mut agent)
         return .None
@@ -196,6 +200,12 @@ priv fn agent_handle_restored(
         return .None
     }
     if agent.exit_intent is .Some(intent) {
+        if worker_dispatch_has_pending_undo(agent.worker) {
+            agent.next_restore_retry = .None
+            agent.inaccessible_restore_backoff = base
+            worker_dispatch_finish_restore(mut agent.worker)
+            return .None
+        }
         if inaccessible > 0 {
             LoopHost.log(
                 "$inaccessible inaccessible parked window(s) remain saved in parked-windows.json for the next launch",

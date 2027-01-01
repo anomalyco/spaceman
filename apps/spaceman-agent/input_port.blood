@@ -112,12 +112,12 @@ pub layer InputPort.Live(
     }
 
     fn toast(message: str) {
-        trigger_hud_toast(state, spaceman.runtime.UiHudEvent.Toast.paused(message))
+        trigger_hud_toast(state, paths.agent_log, spaceman.runtime.UiHudEvent.Toast.paused(message))
     }
 
     fn menu_line(line: Option<str>) {
         let next_line = line.clone()
-        let _ = update_status_item(state, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+        let _ = update_status_item(state, paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.secure_input_line == next_line {
                 false
             } else {

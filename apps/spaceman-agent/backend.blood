@@ -365,12 +365,24 @@ pub layer Backend.Live(
     }
 
     fn flush_state() {
-        if !writer.flush(spaceman.duration_from_ms(STATE_WRITER_FLUSH_TIMEOUT_MS)) {
-            let secs = STATE_WRITER_FLUSH_TIMEOUT_MS / 1_000u64
-            append_agent_log_line(
-                paths.agent_log,
-                "state writes still pending after ${secs}s",
-            )
+        match state_writer_flush_outcome(
+            writer,
+            spaceman.duration_from_ms(STATE_WRITER_FLUSH_TIMEOUT_MS),
+        ) {
+            .DoneOk => {}
+            .DoneFailed => {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "state writes failed before flush completed",
+                )
+            }
+            .Waiting => {
+                let secs = STATE_WRITER_FLUSH_TIMEOUT_MS / 1_000u64
+                append_agent_log_line(
+                    paths.agent_log,
+                    "state writes still pending after ${secs}s",
+                )
+            }
         }
     }
 }

@@ -21,9 +21,10 @@ priv fn ingest_host_events(
     // immediate full tick.
     let needs_tick = false
     let has_fast_action = false
-    let has_events = !sticky.is_empty() || !events.is_empty() || dropped > 0u32 || malformed > 0u32
+    let ring_loss = dropped > 0u32 || malformed > 0u32
+    let has_events = !sticky.is_empty() || !events.is_empty() || ring_loss
 
-    if dropped > 0u32 || malformed > 0u32 {
+    if ring_loss {
         append_agent_log_line(
             paths.agent_log,
             "native event ring loss (dropped=$dropped, malformed=$malformed); reset swipe state",
@@ -203,6 +204,29 @@ priv fn ingest_host_events(
                 }
                 push_host_action(state, command_tab_event_to_action(command_tab_event))
                 has_fast_action = true
+            }
+        }
+    }
+
+    // Reset shortcut recording after draining the batch so an earlier `.SetRecording(.On)` or
+    // refused `.RecordShortcut` in the same batch cannot re-arm `recording_active` after a dropped
+    // `.SetRecording(.Off)`.
+    if ring_loss {
+        state.with_mutex { mut s =>
+            if s.settings.recording_active {
+                settings_state_cancel_recording(mut s.settings)
+                s.settings.recorder_command = .None
+            } else if s.settings.open {
+                // A dropped or malformed `.SetRecording(.On)` leaves `recording_active` false while
+                // native Settings may still hold `recordingCommand`; bump `recorder_seq` with `.Idle`
+                // and an empty command so native `handleRecorderModel:` clears it.
+                s.settings.recorder_state = .Idle
+                s.settings.recorder_command = .None
+                s.settings.recorder_message = .None
+                s.settings.recorder_seq = std.u32.wrapping_add(s.settings.recorder_seq, 1u32)
+            }
+            if s.settings.open {
+                s.settings.force_next_update = true
             }
         }
     }

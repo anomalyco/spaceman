@@ -23,7 +23,7 @@ pub enum ProbeState.Refresh {
 /// What the background probe last read.
 @derive(Eq, Show)
 pub struct ProbeState {
-    priv config: Option<(Option<std.time.Timestamp>, Option<SettingsSnapshot>)>
+    priv config: Option<(Option<std.time.Timestamp>, u64, Option<SettingsSnapshot>)>
     priv login: Option<(std.time.Instant, std.Result<LoginItemStatus, str>)>
 }
 
@@ -44,7 +44,7 @@ pub fn ProbeState.needs_config(
     config_stamp: Option<std.time.Timestamp>,
 ) -> bool {
     match state.config {
-        .Some((stamp, _)) => stamp != config_stamp
+        .Some((stamp, _, _)) => stamp != config_stamp
         .None => true
     }
 }
@@ -71,29 +71,44 @@ pub fn ProbeState.needs_login_baseline(state: ProbeState) -> bool {
     state.login.is_none()
 }
 
-/// Records one probe cycle and returns the `HostProbe` to emit, if anything changed.
+/// Inputs collected by one background probe cycle for [`ProbeState.record`].
 ///
-/// - `loaded_config` is consumed only when `needs_config` is true (`.None` means the file failed
-///   to load or was absent).
+/// - `loaded_config` is consumed only when `config_stamp` or `config_revision` changed (`.None`
+///   means the file failed to load or was absent).
 /// - `mutation_result` carries the outcome of an explicit Toggle/Set request.
-/// - `polled_login` carries the fresh OS login-item reading when `needs_login` was true (or the
-///   fallback baseline when `mutation_result` failed and `needs_login_baseline` was true).
+/// - `polled_login` carries the fresh OS login-item reading when `ProbeState.needs_login` was true
+///   (or the fallback baseline when `mutation_result` failed and
+///   `ProbeState.needs_login_baseline` was true).
+@derive(Eq, Show)
+pub struct ProbeState.Reading {
+    pub refresh: ProbeState.Refresh = .Scheduled
+    pub mutation_result: Option<std.Result<LoginItemStatus, str>> = .None
+    pub config_stamp: Option<std.time.Timestamp> = .None
+    pub config_revision: u64 = 0u64
+    pub loaded_config: Option<SettingsSnapshot> = .None
+    pub polled_login: Option<std.Result<LoginItemStatus, str>> = .None
+}
+
+/// Records one probe cycle and returns the `HostProbe` to emit, if anything changed.
 pub fn ProbeState.record(
     mut state: ProbeState,
     now: std.time.Instant,
-    refresh: ProbeState.Refresh,
-    move mutation_result: Option<std.Result<LoginItemStatus, str>>,
-    config_stamp: Option<std.time.Timestamp>,
-    move loaded_config: Option<SettingsSnapshot>,
-    move polled_login: Option<std.Result<LoginItemStatus, str>>,
+    move reading: ProbeState.Reading,
 ) -> Option<HostProbe> {
+    let refresh = reading.refresh
+    let config_stamp = reading.config_stamp
+    let config_revision = reading.config_revision
+    let mutation_result = move reading.mutation_result
+    let loaded_config = move reading.loaded_config
+    let polled_login = move reading.polled_login
     let previous_config = state.config.take()
     let (config_changed, read) = match move previous_config {
-        .Some((stamp, cached)) if stamp == config_stamp => (false, move cached)
+        .Some((stamp, revision, cached)) if stamp == config_stamp && revision == config_revision =>
+            (false, move cached)
         _ => (true, move loaded_config)
     }
     let config = read.clone()
-    state.config = .Some((config_stamp, move read))
+    state.config = .Some((config_stamp, config_revision, move read))
 
     let login_change_requested = mutation_result.is_some()
     let launch_at_login: Option<std.Result<LoginItemStatus, str>> = .None
@@ -136,6 +151,7 @@ pub fn ProbeState.record(
             launch_at_login: move launch_at_login
             login_change_requested
             config_stamp
+            config_revision
             config: move config
         })
     } else {

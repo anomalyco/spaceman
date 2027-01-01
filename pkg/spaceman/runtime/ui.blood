@@ -57,8 +57,8 @@ pub enum UiAction {
     CheckForUpdates
     /// Restore every window, then install the staged update and relaunch.
     InstallUpdate
-    /// Switch to the update channel's release on offer.
-    ConfirmUpdateSwitch
+    /// Switch to the update channel's release on offer, pinned to its SHA-256 digest.
+    ConfirmUpdateSwitch { sha256: str }
     /// Open the release's download, for a copy that cannot update itself.
     DownloadUpdate
     ToggleLaunchAtLogin

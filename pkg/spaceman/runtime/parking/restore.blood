@@ -164,6 +164,18 @@ priv fn restore_visible(
             let target_display = target
                 .owning_display(displays.view_of(), 1)
                 .unwrap_or(outputs.main().frame)
+            // A window whose earlier restore or layout write was still landing in the window
+            // server may have arrived by now; retire it without issuing a redundant move (#701).
+            if park_table_is_restoring(runtime.parked, window) {
+                let actual = Backend.window_server_frame(window)
+                match confirm_restored_window(mut runtime, window, target, actual, .Quiet) {
+                    .Some(entry) => {
+                        retired.push(move entry)
+                        continue
+                    }
+                    .None => {}
+                }
+            }
             // Throttle retries of restores awaiting window-server confirmation
             // so a slow app is not written to and logged about every cycle.
             if retry_throttled {
@@ -835,23 +847,132 @@ priv fn settle_restore_write(
     (outcome, gone_check, move pending)
 }
 
-/// A layout placed these windows on screen. Any still recorded as parked (a
-/// config reload made their workspace visible) are no longer hidden; retire
-/// their recovery frames, or a later park or restore would reuse them.
+
+/// Whether `frame` sits visibly on a connected display and clear of every display's park corner.
+priv fn is_restored_on_screen(
+    frame: spaceman.Rect,
+    display_frames: Option<Vec<spaceman.Rect>>,
+    screen_frames: Option<Vec<spaceman.Rect>>,
+) -> bool {
+    let .Some(displays) = display_frames else {
+        return false
+    }
+    let .Some(screens) = screen_frames else {
+        return false
+    }
+    let display_slice = displays.view_of()
+    let screen_slice = screens.view_of()
+    let centered = for display in display_slice {
+        if display.contains_center(frame) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !centered || !frame.shows_on(display_slice) {
+        return false
+    }
+    for display in display_slice {
+        let parked = spaceman.Rect.parked_frame_clear_of(display, display_slice, screen_slice, frame)
+        if frame.is_parked_at(parked, 1) && !frame.shows_wider_than(display_slice, 2) {
+            return false
+        }
+    }
+    true
+}
+
+/// A layout placed these windows on screen. Any still recorded as parked (for
+/// example, a config reload made their workspace visible) retire their recovery
+/// frame once the window server confirms arrival at `result.target` (or, for a
+/// `.Constrained` window clamped onto a valid on-screen position, at its
+/// reported `result.actual`). While the window server still lags (or cannot see
+/// the window), keep the durable record, update its recovery target to that
+/// on-screen frame, and mark it restoring so a later retry never snaps the
+/// window back to its old display (#701) or loops on an unreachable target.
 priv fn retire_laid_out(
     mut runtime: WorkspaceRuntime,
     results: [ApplyResult],
 ) needs { Backend } {
     let retired = std.Vec.new<PendingUnpark>()
+    let pending: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let display_frames: Option<Vec<spaceman.Rect>> = .None
+    let screen_frames: Option<Vec<spaceman.Rect>> = .None
+    if !park_table_is_empty(runtime.parked) {
+        if display_watch_known_outputs(runtime.displays) is .Some(outputs) {
+            display_frames = .Some(outputs.frames())
+            screen_frames = .Some(outputs.screens())
+        }
+    }
     for result in results {
-        if result.outcome is .Applied || result.outcome is .Constrained {
-            match stage_unpark(mut runtime, result.window) {
-                .Some(entry) => retired.push(move entry)
-                .None => {}
+        if !(result.outcome is .Applied || result.outcome is .Constrained) {
+            continue
+        }
+        if !park_table_contains(runtime.parked, result.window) {
+            clear_inaccessible(mut runtime, result.window)
+            continue
+        }
+        let clamped_target: Option<spaceman.Rect> = match (result.outcome, result.actual) {
+            (.Constrained, .Some(reported)) => {
+                if !is_clamped_to_departed_display(
+                    display_frames,
+                    result.target,
+                    reported,
+                ) && is_restored_on_screen(reported, display_frames, screen_frames) {
+                    .Some(reported)
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        let actual = Backend.window_server_frame(result.window)
+        let target_log: PendingLog = if clamped_target.is_some() { .Quiet } else { .Log }
+        let confirmed = confirm_restored_window(
+            mut runtime,
+            result.window,
+            result.target,
+            actual,
+            target_log,
+        )
+        let resolved: Option<PendingUnpark> = match move confirmed {
+            .Some(entry) => .Some(move entry)
+            .None => match clamped_target {
+                .Some(reported) => {
+                    if actual is .Some(ws)
+                        && is_restored_on_screen(ws, display_frames, screen_frames)
+                    {
+                        confirm_restored_window(mut runtime, result.window, reported, actual, .Log)
+                    } else {
+                        let window = result.window
+                        Backend.log(
+                            "restore pending: $window not yet at $reported per the window server",
+                        )
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        match move resolved {
+            .Some(entry) => retired.push(move entry)
+            .None => {
+                clear_inaccessible(mut runtime, result.window)
+                let recovery = match clamped_target {
+                    .Some(reported) => reported
+                    .None => result.target
+                }
+                pending.push((result.window, recovery))
             }
         }
     }
     commit_unparks(mut runtime, move retired)
+    if !pending.is_empty() {
+        let now = Backend.now()
+        for (window, target) in pending {
+            let _ = record_recovery(mut runtime, window, target)
+            park_table_restore_written(mut runtime.parked, window, now)
+        }
+    }
 }
 
 /// Durably drops recovery records for parked tiles on `workspace` that are absent

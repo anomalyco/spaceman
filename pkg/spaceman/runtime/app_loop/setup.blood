@@ -176,7 +176,7 @@ priv fn agent_resume_via_arrange_preview(mut agent: AppLoop) needs { LoopHost } 
     tiling_startup_open_arrange_preview(mut agent.startup_tiling)
     LoopHost.set_status_text(agent_paused_status(agent))
     agent.ui_dirty = false
-    agent_publish_ui(agent, .Unchanged)
+    agent_publish_ui(agent)
     match try LoopHost.open_arrange() {
         .Ok(()) => {}
         .Err(error) => {

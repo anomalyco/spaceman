@@ -212,20 +212,6 @@ pub layer Updater.Live(
         }
     }
 
-    fn confirm_switch() {
-        updater_sync_channel(init, core, active_slot, staged_slot)
-        let should_spawn = core.with_mutex { mut c =>
-            if c.confirm_switch() {
-                c.active_kind is .Idle
-            } else {
-                false
-            }
-        }
-        if should_spawn {
-            updater_start_check_if_due(init, core, active_slot, staged_slot, monotonic_now())
-        }
-    }
-
     fn confirm_switch_for(sha256: str) {
         updater_sync_channel(init, core, active_slot, staged_slot)
         let should_spawn = core.with_mutex { mut c =>
@@ -268,7 +254,7 @@ pub layer Updater.Live(
             active_slot,
             staged_slot,
             UPDATER_APPLY_TIMEOUT_MS,
-            "install",
+            .Install,
         ) {
             .Ok(applied) => applied
             .Err(message) => fail spaceman.runtime.LoopHost.Error { kind: .Update, message }
@@ -305,7 +291,7 @@ pub layer Updater.Live(
             active_slot,
             staged_slot,
             UPDATER_QUIT_APPLY_TIMEOUT_MS,
-            "install on quit",
+            .OnQuit,
         ) is .Ok(version) {
             core.with_mutex { mut c => c.note_installed() }
             append_agent_log_line(init.agent_log, "updater: installed Spaceman $version on quit")

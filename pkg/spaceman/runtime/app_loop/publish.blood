@@ -156,7 +156,6 @@ priv fn agent_refresh_accessibility(mut agent: AppLoop) -> bool needs { LoopHost
 }
 
 priv fn agent_maybe_publish_ui(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
-    let config_changed = false
     let probe_received = false
     loop {
         let .Some(probe) = LoopHost.try_recv_probe() else {
@@ -165,6 +164,7 @@ priv fn agent_maybe_publish_ui(mut agent: AppLoop) needs { LoopHost, spaceman.In
         probe_received = true
         let login_change_requested = probe.login_change_requested
         let config_stamp = probe.config_stamp
+        let config_revision = probe.config_revision
         let launch = move probe.launch_at_login
         let config = move probe.config
         if move launch is .Some(status) {
@@ -174,9 +174,9 @@ priv fn agent_maybe_publish_ui(mut agent: AppLoop) needs { LoopHost, spaceman.In
                 app_loop_apply_login_probe(mut agent.launch_at_login, move status)
             }
         }
-        if config_stamp != agent.config_stamp {
-            config_changed = true
+        if config_stamp != agent.config_stamp || config_revision != agent.config_revision {
             agent.config_stamp = config_stamp
+            agent.config_revision = config_revision
             if move config is .Some(settings) {
                 agent_apply_settings(mut agent, move settings)
             }
@@ -235,8 +235,7 @@ priv fn agent_maybe_publish_ui(mut agent: AppLoop) needs { LoopHost, spaceman.In
             }
         }
     }
-    let change: ConfigChange = if config_changed { .Changed } else { .Unchanged }
-    agent_publish_ui(agent, change)
+    agent_publish_ui(agent)
     agent_poll_return_from_settings(mut agent)
 }
 
@@ -254,8 +253,8 @@ priv fn agent_poll_return_from_settings(mut agent: AppLoop) needs { LoopHost } {
     }
 }
 
-priv fn agent_publish_ui(agent: AppLoop, config: ConfigChange) needs { LoopHost } {
-    LoopHost.publish_snapshot(agent_snapshot(agent), config)
+priv fn agent_publish_ui(agent: AppLoop) needs { LoopHost } {
+    LoopHost.publish_snapshot(agent_snapshot(agent))
 }
 
 priv fn agent_snapshot(agent: AppLoop) -> UiAgentSnapshot needs { LoopHost } {

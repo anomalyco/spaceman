@@ -23,6 +23,7 @@ pub struct FakeLoopHostState {
     priv control_responses: std.BTreeMap<u64, std.Result<str, str>>
     priv state_subscribers: bool
     priv published_control_states: Vec<str>
+    priv control_stopping: bool
     priv worker_commands: Vec<WorkerCommand>
     priv worker_results: Vec<WorkerResult>
     priv worker_disconnected: bool
@@ -101,7 +102,7 @@ pub struct FakeLoopHostState {
     priv status_menu: Vec<DisplayWorkspaces>
 
     // UI publish and host callbacks
-    priv snapshots: Vec<(UiAgentSnapshot, ConfigChange)>
+    priv snapshots: Vec<UiAgentSnapshot>
     priv hud_events: Vec<UiHudEvent>
     priv hud_scrubs: Vec<UiHudScrub>
     priv toasts: Vec<UiHudEvent.Toast>
@@ -124,7 +125,7 @@ pub struct FakeLoopHostState {
     priv update_revision: u64
     priv update_ready: bool
     priv update_checks: u64
-    priv update_switches: u64
+    priv update_switches: Vec<str>
     priv update_downloads: u64
     priv update_install_result: std.Result<InstallOutcome, str>
     priv update_installs_on_quit: u64
@@ -143,6 +144,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         control_responses: std.BTreeMap.new()
         state_subscribers: false
         published_control_states: []
+        control_stopping: false
         worker_commands: []
         worker_results: []
         worker_disconnected: false
@@ -230,7 +232,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         update_revision: 0
         update_ready: false
         update_checks: 0
-        update_switches: 0
+        update_switches: []
         update_downloads: 0
         update_install_result: .Err("no staged update")
         update_installs_on_quit: 0
@@ -323,6 +325,10 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn publish_control_state(json: str) {
         state.with_mutex { mut s => s.published_control_states.push(json.clone()) }
+    }
+
+    fn set_control_stopping(next: spaceman.ToggleState) {
+        state.with_mutex { mut s => s.control_stopping = next.is_on() }
     }
 
     fn send_worker(move command: WorkerCommand) -> bool {
@@ -652,11 +658,11 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     // --- LoopHost: UI publish and host callbacks ---
 
-    fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange) {
+    fn publish_snapshot(move snapshot: UiAgentSnapshot) {
         let slot: Option<UiAgentSnapshot> = .Some(move snapshot)
         state.with_mutex { mut s =>
             if slot.take() is .Some(item) {
-                s.snapshots.push((move item, config))
+                s.snapshots.push(move item)
             }
         }
     }
@@ -798,8 +804,9 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         state.with_mutex { mut s => s.update_checks += 1 }
     }
 
-    fn updater_confirm_switch() {
-        state.with_mutex { mut s => s.update_switches += 1 }
+    fn updater_confirm_switch(sha256: str) {
+        let owned = sha256.clone()
+        state.with_mutex { mut s => s.update_switches.push(move owned) }
     }
 
     fn updater_open_download() {

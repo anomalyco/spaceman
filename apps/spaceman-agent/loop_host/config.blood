@@ -6,7 +6,8 @@ priv const DEFAULT_CONFIG_SOURCE: str = "version = 1\n"
 priv fn ensure_config_file_exists(
     path: str,
 ) needs { std.sys.Fs } fails { spaceman.runtime.LoopHost.Error } {
-    match try std.sys.Fs.lstat(path) {
+    let os_path = std.path.OsPath.from_str(path)
+    match try std.sys.Fs.stat_follow_os(os_path) {
         .Ok(_) => return
         .Err(error) if error.kind is .NotFound => {}
         .Err(error) => fail spaceman.runtime.LoopHost.Error {
@@ -23,8 +24,13 @@ priv fn ensure_config_file_exists(
         }
     }
     defer spaceman.store.ConfigLock.release(move lock)
-    if (try std.sys.Fs.lstat(path)).is_ok() {
-        return
+    match try std.sys.Fs.stat_follow_os(os_path) {
+        .Ok(_) => return
+        .Err(error) if error.kind is .NotFound => {}
+        .Err(error) => fail spaceman.runtime.LoopHost.Error {
+            kind: .Persist
+            message: "failed to inspect $path: ${spaceman.store.format_os_error(error)}"
+        }
     }
     try {
         spaceman.store.write_config_atomic(path, std.bytes.of_str(DEFAULT_CONFIG_SOURCE))?
