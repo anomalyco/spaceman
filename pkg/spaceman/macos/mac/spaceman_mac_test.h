@@ -670,9 +670,11 @@ SM_TEST_HOOK int32_t spaceman_mac_test_settings_slider_snap(
  * Checks 15.0 s wait expiry (0, 14.99, 15.0, 15.01 s), `saw_window`, reopen reset, `opened_at <= 0`,
  * clock skew, and NaN/Inf. Returns SM_OK (0) or a positive failing check index (1..9). */
 SM_TEST_HOOK int32_t spaceman_mac_test_permission_guide_deadline(void);
-/* Runtime bundle-id, pump wait-mode, termination-gate, and isolated log-rotation hook (`runtime.m`;
- * zero windows, zero NSApp, does not touch stderr or `g_log_fd`). Uses a temporary `mkdtemp`
- * directory and cleans it up before returning. Returns SM_OK (0) or failing check index (1..26). */
+/* Runtime bundle-id, pump wait-mode, termination-gate, isolated log-rotation, and Space-signal
+ * sticky-bit hook (`runtime.m`; zero windows, zero NSApp, does not touch stderr or `g_log_fd`).
+ * Uses a temporary `mkdtemp` directory and cleans it up before returning, and restores the two
+ * Space sticky bits in `g_sticky_bits` (leaving `displays.m`'s `g_space_gesture_ns` and
+ * `g_space_changed_ns` stamped to `now_ns`). Returns SM_OK (0) or failing check index (1..30). */
 SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void);
 /* Icon-cache TTL, LRU, and icon-bearing eviction hook (`icons.m`; zero NSWorkspace lookups, zero
  * windows, saves and restores `g_icon_cache` under `g_icon_lock`).

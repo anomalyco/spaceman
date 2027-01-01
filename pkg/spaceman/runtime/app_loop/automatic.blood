@@ -190,12 +190,16 @@ priv fn agent_tick_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
             LoopHost.set_cancelled(.On)
         }
     }
-    if LoopHost.take_active_space_changed() {
+    if LoopHost.take_space_signal() is .Some(signal) {
         let now = LoopHost.now()
         agent.last_activity = now
         agent_set_drag_outline(mut agent, .None)
         agent_clear_ghost_displays(mut agent)
-        agent_clear_focus_cues(mut agent)
+        // Held fingers signal repeatedly, often with no Space change to follow, so clearing focus
+        // cues for them makes the border and dimming blink (#1097).
+        if signal is .Changed {
+            agent_clear_focus_cues(mut agent)
+        }
         if worker_dispatch_is_interruptible_busy(agent.worker) {
             LoopHost.set_cancelled(.On)
         }

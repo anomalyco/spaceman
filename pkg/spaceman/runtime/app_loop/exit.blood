@@ -296,9 +296,9 @@ priv fn agent_maybe_reset_inaccessible_restore_backoff(mut agent: AppLoop) needs
         && !worker_dispatch_is_busy(agent.worker)
         && app_loop_is_inaccessible_backoff(agent.inaccessible_restore_backoff)
     {
-        let space_changed = LoopHost.take_active_space_changed()
+        let space_signaled = LoopHost.take_space_signal().is_some()
         let frontmost_changed = LoopHost.take_frontmost_changed()
-        if space_changed || frontmost_changed {
+        if space_signaled || frontmost_changed {
             agent_reset_inaccessible_restore_backoff(mut agent, LoopHost.now())
         }
     }

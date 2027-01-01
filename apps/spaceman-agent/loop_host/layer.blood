@@ -248,10 +248,8 @@ pub layer LoopHost.Live(
         spaceman.macos.Platform.onscreen_window_frames()
     }
 
-    fn take_active_space_changed() -> bool {
-        init.state.with_mutex { mut s =>
-            std.mem.replace(mut s.sticky_active_space_changed, false)
-        }
+    fn take_space_signal() -> Option<spaceman.runtime.SpaceSignal> {
+        init.state.with_mutex { mut s => s.sticky_space_signal.take() }
     }
 
     fn last_active_space_change() -> Option<std.time.Instant> {

@@ -443,13 +443,17 @@ priv fn AppLoopFuzz.apply_random_event(
             let pid = model.frontmost_pid
             let dirty = tape.bool()
             let created = tape.bool()
-            let space = tape.pick(4) == 0
+            let space_pick = tape.pick(4)
             AppLoopFuzz.update_host { mut s =>
                 s.frontmost = .Some(test_app(pid))
                 s.frontmost_changed = true
                 if dirty { s.events_dirty = true }
                 if created { s.window_created = true }
-                if space { s.active_space_changed = true }
+                if space_pick == 0 {
+                    s.space_signal = .Some(SpaceSignal.merged(s.space_signal, .Changed))
+                } else if space_pick == 1 {
+                    s.space_signal = .Some(SpaceSignal.merged(s.space_signal, .Gesture))
+                }
             }
         }
     }

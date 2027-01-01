@@ -28,7 +28,7 @@ pub struct MainHostState {
     priv sticky_frontmost_changed: bool
     priv sticky_session_locked: bool
     priv sticky_power_off: bool
-    priv sticky_active_space_changed: bool
+    priv sticky_space_signal: Option<spaceman.runtime.SpaceSignal>
     priv status: spaceman.macos.StatusItem.Snapshot
     priv status_dirty: bool = false
     priv hud_config: spaceman.macos.Hud.Config
@@ -111,7 +111,7 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         sticky_frontmost_changed: false
         sticky_session_locked: false
         sticky_power_off: false
-        sticky_active_space_changed: false
+        sticky_space_signal: .None
         status: move status
         status_dirty: false
         hud_config
