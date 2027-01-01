@@ -160,6 +160,27 @@ pub fn WorkspaceChange.to_json_str(change: WorkspaceChange) -> str {
     w.finish()
 }
 
+/// Resolves `workspace` to its `(display, workspace)` ID pair when it is currently visible on a
+/// display inside `runtime.scope`. Shared by `runtime_workspace_change_snapshot` and
+/// `runtime_state_snapshot`.
+priv fn managed_visible_workspace_focus(
+    runtime: WorkspaceRuntime,
+    visible: [ResolvedWorkspace],
+    workspace: spaceman.WorkspaceId,
+) -> Option<WorkspaceChange.Focus> {
+    for resolved in visible {
+        if resolved.workspace == workspace
+            && runtime.scope.manages_selector(resolved.selector)
+        {
+            return .Some(WorkspaceChange.Focus {
+                display: resolved.display_id.clone()
+                workspace: resolved.workspace.to_str()
+            })
+        }
+    }
+    .None
+}
+
 /// Captures the managed displays' visible workspaces and current focused workspace purely from
 /// in-memory runtime state (zero Accessibility IPC).
 priv fn runtime_workspace_change_snapshot(
@@ -183,20 +204,7 @@ priv fn runtime_workspace_change_snapshot(
     }
     let focused: Option<WorkspaceChange.Focus> =
         match current_focused_visible_workspace(runtime, visible, outputs) {
-            .Some(workspace) => {
-                for resolved in visible {
-                    if resolved.workspace == workspace
-                        && runtime.scope.manages_selector(resolved.selector)
-                    {
-                        break .Some(WorkspaceChange.Focus {
-                            display: resolved.display_id.clone()
-                            workspace: resolved.workspace.to_str()
-                        })
-                    }
-                } else {
-                    .None
-                }
-            }
+            .Some(workspace) => managed_visible_workspace_focus(runtime, visible, workspace)
             .None => .None
         }
     WorkspaceChange.Snapshot {

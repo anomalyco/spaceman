@@ -3278,6 +3278,10 @@ test "app_loop: changing option_key while option-click guard is active re-syncs 
 priv fn AppLoopSuite.sample_state(workspace: str) -> StateSnapshot {
     StateSnapshot {
         focused: .None
+        focused_workspace: .Some(StateSnapshot.FocusedWorkspace {
+            workspace: workspace.clone()
+            display: "main"
+        })
         displays: [
             StateSnapshot.Display {
                 id: "main"
@@ -3364,6 +3368,71 @@ test "app_loop: ctl state stays idle with zero subscribers and serves one-shot r
             == .Some(.Err(CONTROL_STOPPING_MESSAGE))
         assert LoopHost.TestControl.control_response(14)
             == .Some(.Err(CONTROL_STOPPING_MESSAGE))
+    }
+}
+
+test "app_loop: ctl subscribe publishes when only focused_workspace changes" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        let pending = LoopHost.TestControl.take_worker_commands()
+        while !pending.is_empty() {
+            for _ in pending {
+                LoopHost.TestControl.push_worker_result(
+                    app_loop_test_ok_status([test_ws(1), test_ws(6)]),
+                )
+            }
+            assert agent.tick() == .Continue
+            pending = LoopHost.TestControl.take_worker_commands()
+        }
+
+        LoopHost.TestControl.set_state_subscribers(.On)
+        LoopHost.TestControl.push_control(1, .Subscribe)
+        assert agent.tick() == .Continue
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        let on_main = StateSnapshot {
+            focused: .None
+            focused_workspace: .Some(StateSnapshot.FocusedWorkspace {
+                workspace: "1"
+                display: "main"
+            })
+            displays: [
+                StateSnapshot.Display {
+                    id: "main"
+                    name: "Main"
+                    workspace: "1"
+                    fullscreen_layout: false
+                },
+                StateSnapshot.Display {
+                    id: "secondary"
+                    name: "Secondary"
+                    workspace: "6"
+                    fullscreen_layout: false
+                },
+            ]
+            workspaces: []
+        }
+        let on_secondary = on_main.clone()
+        on_secondary.focused_workspace = .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "6"
+            display: "secondary"
+        })
+        let main_json = on_main.to_json_str("automatic")
+        let secondary_json = on_secondary.to_json_str("automatic")
+
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(move on_main) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states() == [main_json]
+
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(6)]))
+        assert agent.tick() == .Continue
+        let next_cmds = LoopHost.TestControl.take_worker_commands()
+        assert next_cmds.len() == 1
+        assert next_cmds[0] is .State
+
+        LoopHost.TestControl.push_worker_result(.State { snapshot: .Some(move on_secondary) })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.take_published_control_states() == [secondary_json]
     }
 }
 
