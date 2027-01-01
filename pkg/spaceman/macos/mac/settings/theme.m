@@ -254,7 +254,7 @@ static void sm_settings_draw_line(
     CGFloat px = sm_settings_pixel(ctx);
     CGFloat baseline = round((cy + font.capHeight / 2.0) / px) * px;
     sm_draw_text_run(ctx, ^CGRect{
-        CGFloat ascent, descent;
+        CGFloat ascent = 0.0, descent = 0.0;
         CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
         ascent = fmax(ascent, font.ascender);
         descent = fmax(descent, -font.descender);
@@ -323,7 +323,7 @@ void sm_settings_text_ink_centered(CGContextRef ctx, NSString *s, NSFont *font, 
         return;
     }
     sm_draw_text_run(ctx, ^CGRect{
-        CGFloat ascent, descent;
+        CGFloat ascent = 0.0, descent = 0.0;
         CGFloat w = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
         CGFloat h = fmax(ascent, font.ascender) + fmax(descent, -font.descender);
         return CGRectMake(center.x - w / 2.0, center.y - h / 2.0, w, h);

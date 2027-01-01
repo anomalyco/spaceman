@@ -366,12 +366,34 @@ SM_TEST_HOOK int32_t spaceman_mac_test_ghost_slot_tier(
     uint32_t *out_info, uint64_t out_cap
 );
 /* Pure SM_WIRE_FOCUS_CUES decode hook (creates zero windows and touches no NSApp).
- * Requires out_cap >= 3 when out_counts != NULL. On SM_OK writes:
- *   [0]=reduced, [1]=has_border, [2]=dimmed_count.
+ * Requires out_cap >= 4 when out_counts != NULL. On SM_OK writes:
+ *   [0]=reduced, [1]=has_border, [2]=dimmed_count, [3]=border_window_id.
  * Returns SM_ERR_INVALID on malformed, truncated, over-cap, or trailing bytes. */
 SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
     const uint8_t *payload, uint64_t payload_len,
     uint32_t *out_counts, uint64_t out_cap
+);
+/* Focus border outset geometry, layer guard, and deferred panel constraint hook (`focus_overlay.m`).
+ * Never orders a window onscreen. Returns a bitmask (0x3f on main thread):
+ *   bit 0: 2 pt outset rect on all 4 sides
+ *   bit 1: 2 pt outset rect flush with menu bar (y = 25) and screen edges
+ *   bit 2: concentric outer radius (14 pt) and border width (2 pt)
+ *   bit 3: wants_border rejects window_id == 0 and accepts non-zero
+ *   bit 4: layer guard allows 0, 3, 8 and rejects -1, 24, 25
+ *   bit 5: deferred SmFocusBorderPanel keeps constrainFrameRect:toScreen: unchanged and flags set. */
+SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_rules(void);
+/* Pure WindowServer/hover self-exclusion hook for the behind-window focus border (`ax.m`).
+ * Returns 0x0f: bit 0 hover skips own border (layers 0/3/8), bit 1 other own-PID window still
+ * blocks hover, bit 2 ordinary-entry skips own border (layers 0/3), bit 3 keeps other/foreign/0. */
+SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_exclusion(void);
+/* Fixed-width menu bar label measurement hook (`status_item.m`; zero NSStatusItem, zero windows).
+ * Requires out_info != NULL and out_cap >= 6. On SM_OK writes:
+ *   [0]=bitmask (0x0f: label-font equal, numbers-font equal, "10" > "1", layout_width equal),
+ *   [1]=label single-char ceil width, [2]=label "10" ceil width,
+ *   [3]=numbers single-char ceil width, [4]=numbers "10" ceil width,
+ *   [5]=round(label "A" height * 100). */
+SM_TEST_HOOK int32_t spaceman_mac_test_status_label_widths(
+    uint32_t *out_info, uint64_t out_cap
 );
 /* Dry-run Command-Tab watchdog, key-mapping, and marker JSON test hooks (`command_tab.m`). */
 SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(

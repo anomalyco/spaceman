@@ -1875,6 +1875,13 @@ static void wo_sync_card(SmWoScene *scene, SmWoCard *card, CGPoint origin, uint3
     }
     CGRect rect = wo_card_rect_value(card);
     CALayer *pose = card->poseLayer;
+    BOOL validRect = isfinite(rect.origin.x) && isfinite(rect.origin.y)
+        && isfinite(rect.size.width) && isfinite(rect.size.height)
+        && rect.size.width > 0.0 && rect.size.height > 0.0;
+    pose.hidden = !validRect;
+    if (!validRect) {
+        return;
+    }
     pose.position = CGPointMake(CGRectGetMidX(rect) - origin.x, origin.y - CGRectGetMidY(rect));
     CGFloat alpha = sm_draw_clamp01(card->opacity.value);
     pose.opacity = alpha > 0.002 ? alpha : 0;
@@ -1883,12 +1890,17 @@ static void wo_sync_card(SmWoScene *scene, SmWoCard *card, CGPoint origin, uint3
         pose.bounds = (CGRect){ CGPointZero, rect.size };
         SmDrawShadow *shadow = wo_card_shadow(card, rect.size, scale);
         CALayer *shade = card->shadowLayer;
-        shade.contentsScale = scale;
-        shade.contents = (__bridge id)shadow.image;
-        shade.contentsCenter = shadow.contentsCenter;
-        CGRect frame = wo_card_shadow_bounds(pose.bounds);
-        frame.origin.y = -WO_CARD_SHADOW_BOTTOM;
-        shade.frame = frame;
+        shade.hidden = (shadow == nil);
+        if (shadow != nil) {
+            shade.contentsScale = scale;
+            shade.contents = (__bridge id)shadow.image;
+            shade.contentsCenter = shadow.contentsCenter;
+            CGRect frame = wo_card_shadow_bounds(pose.bounds);
+            frame.origin.y = -WO_CARD_SHADOW_BOTTOM;
+            shade.frame = frame;
+        } else {
+            shade.contents = nil;
+        }
         card->contentLayer.frame = CGRectInset(pose.bounds, -scene->hairline, -scene->hairline);
         card->contentLayer.contentsScale = scale;
         card->contentDirty = YES;
@@ -3041,7 +3053,9 @@ SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
         wo_draw_card_shadows(cb, rect, hairline, (CGFloat)scale, card);
         reused = (first != NULL && card->shadow.image == first) ? 1u : 0u;
         if (width_pt >= WO_SHADOW_SPAN && height_pt >= WO_SHADOW_SPAN) {
-            reused &= wo_card_shadow([SmWoCard new], rect.size, scale).image == first;
+            SmWoCard *other = [SmWoCard new];
+            SmDrawShadow *otherShadow = wo_card_shadow(other, rect.size, scale);
+            reused &= (otherShadow != nil && otherShadow.image == card->shadow.image) ? 1u : 0u;
         }
     }
     CGContextRelease(ca);

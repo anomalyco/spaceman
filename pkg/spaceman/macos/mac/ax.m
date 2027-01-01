@@ -554,14 +554,34 @@ static bool sm_ws_entry(
     return true;
 }
 
+static bool sm_ws_ordinary_entry_with(
+    CFDictionaryRef entry,
+    int32_t own_pid,
+    uint32_t focus_border_wid,
+    int32_t *out_pid,
+    uint32_t *out_id,
+    int64_t *out_layer
+) {
+    if (!sm_ws_entry(entry, out_pid, out_id, out_layer)
+        || (*out_layer != SM_LAYER_NORMAL && *out_layer != SM_LAYER_FLOATING)) {
+        return false;
+    }
+    /* Exclude Spaceman's behind-window focus border panel (#1007), which lives at its target
+     * window's layer instead of SM_LAYER_CLICK_THROUGH and must not hijack gestures or order. */
+    if (focus_border_wid != 0u && *out_pid == own_pid && *out_id == focus_border_wid) {
+        return false;
+    }
+    return true;
+}
+
 static bool sm_ws_ordinary_entry(
     CFDictionaryRef entry,
     int32_t *out_pid,
     uint32_t *out_id,
     int64_t *out_layer
 ) {
-    return sm_ws_entry(entry, out_pid, out_id, out_layer)
-        && (*out_layer == SM_LAYER_NORMAL || *out_layer == SM_LAYER_FLOATING);
+    return sm_ws_ordinary_entry_with(
+        entry, (int32_t)getpid(), sm_focus_border_window_id(), out_pid, out_id, out_layer);
 }
 
 bool sm_ws_bounds(CFDictionaryRef entry, SmRect *out_frame) {
@@ -1368,6 +1388,7 @@ typedef struct SmHoverScan {
     bool found_front;
     bool front_eligible;
     uint32_t front_id;
+    uint32_t focus_border_wid;
 } SmHoverScan;
 
 /* Returns true once an Expose/Mission Control overlay is seen so live callers can stop early. */
@@ -1406,7 +1427,10 @@ static bool sm_hover_scan_step(
     if (!sm_is_visible_alpha(alpha)) {
         return false;
     }
-    if (pid == own_pid && (layer == SM_LAYER_CLICK_THROUGH || layer == SM_LAYER_GHOST)) {
+    if (pid == own_pid
+        && (layer == SM_LAYER_CLICK_THROUGH
+            || layer == SM_LAYER_GHOST
+            || (scan->focus_border_wid != 0u && wid == scan->focus_border_wid))) {
         return false;
     }
     if (layer == SM_LAYER_DOCK
@@ -1442,7 +1466,7 @@ int32_t spaceman_mac_hover_window_at(
             return SM_ERR_UNAVAILABLE;
         }
         int32_t own_pid = (int32_t)getpid();
-        SmHoverScan scan = { false, false, false, false, 0 };
+        SmHoverScan scan = { false, false, false, false, 0, sm_focus_border_window_id() };
 
         CFIndex count = CFArrayGetCount(list);
         for (CFIndex i = 0; i < count; i++) {
@@ -1698,7 +1722,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
             free(screens);
             return SM_ERR_INVALID;
         }
-        SmHoverScan scan = { false, false, false, false, 0 };
+        SmHoverScan scan = { false, false, false, false, 0, 0u };
         for (uint32_t i = 0; i < window_count; i++) {
             int32_t pid = 0;
             uint32_t wid = 0;
@@ -1731,6 +1755,85 @@ SM_TEST_HOOK int32_t spaceman_mac_test_hover_target(
         }
         *out_window_id = scan.front_id;
         return SM_OK;
+    }
+}
+
+SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_exclusion(void) {
+    @autoreleasepool {
+        uint32_t bits = 0u;
+        const int32_t own_pid = 100;
+        const uint32_t border_wid = 777u;
+        const SmRect screen = { 0, 0, 1440, 900 };
+        const SmPoint pt = { 200, 200 };
+
+        /* Bit 0: hover skips own focus border at layers 0, 3, and 8 and reaches the tile behind. */
+        bool hover_skipped = true;
+        const int64_t layers[3] = { SM_LAYER_NORMAL, SM_LAYER_FLOATING, 8 };
+        for (size_t i = 0; i < 3u; i++) {
+            SmHoverScan scan = { false, false, false, false, 0u, border_wid };
+            (void)sm_hover_scan_step(&scan, pt, own_pid, &screen, 1u,
+                own_pid, border_wid, layers[i], 0.5, screen, nil, @"Spaceman");
+            (void)sm_hover_scan_step(&scan, pt, own_pid, &screen, 1u,
+                200, 42u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Editor");
+            if (!scan.found_front || !scan.front_eligible || scan.front_id != 42u) {
+                hover_skipped = false;
+            }
+        }
+        if (hover_skipped) {
+            bits |= 1u;
+        }
+
+        /* Bit 1: other own-PID layer-0 windows (Settings/Onboarding) still block hover. */
+        SmHoverScan own_ui = { false, false, false, false, 0u, border_wid };
+        (void)sm_hover_scan_step(&own_ui, pt, own_pid, &screen, 1u,
+            own_pid, 778u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Spaceman");
+        (void)sm_hover_scan_step(&own_ui, pt, own_pid, &screen, 1u,
+            200, 42u, SM_LAYER_NORMAL, 1.0, screen, nil, @"Editor");
+        if (own_ui.found_front && !own_ui.front_eligible) {
+            bits |= 2u;
+        }
+
+        /* Bit 2: sm_ws_ordinary_entry_with skips own focus border at layers 0 and 3. */
+        int32_t out_pid = 0;
+        uint32_t out_id = 0u;
+        int64_t out_layer = 0;
+        NSDictionary *border0 = @{
+            (__bridge NSString *)kCGWindowOwnerPID: @(own_pid),
+            (__bridge NSString *)kCGWindowNumber: @(border_wid),
+            (__bridge NSString *)kCGWindowLayer: @(SM_LAYER_NORMAL),
+        };
+        NSDictionary *border3 = @{
+            (__bridge NSString *)kCGWindowOwnerPID: @(own_pid),
+            (__bridge NSString *)kCGWindowNumber: @(border_wid),
+            (__bridge NSString *)kCGWindowLayer: @(SM_LAYER_FLOATING),
+        };
+        if (!sm_ws_ordinary_entry_with((__bridge CFDictionaryRef)border0, own_pid, border_wid,
+                &out_pid, &out_id, &out_layer)
+            && !sm_ws_ordinary_entry_with((__bridge CFDictionaryRef)border3, own_pid, border_wid,
+                &out_pid, &out_id, &out_layer)) {
+            bits |= 4u;
+        }
+
+        /* Bit 3: keeps other own-PID windows, foreign-PID windows, and zero border_wid. */
+        NSDictionary *otherOwn = @{
+            (__bridge NSString *)kCGWindowOwnerPID: @(own_pid),
+            (__bridge NSString *)kCGWindowNumber: @(778u),
+            (__bridge NSString *)kCGWindowLayer: @(SM_LAYER_NORMAL),
+        };
+        NSDictionary *foreign = @{
+            (__bridge NSString *)kCGWindowOwnerPID: @(200),
+            (__bridge NSString *)kCGWindowNumber: @(border_wid),
+            (__bridge NSString *)kCGWindowLayer: @(SM_LAYER_NORMAL),
+        };
+        if (sm_ws_ordinary_entry_with((__bridge CFDictionaryRef)otherOwn, own_pid, border_wid,
+                &out_pid, &out_id, &out_layer)
+            && sm_ws_ordinary_entry_with((__bridge CFDictionaryRef)foreign, own_pid, border_wid,
+                &out_pid, &out_id, &out_layer)
+            && sm_ws_ordinary_entry_with((__bridge CFDictionaryRef)border0, own_pid, 0u,
+                &out_pid, &out_id, &out_layer)) {
+            bits |= 8u;
+        }
+        return bits;
     }
 }
 
