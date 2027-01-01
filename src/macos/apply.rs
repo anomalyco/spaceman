@@ -26,6 +26,7 @@ use super::{
     observe_window, process_incarnation_matches, running_application,
 };
 
+mod desktop;
 mod focus;
 mod frame;
 
@@ -100,6 +101,7 @@ pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
 mod managed;
 mod single_window;
 
+pub use desktop::{desktop_application, focus_desktop};
 pub use focus::{focus_window, raise_window};
 use frame::apply_element;
 pub use managed::apply_managed;

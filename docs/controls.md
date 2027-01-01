@@ -56,7 +56,10 @@ switches workspaces; a closed window falls through to the next most recent live 
 Externally activating a window on a hidden workspace (via the Dock, notifications, or native
 `⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch. Closing,
 minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its workspace shown
-even when macOS hands focus to another window of the same app on a hidden workspace. Picking an
+even when macOS hands focus to another window of the same app on a hidden workspace; so does quitting
+its app, or closing the last window of an app that quits with it, when macOS activates another app
+there instead. If a close leaves nothing else to focus, Finder's desktop takes the keyboard so typing
+never reaches the hidden window (unless Finder is hidden or has a window open anywhere). Picking an
 entry in an app's own popup menu (such as Chrome's profile menu) that focuses one of its windows on
 a hidden workspace still switches there.
 `Option+Shift+Tab` (`ctl move-workspace`) moves the focused workspace to another display, promotes

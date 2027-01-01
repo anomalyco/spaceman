@@ -160,9 +160,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// the same app on a hidden workspace; so can closing it (#876), which the
     /// window server proves by no longer listing it (no snapshot proves
     /// nothing closed), or its app does while the closing animation is still
-    /// on screen (#1065). Guard that departure so focus-follow keeps the
-    /// display on the current workspace and focuses another visible window
-    /// there when one is available.
+    /// on screen (#1065). An app that quits with its last window hands focus to
+    /// another app instead (#1098). Guard that departure so focus-follow keeps
+    /// the display on the current workspace and focuses another visible window
+    /// there when one is available. When a close leaves none, the desktop takes
+    /// the keyboard so typing never reaches the hidden window.
     pub(in crate::app) fn guard_set_aside_sibling_focus(
         &mut self,
         focused: Option<&crate::PhysicalWindowId>,
@@ -172,16 +174,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
     ) -> bool {
-        let Some((previous, previous_workspace)) =
+        let (previous, previous_workspace, quit) = if let Some((previous, workspace)) =
             self.previous_shown_focus(frontmost, visible, outputs)
-        else {
+        {
+            (previous, workspace, false)
+        } else if let Some((previous, workspace)) =
+            self.quit_shown_focus(visible, outputs, server_snapshot)
+        {
+            (previous, workspace, true)
+        } else {
             return false;
         };
         if previous_workspace == focus_workspace
             || !visible
                 .iter()
                 .any(|resolved| resolved.workspace == previous_workspace)
-            || frontmost != Some(&previous.app)
+            || (!quit && frontmost != Some(&previous.app))
             || focused == Some(&previous)
             || self.parked.contains_key(&previous)
         {
@@ -242,25 +250,85 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         let fallback = mru_candidates
             .into_iter()
+            .filter(|candidate| candidates.contains(candidate))
+            .chain(candidates.iter().cloned())
             .find(|candidate| {
-                candidates.contains(candidate)
-                    && *candidate != previous
+                *candidate != previous
+                    && !(quit && candidate.app == previous.app)
                     && !self.backend.confirms_set_aside(candidate)
-            })
-            .or_else(|| {
-                candidates.into_iter().find(|candidate| {
-                    *candidate != previous && !self.backend.confirms_set_aside(candidate)
-                })
             });
-        if let Some(target) = fallback
-            && self.request_focus(&target, [focused.cloned()])
-        {
-            self.note_requested_shown_focus(&target, previous_workspace, outputs);
-            if let Some(departed) = departed {
-                self.focus.set_guard_departed(departed);
+        if let Some(target) = fallback {
+            if self.request_focus(&target, [focused.cloned()]) {
+                self.note_requested_shown_focus(&target, previous_workspace, outputs);
+                if let Some(departed) = departed {
+                    self.focus.set_guard_departed(departed);
+                }
             }
+        } else if closed && let Some(holder) = focused {
+            self.leave_focus_to_desktop(holder);
         }
         true
+    }
+
+    /// The last accepted focus and its workspace when its app has since quit,
+    /// so macOS, not the user, chose the app in front now (#1098). An app still
+    /// running keeps the front when its window closes: another app in front of
+    /// it was chosen, as from a launcher. So was one that came forward after a
+    /// key press or click since the close.
+    fn quit_shown_focus(
+        &mut self,
+        visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
+        server_snapshot: Option<&HashMap<u32, crate::Rect>>,
+    ) -> Option<(crate::PhysicalWindowId, WorkspaceId)> {
+        let (previous, workspace) = self.previous_shown_focus(None, visible, outputs)?;
+        if server_snapshot.is_none_or(|frames| frames.contains_key(&previous.window_id))
+            || !self.focus.was_listed(&previous)
+            || self.backend.is_process_running(&previous.app)
+        {
+            return None;
+        }
+        let now = self.backend.now();
+        let closed_at = self.focus.note_closed_focus(now, &previous);
+        (!self.input_since_or(now, closed_at, true)).then_some((previous, workspace))
+    }
+
+    /// Notes when the window server stops listing the last accepted focus, even
+    /// before its app quits and focus moves on, so later input counts as the
+    /// user's own choice.
+    pub(in crate::app) fn note_closed_focus(
+        &mut self,
+        server_snapshot: Option<&HashMap<u32, crate::Rect>>,
+    ) {
+        if let Some(frames) = server_snapshot
+            && let Some((shown, _)) = self.focus.shown_focus().cloned()
+            && !frames.contains_key(&shown.window_id)
+        {
+            let now = self.backend.now();
+            self.focus.note_closed_focus(now, &shown);
+        }
+    }
+
+    /// Hands the keyboard from `holder`, parked on a hidden workspace, to the
+    /// desktop. Skipped while Finder owns any window Spaceman knows, which could
+    /// come forward (or pull in its macOS desktop) instead.
+    fn leave_focus_to_desktop(&mut self, holder: &crate::PhysicalWindowId) {
+        if !self.parked.contains_key(holder) {
+            return;
+        }
+        let finder = self.backend.desktop_application();
+        let owns_window = finder.is_some_and(|finder| {
+            self.parked.keys().any(|window| window.app == finder)
+                || WorkspaceId::all_slots().any(|workspace| {
+                    self.workspaces
+                        .windows(workspace)
+                        .iter()
+                        .any(|window| window.app == finder)
+                })
+        });
+        if !owns_window && self.backend.focus_desktop(holder) {
+            log_event!("focus follow: no window left to focus; gave the keyboard to the desktop");
+        }
     }
 
     /// Whether `window` is playing its closing animation: its app answers that

@@ -36,9 +36,9 @@ use crate::{AppInstanceId, AppObservation, NativeObservation, PhysicalWindowId, 
 
 pub use apply::{
     ApplyOutcome, ApplyResult, WindowAccessError, WindowLookup, WindowRuleProbe, apply,
-    apply_managed, apply_while, focus_window, frame, is_rescuable_offscreen_window,
-    keeps_failed_handle, raise_window, set_parked_position, set_position_only, set_restore_frame,
-    warp_pointer, window_rule_probe,
+    apply_managed, apply_while, desktop_application, focus_desktop, focus_window, frame,
+    is_rescuable_offscreen_window, keeps_failed_handle, raise_window, set_parked_position,
+    set_position_only, set_restore_frame, warp_pointer, window_rule_probe,
 };
 pub use ax::{
     CLICK_THROUGH_OVERLAY_LEVEL, GHOST_OVERLAY_LEVEL, hover_window_at, mission_control_active,

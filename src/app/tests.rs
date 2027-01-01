@@ -93,6 +93,7 @@ enum BackendCall {
     WarpPointer((i32, i32)),
     DetachTab(crate::PhysicalWindowId),
     LaunchApplication(String),
+    FocusDesktop(crate::PhysicalWindowId),
 }
 
 /// What pressing "Move Tab to New Window" does in the fake app.
@@ -651,6 +652,11 @@ impl WorkspaceBackend for FakeBackend {
         }
         self.focused = Some(window.clone());
         self.frontmost = Some(window.app.clone());
+        true
+    }
+
+    fn focus_desktop(&mut self, holder: &crate::PhysicalWindowId) -> bool {
+        self.calls.push(BackendCall::FocusDesktop(holder.clone()));
         true
     }
 

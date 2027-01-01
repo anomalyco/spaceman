@@ -133,6 +133,10 @@ pub(super) struct FocusTracker {
     /// Chrome's profile menu) is never listed, so its closing is the user
     /// choosing something in it, not macOS handing focus on (#970).
     listed_focus: Vec<PhysicalWindowId>,
+    /// The last shown focus (or guarded departure) the window server stopped
+    /// listing, and when that was first seen: input after it is the user's own
+    /// choice, input before it may be what closed the window (#1098).
+    closed_focus: Option<(PhysicalWindowId, Instant)>,
     /// When focus (or an explicit workspace choice / consumed desktop click) was last
     /// established, so passive empty-desktop click detection only reacts to newer clicks.
     last_focus_at: Option<Instant>,
@@ -665,6 +669,18 @@ impl FocusTracker {
     /// a guarded departure.
     pub(super) fn was_listed(&self, window: &PhysicalWindowId) -> bool {
         self.listed_focus.contains(window)
+    }
+
+    /// Notes that the window server no longer lists `window`, keeping the time
+    /// this was first seen, and returns that time.
+    pub(super) fn note_closed_focus(&mut self, now: Instant, window: &PhysicalWindowId) -> Instant {
+        match &self.closed_focus {
+            Some((closed, since)) if closed == window => *since,
+            _ => {
+                self.closed_focus = Some((window.clone(), now));
+                now
+            }
+        }
     }
 
     pub(super) fn clear_live_shown_focus(&mut self) {
