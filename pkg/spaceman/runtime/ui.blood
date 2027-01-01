@@ -29,7 +29,7 @@ pub const HUD_MAX_TILES: u64 = 16
 pub const HUD_MAX_FLOATING: u64 = 8
 
 /// The preview space for a display of the given orientation.
-pub fn hud_preview_rect(orientation: DisplayOrientation) -> spaceman.Rect {
+priv fn hud_preview_rect(orientation: DisplayOrientation) -> spaceman.Rect {
     match orientation {
         .Landscape => HUD_PREVIEW_RECT
         .Portrait => HUD_PORTRAIT_PREVIEW_RECT

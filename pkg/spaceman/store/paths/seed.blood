@@ -3,14 +3,14 @@ namespace spaceman.store
 
 /// State files whose presence marks an existing Spaceman install so first-run seeding stays quiet.
 pub const FIRST_RUN_MARKERS: [str; 8] = [
-    "onboarding-complete"
-    "onboarding-step"
-    "paused-after-skip"
-    "workspace-state.json"
-    "parked-windows.json"
-    "window-memory.json"
-    "journal.jsonl"
-    "journal.jsonl.1"
+    ONBOARDING_COMPLETE_FILE,
+    ONBOARDING_STEP_FILE,
+    PAUSED_AFTER_SKIP_FILE,
+    WORKSPACE_STATE_FILE,
+    PARKED_WINDOWS_FILE,
+    WINDOW_MEMORY_FILE,
+    spaceman.JOURNAL_FILE,
+    spaceman.ROTATED_JOURNAL_FILE,
 ]
 
 /// Default `config.toml` seeded on a brand-new install whose layout uses Option for punctuation.

@@ -34,14 +34,15 @@ priv fn seed_missing_app_bundles(
     let complete_with_bundle = std.BTreeSet.new<spaceman.AppInstanceId>()
     let unavailable = std.BTreeSet.new<spaceman.AppInstanceId>()
     for application in observation.applications {
-        let _ = present.insert(application.app_id())
         match application {
             .Complete { app, .. } => {
+                let _ = present.insert(app.id)
                 if !app.bundle_id.is_empty() {
                     let _ = complete_with_bundle.insert(app.id)
                 }
             }
             .Unavailable { app, .. } => {
+                let _ = present.insert(app)
                 if !tracked.contains(app) {
                     let _ = unavailable.insert(app)
                 }

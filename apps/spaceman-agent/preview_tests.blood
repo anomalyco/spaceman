@@ -1,6 +1,59 @@
 /// Unit tests for the offscreen preview scene catalog and shared preview fixtures.
 namespace spaceman_agent
 
+/// Expected scene names kept in 1:1 order with `PREVIEW_SCENES`.
+priv const PREVIEW_SCENE_NAMES: [str; 49] = [
+    "status-full",
+    "status-compact",
+    "status-paused",
+    "status-portrait",
+    "hud-icons",
+    "hud-layouts",
+    "hud-empty",
+    "hud-fullscreen",
+    "hud-many",
+    "hud-scrub",
+    "hud-toast-paused",
+    "hud-toast-active",
+    "overlay",
+    "overlay-fullscreen",
+    "overlay-pinned",
+    "drag-outline",
+    "ghost-slots",
+    "focus-border",
+    "focus-dim",
+    "permission-guide-legacy",
+    "permission-guide-protected",
+    "settings-general",
+    "settings-general-light",
+    "settings-general-untrusted",
+    "settings-general-update-ready",
+    "settings-layout",
+    "settings-layout-light",
+    "settings-layout-single",
+    "settings-workspaces",
+    "settings-rules",
+    "settings-rules-dense",
+    "settings-rules-filter",
+    "settings-shortcuts",
+    "settings-shortcuts-recording",
+    "settings-activity",
+    "settings-activity-scrolled",
+    "settings-labs",
+    "settings-search",
+    "onboarding-welcome",
+    "onboarding-welcome-light",
+    "onboarding-setup",
+    "onboarding-setup-waiting",
+    "onboarding-arrange",
+    "onboarding-try-it",
+    "onboarding-try-it-done",
+    "switcher",
+    "switcher-light",
+    "switcher-multi",
+    "switcher-drag",
+]
+
 /// Exhaustive index map forcing a compile error if a new `PreviewSceneId` variant is added without
 /// updating `PREVIEW_SCENES` and `PREVIEW_SCENE_NAMES`.
 priv fn preview_scene_index(scene: PreviewSceneId) -> u64 {
@@ -76,44 +129,39 @@ test "preview_scenes_match_names_and_cover_all_variants" {
         let _ = seen_indices.insert(index)
 
         assert preview_scene_from_name(name) == .Some(scene)
-        assert build_preview_spec(name).is_some()
+        let spec = build_preview_scene(scene)
+        assert spec.width_pt > 0u32
+        assert spec.height_pt > 0u32
     }
     assert seen_names.len() == 49u64
     assert seen_indices.len() == 49u64
     assert preview_scene_from_name("unknown-scene") is .None
     assert preview_scene_from_name("all") is .None
-    assert build_preview_spec("unknown-scene") is .None
 }
 
 test "preview_onboarding_setup_standard_and_waiting_snapshots" {
-    let standard = build_preview_spec("onboarding-setup")
-    assert standard.is_some()
-    if standard is .Some(spec) {
-        if spec.scene is .Onboarding { snapshot } {
-            assert snapshot.accessibility == .Missing
-            assert snapshot.permission_list_name == "Accessibility"
-            assert snapshot.permission_waiting_hint == spaceman.macos.PermissionGuide.instructions(
-                "Accessibility",
-                .Supported,
-            )
-        } else {
-            assert false
-        }
+    let standard = build_preview_scene(.OnboardingSetup)
+    if standard.scene is .Onboarding { snapshot } {
+        assert snapshot.accessibility == .Missing
+        assert snapshot.permission_list_name == "Accessibility"
+        assert snapshot.permission_waiting_hint == spaceman.macos.PermissionGuide.instructions(
+            "Accessibility",
+            .Supported,
+        )
+    } else {
+        assert false
     }
 
-    let waiting = build_preview_spec("onboarding-setup-waiting")
-    assert waiting.is_some()
-    if waiting is .Some(spec) {
-        if spec.scene is .Onboarding { snapshot } {
-            assert snapshot.accessibility == .Waiting
-            assert snapshot.permission_list_name == spaceman.macos.PERMISSION_LIST_27_3
-            assert snapshot.permission_waiting_hint == spaceman.macos.PermissionGuide.instructions(
-                spaceman.macos.PERMISSION_LIST_27_3,
-                .Protected,
-            )
-        } else {
-            assert false
-        }
+    let waiting = build_preview_scene(.OnboardingSetupWaiting)
+    if waiting.scene is .Onboarding { snapshot } {
+        assert snapshot.accessibility == .Waiting
+        assert snapshot.permission_list_name == spaceman.macos.PERMISSION_LIST_27_3
+        assert snapshot.permission_waiting_hint == spaceman.macos.PermissionGuide.instructions(
+            spaceman.macos.PERMISSION_LIST_27_3,
+            .Protected,
+        )
+    } else {
+        assert false
     }
 }
 
@@ -127,18 +175,15 @@ test "preview_settings_default_floats_and_focus_border_invariants" {
     assert defaults[2].bundle_id == BUNDLE_SYSTEM_SETTINGS
     assert defaults[2].state == .Float
 
-    let focus = build_preview_spec("focus-border")
-    assert focus.is_some()
-    if focus is .Some(spec) {
-        if spec.scene is .FocusBorder { cues, motion } {
-            assert motion is .Full
-            if cues.border is .Some(border) {
-                assert border.window_id == 0u32
-            } else {
-                assert false
-            }
+    let focus = build_preview_scene(.FocusBorder)
+    if focus.scene is .FocusBorder { cues, motion } {
+        assert motion is .Full
+        if cues.border is .Some(border) {
+            assert border.window_id == 0u32
         } else {
             assert false
         }
+    } else {
+        assert false
     }
 }

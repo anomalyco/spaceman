@@ -604,19 +604,59 @@ test "every journal event variant round trips with exact serde omissions" {
     assert null_opts.event == .SecureInput { state: .Begin, pid: .None, app: .None, duration_ms: .None }
     assert (try JournalLine.from_json_str("{\"t\":21,\"kind\":\"diff\",\"changes\":null}")).is_err()
     assert (try JournalLine.from_json_str("{\"t\":1,\"t\":2,\"kind\":\"stop\"}")).is_err()
-    assert (try JournalLine.from_json_str("{\"t\":1,\"kind\":\"unknown\"}")).is_err()
+    let .Err(unknown_kind) = (try JournalLine.from_json_str("{\"t\":1,\"kind\":\"unknown\"}")) else {
+        assert false
+        return
+    }
+    assert unknown_kind.message.contains("unknown variant `unknown`, expected one of ")
     assert (try JournalLine.from_json_str("{\"t\":1,\"kind\":\"stop\"} {}")).is_err()
 }
 
-test "parse_lines skips blank and malformed lines including truncated tail" {
+test "parse_chunk IncludeTrailing skips blank and malformed lines and consumes unterminated tail" {
     let input = "\n  \u{00a0}\t\r\n{\"t\":1,\"kind\":\"stop\"}\r\nnot json\n{\"t\":2,\"kind\":\"marked_wrong\"}\n{\"t\":3"
-    let (lines, skipped) = JournalLine.parse_lines(input)
-    assert skipped == 2
-    assert [line.t for line in lines] == [1u64, 2u64]
+    let input_bytes = std.bytes.of_str(input)
+    let trailing = JournalLine.parse_chunk(input_bytes, .IncludeTrailing)
+    assert trailing.skipped == 2
+    assert trailing.consumed == input_bytes.len()
+    assert [line.t for line in trailing.lines] == [1u64, 2u64]
 
-    let (empty_lines, empty_skipped) = JournalLine.parse_lines("")
-    assert empty_lines.is_empty()
-    assert empty_skipped == 0
+    // CompleteOnly stops before the unterminated tail and leaves it uncounted.
+    let complete = JournalLine.parse_chunk(input_bytes, .CompleteOnly)
+    assert complete.skipped == 1
+    assert complete.consumed == input_bytes.len() - 6
+    assert [line.t for line in complete.lines] == [1u64, 2u64]
+
+    // Valid unterminated final line is parsed under IncludeTrailing and held under CompleteOnly.
+    let valid_tail = std.bytes.of_str("{\"t\":1,\"kind\":\"stop\"}\r\n{\"t\":2,\"kind\":\"marked_wrong\"}")
+    let parsed_tail = JournalLine.parse_chunk(valid_tail, .IncludeTrailing)
+    assert parsed_tail.skipped == 0
+    assert parsed_tail.consumed == valid_tail.len()
+    assert [line.t for line in parsed_tail.lines] == [1u64, 2u64]
+    let held_tail = JournalLine.parse_chunk(valid_tail, .CompleteOnly)
+    assert held_tail.skipped == 0
+    assert [line.t for line in held_tail.lines] == [1u64]
+
+    // Unterminated invalid UTF-8 is skipped and consumed under IncludeTrailing.
+    let bad_tail: Vec<u8> = []
+    bad_tail.push_str("{\"t\":1,\"kind\":\"stop\"}\r\n")
+    bad_tail.push_byte(0xff)
+    bad_tail.push_byte(0xfe)
+    let parsed_bad = JournalLine.parse_chunk(bad_tail, .IncludeTrailing)
+    assert [line.t for line in parsed_bad.lines] == [1u64]
+    assert parsed_bad.skipped == 1
+    assert parsed_bad.consumed == bad_tail.len()
+
+    // Unterminated Unicode-blank tail is consumed without incrementing skipped.
+    let blank_tail = std.bytes.of_str("{\"t\":1,\"kind\":\"stop\"}\n  \u{00a0}\t")
+    let parsed_blank = JournalLine.parse_chunk(blank_tail, .IncludeTrailing)
+    assert [line.t for line in parsed_blank.lines] == [1u64]
+    assert parsed_blank.skipped == 0
+    assert parsed_blank.consumed == blank_tail.len()
+
+    let empty = JournalLine.parse_chunk(b"", .IncludeTrailing)
+    assert empty.lines.is_empty()
+    assert empty.skipped == 0
+    assert empty.consumed == 0
 }
 
 test "parse_chunk leaves incomplete trailing lines unconsumed and skips invalid utf8" {

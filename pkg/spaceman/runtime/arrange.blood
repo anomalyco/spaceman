@@ -123,8 +123,8 @@ priv fn build_inventory(
             .Complete { app, focused, windows } => {
                 let kept: Vec<spaceman.ObservedWindow> = []
                 for window in move windows {
+                    let _ = observed.insert(window.id)
                     if !runtime.config.patch(app.bundle_id, window).is_ignored() {
-                        let _ = observed.insert(window.id)
                         kept.push(move window)
                     }
                 }
@@ -152,6 +152,9 @@ priv fn build_inventory(
     }
     parked.sort_by_key { entry => entry.0 }
     for (window, frame) in parked {
+        if stale_window_ignored(mut runtime, window, frame) == .Some(true) {
+            continue
+        }
         let resizable = runtime.workspaces.workspace_of(window).is_some()
             || runtime.workspaces.is_manual_float(window)
         if runtime_bundle_id(runtime, window.app) is .Some(bundle_id) {
@@ -319,9 +322,14 @@ priv fn undo_window_arrangement(
     let requested = park_table_len(runtime.parked)
     cancel_scratchpad_summons(mut runtime)
     departed_spaces_clear(mut runtime.space_transition.departed_layouts)
-    let failed = restore_all_parked(mut runtime)
+    let outcome = restore_all_parked_outcome(mut runtime)
     clear_restored_scratchpad(mut runtime)
-    runtime_journal_restore(mut runtime, "undo arrangement", requested, failed)
+    runtime_journal_restore(
+        mut runtime,
+        "undo arrangement",
+        requested,
+        outcome.failed + outcome.inaccessible,
+    )
     let output = match outputs {
         .Some(known) => known.union()
         .None => spaceman.Rect {}
@@ -361,7 +369,7 @@ priv fn undo_window_arrangement(
         }
     }
     flush_workspace_state(mut runtime)
-    runtime_restored(failed)
+    runtime_restored_with(outcome.failed, outcome.inaccessible)
 }
 
 /// Takes the count of windows whose original size Undo couldn't restore, once.

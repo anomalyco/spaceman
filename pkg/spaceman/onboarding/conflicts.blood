@@ -67,7 +67,11 @@ pub fn OnboardingConflict.label(conflict: OnboardingConflict) -> str {
     match conflict {
         .StageManager => "Stage Manager is on"
         .EdgeTiling => "macOS edge tiling is on"
-        .OtherWindowManager { name, .. } => "$name is running"
+        .OtherWindowManager { name, .. } => if name.is_empty() {
+            "Another app is running"
+        } else {
+            "$name is running"
+        }
     }
 }
 
@@ -148,6 +152,9 @@ pub fn OnboardingConflict.from_probe(probe: OnboardingConflict.Probe) -> Vec<Onb
     }
     let managers = std.BTreeMap.new<str, (str, i32)>()
     for app in probe.running_apps {
+        if app.pid <= 1 {
+            continue
+        }
         if OnboardingConflict.window_manager_name(app.bundle_id, app.executable) is .Some(name) {
             if managers.get_view(name).is_none() {
                 let bundle = match app.bundle_id {

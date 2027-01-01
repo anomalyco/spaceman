@@ -17,7 +17,7 @@ priv struct HudSlot {
 }
 
 /// Discardable main-thread host state shared by `LoopHost.Live`, `InputPort.Live`, and the pump
-/// loop in `main.blood`. Contains zero linear values.
+/// loop in `lifecycle.blood`. Contains zero linear values.
 pub struct MainHostState {
     priv actions: Vec<spaceman.runtime.Action>
     priv probes: Vec<spaceman.runtime.HostProbe>
@@ -30,7 +30,9 @@ pub struct MainHostState {
     priv sticky_power_off: bool
     priv sticky_active_space_changed: bool
     priv status: spaceman.macos.StatusItem.Snapshot
+    priv status_dirty: bool = false
     priv hud_config: spaceman.macos.Hud.Config
+    priv hud_config_dirty: bool = false
     priv hud_enabled: bool
     priv hud_slots: Vec<HudSlot>
     priv hud_toast_flow: spaceman.macos.Hud.Flow
@@ -111,7 +113,9 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         sticky_power_off: false
         sticky_active_space_changed: false
         status: move status
+        status_dirty: false
         hud_config
+        hud_config_dirty: false
         hud_enabled: hud_state is .On
         hud_slots: move slots
         hud_toast_flow: spaceman.macos.Hud.Flow.new(.On)
@@ -145,29 +149,41 @@ priv fn apply_status_item_quiet(
     snapshot: spaceman.macos.StatusItem.Snapshot,
 ) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
     let outcome = try spaceman.macos.Host.apply_status_item(snapshot)
+    let applied = outcome.is_ok()
     record_publish_outcome(state, log_path, .StatusItem, outcome)
+    state.with_mutex { mut s =>
+        if applied {
+            if s.status == snapshot {
+                s.status_dirty = false
+            }
+        } else {
+            s.status_dirty = true
+        }
+    }
 }
 
-/// Mutates `MainHostState.status` under the mutex, clones the snapshot only when `edit` reports a
-/// change, and calls `apply_status_item_quiet` outside the lock. Returns whether it changed.
+/// Mutates `MainHostState.status` under the mutex, clones the snapshot when `edit` reports a
+/// change or a prior apply is still dirty, and calls `apply_status_item_quiet` outside the lock.
+/// Returns whether `edit` changed the snapshot.
 priv fn update_status_item(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     log_path: str,
     edit: (mut spaceman.macos.StatusItem.Snapshot) -> bool,
 ) -> bool needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
-    let updated: Option<spaceman.macos.StatusItem.Snapshot> = state.with_mutex { mut s =>
-        if edit(mut s.status) {
+    let (changed, updated) = state.with_mutex { mut s =>
+        let edited = edit(mut s.status)
+        let next: Option<spaceman.macos.StatusItem.Snapshot> = if edited || s.status_dirty {
+            s.status_dirty = true
             .Some(s.status.clone())
         } else {
             .None
         }
+        (edited, move next)
     }
     if updated is .Some(snapshot) {
         apply_status_item_quiet(state, log_path, snapshot)
-        true
-    } else {
-        false
     }
+    changed
 }
 
 priv fn apply_hud_quiet(
@@ -175,8 +191,24 @@ priv fn apply_hud_quiet(
     log_path: str,
     command: spaceman.macos.Hud.Command,
 ) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let applied_config: Option<spaceman.macos.Hud.Config> = match command {
+        .SetConfig { config } => .Some(config)
+        _ => .None
+    }
     let outcome = try spaceman.macos.Host.apply_hud(command)
+    let applied = outcome.is_ok()
     record_publish_outcome(state, log_path, .Hud, outcome)
+    if applied_config is .Some(config) {
+        state.with_mutex { mut s =>
+            if applied {
+                if s.hud_config == config {
+                    s.hud_config_dirty = false
+                }
+            } else {
+                s.hud_config_dirty = true
+            }
+        }
+    }
 }
 
 priv fn push_host_action(

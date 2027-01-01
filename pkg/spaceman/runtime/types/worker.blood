@@ -1,0 +1,388 @@
+/// Backend apply outcomes, gesture inputs, and worker/agent message contracts for
+/// `spaceman.runtime`. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Outcome of writing a single window's frame or position.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ApplyOutcome {
+    Applied
+    Constrained
+    Gone
+    Unavailable
+    Deferred
+}
+
+/// Result of applying one managed placement (64 bytes; `outcome` stays last to fit `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ApplyResult {
+    pub window: spaceman.PhysicalWindowId
+    pub target: spaceman.Rect
+    pub actual: Option<spaceman.Rect>
+    pub outcome: ApplyOutcome
+}
+
+/// Why an Accessibility query on a single window failed.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowAccessError {
+    Gone
+    Unavailable
+}
+
+/// Visible-alpha window-server entry on layer 0, 3, or 8 for off-screen modal rescue.
+@derive(Copy, Eq, Show)
+pub struct ModalWindowCandidate {
+    pub window: spaceman.PhysicalWindowId
+    pub frame: spaceman.Rect
+    pub layer: i64
+}
+
+/// Bundle ID and optional title probed solely for local rule matching on an unobserved window.
+///
+/// Privacy invariant: `std.Show` intentionally omits `title`, and no JSON codec exists.
+@derive(Eq)
+pub struct WindowRuleProbe {
+    pub bundle_id: str
+    pub title: Option<str>
+    pub resolved: bool
+}
+
+impl std.Show for WindowRuleProbe {
+    fn show(probe: WindowRuleProbe, mut out: str) {
+        out.push("WindowRuleProbe { bundle_id: ")
+        std.Show.show(probe.bundle_id, mut out)
+        out.push(", resolved: ")
+        std.Show.show(probe.resolved, mut out)
+        out.push(" }")
+    }
+}
+
+/// Recent user input timing (seconds since last event), for focus-follow diagnostics and
+/// distinguishing a late app handoff from a user-initiated focus change.
+@derive(Copy, Show)
+pub struct RecentInput {
+    pub key_down: f64
+    pub mouse_down: f64
+    pub modifiers_changed: f64
+    pub command_held: bool
+}
+
+pub fn RecentInput.to_str(input: RecentInput) -> str {
+    let key = std.text.fmt_f64_fixed_ties_even(input.key_down, 2)
+    let click = std.text.fmt_f64_fixed_ties_even(input.mouse_down, 2)
+    let modifiers = std.text.fmt_f64_fixed_ties_even(input.modifiers_changed, 2)
+    let command = if input.command_held { "held" } else { "up" }
+    "key ${key}s ago, click ${click}s ago, modifiers ${modifiers}s ago, command $command"
+}
+
+/// Outcome of pressing an app's "Move Tab to New Window" menu item.
+@derive(Eq, Show)
+pub enum TabDetachResult {
+    Detached
+    SingleTabOrUnsupported
+    Error { message: str }
+}
+
+/// Whether a pointer gesture update is an in-flight preview or the mouse-up commit.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GesturePhase {
+    Preview
+    Commit
+}
+
+/// Axis-aligned bounding box of every pointer sample seen during a drag.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PointerBounds {
+    pub min_x: i32
+    pub max_x: i32
+    pub min_y: i32
+    pub max_y: i32
+}
+
+pub fn PointerBounds.point(point: (i32, i32)) -> PointerBounds {
+    let (x, y) = point
+    PointerBounds { min_x: x, max_x: x, min_y: y, max_y: y }
+}
+
+pub fn PointerBounds.extend(mut bounds: PointerBounds, point: (i32, i32)) {
+    let (x, y) = point
+    if x < bounds.min_x { bounds.min_x = x }
+    if x > bounds.max_x { bounds.max_x = x }
+    if y < bounds.min_y { bounds.min_y = y }
+    if y > bounds.max_y { bounds.max_y = y }
+}
+
+pub fn PointerBounds.merge(mut bounds: PointerBounds, other: PointerBounds) {
+    if other.min_x < bounds.min_x { bounds.min_x = other.min_x }
+    if other.max_x > bounds.max_x { bounds.max_x = other.max_x }
+    if other.min_y < bounds.min_y { bounds.min_y = other.min_y }
+    if other.max_y > bounds.max_y { bounds.max_y = other.max_y }
+}
+
+pub fn PointerBounds.entirely_inside(bounds: PointerBounds, rect: spaceman.Rect) -> bool {
+    bounds.min_x >= rect.x
+        && bounds.max_x < rect.x + rect.width
+        && bounds.min_y >= rect.y
+        && bounds.max_y < rect.y + rect.height
+}
+
+/// A classified window drag or resize gesture dispatched to the worker.
+@derive(Copy, Eq, Show)
+pub enum FinalGesture {
+    Drop {
+        window: spaceman.PhysicalWindowId
+        point: (i32, i32)
+        bounds: Option<PointerBounds>
+        /// When the main thread saw the button go down, so a Fullscreen Layout exit the worker ran
+        /// mid-press still owns the drag (#619).
+        pressed_at: Option<std.time.Instant>
+    }
+    Resize {
+        window: spaceman.PhysicalWindowId
+        frame: spaceman.Rect
+    }
+}
+
+pub fn FinalGesture.drop(window: spaceman.PhysicalWindowId, point: (i32, i32)) -> FinalGesture {
+    .Drop { window, point, bounds: .None, pressed_at: .None }
+}
+
+/// Command sent from the main-thread `AppLoop` to the `WorkspaceRuntime` worker.
+@derive(Eq, Show)
+pub enum WorkerCommand {
+    Action { action: spaceman.WorkerAction, outputs: DisplayOutputs }
+    Gesture { gesture: FinalGesture, phase: GesturePhase, outputs: DisplayOutputs }
+    /// Move `target` from `workspace` to `to` and focus it there (Desk Switcher `M`).
+    SwitcherBring {
+        workspace: spaceman.WorkspaceId
+        target: spaceman.SwitchWindowTarget
+        to: spaceman.WorkspaceId
+        outputs: DisplayOutputs
+    }
+    /// Move and/or float-toggle a window without switching (Desk Switcher drop or `F`).
+    SwitcherPlace { place: UiSwitcherDrop, outputs: DisplayOutputs }
+    /// Restore every parked window, onto these displays when they are known.
+    RestoreAll { outputs: Option<DisplayOutputs> }
+    /// Restore every parked window, then put back the frames the last arrangement changed.
+    UndoArrangement { outputs: Option<DisplayOutputs> }
+    /// Read the open windows, title-free, for the setup tour's plan.
+    Inventory { outputs: DisplayOutputs }
+    /// On-demand `spaceman ctl debug` snapshot.
+    Debug { outputs: Option<DisplayOutputs> }
+    /// On-demand `spaceman ctl state` or `spaceman ctl subscribe` snapshot.
+    State { outputs: Option<DisplayOutputs> }
+    /// Record a session-lock or display-sleep edge without taking an Accessibility snapshot.
+    NoteSessionLocked { at: std.time.Instant }
+    Stop
+}
+
+pub fn WorkerCommand.label(command: WorkerCommand) -> str {
+    match command {
+        .Action { action: .Retile, .. } => "retile"
+        .Action => "action"
+        .Gesture => "gesture"
+        .SwitcherBring => "switcher bring"
+        .SwitcherPlace => "switcher place"
+        .RestoreAll(_) => "restore all"
+        .UndoArrangement(_) => "undo arrangement"
+        .Inventory(_) => "inventory"
+        .Debug(_) => "debug"
+        .State => "state"
+        .NoteSessionLocked => "note session locked"
+        .Stop => "stop"
+    }
+}
+
+pub fn WorkerCommand.is_interruptible(command: WorkerCommand) -> bool {
+    match command {
+        .Action { action: .Retile, .. } | .Gesture { phase: .Preview, .. } => true
+        _ => false
+    }
+}
+
+/// Result returned from `WorkspaceRuntime.execute` to the main-thread `AppLoop`.
+@derive(Eq, Show)
+pub enum WorkerResult {
+    Status {
+        result: std.Result<CycleStatus, Error>
+        /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
+        focus_cues: UiFocusCues
+        /// Per-display HUD workspace rows when `[labs] swipe_scrub` is enabled and not
+        /// mid-drag-preview; `.None` otherwise.
+        scrub_displays: Option<Vec<UiHudEvent.Display>>
+        /// Title-free Desk Switcher snapshot when `[labs] command_tab` or `[labs] swipe_scrub` is
+        /// enabled and not mid-drag-preview; `.None` otherwise.
+        switcher: Option<UiSwitcherSnapshot>
+    }
+    Restored { failed: u64, inaccessible: u64 }
+    Inventory { inventory: spaceman.OnboardingPlan.Inventory }
+    Debug { snapshot: Option<DebugSnapshot> }
+    State { snapshot: Option<StateSnapshot> }
+    SessionLockNoted
+}
+
+/// Status produced by a completed worker action or gesture.
+@derive(Eq, Show)
+pub struct CycleStatus {
+    pub missing_frontmost_window: Option<spaceman.AppInstanceId>
+    pub close_recheck: Option<std.time.Instant>
+    pub space_hold_until: Option<std.time.Instant>
+    pub active: Vec<spaceman.WorkspaceId>
+    pub layouts: Vec<WorkspaceLayout>
+    pub menu: Vec<DisplayWorkspaces>
+    pub failed: u64
+    pub hud: Option<UiHudEvent>
+    /// What the window overlay shows, when it asked.
+    pub window_overlay: Option<UiWindowOverlay>
+    /// Drop-slot outline for an active tile drag preview, if any.
+    pub drag_outline: Option<UiDragOutline>
+    /// Reserved Ghost Slots on currently visible managed displays.
+    pub ghost_displays: Vec<UiGhostDisplay>
+    /// Title-free visible and focused workspace snapshot for distributed notifications (#1076).
+    pub workspace_snapshot: Option<WorkspaceChange.Snapshot>
+}
+
+/// One display's menu-bar status-item layout glyph descriptor.
+@derive(Eq, Show)
+pub struct WorkspaceLayout {
+    pub workspace: str
+    pub mode: UiHudEvent.Layout
+    /// On a portrait display, the glyph is tall and `mode`'s tiles use `HUD_PORTRAIT_PREVIEW_RECT`.
+    pub portrait: bool
+    /// The display's label for VoiceOver.
+    pub display: Option<str>
+}
+
+/// One workspace row in the status-item menu.
+@derive(Eq, Show)
+pub struct MenuWorkspace {
+    pub workspace: spaceman.WorkspaceId
+    pub current: bool
+    /// Process IDs of the apps with windows on the workspace, in tile order, without repeats.
+    pub apps: Vec<i32>
+}
+
+/// Workspaces shown for one display, in the order the status-item menu lists them.
+@derive(Eq, Show)
+pub struct DisplayWorkspaces {
+    pub display: str
+    /// Whether numbered workspace rows in this section bind their Option key equivalents.
+    pub bind_number_shortcuts: bool
+    pub workspaces: Vec<MenuWorkspace>
+}
+
+/// Why the agent is restoring windows and exiting.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExitIntent {
+    Quit
+    Restart
+    Update
+    Terminate
+}
+
+pub fn ExitIntent.mode_label(intent: ExitIntent) -> str {
+    match intent {
+        .Quit => "quitting"
+        .Restart => "restarting"
+        .Update => "updating"
+        .Terminate => "terminating"
+    }
+}
+
+/// Status of the macOS `SMAppService` Launch at Login item.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LoginItemStatus {
+    Disabled
+    Enabled
+    RequiresApproval
+}
+
+/// Outcome of installing a staged update.
+@derive(Eq, Show)
+pub enum InstallOutcome {
+    Installed { version: str }
+    NeedsReopen { version: str, error: str }
+}
+
+/// Main-thread snapshot of System Settings and Spaceman window focus.
+@derive(Copy, Eq, Show)
+pub struct SettingsFocus {
+    pub settings_frontmost: bool = false
+    pub spaceman_active: bool = false
+}
+
+impl std.Default for SettingsFocus {
+    fn default() -> SettingsFocus { SettingsFocus {} }
+}
+
+/// Brings Spaceman back after the user grants Accessibility in System Settings, only while
+/// System Settings is still frontmost and within `return_from_settings_window()`.
+@derive(Copy, Eq, Show)
+pub struct ReturnFromSettings {
+    priv granted_at: Option<std.time.Instant> = .None
+}
+
+impl std.Default for ReturnFromSettings {
+    fn default() -> ReturnFromSettings { ReturnFromSettings {} }
+}
+
+pub fn ReturnFromSettings.note_granted(mut tracker: ReturnFromSettings, now: std.time.Instant) {
+    tracker.granted_at = .Some(now)
+}
+
+pub fn ReturnFromSettings.is_pending(tracker: ReturnFromSettings) -> bool {
+    tracker.granted_at.is_some()
+}
+
+/// Returns `true` when Spaceman should be brought back to the front now.
+pub fn ReturnFromSettings.poll(
+    mut tracker: ReturnFromSettings,
+    now: std.time.Instant,
+    focus: SettingsFocus,
+) -> bool {
+    let .Some(granted_at) = tracker.granted_at else {
+        return false
+    }
+    let elapsed = spaceman.elapsed_since(granted_at, now)
+    if focus.spaceman_active || !spaceman.duration_le(elapsed, return_from_settings_window()) {
+        tracker.granted_at = .None
+        return false
+    }
+    if focus.settings_frontmost {
+        tracker.granted_at = .None
+        return true
+    }
+    false
+}
+
+/// Event reported by the scoped HID key tap while the Desk Switcher is open.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherTapEvent {
+    Key { key: spaceman.Switcher.Key }
+    /// macOS disabled the scoped tap (timeout or user input); close the switcher.
+    Disabled
+}
+
+/// Actions delivered to the main-thread `AppLoop`.
+@derive(Eq, Show)
+pub enum Action {
+    Worker { action: spaceman.WorkerAction }
+    /// Actions originating from the Settings window, HUD, overlays, or shared menu/CLI actions.
+    Ui { action: UiAction }
+    /// Carbon delivered the hotkey with this ID.
+    Hotkey { id: u32 }
+    /// Carbon `'SPCT'` delivered Command-Tab (`.Forward`) or Command-Shift-Tab (`.Backward`).
+    CommandTab { direction: spaceman.Switcher.Direction }
+    /// Event reported by the scoped HID key tap while the Desk Switcher is open.
+    SwitcherTap { event: SwitcherTapEvent }
+    /// Event reported by the passive keyboard tap.
+    Key { event: spaceman.KeyEvent }
+    /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
+    SwipeScrub { event: spaceman.ScrubEvent, point: (i32, i32) }
+    /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
+    ResumeAutomatic
+    OpenTarget { target: spaceman.DeepLink.Target }
+    OpenSetup
+    ToggleHud
+    Terminate
+    Restart
+}

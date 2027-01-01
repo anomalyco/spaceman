@@ -159,9 +159,15 @@ priv fn confirm_gone_outcome(
         return .Confirmed
     }
     let session_unavailable = Backend.displays_asleep() || Backend.screen_locked()
+    let is_parked = park_table_contains(runtime.parked, window)
     let server_unreadable = false
     let missing_from_server = match server_frames {
-        .Some(frames) if !frames.is_empty() => !frames.contains(window.window_id)
+        // Keep parked recovery frames while asleep or locked (matching `GoneCheck.Unreadable` and
+        // `retire_gone_absent_parked_tiles`); an unparked window omitted from a non-empty snapshot
+        // still retires, matching the oracle (#739).
+        .Some(frames) if !frames.is_empty() => {
+            !(is_parked && session_unavailable) && !frames.contains(window.window_id)
+        }
         // An empty map may stand in for an unreadable snapshot (as in `run_cycle`), so verify
         // against the same live fallback as `.None` before treating a window as absent.
         _ => {
@@ -182,7 +188,7 @@ priv fn confirm_gone_outcome(
         clear_inaccessible(mut runtime, window)
         return .Confirmed
     }
-    if park_table_contains(runtime.parked, window) {
+    if is_parked {
         if session_unavailable || server_unreadable {
             return .Unreadable
         }

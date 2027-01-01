@@ -13,6 +13,14 @@ priv const RELEASE_HAS_UNZIP_SCRIPT: str =
     "command -v unzip >/dev/null 2>&1"
 priv const RELEASE_DIR_EMPTY_SCRIPT: str =
     "test -z \"\x24(find \"\x241\" -mindepth 1 -print)\""
+priv const RELEASE_LIB_VERSION_SCRIPT: str =
+    ". \"\x241\" && shift && for v in \"\x24@\"; do if spaceman_is_release_version \"\x24v\"; then printf '1'; else printf '0'; fi; done"
+priv const RELEASE_BOOTSTRAP_REL_SCRIPT: str =
+    "set -eu\nchmod 755 \"\x242/bin/blood\" \"\x243/bin/blood\" \"\x244/bin/blood\"\norig_path=\"\x24PATH\"\n. \"\x241\"\ncd \"\x243\"\nBLOOD_BIN=./bin/blood\nexport BLOOD_BIN\nspaceman_bootstrap_blood \"\x242\" test\nfirst_bin=\"\x24SPACEMAN_BLOOD_BIN\"\nfirst_pwd=\"\x24PWD\"\nspaceman_bootstrap_blood \"\x242\" test\nrepeat_bin=\"\x24SPACEMAN_BLOOD_BIN\"\ncd \"\x244\"\nspaceman_bootstrap_blood \"\x242\" test\nsecond_bin=\"\x24SPACEMAN_BLOOD_BIN\"\nPATH=\"\x243/bin:\x24orig_path\"\nexport PATH\nBLOOD_BIN=blood\nspaceman_bootstrap_blood \"\x242\" test\nbare_bin=\"\x24SPACEMAN_BLOOD_BIN\"\ncd \"\x244\"\nPATH=\"bin:\x24orig_path\"\nexport PATH\nspaceman_bootstrap_blood \"\x242\" test\nrel_bare_bin=\"\x24SPACEMAN_BLOOD_BIN\"\nspaceman_bootstrap_blood \"\x242\" test\nrel_bare_repeat=\"\x24SPACEMAN_BLOOD_BIN\"\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"\x24first_bin\" \"\x24repeat_bin\" \"\x24second_bin\" \"\x24bare_bin\" \"\x24rel_bare_bin\" \"\x24rel_bare_repeat\" \"\x24first_pwd\"\n"
+priv const RELEASE_CHMOD_EXEC_SCRIPT: str =
+    "chmod 755 \"\x241\""
+priv const RELEASE_TOUCH_OLD_SCRIPT: str =
+    "touch -t 202001010000 \"\x24@\""
 
 @derive(Copy, Eq)
 priv enum ZipEntryKind {
@@ -399,6 +407,20 @@ test "lib.sh and validate-release.sh enforce release env pairing, SemVer, and bu
         assert leading_zero_meta.code != 0
         assert leading_zero_meta.stderr.contains("SPACEMAN_BUILD_NUMBER")
 
+        let bad_team_env = base_release_env(tmp_dir)
+        bad_team_env.push("SPACEMAN_TEAM_ID=WRONGTEAM1")
+        let bad_team = run_release_command(
+            "/bin/sh",
+            [
+                validate_path.clone(),
+                std.path.join(tmp_dir, "Spaceman.app"),
+                std.path.join(tmp_dir, "Spaceman.zip"),
+            ],
+            move bad_team_env,
+        )?
+        assert bad_team.code != 0
+        assert bad_team.stderr.contains("5NZ4Q7NXJ4")
+
         if std.os.target() is .MacOs {
             let ok_unstamped = run_validate_metadata(validate_path, tmp_dir, empty.view_of())?
             assert ok_unstamped.code == 0
@@ -560,5 +582,304 @@ test "validate-release.sh rejects traversal, absolute, outside, and symlink ZIP 
         )?
         assert clean_result.code == 0
         assert std.sys.Fs.read_text(clean_listing)? == "Spaceman.app/Contents/Info.plist\n"
+    }
+}
+
+test "install-toolchain.sh refuses SHA-256 mismatch tarball and symlink destination offline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-install-tc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = tmp.path()
+        let root = find_release_repo_root()?
+        let install_script = std.path.join(root, "scripts/install-toolchain.sh")
+
+        let bad_tarball = std.path.join(tmp_dir, "bad.tar.gz")
+        std.sys.Fs.write_atomic(bad_tarball, "not a valid pinned blood tarball\n")?
+
+        let script_tmp = std.path.join(tmp_dir, "script-tmp")
+        let install_parent = std.path.join(tmp_dir, "install-parent")
+        let dest = std.path.join(install_parent, "blood-0.0.27")
+        std.sys.Fs.make_dir_all(script_tmp)?
+        std.sys.Fs.make_dir_all(install_parent)?
+
+        let env = base_release_env(script_tmp)
+        env.push("BLOOD_INSTALL_DIR=$dest")
+        let mismatch = run_release_command(
+            "/bin/bash",
+            [install_script.clone(), "--tarball", bad_tarball.clone()],
+            move env,
+        )?
+        assert mismatch.code != 0
+        assert mismatch.stderr.contains("checksum") || mismatch.stderr.contains("sha256")
+        assert !std.sys.Fs.exists(dest)?
+
+        // EXIT trap must remove both the work directory and the staging directory.
+        let tmp_empty = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_DIR_EMPTY_SCRIPT.clone(), "_", script_tmp.clone()],
+            base_release_env(tmp_dir),
+        )?
+        assert tmp_empty.code == 0
+        let parent_empty = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_DIR_EMPTY_SCRIPT.clone(), "_", install_parent.clone()],
+            base_release_env(tmp_dir),
+        )?
+        assert parent_empty.code == 0
+
+        // Symlink BLOOD_INSTALL_DIR is refused before reading or unpacking the tarball.
+        let real_target = std.path.join(tmp_dir, "real-target")
+        let link_dest = std.path.join(tmp_dir, "link-dest")
+        std.sys.Fs.make_dir_all(real_target)?
+        std.sys.Fs.symlink(real_target, link_dest)?
+        let link_env = base_release_env(script_tmp)
+        link_env.push("BLOOD_INSTALL_DIR=$link_dest")
+        let link_result = run_release_command(
+            "/bin/bash",
+            [install_script.clone(), "--tarball", bad_tarball.clone()],
+            move link_env,
+        )?
+        assert link_result.code != 0
+        assert link_result.stderr.contains("refusing to replace symlink destination")
+    }
+}
+
+test "lib.sh spaceman_is_release_version matches release.is_version" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-semver-parity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = tmp.path()
+        let root = find_release_repo_root()?
+        let lib_path = std.path.join(root, "scripts/lib.sh")
+
+        let exact_128: str = "1.0.0-"
+        for _ in 0..122u64 {
+            exact_128.push("a")
+        }
+        assert exact_128.len() == 128
+        let over_129 = "${exact_128}a"
+        assert over_129.len() == 129
+
+        let cases = [
+            "0.0.0",
+            "0.3.11",
+            "1.2.3",
+            "1.0.0-0",
+            "1.0.0-0a",
+            "1.0.0-01a",
+            "1.0.0-0-1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-ALPHA.1",
+            "1.0.0-Beta.0A-1",
+            "1.0.0-x.7.z.92",
+            "1.0.0-x-y-z.--",
+            "9007199254740991.0.0",
+            "0.9007199254740991.0",
+            "0.0.9007199254740991",
+            "1.0.0-9007199254740991",
+            "1.0.0-9007199254740992a",
+            "9007199200000000.0.0",
+            "9007199200000008.0.0",
+            exact_128.clone(),
+            over_129.clone(),
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "v1.2.3",
+            "V1.2.3",
+            "00.0.0",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-00",
+            "1.2.3-01",
+            "1.2.3-alpha.01",
+            "1.0.0+",
+            "1.0.0+build",
+            "1.0.0+20130313144700",
+            "1.0.0-alpha+001",
+            "1.0.0-",
+            "1.0.0-.",
+            "1.0.0-a.",
+            "1.0.0-.a",
+            "1.0.0-a..b",
+            "1.0.0-a_b",
+            "9007199254740992.0.0",
+            "0.9007199254740992.0",
+            "0.0.9007199254740992",
+            "1.0.0-9007199254740992",
+            "9007199300000000.0.0",
+            "10000000000000000.0.0",
+            " 1.2.3",
+            "1.2.3 ",
+            "1.2.3\t",
+            "1.2.3\n",
+            "1.2.3\r",
+            "1. 2.3",
+            "1.2.3-a b",
+        ]
+
+        // Sanity-check key boundary expectations so parity cannot pass vacuously.
+        assert release.is_version(exact_128)
+        assert !release.is_version(over_129)
+        assert release.is_version("1.0.0-ALPHA.1")
+        assert release.is_version("9007199254740991.0.0")
+        assert !release.is_version("9007199254740992.0.0")
+        assert !release.is_version("1.0.0+build")
+
+        let args = Vec.with_capacity<str>(cases.len() + 4)
+        args.push("-c")
+        args.push(RELEASE_LIB_VERSION_SCRIPT.clone())
+        args.push("_")
+        args.push(lib_path.clone())
+        let expected_bits: str = ""
+        for candidate in cases {
+            args.push(candidate.clone())
+            if release.is_version(candidate) {
+                expected_bits.push("1")
+            } else {
+                expected_bits.push("0")
+            }
+        }
+        let result = run_release_command("/bin/sh", args.view_of(), base_release_env(tmp_dir))?
+        assert result.code == 0
+        assert result.stdout == expected_bits
+    }
+}
+
+test "lib.sh spaceman_bootstrap_blood resolves relative and bare BLOOD_BIN from outside repo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-rel-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = std.sys.Fs.resolve(tmp.path())?
+        let root = find_release_repo_root()?
+        let abs_lib = std.sys.Fs.resolve(std.path.join(root, "scripts/lib.sh"))?
+
+        let fake_repo = std.path.join(tmp_dir, "repo")
+        let outside_a = std.path.join(tmp_dir, "outside-a")
+        let outside_b = std.path.join(tmp_dir, "outside-b")
+        let repo_bin_dir = std.path.join(fake_repo, "bin")
+        let bin_a_dir = std.path.join(outside_a, "bin")
+        let bin_b_dir = std.path.join(outside_b, "bin")
+        let log_path = std.path.join(tmp_dir, "calls.log")
+        std.sys.Fs.make_dir_all(repo_bin_dir)?
+        std.sys.Fs.make_dir_all(bin_a_dir)?
+        std.sys.Fs.make_dir_all(bin_b_dir)?
+
+        std.sys.Fs.write_atomic(std.path.join(fake_repo, "workspace.blood"), "toolchain: \"0.0.27\"\n")?
+        let repo_bin = std.path.join(repo_bin_dir, "blood")
+        let bin_a = std.path.join(bin_a_dir, "blood")
+        let bin_b = std.path.join(bin_b_dir, "blood")
+        std.sys.Fs.write_atomic(
+            repo_bin,
+            "#!/bin/sh\nprintf 'r:%s\\n' \"\x24*\" >> \"\x24FAKE_BLOOD_LOG\"\n",
+        )?
+        std.sys.Fs.write_atomic(
+            bin_a,
+            "#!/bin/sh\nprintf 'a:%s\\n' \"\x24*\" >> \"\x24FAKE_BLOOD_LOG\"\n",
+        )?
+        std.sys.Fs.write_atomic(
+            bin_b,
+            "#!/bin/sh\nprintf 'b:%s\\n' \"\x24*\" >> \"\x24FAKE_BLOOD_LOG\"\n",
+        )?
+
+        let env = base_release_env(tmp_dir)
+        env.push("FAKE_BLOOD_LOG=$log_path")
+        let result = run_release_command(
+            "/bin/sh",
+            [
+                "-c",
+                RELEASE_BOOTSTRAP_REL_SCRIPT.clone(),
+                "_",
+                abs_lib,
+                fake_repo.clone(),
+                outside_a,
+                outside_b,
+            ],
+            move env,
+        )?
+        assert result.code == 0
+        assert result.stdout == "$bin_a\n$bin_a\n$bin_b\n$bin_a\n$bin_b\n$bin_b\n$fake_repo\n"
+        assert std.sys.Fs.read_text(log_path)? == "a:--version\na:pkg fetch\nb:--version\nb:pkg fetch\na:--version\na:pkg fetch\nb:--version\nb:pkg fetch\n"
+    }
+}
+
+test "canon-check.sh falls back to .build/spaceman-dev when out/spaceman-dev is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = std.sys.Fs.resolve(tmp.path())?
+        let root = find_release_repo_root()?
+        let source_script = std.sys.Fs.read(std.path.join(root, "scripts/canon-check.sh"))?
+
+        let fake_repo = std.path.join(tmp_dir, "canon-repo")
+        let scripts_dir = std.path.join(fake_repo, "scripts")
+        let app_dir = std.path.join(fake_repo, "apps/spaceman-dev")
+        let vendor_dir = std.path.join(fake_repo, "vendor/release")
+        let build_dir = std.path.join(fake_repo, ".build")
+        let out_dir = std.path.join(fake_repo, "out")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        std.sys.Fs.make_dir_all(app_dir)?
+        std.sys.Fs.make_dir_all(vendor_dir)?
+        std.sys.Fs.make_dir_all(build_dir)?
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let fake_script = std.path.join(scripts_dir, "canon-check.sh")
+        std.sys.Fs.write(fake_script, source_script)?
+
+        let lock_file = std.path.join(fake_repo, "package.lock")
+        let app_file = std.path.join(app_dir, "main.blood")
+        let vendor_file = std.path.join(vendor_dir, "lib.blood")
+        std.sys.Fs.write_atomic(lock_file, "")?
+        std.sys.Fs.write_atomic(app_file, "")?
+        std.sys.Fs.write_atomic(vendor_file, "")?
+        let touch_res = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_TOUCH_OLD_SCRIPT.clone(), "_", lock_file, app_file, vendor_file],
+            base_release_env(tmp_dir),
+        )?
+        assert touch_res.code == 0
+
+        // Neither binary exists: fails with guidance naming both output paths.
+        let missing = run_release_command("/bin/bash", [fake_script.clone()], base_release_env(tmp_dir))?
+        assert missing.code == 1
+        assert missing.stderr.contains("out/spaceman-dev")
+        assert missing.stderr.contains(".build/spaceman-dev")
+
+        // Only .build/spaceman-dev exists: falls back to it.
+        let build_bin = std.path.join(build_dir, "spaceman-dev")
+        std.sys.Fs.write_atomic(build_bin, "#!/bin/sh\nprintf 'fallback:%s:%s\\n' \"\x241\" \"\x242\"\n")?
+        let chmod_build = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_CHMOD_EXEC_SCRIPT.clone(), "_", build_bin],
+            base_release_env(tmp_dir),
+        )?
+        assert chmod_build.code == 0
+        let fallback = run_release_command("/bin/bash", [fake_script.clone()], base_release_env(tmp_dir))?
+        assert fallback.code == 0
+        assert fallback.stdout == "fallback:canon:$fake_repo\n"
+
+        // Explicit SPACEMAN_DEV_BIN does not fall back when missing.
+        let override_env = base_release_env(tmp_dir)
+        let absent_bin = std.path.join(tmp_dir, "absent-spaceman-dev")
+        override_env.push("SPACEMAN_DEV_BIN=$absent_bin")
+        let override_res = run_release_command("/bin/bash", [fake_script.clone()], move override_env)?
+        assert override_res.code == 1
+        assert override_res.stderr.contains(absent_bin)
+
+        // When out/spaceman-dev exists, it takes precedence over .build/spaceman-dev.
+        let out_bin = std.path.join(out_dir, "spaceman-dev")
+        std.sys.Fs.write_atomic(out_bin, "#!/bin/sh\nprintf 'out:%s:%s\\n' \"\x241\" \"\x242\"\n")?
+        let chmod_out = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_CHMOD_EXEC_SCRIPT.clone(), "_", out_bin],
+            base_release_env(tmp_dir),
+        )?
+        assert chmod_out.code == 0
+        let preferred = run_release_command("/bin/bash", [fake_script], base_release_env(tmp_dir))?
+        assert preferred.code == 0
+        assert preferred.stdout == "out:canon:$fake_repo\n"
     }
 }

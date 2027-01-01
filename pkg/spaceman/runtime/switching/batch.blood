@@ -114,14 +114,7 @@ priv fn restore_incoming(
                 batch.unreachable.push(window)
             }
             other => {
-                if other is .Unavailable
-                    && park_table_contains(runtime.parked, window)
-                    && Backend.is_app_accessibility_blocked(window.app)
-                {
-                    Backend.log(
-                        "switch: skipping $window; Accessibility is blocked for its app, recovery kept",
-                    )
-                    park_table_restore_written(mut runtime.parked, window, Backend.now())
+                if skip_accessibility_blocked_restore(mut runtime, window, other, "switch") {
                     batch.unreachable.push(window)
                 } else {
                     batch.done.push(window)
@@ -186,22 +179,22 @@ priv fn park_outgoing(
                     )
                     park_table_park_issued(mut runtime.parked, window, Backend.now())
                     batch.done.push(window)
-                } else if outcome is .Unavailable
-                    && Backend.is_app_accessibility_blocked(window.app)
-                {
-                    if park_table_contains(runtime.parked, window) {
-                        Backend.log(
-                            "switch: leaving $window parked; Accessibility is blocked for its app",
-                        )
-                        park_table_park_issued(mut runtime.parked, window, Backend.now())
-                    } else {
-                        Backend.log(
-                            "switch: leaving $window unparked; Accessibility is blocked for its app",
-                        )
-                    }
                 } else {
-                    batch.stopped = .Some(.Window { window, outcome })
-                    break
+                    let prior: PriorParkState = if park_table_contains(runtime.parked, window) {
+                        .AlreadyParked
+                    } else {
+                        .NewlyAttempted
+                    }
+                    if !skip_accessibility_blocked_park(
+                        mut runtime,
+                        window,
+                        outcome,
+                        prior,
+                        "switch",
+                    ) {
+                        batch.stopped = .Some(.Window { window, outcome })
+                        break
+                    }
                 }
             }
         }
@@ -236,6 +229,9 @@ priv fn SwitchBatch.write_permits(
             let window = permit.window()
             let (sent, undo) = send_park(mut runtime, move permit)
             if sent is .Unavailable && Backend.is_app_accessibility_blocked(window.app) {
+                // Intentionally distinct from `skip_accessibility_blocked_park`: undo the consumed
+                // `ParkPermit` first, and settle only when `undo.was_parked` so an unconfirmed
+                // newly inserted record kept by `undo_park` is not marked settled.
                 let was_parked = undo.was_parked
                 let _ = undo_park(mut runtime, undo, sent)
                 if was_parked {
@@ -275,6 +271,122 @@ priv fn SwitchBatch.write_permits(
         }
     }
     discard_unmoved_permits(mut runtime, move unmoved)
+}
+
+/// Whether a blocked layout may proceed when tiles are gone or missing.
+@derive(Copy, Eq)
+priv enum GoneTilePolicy {
+    /// Proceed when at least one incoming tile of the workspace was laid out (#1025, #1031), or
+    /// when every unavailable tile is Accessibility-blocked and none are gone.
+    AllowWithLaidOutTile
+    /// Reject any gone tile; proceed only when at least one tile is unavailable and every
+    /// unavailable tile is Accessibility-blocked.
+    RejectAny
+}
+
+/// Whether at least one incoming tile of the target workspace was laid out.
+@derive(Copy, Eq)
+priv enum LaidOutTile {
+    Absent
+    Present
+}
+
+/// Result of checking whether a blocked `LayoutStatus` may proceed without rollback.
+@derive(Copy, Eq, Show)
+priv struct BlockedLayoutDecision {
+    priv can_proceed: bool
+}
+
+/// Collect unavailable windows whose app is not currently Accessibility-blocked as modal-rescue
+/// candidates. Call after rollback so any `kAXErrorAPIDisabled` change during rollback is seen.
+priv fn collect_rescue_blockers(
+    unavailable: [spaceman.PhysicalWindowId],
+) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
+    let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
+    for window in unavailable {
+        if !Backend.is_app_accessibility_blocked(window.app) {
+            rescue_blockers.push(window)
+        }
+    }
+    rescue_blockers
+}
+
+/// Decide whether a blocked layout may go ahead without rollback.
+priv fn evaluate_blocked_layout(
+    layout: LayoutStatus,
+    gone_policy: GoneTilePolicy,
+    laid_out_tile: LaidOutTile,
+) -> BlockedLayoutDecision needs { Backend } {
+    let unblocked_unavailable = !collect_rescue_blockers(layout.unavailable.view_of()).is_empty()
+    let only_ax_blocked = !layout.unavailable.is_empty()
+        && !unblocked_unavailable
+        && layout.gone.is_empty()
+    let allowed_by_policy = match gone_policy {
+        .AllowWithLaidOutTile => laid_out_tile is .Present || only_ax_blocked
+        .RejectAny => only_ax_blocked
+    }
+    BlockedLayoutDecision {
+        can_proceed: !layout.cut_short && !unblocked_unavailable && allowed_by_policy
+    }
+}
+
+/// If `outcome` is `.Unavailable` for a still-parked window whose app is Accessibility-blocked,
+/// keep its durable recovery record, mark the restore attempt written (for retry throttling and
+/// rollback cleanup), log the skip under `operation`, and return `true`.
+priv fn skip_accessibility_blocked_restore(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outcome: ApplyOutcome,
+    operation: str,
+) -> bool needs { Backend } {
+    if !(outcome is .Unavailable)
+        || !park_table_contains(runtime.parked, window)
+        || !Backend.is_app_accessibility_blocked(window.app)
+    {
+        return false
+    }
+    Backend.log(
+        "$operation: skipping $window; Accessibility is blocked for its app, recovery kept",
+    )
+    park_table_restore_written(mut runtime.parked, window, Backend.now())
+    true
+}
+
+/// Whether a window already held a durable park record before a failed park attempt.
+@derive(Copy, Eq)
+priv enum PriorParkState {
+    AlreadyParked
+    NewlyAttempted
+}
+
+/// If `outcome` is `.Unavailable` for a window whose app is Accessibility-blocked, log whether
+/// the window stays parked or unparked under `operation`, settle a prior park record
+/// (`prior is .AlreadyParked`) via `park_table_park_issued`, and return `true`.
+///
+/// Used where no `ParkUndo` is held (`park_outgoing`'s `plan_park` phase and
+/// `MoveRollback.park_displaced_workspace` after `park_window_with_capture`). Callers capture
+/// `prior` before attempting a park so an unconfirmed newly inserted record kept by `undo_park`
+/// is logged as `parked` without being marked settled. `SwitchBatch.write_permits` intentionally
+/// stays separate because it must run `undo_park` for its consumed `ParkPermit` first.
+priv fn skip_accessibility_blocked_park(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outcome: ApplyOutcome,
+    prior: PriorParkState,
+    operation: str,
+) -> bool needs { Backend } {
+    if !(outcome is .Unavailable) || !Backend.is_app_accessibility_blocked(window.app) {
+        return false
+    }
+    if park_table_contains(runtime.parked, window) {
+        Backend.log("$operation: leaving $window parked; Accessibility is blocked for its app")
+        if prior is .AlreadyParked {
+            park_table_park_issued(mut runtime.parked, window, Backend.now())
+        }
+    } else {
+        Backend.log("$operation: leaving $window unparked; Accessibility is blocked for its app")
+    }
+    true
 }
 
 /// Whether `rollback_revealed_windows` logs non-`.Applied` re-park outcomes.

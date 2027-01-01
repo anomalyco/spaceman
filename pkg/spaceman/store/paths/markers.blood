@@ -147,27 +147,41 @@ pub fn take_paused_after_update_at(
     build_version: str,
 ) -> bool needs { std.sys.Fs } {
     let marker = std.path.join(directory, PAUSED_AFTER_UPDATE_FILE)
-    let .Ok(meta) = try std.sys.Fs.lstat(marker) else {
-        return false
-    }
-    if meta.kind is .Symlink {
-        match try std.sys.Fs.remove(marker) {
-            .Ok(_) | .Err(_) => {}
+    let opened = try std.sys.Fs.open(marker, .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(handle) => handle
+        .Err(error) => {
+            if error.kind is .Other { code } && code == std.os.ELOOP {
+                match try std.sys.Fs.remove(marker) {
+                    .Ok(_) | .Err(_) => {}
+                }
+            } else if error.kind is .Denied {
+                if (try std.sys.Fs.lstat(marker)) is .Ok(meta) && meta.kind is .File {
+                    match try std.sys.Fs.remove(marker) {
+                        .Ok(_) | .Err(_) => {}
+                    }
+                }
+            }
+            return false
         }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(meta) = try std.sys.Fs.stat_fd(fd) else {
         return false
     }
     if !(meta.kind is .File) {
         return false
     }
-    let raw: Option<Vec<u8>> = if meta.len <= PAUSED_AFTER_UPDATE_MAX_BYTES + 1 {
-        (try std.sys.Fs.read(marker)).ok()
+    let max_bytes = PAUSED_AFTER_UPDATE_MAX_BYTES + 1
+    let raw: Option<std.bytes.Bytes> = if meta.len <= max_bytes {
+        (try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)).ok()
     } else {
         .None
     }
     match try std.sys.Fs.remove(marker) {
         .Ok(_) | .Err(_) => {}
     }
-    let .Some(bytes) = raw else {
+    let .Some(bytes) = move raw else {
         return false
     }
     let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else {
@@ -204,7 +218,7 @@ pub fn read_onboarding_step_at(
     directory: str,
 ) -> Option<spaceman.OnboardingStep> needs { std.sys.Fs } {
     let path = onboarding_step_path_at(directory)
-    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Ok(.Some(bytes)) = try read_optional_bytes(path) else { return .None }
     let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
     spaceman.OnboardingStep.parse_saved(text)
 }

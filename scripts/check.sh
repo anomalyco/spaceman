@@ -65,6 +65,21 @@ elif [ "$(uname -s)" = "Linux" ]; then
     done
 fi
 
+if [ -n "${SPACEMAN_ORACLE:-}" ]; then
+    case "$SPACEMAN_ORACLE" in
+        /*) ;;
+        *)
+            oracle_dir="$(dirname -- "$SPACEMAN_ORACLE")"
+            if [ -d "$oracle_dir" ] && resolved_dir="$(CDPATH='' cd -- "$oracle_dir" 2>/dev/null && pwd)"; then
+                SPACEMAN_ORACLE="${resolved_dir%/}/$(basename -- "$SPACEMAN_ORACLE")"
+            else
+                SPACEMAN_ORACLE="${PWD%/}/$SPACEMAN_ORACLE"
+            fi
+            export SPACEMAN_ORACLE
+            ;;
+    esac
+fi
+
 # shellcheck source=scripts/lib.sh
 . "$root/scripts/lib.sh"
 spaceman_bootstrap_blood "$root" "check.sh"

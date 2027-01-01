@@ -3001,3 +3001,282 @@ test "switching: window_is_alive ignores AX gone during sleep or lock when windo
         assert !window_is_alive(mut runtime, win, mut cache)
     }
 }
+
+/// Test-only `PendingLaunch` constructor shared across `spaceman.runtime` test files.
+priv fn pending_launch_unreserved(
+    bundle_id: str,
+    workspace: spaceman.WorkspaceId,
+    launched_at: std.time.Instant,
+) -> PendingLaunch {
+    PendingLaunch {
+        bundle_id: bundle_id.clone()
+        workspace
+        launched_at
+        order: 0
+        ghost_slot: .None
+        satisfied: false
+        claimant: .None
+    }
+}
+
+test "move_workspace: failed persist_workspace_monitor does not pollute focus history" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let secondary_frame = outputs.displays()[1].frame
+        let one = spaceman.WorkspaceId.one()
+        let two = spaceman.WorkspaceId.two()
+        let six = spaceman.WorkspaceId.six()
+        let w1 = test_window(10)
+        let w2 = test_window(20)
+        let w6 = test_window(30)
+        let w2_normal = test_frame(80)
+
+        // Non-empty history stays untouched when persisting the new monitor assignment fails.
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.fail_persist_workspace_monitor = true
+            s.frames.insert(w1, outputs.main().frame)
+            s.frames.insert(w2, test_main_parked_frame(w2_normal))
+            s.frames.insert(w6, secondary_frame)
+        }
+        let runtime = test_runtime_with_parked([(w2, w2_normal)])
+        test_bind(mut runtime, one, w1)
+        test_bind(mut runtime, two, w2)
+        test_bind(mut runtime, six, w6)
+        record_focused_workspace(mut runtime, two)
+        record_focused_workspace(mut runtime, six)
+        let history_before = focus_tracker_history(runtime.focus)
+        assert history_before == WorkspaceHistory { current: .Some(six), previous: .Some(two) }
+
+        assert (try move_workspace_to_display(mut runtime, .Next, outputs.clone())) is .Err(_)
+        assert focus_tracker_history(runtime.focus) == history_before
+        assert runtime.workspaces.assignment(one) == .Main
+
+        // Empty history stays empty on failure, then seeds from the source lane's previous
+        // workspace (not the displaced target workspace) once persistence succeeds.
+        Backend.TestControl.reset_state()
+        fake_update_state { mut s =>
+            s.focused = .Some(w1)
+            s.fail_persist_workspace_monitor = true
+            s.frames.insert(w1, outputs.main().frame)
+            s.frames.insert(w2, test_main_parked_frame(w2_normal))
+            s.frames.insert(w6, secondary_frame)
+        }
+        let fresh = test_runtime_with_parked([(w2, w2_normal)])
+        test_bind(mut fresh, one, w1)
+        test_bind(mut fresh, two, w2)
+        test_bind(mut fresh, six, w6)
+        fresh.workspaces.set_previous(.Main, two)
+        assert focus_tracker_history(fresh.focus)
+            == WorkspaceHistory { current: .None, previous: .None }
+
+        assert (try move_workspace_to_display(mut fresh, .Next, outputs.clone())) is .Err(_)
+        assert focus_tracker_history(fresh.focus)
+            == WorkspaceHistory { current: .None, previous: .None }
+
+        fake_update_state { mut s => s.fail_persist_workspace_monitor = false }
+        assert (try move_workspace_to_display(mut fresh, .Next, outputs)) is .Ok(_)
+        assert focus_tracker_history(fresh.focus)
+            == WorkspaceHistory { current: .Some(one), previous: .Some(two) }
+    }
+}
+
+test "switching: evaluate_blocked_layout respects GoneTilePolicy and collects rescue blockers" {
+    provide { Backend.Memory } {
+        let blocked = SwitchingSuite.app_window(10, 10)
+        let hung_a = SwitchingSuite.app_window(20, 20)
+        let hung_b = SwitchingSuite.app_window(30, 30)
+        let gone = SwitchingSuite.app_window(40, 40)
+        fake_update_state { mut s =>
+            let _ = s.accessibility_blocked.insert(blocked.app)
+        }
+
+        // Only Accessibility-blocked unavailable tiles: both policies proceed with no blockers.
+        let only_blocked = LayoutStatus {
+            failed: 1
+            blocked: true
+            cut_short: false
+            deferred: false
+            gone: []
+            unavailable: [blocked]
+        }
+        let allow_only = evaluate_blocked_layout(only_blocked, .AllowWithLaidOutTile, .Absent)
+        assert allow_only.can_proceed
+        let reject_only = evaluate_blocked_layout(only_blocked, .RejectAny, .Absent)
+        assert reject_only.can_proceed
+        assert collect_rescue_blockers(only_blocked.unavailable.view_of()).is_empty()
+
+        // Gone tile only: proceeds strictly under AllowWithLaidOutTile when another tile laid out.
+        let gone_only = LayoutStatus {
+            failed: 1
+            blocked: true
+            cut_short: false
+            deferred: false
+            gone: [gone]
+            unavailable: []
+        }
+        assert evaluate_blocked_layout(gone_only, .AllowWithLaidOutTile, .Present).can_proceed
+        assert !evaluate_blocked_layout(gone_only, .AllowWithLaidOutTile, .Absent).can_proceed
+        assert !evaluate_blocked_layout(gone_only, .RejectAny, .Present).can_proceed
+        assert !evaluate_blocked_layout(gone_only, .RejectAny, .Absent).can_proceed
+
+        // Gone tile alongside an Accessibility-blocked tile: still requires a laid-out tile and
+        // is rejected by RejectAny.
+        let gone_and_blocked = LayoutStatus {
+            failed: 2
+            blocked: true
+            cut_short: false
+            deferred: false
+            gone: [gone]
+            unavailable: [blocked]
+        }
+        let allow_gone_blocked =
+            evaluate_blocked_layout(gone_and_blocked, .AllowWithLaidOutTile, .Present)
+        assert allow_gone_blocked.can_proceed
+        assert collect_rescue_blockers(gone_and_blocked.unavailable.view_of()).is_empty()
+        assert !evaluate_blocked_layout(gone_and_blocked, .AllowWithLaidOutTile, .Absent).can_proceed
+        assert !evaluate_blocked_layout(gone_and_blocked, .RejectAny, .Present).can_proceed
+
+        // Empty gone and unavailable lists: RejectAny never accepts; AllowWithLaidOutTile requires
+        // a laid-out tile.
+        let empty_blocked = LayoutStatus {
+            failed: 0
+            blocked: true
+            cut_short: false
+            deferred: false
+            gone: []
+            unavailable: []
+        }
+        assert !evaluate_blocked_layout(empty_blocked, .RejectAny, .Present).can_proceed
+        assert !evaluate_blocked_layout(empty_blocked, .AllowWithLaidOutTile, .Absent).can_proceed
+        assert evaluate_blocked_layout(empty_blocked, .AllowWithLaidOutTile, .Present).can_proceed
+
+        // Mixed blocked and unblocked unavailable tiles: both policies reject and return only the
+        // unblocked windows as modal-rescue candidates in order.
+        let mixed = LayoutStatus {
+            failed: 3
+            blocked: true
+            cut_short: false
+            deferred: false
+            gone: []
+            unavailable: [hung_a, blocked, hung_b]
+        }
+        let expected_blockers: Vec<spaceman.PhysicalWindowId> = [hung_a, hung_b]
+        let allow_mixed = evaluate_blocked_layout(mixed, .AllowWithLaidOutTile, .Present)
+        assert !allow_mixed.can_proceed
+        let reject_mixed = evaluate_blocked_layout(mixed, .RejectAny, .Present)
+        assert !reject_mixed.can_proceed
+        assert collect_rescue_blockers(mixed.unavailable.view_of()) == expected_blockers
+
+        // Cut-short layout always rejects, even when every unavailable tile is blocked.
+        let cut_short = LayoutStatus {
+            failed: 1
+            blocked: true
+            cut_short: true
+            deferred: false
+            gone: []
+            unavailable: [blocked]
+        }
+        assert !evaluate_blocked_layout(cut_short, .AllowWithLaidOutTile, .Present).can_proceed
+        assert !evaluate_blocked_layout(cut_short, .RejectAny, .Present).can_proceed
+    }
+}
+
+test "switching: accessibility-blocked restore and park skip helpers preserve recovery state" {
+    provide { Backend.Memory } {
+        let blocked_parked = SwitchingSuite.app_window(10, 10)
+        let blocked_unparked = SwitchingSuite.app_window(10, 11)
+        let unblocked_parked = SwitchingSuite.app_window(20, 20)
+        let original = test_frame(100)
+        let runtime = test_runtime_with_parked([
+            (blocked_parked, original),
+            (unblocked_parked, original),
+        ])
+        fake_update_state { mut s =>
+            let _ = s.accessibility_blocked.insert(blocked_parked.app)
+        }
+
+        // Restore skip rejects non-Unavailable, unparked, and unblocked windows.
+        assert !skip_accessibility_blocked_restore(mut runtime, blocked_parked, .Applied, "switch")
+        assert !skip_accessibility_blocked_restore(mut runtime, blocked_parked, .Gone, "switch")
+        assert !skip_accessibility_blocked_restore(
+            mut runtime,
+            blocked_unparked,
+            .Unavailable,
+            "switch",
+        )
+        assert !skip_accessibility_blocked_restore(
+            mut runtime,
+            unblocked_parked,
+            .Unavailable,
+            "switch",
+        )
+        assert !park_table_is_restoring(runtime.parked, blocked_parked)
+        assert !park_table_is_restoring(runtime.parked, unblocked_parked)
+
+        // Restore skip keeps the recovery record and marks the restore attempt written.
+        assert skip_accessibility_blocked_restore(
+            mut runtime,
+            blocked_parked,
+            .Unavailable,
+            "move-workspace",
+        )
+        assert park_table_get(runtime.parked, blocked_parked) == .Some(original)
+        assert park_table_is_restoring(runtime.parked, blocked_parked)
+
+        // Park skip rejects non-Unavailable and unblocked windows.
+        assert !skip_accessibility_blocked_park(
+            mut runtime,
+            blocked_parked,
+            .Applied,
+            .AlreadyParked,
+            "switch",
+        )
+        assert !skip_accessibility_blocked_park(
+            mut runtime,
+            unblocked_parked,
+            .Unavailable,
+            .AlreadyParked,
+            "switch",
+        )
+
+        // Park skip does not settle a newly attempted record kept after a failed park, settles an
+        // already-parked blocked window, and leaves an unparked one unparked.
+        assert skip_accessibility_blocked_park(
+            mut runtime,
+            blocked_parked,
+            .Unavailable,
+            .NewlyAttempted,
+            "move-workspace",
+        )
+        assert park_table_is_restoring(runtime.parked, blocked_parked)
+        assert skip_accessibility_blocked_park(
+            mut runtime,
+            blocked_parked,
+            .Unavailable,
+            .AlreadyParked,
+            "move-workspace",
+        )
+        assert park_table_get(runtime.parked, blocked_parked) == .Some(original)
+        assert !park_table_is_restoring(runtime.parked, blocked_parked)
+        assert skip_accessibility_blocked_park(
+            mut runtime,
+            blocked_unparked,
+            .Unavailable,
+            .NewlyAttempted,
+            "switch",
+        )
+        assert !park_table_contains(runtime.parked, blocked_unparked)
+
+        let logs = fake_inspect_state { s => s.logs.clone() }
+        assert logs.any { line =>
+            line.contains("move-workspace: skipping") && line.contains("recovery kept")
+        }
+        assert logs.any { line =>
+            line.contains("move-workspace: leaving") && line.contains(" parked;")
+        }
+        assert logs.any { line =>
+            line.contains("switch: leaving") && line.contains("unparked;")
+        }
+    }
+}

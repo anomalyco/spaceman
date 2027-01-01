@@ -14,6 +14,19 @@ priv struct HostTestSpyState {
     priv fail_overlay: bool
     priv key_tap_calls: u64
     priv fail_key_tap: bool
+    priv last_hud_config: Option<spaceman.macos.Hud.Config> = .None
+    priv hud_set_config_calls: u64 = 0u64
+    priv hud_menu_calls: u64 = 0u64
+    priv fail_hud_menu: bool = false
+    priv arm_outcome: Option<spaceman.macos.CommandTab.ArmOutcome> = .None
+    priv arm_calls: u64 = 0u64
+    priv disarm_calls: u64 = 0u64
+    priv fail_disarm: bool = false
+    priv watchdog_status: spaceman.macos.SymbolicGuard.WatchdogStatus = .Gone
+    priv switcher_hide_calls: u64 = 0u64
+    priv refresh_apps_calls: u64 = 0u64
+    priv terminate_replies: Vec<spaceman.macos.TerminateReply> = []
+    priv force_exit_codes: Vec<i32> = []
 }
 
 priv fn host_test_spy_state_new() -> HostTestSpyState {
@@ -46,9 +59,13 @@ priv layer Host.TestSpy(
         fail spaceman.macos.Error.unsupported()
     }
     fn terminate_allow_next() {}
-    fn terminate_reply(_reply: spaceman.macos.TerminateReply) {}
+    fn terminate_reply(reply: spaceman.macos.TerminateReply) {
+        state.with_mutex { mut s => s.terminate_replies.push(reply) }
+    }
     fn terminate_cancel() {}
-    fn force_exit(_code: i32) {}
+    fn force_exit(code: i32) {
+        state.with_mutex { mut s => s.force_exit_codes.push(code) }
+    }
     fn bundle_id() -> str fails { spaceman.macos.Error } {
         fail spaceman.macos.Error.unsupported()
     }
@@ -82,7 +99,9 @@ priv layer Host.TestSpy(
     }
     fn events_start() fails { spaceman.macos.Error } {}
     fn events_stop() {}
-    fn events_refresh_apps() {}
+    fn events_refresh_apps() {
+        state.with_mutex { mut s => s.refresh_apps_calls += 1u64 }
+    }
     fn events_invalidate() {}
     fn post_workspace_changed(
         _change: spaceman.runtime.WorkspaceChange,
@@ -125,10 +144,27 @@ priv layer Host.TestSpy(
     fn arm_command_tab(
         _marker_path: str,
     ) -> spaceman.macos.CommandTab.ArmOutcome fails { spaceman.macos.Error } {
-        fail spaceman.macos.Error.unsupported()
+        let outcome = state.with_mutex { mut s =>
+            s.arm_calls += 1u64
+            s.arm_outcome
+        }
+        match outcome {
+            .Some(value) => value
+            .None => fail spaceman.macos.Error.unsupported()
+        }
     }
-    fn disarm_command_tab() fails { spaceman.macos.Error } {}
-    fn command_tab_watchdog_status() -> spaceman.macos.SymbolicGuard.WatchdogStatus { .Gone }
+    fn disarm_command_tab() fails { spaceman.macos.Error } {
+        let should_fail = state.with_mutex { mut s =>
+            s.disarm_calls += 1u64
+            s.fail_disarm
+        }
+        if should_fail {
+            fail spaceman.macos.Error.unsupported()
+        }
+    }
+    fn command_tab_watchdog_status() -> spaceman.macos.SymbolicGuard.WatchdogStatus {
+        state.with_mutex { s => s.watchdog_status }
+    }
     fn set_command_tab_tap(_state: spaceman.ToggleState) fails { spaceman.macos.Error } {}
     fn recover_command_tab(
         _marker_path: str,
@@ -158,10 +194,24 @@ priv layer Host.TestSpy(
             fail spaceman.macos.Error.unsupported()
         }
     }
-    fn apply_hud(_command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
+    fn apply_hud(command: spaceman.macos.Hud.Command) fails { spaceman.macos.Error } {
+        let set_config: Option<spaceman.macos.Hud.Config> = match command {
+            .SetConfig { config } => .Some(config)
+            _ => .None
+        }
+        let is_menu = command is .ShowAppMenu
         let should_fail = state.with_mutex { mut s =>
             s.hud_calls += 1u64
-            s.fail_hud
+            if set_config is .Some(config) {
+                s.hud_set_config_calls += 1u64
+                if !s.fail_hud {
+                    s.last_hud_config = .Some(config)
+                }
+            }
+            if is_menu {
+                s.hud_menu_calls += 1u64
+            }
+            s.fail_hud || (is_menu && s.fail_hud_menu)
         }
         if should_fail {
             fail spaceman.macos.Error.unsupported()
@@ -198,8 +248,12 @@ priv layer Host.TestSpy(
         _command: spaceman.macos.OnboardingWindow.Command,
     ) fails { spaceman.macos.Error } {}
     fn apply_switcher(
-        _command: spaceman.macos.SwitcherWindow.Command,
-    ) fails { spaceman.macos.Error } {}
+        command: spaceman.macos.SwitcherWindow.Command,
+    ) fails { spaceman.macos.Error } {
+        if command is .Hide {
+            state.with_mutex { mut s => s.switcher_hide_calls += 1u64 }
+        }
+    }
     fn onboarding_is_key() -> bool { false }
     fn read_onboarding_conflicts(
     ) -> Vec<spaceman.macos.OnboardingWindow.Conflict> fails { spaceman.macos.Error } {
@@ -232,6 +286,8 @@ priv struct HostPlatformSpyState {
     priv login_status_calls: u64
     priv login_set_calls: u64
     priv secure_input: bool
+    priv restore_outcome: Option<spaceman.macos.CommandTabRestore> = .None
+    priv restore_calls: u32 = 0u32
 }
 
 priv fn host_platform_spy_state_new() -> HostPlatformSpyState {
@@ -282,7 +338,14 @@ priv layer Platform.HostTestSpy(
     }
     fn command_tab_enabled() -> Option<bool> { .None }
     fn restore_command_tab() -> spaceman.macos.CommandTabRestore fails { spaceman.macos.Error } {
-        fail spaceman.macos.Error.unsupported()
+        let outcome = state.with_mutex { mut s =>
+            s.restore_calls += 1u32
+            s.restore_outcome
+        }
+        match outcome {
+            .Some(value) => value
+            .None => fail spaceman.macos.Error.unsupported()
+        }
     }
     fn process_alive(_pid: u32) -> bool { false }
     fn launch_application(_bundle_id: str) -> bool { false }
@@ -1808,5 +1871,959 @@ test "ensure_config_file_exists_follows_existing_and_dangling_symlinks" {
         ensure_config_file_exists(dangling_link)?
         assert std.sys.Fs.lstat(dangling_link)?.kind is .Symlink
         assert (test_read_text(dangling_target) ?? "") == "version = 1\n"
+    }
+}
+
+/// Deterministic monotonic clock advancing by `step_ns` on every `now()` call for zero-sleep
+/// shutdown-deadline tests.
+priv layer Clock.HostTestStep(step_ns: u64): std.sys.Clock {
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(1_000_000_000u64)
+    defer release_atomic_u64(move cursor)
+
+    fn now() -> u64 {
+        cursor.with { cell =>
+            let current = cell.load(.Relaxed)
+            cell.store(current + step_ns, .Relaxed)
+            current
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn loop_host_test_disabled_updater_init(
+    paths: AgentPaths,
+    now: std.time.Instant,
+) -> Updater.Init {
+    Updater.Init {
+        eligibility: .Disabled { status: .SourceBuild }
+        version: VERSION
+        bundle_path: ""
+        exe_path: ""
+        updates_dir: paths.updates_dir.clone()
+        agent_log: paths.agent_log.clone()
+        host_os: spaceman.macos.OsVersion { major: 15u32, minor: 0u32, patch: 0u32 }
+        started_at: now
+        has_path_override: true
+    }
+}
+
+priv fn release_test_shutdown_ends(move ends: AgentShutdownEnds) {
+    let AgentShutdownEnds {
+        control_stop,
+        control_done,
+        control_waker,
+        control_reply_tx,
+        probe_stop,
+        probe_done,
+        probe_req_tx,
+        worker_cmd_tx,
+        worker_done,
+        writer_done,
+    } = move ends
+    std.sync.Sink.release(move worker_cmd_tx)
+    std.sync.Sink.release(move probe_req_tx)
+    std.sync.Sink.release(move control_reply_tx)
+    std.sys.Waker.release(move control_waker)
+    std.sync.Shared.release_atomic(move control_stop)
+    std.sync.Shared.release_atomic(move control_done)
+    std.sync.Shared.release_atomic(move probe_stop)
+    std.sync.Shared.release_atomic(move probe_done)
+    std.sync.Shared.release_atomic(move worker_done)
+    std.sync.Shared.release_atomic(move writer_done)
+}
+
+test "loop_host_live_command_tab_guard_restore_and_watchdog" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-ctab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+        defer spaceman.control.Server.shutdown(move server)
+
+        let now = monotonic_now()
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move state)
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        defer std.sync.Shared.release_mutex(move platform_spy)
+
+        let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+        defer std.sync.Channel.release(move worker_cmd_rx)
+        let worker_res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+        let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        defer std.sync.Channel.release(move control_reply_rx)
+        let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+        defer std.sync.Channel.release(move probe_req_rx)
+        let has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+
+        let loop_init = LoopHostInit {
+            paths: paths.clone()
+            state: state.share()
+            worker_tx: worker_cmd_rx.sink()
+            worker_rx: move worker_res_rx
+            control_rx: move control_req_rx
+            control_reply_tx: control_reply_rx.sink()
+            control_waker: move waker
+            control_has_subscribers: move has_subscribers
+            probe_req_tx: probe_req_rx.sink()
+        }
+        let updater_init = loop_host_test_disabled_updater_init(paths, now)
+        let host_for_layer = host_spy.share()
+        let platform_for_layer = platform_spy.share()
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_for_layer),
+        } {
+            provide { Updater.Live(move updater_init) } {
+                provide { LoopHost.Live(move loop_init) } {
+                    // Non-armed outcomes map to `.Input` failures without latching ownership.
+                    host_spy.with_mutex { mut s => s.arm_outcome = .Some(.AlreadyDisabled) }
+                    let already_err = (try spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)).err()
+                    assert already_err is .Some(err) && err.kind is .Input
+                    assert !(state.with_mutex { s => s.command_tab_guard.is_armed() })
+
+                    host_spy.with_mutex { mut s => s.arm_outcome = .Some(.Unavailable) }
+                    let unavail_err = (try spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)).err()
+                    assert unavail_err is .Some(err) && err.kind is .Input
+
+                    // Arming with unavailable tap succeeds and logs once; healthy re-sync is a no-op.
+                    host_spy.with_mutex { mut s =>
+                        s.arm_outcome = .Some(.Armed { watchdog_pid: 4242u32, tap: .Unavailable })
+                        s.watchdog_status = .Alive
+                    }
+                    let armed = spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)?
+                    assert armed == .Armed { watchdog_pid: 4242u32 }
+                    let arms_after_first = host_spy.with_mutex { s => s.arm_calls }
+                    let rearmed = spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)?
+                    assert rearmed == .Armed { watchdog_pid: 4242u32 }
+                    assert (host_spy.with_mutex { s => s.arm_calls }) == arms_after_first
+
+                    // Watchdog poll stays quiet while alive, then disarms, hides switcher, and
+                    // latches the sticky guard-lost edge once the watchdog exits.
+                    assert !poll_command_tab_watchdog(state, paths)
+                    state.with_mutex { mut s => s.switcher_open = true }
+                    host_spy.with_mutex { mut s => s.watchdog_status = .Gone }
+                    assert poll_command_tab_watchdog(state, paths)
+                    assert !(state.with_mutex { s => s.command_tab_guard.is_armed() })
+                    assert !(state.with_mutex { s => s.switcher_open })
+                    assert (host_spy.with_mutex { s => s.disarm_calls }) == 1u64
+                    assert (host_spy.with_mutex { s => s.switcher_hide_calls }) == 1u64
+                    assert spaceman.runtime.LoopHost.take_command_tab_guard_lost()
+                    assert !spaceman.runtime.LoopHost.take_command_tab_guard_lost()
+
+                    // Re-syncing `.Armed` when the watchdog already exited disarms and fails.
+                    host_spy.with_mutex { mut s =>
+                        s.arm_outcome = .Some(.Armed { watchdog_pid: 4343u32, tap: .Ready })
+                        s.watchdog_status = .Alive
+                    }
+                    assert spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)?
+                        == .Armed { watchdog_pid: 4343u32 }
+                    host_spy.with_mutex { mut s => s.watchdog_status = .Gone }
+                    let exited_err = (try spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)).err()
+                    assert exited_err is .Some(err) && err.kind is .Input
+                    assert !(state.with_mutex { s => s.command_tab_guard.is_armed() })
+                    assert (host_spy.with_mutex { s => s.disarm_calls }) == 2u64
+
+                    // Explicit `.Disarmed` clears an armed guard.
+                    host_spy.with_mutex { mut s => s.watchdog_status = .Alive }
+                    let _ = spaceman.runtime.LoopHost.sync_command_tab_guard(.Armed)?
+                    assert spaceman.runtime.LoopHost.sync_command_tab_guard(.Disarmed)? == .Disarmed
+                    assert !(state.with_mutex { s => s.command_tab_guard.is_armed() })
+                    assert (host_spy.with_mutex { s => s.disarm_calls }) == 3u64
+
+                    // `restore_command_tab` keeps the marker on `.ReadbackOff` and removes it on `.Enabled`.
+                    let marker = spaceman.store.command_tab_marker_path_at(paths.support_dir)
+                    assert test_write_text(marker, "{}\n")
+                    platform_spy.with_mutex { mut s => s.restore_outcome = .Some(.ReadbackOff) }
+                    let off_err = (try spaceman.runtime.LoopHost.restore_command_tab()).err()
+                    assert off_err is .Some(err)
+                        && err.message == spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE
+                    assert std.sys.Fs.exists(marker)?
+
+                    platform_spy.with_mutex { mut s => s.restore_outcome = .Some(.Enabled) }
+                    let restored = spaceman.runtime.LoopHost.restore_command_tab()?
+                    assert restored == spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE
+                    assert !std.sys.Fs.exists(marker)?
+                    assert (platform_spy.with_mutex { s => s.restore_calls }) == 2u32
+                    assert (host_spy.with_mutex { s => s.disarm_calls }) == 5u64
+                }
+                Updater.shutdown()
+            }
+        }
+
+        let logged = test_read_text(paths.agent_log) ?? ""
+        assert count_lines_containing(logged, "switcher key tap unavailable") == 1u64
+        assert count_lines_containing(logged, "watchdog exited; restored native") == 1u64
+    }
+}
+
+test "loop_host_live_dirty_retry_for_status_item_and_hud_config" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-dirty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+        defer spaceman.control.Server.shutdown(move server)
+
+        let now = monotonic_now()
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move state)
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+        defer std.sync.Channel.release(move worker_cmd_rx)
+        let worker_res_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerResult>()
+        let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        defer std.sync.Channel.release(move control_reply_rx)
+        let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+        defer std.sync.Channel.release(move probe_req_rx)
+        let probe_rx = std.sync.Channel.unbounded<ProbeOutput>()
+        defer std.sync.Channel.release(move probe_rx)
+        let probe_tx = probe_rx.sink()
+        defer std.sync.Sink.release(move probe_tx)
+        let has_subscribers = std.sync.Shared.new_atomic<bool>(false)
+
+        let loop_init = LoopHostInit {
+            paths: paths.clone()
+            state: state.share()
+            worker_tx: worker_cmd_rx.sink()
+            worker_rx: move worker_res_rx
+            control_rx: move control_req_rx
+            control_reply_tx: control_reply_rx.sink()
+            control_waker: move waker
+            control_has_subscribers: move has_subscribers
+            probe_req_tx: probe_req_rx.sink()
+        }
+        let updater_init = loop_host_test_disabled_updater_init(paths, now)
+        let host_for_layer = host_spy.share()
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_spy),
+        } {
+            provide { Updater.Live(move updater_init) } {
+                provide { LoopHost.Live(move loop_init) } {
+                    // Failed status-item apply keeps `status.automatic` updated and marks dirty.
+                    host_spy.with_mutex { mut s => s.fail_status = true }
+                    spaceman.runtime.LoopHost.set_status_automatic(.On)
+                    assert (state.with_mutex { s => s.status.automatic && s.status_dirty })
+                    assert (host_spy.with_mutex { s => s.status_calls == 1u64 && s.last_status.is_none() })
+
+                    // Identical update retries once healthy, clears dirty, and then deduplicates.
+                    host_spy.with_mutex { mut s => s.fail_status = false }
+                    spaceman.runtime.LoopHost.set_status_automatic(.On)
+                    assert !(state.with_mutex { s => s.status_dirty })
+                    assert (host_spy.with_mutex { s =>
+                        let applied_auto = match s.last_status {
+                            .Some(snap) => snap.automatic
+                            .None => false
+                        }
+                        s.status_calls == 2u64 && applied_auto
+                    })
+                    spaceman.runtime.LoopHost.set_status_automatic(.On)
+                    assert (host_spy.with_mutex { s => s.status_calls }) == 2u64
+
+                    // Dirty-retry through `set_status_accessibility(.On)` does not spuriously
+                    // refresh apps when `trusted` was already `true`.
+                    spaceman.runtime.LoopHost.set_status_accessibility(.On)
+                    assert (host_spy.with_mutex { s => s.refresh_apps_calls }) == 1u64
+                    host_spy.with_mutex { mut s => s.fail_status = true }
+                    spaceman.runtime.LoopHost.set_status_text("Paused")
+                    assert (state.with_mutex { s => s.status_dirty })
+                    host_spy.with_mutex { mut s => s.fail_status = false }
+                    spaceman.runtime.LoopHost.set_status_accessibility(.On)
+                    assert !(state.with_mutex { s => s.status_dirty })
+                    assert (host_spy.with_mutex { s => s.refresh_apps_calls }) == 1u64
+                    assert (host_spy.with_mutex { s =>
+                        match s.last_status {
+                            .Some(snap) => snap.status_line == .Some("Paused")
+                            .None => false
+                        }
+                    })
+
+                    // Failed `hud_config` apply retries on an identical probe and then deduplicates.
+                    host_spy.with_mutex { mut s => s.fail_hud = true }
+                    match probe_tx.send(ProbeOutput {
+                        probe: .None
+                        hud_style: .Some(.Layouts)
+                        hud_position: .Some(.Top)
+                        handled_login_requests: 0u64
+                    }) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                    drain_host_probes(state, paths, probe_rx)
+                    assert (state.with_mutex { s =>
+                        s.hud_config.style == .Layouts
+                            && s.hud_config.position == .Top
+                            && s.hud_config_dirty
+                    })
+                    assert (host_spy.with_mutex { s =>
+                        s.hud_set_config_calls == 1u64 && s.last_hud_config.is_none()
+                    })
+
+                    host_spy.with_mutex { mut s => s.fail_hud = false }
+                    match probe_tx.send(ProbeOutput {
+                        probe: .None
+                        hud_style: .Some(.Layouts)
+                        hud_position: .Some(.Top)
+                        handled_login_requests: 0u64
+                    }) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                    drain_host_probes(state, paths, probe_rx)
+                    assert !(state.with_mutex { s => s.hud_config_dirty })
+                    assert (host_spy.with_mutex { s =>
+                        s.hud_set_config_calls == 2u64
+                            && s.last_hud_config == .Some(spaceman.macos.Hud.Config {
+                                style: .Layouts
+                                position: .Top
+                                motion: .Full
+                            })
+                    })
+
+                    match probe_tx.send(ProbeOutput {
+                        probe: .None
+                        hud_style: .Some(.Layouts)
+                        hud_position: .Some(.Top)
+                        handled_login_requests: 0u64
+                    }) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                    drain_host_probes(state, paths, probe_rx)
+                    assert (host_spy.with_mutex { s => s.hud_set_config_calls }) == 2u64
+
+                    // An empty `drain_host_probes` pass also flushes a pending dirty `hud_config`.
+                    host_spy.with_mutex { mut s => s.fail_hud = true }
+                    match probe_tx.send(ProbeOutput {
+                        probe: .None
+                        hud_style: .Some(.Icons)
+                        hud_position: .Some(.Bottom)
+                        handled_login_requests: 0u64
+                    }) {
+                        .Ok(()) | .Err(_) => {}
+                    }
+                    drain_host_probes(state, paths, probe_rx)
+                    assert (state.with_mutex { s => s.hud_config_dirty })
+                    assert (host_spy.with_mutex { s => s.hud_set_config_calls }) == 3u64
+
+                    host_spy.with_mutex { mut s => s.fail_hud = false }
+                    drain_host_probes(state, paths, probe_rx)
+                    assert !(state.with_mutex { s => s.hud_config_dirty })
+                    assert (host_spy.with_mutex { s => s.hud_set_config_calls }) == 4u64
+                }
+                Updater.shutdown()
+            }
+        }
+    }
+}
+
+test "handle_hud_event_and_toast_revert_on_failed_apply" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-hud-ev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        let now = monotonic_now()
+        let state = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(now))
+        defer std.sync.Shared.release_mutex(move state)
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let ws1 = spaceman.WorkspaceId.new(1u8)?
+        let ws2 = spaceman.WorkspaceId.new(2u8)?
+
+        let host_for_layer = host_spy.share()
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        provide {
+            Host.TestSpy(move host_for_layer),
+            Platform.HostTestSpy(move platform_spy),
+        } {
+            let event = backend_test_hud_event(ws1, [backend_test_hud_display("d1", ws1)])
+            publish_hud_event(state, paths.agent_log, move event)
+            assert (state.with_mutex { s => s.hud_slots[0u64].flow.is_shown() })
+
+            // `.SwitchWorkspace` queues a UI action and requests a tick.
+            assert handle_hud_event(state, paths, .SwitchWorkspace { slot: 0u8, workspace: ws2 })
+            assert (state.with_mutex { mut s =>
+                let matched = s.actions.len() == 1u64
+                    && s.actions[0u64] == .Ui { action: .SwitchWorkspace { workspace: ws2 } }
+                s.actions.clear()
+                matched
+            })
+
+            // `.SecondaryClick` reverts `set_menu_open` when `.ShowAppMenu` fails, and keeps it
+            // held when `.ShowAppMenu` succeeds.
+            host_spy.with_mutex { mut s => s.fail_hud_menu = true }
+            assert !handle_hud_event(state, paths, .SecondaryClick {
+                slot: 0u8
+                workspace: ws1
+                x: 10.0f32
+                y: 20.0f32
+                bundle_id: "com.example.app"
+            })
+            assert (host_spy.with_mutex { s => s.hud_menu_calls }) == 1u64
+            assert !(state.with_mutex { s => s.hud_slots[0u64].flow.is_held() })
+
+            host_spy.with_mutex { mut s => s.fail_hud_menu = false }
+            assert !handle_hud_event(state, paths, .SecondaryClick {
+                slot: 0u8
+                workspace: ws1
+                x: 10.0f32
+                y: 20.0f32
+                bundle_id: "com.example.app"
+            })
+            assert (host_spy.with_mutex { s => s.hud_menu_calls }) == 2u64
+            assert (state.with_mutex { s => s.hud_slots[0u64].flow.is_held() })
+
+            assert !handle_hud_event(state, paths, .MenuClosed { slot: 0u8 })
+            assert !(state.with_mutex { s => s.hud_slots[0u64].flow.is_held() })
+
+            assert !handle_hud_event(state, paths, .HoverCapsule { slot: 0u8, hovered: true })
+            assert (state.with_mutex { s => s.hud_slots[0u64].flow.is_held() })
+            assert !handle_hud_event(state, paths, .HoverCapsule { slot: 0u8, hovered: false })
+            assert !(state.with_mutex { s => s.hud_slots[0u64].flow.is_held() })
+
+            // Failed `trigger_hud_toast` does not latch a phantom toast or dismiss workspace slots.
+            host_spy.with_mutex { mut s => s.fail_hud = true }
+            trigger_hud_toast(
+                state,
+                paths.agent_log,
+                spaceman.runtime.UiHudEvent.Toast.paused("Paused"),
+            )
+            assert (state.with_mutex { s =>
+                !s.hud_toast_flow.is_up() && s.hud_slots[0u64].flow.is_up()
+            })
+
+            host_spy.with_mutex { mut s => s.fail_hud = false }
+            trigger_hud_toast(
+                state,
+                paths.agent_log,
+                spaceman.runtime.UiHudEvent.Toast.paused("Paused"),
+            )
+            assert (state.with_mutex { s =>
+                s.hud_toast_flow.is_up() && !s.hud_slots[0u64].flow.is_up()
+            })
+
+            assert !handle_hud_event(state, paths, .DisplayDisconnected { slot: 0u8 })
+            assert (state.with_mutex { s => s.hud_slots[0u64].display_id.is_empty() })
+        }
+    }
+}
+
+test "drain_background_tasks_joins_before_lock_release_and_handles_stalls" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_host_test_socket_dir("sm-lh-drain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let log_path = std.path.join(tmp.path(), "agent.log")
+        let flushed_path = std.path.join(tmp.path(), "state.json")
+
+        // 1. Clean drain: control, probe, worker, and state writer all stop while `control.lock`
+        // remains held inside `lock_handoff` until explicitly released afterward.
+        let server = spaceman.control.Server.listen_at(sock)?
+        let waker = match try server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move server)
+                fail error
+            }
+        }
+        let (writer, writer_runner) = StateWriter.new(log_path)
+        let writer_closer = writer.closer()
+        writer.write(flushed_path, std.bytes.of_str("{\"ok\":true}\n"), "test-state")
+
+        let control_req_rx = std.sync.Channel.unbounded<spaceman.runtime.ControlRequest>()
+        let control_reply_rx = std.sync.Channel.unbounded<ControlReply>()
+        let control_reply_tx = control_reply_rx.sink()
+        let control_stop = std.sync.Shared.new_atomic<bool>(false)
+        let control_done = std.sync.Shared.new_atomic<bool>(false)
+        let lock_handoff = std.sync.Channel.new<spaceman.control.Server.Lock>(1u64)
+        let control_handoff = ControlTaskHandles.into_handoff(ControlTaskHandles {
+            server: move server
+            pump: ControlPumpHandles {
+                requests: control_req_rx.sink()
+                replies: move control_reply_rx
+                has_subscribers: std.sync.Shared.new_atomic<bool>(false)
+                ready: std.sync.Shared.new_atomic<bool>(false)
+                stop: control_stop.share()
+                log_path: log_path.clone()
+            }
+            done: control_done.share()
+        })
+
+        let probe_req_rx = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+        let probe_req_tx = probe_req_rx.sink()
+        let probe_stop = std.sync.Shared.new_atomic<bool>(false)
+        let probe_done = std.sync.Shared.new_atomic<bool>(false)
+        let worker_cmd_rx = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+        let worker_cmd_tx = worker_cmd_rx.sink()
+        let worker_done = std.sync.Shared.new_atomic<bool>(false)
+        let writer_done = std.sync.Shared.new_atomic<bool>(false)
+        let saw_stop = std.sync.Shared.new_atomic<bool>(false)
+
+        let ends = AgentShutdownEnds {
+            control_stop: control_stop.share()
+            control_done: control_done.share()
+            control_waker: move waker
+            control_reply_tx: move control_reply_tx
+            probe_stop: probe_stop.share()
+            probe_done: probe_done.share()
+            probe_req_tx: move probe_req_tx
+            worker_cmd_tx: move worker_cmd_tx
+            worker_done: worker_done.share()
+            writer_done: writer_done.share()
+        }
+
+        let host_spy = std.sync.Shared.new_mutex<HostTestSpyState>(host_test_spy_state_new())
+        defer std.sync.Shared.release_mutex(move host_spy)
+        let host_for_clean = host_spy.share()
+        let platform_clean = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        let log_for_clean = log_path.clone()
+        provide {
+            std.sys.Clock.Live,
+            Host.TestSpy(move host_for_clean),
+            Platform.HostTestSpy(move platform_clean),
+            Log.AgentFile(move log_for_clean),
+        } {
+            scope {
+                let writer_task = fork {
+                    run_state_writer(writer_runner)
+                    writer_done.with { flag => flag.store(true, .Release) }
+                }
+                let control_task = fork {
+                    run_control_task(control_handoff, lock_handoff)
+                }
+                let probe_task = fork {
+                    loop {
+                        match try probe_req_rx.recv() {
+                            .Ok(_) => {}
+                            .Err(_) => break
+                        }
+                    }
+                    probe_done.with { flag => flag.store(true, .Release) }
+                }
+                let worker_task = fork {
+                    loop {
+                        let next = try worker_cmd_rx.recv()
+                        match move next {
+                            .Ok(.Stop) => {
+                                saw_stop.with { flag => flag.store(true, .Release) }
+                                break
+                            }
+                            .Ok(_) => {}
+                            .Err(_) => break
+                        }
+                    }
+                    worker_done.with { flag => flag.store(true, .Release) }
+                }
+
+                drain_background_tasks(log_path, ends, move writer_closer)
+
+                std.tasks.Task.join_ok(move control_task)
+                std.tasks.Task.join_ok(move probe_task)
+                std.tasks.Task.join_ok(move worker_task)
+                std.tasks.Task.join_ok(move writer_task)
+            }
+        }
+
+        assert (control_done.with { f => f.load(.Acquire) })
+        assert (probe_done.with { f => f.load(.Acquire) })
+        assert (worker_done.with { f => f.load(.Acquire) })
+        assert (writer_done.with { f => f.load(.Acquire) })
+        assert (saw_stop.with { f => f.load(.Acquire) })
+        assert (test_read_text(flushed_path) ?? "") == "{\"ok\":true}\n"
+        assert (host_spy.with_mutex { s =>
+            s.terminate_replies.is_empty() && s.force_exit_codes.is_empty()
+        })
+
+        // `control.lock` is still held until `lock_handoff` is drained after joins.
+        let while_held = try spaceman.control.Server.listen_at(sock)
+        match move while_held {
+            .Ok(unexpected) => {
+                spaceman.control.Server.shutdown(move unexpected)
+                assert false
+            }
+            .Err(_) => {}
+        }
+
+        release_test_lock_handoff(move lock_handoff)
+        ControlTaskHandles.release_handoff(move control_handoff)
+        StateWriter.release(move writer)
+        StateWriter.release_runner(move writer_runner)
+        release_test_shutdown_ends(move ends)
+        std.sync.Channel.release(move control_req_rx)
+        std.sync.Channel.release(move probe_req_rx)
+        std.sync.Channel.release(move worker_cmd_rx)
+        std.sync.Shared.release_atomic(move control_stop)
+        std.sync.Shared.release_atomic(move control_done)
+        std.sync.Shared.release_atomic(move probe_stop)
+        std.sync.Shared.release_atomic(move probe_done)
+        std.sync.Shared.release_atomic(move worker_done)
+        std.sync.Shared.release_atomic(move writer_done)
+        std.sync.Shared.release_atomic(move saw_stop)
+
+        // 2. Stall handling under a stepping clock (zero real sleeping).
+        let stall_server = spaceman.control.Server.listen_at(sock)?
+        let stall_waker_1 = match try stall_server.waker() {
+            .Ok(handle) => handle
+            .Err(error) => {
+                spaceman.control.Server.shutdown(move stall_server)
+                fail error
+            }
+        }
+        let stall_waker_2 = stall_waker_1.share()
+        defer spaceman.control.Server.shutdown(move stall_server)
+
+        let stall_log = std.path.join(tmp.path(), "stall.log")
+        let host_for_stall = host_spy.share()
+        let platform_stall = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+        provide {
+            Clock.HostTestStep(10_000_000_000u64),
+            Host.TestSpy(move host_for_stall),
+            Platform.HostTestSpy(move platform_stall),
+        } {
+            // Worker stall.
+            let (w1, r1) = StateWriter.new(stall_log)
+            let c1 = w1.closer()
+            let cr1 = std.sync.Channel.unbounded<ControlReply>()
+            let pr1 = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+            let wr1 = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+            let ends1 = AgentShutdownEnds {
+                control_stop: std.sync.Shared.new_atomic<bool>(false)
+                control_done: std.sync.Shared.new_atomic<bool>(true)
+                control_waker: move stall_waker_1
+                control_reply_tx: cr1.sink()
+                probe_stop: std.sync.Shared.new_atomic<bool>(false)
+                probe_done: std.sync.Shared.new_atomic<bool>(true)
+                probe_req_tx: pr1.sink()
+                worker_cmd_tx: wr1.sink()
+                worker_done: std.sync.Shared.new_atomic<bool>(false)
+                writer_done: std.sync.Shared.new_atomic<bool>(false)
+            }
+            drain_background_tasks(stall_log, ends1, move c1)
+            release_test_shutdown_ends(move ends1)
+            StateWriter.release(move w1)
+            StateWriter.release_runner(move r1)
+            std.sync.Channel.release(move cr1)
+            std.sync.Channel.release(move pr1)
+            std.sync.Channel.release(move wr1)
+
+            // Probe + state-writer stall after worker exited.
+            let (w2, r2) = StateWriter.new(stall_log)
+            let c2 = w2.closer()
+            let cr2 = std.sync.Channel.unbounded<ControlReply>()
+            let pr2 = std.sync.Channel.unbounded<spaceman.runtime.LoginRequest>()
+            let wr2 = std.sync.Channel.unbounded<spaceman.runtime.WorkerCommand>()
+            let ends2 = AgentShutdownEnds {
+                control_stop: std.sync.Shared.new_atomic<bool>(false)
+                control_done: std.sync.Shared.new_atomic<bool>(true)
+                control_waker: move stall_waker_2
+                control_reply_tx: cr2.sink()
+                probe_stop: std.sync.Shared.new_atomic<bool>(false)
+                probe_done: std.sync.Shared.new_atomic<bool>(false)
+                probe_req_tx: pr2.sink()
+                worker_cmd_tx: wr2.sink()
+                worker_done: std.sync.Shared.new_atomic<bool>(true)
+                writer_done: std.sync.Shared.new_atomic<bool>(false)
+            }
+            drain_background_tasks(stall_log, ends2, move c2)
+            release_test_shutdown_ends(move ends2)
+            StateWriter.release(move w2)
+            StateWriter.release_runner(move r2)
+            std.sync.Channel.release(move cr2)
+            std.sync.Channel.release(move pr2)
+            std.sync.Channel.release(move wr2)
+        }
+
+        assert (host_spy.with_mutex { s =>
+            s.terminate_replies == [.Proceed, .Proceed] && s.force_exit_codes == [0i32, 0i32]
+        })
+        let stall_text = test_read_text(stall_log) ?? ""
+        assert count_lines_containing(stall_text, "worker did not stop before deadline") == 1u64
+        assert count_lines_containing(
+            stall_text,
+            "probe task, state writer did not stop before deadline; exiting",
+        ) == 1u64
+    }
+}
+
+test "commit_probe_config_read_retries_unreadable_unchanged_stamp_and_bumps_same_mtime_invalid" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-lh-cfg-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), "config.toml")
+        let log_path = std.path.join(tmp.path(), "agent.log")
+        assert test_write_text(
+            config_path,
+            "version = 1\n[settings]\nhud = false\nhud_style = \"layouts\"\n",
+        )
+        let .Some(actual_stamp) = file_stamp_option(settings_file_stamp(config_path)) else {
+            assert false
+            return
+        }
+        let prior_mtime = std.time.Timestamp { ns: actual_stamp.modified.ns - 1_000_000_000i64 }
+        let prior_stamp = SettingsFileStamp {
+            file_id: actual_stamp.file_id
+            modified: prior_mtime
+            size: actual_stamp.size
+        }
+        let platform_spy = std.sync.Shared.new_mutex<HostPlatformSpyState>(
+            host_platform_spy_state_new(),
+        )
+
+        provide { Platform.HostTestSpy(move platform_spy) } {
+            // 1. Real `0000 -> 0600` transition via an open fd so `defer` always restores `0600`
+            // and the `(file_id, modified, size)` stamp stays identical.
+            {
+                let fd = std.sys.Fs.open(config_path, .Read)?
+                defer settings_test_restore_mode_and_close(move fd)
+                std.sys.set_file_mode(fd, 0o000u32)?
+                let first_read = try load_config_or_default_at(config_path)
+                if move first_read is .Err(first_err) {
+                    assert first_err.kind is .Read
+                    let cursor = ProbeConfigCursor {
+                        last_mtime: .Some(prior_mtime)
+                        last_file_stamp: .Some(prior_stamp)
+                        last_edit_generation: 0u64
+                        revision: 0u64
+                        stat_failure_logged: false
+                        parse_failure_logged: false
+                    }
+                    let c1 = commit_probe_config_read(
+                        mut cursor,
+                        1u64,
+                        1u64,
+                        .Some(actual_stamp),
+                        .Err(move first_err),
+                        log_path,
+                    )
+                    assert c1.stamp == .Some(prior_mtime)
+                    assert c1.loaded_config.is_none()
+                    assert cursor.last_file_stamp == .Some(prior_stamp)
+                    assert cursor.last_mtime == .Some(prior_mtime)
+                    assert cursor.last_edit_generation == 0u64
+                    assert cursor.revision == 0u64
+
+                    let second_read = try load_config_or_default_at(config_path)
+                    let c2 = commit_probe_config_read(
+                        mut cursor,
+                        1u64,
+                        1u64,
+                        .Some(actual_stamp),
+                        move second_read,
+                        log_path,
+                    )
+                    assert c2.loaded_config.is_none()
+                    assert cursor.last_file_stamp == .Some(prior_stamp)
+                    let logged_once = test_read_text(log_path) ?? ""
+                    assert count_lines_containing(logged_once, "config probe kept previous settings:")
+                        == 1u64
+
+                    std.sys.set_file_mode(fd, 0o600u32)?
+                    assert file_stamp_option(settings_file_stamp(config_path)) == .Some(actual_stamp)
+                    let recovered_read = try load_config_or_default_at(config_path)
+                    let c3 = commit_probe_config_read(
+                        mut cursor,
+                        1u64,
+                        1u64,
+                        .Some(actual_stamp),
+                        move recovered_read,
+                        log_path,
+                    )
+                    assert c3.stamp == .Some(actual_stamp.modified)
+                    assert c3.hud_style == .Some(.Layouts)
+                    assert c3.loaded_config.is_some()
+                    assert cursor.last_file_stamp == .Some(actual_stamp)
+                    assert cursor.last_mtime == .Some(actual_stamp.modified)
+                    assert cursor.last_edit_generation == 1u64
+                    assert cursor.revision == 1u64
+                    assert !cursor.read_failure_logged
+                }
+            }
+
+            // 2. Direct `.Read` failure check (also exercises the invariant under root /
+            // `CAP_DAC_OVERRIDE`) plus same-mtime `.Invalid` replacement bumping `cursor.revision`.
+            let synth_log = std.path.join(tmp.path(), "synth.log")
+            let cursor = ProbeConfigCursor {
+                last_mtime: .Some(prior_mtime)
+                last_file_stamp: .Some(prior_stamp)
+                last_edit_generation: 0u64
+                revision: 0u64
+                stat_failure_logged: false
+                parse_failure_logged: false
+            }
+            let read_err = spaceman.store.Error { kind: .Read, message: "permission denied" }
+            let r1 = commit_probe_config_read(
+                mut cursor,
+                0u64,
+                0u64,
+                .Some(actual_stamp),
+                .Err(read_err.clone()),
+                synth_log,
+            )
+            let r2 = commit_probe_config_read(
+                mut cursor,
+                0u64,
+                0u64,
+                .Some(actual_stamp),
+                .Err(read_err),
+                synth_log,
+            )
+            assert r1.stamp == .Some(prior_mtime) && r2.stamp == .Some(prior_mtime)
+            assert cursor.last_file_stamp == .Some(prior_stamp)
+            assert cursor.revision == 0u64
+            assert count_lines_containing(
+                test_read_text(synth_log) ?? "",
+                "config probe kept previous settings:",
+            ) == 1u64
+
+            let valid_config = load_config_or_default_at(config_path)?
+            let ok_read = commit_probe_config_read(
+                mut cursor,
+                0u64,
+                0u64,
+                .Some(actual_stamp),
+                .Ok(valid_config),
+                synth_log,
+            )
+            assert cursor.revision == 1u64
+            let now = monotonic_now()
+            let probe_state = spaceman.runtime.ProbeState.default()
+            let ProbeConfigRead {
+                stamp: ok_stamp,
+                loaded_config: ok_loaded,
+                hud_style: _,
+                hud_position: _,
+            } = move ok_read
+            let _ = probe_state.record(
+                now,
+                spaceman.runtime.ProbeState.Reading {
+                    refresh: .Scheduled
+                    config_stamp: ok_stamp
+                    config_revision: cursor.revision
+                    loaded_config: move ok_loaded
+                    polled_login: .Some(.Ok(.Disabled))
+                },
+            )
+
+            let invalid_stamp = SettingsFileStamp {
+                file_id: actual_stamp.file_id
+                modified: actual_stamp.modified
+                size: actual_stamp.size + 5u64
+            }
+            let parse_err = spaceman.store.Error { kind: .Invalid, message: "invalid TOML" }
+            let bad_read = commit_probe_config_read(
+                mut cursor,
+                0u64,
+                0u64,
+                .Some(invalid_stamp),
+                .Err(parse_err),
+                synth_log,
+            )
+            let ProbeConfigRead {
+                stamp: bad_stamp,
+                loaded_config: bad_loaded,
+                hud_style: _,
+                hud_position: _,
+            } = move bad_read
+            assert bad_stamp == .Some(actual_stamp.modified)
+            assert bad_loaded.is_none()
+            assert cursor.last_file_stamp == .Some(invalid_stamp)
+            assert cursor.last_mtime == .Some(actual_stamp.modified)
+            assert cursor.revision == 2u64
+
+            let emitted = probe_state.record(
+                now,
+                spaceman.runtime.ProbeState.Reading {
+                    refresh: .Scheduled
+                    config_stamp: bad_stamp
+                    config_revision: cursor.revision
+                    loaded_config: move bad_loaded
+                    polled_login: .None
+                },
+            )
+            match emitted {
+                .Some(probe) => {
+                    assert probe.config_stamp == .Some(actual_stamp.modified)
+                    assert probe.config_revision == 2u64
+                    assert probe.config.is_none()
+                }
+                .None => assert false
+            }
+            assert count_lines_containing(
+                test_read_text(synth_log) ?? "",
+                "config probe kept previous settings:",
+            ) == 2u64
+        }
     }
 }

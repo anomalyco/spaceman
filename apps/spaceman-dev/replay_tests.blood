@@ -211,3 +211,62 @@ test "parity-replay SortInitialUnresolved red witness rejects unsorted and mutat
     assert replay_compare_outputs("two-ok", oracle_two, blood_two_ok, .SortInitialUnresolved, two_obs) is .None
     assert replay_compare_outputs("two-reordered", oracle_two, blood_two_reordered, .SortInitialUnresolved, two_obs) is .Some
 }
+
+test "parity-replay replay_observations_from_file fails closed on read, parse, and shape errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-replay-obs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        let missing = std.path.join(dir, "missing.json")
+        match try replay_observations_from_file(missing) {
+            .Err(error) => assert error.kind is .NotFound
+            .Ok(_) => assert false
+        }
+
+        let bad_utf8 = std.path.join(dir, "bad-utf8.json")
+        let raw_utf8 = Vec.with_capacity<u8>(2)
+        raw_utf8.push(0x7bu8)
+        raw_utf8.push(0xffu8)
+        std.sys.Fs.write(bad_utf8, raw_utf8)?
+        match try replay_observations_from_file(bad_utf8) {
+            .Err(error) => assert error.kind is .Invalid
+            .Ok(_) => assert false
+        }
+
+        let bad_payloads = [
+            "{not json",
+            "[]",
+            "{}",
+            "{\"observations\":{}}",
+            "{\"observations\":\"nope\"}",
+            "{\"observations\":[1]}",
+        ]
+        for i in 0..bad_payloads.len() {
+            let path = std.path.join(dir, "bad-$i.json")
+            std.sys.Fs.write_atomic(path, bad_payloads[i])?
+            match try replay_observations_from_file(path) {
+                .Err(error) => assert error.kind is .Invalid
+                .Ok(_) => assert false
+            }
+        }
+
+        let empty_path = std.path.join(dir, "empty.json")
+        std.sys.Fs.write_atomic(empty_path, "{\"observations\":[]}")?
+        let empty_loaded = replay_observations_from_file(empty_path)?
+        assert empty_loaded.is_empty()
+
+        let expected_obs = replay_observation(1, .Up, [
+            replay_complete_app(10, REPLAY_GHOSTTY_BUNDLE, .Null, [], 1000),
+        ])
+        let valid_payload = replay_fixture_payload(
+            replay_settings_with_output(replay_rect(0, 0, 1440, 900)),
+            [expected_obs.clone()],
+        )
+        let valid_path = std.path.join(dir, "valid.json")
+        std.sys.Fs.write_atomic(valid_path, valid_payload.encode())?
+        let loaded = replay_observations_from_file(valid_path)?
+        assert loaded.len() == 1
+        assert json_equal(loaded[0], expected_obs)
+    }
+}

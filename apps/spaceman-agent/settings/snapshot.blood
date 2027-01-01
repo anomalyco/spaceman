@@ -76,20 +76,35 @@ priv fn settings_update_detail(
     }
 }
 
+/// Whether an uncached `config.toml` read may be stored in `SettingsHostState.config_cache`.
+@derive(Copy, Eq)
+priv enum ConfigReadCacheability {
+    Cacheable
+    Transient
+}
+
+priv struct SettingsConfigLoad {
+    priv data: SettingsConfigRead
+    priv cacheability: ConfigReadCacheability
+}
+
 priv fn read_settings_config_uncached(
     config_path: str,
-) -> SettingsConfigRead needs { std.sys.Fs } {
+) -> SettingsConfigLoad needs { std.sys.Fs } {
     match try spaceman.store.read_config_source_at(config_path) {
-        .Ok(.None) => SettingsConfigRead {
-            config: spaceman.config.Config.default()
-            rules: []
-            has_custom_shortcuts: false
-            revision: spaceman.config.MISSING_CONFIG_REVISION
-            parse_error: .None
+        .Ok(.None) => SettingsConfigLoad {
+            data: SettingsConfigRead {
+                config: spaceman.config.Config.default()
+                rules: []
+                has_custom_shortcuts: false
+                revision: spaceman.config.MISSING_CONFIG_REVISION
+                parse_error: .None
+            }
+            cacheability: .Cacheable
         }
         .Ok(.Some(source)) => {
             let revision = spaceman.config.source_revision(source)
-            match try spaceman.config.Config.parse_at(config_path, source) {
+            let data = match try spaceman.config.Config.parse_at(config_path, source) {
                 .Ok(config) => {
                     let rules = match try spaceman.config.inspect_rules(source) {
                         .Ok(entries) => entries
@@ -112,19 +127,33 @@ priv fn read_settings_config_uncached(
                     parse_error: .Some(failure.to_str())
                 }
             }
+            SettingsConfigLoad {
+                data
+                cacheability: .Cacheable
+            }
         }
-        .Err(failure) => SettingsConfigRead {
-            config: spaceman.config.Config.default()
-            rules: []
-            has_custom_shortcuts: false
-            revision: spaceman.config.MISSING_CONFIG_REVISION
-            parse_error: .Some(failure.to_str())
+        .Err(failure) => {
+            let cacheability: ConfigReadCacheability = match failure.kind {
+                .Read => .Transient
+                .Invalid | .HomeUnavailable | .Write | .Lock | .Quarantine => .Cacheable
+            }
+            SettingsConfigLoad {
+                data: SettingsConfigRead {
+                    config: spaceman.config.Config.default()
+                    rules: []
+                    has_custom_shortcuts: false
+                    revision: spaceman.config.MISSING_CONFIG_REVISION
+                    parse_error: .Some(failure.to_str())
+                }
+                cacheability
+            }
         }
     }
 }
 
 /// Returns the parsed `config.toml` and inspected rules, performing zero TOML parses when the
-/// `(file_id, modified, size)` stat stamp is unchanged.
+/// `(file_id, modified, size)` stat stamp is unchanged. Transient `Error.Kind.Read` failures are
+/// never cached and clear any stale entry so the next call retries once readability recovers.
 priv fn read_settings_config_cached(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
     config_path: str,
@@ -134,7 +163,16 @@ priv fn read_settings_config_cached(
         .Present { stamp: value } => .Some(value)
         .Missing => .None
         // Do not treat a transient stat failure as a missing file or poison `config_cache`.
-        .Unreadable => return read_settings_config_uncached(config_path)
+        .Unreadable => {
+            let SettingsConfigLoad { data, cacheability } =
+                read_settings_config_uncached(config_path)
+            if cacheability is .Transient {
+                state.with_mutex { mut s =>
+                    s.settings.config_cache = .None
+                }
+            }
+            return data
+        }
     }
     let hit: Option<SettingsConfigRead> = state.with_mutex { s =>
         let found: Option<SettingsConfigRead> = match s.settings.config_cache {
@@ -146,13 +184,23 @@ priv fn read_settings_config_cached(
     if move hit is .Some(cached) {
         return cached
     }
-    let fresh = read_settings_config_uncached(config_path)
-    let entry_slot: Option<SettingsConfigCache> = .Some(SettingsConfigCache {
-        stamp
-        data: fresh.clone()
-    })
-    state.with_mutex { mut s =>
-        s.settings.config_cache = entry_slot.take()
+    let SettingsConfigLoad { data: fresh, cacheability } =
+        read_settings_config_uncached(config_path)
+    match cacheability {
+        .Cacheable => {
+            let entry_slot: Option<SettingsConfigCache> = .Some(SettingsConfigCache {
+                stamp
+                data: fresh.clone()
+            })
+            state.with_mutex { mut s =>
+                s.settings.config_cache = entry_slot.take()
+            }
+        }
+        .Transient => {
+            state.with_mutex { mut s =>
+                s.settings.config_cache = .None
+            }
+        }
     }
     fresh
 }

@@ -528,6 +528,35 @@ test "per display workspace pools format and persist cleanly" {
     merged.state().validate()?
 }
 
+test "disabling per display workspaces while stopped preserves saved layout on empty main target" {
+    let workspaces = Workspaces.default()
+    workspaces.set_pool_mode(.PerDisplay)
+    let ext = DisplaySelector.Preferred("ext-layout")
+    workspaces.upgrade_pool_selector(1, .Secondary, ext)
+    let ext_ws3 = WorkspaceId.for_pool(1, 3).get()?
+    let first = sample_workspace_window(301)
+    let second = sample_workspace_window(302)
+    let saved_layout = LayoutTree.weighted_flat(
+        .Vertical,
+        [(SlotId.new(1), 300u32), (SlotId.new(2), 700u32)],
+    )
+    workspaces.with_engine(ext_ws3) { engine =>
+        engine.insert_slot(Slot.bound(SlotId.new(1), first))
+        engine.insert_slot(Slot.bound(SlotId.new(2), second))
+        engine.restore_layout(saved_layout.clone())
+    }
+    let expected_layout = workspaces.engine(ext_ws3).layout().to_owned()
+    assert expected_layout != LayoutTree.flat(.Horizontal, [SlotId.new(1), SlotId.new(2)])
+
+    let json = workspaces.state().to_json_str()
+    let merged = Workspaces.default()
+    merged.restore(WorkspaceState.from_json_str(json)?)
+    assert merged.workspace_of(first) == .Some(WorkspaceId.three())
+    assert merged.workspace_of(second) == .Some(WorkspaceId.three())
+    assert merged.engine(WorkspaceId.three()).layout() == expected_layout
+    merged.state().validate()?
+}
+
 test "per display named workspace lane survives restart" {
     let ext = DisplaySelector.Preferred("ext-display")
     let named_a = WorkspaceId.named('A')?

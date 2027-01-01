@@ -1,0 +1,225 @@
+/// Explicit flag enums and input records for `spaceman.runtime` (avoiding ambiguous `bool`
+/// parameters). Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Display aspect orientation for HUD and menu-bar preview rectangles.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum DisplayOrientation {
+    Landscape
+    Portrait
+}
+
+/// Who asked for a command, which decides whether the pointer follows the focus it moves.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommandOrigin {
+    /// A method called directly, outside `execute_action` (unit tests).
+    Direct
+    /// An explicit keyboard or `ctl` focus-moving action: the pointer follows.
+    Explicit
+    /// A background cycle, gesture, swipe, menu selection, or action that moves no focus.
+    Passive
+}
+
+/// The origin of a worker action dispatched from the app loop.
+pub fn CommandOrigin.from_action(action: spaceman.WorkerAction) -> CommandOrigin {
+    match action {
+        .SwitchWorkspace(_)
+        | .SwitchTarget
+        | .WorkspaceBackAndForth
+        | .MoveWorkspaceToDisplay(_)
+        | .CycleFocus
+        | .CycleFocusPrevious
+        | .FocusRecent
+        | .Focus(_)
+        | .MoveFocused(_)
+        | .MoveFocusedFollow(_)
+        | .StepWorkspace(_)
+        | .MoveFocusedStep
+        | .MoveTab => .Explicit
+        _ => .Passive
+    }
+}
+
+/// Result of attempting to focus a workspace's entry window.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum WorkspaceFocusOutcome {
+    Focused { window: spaceman.PhysicalWindowId }
+    Empty
+    Failed
+}
+
+/// Whether switching to the already-visible workspace cycles focus or keeps it.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RepeatSwitch {
+    CycleFocus
+    KeepFocus
+}
+
+/// Where a parked window's recovery frame points.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Relocate {
+    /// Where it is now (or its existing recovery frame).
+    Keep
+    /// Moved from `from` onto `to`, same place relative to it.
+    Across { from: spaceman.Rect, to: spaceman.Rect }
+    /// At this frame (position and size).
+    At { frame: spaceman.Rect }
+}
+
+/// Whether parking captures on-screen unmanaged dialogs belonging to the departing app.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum DialogCapture {
+    Capture
+    Skip
+}
+
+/// Whether an unconfirmed restore logs a pending message.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum PendingLog {
+    Quiet
+    Log
+}
+
+/// Whether restoring a batch includes or skips hidden/minimized (set-aside) windows.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum SetAsidePolicy {
+    Include
+    Skip
+}
+
+/// Whether a scratchpad summon retry is allowed now or throttled.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum RetryThrottle {
+    Ready
+    Throttled
+}
+
+/// Whether an Accessibility `Gone` outcome was refuted by WindowServer/process state.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum GoneRefusal {
+    Unrefuted
+    Refuted
+}
+
+/// Whether startup restored a saved `workspace-state.json`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StartupState {
+    Fresh
+    Restored
+}
+
+/// Whether the reported focused window belongs to the frontmost application.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum FrontmostMatch {
+    Mismatch
+    Match
+}
+
+/// Whether focus-following is currently suppressed by a departure guard or in-flight request.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum FocusSuppression {
+    Allowed
+    Suppressed
+}
+
+/// Whether `focus_workspace_entry` preserves an already-reported focus on the workspace.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ReportedFocusPolicy {
+    Replace
+    Keep
+}
+
+/// Whether a window already claimed an affinity before pending-launch bookkeeping.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum AffinityClaim {
+    Unclaimed
+    Claimed
+}
+
+/// Whether automatic tiling started on its own or from an explicit user action.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum StartOrigin {
+    Automatic
+    Manual
+}
+
+/// Whether automatic tiling should stay paused or resume after a transition.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ResumePolicy {
+    StayPaused
+    Resume
+}
+
+/// Whether the agent is running normally or draining toward exit.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ExitState {
+    Running
+    Exiting
+}
+
+/// Whether the input queue was empty before an event arrived.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum QueueOccupancy {
+    Empty
+    NonEmpty
+}
+
+/// Whether a prior "shortcuts not applied" error is cleared or retained.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ShortcutErrorRetention {
+    Clear
+    Keep
+}
+
+/// Flags recorded when an omitted window settles out of management.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SettledOmissionFlags {
+    priv manual_float: bool = false
+    priv pinned: bool = false
+}
+
+/// Flags describing a relisted window's rule and sibling tile state.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct RelistedFloatFlags {
+    priv tile_rule: bool = false
+    priv app_owns_tiled: bool = false
+}
+
+/// Flags describing whether a window is already floating or has a pending recall.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct DefaultFloatFlags {
+    priv already_floating: bool = false
+    priv has_recall: bool = false
+}
+
+/// Flags describing an app's existing window ownership during pending-launch resolution.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct LaunchOwnershipFlags {
+    priv app_owns_window: bool = false
+    priv app_owns_tiled: bool = false
+    priv app_launch_satisfied: bool = false
+}
+
+/// Pointer and gesture state checked before admitting a trackpad workspace swipe.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SwipePointerState {
+    priv mouse_down: bool = false
+    priv mouse_was_down: bool = false
+    priv gesture_active: bool = false
+}
+
+/// Inputs deciding the desired trackpad swipe monitor mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SwipeMonitorInput {
+    priv automatic: bool = false
+    priv enabled: bool = false
+    priv suppress_scroll: bool = false
+}
+
+/// Startup options for `TilingStartup` in `app_loop`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TilingStartup.Options {
+    pub trusted: bool = false
+    pub setup_tour_open: bool = false
+    pub paused_after_skip: bool = false
+}

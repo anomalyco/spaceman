@@ -276,7 +276,7 @@ pub fn Server.poll_once(
 
     let listener_ready = Server.readiness_for(events.view_of(), LISTENER_TOKEN.raw)
     if listener_ready.readable || listener_ready.closed {
-        Server.accept_ready(mut server, now_ns, mut requests)
+        Server.accept_ready(mut server, now_ns, mut requests)?
     }
 
     requests
@@ -359,11 +359,15 @@ pub fn Server.set_stopping(mut server: Server, message: Option<str>) {
 
 /// Publishes a single-line JSON state snapshot to every active subscriber, deduplicating unchanged
 /// payloads for already-synced subscribers and coalescing queued updates behind any in-flight line
-/// so a slow reader never sees a spliced frame.
+/// so a slow reader never sees a spliced frame. Payloads containing embedded `\n` or `\r` are
+/// ignored so newline-framed JSONL is never corrupted.
 pub fn Server.publish_state(
     mut server: Server,
     json: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if json.contains("\n") || json.contains("\r") {
+        return
+    }
     if server.subscribers.is_empty() {
         server.latest_state = .None
         return
@@ -861,7 +865,7 @@ priv fn Server.accept_ready(
     mut server: Server,
     now_ns: u64,
     mut requests: Vec<Server.Request>,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
     loop {
         let accepted: std.Result<std.os.Fd, std.sys.IoError> = try {
             .Ok(std.sys.Unix.accept(server.listener)?)
@@ -895,6 +899,15 @@ priv fn Server.accept_ready(
             .Err(error) => {
                 if error.is_interrupted() {
                     continue
+                }
+                if error.kind is .Other { code } && code == std.os.ECONNABORTED {
+                    continue
+                }
+                if error.kind is .WouldBlock {
+                    break
+                }
+                if requests.is_empty() {
+                    fail os_error("failed to accept control connection", error)
                 }
                 break
             }

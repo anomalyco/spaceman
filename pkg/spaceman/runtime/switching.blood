@@ -421,68 +421,56 @@ priv fn SwitchReveal.layout_incoming(
     // window opening beside it takes it as a background native tab (#1031) or it closes. It keeps
     // its slot until a later refresh rebinds it to the replacing tab or retires it, so what lets
     // the switch go ahead is a tile that was laid out. Alone, it still rolls the switch back.
-    let unblocked_unavailable = for window in layout.unavailable {
-        if !Backend.is_app_accessibility_blocked(window.app) {
-            break true
+    if layout.blocked {
+        let has_laid_out_tile = reveal.incoming.any { window =>
+            runtime.workspaces.workspace_of(window) == .Some(workspace)
+                && !layout.gone.contains(window)
+                && !layout.unavailable.contains(window)
         }
-    } else {
-        false
-    }
-    let has_laid_out_tile = reveal.incoming.any { window =>
-        runtime.workspaces.workspace_of(window) == .Some(workspace)
-            && !layout.gone.contains(window)
-            && !layout.unavailable.contains(window)
-    }
-    let only_ax_blocked = !layout.unavailable.is_empty()
-        && !unblocked_unavailable
-        && layout.gone.is_empty()
-    let can_proceed = !layout.cut_short
-        && !unblocked_unavailable
-        && (has_laid_out_tile || only_ax_blocked)
-    if layout.blocked && can_proceed {
-        if layout.unavailable.is_empty() {
-            Backend.log("switch: workspace ${workspace.to_str()} goes ahead without missing tiles")
+        let laid_out_tile: LaidOutTile = if has_laid_out_tile { .Present } else { .Absent }
+        let decision = evaluate_blocked_layout(layout, .AllowWithLaidOutTile, laid_out_tile)
+        if decision.can_proceed {
+            if layout.unavailable.is_empty() {
+                Backend.log(
+                    "switch: workspace ${workspace.to_str()} goes ahead without missing tiles",
+                )
+            } else {
+                Backend.log(
+                    "switch: workspace ${workspace.to_str()} goes ahead without Accessibility-blocked tiles",
+                )
+            }
         } else {
             Backend.log(
-                "switch: workspace ${workspace.to_str()} goes ahead without Accessibility-blocked tiles",
+                "switch rollback: workspace ${workspace.to_str()} layout blocked (cut_short=${layout.cut_short}, gone=${layout.gone}, unavailable=${layout.unavailable})",
+            )
+            let exclude = reveal.gone.clone()
+            for window in reveal.set_aside_floats {
+                exclude.push(window)
+            }
+            rollback_switch(
+                mut runtime,
+                [],
+                reveal.revealed.view_of(),
+                incoming_originals,
+                output,
+                outputs,
+            )
+            let rescue_blockers = collect_rescue_blockers(layout.unavailable.view_of())
+            rescue_blocking_modals(
+                mut runtime,
+                BlockingModalRescue {
+                    windows: move rescue_blockers
+                    required_in: .Some(reveal.incoming.clone())
+                    exclude: move exclude
+                    offscreen_modal
+                    output
+                },
+                outputs,
+            )
+            fail .Message(
+                "Workspace ${workspace.to_str()} stayed inactive because its windows could not be laid out",
             )
         }
-    } else if layout.blocked {
-        Backend.log(
-            "switch rollback: workspace ${workspace.to_str()} layout blocked (cut_short=${layout.cut_short}, gone=${layout.gone}, unavailable=${layout.unavailable})",
-        )
-        let exclude = reveal.gone.clone()
-        for window in reveal.set_aside_floats {
-            exclude.push(window)
-        }
-        rollback_switch(
-            mut runtime,
-            [],
-            reveal.revealed.view_of(),
-            incoming_originals,
-            output,
-            outputs,
-        )
-        let rescue_blockers: Vec<spaceman.PhysicalWindowId> = []
-        for window in layout.unavailable {
-            if !Backend.is_app_accessibility_blocked(window.app) {
-                rescue_blockers.push(window)
-            }
-        }
-        rescue_blocking_modals(
-            mut runtime,
-            BlockingModalRescue {
-                windows: move rescue_blockers
-                required_in: .Some(reveal.incoming.clone())
-                exclude: move exclude
-                offscreen_modal
-                output
-            },
-            outputs,
-        )
-        fail .Message(
-            "Workspace ${workspace.to_str()} stayed inactive because its windows could not be laid out",
-        )
     }
     layout
 }

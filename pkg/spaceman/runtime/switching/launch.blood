@@ -33,22 +33,6 @@ priv struct PendingLaunch {
     priv claimant: Option<spaceman.PhysicalWindowId>
 }
 
-priv fn pending_launch_unreserved(
-    bundle_id: str,
-    workspace: spaceman.WorkspaceId,
-    launched_at: std.time.Instant,
-) -> PendingLaunch {
-    PendingLaunch {
-        bundle_id: bundle_id.clone()
-        workspace
-        launched_at
-        order: 0
-        ghost_slot: .None
-        satisfied: false
-        claimant: .None
-    }
-}
-
 @derive(Eq, Show)
 priv struct LaunchOutcome {
     priv focused_existing: bool
