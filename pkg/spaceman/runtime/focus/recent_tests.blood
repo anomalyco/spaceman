@@ -1,0 +1,725 @@
+/// Tests for `focus recent --global` (`WorkerAction.FocusRecentGlobal`, #1099): toggling between
+/// the two most recently focused managed windows across workspaces and displays.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct RecentGlobalSuite {
+}
+
+priv fn RecentGlobalSuite.history(runtime: WorkspaceRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for entry in runtime.focus.mru.entries() {
+        out.push(entry.window.window_id)
+    }
+    out
+}
+
+priv fn RecentGlobalSuite.focus_calls() -> Vec<u32> needs { Backend.TestControl } {
+    let out: Vec<u32> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .Focus { window } {
+            out.push(window.window_id)
+        }
+    }
+    out
+}
+
+priv fn RecentGlobalSuite.warp_calls() -> Vec<(i32, i32)> needs { Backend.TestControl } {
+    let out: Vec<(i32, i32)> = []
+    for call in Backend.TestControl.recorded_calls() {
+        if call is .WarpPointer { point } {
+            out.push(point)
+        }
+    }
+    out
+}
+
+priv fn RecentGlobalSuite.run_ok(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    match test_run_action(mut runtime, move action, move outputs) {
+        .Ok(status) => status
+        .Err(_) => {
+            assert false
+            test_empty_status()
+        }
+    }
+}
+
+priv fn RecentGlobalSuite.toggle(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } {
+    RecentGlobalSuite.run_ok(mut runtime, .FocusRecentGlobal, move outputs)
+}
+
+priv fn RecentGlobalSuite.visible_on(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+    display_id: str,
+) -> Option<spaceman.WorkspaceId> {
+    for resolved in visible_workspaces(runtime, outputs) {
+        if resolved.display_id == display_id {
+            return .Some(resolved.workspace)
+        }
+    }
+    .None
+}
+
+/// Workspace 1 holds `first` (shown on main); hidden workspace 2 holds `second` (parked).
+priv fn RecentGlobalSuite.two_workspaces(
+    first: spaceman.PhysicalWindowId,
+    second: spaceman.PhysicalWindowId,
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let f1 = test_frame(50)
+    let f2 = test_frame(120)
+    Backend.TestControl.set_frame(first, f1)
+    Backend.TestControl.set_frame(second, test_main_parked_frame(f2))
+    Backend.TestControl.set_focused(.Some(first))
+    Backend.TestControl.set_frontmost(.Some(first.app))
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    parked.insert(second, f2)
+    Backend.TestControl.seed_parked(parked.clone())
+    let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+    test_bind(mut runtime, spaceman.WorkspaceId.one(), first)
+    test_bind(mut runtime, test_ws(2), second)
+    runtime
+}
+
+test "focus recent global: toggles two same-app windows across workspaces while local stays put" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let first = test_window(10)
+        let second = test_window(20)
+        let runtime = RecentGlobalSuite.two_workspaces(
+            first,
+            second,
+            spaceman.config.Config.default(),
+        )
+        note_mru_focus(mut runtime, first)
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert test_focused() == .Some(second)
+        assert RecentGlobalSuite.history(runtime) == [20u32, 10u32]
+
+        // Non-global `focus recent` stays on workspace 2.
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .FocusRecent, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert test_focused() == .Some(second)
+
+        // Global toggles 2 -> 1 -> 2 and emits a workspace HUD on cross-workspace switches.
+        let to_one = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(first)
+        assert RecentGlobalSuite.history(runtime) == [10u32, 20u32]
+        assert to_one.hud.is_some()
+
+        let to_two = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert test_focused() == .Some(second)
+        assert RecentGlobalSuite.history(runtime) == [20u32, 10u32]
+        assert to_two.hud.is_some()
+    }
+}
+
+test "focus recent global: toggles different apps and records freshly clicked window before jump" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let app_a = test_window_for(test_app(101), 10)
+        let app_b = test_window_for(test_app(202), 20)
+        let app_c = test_window_for(test_app(303), 30)
+        let runtime = RecentGlobalSuite.two_workspaces(
+            app_a,
+            app_b,
+            spaceman.config.Config.default(),
+        )
+        // Put a second window on ws 2 so we can simulate clicking it before a cycle notes MRU.
+        let f3 = test_frame(400)
+        Backend.TestControl.set_frame(app_c, test_main_parked_frame(f3))
+        test_bind(mut runtime, ws2, app_c)
+        note_mru_focus(mut runtime, app_a)
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        // Reset MRU to only know `app_a` while AX reports `app_c` was just clicked on ws 2.
+        runtime.focus.mru = spaceman.WindowMru.default()
+        note_mru_focus(mut runtime, app_a)
+        Backend.TestControl.set_frame(app_c, f3)
+        Backend.TestControl.set_focused(.Some(app_c))
+        Backend.TestControl.set_frontmost(.Some(app_c.app))
+        assert RecentGlobalSuite.history(runtime) == [10u32]
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(app_a)
+        assert RecentGlobalSuite.history(runtime) == [10u32, 30u32]
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert test_focused() == .Some(app_c)
+        assert RecentGlobalSuite.history(runtime) == [30u32, 10u32]
+    }
+}
+
+test "focus recent global: toggles tile and float on the same workspace without switching or HUD" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let tile = test_window(10)
+        let floating = test_window(20)
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        Backend.TestControl.set_frame(floating, test_frame(300))
+        Backend.TestControl.set_focused(.Some(floating))
+        Backend.TestControl.set_frontmost(.Some(floating.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, tile)
+        runtime.workspaces.own_floating(floating, ws1)
+        note_mru_focus(mut runtime, tile)
+        note_mru_focus(mut runtime, floating)
+
+        let first = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(tile)
+        assert first.hud.is_none()
+
+        let second = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(floating)
+        assert second.hud.is_none()
+    }
+}
+
+test "focus recent global: toggles across visible displays and updates focused workspace" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws6 = test_ws(6)
+        let main_win = test_window(10)
+        let sec_win = test_window(60)
+        let outputs = test_outputs()
+        let main_id = outputs.main().id.clone()
+        let sec_id = outputs.resolve(.Secondary).id.clone()
+        Backend.TestControl.set_frame(main_win, test_frame(50))
+        Backend.TestControl.set_frame(sec_win, test_frame(1100))
+        Backend.TestControl.set_focused(.Some(sec_win))
+        Backend.TestControl.set_frontmost(.Some(sec_win.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, main_win)
+        test_bind(mut runtime, ws6, sec_win)
+        note_mru_focus(mut runtime, main_win)
+        note_mru_focus(mut runtime, sec_win)
+        record_focused_workspace(mut runtime, ws1)
+        record_focused_workspace(mut runtime, ws6)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, outputs.clone())
+        assert test_focused() == .Some(main_win)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, main_id) == .Some(ws1)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, sec_id) == .Some(ws6)
+        assert focus_tracker_history(runtime.focus).current == .Some(ws1)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, outputs.clone())
+        assert test_focused() == .Some(sec_win)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, main_id) == .Some(ws1)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, sec_id) == .Some(ws6)
+        assert focus_tracker_history(runtime.focus).current == .Some(ws6)
+    }
+}
+
+test "focus recent global: switches to a hidden workspace on another display under per_display_workspaces" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_id = outputs.main().id.clone()
+        let sec_id = outputs.resolve(.Secondary).id.clone()
+        let ws1 = spaceman.WorkspaceId.one()
+        let .Some(sec_ws1) = spaceman.WorkspaceId.for_pool(1, 1) else {
+            assert false
+            return
+        }
+        let .Some(sec_ws2) = spaceman.WorkspaceId.for_pool(1, 2) else {
+            assert false
+            return
+        }
+        let main_win = test_window(10)
+        let sec_hidden = test_window_for(test_app(202), 20)
+        let sec_rect = test_frame(1100)
+        Backend.TestControl.set_frame(main_win, test_frame(50))
+        Backend.TestControl.set_frame(sec_hidden, test_main_parked_frame(sec_rect))
+        Backend.TestControl.set_focused(.Some(main_win))
+        Backend.TestControl.set_frontmost(.Some(main_win.app))
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(sec_hidden, sec_rect)
+        Backend.TestControl.seed_parked(parked.clone())
+        let config = test_parse_config("version = 1\n[settings]\nper_display_workspaces = true\n")
+        let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+        runtime.note_outputs(outputs)
+        test_bind(mut runtime, ws1, main_win)
+        test_bind(mut runtime, sec_ws2, sec_hidden)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, sec_id) == .Some(sec_ws1)
+        note_mru_focus(mut runtime, sec_hidden)
+        note_mru_focus(mut runtime, main_win)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, outputs.clone())
+        assert RecentGlobalSuite.visible_on(runtime, outputs, main_id) == .Some(ws1)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, sec_id) == .Some(sec_ws2)
+        assert test_focused() == .Some(sec_hidden)
+        assert !park_table_contains(runtime.parked, sec_hidden)
+        assert focus_tracker_history(runtime.focus).current == .Some(sec_ws2)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, outputs.clone())
+        assert test_focused() == .Some(main_win)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, main_id) == .Some(ws1)
+        assert RecentGlobalSuite.visible_on(runtime, outputs, sec_id) == .Some(sec_ws2)
+    }
+}
+
+test "focus recent global: jumps from empty workspace to most recent MRU window including parked report" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws3 = test_ws(3)
+        let ws6 = test_ws(6)
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(400))
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frontmost(.Some(first.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, first)
+        test_bind(mut runtime, ws1, second)
+        note_mru_focus(mut runtime, second)
+        note_mru_focus(mut runtime, first)
+
+        // Switch to empty ws 3 while AX still reports parked `first`: must return to `first`,
+        // not skip it for `second`.
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .SwitchWorkspace { workspace: ws3 }, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+        assert park_table_contains(runtime.parked, first)
+        Backend.TestControl.set_focused(.Some(first))
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(first)
+
+        // Switch to empty ws 3 with `focused = .None`: also returns to `first`.
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .SwitchWorkspace { workspace: ws3 }, test_outputs())
+        Backend.TestControl.set_focused(.None)
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(first)
+
+        // Choose empty ws 6 on the secondary display (`empty_choice_stands` while AX still reports
+        // visible `first` on ws 1): jumps back to `first` and clears `empty_choice`.
+        let _ = RecentGlobalSuite.run_ok(
+            mut runtime,
+            .SwitchTarget { workspace: ws6, target: .None, origin: .Direct },
+            test_outputs(),
+        )
+        assert empty_choice_stands(runtime, .Some(first))
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(first)
+        assert !empty_choice_stands(runtime, .Some(first))
+        assert focus_tracker_history(runtime.focus).current == .Some(ws1)
+    }
+}
+
+test "focus recent global: empty MRU and single focused window are clean no-ops" {
+    provide { Backend.Memory } {
+        let runtime = test_runtime()
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert RecentGlobalSuite.focus_calls().is_empty()
+
+        let only = test_window(10)
+        Backend.TestControl.set_frame(only, test_frame(50))
+        Backend.TestControl.set_focused(.Some(only))
+        Backend.TestControl.set_frontmost(.Some(only.app))
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), only)
+        note_mru_focus(mut runtime, only)
+        let _ = Backend.TestControl.take_calls()
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(only)
+        assert RecentGlobalSuite.focus_calls().is_empty()
+    }
+}
+
+test "focus recent global: focuses pinned window in place without switching to its hidden home" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let tile = test_window(10)
+        let pin = test_window(40)
+        Backend.TestControl.set_frame(tile, test_frame(50))
+        Backend.TestControl.set_frame(pin, test_frame(400))
+        Backend.TestControl.set_focused(.Some(tile))
+        Backend.TestControl.set_frontmost(.Some(tile.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, tile)
+        runtime.workspaces.own_floating(pin, ws2)
+        assert runtime.workspaces.pin(pin)
+        note_mru_focus(mut runtime, pin)
+        note_mru_focus(mut runtime, tile)
+
+        let status = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(pin)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((pin, ws1))
+        assert status.hud.is_none()
+    }
+}
+
+test "focus recent global: skips set-aside, closed, and hidden scratchpad windows" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let current = test_window(10)
+        let set_aside = test_window(20)
+        let closed = test_window(30)
+        let scratch = test_window(40)
+        let fallback = test_window(50)
+        let fallback_rect = test_frame(150)
+        Backend.TestControl.set_frame(current, test_frame(50))
+        Backend.TestControl.set_frame(set_aside, test_frame(250))
+        Backend.TestControl.set_frame(closed, test_frame(450))
+        Backend.TestControl.set_frame(scratch, test_frame(650))
+        Backend.TestControl.set_frame(fallback, test_main_parked_frame(fallback_rect))
+        let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+        parked.insert(fallback, fallback_rect)
+        Backend.TestControl.seed_parked(parked.clone())
+        let config = test_parse_config("version = 1\n[labs]\nscratchpad = true\n")
+        let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+        test_bind(mut runtime, ws1, current)
+        test_bind(mut runtime, ws1, set_aside)
+        test_bind(mut runtime, ws1, closed)
+        test_bind(mut runtime, ws1, scratch)
+        test_bind(mut runtime, ws2, fallback)
+
+        // Mark `scratch` into the scratchpad and hide it.
+        Backend.TestControl.set_focused(.Some(scratch))
+        Backend.TestControl.set_frontmost(.Some(scratch.app))
+        note_mru_focus(mut runtime, fallback)
+        note_mru_focus(mut runtime, scratch)
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .Scratchpad { command: .Mark }, test_outputs())
+        assert runtime.workspaces.workspace_of_any(scratch).is_none()
+
+        note_mru_focus(mut runtime, closed)
+        note_mru_focus(mut runtime, set_aside)
+        forget_window(mut runtime, ws1, closed)
+        fake_update_state { mut s =>
+            let _ = s.set_aside.insert(set_aside)
+            let _ = s.ordered_out.insert(set_aside.window_id)
+            s.focused = .Some(current)
+            s.frontmost = .Some(current.app)
+        }
+        note_mru_focus(mut runtime, current)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws2)
+        assert test_focused() == .Some(fallback)
+    }
+}
+
+test "focus recent global: unfocusable visible candidate falls through and all failing restores MRU" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let first = test_window(10)
+        let second = test_window(20)
+        let third = test_window(30)
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(300))
+        Backend.TestControl.set_frame(third, test_frame(550))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, first)
+        test_bind(mut runtime, ws1, second)
+        test_bind(mut runtime, ws1, third)
+        note_mru_focus(mut runtime, third)
+        note_mru_focus(mut runtime, first)
+        fake_update_state { mut s =>
+            let _ = s.reject_focus.insert(first)
+            s.focused = .Some(second)
+            s.frontmost = .Some(second.app)
+        }
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(third)
+        assert RecentGlobalSuite.history(runtime) == [30u32, 20u32, 10u32]
+
+        // All candidates fail: returns `.Err` and restores MRU without recording `second`.
+        runtime.focus.mru = spaceman.WindowMru.default()
+        note_mru_focus(mut runtime, third)
+        note_mru_focus(mut runtime, first)
+        fake_update_state { mut s =>
+            s.focused = .Some(second)
+            s.frontmost = .Some(second.app)
+            s.focus_succeeds = false
+        }
+        assert RecentGlobalSuite.history(runtime) == [10u32, 30u32]
+        let result = test_run_action(mut runtime, .FocusRecentGlobal, test_outputs())
+        assert result is .Err(_)
+        assert RecentGlobalSuite.history(runtime) == [10u32, 30u32]
+    }
+}
+
+test "focus recent global: focuses exact MRU window over workspace preferred_focus" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let a1 = test_window(10)
+        let a2 = test_window(11)
+        let b = test_window(20)
+        let runtime = RecentGlobalSuite.two_workspaces(a1, b, spaceman.config.Config.default())
+        Backend.TestControl.set_frame(a2, test_frame(400))
+        test_bind(mut runtime, ws1, a2)
+        note_mru_focus(mut runtime, a1)
+        note_mru_focus(mut runtime, a2)
+        let _ = RecentGlobalSuite.run_ok(mut runtime, .SwitchWorkspace { workspace: ws2 }, test_outputs())
+        // Force ws 1's remembered focus to `a1` while MRU has `a2` ahead of `a1`.
+        runtime.workspaces.remember_focus(ws1, a1)
+        assert runtime.workspaces.preferred_focus(ws1) == .Some(a1)
+        assert RecentGlobalSuite.history(runtime) == [20u32, 11u32, 10u32]
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert test_focused() == .Some(a2)
+    }
+}
+
+test "focus recent global: uses explicit origin, respects mouse_follows_focus, and skips out-of-scope workspaces" {
+    assert CommandOrigin.from_action(.FocusRecentGlobal) == .Explicit
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws6 = test_ws(6)
+        let main_a = test_window(10)
+        let main_b = test_window(20)
+        let sec_win = test_window(60)
+        Backend.TestControl.set_frame(main_a, test_frame(50))
+        Backend.TestControl.set_frame(main_b, test_frame(500))
+        Backend.TestControl.set_frame(sec_win, test_frame(1100))
+        fake_update_state { mut s =>
+            s.focused = .Some(main_b)
+            s.frontmost = .Some(main_b.app)
+            s.pointer = .Some((600, 200))
+        }
+        let config = test_parse_config("version = 1\n[settings]\nmouse_follows_focus = \"window\"\n")
+        let runtime = test_runtime_with_config(move config)
+        test_bind(mut runtime, ws1, main_a)
+        test_bind(mut runtime, ws1, main_b)
+        test_bind(mut runtime, ws6, sec_win)
+        note_mru_focus(mut runtime, main_a)
+        note_mru_focus(mut runtime, sec_win)
+        note_mru_focus(mut runtime, main_b)
+
+        // With scope restricted to `.Main`, `sec_win` on ws 6 is skipped in favor of `main_a`,
+        // and the pointer warps to `main_a`.
+        runtime.scope = .Main
+        let _ = Backend.TestControl.take_calls()
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(main_a)
+        assert !RecentGlobalSuite.warp_calls().is_empty()
+    }
+}
+
+test "focus recent global: cancelled refresh propagates cancellation" {
+    provide { Backend.Memory } {
+        let win = test_window(99)
+        Backend.TestControl.set_focused(.Some(win))
+        Backend.TestControl.set_frontmost(.Some(win.app))
+        Backend.TestControl.set_cancelled_flag(.On)
+        let runtime = test_runtime()
+
+        let result = try focus_recent_global(mut runtime, test_outputs())
+        assert result == .Err(.Cancelled)
+    }
+}
+
+priv layer Backend.RecordSetAside: Backend needs { Backend } {
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool {
+        Backend.log("probe-set-aside:${window.window_id}")
+        Backend.confirms_set_aside(window)
+    }
+    ..
+}
+
+priv fn RecentGlobalSuite.set_aside_probes() -> Vec<str> needs { Backend.TestControl } {
+    let out: Vec<str> = []
+    for line in Backend.TestControl.recorded_logs() {
+        if line.starts_with("probe-set-aside:") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "focus recent global: lagging unmanaged or parked AX report keeps in-flight visible focus" {
+    // Unmanaged window still reported by Accessibility during FOCUS_SETTLE_MS.
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let a = test_window(10)
+        let b = test_window(20)
+        let unmanaged = test_window(99)
+        Backend.TestControl.set_frame(a, test_frame(50))
+        Backend.TestControl.set_frame(b, test_frame(400))
+        Backend.TestControl.set_focused(.Some(unmanaged))
+        Backend.TestControl.set_frontmost(.Some(unmanaged.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, a)
+        test_bind(mut runtime, ws1, b)
+        note_mru_focus(mut runtime, a)
+        note_mru_focus(mut runtime, b)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(b)
+        assert RecentGlobalSuite.history(runtime) == [20u32, 10u32]
+
+        // Simulate a lagging AX report still naming `unmanaged` right after the jump.
+        Backend.TestControl.set_focused(.Some(unmanaged))
+        Backend.TestControl.set_frontmost(.Some(unmanaged.app))
+        assert effective_focus(runtime, .Some(unmanaged)) == .Some(b)
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(a)
+    }
+
+    // Parked window held by DepartureGuard still reported by Accessibility when jumping to a
+    // visible window on the second display.
+    provide { Backend.Memory } {
+        let ws2 = test_ws(2)
+        let ws6 = test_ws(6)
+        let parked = test_window(20)
+        let sec = test_window(60)
+        let parked_rect = test_frame(50)
+        Backend.TestControl.set_frame(parked, test_main_parked_frame(parked_rect))
+        Backend.TestControl.set_frame(sec, test_frame(1100))
+        Backend.TestControl.set_focused(.Some(parked))
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        let runtime = test_runtime_with_parked([(parked, parked_rect)])
+        test_bind(mut runtime, ws2, parked)
+        test_bind(mut runtime, ws6, sec)
+        guard_departure(mut runtime, .Some(parked), .Some(parked.app))
+        note_mru_focus(mut runtime, parked)
+        note_mru_focus(mut runtime, sec)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert test_focused() == .Some(sec)
+        Backend.TestControl.set_focused(.Some(parked))
+        Backend.TestControl.set_frontmost(.Some(parked.app))
+        assert effective_focus(runtime, .Some(parked)) == .Some(sec)
+    }
+}
+
+test "focus recent global: probes hidden set-aside lazily and skips set-aside hidden windows" {
+    // Candidate 0 is visible and succeeds: older hidden parked entry is never probed.
+    provide { Backend.Memory } {
+        provide { Backend.RecordSetAside } {
+            let ws1 = spaceman.WorkspaceId.one()
+            let ws2 = test_ws(2)
+            let a = test_window(10)
+            let b = test_window(20)
+            let hidden = test_window(30)
+            let hidden_rect = test_frame(150)
+            Backend.TestControl.set_frame(a, test_frame(50))
+            Backend.TestControl.set_frame(b, test_frame(400))
+            Backend.TestControl.set_frame(hidden, test_main_parked_frame(hidden_rect))
+            Backend.TestControl.set_focused(.Some(b))
+            Backend.TestControl.set_frontmost(.Some(b.app))
+            let runtime = test_runtime_with_parked([(hidden, hidden_rect)])
+            test_bind(mut runtime, ws1, a)
+            test_bind(mut runtime, ws1, b)
+            test_bind(mut runtime, ws2, hidden)
+            note_mru_focus(mut runtime, hidden)
+            note_mru_focus(mut runtime, a)
+            note_mru_focus(mut runtime, b)
+
+            let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+            assert test_focused() == .Some(a)
+            assert RecentGlobalSuite.set_aside_probes().is_empty()
+        }
+    }
+
+    // Candidate 0 is hidden and set aside: skipped in favor of candidate 1; when all hidden
+    // candidates are set aside, returns a clean no-op without changing MRU.
+    provide { Backend.Memory } {
+        provide { Backend.RecordSetAside } {
+            let ws1 = spaceman.WorkspaceId.one()
+            let ws2 = test_ws(2)
+            let ws3 = test_ws(3)
+            let current = test_window(10)
+            let hidden_min = test_window(20)
+            let hidden_live = test_window(30)
+            let hidden_older = test_window(40)
+            let rect = test_frame(150)
+            Backend.TestControl.set_frame(current, test_frame(50))
+            Backend.TestControl.set_frame(hidden_min, test_main_parked_frame(rect))
+            Backend.TestControl.set_frame(hidden_live, test_main_parked_frame(rect))
+            Backend.TestControl.set_frame(hidden_older, test_main_parked_frame(rect))
+            fake_update_state { mut s =>
+                let _ = s.set_aside.insert(hidden_min)
+                s.focused = .Some(current)
+                s.frontmost = .Some(current.app)
+            }
+            let runtime = test_runtime_with_parked([
+                (hidden_min, rect),
+                (hidden_live, rect),
+                (hidden_older, rect),
+            ])
+            test_bind(mut runtime, ws1, current)
+            test_bind(mut runtime, ws2, hidden_min)
+            test_bind(mut runtime, ws3, hidden_live)
+            test_bind(mut runtime, test_ws(4), hidden_older)
+            note_mru_focus(mut runtime, hidden_older)
+            note_mru_focus(mut runtime, hidden_live)
+            note_mru_focus(mut runtime, hidden_min)
+            note_mru_focus(mut runtime, current)
+
+            let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+            assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+            assert test_focused() == .Some(hidden_live)
+            let probes = RecentGlobalSuite.set_aside_probes()
+            assert probes.contains("probe-set-aside:20")
+            assert !probes.contains("probe-set-aside:40")
+
+            // Mark every remaining other window set aside: clean no-op, MRU untouched.
+            fake_update_state { mut s =>
+                let _ = s.set_aside.insert(current)
+                let _ = s.set_aside.insert(hidden_older)
+            }
+            let before = RecentGlobalSuite.history(runtime)
+            let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+            assert runtime.workspaces.active_for(.Main) == .Some(ws3)
+            assert test_focused() == .Some(hidden_live)
+            assert RecentGlobalSuite.history(runtime) == before
+        }
+    }
+}
+
+test "focus recent global: focuses pinned window on second visible display and toggles back" {
+    provide { Backend.Memory } {
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws6 = test_ws(6)
+        let ws7 = test_ws(7)
+        let main_tile = test_window(10)
+        let sec_pin = test_window(70)
+        Backend.TestControl.set_frame(main_tile, test_frame(50))
+        Backend.TestControl.set_frame(sec_pin, test_frame(1100))
+        Backend.TestControl.set_focused(.Some(main_tile))
+        Backend.TestControl.set_frontmost(.Some(main_tile.app))
+        let runtime = test_runtime()
+        test_bind(mut runtime, ws1, main_tile)
+        runtime.workspaces.own_floating(sec_pin, ws7)
+        assert runtime.workspaces.pin(sec_pin)
+        note_mru_focus(mut runtime, sec_pin)
+        note_mru_focus(mut runtime, main_tile)
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws6)
+        assert test_focused() == .Some(sec_pin)
+        assert focus_tracker_shown_focus(runtime.focus) == .Some((sec_pin, ws6))
+
+        let _ = RecentGlobalSuite.toggle(mut runtime, test_outputs())
+        assert runtime.workspaces.active_for(.Main) == .Some(ws1)
+        assert runtime.workspaces.active_for(.Secondary) == .Some(ws6)
+        assert test_focused() == .Some(main_tile)
+    }
+}

@@ -117,7 +117,7 @@ priv fn ProtocolFuzz.draw_display_id(mut tape: std.Tape) -> str {
 }
 
 priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlCommand) {
-    match tape.pick(42) {
+    match tape.pick(43) {
         0 => ("status", .Status)
         1 => ("debug", .Debug)
         2 => ("settings", .Settings)
@@ -318,6 +318,7 @@ priv fn ProtocolFuzz.draw_command(mut tape: std.Tape) -> (str, spaceman.ControlC
                 (wire, .Queue(.MoveWindow { window_id, workspace, display: .Some(display) }))
             }
         }
+        41 => ("focus recent --global", .Queue(.FocusRecentGlobal))
         _ => {
             let command: spaceman.Scratchpad.Command = if tape.bool() { .Toggle } else { .Mark }
             (join_command_arguments(["scratchpad", command.to_str()]), .Queue(.Scratchpad(command)))

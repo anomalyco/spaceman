@@ -670,6 +670,8 @@ pub enum Shortcuts.Command {
     FocusPrev
     /// Focus the most recently focused other window on the focused workspace.
     FocusRecent
+    /// Focus the most recently focused other window across all workspaces and displays.
+    FocusRecentGlobal
     MoveDirection { direction: Direction }
     Layout
     Fullscreen
@@ -683,7 +685,7 @@ pub enum Shortcuts.Command {
     Retile
 }
 
-pub const COMMAND_USAGE: str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none"
+pub const COMMAND_USAGE: str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent [--global]|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none"
 
 /// `[shortcuts]` as decoded from configuration before validation.
 @derive(Eq, Show)
@@ -867,6 +869,8 @@ pub fn Shortcuts.Command.parse(source: str) -> Option<Shortcuts.Command> fails {
         } else if parts[0] == "move-tab" && (parts[2] == "--follow" || parts[1] == "--follow") {
             let target_index: u64 = if parts[2] == "--follow" { 1 } else { 2 }
             .MoveTabFollow(Shortcuts.parse_workspace(parts[target_index])?)
+        } else if parts[0] == "focus" && parts[1] == "recent" && parts[2] == "--global" {
+            .FocusRecentGlobal
         } else if parts[0] == "resize" {
             let (axis, points) = match try parse_resize_to(parts[1], parts[2]) {
                 .Ok(pair) => pair
@@ -899,6 +903,7 @@ pub fn Shortcuts.Command.workspace(command: Shortcuts.Command) -> Option<Workspa
         | .FocusNext
         | .FocusPrev
         | .FocusRecent
+        | .FocusRecentGlobal
         | .MoveDirection(_)
         | .Layout
         | .Fullscreen
@@ -933,6 +938,7 @@ pub fn Shortcuts.Command.description(command: Shortcuts.Command) -> str {
         .FocusNext => "cycle workspace windows"
         .FocusPrev => "cycle workspace windows backward"
         .FocusRecent => "focus the last used window"
+        .FocusRecentGlobal => "focus the last used window across workspaces"
         .MoveDirection(direction) => "move window $direction"
         .Layout => "toggle layout"
         .Fullscreen => "toggle fullscreen layout"

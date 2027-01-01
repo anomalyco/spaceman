@@ -177,6 +177,7 @@ test "ctl_help_describes_restart_as_exit_without_relaunch" {
     assert help.contains("  subscribe                  Stream state JSON snapshots as newline-delimited JSON")
     assert help.contains("  switch-target <workspace> [--slot <id> | --window <id> | --display <id>]")
     assert help.contains("  move-window --window <id> <ws> [--display <id>]")
+    assert help.contains("  focus recent --global      Focus the last used window across all workspaces")
 }
 
 test "every_lab_feature_round_trips_through_cli_config" {

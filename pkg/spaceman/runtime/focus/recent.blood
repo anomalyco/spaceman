@@ -1,6 +1,6 @@
-/// `focus recent`: switch between the two most recently focused windows on the focused workspace.
-/// The history is the cross-workspace MRU (`WindowMru`), filtered to the workspace so this action
-/// never leaves it.
+/// `focus recent` and `focus recent --global`: switch between the two most recently focused
+/// windows on the focused workspace, or across all enabled, in-scope workspaces and displays,
+/// backed by the cross-workspace MRU (`WindowMru`).
 namespace spaceman.runtime
 
 /// Focus the most recently focused window on the focused workspace other than the focused one, so
@@ -45,6 +45,281 @@ priv fn focus_recent(
     match move last_error {
         .Some(error) => fail error
         .None => fail .Message("Target window could not be focused")
+    }
+}
+
+/// Target chosen by `focus recent --global` from the cross-workspace MRU history.
+@derive(Copy, Eq)
+priv enum FocusRecentGlobalCandidate {
+    /// Already shown on a visible managed workspace (same workspace, another display, or a pinned
+    /// float standing on a visible workspace).
+    Visible {
+        window: spaceman.PhysicalWindowId
+        workspace: spaceman.WorkspaceId
+    }
+    /// Owned by a hidden managed workspace; reached via `switch_target`.
+    Hidden {
+        window: spaceman.PhysicalWindowId
+        workspace: spaceman.WorkspaceId
+        target: spaceman.SwitchWindowTarget
+    }
+}
+
+/// Focus the most recently focused managed window across all enabled, in-scope workspaces and
+/// displays other than the currently focused visible window, so pressing it again toggles back.
+/// When no visible managed window holds focus (for example on an empty workspace, while a parked
+/// window is still reported by Accessibility, or while an unmanaged window is focused), jumps to
+/// the most recent live MRU entry. Does nothing when no eligible candidate exists.
+priv fn focus_recent_global(
+    mut runtime: WorkspaceRuntime,
+    move outputs: DisplayOutputs,
+) -> CycleStatus needs { Backend } fails { Error } {
+    let current: Option<spaceman.PhysicalWindowId> =
+        match try focused_cycle_workspace(mut runtime, outputs) {
+            .Ok((focused, _)) => {
+                if park_table_contains(runtime.parked, focused)
+                    || focus_tracker_guarded_window(runtime.focus) == .Some(focused)
+                {
+                    .None
+                } else {
+                    .Some(focused)
+                }
+            }
+            .Err(.Cancelled) => fail .Cancelled
+            .Err(.Message(_)) => .None
+        }
+    // Read after `focused_cycle_workspace` so a broken empty choice has already been cleared while
+    // a standing one keeps its stale reports.
+    let choice_stale: Vec<Option<spaceman.PhysicalWindowId>> =
+        match focus_tracker_empty_choice(runtime.focus) {
+            .Some(choice) => choice.to_owned().stale
+            .None => []
+        }
+    reconcile_mru(mut runtime)
+    let entries: Vec<spaceman.WindowMru.Entry> = []
+    for entry in runtime.focus.mru.entries() {
+        entries.push(entry)
+    }
+    if entries.is_empty() {
+        return runtime_status(runtime, 0, outputs)
+    }
+    let visible = visible_workspaces(runtime, outputs)
+    let visible_before = focus_recent_visible_ids(runtime, outputs)
+    let onscreen = Backend.onscreen_window_frames()
+    let seen: Vec<spaceman.PhysicalWindowId> = []
+    let failed_workspaces: Vec<spaceman.WorkspaceId> = []
+    let mru_before = runtime.focus.mru.clone()
+    let last_error: Option<Error> = .None
+    // Resolve and probe each MRU entry lazily so a successful jump never runs synchronous
+    // `confirms_set_aside` or frame queries on older entries behind it.
+    for entry in entries {
+        let .Some(candidate) = focus_recent_resolve_global_candidate(
+            mut runtime,
+            entry,
+            current,
+            visible.view_of(),
+            onscreen,
+            failed_workspaces.view_of(),
+            mut seen,
+        ) else {
+            continue
+        }
+        // Record the window we are leaving even if the user clicked it right before the next
+        // observation cycle, so a second press bounces back.
+        if current is .Some(focused) {
+            note_mru_focus(mut runtime, focused)
+        }
+        match candidate {
+            .Visible { window, workspace } => {
+                let reported_left: Option<spaceman.PhysicalWindowId> =
+                    match Backend.focused_window() {
+                        .Some(reported) => .Some(reported)
+                        .None => focus_tracker_guarded_window(runtime.focus)
+                    }
+                let left = focus_recent_left_windows(
+                    choice_stale.view_of(),
+                    current,
+                    reported_left,
+                    window,
+                )
+                match try focus_target_tile_from(
+                    mut runtime,
+                    left.view_of(),
+                    window,
+                    outputs,
+                    .Explicit,
+                ) {
+                    .Ok(()) => {
+                        remember_departing_visible_focus(
+                            mut runtime,
+                            current,
+                            workspace,
+                            workspace,
+                            outputs,
+                        )
+                        return runtime_status(runtime, 0, outputs)
+                    }
+                    .Err(error) => {
+                        if focus_recent_is_in_flight(runtime, window) {
+                            remember_departing_visible_focus(
+                                mut runtime,
+                                current,
+                                workspace,
+                                workspace,
+                                outputs,
+                            )
+                            fail error
+                        }
+                        runtime.focus.mru = mru_before.clone()
+                        if error is .Cancelled {
+                            fail .Cancelled
+                        }
+                        last_error = .Some(move error)
+                    }
+                }
+            }
+            .Hidden { window, workspace, target } => {
+                match try switch_target(
+                    mut runtime,
+                    workspace,
+                    .Some(target),
+                    outputs.clone(),
+                    .Explicit,
+                ) {
+                    .Ok(status) => return status
+                    .Err(error) => {
+                        let moved = focus_recent_visible_ids(runtime, outputs) != visible_before
+                            || focus_recent_is_in_flight(runtime, window)
+                        if moved {
+                            fail error
+                        }
+                        runtime.focus.mru = mru_before.clone()
+                        if error is .Cancelled {
+                            fail .Cancelled
+                        }
+                        if !failed_workspaces.contains(workspace) {
+                            failed_workspaces.push(workspace)
+                        }
+                        last_error = .Some(move error)
+                    }
+                }
+            }
+        }
+    }
+    match move last_error {
+        .Some(error) => fail error
+        .None => runtime_status(runtime, 0, outputs)
+    }
+}
+
+priv fn focus_recent_is_in_flight(
+    runtime: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+) -> bool needs { Backend } {
+    match focus_tracker_in_flight(runtime.focus, Backend.now()) {
+        .Some(request) => request.target == target
+        .None => false
+    }
+}
+
+priv fn focus_recent_visible_ids(
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) -> Vec<(str, spaceman.WorkspaceId)> {
+    let visible = visible_workspaces(runtime, outputs)
+    let out = Vec.with_capacity<(str, spaceman.WorkspaceId)>(visible.len())
+    for resolved in move visible {
+        out.push((move resolved.display_id, resolved.workspace))
+    }
+    out
+}
+
+priv fn focus_recent_left_windows(
+    choice_stale: [Option<spaceman.PhysicalWindowId>],
+    current: Option<spaceman.PhysicalWindowId>,
+    reported: Option<spaceman.PhysicalWindowId>,
+    target: spaceman.PhysicalWindowId,
+) -> Vec<Option<spaceman.PhysicalWindowId>> {
+    let left: Vec<Option<spaceman.PhysicalWindowId>> = []
+    for stale in choice_stale {
+        if stale != .Some(target) && !left.contains(stale) {
+            left.push(stale)
+        }
+    }
+    if current != .Some(target) && !left.contains(current) {
+        left.push(current)
+    }
+    if reported != .Some(target) && !left.contains(reported) {
+        left.push(reported)
+    }
+    left
+}
+
+/// Resolves one MRU entry into an eligible `focus recent --global` target, or `.None` to skip it.
+/// Unparked pinned windows target the visible workspace they stand on (never switching to a hidden
+/// home workspace); hidden-workspace entries keep parked windows while skipping unbound slots,
+/// workspaces whose switch already failed in this call, and confirmed set-aside windows.
+priv fn focus_recent_resolve_global_candidate(
+    mut runtime: WorkspaceRuntime,
+    entry: spaceman.WindowMru.Entry,
+    current: Option<spaceman.PhysicalWindowId>,
+    visible: [ResolvedWorkspace],
+    onscreen: Option<std.BTreeMap<u32, spaceman.Rect>>,
+    failed_workspaces: [spaceman.WorkspaceId],
+    mut seen: Vec<spaceman.PhysicalWindowId>,
+) -> Option<FocusRecentGlobalCandidate> needs { Backend } {
+    let window = entry.window
+    if current == .Some(window) || seen.contains(window) {
+        return .None
+    }
+    if runtime.workspaces.is_pinned(window) && !park_table_contains(runtime.parked, window) {
+        seen.push(window)
+        let listed_onscreen = match onscreen {
+            .Some(frames) => frames.contains(window.window_id)
+            .None => true
+        }
+        if !listed_onscreen && Backend.confirms_set_aside(window) {
+            return .None
+        }
+        let .Some(shown) = visible_workspace_under(mut runtime, window, visible) else {
+            return .None
+        }
+        if (try ensure_managed_workspace(runtime, shown.workspace)).is_err() {
+            return .None
+        }
+        return .Some(.Visible { window, workspace: shown.workspace })
+    }
+    if (failed_workspaces.any { failed => failed == entry.workspace })
+        || (try ensure_managed_workspace(runtime, entry.workspace)).is_err()
+    {
+        return .None
+    }
+    let target = entry.identity.target()
+    let .Some(bound) = switch_target_window(runtime, entry.workspace, target) else {
+        return .None
+    }
+    if current == .Some(bound) || seen.contains(bound) {
+        return .None
+    }
+    seen.push(bound)
+    let is_visible = visible.any { resolved => resolved.workspace == entry.workspace }
+    if is_visible {
+        if park_table_contains(runtime.parked, bound) {
+            return .None
+        }
+        let listed_onscreen = match onscreen {
+            .Some(frames) => frames.contains(bound.window_id)
+            .None => true
+        }
+        if !listed_onscreen && Backend.confirms_set_aside(bound) {
+            return .None
+        }
+        .Some(.Visible { window: bound, workspace: entry.workspace })
+    } else {
+        if Backend.confirms_set_aside(bound) {
+            return .None
+        }
+        .Some(.Hidden { window: bound, workspace: entry.workspace, target })
     }
 }
 

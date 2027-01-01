@@ -56,11 +56,11 @@ priv fn ShortcutCatalogSuite.layout(
     )
 }
 
-test "shortcut catalog builds default workspace summaries and 24 recordable rows" {
+test "shortcut catalog builds default workspace summaries and 25 recordable rows" {
     let shortcuts = Shortcuts.default()
     let rows = ShortcutCatalog.rows(shortcuts, [])
-    // 2 numbered summary rows + 2 named summary rows + 6 Switch & move + 18 Tiling & windows.
-    assert rows.len() == 28
+    // 2 numbered summary rows + 2 named summary rows + 6 Switch & move + 19 Tiling & windows.
+    assert rows.len() == 29
 
     let switch_row = rows[0].clone()
     assert switch_row.section == .SwitchAndMove
@@ -116,7 +116,7 @@ test "shortcut catalog builds default workspace summaries and 24 recordable rows
         }
     }
     assert switch_recordable == 6
-    assert tiling_recordable == 18
+    assert tiling_recordable == 19
 
     let .Some(focus_left) = ShortcutCatalogSuite.find_row(rows.view_of(), "focus left") else {
         assert false
@@ -349,7 +349,7 @@ test "shortcut_catalog: every action command parses and commands are unique" {
             count += 1
         }
     }
-    assert count == 24
+    assert count == 25
 }
 
 test "shortcut_catalog: chords follow bindings and the base modifier" {
@@ -460,6 +460,47 @@ test "shortcut_catalog: the last used window action starts unbound" {
     assert bound_recent.is_custom
     assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("ctrl+alt+r")?, .None)
         == .Some("Used by Last used window")
+}
+
+test "shortcut_catalog: the global last used window action sits after focus recent and starts unbound" {
+    let defaults = Shortcuts.default()
+    assert Shortcuts.action_default_chord(defaults, [], "focus recent --global") == .None
+    let rows = ShortcutCatalog.rows(defaults, [])
+    let recent_index: Option<u64> = .None
+    let global_index: Option<u64> = .None
+    for index in 0..rows.len() {
+        if rows[index].command == "focus recent" {
+            recent_index = .Some(index)
+        } else if rows[index].command == "focus recent --global" {
+            global_index = .Some(index)
+        }
+    }
+    let .Some(ri) = recent_index else {
+        assert false
+        return
+    }
+    let .Some(gi) = global_index else {
+        assert false
+        return
+    }
+    assert gi == ri + 1
+    let global_row = rows[gi].clone()
+    assert global_row.section == .TilingAndWindows
+    assert global_row.recordable
+    assert global_row.title == "Last used window (all workspaces)"
+    assert global_row.keycaps.is_empty()
+    assert !global_row.is_custom
+
+    let bound = ShortcutCatalogSuite.parse_shortcuts([("ctrl+alt+g", "focus recent --global")])?
+    let bound_rows = ShortcutCatalog.rows(bound, [])
+    let .Some(bound_global) = ShortcutCatalogSuite.find_row(bound_rows.view_of(), "focus recent --global") else {
+        assert false
+        return
+    }
+    assert bound_global.keycaps == ["⌃", "⌥", "G"]
+    assert bound_global.is_custom
+    assert ShortcutRecorder.conflict(bound, [], "balance", Chord.parse("ctrl+alt+g")?, .None)
+        == .Some("Used by Last used window (all workspaces)")
 }
 
 test "shortcut_catalog: occupant names enabled named workspaces and respects unbind and defaults off" {

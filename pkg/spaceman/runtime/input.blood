@@ -114,6 +114,7 @@ priv fn is_focused_command(input: QueuedInput) -> bool {
         | .CycleFocus
         | .CycleFocusPrevious
         | .FocusRecent
+        | .FocusRecentGlobal
         | .Focus(_)
         | .Reorder(_)
         | .ToggleLayout

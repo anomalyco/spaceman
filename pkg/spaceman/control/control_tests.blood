@@ -302,6 +302,7 @@ test "parses_move_window" {
         == .Some(expected_usage)
     assert COMMAND_USAGE.contains("switch-target WORKSPACE [--slot ID|--window ID|--display ID]")
     assert COMMAND_USAGE.contains("move-window --window ID WORKSPACE [--display ID]")
+    assert COMMAND_USAGE.contains("focus recent [--global]")
 }
 
 test "parses_control_commands" {
@@ -380,6 +381,19 @@ test "parses_control_commands" {
     assert parse_queued_action("focus next")? == .CycleFocus
     assert parse_queued_action("focus prev")? == .CycleFocusPrevious
     assert parse_queued_action("focus recent")? == .FocusRecent
+    assert parse_queued_action("focus recent --global")? == .FocusRecentGlobal
+    let invalid_focus_recent: [str; 6] = [
+        "focus recent --bogus",
+        "focus --global recent",
+        "focus next --global",
+        "focus prev --global",
+        "focus left --global",
+        "focus recent --global extra",
+    ]
+    for line in invalid_focus_recent {
+        assert (try parse_command(line)).err()
+            == .Some(Error { kind: .Parse, message: "expected $COMMAND_USAGE" })
+    }
     assert parse_queued_action("fullscreen")? == .ToggleFullscreenLayout
     assert parse_queued_action("float")? == .ToggleFloat
     assert parse_queued_action("pin")? == .TogglePin
@@ -978,6 +992,8 @@ test "worker_action_queued_acknowledgement_parity" {
     assert spaceman.WorkerAction.CycleFocusPrevious.queued_acknowledgement()
         == "reverse focus cycle queued"
     assert spaceman.WorkerAction.FocusRecent.queued_acknowledgement() == "focus recent queued"
+    assert spaceman.WorkerAction.FocusRecentGlobal.queued_acknowledgement()
+        == "focus recent --global queued"
     assert spaceman.WorkerAction.Focus(.Left).queued_acknowledgement() == "focus queued"
     assert spaceman.WorkerAction.Reorder(.Right).queued_acknowledgement()
         == "directional move queued"

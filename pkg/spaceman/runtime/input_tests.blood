@@ -234,6 +234,7 @@ test "input: focused commands wait out a reported space change" {
     let focused: Vec<spaceman.WorkerAction> = [
         .MoveFocused { workspace },
         .CycleFocus,
+        .FocusRecentGlobal,
         .Focus { direction: .Right },
     ]
     for action in move focused {

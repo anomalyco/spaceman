@@ -29,6 +29,7 @@ priv fn DispatchSuite.actions() -> Vec<spaceman.WorkerAction> {
         .CycleFocus,
         .CycleFocusPrevious,
         .FocusRecent,
+        .FocusRecentGlobal,
         .Focus { direction: .Right },
         .Reorder { direction: .Down },
         .ToggleLayout,
@@ -89,6 +90,7 @@ priv fn DispatchSuite.run_direct_action(
         .CycleFocus => try cycle_focus(mut runtime, move outputs)
         .CycleFocusPrevious => try cycle_focus_previous(mut runtime, move outputs)
         .FocusRecent => try focus_recent(mut runtime, move outputs)
+        .FocusRecentGlobal => try focus_recent_global(mut runtime, move outputs)
         .Focus { direction } => try focus_relative(mut runtime, direction, move outputs)
         .Reorder { direction } => try reorder_focused(mut runtime, direction, move outputs)
         .ToggleLayout => try toggle_layout(mut runtime, move outputs)
@@ -383,6 +385,7 @@ test "dispatch: control acknowledgements name each queued action" {
         "focus cycle queued",
         "reverse focus cycle queued",
         "focus recent queued",
+        "focus recent --global queued",
         "focus queued",
         "directional move queued",
         "layout toggle queued",

@@ -76,7 +76,7 @@ test "chords reject unknown names and shift-only chords" {
 test "commands use the ctl vocabulary" {
     let three = WorkspaceId.new(3)?
     let s = WorkspaceId.named('S')?
-    let cases: [(str, Option<Shortcuts.Command>); 27] = [
+    let cases: [(str, Option<Shortcuts.Command>); 28] = [
         ("switch 3", .Some(.Switch(three))),
         ("move S", .Some(.Move(s))),
         ("move S --follow", .Some(.MoveFollow(s))),
@@ -88,6 +88,7 @@ test "commands use the ctl vocabulary" {
         ("focus next", .Some(.FocusNext)),
         ("focus prev", .Some(.FocusPrev)),
         ("focus recent", .Some(.FocusRecent)),
+        ("focus recent --global", .Some(.FocusRecentGlobal)),
         ("switch next", .Some(.SwitchStep(.Next))),
         ("switch prev", .Some(.SwitchStep(.Prev))),
         ("move next", .Some(.MoveStep(.Next))),
@@ -113,11 +114,21 @@ test "commands use the ctl vocabulary" {
     assert (try Shortcuts.Command.parse("switch previous")).is_err()
     assert (try Shortcuts.Command.parse("move-tab next")).is_err()
     assert (try Shortcuts.Command.parse("focus sideways")).is_err()
-    let invalid_cases: [str; 4] = [
+    assert Shortcuts.Command.FocusRecentGlobal.workspace() == .None
+    assert Shortcuts.Command.FocusRecentGlobal.description()
+        == "focus the last used window across workspaces"
+    assert COMMAND_USAGE.contains("focus recent [--global]")
+    let invalid_cases: [str; 10] = [
         "resize width",
         "resize width -5",
         "resize width 99999",
         "balance now",
+        "focus recent --bogus",
+        "focus --global recent",
+        "focus next --global",
+        "focus prev --global",
+        "focus left --global",
+        "focus recent --global extra",
     ]
     for invalid in invalid_cases {
         assert (try Shortcuts.Command.parse(invalid)).is_err()

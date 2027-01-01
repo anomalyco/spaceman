@@ -599,6 +599,7 @@ priv fn WorkspaceRuntime.execute_action(
         .CycleFocus => cycle_focus(mut runtime, move outputs)?
         .CycleFocusPrevious => cycle_focus_previous(mut runtime, move outputs)?
         .FocusRecent => focus_recent(mut runtime, move outputs)?
+        .FocusRecentGlobal => focus_recent_global(mut runtime, move outputs)?
         .Focus(direction) => focus_relative(mut runtime, direction, move outputs)?
         .Reorder(direction) => reorder_focused(mut runtime, direction, move outputs)?
         .ToggleLayout => toggle_layout(mut runtime, move outputs)?
