@@ -71,20 +71,27 @@ pub fn RememberedWindow.same_identity(window: RememberedWindow, other: Remembere
         && normalized_identity_title(window.title) == normalized_identity_title(other.title)
 }
 
+/// Whether a remembered window was tiled or floating.
+@derive(Copy, Eq, Show)
+pub enum RememberedWindow.Placement {
+    Tiled
+    Floating
+}
+
 /// Borrowed equivalent of `same_identity` so steady-state cycles can verify
 /// unchanged windows before constructing a `RememberedWindow`.
 pub fn RememberedWindow.matches_borrowed(
     window: RememberedWindow,
     workspace: WorkspaceId,
     frame: Rect,
-    floating: bool,
+    placement: RememberedWindow.Placement,
     tile: Option<RememberedTile>,
     document: Option<str>,
     title: Option<str>,
 ) -> bool {
     window.workspace == workspace
         && window.frame == frame
-        && window.floating == floating
+        && window.floating == (placement is .Floating)
         && window.tile == tile
         && window.document == document
         && normalized_identity_title(window.title) == normalized_identity_title(title)

@@ -43,7 +43,7 @@ priv fn agent_sync_ghost_displays(mut agent: AppLoop) needs { LoopHost } {
 }
 
 priv fn agent_clear_focus_cues(mut agent: AppLoop) needs { LoopHost } {
-    agent.latest_focus_cues = UiFocusCues.default()
+    agent.latest_focus_cues = UiFocusCues {}
     agent_sync_focus_cues(mut agent)
 }
 
@@ -53,7 +53,7 @@ priv fn agent_sync_focus_cues(mut agent: AppLoop) needs { LoopHost } {
         || agent.input.overlay_hold().is_shown()
         || agent_command_tab_open(agent)
     let effective = if suppressed {
-        UiFocusCues.default()
+        UiFocusCues {}
     } else {
         let gesture_busy = gesture_tracker_is_dragging(agent.gesture_tracker)
             || agent.worker_gesture_in_flight

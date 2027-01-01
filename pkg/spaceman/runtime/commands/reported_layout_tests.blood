@@ -56,7 +56,7 @@ priv enum ReportedLayoutSuite.GapReloadMode {
 
 @derive(Copy, Eq)
 priv enum ReportedLayoutSuite.HeldButton {
-    None
+    Released
     Left
     Right
 }
@@ -99,7 +99,7 @@ priv fn ReportedLayoutSuite.win(id: u32) -> spaceman.PhysicalWindowId {
 }
 
 priv fn ReportedLayoutSuite.parse_ws(text: str) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.parse(text)) {
+    match try spaceman.WorkspaceId.parse(text) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -112,7 +112,7 @@ priv fn ReportedLayoutSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -268,11 +268,11 @@ priv fn ReportedLayoutSuite.round_trip_state(
     state: spaceman.WorkspaceState,
 ) -> spaceman.WorkspaceState {
     let encoded = state.to_json_str()
-    match (try spaceman.WorkspaceState.from_json_str(encoded)) {
+    match try spaceman.WorkspaceState.from_json_str(encoded) {
         .Ok(decoded) => move decoded
         .Err(_) => {
             assert false
-            spaceman.WorkspaceState.default()
+            spaceman.WorkspaceState {}
         }
     }
 }
@@ -512,7 +512,7 @@ priv fn ReportedLayoutSuite.compare_debug_target(
         .Up => "up"
         .Right => "right"
     }
-    let reported: Option<u64> = match (try ReportedLayoutSuite.read_debug_target(json, name)) {
+    let reported: Option<u64> = match try ReportedLayoutSuite.read_debug_target(json, name) {
         .Ok(value) => value
         .Err(_) => {
             assert false
@@ -2264,7 +2264,7 @@ test "reported: no_pointer_warp_while_any_mouse_button_is_held (#422)" {
         let config = test_parse_config(
             "version = 1\n[settings]\nmouse_follows_focus = 'display'\n",
         )
-        let buttons: Vec<ReportedLayoutSuite.HeldButton> = [.None, .Left, .Right]
+        let buttons: Vec<ReportedLayoutSuite.HeldButton> = [.Released, .Left, .Right]
         for held in buttons {
             Backend.TestControl.reset_state()
             let main_tile = test_window(10)
@@ -2290,7 +2290,7 @@ test "reported: no_pointer_warp_while_any_mouse_button_is_held (#422)" {
             assert ReportedLayoutSuite.focused_window() == .Some(side_tile)
             let calls = Backend.TestControl.recorded_calls()
             let warped = calls.any { call => call is .WarpPointer }
-            assert warped == (held == .None)
+            assert warped == (held == .Released)
         }
     }
 }

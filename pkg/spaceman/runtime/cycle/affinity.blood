@@ -828,7 +828,7 @@ priv fn FrozenAffinityPolicy.classify_tab_or_replacement(
             let _ = state.holds.windows.insert(window_id)
             return .Some(.Ignored)
         }
-        .None => {}
+        .Unclaimed => {}
     }
     let reserved = runtime.workspaces.replacement_workspaces(window_id)
     if !reserved.is_empty() {

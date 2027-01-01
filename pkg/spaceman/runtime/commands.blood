@@ -349,7 +349,7 @@ priv fn remember_fullscreen_focus(
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId,
 ) needs { Backend } fails { Error } {
-    if !runtime.workspaces.deck(workspace).is_monocle() {
+    if !(runtime.workspaces.deck(workspace) is .Monocle) {
         return
     }
     focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
@@ -362,7 +362,7 @@ priv fn toggle_layout(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } fails { Error } {
     let (_, workspace) = focused_cycle_workspace(mut runtime, outputs)?
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         runtime.workspaces.set_deck(workspace, .Split)
         runtime.fullscreen_left_at.insert(workspace, Backend.now())
         let _ = runtime.fullscreen_set_aside.remove(workspace)
@@ -395,7 +395,7 @@ priv fn toggle_fullscreen_with(
     runtime.workspaces.remember_focus(workspace, window)
     let deck = runtime.workspaces.deck(workspace).toggled()
     runtime.workspaces.set_deck(workspace, deck)
-    let enabled = deck.is_monocle()
+    let enabled = deck is .Monocle
     let _ = runtime.fullscreen_set_aside.remove(workspace)
     if !enabled {
         runtime.fullscreen_left_at.insert(workspace, Backend.now())

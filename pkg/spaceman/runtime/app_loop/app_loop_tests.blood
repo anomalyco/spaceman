@@ -67,7 +67,7 @@ priv fn AppLoopSuite.take_ghost_updates() -> Vec<Vec<UiGhostDisplay>> needs { Lo
 }
 
 priv fn AppLoopSuite.set_asleep(flag: spaceman.ToggleState) needs { LoopHost.TestControl } {
-    AppLoopSuite.update_host { mut s => s.asleep = flag.is_on() }
+    AppLoopSuite.update_host { mut s => s.asleep = flag is .On }
 }
 
 priv fn AppLoopSuite.clear_status_launch() needs { LoopHost.TestControl } {
@@ -132,12 +132,12 @@ priv fn AppLoopSuite.unplug(mut policy: BuiltinDisplayPolicy) -> BuiltinDisplayA
         restoring: false
         topology: AppLoopSuite.builtin_only()
     }
-    assert builtin_display_evaluate(mut policy, sample) == .None
+    assert builtin_display_evaluate(mut policy, sample) == .Unchanged
     builtin_display_evaluate(mut policy, sample)
 }
 
 priv fn AppLoopSuite.read_settings(hud: spaceman.ToggleState) -> SettingsSnapshot {
-    let hud_on = hud.is_on()
+    let hud_on = hud is .On
     SettingsSnapshot {
         hud: hud_on
         shortcuts: spaceman.Shortcuts.default()
@@ -236,7 +236,7 @@ priv fn AppLoopSuite.assert_no_secret_in_host_logs(
     secret: str,
 ) needs { LoopHost.TestControl } {
     for line in LoopHost.TestControl.recorded_logs() {
-        assert !std.text.contains(line, secret)
+        assert !line.contains(secret)
     }
 }
 
@@ -412,7 +412,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
         // Steady-state empty cycles emit zero ghost_displays updates.
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(AppLoopSuite.empty_status(two))
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -427,7 +427,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
         launching.ghost_displays = sample.clone()
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move launching)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -441,7 +441,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
         repeat.ghost_displays = sample.clone()
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move repeat)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -451,7 +451,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
         // Cancelled cycles retry immediately without flickering Ghost Slots away.
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Err(.Cancelled)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -471,7 +471,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
         // stuck.
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Err(.Message { message: "transient ax failure" })
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -775,7 +775,7 @@ test "app_loop: session lock edge clears a missed hotkey press on the same tick"
         assert sent[0] == .NoteSessionLocked { at: lock_at }
         assert input_queue_is_empty(agent.pending_inputs)
         let logs = AppLoopInputPort.TestControl.input_logs()
-        assert !(logs.any { line => std.text.contains(line, "registering shortcuts again") })
+        assert !(logs.any { line => line.contains("registering shortcuts again") })
     }
 }
 
@@ -931,7 +931,7 @@ test "app_loop: unlock while NoteSessionLocked is in flight resets flag and inva
         assert LoopHost.TestControl.snapshot_host().invalidations == invalidations_before + 1
         assert input_queue_is_empty(agent.pending_inputs)
         let logs = AppLoopInputPort.TestControl.input_logs()
-        assert !(logs.any { line => std.text.contains(line, "registering shortcuts again") })
+        assert !(logs.any { line => line.contains("registering shortcuts again") })
         let after = LoopHost.TestControl.take_worker_commands()
         assert after.len() == 1
         assert after[0] is .Action { action: .Retile, .. }
@@ -946,7 +946,7 @@ test "app_loop: unlock while NoteSessionLocked is in flight resets flag and inva
         LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(750))
         assert agent.tick() == .Continue
         let healed_logs = AppLoopInputPort.TestControl.input_logs()
-        assert healed_logs.any { line => std.text.contains(line, "registering shortcuts again") }
+        assert healed_logs.any { line => line.contains("registering shortcuts again") }
     }
 }
 
@@ -1093,7 +1093,7 @@ test "app_loop: disconnect external auto pauses and reconnect auto resumes" {
         trusted: true
         restoring: false
         topology: docked
-    }) == .None
+    }) == .Unchanged
     assert !policy.auto_paused_for_builtin
 
     // Unplugging external display triggers auto-pause after 2 consecutive samples.
@@ -1107,7 +1107,7 @@ test "app_loop: disconnect external auto pauses and reconnect auto resumes" {
         trusted: true
         restoring: false
         topology: builtin_only
-    }) == .None
+    }) == .Unchanged
     assert policy.auto_paused_for_builtin
 
     // Reconnecting external while still restoring waits until restoration completes.
@@ -1117,7 +1117,7 @@ test "app_loop: disconnect external auto pauses and reconnect auto resumes" {
         trusted: true
         restoring: true
         topology: docked
-    }) == .None
+    }) == .Unchanged
     assert policy.auto_paused_for_builtin
 
     // Reconnecting external without Accessibility permission does not resume.
@@ -1127,7 +1127,7 @@ test "app_loop: disconnect external auto pauses and reconnect auto resumes" {
         trusted: false
         restoring: false
         topology: docked
-    }) == .None
+    }) == .Unchanged
     assert policy.auto_paused_for_builtin
 
     // Once Accessibility is trusted and restoration is done, reconnect auto-resumes on 1 sample.
@@ -1158,12 +1158,12 @@ test "app_loop: single builtin only glitch does not auto pause and resets deboun
         topology: AppLoopSuite.docked()
     }
 
-    assert builtin_display_evaluate(mut policy, builtin_sample) == .None
+    assert builtin_display_evaluate(mut policy, builtin_sample) == .Unchanged
     assert !policy.auto_paused_for_builtin
 
-    assert builtin_display_evaluate(mut policy, docked_sample) == .None
+    assert builtin_display_evaluate(mut policy, docked_sample) == .Unchanged
 
-    assert builtin_display_evaluate(mut policy, builtin_sample) == .None
+    assert builtin_display_evaluate(mut policy, builtin_sample) == .Unchanged
     assert !policy.auto_paused_for_builtin
 
     assert builtin_display_evaluate(mut policy, builtin_sample) == .AutoPause
@@ -1195,8 +1195,8 @@ test "app_loop: manual pause on external is never overridden on reconnect" {
         restoring: false
         topology: AppLoopSuite.builtin_only()
     }
-    assert builtin_display_evaluate(mut policy, builtin_paused) == .None
-    assert builtin_display_evaluate(mut policy, builtin_paused) == .None
+    assert builtin_display_evaluate(mut policy, builtin_paused) == .Unchanged
+    assert builtin_display_evaluate(mut policy, builtin_paused) == .Unchanged
     assert !policy.auto_paused_for_builtin
 
     assert builtin_display_evaluate(mut policy, BuiltinDisplaySample {
@@ -1205,7 +1205,7 @@ test "app_loop: manual pause on external is never overridden on reconnect" {
         trusted: true
         restoring: false
         topology: AppLoopSuite.docked()
-    }) == .None
+    }) == .Unchanged
     assert !policy.auto_paused_for_builtin
 }
 
@@ -1226,7 +1226,7 @@ test "app_loop: manual resume on builtin stays active until display topology cha
             trusted: true
             restoring: false
             topology: builtin_only
-        }) == .None
+        }) == .Unchanged
         assert !policy.auto_paused_for_builtin
     }
 
@@ -1236,7 +1236,7 @@ test "app_loop: manual resume on builtin stays active until display topology cha
         trusted: true
         restoring: false
         topology: AppLoopSuite.docked()
-    }) == .None
+    }) == .Unchanged
 
     assert AppLoopSuite.unplug(mut policy) == .AutoPause
     assert policy.auto_paused_for_builtin
@@ -1283,7 +1283,7 @@ test "app_loop: desktop mac with zero builtin displays never auto pauses" {
             trusted: true
             restoring: false
             topology
-        }) == .None
+        }) == .Unchanged
         assert !policy.auto_paused_for_builtin
     }
     assert !builtin_display_should_start_auto_paused(
@@ -1308,7 +1308,7 @@ test "app_loop: disabled setting never auto pauses and clears auto pause state" 
         trusted: true
         restoring: false
         topology: builtin_only
-    }) == .None
+    }) == .Unchanged
     assert !builtin_display_should_start_auto_paused(mut policy, .Off, .Some(builtin_only))
 
     assert AppLoopSuite.unplug(mut policy) == .AutoPause
@@ -1320,7 +1320,7 @@ test "app_loop: disabled setting never auto pauses and clears auto pause state" 
         trusted: true
         restoring: false
         topology: AppLoopSuite.docked()
-    }) == .None
+    }) == .Unchanged
 }
 
 test "app_loop: startup auto pause sets flag only when enabled and builtin only" {
@@ -2439,7 +2439,7 @@ test "app_loop: swipe health check reinstalls unhealthy tap and quiets repeated 
         assert LoopHost.TestControl.snapshot_host().swipe_healthy
         let reinstall_logs: u64 = 0
         for line in LoopHost.TestControl.recorded_logs() {
-            if std.text.contains(line, "trackpad swipe listener stopped; reinstalling") {
+            if line.contains("trackpad swipe listener stopped; reinstalling") {
                 reinstall_logs += 1
             }
         }
@@ -2458,7 +2458,7 @@ test "app_loop: swipe health check reinstalls unhealthy tap and quiets repeated 
         assert LoopHost.TestControl.snapshot_host().swipe_configs.len() == 2
         let failure_logs: u64 = 0
         for line in LoopHost.TestControl.recorded_logs() {
-            if std.text.contains(line, "trackpad swipes unavailable: tap denied") {
+            if line.contains("trackpad swipes unavailable: tap denied") {
                 failure_logs += 1
             }
         }
@@ -2481,7 +2481,7 @@ test "app_loop: swipe health check reinstalls unhealthy tap and quiets repeated 
         assert agent.tick() == .Continue
         let after_recovery_logs: u64 = 0
         for line in LoopHost.TestControl.recorded_logs() {
-            if std.text.contains(line, "trackpad swipes unavailable: tap denied") {
+            if line.contains("trackpad swipes unavailable: tap denied") {
                 after_recovery_logs += 1
             }
         }
@@ -2585,12 +2585,12 @@ test "app_loop: e2e window overlay warms shows hides without leaking title and w
             assert !overlay.displays.is_empty()
             assert AppLoopSuite.overlay_contains_window(overlay, term, "com.apple.Terminal")
             let rendered = "$overlay"
-            assert !std.text.contains(rendered, secret_title)
-            assert !std.text.contains(rendered, secret_document)
+            assert !rendered.contains(secret_title)
+            assert !rendered.contains(secret_document)
 
             // Release Option+Shift -> Hide is published.
             AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
-                modifiers: spaceman.Modifiers.default()
+                modifiers: spaceman.Modifiers {}
                 mouse: .Up
             })
             assert agent.tick() == .Continue
@@ -2646,8 +2646,8 @@ test "app_loop: e2e window overlay warms shows hides without leaking title and w
                             "com.apple.Terminal",
                         )
                         let text = "$snapshot"
-                        assert !std.text.contains(text, secret_title)
-                        assert !std.text.contains(text, secret_document)
+                        assert !text.contains(secret_title)
+                        assert !text.contains(secret_document)
                         saw_show = true
                     }
                     .Hide => assert false
@@ -2656,7 +2656,7 @@ test "app_loop: e2e window overlay warms shows hides without leaking title and w
             assert saw_show
 
             AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
-                modifiers: spaceman.Modifiers.default()
+                modifiers: spaceman.Modifiers {}
                 mouse: .Up
             })
             assert agent.tick() == .Continue
@@ -2878,7 +2878,7 @@ test "app_loop: cancelled retile_before_input re-arms before releasing held inpu
         // held Focus command is released.
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Err(.Cancelled)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -3005,7 +3005,7 @@ test "app_loop: RestartKeepParked refuses mid-drag and hides a shown window over
         status.window_overlay = .Some(UiWindowOverlay { displays: [] })
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move status)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -3045,7 +3045,7 @@ test "app_loop: window overlay ignores stale snapshot from prior hold and keeps 
 
         // Release Hold 1 while Snapshot #1 is still in flight, then arm and warm Hold 2.
         AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
-            modifiers: spaceman.Modifiers.default()
+            modifiers: spaceman.Modifiers {}
             mouse: .Up
         })
         assert agent.tick() == .Continue
@@ -3064,7 +3064,7 @@ test "app_loop: window overlay ignores stale snapshot from prior hold and keeps 
         stale.window_overlay = .Some(UiWindowOverlay { displays: [] })
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move stale)
-            focus_cues: UiFocusCues.default()
+            focus_cues: UiFocusCues {}
             scrub_displays: .None
             switcher: .None
         })
@@ -3074,7 +3074,7 @@ test "app_loop: window overlay ignores stale snapshot from prior hold and keeps 
 
         // Releasing Hold 2 before Snapshot #2 dispatches drops it from pending_inputs.
         AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
-            modifiers: spaceman.Modifiers.default()
+            modifiers: spaceman.Modifiers {}
             mouse: .Up
         })
         assert agent.tick() == .Continue
@@ -4231,7 +4231,7 @@ test "app_loop: tick drains completed restore before restart and quit deadlines"
         LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent.tick() == .Quit
         for line in LoopHost.TestControl.recorded_logs() {
-            assert !std.text.contains(line, "restart cancelled:")
+            assert !line.contains("restart cancelled:")
         }
     }
 
@@ -4246,7 +4246,7 @@ test "app_loop: tick drains completed restore before restart and quit deadlines"
         LoopHost.TestControl.push_worker_result(.Restored { failed: 0, inaccessible: 0 })
         assert agent.tick() == .Quit
         for line in LoopHost.TestControl.recorded_logs() {
-            assert !std.text.contains(line, "quitting with windows still parked:")
+            assert !line.contains("quitting with windows still parked:")
         }
         assert LoopHost.TestControl.install_on_quit_count() == 1
     }

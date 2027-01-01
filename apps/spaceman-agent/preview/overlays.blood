@@ -85,7 +85,7 @@ priv fn preview_hud_command(
 }
 
 priv fn preview_status_base() -> spaceman.macos.StatusItem.Snapshot {
-    let snap = spaceman.macos.StatusItem.Snapshot.default()
+    let snap = spaceman.macos.StatusItem.Snapshot {}
     snap.visible = true
     snap.automatic = true
     snap.hud_enabled = true

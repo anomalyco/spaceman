@@ -200,7 +200,7 @@ priv fn ghost_displays(
         let engine = runtime.workspaces.engine(workspace)
         let real_tiles = engine.bound_windows().len()
         let settings = layout_settings(runtime, resolved.output)
-        if runtime.workspaces.deck(workspace).is_monocle() {
+        if runtime.workspaces.deck(workspace) is .Monocle {
             if real_tiles > 0 {
                 continue
             }

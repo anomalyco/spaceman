@@ -17,7 +17,7 @@ priv fn preview_layout(
     output: spaceman.Rect,
 ) -> Vec<spaceman.Rect> {
     let layout = runtime.workspaces.engine(workspace).preview(output)
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         return std.Vec.filled(layout.len(), output)
     }
     layout
@@ -145,7 +145,7 @@ priv fn workspace_preview(
     workspace: spaceman.WorkspaceId,
     preview: spaceman.Rect,
 ) -> UiHudEvent.Layout {
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         .Fullscreen
     } else {
         .Split(preview_layout(runtime, workspace, preview))
@@ -190,7 +190,7 @@ priv fn published_status(
                 }
                 focus_cues_with(mut runtime, outputs, reported, focused, cache_view)
             } else {
-                UiFocusCues.default()
+                UiFocusCues {}
             }
             let snapshot: Option<UiSwitcherSnapshot> = if want_switcher {
                 .Some(switcher_snapshot(mut runtime, outputs, focused))
@@ -199,7 +199,7 @@ priv fn published_status(
             }
             (move snapshot, move cues)
         } else {
-            (.None, UiFocusCues.default())
+            (.None, UiFocusCues {})
         }
     let scrub_displays: Option<Vec<UiHudEvent.Display>> =
         if labs.swipe_scrub && runtime.gesture.is_none() {

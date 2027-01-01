@@ -252,7 +252,7 @@ priv fn model_matches_restored(
         let expected = Residency.Floating {
             workspace: model_workspace_id(slot.scratch - 1)
             cause: .Restored
-            pin: Pin.default()
+            pin: Pin {}
         }
         return restored.residency(win) == .Some(expected)
     }

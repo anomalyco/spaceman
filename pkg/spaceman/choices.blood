@@ -8,10 +8,6 @@ pub enum ToggleState {
     On
 }
 
-pub fn ToggleState.is_on(state: ToggleState) -> bool {
-    state is .On
-}
-
 /// Combined Workspace HUD visibility and style choice in Settings > General.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum HudMode {

@@ -284,13 +284,9 @@ pub fn Rect.is_covered_by(frame: Rect, covers: [Rect]) -> bool {
     true
 }
 
-/// Whether more of `frame` than the one-pixel parking strip shows on any display.
-pub fn Rect.shows_on(frame: Rect, displays: [Rect]) -> bool {
-    frame.shows_wider_than(displays, 1)
-}
-
-/// Whether a column of `frame` wider than `strip` pixels shows on any display.
-pub fn Rect.shows_wider_than(frame: Rect, displays: [Rect], strip: i64) -> bool {
+/// Whether a column of `frame` wider than `strip` pixels (default: the one-pixel parking strip)
+/// shows on any display.
+pub fn Rect.shows_on(frame: Rect, displays: [Rect], strip: i64 = 1) -> bool {
     for display in displays {
         let (width, height) = frame.overlap(display)
         if width > strip && height > 0 {

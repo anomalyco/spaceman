@@ -129,7 +129,7 @@ priv fn filter_lint_json(
     repo_root: str,
     cache_roots: [str],
 ) -> std.Result<LintOutcome, str> {
-    let trimmed = std.text.trim(raw)
+    let trimmed = raw.trim()
     let parsed = match try std.json.Value.parse(trimmed) {
         .Ok(value) => value
         .Err(bad) => return .Err("invalid lint JSON: $bad")

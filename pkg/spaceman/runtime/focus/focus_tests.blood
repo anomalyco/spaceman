@@ -20,7 +20,7 @@ priv fn FocusSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -100,7 +100,7 @@ priv fn FocusSuite.execute_cues(
         .Some(.Status { focus_cues, .. }) => move focus_cues
         _ => {
             assert false
-            UiFocusCues.default()
+            UiFocusCues {}
         }
     }
 }
@@ -637,7 +637,7 @@ test "focus: a follow that fails while an activation cancels stays suppressed" {
             assert false
             return
         }
-        assert !error.is_cancelled()
+        assert !(error is .Cancelled)
         assert Backend.is_cancelled()
         assert focus_tracker_guarded_window(runtime.focus) == .Some(notified)
     }
@@ -1532,7 +1532,7 @@ test "focus: empty workspace choice rejects window commands and survives retile"
     provide { Backend.Memory } {
         let runtime = FocusSuite.chosen_empty_with(.SwitchWorkspace { workspace: test_ws(7) })
         assert test_run_action(mut runtime, .ToggleFullscreenLayout, test_outputs()) is .Err(_)
-        assert !runtime.workspaces.deck(test_ws(1)).is_monocle()
+        assert !(runtime.workspaces.deck(test_ws(1)) is .Monocle)
         assert focus_tracker_empty_choice(runtime.focus).is_some()
 
         let w10 = test_window(10)
@@ -1573,7 +1573,7 @@ test "focus: unplugging the chosen empty workspace display ends the choice" {
         runtime.workspaces.show_on("main-id", test_ws(1))
         FocusSuite.act_ok(mut runtime, .ToggleFullscreenLayout, test_single_output())
         assert focus_tracker_empty_choice(runtime.focus).is_none()
-        assert runtime.workspaces.deck(test_ws(1)).is_monocle()
+        assert runtime.workspaces.deck(test_ws(1)) is .Monocle
     }
 }
 
@@ -1592,7 +1592,7 @@ test "focus: cues border and dim inactive displays track focused window across m
         let outs = FocusSuite.cues_two_outputs()
 
         let disabled = test_runtime_with_config(test_parse_config("version = 1\n"))
-        assert focus_cues_with(mut disabled, outs, .Some(w1), .Some(w1), .None) == UiFocusCues.default()
+        assert focus_cues_with(mut disabled, outs, .Some(w1), .Some(w1), .None) == UiFocusCues {}
 
         let runtime = test_runtime_with_config(test_parse_config(
             "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
@@ -1685,13 +1685,13 @@ test "focus: cues mission control and offscreen focus clear border" {
             "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
         ))
         let outs = FocusSuite.cues_two_outputs()
-        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues.default()
+        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues {}
 
         fake_update_state { mut s =>
             s.mission_control_active = false
             let _ = s.ordered_out.insert(win.window_id)
         }
-        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues.default()
+        assert focus_cues_with(mut runtime, outs, .Some(win), .Some(win), .None) == UiFocusCues {}
     }
 }
 
@@ -2214,13 +2214,13 @@ priv fn FocusSuite.assert_clean_log_containing(needle: str) needs { Backend.Test
         let matched = false
         let forbidden = false
         for line in s.logs {
-            if std.text.contains(line, needle) {
+            if line.contains(needle) {
                 matched = true
             }
             let lower = std.text.ascii_lower_str(line)
-            if std.text.contains(lower, "panic")
-                || std.text.contains(lower, "error")
-                || std.text.contains(lower, "fatal")
+            if lower.contains("panic")
+                || lower.contains("error")
+                || lower.contains("fatal")
             {
                 forbidden = true
             }

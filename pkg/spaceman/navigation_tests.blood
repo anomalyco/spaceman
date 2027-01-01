@@ -251,10 +251,10 @@ test "tall side display never skips middle display and empty display rescues in 
     ]
     let center = Rect.new(0, 30, 2560, 1410)
     assert sample_navigation_tile_id(
-        NavigationTile.rescue_from_display(outer, center, .Some(center), .Right),
+        NavigationTile.rescue(outer, center, .Right, .Some(center)),
     ) == .Some(90)
     assert sample_navigation_tile_id(
-        NavigationTile.rescue_from_display(outer, center, .Some(center), .Left),
+        NavigationTile.rescue(outer, center, .Left, .Some(center)),
     ) == .Some(60)
 }
 

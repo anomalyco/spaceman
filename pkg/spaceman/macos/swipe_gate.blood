@@ -88,7 +88,7 @@ pub fn SwipeGate.new(
 }
 
 pub fn SwipeGate.default() -> SwipeGate {
-    SwipeGate.new(spaceman.Fingers.default(), spaceman.Swipe.Threshold.default())
+    SwipeGate.new(spaceman.Fingers.default(), spaceman.Swipe.Threshold.normal())
 }
 
 impl std.Default for SwipeGate {
@@ -170,7 +170,7 @@ pub fn SwipeGate.reset(mut gate: SwipeGate) -> Option<spaceman.ScrubEvent> {
 }
 
 priv fn SwipeGate.suppress_for_pointer_press(mut gate: SwipeGate) -> Option<spaceman.ScrubEvent> {
-    gate.scroll.pointer_pressed()
+    gate.scroll.reset()
     if gate.touching {
         gate.suppressed = true
         gate.sliding_spaces = false
@@ -278,7 +278,7 @@ pub fn SwipeGate.report_event(
             cancelled = gate.scrub.reset()
         }
         let empty: [(f64, f64); 0] = []
-        let _ = SwipeGate.frame_event_with_lift(mut gate, at, empty, pointer, .None)
+        let _ = SwipeGate.frame_event_with_lift(mut gate, at, empty, pointer, .Steady)
     }
     let output = SwipeGate.frame_event_with_lift(
         mut gate,
@@ -303,7 +303,7 @@ pub fn SwipeGate.frame_event(
     touches: [(f64, f64)],
     pointer: spaceman.MouseButton,
 ) -> Option<SwipeGate.Output> {
-    SwipeGate.frame_event_with_lift(mut gate, at, touches, pointer, .None)
+    SwipeGate.frame_event_with_lift(mut gate, at, touches, pointer, .Steady)
 }
 
 priv fn SwipeGate.frame_event_with_lift(
@@ -354,7 +354,7 @@ priv fn SwipeGate.frame_event_with_lift(
             }
             (mapped, false)
         }
-        gate.scroll.on_frame(at, touches, .None)
+        gate.scroll.on_frame(at, touches, .Unfired)
         gate.scroll.set_scrub_hold(.Disabled)
         if scrub_released {
             gate.scroll.note_scrub_committed(at, touches)
@@ -366,7 +366,7 @@ priv fn SwipeGate.frame_event_with_lift(
         gate.suppressed = true
         gate.sliding_spaces = false
         gate.space_slide.reset()
-        gate.scroll.pointer_pressed()
+        gate.scroll.reset()
         gate.last_space_note = .None
         gate.space_gesture_note_due = false
         gate.tracker.reset()
@@ -376,7 +376,7 @@ priv fn SwipeGate.frame_event_with_lift(
         }
     }
     if gate.suppressed {
-        gate.scroll.pointer_pressed()
+        gate.scroll.reset()
         return .None
     }
     let (output, recognized, scrub_released): (Option<SwipeGate.Output>, bool, bool) =
@@ -400,7 +400,7 @@ priv fn SwipeGate.frame_event_with_lift(
             }
             (mapped, fired, false)
         }
-    let fire: spaceman.SwipeFire = if recognized { .Fired } else { .None }
+    let fire: spaceman.SwipeFire = if recognized { .Fired } else { .Unfired }
     let hold: spaceman.ScrubHold = if recognized { .Enabled } else { .Disabled }
     gate.scroll.on_frame(at, touches, fire)
     gate.scroll.set_scrub_hold(hold)

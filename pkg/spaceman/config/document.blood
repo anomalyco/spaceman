@@ -300,7 +300,7 @@ pub fn SettingsDocument.effective_trackpad_swipe_threshold(settings: SettingsDoc
             return threshold.percent()
         }
     }
-    spaceman.Swipe.Threshold.default().percent()
+    spaceman.Swipe.Threshold.normal().percent()
 }
 
 /// Effective `trackpad_swipe_suppress_scroll` setting (`true` while unset).

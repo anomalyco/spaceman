@@ -20,14 +20,14 @@ test "parity-cli seconds_ago_close enforces delta and word boundaries" {
 
 test "parity-cli unified diff renders hunks, truncation, and byte-only fallback" {
     let rendered = cli_unified_diff("stdout", "alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\n")
-    assert std.text.contains(rendered, "--- oracle:stdout")
-    assert std.text.contains(rendered, "+++ blood:stdout")
-    assert std.text.contains(rendered, "-beta")
-    assert std.text.contains(rendered, "+BETA")
+    assert rendered.contains("--- oracle:stdout")
+    assert rendered.contains("+++ blood:stdout")
+    assert rendered.contains("-beta")
+    assert rendered.contains("+BETA")
 
     let crlf = cli_unified_diff("config.toml", "version = 1\n", "version = 1\r\n")
-    assert std.text.contains(crlf, "--- oracle:config.toml")
-    assert std.text.contains(crlf, "@@ -1 +1 @@")
+    assert crlf.contains("--- oracle:config.toml")
+    assert crlf.contains("@@ -1 +1 @@")
 
     let old_many: str = ""
     let new_many: str = ""
@@ -36,7 +36,7 @@ test "parity-cli unified diff renders hunks, truncation, and byte-only fallback"
         new_many.push("new-$i\n")
     }
     let truncated = cli_unified_diff("stdout", old_many, new_many)
-    assert std.text.contains(truncated, "more diff lines truncated")
+    assert truncated.contains("more diff lines truncated")
     let trunc_bytes: [u8] = truncated
     let line_count: u64 = 1
     for i in 0..trunc_bytes.len() {
@@ -49,9 +49,9 @@ test "parity-cli unified diff renders hunks, truncation, and byte-only fallback"
     let raw_a: [u8; 1] = [0xffu8]
     let raw_b: [u8; 1] = [0xfeu8]
     let fallback = cli_unified_diff("stdout", raw_a, raw_b)
-    assert std.text.contains(fallback, "byte mismatch")
-    assert std.text.contains(fallback, "b'\\xff'")
-    assert std.text.contains(fallback, "b'\\xfe'")
+    assert fallback.contains("byte mismatch")
+    assert fallback.contains("b'\\xff'")
+    assert fallback.contains("b'\\xfe'")
 }
 
 test "harness run_raw_arg_timed preserves raw bytes, rejects NUL, and enforces timeout" {
@@ -131,6 +131,6 @@ test "parity-cli catalog has 196 unique cases and valid allowlist" {
     for entry in CLI_ALLOWED_NON_EXACT {
         let (key, reason) = entry
         assert names.contains(key)
-        assert !std.text.trim(reason).is_empty()
+        assert !reason.trim().is_empty()
     }
 }

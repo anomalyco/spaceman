@@ -253,7 +253,7 @@ priv fn agent_handle_ui_action(
         }
         .SetHud { state } => {
             // As for `ToggleHud`, the probe's next reading applies the whole saved file.
-            agent.hud = state.is_on()
+            agent.hud = state is .On
             LoopHost.set_status_hud(state)
             agent.ui_dirty = true
         }
@@ -274,7 +274,7 @@ priv fn agent_handle_ui_action(
             agent.ui_dirty = true
         }
         .SetFocusLab { feature, state } => {
-            let enabled = state.is_on()
+            let enabled = state is .On
             match feature {
                 .FocusBorder => agent.focus_border = enabled
                 .DimInactiveDisplays => agent.dim_inactive_displays = enabled

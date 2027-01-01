@@ -34,7 +34,7 @@ Follow `anomalyco/blood`'s `docs/style.md`, `docs/invariants.md`, and `docs/bloo
   `*ErrorKind`, `*Fault`, `Safe*`, or `*Service`.
 - **Companions, errors, and layers:** use dotted `Owner.Companion` (`Engine.SpaceSnapshot`,
   `Anomaly.Kind`, `WorkspaceState.Slot`, `WindowMru.Entry`, `Swipe.Threshold`; avoid dotted
-  `type`/`trait`/`bundle` inside a `namespace` in `v0.0.26`). Package contract
+  `type`/`trait`/`bundle` inside a `namespace` in `v0.0.27`). Package contract
   errors are bare `Error`; type-owned errors are `Owner.Error`; ownerless secondary errors are
   `FooError`. Flat `enum Error` when variants share no metadata; otherwise `struct Error` starting
   with `kind: Error.Kind` plus applicable `at`, `line`, `column`, `message` in order. Name service
@@ -47,7 +47,7 @@ Follow `anomalyco/blood`'s `docs/style.md`, `docs/invariants.md`, and `docs/bloo
   non-growing calls, and `add` for arithmetic. Put `mut out` first on appenders/mutators and last
   on `*_into`/`drain`. Use `_at` consistently for explicit-path `spaceman.store` variants.
 - **Types and flags:** `@derive(Copy)` on all-`Copy` types `<= 64` bytes (never `> 64` bytes). Zero
-  trailing `bool` parameters (use `@derive(Copy)` enums or defaulted records). Prefer `std.BTreeMap`
+  `bool` parameters in non-test functions (and zero trailing in tests) (use `@derive(Copy)` enums or defaulted records). Prefer `std.BTreeMap`
   and `std.BTreeSet` for deterministic ordering.
 - **Packages, folders, and files:** child `package.blood` only at real capability, FFI, or
   optional-dependency boundaries. Internal splits are plain subfolders sharing the parent

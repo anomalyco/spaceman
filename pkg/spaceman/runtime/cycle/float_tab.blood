@@ -17,7 +17,7 @@ namespace spaceman.runtime
 
 @derive(Copy, Eq, Show)
 priv enum FloatTabHandoff {
-    None
+    Unmatched
     HandedOff
     PendingPersist { incoming: spaceman.PhysicalWindowId }
 }
@@ -36,7 +36,7 @@ priv fn hand_float_to_incoming_tab(
     let pending_summon = park_table_summon_destination(runtime.parked, outgoing)
     let server_frame = server_frames.get_cloned(outgoing.window_id)
     if (server_frame.is_none() && pending_summon.is_none()) || space_slide_just_settled(mut runtime) {
-        return .None
+        return .Unmatched
     }
     let matched: Option<spaceman.PhysicalWindowId> = .None
     for window in windows {
@@ -50,19 +50,19 @@ priv fn hand_float_to_incoming_tab(
         }
         if matches_server || matches_summon {
             if matched.is_some() {
-                return .None
+                return .Unmatched
             }
             matched = .Some(window.id)
         }
     }
     let .Some(incoming) = matched else {
-        return .None
+        return .Unmatched
     }
     if !has_positive_tab_evidence(mut runtime, incoming, focused)
         || runtime.workspaces.workspace_of(incoming).is_some()
         || runtime.workspaces.floating_workspace_of(outgoing).is_none()
     {
-        return .None
+        return .Unmatched
     }
     if pending_summon is .Some(destination) {
         // The summoned group is already on screen showing `incoming`; retire `outgoing`'s pending
@@ -74,7 +74,7 @@ priv fn hand_float_to_incoming_tab(
         }
     }
     if !runtime.workspaces.hand_float_to(outgoing, incoming) {
-        return .None
+        return .Unmatched
     }
     Backend.log("native tab $incoming takes the float of $outgoing")
     let _ = runtime.tab_handoffs.remove(incoming)
@@ -95,7 +95,7 @@ priv fn hold_float_tab_handoff(
     {
         return .None
     }
-    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let tolerance = spaceman.FRAME_TOLERANCE
     let window_id = window.id
     let float_id = for other in windows {
         if other.id != window_id
@@ -133,7 +133,7 @@ priv fn is_unowned_tab_at(
     window: spaceman.ObservedWindow,
     frame: spaceman.Rect,
 ) -> bool {
-    window.frame.approximately_equals(frame, spaceman.DEFAULT_FRAME_TOLERANCE)
+    window.frame.approximately_equals(frame, spaceman.FRAME_TOLERANCE)
         && runtime.workspaces.residency(window.id).is_none()
         && !park_table_contains(runtime.parked, window.id)
         && !runtime.config.patch(bundle_id, window).is_ignored()

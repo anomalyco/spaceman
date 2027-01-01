@@ -153,8 +153,8 @@ test "events_decode_batch counts truncated records and oversized touch counts as
     assert (try events_decode_record(SM_EVENT_KEY, bad_side)).is_err()
 
     // option_side_from_held decodes OPTION_KEY + SM_HELD_OPTION_{LEFT,RIGHT}.
-    assert option_side_from_held(0u32) == .None
-    assert option_side_from_held(SM_HELD_OPTION_LEFT) == .None
+    assert option_side_from_held(0u32) == .Neither
+    assert option_side_from_held(SM_HELD_OPTION_LEFT) == .Neither
     assert option_side_from_held(spaceman.OPTION_KEY) == .Unknown
     assert option_side_from_held(spaceman.OPTION_KEY | SM_HELD_OPTION_LEFT) == .Left
     assert option_side_from_held(spaceman.OPTION_KEY | SM_HELD_OPTION_RIGHT) == .Right

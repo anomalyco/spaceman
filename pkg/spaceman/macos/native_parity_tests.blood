@@ -99,7 +99,7 @@ test "native status item decoder accepts valid snapshots and rejects malformed b
         let empty: [u8; 0] = []
 
         // Valid Layouts snapshot with all optional lines, 2 layouts (2 tiles), 1 section, 2 rows, 3 PIDs.
-        let snap = StatusItem.Snapshot.default()
+        let snap = StatusItem.Snapshot {}
         snap.visible = true
         snap.automatic = true
         snap.hud_enabled = true
@@ -159,7 +159,7 @@ test "native status item decoder accepts valid snapshots and rejects malformed b
         assert counts[8u64] == 3u32
 
         // Valid Numbers snapshot.
-        let num_snap = StatusItem.Snapshot.default()
+        let num_snap = StatusItem.Snapshot {}
         num_snap.set_automatic(.On)
         num_snap.set_numbers(["1", "M"])
         let valid_nums = present_encode_status_item(num_snap)
@@ -2076,27 +2076,27 @@ test "native SmTouchFilter matches Blood TouchFilter" {
         let hold_stale = spaceman.SCRUB_HOLD_STALE_SECONDS
 
         native_parity_tf_all_new(mut ops, mut expected, filter, [1u64, 2u64])
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.0, 3u64, 3u64, .None, stale, [1u64, 2u64, 3u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.0, 3u64, 3u64, .Steady, stale, [1u64, 2u64, 3u64])
         native_parity_tf_all_new(mut ops, mut expected, filter, [1u64, 4u64])
         native_parity_tf_all_new(mut ops, mut expected, filter, [4u64, 5u64, 6u64])
         native_parity_tf_all_new(mut ops, mut expected, filter, no_ids)
         // Partial report without lift skipped, then accepted once persisted.
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.02, 2u64, 0u64, .None, stale, [1u64, 2u64])
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.04, 0u64, 0u64, .None, stale, no_ids)
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.30, 2u64, 0u64, .None, stale, [1u64, 2u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.02, 2u64, 0u64, .Steady, stale, [1u64, 2u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.04, 0u64, 0u64, .Steady, stale, no_ids)
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.30, 2u64, 0u64, .Steady, stale, [1u64, 2u64])
         // All-new 3-finger set triggers restart without prior lift.
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.35, 3u64, 0u64, .None, stale, [10u64, 11u64, 12u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.35, 3u64, 0u64, .Steady, stale, [10u64, 11u64, 12u64])
         // All-began 3-finger set without IDs triggers restart.
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.40, 3u64, 3u64, .None, stale, no_ids)
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 1.40, 3u64, 3u64, .Steady, stale, no_ids)
         // Extended stale window keeps prior contacts; explicit lift accepts immediately.
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 3.00, 1u64, 0u64, .None, hold_stale, no_ids)
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 3.00, 1u64, 0u64, .Steady, hold_stale, no_ids)
         native_parity_tf_accept(mut ops, mut expected, mut filter, 3.05, 0u64, 0u64, .Lifted, hold_stale, no_ids)
         // Reset op.
         wire_write_u8(mut ops, 0u8)
         filter.reset()
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 10.0, 4u64, 4u64, .None, stale, [20u64, 21u64, 22u64, 23u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 10.0, 4u64, 4u64, .Steady, stale, [20u64, 21u64, 22u64, 23u64])
         // Stale gap expires prior contacts (no restart flag on fresh report).
-        native_parity_tf_accept(mut ops, mut expected, mut filter, 12.0, 3u64, 0u64, .None, stale, [30u64, 31u64, 32u64])
+        native_parity_tf_accept(mut ops, mut expected, mut filter, 12.0, 3u64, 0u64, .Steady, stale, [30u64, 31u64, 32u64])
 
         let payload = Vec.with_capacity_u8(ops.len() + 4u64)
         wire_write_u32(mut payload, 15u32)
@@ -2268,50 +2268,50 @@ test "native SmScrubTracker matches Blood ScrubTracker" {
         let expected: Vec<u8> = []
 
         // Engage 3-finger horizontal scrub, check is_active, release via empty frame.
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.02, .None, 3u64, 0.505, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.04, .None, 3u64, 0.56, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.02, .Steady, 3u64, 0.505, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.04, .Steady, 3u64, 0.56, 0.50)
         wire_write_u8(mut ops, 5u8)
         expected.push(if tracker.is_scrubbing() { 1u8 } else { 0u8 })
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.06, .None, 3u64, 0.62, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.06, .Steady, 3u64, 0.62, 0.50)
         native_parity_scrub_frame(mut ops, mut expected, mut tracker, 1.08, .Lifted, 0u64, 0.0, 0.0)
 
         // Vertical disqualify -> spent until lift.
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.02, .None, 3u64, 0.50, 0.60)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.04, .None, 3u64, 0.80, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.02, .Steady, 3u64, 0.50, 0.60)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.04, .Steady, 3u64, 0.80, 0.50)
         native_parity_scrub_frame(mut ops, mut expected, mut tracker, 2.06, .Lifted, 0u64, 0.0, 0.0)
 
         // Engage, then peel-off with pause > 0.5s: explicit lift releases; without lift cancels.
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.02, .None, 3u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 3.02, .Steady, 3u64, 0.60, 0.50)
         native_parity_scrub_frame(mut ops, mut expected, mut tracker, 4.00, .Lifted, 2u64, 0.60, 0.50)
         native_parity_scrub_frame(mut ops, mut expected, mut tracker, 4.05, .Lifted, 0u64, 0.0, 0.0)
 
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.02, .None, 3u64, 0.60, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 6.00, .None, 2u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 5.02, .Steady, 3u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 6.00, .Steady, 2u64, 0.60, 0.50)
 
         // Reset, engage, extra 4th contact cancels.
         wire_write_u8(mut ops, 0u8)
         let _ = tracker.reset()
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.02, .None, 3u64, 0.40, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.04, .None, 4u64, 0.40, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.02, .Steady, 3u64, 0.40, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 7.04, .Steady, 4u64, 0.40, 0.50)
 
         // Reset, engage, hold(), stale_scrub (> 4s) cancels.
         wire_write_u8(mut ops, 0u8)
         let _ = tracker.reset()
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.02, .None, 3u64, 0.40, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 10.02, .Steady, 3u64, 0.40, 0.50)
         wire_write_u8(mut ops, 2u8)
         wire_write_f64(mut ops, 12.00)
         tracker.hold(12.00)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 17.00, .None, 3u64, 0.35, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 17.00, .Steady, 3u64, 0.35, 0.50)
 
         // Engage, set_fingers(3) is a no-op, cancel() spends, set_fingers(4) resets and engages on 4.
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.00, .None, 3u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.02, .None, 3u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.00, .Steady, 3u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.02, .Steady, 3u64, 0.60, 0.50)
         wire_write_u8(mut ops, 3u8)
         wire_write_u8(mut ops, 3u8)
         let _ = tracker.set_fingers(.Three)
@@ -2324,8 +2324,8 @@ test "native SmScrubTracker matches Blood ScrubTracker" {
         wire_write_u8(mut ops, 3u8)
         wire_write_u8(mut ops, 4u8)
         let _ = tracker.set_fingers(.Four)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.10, .None, 4u64, 0.50, 0.50)
-        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.12, .None, 4u64, 0.60, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.10, .Steady, 4u64, 0.50, 0.50)
+        native_parity_scrub_frame(mut ops, mut expected, mut tracker, 20.12, .Steady, 4u64, 0.60, 0.50)
 
         let payload = Vec.with_capacity_u8(ops.len() + 5u64)
         wire_write_u8(mut payload, 3u8)

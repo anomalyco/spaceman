@@ -99,7 +99,7 @@ priv fn ingest_host_events(
                         modifiers,
                         option_side,
                     )
-                    if !(dispatch.sound is .None) {
+                    if !(dispatch.sound is .Silent) {
                         spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
                     }
                 }
@@ -182,7 +182,7 @@ priv fn ingest_host_events(
             }
             .OnboardingAction { action } => {
                 let dispatch = handle_onboarding_action(state, paths, move action)
-                if !(dispatch.sound is .None) {
+                if !(dispatch.sound is .Silent) {
                     spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
                 }
                 if dispatch.has_fast_action {

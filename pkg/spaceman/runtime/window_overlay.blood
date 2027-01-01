@@ -221,7 +221,7 @@ priv fn OverlayEvidence.build_display(
     outputs: DisplayOutputs,
 ) -> UiWindowOverlay.Display {
     let workspace = resolved.workspace
-    let fullscreen = runtime.workspaces.deck(workspace).is_monocle()
+    let fullscreen = runtime.workspaces.deck(workspace) is .Monocle
     let local: Vec<spaceman.NavigationTile> = []
     for tile in tiles {
         if tile.workspace == workspace {

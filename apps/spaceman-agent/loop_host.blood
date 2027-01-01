@@ -112,7 +112,7 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         sticky_active_space_changed: false
         status: move status
         hud_config
-        hud_enabled: hud_state.is_on()
+        hud_enabled: hud_state is .On
         hud_slots: move slots
         hud_toast_flow: spaceman.macos.Hud.Flow.new(.On)
         swipe_gate: spaceman.macos.SwipeGate.new(swipe_fingers, swipe_threshold)
@@ -127,7 +127,7 @@ priv fn main_host_state_new(move init: MainHostInit) -> MainHostState {
         last_window_overlay: .None
         last_drag_outline: .None
         last_ghost_displays: []
-        last_focus_cues: spaceman.runtime.UiFocusCues.default()
+        last_focus_cues: spaceman.runtime.UiFocusCues {}
         publish_failures: PublishFailures {}
         command_tab_guard: spaceman.macos.SymbolicGuard.new()
         sticky_command_tab_guard_lost: false

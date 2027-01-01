@@ -138,7 +138,7 @@ priv fn present_write_hud_header(mut out: Vec<u8>, op: u8, config: Hud.Config) {
     }
     wire_write_u8(mut out, style)
     wire_write_u8(mut out, position)
-    wire_write_u8(mut out, if config.motion.is_reduced() { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if config.motion is .Reduced { 1u8 } else { 0u8 })
 }
 
 priv fn present_write_hud_workspace(
@@ -245,7 +245,7 @@ priv fn present_encode_hud(command: Hud.Command) -> Vec<u8> {
                         wire_write_str(mut out, "")
                     }
                     .Action { action, checked, title, sf_symbol } => {
-                        wire_write_u8(mut out, action.to_raw())
+                        wire_write_u8(mut out, action.raw())
                         wire_write_u8(mut out, if checked { 1u8 } else { 0u8 })
                         wire_write_str(mut out, title)
                         wire_write_str(mut out, sf_symbol)
@@ -263,7 +263,7 @@ priv fn present_encode_window_overlay(
     motion: MotionPolicy,
 ) -> Vec<u8> {
     let out = wire_begin(SM_WIRE_WINDOW_OVERLAY, 256)
-    let reduced = if motion.is_reduced() { 1u8 } else { 0u8 }
+    let reduced = if motion is .Reduced { 1u8 } else { 0u8 }
     match news {
         .Hide => {
             wire_write_u8(mut out, SM_OVERLAY_OP_HIDE)
@@ -335,7 +335,7 @@ priv fn present_encode_ghost_overlay(
     motion: MotionPolicy,
 ) -> Vec<u8> {
     let out = wire_begin(SM_WIRE_GHOST_OVERLAY, 128)
-    wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if motion is .Reduced { 1u8 } else { 0u8 })
     let display_n = std.num.min(displays.len(), GHOST_MAX_DISPLAYS)
     wire_write_u8(mut out, display_n.to_u8())
     for i in 0..display_n {
@@ -362,7 +362,7 @@ priv fn present_encode_focus_cues(
     motion: MotionPolicy,
 ) -> Vec<u8> {
     let out = wire_begin(SM_WIRE_FOCUS_CUES, 128)
-    wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+    wire_write_u8(mut out, if motion is .Reduced { 1u8 } else { 0u8 })
     match cues.border {
         .Some(border) => {
             wire_write_u8(mut out, 1u8)
@@ -394,7 +394,7 @@ priv fn present_encode_preview(scene: PreviewScene) -> (u32, Vec<u8>) {
         )
         .DragOutline { outline, motion } => {
             let out = Vec.with_capacity_u8(48)
-            wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+            wire_write_u8(mut out, if motion is .Reduced { 1u8 } else { 0u8 })
             wire_write_rect(mut out, outline.screen)
             wire_write_rect(mut out, outline.frame)
             (SM_PREVIEW_DRAG_OUTLINE, out)

@@ -346,7 +346,7 @@ priv fn Doctor.render_report(
         out.push("  none\n")
     }
     summary.anomalies.for_each { kind, totals =>
-        let label = Doctor.pad_end(kind.label(), 15)
+        let label = Doctor.pad_end(kind.to_str(), 15)
         let count = Doctor.pad_start("${totals.count}", 3)
         let total = Doctor.pad_start(human_duration(totals.total_ms), 7)
         let longest = Doctor.pad_start(human_duration(totals.longest_ms), 7)

@@ -432,7 +432,7 @@ test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing bla
             let active = move server
             let deadline = std.sys.Clock.now() + 2_000_000_000u64
             while active.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
-                let _ = try active.poll_once(.Some(50u64))
+                match try active.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
             }
             active.publish_state("{\"version\":1,\"n\":1}")
             active.publish_state("{\"version\":1,\"n\":2}")
@@ -449,7 +449,7 @@ test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing bla
             let client = fork { run_subscribe_broken_pipe(sock) }
             let deadline = std.sys.Clock.now() + 2_000_000_000u64
             while server2.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
-                let _ = try server2.poll_once(.Some(50u64))
+                match try server2.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
             }
             server2.publish_state("{\"version\":1,\"n\":1}")
             std.tasks.Task.join_ok(move client)
@@ -499,7 +499,7 @@ test "ctl subscribe watch_sink exits promptly when a real FIFO pipe reader close
             let client = fork { try spaceman.control.subscribe_at(sock, 2_000u64) }
             let deadline = std.sys.Clock.now() + 2_000_000_000u64
             while server.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
-                let _ = try server.poll_once(.Some(50u64))
+                match try server.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
             }
             std.tasks.Task.join_ok(move client)
         }
@@ -537,7 +537,7 @@ test "ctl subscribe watch_sink exits promptly when a real FIFO pipe reader close
 
         let drop_deadline = std.sys.Clock.now() + 2_000_000_000u64
         while server.active_subscribers() > 0u64 && std.sys.Clock.now() < drop_deadline {
-            let _ = try server.poll_once(.Some(50u64))
+            match try server.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
         }
         assert server.active_subscribers() == 0u64
     }

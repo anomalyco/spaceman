@@ -456,7 +456,7 @@ pub layer LoopHost.Live(
                 init.state.with_mutex { mut s =>
                     s.command_tab_guard.note_tap(.Off)
                 }
-                if toggle.is_on() {
+                if toggle is .On {
                     append_agent_log_line(
                         init.paths.agent_log,
                         "command tab: could not enable switcher key tap: ${failure.to_str()}",
@@ -573,7 +573,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_accessibility(toggle: spaceman.ToggleState) {
-        let trusted = toggle.is_on()
+        let trusted = toggle is .On
         let changed = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.trusted == trusted {
                 false
@@ -588,7 +588,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_hud(toggle: spaceman.ToggleState) {
-        let enabled = toggle.is_on()
+        let enabled = toggle is .On
         let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.hud_enabled == enabled {
                 false
@@ -601,7 +601,7 @@ pub layer LoopHost.Live(
     }
 
     fn set_status_visible(toggle: spaceman.ToggleState) {
-        let visible = toggle.is_on()
+        let visible = toggle is .On
         let _ = update_status_item(init.state, init.paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
             if snapshot.visible == visible {
                 false

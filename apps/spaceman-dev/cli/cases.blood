@@ -327,7 +327,7 @@ priv fn CliCase.push_config_cases(mut cases: Vec<CliCase>, populated: str) {
         "labs.dim_inactive_displays",
     ]
     for key in get_keys {
-        let slug = std.text.replace(key, ".", "_")
+        let slug = key.replace(".", "_")
         cases.push(CliCase {
             name: "config_get_$slug",
             args: ["config", "get", key.clone()],
@@ -383,7 +383,7 @@ priv fn CliCase.push_config_cases(mut cases: Vec<CliCase>, populated: str) {
     ]
     for pair in set_cases {
         let (key, value) = pair
-        let slug = std.text.replace(key, ".", "_")
+        let slug = key.replace(".", "_")
         cases.push(CliCase {
             name: "config_set_$slug",
             args: ["config", "set", key.clone(), value.clone()],

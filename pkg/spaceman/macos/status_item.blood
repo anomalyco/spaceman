@@ -35,10 +35,6 @@ pub struct StatusItem.Snapshot {
     pub menu: Vec<spaceman.runtime.DisplayWorkspaces> = []
 }
 
-pub fn StatusItem.Snapshot.default() -> StatusItem.Snapshot {
-    StatusItem.Snapshot {}
-}
-
 impl std.Default for StatusItem.Snapshot {
     fn default() -> StatusItem.Snapshot { StatusItem.Snapshot {} }
 }
@@ -59,7 +55,7 @@ pub fn StatusItem.Snapshot.set_automatic(
     mut snapshot: StatusItem.Snapshot,
     state: spaceman.ToggleState,
 ) {
-    let on = state.is_on()
+    let on = state is .On
     snapshot.automatic = on
     if !on {
         snapshot.menu.clear()

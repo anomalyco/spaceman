@@ -17,7 +17,7 @@ priv struct SpaceTransitionSuite {
 
 @derive(Copy, Eq, Show)
 priv enum SpaceTransitionSlide {
-    None
+    Idle
     JustSettled
 }
 
@@ -689,7 +689,7 @@ test "space_transition: leaving native fullscreen re-parks the apps windows from
 
 test "space_transition: a frontmost apps window back on screen without a slide is still re-homed" {
     provide { Backend.Memory } {
-        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.Idle)
         Backend.TestControl.set_focused(.Some(other))
         guard_departure(mut runtime, .Some(other), .Some(other.app))
         let _ = test_cycle_ok(mut runtime, test_outputs())
@@ -701,7 +701,7 @@ test "space_transition: a frontmost apps window back on screen without a slide i
 
 test "space_transition: an app focused in native fullscreen re-parks its other windows" {
     provide { Backend.Memory } {
-        let (runtime, shown, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        let (runtime, shown, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.Idle)
         fake_update_state { mut s =>
             let _ = s.native_fullscreen.insert(shown)
         }
@@ -718,7 +718,7 @@ test "space_transition: an app focused in native fullscreen re-parks its other w
 
 test "space_transition: space_slide_just_settled honors space gesture timestamp" {
     provide { Backend.Memory } {
-        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.None)
+        let (runtime, _, other) = SpaceTransitionSuite.fullscreen_exit_runtime(.Idle)
         fake_update_state { mut s =>
             s.space_gesture_at = .Some(s.clock)
             fake_state_advance(mut s, spaceman.duration_from_ms(SPACE_GESTURE_SETTLE_MS + 500))

@@ -109,6 +109,28 @@ priv fn wire_write_optional_str(mut out: Vec<u8>, value: Option<str>) {
     }
 }
 
+priv fn wire_write_login_status(mut out: Vec<u8>, status: spaceman.runtime.UiLaunchAtLogin) {
+    match status {
+        .Off => {
+            wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .On => {
+            wire_write_u8(mut out, SM_LOGIN_ENABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .NeedsApproval => {
+            wire_write_u8(mut out, SM_LOGIN_REQUIRES_APPROVAL.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .Failed { message } => {
+            wire_write_u8(mut out, SM_SETTINGS_LOGIN_FAILED)
+            wire_write_u8(mut out, 1u8)
+            wire_write_str(mut out, message)
+        }
+    }
+}
+
 priv fn wire_write_rect(mut out: Vec<u8>, rect: spaceman.Rect) {
     wire_write_i32(mut out, rect.x)
     wire_write_i32(mut out, rect.y)

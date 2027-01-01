@@ -97,19 +97,6 @@ pub fn load_window_memory_at(path: str) -> spaceman.WindowMemory needs { std.sys
     }
 }
 
-/// Loads advisory `window-memory.json` from Application Support.
-pub fn load_window_memory() -> spaceman.WindowMemory needs { std.sys.Env, std.sys.Fs, std.Log } {
-    let path = match try application_support_path(WINDOW_MEMORY_FILE) {
-        .Ok(.Some(resolved)) => resolved
-        .Ok(.None) => return spaceman.WindowMemory.default()
-        .Err(error) => {
-            std.Log.warn("ignoring $error")
-            return spaceman.WindowMemory.default()
-        }
-    }
-    load_window_memory_at(path)
-}
-
 priv fn window_memory_read_error(error: std.sys.IoError) -> Error {
     // `meta.kind is .File` is already verified on the open descriptor, so `.Invalid` from
     // `read_regular_bounded_fd` reports concurrent growth past `MAX_WINDOW_MEMORY_BYTES`.
@@ -146,16 +133,6 @@ pub fn save_window_memory_at(
     } catch {
         error => fail Error { kind: .Write, message: "failed to write window memory state: ${format_os_error(error)}" }
     }
-}
-
-/// Atomically writes `window-memory.json` under Application Support with mode `0600`.
-pub fn save_window_memory(
-    memory: spaceman.WindowMemory,
-) needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let .Some(path) = application_support_path(WINDOW_MEMORY_FILE)? else {
-        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
-    }
-    save_window_memory_at(path, memory)?
 }
 
 /// Loads and validates `workspace-state.json` from `path`, returning `.None` when missing.
@@ -211,16 +188,6 @@ pub fn save_workspace_state_at(
     } catch {
         error => fail Error { kind: .Write, message: "failed to write workspace state: ${format_os_error(error)}" }
     }
-}
-
-/// Atomically writes `workspace-state.json` under Application Support.
-pub fn save_workspace_state(
-    state: spaceman.WorkspaceState,
-) needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let .Some(path) = application_support_path(WORKSPACE_STATE_FILE)? else {
-        fail Error { kind: .HomeUnavailable, message: "HOME is unavailable" }
-    }
-    save_workspace_state_at(path, state)?
 }
 
 /// Replaces invalid config or workspace state with safe defaults so parked-window recovery can

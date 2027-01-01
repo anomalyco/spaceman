@@ -19,10 +19,6 @@ pub struct ByteSpan {
     pub end: u64
 }
 
-pub fn ByteSpan.len(span: ByteSpan) -> u64 {
-    if span.end >= span.start { span.end - span.start } else { 0 }
-}
-
 pub fn ByteSpan.is_empty(span: ByteSpan) -> bool {
     span.start >= span.end
 }
@@ -47,7 +43,7 @@ priv fn comment_strip_eol_end(bytes: [u8], end: u64) -> u64 {
 /// Returns comments in `prefix` separated from the following item by at least one blank line,
 /// ending in a newline. Comments directly above the item (no blank line) return `.None`.
 pub fn detached_comments(prefix: str) -> Option<str> {
-    if !std.text.contains(prefix, "#") {
+    if !prefix.contains("#") {
         return .None
     }
     let bytes: [u8] = prefix
@@ -70,10 +66,10 @@ pub fn detached_comments(prefix: str) -> Option<str> {
     let .Some(blank_end) = last_blank_end else { return .None }
     let head = copy_comment_slice(prefix, 0, blank_end)
     let kept = trimmed_trailing_blank_lines(head)
-    if kept.is_empty() || !std.text.contains(kept, "#") {
+    if kept.is_empty() || !kept.contains("#") {
         return .None
     }
-    if std.text.ends_with(kept, "\n") {
+    if kept.ends_with("\n") {
         .Some(move kept)
     } else {
         .Some("$kept\n")
@@ -101,7 +97,7 @@ pub fn trimmed_trailing_blank_lines(text: str) -> str {
 pub fn join_comment_prefix(comment: str, existing: str) -> str {
     if existing.is_empty() {
         "$comment\n"
-    } else if std.text.starts_with(existing, "\n") || std.text.starts_with(existing, "\r\n") {
+    } else if existing.starts_with("\n") || existing.starts_with("\r\n") {
         "$comment$existing"
     } else {
         "$comment\n$existing"
@@ -112,7 +108,7 @@ pub fn join_comment_prefix(comment: str, existing: str) -> str {
 pub fn join_comment_trailing(comment: str, existing: str) -> str {
     if existing.is_empty() {
         comment.clone()
-    } else if std.text.starts_with(existing, "\n") || std.text.starts_with(existing, "\r\n") {
+    } else if existing.starts_with("\n") || existing.starts_with("\r\n") {
         "$comment$existing"
     } else {
         "$comment\n$existing"

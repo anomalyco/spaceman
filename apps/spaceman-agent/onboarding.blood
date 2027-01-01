@@ -51,7 +51,7 @@ priv struct OnboardingOutcome {
     priv refresh_conflicts: bool = false
     priv resolve_conflict: Option<spaceman.macos.OnboardingWindow.Conflict> = .None
     priv listen_shortcuts: Option<spaceman.ToggleState> = .None
-    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .None
+    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .Silent
     priv close_window: bool = false
     priv needs_push: bool = false
     priv resync_shortcuts: bool = false
@@ -63,7 +63,7 @@ priv struct OnboardingOutcome {
 @derive(Copy, Eq, Show)
 priv struct OnboardingDispatch {
     priv has_fast_action: bool = false
-    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .None
+    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .Silent
 }
 
 /// Main-thread owner of the optional active `spaceman.OnboardingTour` and its window state.

@@ -4,7 +4,7 @@ namespace spaceman
 priv const GHOSTTY_REPLACEMENT_SETTLE_CYCLES: u64 = 3
 priv const GHOSTTY_BUNDLE_ID: str = "com.mitchellh.ghostty"
 
-pub const DEFAULT_FRAME_TOLERANCE: i32 = 2
+pub const FRAME_TOLERANCE: i32 = 2
 
 /// Evidence carried from prior accepted cycles for native-tab slot replacement.
 @derive(Eq, Show)
@@ -75,18 +75,10 @@ pub struct Settings {
 pub fn Settings.for_output(output: Rect) -> Settings {
     Settings {
         output
-        frame_tolerance: DEFAULT_FRAME_TOLERANCE
+        frame_tolerance: FRAME_TOLERANCE
         spacing: Spacing.none()
         layout: .Dwindle
     }
-}
-
-pub fn Settings.with_spacing(settings: Settings, spacing: Spacing) -> Settings {
-    Settings { spacing, ..settings }
-}
-
-pub fn Settings.with_layout(settings: Settings, layout: LayoutMode) -> Settings {
-    Settings { layout, ..settings }
 }
 
 pub fn Settings.usable(settings: Settings) -> Rect {

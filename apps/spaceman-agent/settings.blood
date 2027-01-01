@@ -198,7 +198,7 @@ priv fn settings_state_set_recording(
     state: spaceman.ToggleState,
     command: str,
 ) {
-    let active = state.is_on()
+    let active = state is .On
     settings.recording_active = active
     settings.recording_dirty = true
     if active {

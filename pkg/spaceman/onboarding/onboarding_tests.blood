@@ -18,9 +18,9 @@ priv fn sample_tour_state(
     tiling: ToggleState,
 ) -> OnboardingSetupState {
     OnboardingSetupState {
-        accessibility: accessibility.is_on()
-        launch_at_login: launch_at_login.is_on()
-        tiling: tiling.is_on()
+        accessibility: accessibility is .On
+        launch_at_login: launch_at_login is .On
+        tiling: tiling is .On
     }
 }
 
@@ -111,7 +111,7 @@ priv fn sample_tour_cap_ids(play: OnboardingDemo.Play, chord: Chord) -> Vec<str>
 }
 
 priv fn sample_tour_pressed_moved() -> OnboardingDemo.Pressed {
-    OnboardingDemo.Pressed { moved: true, learned: false, sound: .None }
+    OnboardingDemo.Pressed { moved: true, learned: false, sound: .Silent }
 }
 
 priv fn sample_tour_pressed_lesson() -> OnboardingDemo.Pressed {
@@ -123,7 +123,7 @@ priv fn sample_tour_pressed_complete() -> OnboardingDemo.Pressed {
 }
 
 priv fn sample_tour_pressed_nothing() -> OnboardingDemo.Pressed {
-    OnboardingDemo.Pressed { moved: false, learned: false, sound: .None }
+    OnboardingDemo.Pressed { moved: false, learned: false, sound: .Silent }
 }
 
 // --- Flow & launch policy ---
@@ -186,7 +186,7 @@ test "onboarding flow: fresh untrusted launch walks all four steps and blocks un
     assert !initial.can_go_back
     assert !initial.manual
 
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
     let setup = flow.snapshot()
     assert setup.step == .Setup
     assert setup.direction == 1
@@ -195,7 +195,7 @@ test "onboarding flow: fresh untrusted launch walks all four steps and blocks un
     assert !setup.ready
 
     // Continue stays blocked while Accessibility is missing.
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
     assert flow.step() == .Setup
 
     // Asking opens Accessibility and enters Waiting.
@@ -208,10 +208,10 @@ test "onboarding flow: fresh untrusted launch walks all four steps and blocks un
     assert flow.snapshot().ready
 
     // Repeated granted status does not re-emit AdvanceSoon.
-    assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .None
+    assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .Idle
 
     // Advance to Arrange, then Arrange & start -> TryIt, then Done -> Finish.
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
     let arrange = flow.snapshot()
     assert arrange.step == .Arrange
     assert arrange.index == 2
@@ -250,15 +250,15 @@ test "onboarding flow: resumed_arrange falls back to Setup when Accessibility is
     let flow = OnboardingFlow.resumed_arrange(sample_tour_state(.Off, .Off, .Off))
     assert flow.step() == .Setup
     assert !flow.snapshot().can_go_back
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
     assert flow.step() == .Setup
 
     // Granting advances back onto Arrange, and Back stops at Setup (never Welcome).
     assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .AdvanceSoon
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
     assert flow.step() == .Arrange
     assert flow.snapshot().can_go_back
-    assert flow.apply(.Back) == .None
+    assert flow.apply(.Back) == .Idle
     assert flow.step() == .Setup
     assert !flow.snapshot().can_go_back
 }
@@ -268,22 +268,22 @@ test "onboarding flow: losing Accessibility mid-Arrange steps back to Setup and 
     assert flow.step() == .Arrange
     assert !flow.snapshot().can_go_back
 
-    assert flow.apply(.Status { state: sample_tour_state(.Off, .Off, .Off) }) == .None
+    assert flow.apply(.Status { state: sample_tour_state(.Off, .Off, .Off) }) == .Idle
     assert flow.step() == .Setup
     assert flow.snapshot().direction == -1
     assert !flow.snapshot().can_go_back
-    assert flow.apply(.Continue) == .None
+    assert flow.apply(.Continue) == .Idle
 
     // Guard on Continue and Skip also steps back if Arrange lacks Accessibility.
     let unguarded_continue = OnboardingFlow.resumed_arrange(sample_tour_state(.On, .Off, .Off))
     unguarded_continue.status.accessibility = false
-    assert unguarded_continue.apply(.Continue) == .None
+    assert unguarded_continue.apply(.Continue) == .Idle
     assert unguarded_continue.step() == .Setup
     assert !unguarded_continue.snapshot().can_go_back
 
     let unguarded_skip = OnboardingFlow.resumed_arrange(sample_tour_state(.On, .Off, .Off))
     unguarded_skip.status.accessibility = false
-    assert unguarded_skip.apply(.Skip) == .None
+    assert unguarded_skip.apply(.Skip) == .Idle
     assert unguarded_skip.step() == .Setup
 }
 
@@ -291,19 +291,19 @@ test "onboarding flow: manual tour walks all steps, keeps login state, and rever
     let manual = OnboardingFlow.new(.Welcome, sample_tour_state(.On, .Off, .On), .Manual)
     assert manual.is_manual()
     assert !manual.snapshot().launch_at_login
-    assert manual.apply(.Continue) == .None
+    assert manual.apply(.Continue) == .Idle
     assert manual.step() == .Setup
     assert manual.snapshot().ready
-    assert manual.apply(.Continue) == .None
+    assert manual.apply(.Continue) == .Idle
     assert manual.step() == .Arrange
-    assert manual.apply(.Back) == .None
+    assert manual.apply(.Back) == .Idle
     assert manual.step() == .Setup
     assert manual.snapshot().direction == -1
-    assert manual.apply(.Continue) == .None
+    assert manual.apply(.Continue) == .Idle
     assert manual.step() == .Arrange
 
     // Checking Launch at login on manual Arrange then undoing on Try it reverts cleanly.
-    assert manual.apply(.ToggleLaunchAtLogin) == .None
+    assert manual.apply(.ToggleLaunchAtLogin) == .Idle
     assert manual.snapshot().launch_at_login
     assert manual.apply(.Continue) == .Arrange { launch_at_login: .On }
     assert manual.apply(.Undo) == .Undo { revert_launch_at_login: true }
@@ -312,7 +312,7 @@ test "onboarding flow: manual tour walks all steps, keeps login state, and rever
 
     // Manual Skip while tiling moves to Try it, and Undo reverts freshly enabled login.
     let skip_flow = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .On), .Manual)
-    assert skip_flow.apply(.ToggleLaunchAtLogin) == .None
+    assert skip_flow.apply(.ToggleLaunchAtLogin) == .Idle
     assert skip_flow.apply(.Skip) == .SetLaunchAtLogin { state: .On }
     assert skip_flow.step() == .TryIt
     assert skip_flow.apply(.Undo) == .Undo { revert_launch_at_login: true }
@@ -327,9 +327,9 @@ test "onboarding flow: manual tour walks all steps, keeps login state, and rever
 test "onboarding flow: launch_at_login toggles and Skip/Undo semantics" {
     // Permission steps ignore ToggleLaunchAtLogin.
     let welcome = sample_tour_flow_at(.Welcome)
-    assert welcome.apply(.ToggleLaunchAtLogin) == .None
+    assert welcome.apply(.ToggleLaunchAtLogin) == .Idle
     let setup = sample_tour_flow_at(.Setup)
-    assert setup.apply(.ToggleLaunchAtLogin) == .None
+    assert setup.apply(.ToggleLaunchAtLogin) == .Idle
 
     // First-run Skip on Arrange starts tiling in place (#898).
     let first_run = sample_tour_flow_at(.Arrange)
@@ -340,7 +340,7 @@ test "onboarding flow: launch_at_login toggles and Skip/Undo semantics" {
 
     // Unchecking on Arrange commits Off on Skip.
     let unchecked = sample_tour_flow_at(.Arrange)
-    assert unchecked.apply(.ToggleLaunchAtLogin) == .None
+    assert unchecked.apply(.ToggleLaunchAtLogin) == .Idle
     assert !unchecked.snapshot().launch_at_login
     assert unchecked.apply(.Skip) == .Finish {
         apply_launch_at_login: .Some(.Off)
@@ -356,14 +356,14 @@ test "onboarding flow: launch_at_login toggles and Skip/Undo semantics" {
 
     // Manual tour while tiling advances to Try it on Skip.
     let manual_tiling = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .On), .Manual)
-    assert manual_tiling.apply(.Skip) == .None
+    assert manual_tiling.apply(.Skip) == .Idle
     assert manual_tiling.step() == .TryIt
 
     // Skip and Undo do nothing on other steps.
     let on_setup = sample_tour_flow_at(.Setup)
-    assert on_setup.apply(.Skip) == .None
+    assert on_setup.apply(.Skip) == .Idle
     let on_arrange = sample_tour_flow_at(.Arrange)
-    assert on_arrange.apply(.Undo) == .None
+    assert on_arrange.apply(.Undo) == .Idle
 
     // Try it toggles Launch at login live and never advances by itself.
     let on_try = sample_tour_flow_at(.TryIt)
@@ -372,10 +372,10 @@ test "onboarding flow: launch_at_login toggles and Skip/Undo semantics" {
     assert on_try.apply(.ToggleLaunchAtLogin) == .SetLaunchAtLogin { state: .On }
     assert on_try.snapshot().launch_at_login
     // After an explicit toggle on Try it, Undo does not revert it.
-    assert on_try.apply(.Status { state: sample_tour_state(.Off, .On, .On) }) == .None
-    assert on_try.apply(.Status { state: sample_tour_state(.On, .On, .On) }) == .None
+    assert on_try.apply(.Status { state: sample_tour_state(.Off, .On, .On) }) == .Idle
+    assert on_try.apply(.Status { state: sample_tour_state(.On, .On, .On) }) == .Idle
     assert on_try.step() == .TryIt
-    assert on_try.apply(.Back) == .None
+    assert on_try.apply(.Back) == .Idle
     assert on_try.step() == .TryIt
     assert on_try.apply(.Undo) == .Undo { revert_launch_at_login: false }
     assert on_try.step() == .Arrange
@@ -892,7 +892,7 @@ test "onboarding demo play: 140ms key press flash, held modifiers, and 720ms tic
     assert play.card() == .Lesson { index: 1, learned: false }
     assert play.due() == .None
 
-    assert play.hold(Modifiers.default())
+    assert play.hold(Modifiers {})
     assert sample_tour_cap_down(play, .There, there) == [false, false]
 
     // Quick second press moves the tick to its own lesson; finishing + rest shows Ready.

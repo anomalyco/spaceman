@@ -193,5 +193,5 @@ test "scrub frame is zero alloc and handles explicit lift and nan timestamps" {
     // NaN timestamp is treated as stale (outside 0..=SCRUB_HOLD_STALE_SECONDS) and cancels safely.
     assert tracker.frame(3.0, start).is_none()
     assert tracker.frame(3.05, moved).is_some()
-    assert tracker.frame_outcome(std.f64.NAN, moved, .None) == (.Some(.Cancel), false)
+    assert tracker.frame_outcome(std.f64.NAN, moved, .Steady) == (.Some(.Cancel), false)
 }

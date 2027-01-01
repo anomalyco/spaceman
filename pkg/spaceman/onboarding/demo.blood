@@ -114,7 +114,7 @@ pub struct OnboardingDemo.Frame {
 /// previews must stay silent.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OnboardingDemo.SoundCue {
-    None
+    Silent
     Lesson
     Complete
 }
@@ -127,7 +127,7 @@ pub struct OnboardingDemo.Pressed {
     /// The press satisfied the lesson being asked for, advancing to the next.
     pub learned: bool = false
     /// Sound cue for a live window (never played in tests or headless previews).
-    pub sound: OnboardingDemo.SoundCue = .None
+    pub sound: OnboardingDemo.SoundCue = .Silent
 }
 
 /// One resolved shortcut as the macOS key tap reports it: virtual key code and Carbon modifiers.
@@ -353,7 +353,7 @@ pub fn OnboardingDemo.press(
         demo.learned += 1
     }
     let sound: OnboardingDemo.SoundCue = if !learned {
-        .None
+        .Silent
     } else if demo.is_complete() {
         .Complete
     } else {
@@ -499,7 +499,7 @@ pub fn OnboardingDemo.Play.new() -> OnboardingDemo.Play {
     OnboardingDemo.Play {
         demo: OnboardingDemo.new()
         down: .None
-        held: Modifiers.default()
+        held: Modifiers {}
         ticked: .None
     }
 }
@@ -586,7 +586,7 @@ pub fn OnboardingDemo.Play.due(play: OnboardingDemo.Play) -> Option<std.time.Ins
 pub fn OnboardingDemo.Play.rest(mut play: OnboardingDemo.Play) {
     play.down = .None
     play.ticked = .None
-    play.held = Modifiers.default()
+    play.held = Modifiers {}
 }
 
 /// Prompt card currently shown under the miniature desktop.

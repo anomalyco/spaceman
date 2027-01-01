@@ -9,7 +9,7 @@ priv struct ScratchpadParitySuite {
 }
 
 priv fn ScratchpadParitySuite.lab() -> spaceman.config.Config {
-    match (try spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n")) {
+    match try spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n") {
         .Ok(config) => config
         .Err(_) => {
             assert false

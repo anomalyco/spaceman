@@ -152,7 +152,7 @@ priv fn switcher_snapshot_from_ui(
     }
     spaceman.macos.SwitcherWindow.Snapshot {
         appearance: .System
-        reduce_motion: motion.is_reduced()
+        reduce_motion: motion is .Reduced
         current_only: ui.current_only
         in_desks: ui.in_desks
         active_workspace

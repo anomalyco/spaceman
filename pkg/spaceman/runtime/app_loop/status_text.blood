@@ -5,14 +5,14 @@ namespace spaceman.runtime
 
 priv fn status_is_update_failed(error: Option<str>) -> bool {
     match error {
-        .Some(text) => std.text.starts_with(text, UPDATE_FAILED_PREFIX)
+        .Some(text) => text.starts_with(UPDATE_FAILED_PREFIX)
         .None => false
     }
 }
 
 priv fn status_is_update_reopen(error: Option<str>) -> bool {
     match error {
-        .Some(text) => std.text.starts_with(text, UPDATE_REOPEN_PREFIX)
+        .Some(text) => text.starts_with(UPDATE_REOPEN_PREFIX)
         .None => false
     }
 }
@@ -23,7 +23,7 @@ priv fn status_is_retained_update(error: Option<str>) -> bool {
 
 priv fn status_is_shortcuts_not_applied(error: Option<str>) -> bool {
     match error {
-        .Some(text) => std.text.starts_with(text, APP_LOOP_SHORTCUTS_NOT_APPLIED)
+        .Some(text) => text.starts_with(APP_LOOP_SHORTCUTS_NOT_APPLIED)
         .None => false
     }
 }

@@ -49,10 +49,6 @@ pub fn Direction.parse(value: str) -> Direction fails { Direction.Error } {
     else { fail Direction.Error { got: value.clone() } }
 }
 
-pub fn Direction.write_json(direction: Direction, mut w: std.json.Writer) {
-    w.str(direction.to_str())
-}
-
 /// One tiled window considered during directional navigation.
 ///
 /// Fields are ordered by descending alignment (24 + 16 + 20 + 1 + 3 padding = 64 bytes)
@@ -529,23 +525,15 @@ pub fn NavigationTile.bordering_accepted(
 /// The tile a directional key moves to when focus is on a window that isn't a
 /// tile (a floating window, dialog or popup) at `origin`: its neighbor in that
 /// direction, else the nearest tile whose center lies that way, else the
-/// nearest tile, so the key always brings focus back onto the tiles.
+/// nearest tile, so the key always brings focus back onto the tiles. Pass
+/// `origin_display` when the caller knows the visible frame of the display
+/// `origin` lives on (such as an empty workspace or a floating window near the
+/// edge of a tall side display, #355/#356).
 pub fn NavigationTile.rescue(
     tiles: [NavigationTile],
     origin: Rect,
     direction: Direction,
-) -> Option<NavigationTile> {
-    NavigationTile.rescue_from_display(tiles, origin, .None, direction)
-}
-
-/// Like `NavigationTile.rescue`, when the caller knows the visible frame of the
-/// display `origin` lives on (such as an empty workspace or a floating window
-/// near the edge of a tall side display, #355/#356).
-pub fn NavigationTile.rescue_from_display(
-    tiles: [NavigationTile],
-    origin: Rect,
-    origin_display: Option<Rect>,
-    direction: Direction,
+    origin_display: Option<Rect> = .None,
 ) -> Option<NavigationTile> {
     let home_workspace = NavigationTile.workspace_containing_center(tiles, origin)
     if home_workspace is .Some(workspace) {
@@ -588,7 +576,7 @@ pub fn NavigationTile.rescue_from_display(
     NavigationTile.nearest_by_center(tiles, origin)
 }
 
-/// Like `NavigationTile.rescue_from_display`, but strictly in `direction`
+/// Like `NavigationTile.rescue`, but strictly in `direction`
 /// without wrapping or rescuing backward when nothing lies ahead (used so
 /// empty-display candidates can be reached directionally without hijacking
 /// rescue fallbacks).

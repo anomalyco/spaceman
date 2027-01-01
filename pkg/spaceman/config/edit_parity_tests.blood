@@ -62,7 +62,7 @@ test "unbinding_a_custom_command_removes_its_binding" {
     // `Edit.SetShortcut` derives the built-in default chord from `BUILT_IN_ACTION_DEFAULTS`
     // rather than taking an explicit `default: Option<Chord>` parameter, so use a command with
     // no built-in default (`balance`) and also check `move-direction left` under `defaults = false`.
-    let custom_source = std.text.replace(PARITY_SHORTCUTS_SOURCE, "move-direction left", "balance")
+    let custom_source = PARITY_SHORTCUTS_SOURCE.replace("move-direction left", "balance")
     let edited = apply_edit(custom_source, .SetShortcut {
         command: "balance"
         chord: .None
@@ -656,7 +656,7 @@ test "unrelated_edits_keep_outer_and_its_explicit_edges" {
         let wider = before
         wider.inner = 10
         let s6 = apply_edit(s5.source, .SetSpacing { spacing: wider })?
-        let expected_body = std.text.replace(body, "inner = 6", "inner = 10")
+        let expected_body = body.replace("inner = 6", "inner = 10")
         assert s6.source == parity_gaps_source(expected_body)
 
         let capped = wider
@@ -692,7 +692,7 @@ test "inline_settings_keep_outer_when_something_else_changes" {
         let wider = before
         wider.inner = 10
         let s1 = apply_edit(source, .SetSpacing { spacing: wider })?
-        assert s1.source == std.text.replace(source, "inner = 6", "inner = 10")
+        assert s1.source == source.replace("inner = 6", "inner = 10")
 
         let s2 = apply_edit(s1.source, .SetHud { state: .Off })?
         assert s2.config.spacing() == wider
@@ -734,7 +734,7 @@ test "edits_keep_the_comments_around_outer" {
         assert source.contains("outer = 8")
         wider.inner = 10
         let edited = apply_edit(source, .SetSpacing { spacing: wider })?
-        assert edited.source == std.text.replace(source, "inner = 6", "inner = 10")
+        assert edited.source == source.replace("inner = 6", "inner = 10")
     }
 
     let source = "version = 1\nsettings = {\n  gaps = { outer = 8 }, # Around.\n  single_window_max_width = 1440, # Wide.\n}\n"
@@ -742,7 +742,7 @@ test "edits_keep_the_comments_around_outer" {
     assert source.contains("1440")
     wider.single_window_max_width = 1680
     let edited = apply_edit(source, .SetSpacing { spacing: wider })?
-    assert edited.source == std.text.replace(source, "1440", "1680")
+    assert edited.source == source.replace("1440", "1680")
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,12 +1185,13 @@ test "config_edit: unrelated edits leave an explicit zero for a later outer" {
         let next = Config.parse(source)?.spacing()
         next.single_window_max_width = 1680
         let edited = apply_edit(source, .SetSpacing { spacing: next })?
-        assert std.text.replace(edited.source, "single_window_max_width = 1680\n", "") == source
-        let with_outer = std.text.replace(
-            std.text.replace(edited.source, "top = 0", "outer = 8, top = 0"),
-            "inner = 6\nouter = 8, top = 0",
-            "inner = 6\nouter = 8\ntop = 0",
-        )
+        assert edited.source.replace("single_window_max_width = 1680\n", "") == source
+        let with_outer = edited.source
+            .replace("top = 0", "outer = 8, top = 0")
+            .replace(
+                "inner = 6\nouter = 8, top = 0",
+                "inner = 6\nouter = 8\ntop = 0",
+            )
         let padded = Config.parse(with_outer)?
         assert padded.spacing().top == 0
         assert padded.spacing().left == 8

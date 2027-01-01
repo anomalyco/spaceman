@@ -26,7 +26,7 @@ pub fn Workspaces.default() -> Workspaces {
     for index in 0..WORKSPACE_TOTAL_SLOTS {
         engines.push(Engine.default())
         if index < WORKSPACE_COUNT {
-            assignments.push(Workspaces.default_assignment(WorkspaceId.from_index(index)))
+            assignments.push(DisplaySelector.default_for(WorkspaceId.from_index(index)))
         } else {
             assignments.push(.Secondary)
         }
@@ -70,7 +70,7 @@ pub fn Workspaces.state(ws: Workspaces) -> WorkspaceState {
     let fullscreen_flags = Vec.with_capacity<bool>(WORKSPACE_COUNT)
     let base_focused = Vec.with_capacity<Option<SlotId>>(WORKSPACE_COUNT)
     for index in 0..WORKSPACE_COUNT {
-        fullscreen_flags.push(ws.decks[index].is_monocle())
+        fullscreen_flags.push(ws.decks[index] is .Monocle)
         base_focused.push(ws.last_focused[index])
     }
     let fronts = ws.displays.fronts()
@@ -219,10 +219,6 @@ pub fn Workspaces.restore(mut ws: Workspaces, move state: WorkspaceState) {
     }
 }
 
-pub fn Workspaces.default_assignment(workspace: WorkspaceId) -> DisplaySelector {
-    DisplaySelector.default_for(workspace)
-}
-
 pub fn Workspaces.assignment(ws: Workspaces, workspace: WorkspaceId) -> DisplaySelector {
     ws.assignments[workspace.index()].clone()
 }
@@ -248,7 +244,7 @@ pub fn Workspaces.retain_named(mut ws: Workspaces, keep: WorkspaceId -> bool) {
         let index = workspace.index()
         let _ = ws.enabled.remove(workspace)
         ws.engines[index].restore_layout(LayoutTree.default())
-        ws.assignments[index] = Workspaces.default_assignment(workspace)
+        ws.assignments[index] = DisplaySelector.default_for(workspace)
         ws.last_focused[index] = .None
         ws.last_focused_float[index] = .None
         ws.decks[index] = .Split

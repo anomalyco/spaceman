@@ -31,7 +31,7 @@ priv fn clear_fullscreen_restore_if_inactive(
     mut runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
 ) {
-    if !runtime.workspaces.deck(workspace).is_monocle() {
+    if !(runtime.workspaces.deck(workspace) is .Monocle) {
         focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
     }
 }
@@ -65,7 +65,7 @@ priv fn fullscreen_tiles_before(
     workspace: spaceman.WorkspaceId,
 ) -> Vec<spaceman.PhysicalWindowId> needs { Backend } {
     let empty = SetAsideTiles.slots_empty(runtime, workspace)
-    let monocle = runtime.workspaces.deck(workspace).is_monocle()
+    let monocle = runtime.workspaces.deck(workspace) is .Monocle
     let bound = runtime.workspaces.engine(workspace).bound_windows()
     match runtime.fullscreen_set_aside.remove(workspace) {
         .Some(tiles) => {
@@ -91,7 +91,7 @@ priv fn fullscreen_tiles_before(
         }
         .None => {}
     }
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         bound
     } else {
         []

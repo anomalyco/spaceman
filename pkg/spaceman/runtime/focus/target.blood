@@ -238,11 +238,11 @@ priv fn focus_target_rescue_destination(
         if directional is .Some(target) {
             return focus_target_resolve_navigation_tile(mut runtime, target, outputs)
         }
-        return match spaceman.NavigationTile.rescue_from_display(
+        return match spaceman.NavigationTile.rescue(
             tiles.view_of(),
             frame,
-            from_display,
             direction,
+            from_display,
         ) {
             .Some(tile) => .Some(.Window(tile.window))
             .None => .None
@@ -311,11 +311,11 @@ priv fn focus_target_rescue_destination(
         if always_on {
             return .None
         }
-        return match spaceman.NavigationTile.rescue_from_display(
+        return match spaceman.NavigationTile.rescue(
             tiles.view_of(),
             display_frame,
-            .Some(display_frame),
             direction,
+            .Some(display_frame),
         ) {
             .Some(tile) => .Some(.Window(tile.window))
             .None => .None
@@ -395,7 +395,7 @@ priv fn focus_target_stacked(
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction,
 ) -> Option<spaceman.PhysicalWindowId> {
-    if !runtime.workspaces.deck(workspace).is_monocle() {
+    if !(runtime.workspaces.deck(workspace) is .Monocle) {
         return .None
     }
     let windows = runtime.workspaces.engine(workspace).bound_windows()

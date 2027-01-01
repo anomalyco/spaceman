@@ -79,7 +79,7 @@ priv fn RuntimeSwitcherSuite.run_command(
         .Some(.Status { result, switcher: .Some(snapshot), .. }) => (move result, move snapshot)
         _ => {
             assert false
-            (.Err(.Message("expected status with switcher snapshot")), UiSwitcherSnapshot.default())
+            (.Err(.Message("expected status with switcher snapshot")), UiSwitcherSnapshot {})
         }
     }
 }
@@ -519,9 +519,9 @@ test "runtime switcher: the snapshot is title-free and document-free" {
         let snapshot = RuntimeSwitcherSuite.report(mut runtime, 20)
 
         let printed = "$snapshot"
-        assert !std.text.contains(printed, SWITCHER_SUITE_TITLE)
-        assert !std.text.contains(printed, SWITCHER_SUITE_DOCUMENT)
-        assert std.text.contains(printed, SWITCHER_SUITE_BUNDLE)
+        assert !printed.contains(SWITCHER_SUITE_TITLE)
+        assert !printed.contains(SWITCHER_SUITE_DOCUMENT)
+        assert printed.contains(SWITCHER_SUITE_BUNDLE)
         test_assert_privacy(SWITCHER_SUITE_TITLE, .None)
         test_assert_privacy(SWITCHER_SUITE_DOCUMENT, .None)
 

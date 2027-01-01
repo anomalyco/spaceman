@@ -83,7 +83,7 @@ priv fn DeliveryWatch.remove_at(
     mut queue: Vec<(u32, std.time.Instant)>,
     index: u64,
 ) -> Option<(u32, std.time.Instant)> {
-    match (try queue.remove(index)) {
+    match try queue.remove(index) {
         .Ok(item) => .Some(item)
         .Err(_) => .None
     }

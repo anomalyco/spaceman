@@ -42,10 +42,6 @@ pub struct InputPort.Error {
     pub message: str
 }
 
-pub fn InputPort.Error.to_str(error: InputPort.Error) -> str {
-    error.message.clone()
-}
-
 impl std.Show for InputPort.Error {
     fn show(error: InputPort.Error, mut out: str) {
         out.push(error.message)
@@ -154,10 +150,6 @@ pub struct InputSupervisor.Pressed {
     pub overlay: Option<OverlayHold.Change> = .None
 }
 
-pub fn InputSupervisor.Pressed.default() -> InputSupervisor.Pressed {
-    InputSupervisor.Pressed {}
-}
-
 impl std.Default for InputSupervisor.Pressed {
     fn default() -> InputSupervisor.Pressed { InputSupervisor.Pressed {} }
 }
@@ -262,14 +254,14 @@ pub fn InputSupervisor.start(
     if supervisor.has_shortcuts() {
         return
     }
-    let plan = match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+    let plan = match try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts) {
         .Ok(planned) => move planned
         .Err(error) => fail InputPort.Error {
             kind: error.kind
             message: "Hotkeys unavailable: ${error.message}"
         }
     }
-    match (try supervisor_register(mut supervisor, move plan, "registered")) {
+    match try supervisor_register(mut supervisor, move plan, "registered") {
         .Ok(_) => ()
         .Err(error) => fail InputPort.Error {
             kind: error.kind
@@ -426,7 +418,7 @@ pub fn InputSupervisor.heal(
     )
     supervisor.last_heal = .Some(now)
     let upkeep: InputSupervisor.Upkeep =
-        match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+        match try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts) {
             .Ok(plan) => supervisor_reregister(mut supervisor, move plan)
             .Err(error) => {
                 InputPort.log("hotkeys: could not plan shortcuts: ${error.message}")
@@ -453,7 +445,7 @@ pub fn InputSupervisor.check_layout(
         .Live { table, .. } => table.fingerprint().to_owned()
         .Off | .Held => return .Kept
     }
-    match (try InputPort.layout()) {
+    match try InputPort.layout() {
         .Ok(current) => {
             if current == planned_for {
                 return .Kept
@@ -465,7 +457,7 @@ pub fn InputSupervisor.check_layout(
     }
     // Resolve and validate while the old registrations remain active. Carbon cannot register the
     // replacement chords until those are released.
-    match (try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts)) {
+    match try InputPort.plan(supervisor.workspaces.view_of(), supervisor.shortcuts) {
         .Ok(plan) => {
             if plan.fingerprint().to_owned() != planned_for {
                 InputPort.log("hotkeys: keyboard layout changed")
@@ -565,7 +557,7 @@ priv fn supervisor_reregister(
     mut supervisor: InputSupervisor,
     move plan: HotkeyPlan,
 ) -> InputSupervisor.Upkeep needs { InputPort } {
-    match (try supervisor_register(mut supervisor, move plan, "registered")) {
+    match try supervisor_register(mut supervisor, move plan, "registered") {
         .Ok(_) => .Registered
         .Err(error) => {
             let message = "Hotkeys unavailable: ${error.message}"

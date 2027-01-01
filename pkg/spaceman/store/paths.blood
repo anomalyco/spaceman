@@ -33,7 +33,7 @@ impl std.Show for Error {
 /// `"No such file or directory (os error 2)"`), so callers adding `"failed to read $path: ..."`
 /// never double the path.
 ///
-/// `std.sys.IoError` in Blood `v0.0.26` omits the raw `errno` on named `IoKind` variants (while
+/// `std.sys.IoError` in Blood `v0.0.27` omits the raw `errno` on named `IoKind` variants (while
 /// distinguishing `EACCES` as `.Denied` and `EPERM` as `.NotPermitted`), so named variants map back
 /// to their canonical target-specific `std.os.E*` code; `.Other { code }` preserves the exact code.
 pub fn format_os_error(error: std.sys.IoError) -> str {
@@ -153,7 +153,7 @@ priv fn path_matches_stat(path: str, expected: std.sys.Stat) -> bool needs { std
 
 /// Sets POSIX permission bits on the file or directory at `path`.
 ///
-/// `std.sys.Fs` in Blood `v0.0.26` exposes `fchmod` (`std.sys.set_file_mode`) without a path-based
+/// `std.sys.Fs` in Blood `v0.0.27` exposes `fchmod` (`std.sys.set_file_mode`) without a path-based
 /// `chmod(2)` (tracked in `docs/blood-gaps.md`). When `.Read` fails with `.Denied` (for example an
 /// owner-write-only `0222` file), this falls back to `.WriteOnly` (never creating or truncating);
 /// files lacking both owner read and write bits (such as `0066`) and owner-unreadable directories

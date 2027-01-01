@@ -28,10 +28,6 @@ pub struct WindowMemory.Error {
     pub message: str
 }
 
-pub fn WindowMemory.Error.to_str(error: WindowMemory.Error) -> str {
-    error.message.clone()
-}
-
 impl std.Show for WindowMemory.Error {
     fn show(error: WindowMemory.Error, mut out: str) {
         out.push(error.message)

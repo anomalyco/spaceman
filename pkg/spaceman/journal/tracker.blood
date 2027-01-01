@@ -22,10 +22,6 @@ pub fn Anomaly.Tracker.new() -> Anomaly.Tracker {
     }
 }
 
-pub fn Anomaly.Tracker.default() -> Anomaly.Tracker {
-    Anomaly.Tracker.new()
-}
-
 impl std.Default for Anomaly.Tracker {
     fn default() -> Anomaly.Tracker { Anomaly.Tracker.new() }
 }

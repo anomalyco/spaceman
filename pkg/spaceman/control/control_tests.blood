@@ -391,7 +391,7 @@ test "partial_request_read_is_bounded" {
             fail Error { kind: .Timeout, message: "expected partial read to time out" }
         }
         assert error.kind == .Timeout
-        assert std.text.contains(error.message, "failed to read control command")
+        assert error.message.contains("failed to read control command")
     }
 }
 
@@ -493,7 +493,7 @@ test "control_server_rejects_excess_concurrent_clients_and_releases_permits" {
         let extra = server.poll_once(.Some(200u64))?
         assert extra.is_empty()
         let busy_reply = read_raw_to_eof(overflow, 2_000u64)?
-        assert busy_reply.starts_with("error\n") && std.text.contains(busy_reply, "busy")
+        assert busy_reply.starts_with("error\n") && busy_reply.contains("busy")
 
         // Answer all held requests and read their EOFs.
         let idx: u64 = 0
@@ -1330,8 +1330,8 @@ priv fn serve_one_raw_reply(
     let .Ok(conn) = try std.sys.Unix.accept(listener) else { return }
     defer std.sys.Net.close_quiet(move conn)
     let scratch = std.bytes.Bytes.new()
-    let _ = try std.sys.Net.recv_upto(conn, mut scratch, 128u64)
-    let _ = try send_raw_open(conn, reply)
+    let _ = std.sys.Net.recv_upto(conn, mut scratch, 128u64) ?? 0u64
+    send_raw_open(conn, reply) ?? ()
 }
 
 test "subscribe_at_handles_legacy_error_handshake_and_truncated_eof" {

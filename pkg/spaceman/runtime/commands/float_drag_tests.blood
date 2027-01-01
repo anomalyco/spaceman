@@ -30,7 +30,7 @@ priv fn FloatDragSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -844,7 +844,7 @@ priv fn FloatDragSuite.early_toggle_drag(
         action: .ToggleFullscreenLayout
         outputs: trio.clone()
     }).failed == 0
-    assert runtime.workspaces.deck(main).is_monocle()
+    assert runtime.workspaces.deck(main) is .Monocle
     let start = test_frame_of(a1)
 
     let from: (i32, i32) = (1280, 43)
@@ -858,7 +858,7 @@ priv fn FloatDragSuite.early_toggle_drag(
         action: .ToggleFullscreenLayout
         outputs: trio.clone()
     }).failed == 0
-    assert !runtime.workspaces.deck(main).is_monocle()
+    assert !(runtime.workspaces.deck(main) is .Monocle)
     Backend.TestControl.advance_ms(10)
     if timing == .AfterToggle {
         gesture_tracker_begin_pressed(mut tracker, [(a1, start)], .Some(from), .Some(Backend.now()))
@@ -1310,17 +1310,17 @@ test "float_drag: workspace layout commands accept a focused floating window" {
         let dialog_frame = test_frame_of(dialog)
 
         let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
         assert runtime.workspaces.preferred_focus(one) != .Some(dialog)
         assert test_frame_of(dialog) == dialog_frame
 
         let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
 
         let _ = FloatDragSuite.require_ok(try toggle_fullscreen_layout(mut runtime, test_outputs()))
         let axis = runtime.workspaces.engine(one).root_axis()
         let _ = FloatDragSuite.require_ok(try toggle_layout(mut runtime, test_outputs()))
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert runtime.workspaces.engine(one).root_axis() != axis
         assert test_frame_of(dialog) == dialog_frame
     }
@@ -2197,8 +2197,8 @@ test "float_drag: title contains routes matching windows without persisting titl
             .Some(state) => state.to_json_str()
             .None => ""
         }
-        assert !std.text.contains(spaceman.lowercased_unicode(persisted), "work \u{2014}")
-        assert !std.text.contains(persisted, "Weekend")
+        assert !spaceman.lowercased_unicode(persisted).contains("work \u{2014}")
+        assert !persisted.contains("Weekend")
         Backend.TestControl.assert_no_leaked_secret(work_title)
         Backend.TestControl.assert_no_leaked_secret(personal_title)
     }
@@ -2257,7 +2257,7 @@ test "float_drag: ctl pin floats and pins the focused window then unpins where i
             return
         }
         assert (try saved.validate()) is .Ok(_)
-        assert saved != spaceman.WorkspaceState.default()
+        assert saved != spaceman.WorkspaceState {}
 
         Backend.TestControl.set_focused(.None)
         let _ = FloatDragSuite.switch_ok(mut runtime, two, test_outputs())
@@ -2404,7 +2404,7 @@ test "float_drag: dragging from fullscreen layout onto another display previews 
         assert s4.drag_outline == .None
         assert runtime.workspaces.workspace_of(w60) == .Some(six)
         assert test_frame_of(w60) == sec_full
-        assert runtime.workspaces.deck(six).is_monocle()
+        assert runtime.workspaces.deck(six) is .Monocle
 
         // 4. Dragging 60 across to Display 1's left quarter and releasing moves it there.
         Backend.TestControl.set_mouse_down(.On)
@@ -2421,12 +2421,12 @@ test "float_drag: dragging from fullscreen layout onto another display previews 
         assert runtime.workspaces.workspace_of(w60) == .Some(one)
         assert test_frame_of(w60) == test_rect(0, 30, 1280, 1410)
         assert test_frame_of(w10) == test_rect(1280, 30, 1280, 1410)
-        assert runtime.workspaces.deck(six).is_monocle()
+        assert runtime.workspaces.deck(six) is .Monocle
 
         // 5. Dragging the last window 61 out of Workspace 6 exits Monocle on now-empty Workspace 6.
         let _ = FloatDragSuite.send_drop(mut runtime, 61, (2200, 735), .None, .Commit, outputs)
         assert runtime.workspaces.workspace_of(w61) == .Some(one)
-        assert !runtime.workspaces.deck(six).is_monocle()
+        assert !(runtime.workspaces.deck(six) is .Monocle)
     }
 }
 
@@ -2458,7 +2458,7 @@ test "float_drag: exiting fullscreen mid drag after cross display preview restor
             action: .ToggleFullscreenLayout
             outputs: outputs.clone()
         })
-        assert !runtime.workspaces.deck(six).is_monocle()
+        assert !(runtime.workspaces.deck(six) is .Monocle)
 
         Backend.TestControl.set_mouse_down(.Off)
         let status = FloatDragSuite.send_drop(mut runtime, 60, (1280, 735), .None, .Commit, outputs)
@@ -2594,7 +2594,7 @@ test "float_drag: fullscreen near return drag restores the exact cap" {
                 action: .ToggleFullscreenLayout
                 outputs: trio.clone()
             }).failed == 0
-            assert runtime.workspaces.deck(workspace).is_monocle()
+            assert runtime.workspaces.deck(workspace) is .Monocle
             let start = test_frame_of(a)
 
             let from = (start.x + 530, start.y + 13)
@@ -2638,7 +2638,7 @@ test "float_drag: fullscreen near return drag restores the exact cap" {
                     outputs: trio.clone()
                 }).failed == 0
             }
-            assert runtime.workspaces.deck(workspace).is_monocle()
+            assert runtime.workspaces.deck(workspace) is .Monocle
             assert start == test_rect(2730, -124, 1100, 1700)
             assert test_frame_of(a) == start
             assert test_frame_of(b) == start
@@ -2674,7 +2674,7 @@ test "float_drag: fullscreen tile cross drop" {
                     action: .ToggleFullscreenLayout
                     outputs: trio.clone()
                 }).failed == 0
-                assert runtime.workspaces.deck(main).is_monocle()
+                assert runtime.workspaces.deck(main) is .Monocle
             }
             FloatDragSuite.drag_window_ten(mut runtime, (1700, 42), (3200, 42))
             for _ in 0..3 {

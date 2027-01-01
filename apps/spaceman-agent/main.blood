@@ -54,9 +54,9 @@ priv fn parse_launch_args(args: [std.bytes.Bytes]) -> LaunchMode {
 
     if !decoded.is_empty() {
         if decoded[0u64] == spaceman.macos.COMMAND_TAB_WATCHDOG_FLAG {
-            return match spaceman.macos.CommandTab.parse_watchdog_args(decoded.view_of()) {
+            return match try spaceman.macos.CommandTab.parse_watchdog_args(decoded.view_of()) {
                 .Ok(options) => .SymbolicHotkeyWatchdog { options: move options }
-                .Err(message) => .Invalid { message }
+                .Err(error) => .Invalid { message: error.message.clone() }
             }
         }
         if decoded[0u64] == INTERNAL_UPDATE_CHECK_FLAG {
@@ -652,7 +652,7 @@ priv fn build_initial_status_item(
     trust: spaceman.AccessibilityTrust,
     launch_status: std.Result<spaceman.runtime.LoginItemStatus, str>,
 ) -> spaceman.macos.StatusItem.Snapshot {
-    let initial_status = spaceman.macos.StatusItem.Snapshot.default()
+    let initial_status = spaceman.macos.StatusItem.Snapshot {}
     initial_status.hud_enabled = settings.hud
     initial_status.visible = !(settings.menu_bar_icon is .Off)
     initial_status.trusted = trust is .Trusted
@@ -717,7 +717,7 @@ priv fn stop_main_thread_input(
     match try spaceman.macos.Host.sync_swipe_monitor(spaceman.runtime.SwipeMonitorConfig {
         mode: .Off
         fingers: spaceman.Fingers.default()
-        threshold: spaceman.Swipe.Threshold.default()
+        threshold: spaceman.Swipe.Threshold.normal()
         scrub_mode: false
     }) {
         .Ok(()) | .Err(_) => {}

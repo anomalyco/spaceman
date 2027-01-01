@@ -87,16 +87,6 @@ pub fn WorkspaceLaunch.validate(
     }
 }
 
-/// Number of configured bundle identifiers.
-pub fn WorkspaceLaunch.len(launch: WorkspaceLaunch) -> u64 {
-    launch.bundle_ids.len()
-}
-
-/// Whether no bundle identifiers are present.
-pub fn WorkspaceLaunch.is_empty(launch: WorkspaceLaunch) -> bool {
-    launch.bundle_ids.is_empty()
-}
-
 /// The first configured bundle identifier, if any.
 pub fn WorkspaceLaunch.first(launch: WorkspaceLaunch) -> Option<str> {
     if launch.bundle_ids.is_empty() { .None } else { .Some(launch.bundle_ids[0].clone()) }

@@ -143,11 +143,11 @@ priv fn LayoutSuite.restart_runtime(
     move config: spaceman.config.Config,
 ) -> WorkspaceRuntime needs { Backend.TestControl } {
     let json = runtime.workspaces.state().to_json_str()
-    let restored_state = match (try spaceman.WorkspaceState.from_json_str(json)) {
+    let restored_state = match try spaceman.WorkspaceState.from_json_str(json) {
         .Ok(state) => state
         .Err(_) => {
             assert false
-            spaceman.WorkspaceState.default()
+            spaceman.WorkspaceState {}
         }
     }
     let frames = fake_inspect_state { s => s.frames.clone() }
@@ -747,11 +747,11 @@ test "layout: dwindle supports axis toggle and fullscreen layout" {
         assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
         assert test_frame_of(w2) == test_rect(0, 0, 1280, 800)
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, move outputs))
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
     }
 }
@@ -1119,12 +1119,12 @@ test "layout: legacy saved layout without split origin loads and keeps direction
             spaceman.config.Config.default(),
         )
         let json = runtime.workspaces.state().to_json_str()
-        assert std.text.contains(json, "\"auto_axis\":true")
+        assert json.contains("\"auto_axis\":true")
         let stripped = LayoutSuite.strip_substring(json, ",\"auto_axis\":true")
         stripped = LayoutSuite.strip_substring(stripped, ",\"auto_axis\":false")
-        assert !std.text.contains(stripped, "auto_axis")
+        assert !stripped.contains("auto_axis")
 
-        let legacy_state = match (try spaceman.WorkspaceState.from_json_str(stripped)) {
+        let legacy_state = match try spaceman.WorkspaceState.from_json_str(stripped) {
             .Ok(state) => state
             .Err(_) => {
                 assert false
@@ -1254,7 +1254,7 @@ test "layout: layout toggle exits fullscreen and applies the next split axis" {
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
         let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, move outputs))
 
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert runtime.workspaces.engine(one).root_axis() == .Vertical
         assert test_frame_of(first).height == 400
         assert test_frame_of(second).y == 400
@@ -2183,8 +2183,8 @@ test "layout: the setup inventory carries no titles and counts parked windows" {
         }
         assert secondary_len == .Some(5u64)
         let rendered = "$fresh"
-        assert !std.text.contains(rendered, LAYOUT_SUITE_SECRET_TITLE)
-        assert !std.text.contains(rendered, "title")
+        assert !rendered.contains(LAYOUT_SUITE_SECRET_TITLE)
+        assert !rendered.contains("title")
 
         let _ = LayoutSuite.require_ok(
             try arrange_windows(mut runtime, arrangement, test_outputs()),
@@ -2533,8 +2533,8 @@ test "layout: focused pinned float commands act on the display showing the pin" 
         assert runtime.workspaces.engine(one).root_axis() == one_axis
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
-        assert runtime.workspaces.deck(six).is_monocle()
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(six) is .Monocle
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert runtime.workspaces.preferred_focus(six) != .Some(pin)
 
         let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, outputs.clone()))
@@ -2668,7 +2668,7 @@ test "layout: per-display gaps replace_config and role swap trigger exact spacin
         assert !runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
         assert !runtime.exact_spacing_workspaces.contains(test_ws(6))
 
-        // Changing only display_gaps by 2 pt (within DEFAULT_FRAME_TOLERANCE = 2) marks exact spacing and moves the tile.
+        // Changing only display_gaps by 2 pt (within FRAME_TOLERANCE = 2) marks exact spacing and moves the tile.
         runtime.replace_config(test_parse_config(
             "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n[settings.displays.replacement-id.gaps]\ntop = 7\n",
         ))

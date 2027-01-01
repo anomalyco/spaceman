@@ -13,7 +13,7 @@ pub fn Workspaces.is_per_display(ws: Workspaces) -> bool {
 }
 
 pub fn Workspaces.set_pool_mode(mut ws: Workspaces, mode: WorkspacePoolMode) {
-    ws.set_pool_mode_with(mode, Workspaces.default_assignment)
+    ws.set_pool_mode_with(mode, DisplaySelector.default_for)
 }
 
 pub fn Workspaces.set_pool_mode_with(
@@ -251,7 +251,7 @@ priv fn Workspaces.promote_rehomed_intent(
     deck: DeckMode,
     last_focused: Option<SlotId>,
 ) {
-    if deck.is_monocle() {
+    if deck is .Monocle {
         ws.set_deck(target, .Monocle)
     }
     if last_focused is .Some(slot) && ws.has_slot(target, slot) {
@@ -351,7 +351,7 @@ priv fn workspace_saved_display_pools(ws: Workspaces) -> Vec<WorkspaceState.Disp
             layouts.push(move layout)
             slots.push(move saved_slots)
             focused_vec.push(ws.last_focused[index])
-            deck_vec.push(ws.decks[index].is_monocle())
+            deck_vec.push(ws.decks[index] is .Monocle)
         }
         // `all_floats` comes from `WindowTable`'s `BTreeMap`, so keys are already in ascending order.
         let floating: Vec<(PhysicalWindowId, WorkspaceId)> = [

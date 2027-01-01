@@ -120,7 +120,7 @@ pub fn WorkspaceRuntime.new(
     let fullscreen_restore = std.BTreeSet.new<spaceman.WorkspaceId>()
     if restored_workspace_state {
         for workspace in spaceman.WorkspaceId.all_slots() {
-            if workspaces.deck(workspace).is_monocle()
+            if workspaces.deck(workspace) is .Monocle
                 && scope.manages_selector(workspaces.assignment(workspace))
             {
                 let _ = fullscreen_restore.insert(workspace)
@@ -783,7 +783,7 @@ priv fn is_stacked_fullscreen(
     runtime: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
 ) -> bool {
-    if !runtime.workspaces.deck(workspace).is_monocle() {
+    if !(runtime.workspaces.deck(workspace) is .Monocle) {
         return false
     }
     let bound: u64 = 0

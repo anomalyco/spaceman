@@ -38,7 +38,7 @@ test "overlay_hold: holding the chord alone warms then shows and letting go hide
     let option_shift = OverlayHoldSuite.option_shift()
     let warm = OVERLAY_WARM_DELAY_MS
     let delay = OVERLAY_HOLD_DELAY_MS
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     assert OverlayHoldSuite.at(mut hold, start, 0, option_shift) == .None
     assert OverlayHoldSuite.at(mut hold, start, warm - 1, option_shift) == .None
     assert OverlayHoldSuite.at(mut hold, start, warm, option_shift) == .Some(.Warm)
@@ -64,7 +64,7 @@ test "overlay_hold: a sample that skips past the delay shows without warming" {
     // A stalled main thread: the first sample after the press is already past the delay.
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = OverlayHoldSuite.at(mut hold, start, 0, option_shift)
     assert OverlayHoldSuite.at(mut hold, start, 400, option_shift) == .Some(.Show)
 }
@@ -72,9 +72,9 @@ test "overlay_hold: a sample that skips past the delay shows without warming" {
 test "overlay_hold: a shortcut inside the delay never shows the overlay" {
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let none = Modifiers.default()
+    let none = Modifiers {}
     let slow = OVERLAY_HOLD_DELAY_AFTER_SHORTCUT_MS
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = OverlayHoldSuite.at(mut hold, start, 0, option_shift)
     // Option+Shift+1 fires.
     assert hold.interrupt(OverlayHoldSuite.later(start, 90)) == .None
@@ -89,11 +89,11 @@ test "overlay_hold: a shortcut inside the delay never shows the overlay" {
 test "overlay_hold: a hold just after a shortcut waits longer and a later one does not" {
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let none = Modifiers.default()
+    let none = Modifiers {}
     let warm = OVERLAY_WARM_DELAY_MS
     let delay = OVERLAY_HOLD_DELAY_MS
     let slow = OVERLAY_HOLD_DELAY_AFTER_SHORTCUT_MS
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = OverlayHoldSuite.at(mut hold, start, 0, option_shift)
     let _ = hold.interrupt(OverlayHoldSuite.later(start, 80))
     let _ = OverlayHoldSuite.at(mut hold, start, 200, none)
@@ -114,7 +114,7 @@ test "overlay_hold: a shortcut reported before the chord is sampled still spends
     // Option+Shift+1 pressed and its hotkey delivered within one tick, before the first sample.
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     assert hold.interrupt(start) == .None
     let _ = OverlayHoldSuite.at(mut hold, start, 0, option_shift)
     assert OverlayHoldSuite.at(mut hold, start, 500, option_shift) == .None
@@ -123,7 +123,7 @@ test "overlay_hold: a shortcut reported before the chord is sampled still spends
 test "overlay_hold: a key while shown hides until let go" {
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = OverlayHoldSuite.at(mut hold, start, 0, option_shift)
     let _ = OverlayHoldSuite.at(mut hold, start, 200, option_shift)
     assert hold.interrupt(OverlayHoldSuite.later(start, 300)) == .Some(.Hide)
@@ -137,21 +137,21 @@ test "overlay_hold: other modifiers or a held button spend the hold" {
     let command = Modifiers { command: true, ..option_shift }
     let control = Modifiers { control: true, ..option_shift }
     for extra in [command, control] {
-        let from_start = OverlayHold.default()
+        let from_start = OverlayHold.new()
         let _ = OverlayHoldSuite.at(mut from_start, start, 0, extra)
         assert OverlayHoldSuite.at(mut from_start, start, 300, extra) == .None
 
-        let added_during_delay = OverlayHold.default()
+        let added_during_delay = OverlayHold.new()
         let _ = OverlayHoldSuite.at(mut added_during_delay, start, 0, option_shift)
         let _ = OverlayHoldSuite.at(mut added_during_delay, start, 50, extra)
         assert OverlayHoldSuite.at(mut added_during_delay, start, 300, option_shift) == .None
     }
     // A drag started with the chord held is not a hold.
-    let drag_hold = OverlayHold.default()
+    let drag_hold = OverlayHold.new()
     let _ = drag_hold.sample(start, .Enabled, option_shift, option_shift, .Down)
     assert OverlayHoldSuite.at(mut drag_hold, start, 300, option_shift) == .None
     // Option alone is not the chord.
-    let option_only = OverlayHold.default()
+    let option_only = OverlayHold.new()
     let _ = OverlayHoldSuite.at(mut option_only, start, 0, Modifiers.OPTION)
     assert OverlayHoldSuite.at(mut option_only, start, 300, Modifiers.OPTION) == .None
 }
@@ -159,7 +159,7 @@ test "overlay_hold: other modifiers or a held button spend the hold" {
 test "overlay_hold: the lab off or tiling paused never shows and hides a shown overlay" {
     let start = OverlayHoldSuite.start()
     let option_shift = OverlayHoldSuite.option_shift()
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = hold.sample(start, .Disabled, option_shift, option_shift, .Up)
     assert hold.sample(
         OverlayHoldSuite.later(start, 500),
@@ -183,7 +183,7 @@ test "overlay_hold: the lab off or tiling paused never shows and hides a shown o
 test "overlay_hold: any base modifier with shift is a chord" {
     let chord = Modifiers { control: true }.with_shift()
     let start = OverlayHoldSuite.start()
-    let hold = OverlayHold.default()
+    let hold = OverlayHold.new()
     let _ = hold.sample(start, .Enabled, chord, chord, .Up)
     let later = OverlayHoldSuite.later(start, OVERLAY_HOLD_DELAY_MS)
     assert hold.sample(later, .Enabled, chord, chord, .Up) == .Some(.Show)

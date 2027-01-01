@@ -28,7 +28,7 @@ priv fn DisplaysParitySuite.display(
 }
 
 priv fn DisplaysParitySuite.build(move displays: Vec<DisplayOutput>) -> DisplayOutputs {
-    match (try DisplayOutputs.new(move displays)) {
+    match try DisplayOutputs.new(move displays) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false
@@ -41,7 +41,7 @@ priv fn DisplaysParitySuite.build_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false

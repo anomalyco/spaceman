@@ -428,7 +428,7 @@ test "onboarding_try_it_chords_tap_dedup_beats_and_modifier_change" {
             t_tick,
         )
         assert !skipped_local.needs_push
-        assert skipped_local.sound == .None
+        assert skipped_local.sound == .Silent
 
         let tapped = onboarding_controller_handle_option_chord(mut controller,
             active_context,
@@ -680,7 +680,7 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
         let _ = onboarding_controller_sync_shortcuts(mut controller, chords, presses)
 
         // Lesson 0 is Option+2 (key_code 19). With `option_key = .Left`, only `.Left` matches.
-        let rejected_left: [spaceman.OptionSide; 4] = [.Right, .Both, .None, .Unknown]
+        let rejected_left: [spaceman.OptionSide; 4] = [.Right, .Both, .Neither, .Unknown]
         for side in rejected_left {
             let ignored = onboarding_controller_handle_option_chord(
                 mut controller,
@@ -691,7 +691,7 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
                 t0,
             )
             assert !ignored.needs_push
-            assert ignored.sound == .None
+            assert ignored.sound == .Silent
         }
         let accepted_left = onboarding_controller_handle_option_chord(
             mut controller,
@@ -708,7 +708,7 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
         let t1 = spaceman.instant_add(t0, spaceman.duration_from_ms(720u64))
         let _ = onboarding_controller_poll(mut controller, dir, left_context, t1)
 
-        // With `option_key = .Right`, `.Left`, `.Both`, and `.None` are ignored; `.Right` matches.
+        // With `option_key = .Right`, `.Left`, `.Both`, and `.Neither` are ignored; `.Right` matches.
         let right_shortcuts = spaceman.Shortcuts.default()
         right_shortcuts.option_key = .Right
         let right_context = OnboardingContext {
@@ -717,7 +717,7 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
             existing_app_wide_bundles: []
             key_tap: .Active
         }
-        let rejected_right: [spaceman.OptionSide; 3] = [.Left, .Both, .None]
+        let rejected_right: [spaceman.OptionSide; 3] = [.Left, .Both, .Neither]
         for side in rejected_right {
             let ignored = onboarding_controller_handle_option_chord(
                 mut controller,
@@ -728,7 +728,7 @@ test "onboarding_try_it_option_chord_respects_sided_option_key" {
                 t1,
             )
             assert !ignored.needs_push
-            assert ignored.sound == .None
+            assert ignored.sound == .Silent
         }
         let accepted_right = onboarding_controller_handle_option_chord(
             mut controller,
@@ -901,7 +901,7 @@ test "onboarding_apply_outcome_logs_errors_and_handles_shortcuts_conflicts_and_c
             now,
         )
         assert !failed_dispatch.has_fast_action
-        assert failed_dispatch.sound == .None
+        assert failed_dispatch.sound == .Silent
         assert (test_read_text(paths.agent_log) ?? "").contains("onboarding could not save config:")
 
         // Valid config with an active Setup tour holding a conflict.

@@ -260,7 +260,7 @@ test "apply_config_edit_at_rejects_invalid_file_without_modifying_it" {
         match result {
             .Err(error) => {
                 assert error.kind == .Invalid
-                assert std.text.starts_with(error.message, "$path: ")
+                assert error.message.starts_with("$path: ")
             }
             .Ok(_) => assert false
         }
@@ -286,7 +286,7 @@ test "apply_config_edit_at_seeds_missing_file_only_when_changed" {
         assert changed.revision == spaceman.config.source_revision(changed.source)
         let written = std.sys.Fs.read_text(path)?
         assert written == changed.source
-        assert std.text.starts_with(written, "version = 1\n")
+        assert written.starts_with("version = 1\n")
         assert written.contains("hud = false")
     }
 }
@@ -346,7 +346,7 @@ test "apply_absent_app_wide_rules_at_inserts_only_absent_and_preserves_existing"
         assert edited.revision == spaceman.config.source_revision(edited.source)
         let written = std.sys.Fs.read_text(path)?
         assert written == edited.source
-        assert std.text.starts_with(written, "# Keep comment.\n")
+        assert written.starts_with("# Keep comment.\n")
         assert spaceman.config.read_app_wide_rule(written, "com.example.routed")
             == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
         assert spaceman.config.read_app_wide_rule(written, "com.example.Pinned") == .Some(.Pin)
@@ -384,7 +384,7 @@ test "apply_absent_app_wide_rules_at_inserts_only_absent_and_preserves_existing"
         match try apply_absent_app_wide_rules_at(invalid_path, batch.view_of()) {
             .Err(error) => {
                 assert error.kind == .Invalid
-                assert std.text.starts_with(error.message, "$invalid_path: ")
+                assert error.message.starts_with("$invalid_path: ")
             }
             .Ok(_) => assert false
         }

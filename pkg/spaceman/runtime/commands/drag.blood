@@ -14,7 +14,7 @@ priv enum DragDropTarget {
     /// into an accidental drop.
     IgnoredFullscreen
     /// Return to the pre-drag layout without editing it.
-    None
+    Revert
 }
 
 priv struct DragOverlayState {
@@ -116,7 +116,8 @@ priv fn drop_window_tracked(
         (.Some(pressed), .Some(left)) => spaceman.instant_le(pressed, left)
         _ => false
     }
-    let source_is_monocle = runtime.workspaces.deck(source).is_monocle()
+    let source_deck = runtime.workspaces.deck(source)
+    let source_is_monocle = source_deck is .Monocle
     let started_in_fullscreen =
         source_is_monocle || gesture_started_fullscreen || left_fullscreen_after_press
     let cross_display_from_monocle = source_is_monocle
@@ -190,7 +191,7 @@ priv fn drop_window_tracked(
                 point,
                 candidate_target,
                 target_snapshot,
-                source_is_monocle,
+                source_deck,
                 outputs,
             )
         {
@@ -221,7 +222,7 @@ priv fn drop_window_tracked(
     if prev_target is .Some(prev) {
         if prev != source {
             let switched_away = next_other_workspace != .Some(prev)
-                || (phase is .Preview && runtime.workspaces.deck(prev).is_monocle())
+                || (phase is .Preview && runtime.workspaces.deck(prev) is .Monocle)
             if switched_away {
                 failed_so_far = failed_so_far
                     + restore_previewed_workspace(mut runtime, prev, window, phase, outputs)
@@ -292,7 +293,7 @@ priv fn drop_window_tracked(
                 if changed { .Some(move next) } else { .None }
             ((point, .LocalTile { target: tile_target, direction }), move next_candidate)
         }
-        .None | .IgnoredFullscreen => ((point, .None), .None)
+        .Revert | .IgnoredFullscreen => ((point, .Revert), .None)
     }
     DragDropTarget.finish_local(
         mut runtime,
@@ -318,7 +319,7 @@ priv fn DragDropTarget.shown_still_valid(
     point: (i32, i32),
     target: DragDropTarget,
     target_snapshot: Option<(spaceman.WorkspaceId, spaceman.DeckMode, spaceman.LayoutTree)>,
-    source_is_monocle: bool,
+    source_deck: spaceman.DeckMode,
     outputs: DisplayOutputs,
 ) -> bool {
     match target {
@@ -342,7 +343,7 @@ priv fn DragDropTarget.shown_still_valid(
             }
         }
         .IgnoredFullscreen => false
-        .DisplayEdge | .LocalTile | .None => !source_is_monocle
+        .DisplayEdge | .LocalTile | .Revert => !(source_deck is .Monocle)
     }
 }
 
@@ -600,7 +601,7 @@ priv fn DragDropTarget.resolve(
     bounds: Option<PointerBounds>,
     outputs: DisplayOutputs,
 ) -> DragDropTarget {
-    let source_is_monocle = runtime.workspaces.deck(source).is_monocle()
+    let source_is_monocle = runtime.workspaces.deck(source) is .Monocle
     if !source_is_monocle {
         let edge_drop = drag_display_edge_or_row_drop(point, source_output, usable, bounds, outputs)
         if edge_drop is .Some(direction) {
@@ -651,7 +652,7 @@ priv fn DragDropTarget.resolve(
         )
         return .OtherWorkspace { workspace: target, drop }
     }
-    .None
+    .Revert
 }
 
 /// The managed workspace shown on the display under `point`, if any.

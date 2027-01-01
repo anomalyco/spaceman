@@ -135,7 +135,7 @@ priv fn sweep_complete_app_floats(
                 let _ = pending_tab_holds.insert(incoming)
                 continue
             }
-            .None => {}
+            .Unmatched => {}
         }
         if pending_summon {
             // Summon still awaiting window-server confirmation: keep its Scratchpad residency until

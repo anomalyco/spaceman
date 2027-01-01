@@ -130,7 +130,7 @@ pub enum OnboardingFlow.Input {
 /// Side effect requested by `OnboardingFlow.apply`.
 @derive(Copy, Eq, Show)
 pub enum OnboardingFlow.Effect {
-    None
+    Idle
     OpenAccessibility
     SetLaunchAtLogin { state: ToggleState }
     /// Accessibility just turned on: hold for `ONBOARDING_ADVANCE_BEAT_MS` so the checkmark
@@ -323,19 +323,19 @@ pub fn OnboardingFlow.apply(
         .Continue => match flow.step {
             .Welcome => {
                 flow.go(.Setup)
-                .None
+                .Idle
             }
             .Setup => {
                 if !flow.status.accessibility {
-                    return .None
+                    return .Idle
                 }
                 flow.go(.Arrange)
-                .None
+                .Idle
             }
             .Arrange => {
                 if !flow.status.accessibility {
                     flow.step_back_to_setup()
-                    return .None
+                    return .Idle
                 }
                 let launch_at_login = flow.want_launch_at_login
                 flow.arranged_enabled_login = !flow.status.launch_at_login && launch_at_login
@@ -354,14 +354,14 @@ pub fn OnboardingFlow.apply(
             if flow.can_go_back() {
                 flow.go(ONBOARDING_TOUR_STEPS[flow.step.position() - 1])
             }
-            .None
+            .Idle
         }
         .GrantAccessibility => {
             if flow.step == .Setup && !flow.status.accessibility {
                 flow.asked_accessibility = true
                 .OpenAccessibility
             } else {
-                .None
+                .Idle
             }
         }
         // The permission step asks for one thing; Arrange stages Launch at login for
@@ -369,7 +369,7 @@ pub fn OnboardingFlow.apply(
         .ToggleLaunchAtLogin => match flow.step {
             .Arrange => {
                 flow.want_launch_at_login = !flow.want_launch_at_login
-                .None
+                .Idle
             }
             .TryIt => {
                 let next = !flow.status.launch_at_login
@@ -379,15 +379,15 @@ pub fn OnboardingFlow.apply(
                 let state: ToggleState = if next { .On } else { .Off }
                 .SetLaunchAtLogin { state }
             }
-            .Welcome | .Setup => .None
+            .Welcome | .Setup => .Idle
         }
         .Skip => {
             if flow.step != .Arrange {
-                return .None
+                return .Idle
             }
             if !flow.status.accessibility {
                 flow.step_back_to_setup()
-                return .None
+                return .Idle
             }
             // With tiling already on there is still something to try; on first-run or resumed
             // Arrange, Skip starts tiling right where open windows already are instead of leaving
@@ -403,7 +403,7 @@ pub fn OnboardingFlow.apply(
                     let state: ToggleState = if launch_at_login { .On } else { .Off }
                     .SetLaunchAtLogin { state }
                 } else {
-                    .None
+                    .Idle
                 }
             } else {
                 let state: ToggleState = if flow.want_launch_at_login { .On } else { .Off }
@@ -415,7 +415,7 @@ pub fn OnboardingFlow.apply(
         }
         .Undo => {
             if flow.step != .TryIt {
-                return .None
+                return .Idle
             }
             let revert_launch_at_login = std.mem.replace(mut flow.arranged_enabled_login, false)
             if revert_launch_at_login {
@@ -450,7 +450,7 @@ pub fn OnboardingFlow.apply(
             if due && flow.step == .Setup {
                 .AdvanceSoon
             } else {
-                .None
+                .Idle
             }
         }
         .Dismiss => .Finish {

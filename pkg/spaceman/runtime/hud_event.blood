@@ -252,7 +252,7 @@ priv fn HudMenuSection.hud_workspace(
     workspace: spaceman.WorkspaceId,
     preview: spaceman.Rect,
 ) -> UiHudEvent.Workspace {
-    let fullscreen = runtime.workspaces.deck(workspace).is_monocle()
+    let fullscreen = runtime.workspaces.deck(workspace) is .Monocle
     let engine = runtime.workspaces.engine(workspace)
     let preferred_slot: Option<spaceman.SlotId> = if fullscreen {
         match runtime.workspaces.preferred_focus(workspace) {

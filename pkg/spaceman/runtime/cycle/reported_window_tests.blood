@@ -152,7 +152,7 @@ priv fn ReportedWindowSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -266,7 +266,7 @@ priv fn ReportedWindowSuite.switch_to(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+    match try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct) {
         .Ok(status) => move status
         .Err(_) => {
             assert false
@@ -281,7 +281,7 @@ priv fn ReportedWindowSuite.move_focused_ok(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try move_focused(mut runtime, target, move outputs)) {
+    match try move_focused(mut runtime, target, move outputs) {
         .Ok(status) => move status
         .Err(_) => {
             assert false
@@ -295,7 +295,7 @@ priv fn ReportedWindowSuite.toggle_float_ok(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try toggle_float(mut runtime, move outputs)) {
+    match try toggle_float(mut runtime, move outputs) {
         .Ok(status) => move status
         .Err(_) => {
             assert false
@@ -2081,9 +2081,9 @@ test "reported: bitwarden_extension_popup_floats_by_default_leaving_main_browser
         }
         artifacts.push("$persisted_entries")
         for artifact in artifacts {
-            assert !std.text.contains(artifact, "Bitwarden")
-            assert !std.text.contains(artifact, "nngceckbapebfimnlniiiahkandclblb")
-            assert !std.text.contains(artifact, "chrome-extension://")
+            assert !artifact.contains("Bitwarden")
+            assert !artifact.contains("nngceckbapebfimnlniiiahkandclblb")
+            assert !artifact.contains("chrome-extension://")
         }
         let debug: Option<DebugSnapshot> = .Some(runtime_debug_state(mut runtime, test_outputs()))
         test_assert_privacy("Bitwarden", debug)

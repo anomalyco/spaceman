@@ -164,7 +164,7 @@ priv fn StateSnapshot.build_workspace(
         id: workspace.to_str()
         display: move display
         visible: is_visible
-        fullscreen_layout: runtime.workspaces.deck(workspace).is_monocle()
+        fullscreen_layout: runtime.workspaces.deck(workspace) is .Monocle
         windows: move windows
     }
 }
@@ -185,7 +185,7 @@ priv fn runtime_state_snapshot(
                     id: display.id.clone()
                     name: display.name.clone()
                     workspace: resolved.workspace.to_str()
-                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace).is_monocle()
+                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace) is .Monocle
                 })
                 break
             }

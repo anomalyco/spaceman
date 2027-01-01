@@ -15,10 +15,6 @@ pub struct StaleCycle {
     pub current_revision: u64
 }
 
-pub fn StaleCycle.to_str(error: StaleCycle) -> str {
-    "stale cycle ${error.ticket.cycle} (revision ${error.ticket.revision}, current ${error.current_revision})"
-}
-
 @derive(Eq, Show)
 priv struct DisplayFit {
     priv output: Rect

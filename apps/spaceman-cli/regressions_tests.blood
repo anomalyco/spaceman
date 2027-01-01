@@ -529,20 +529,20 @@ test "config_edits_keep_every_comment_they_do_not_remove" {
         write_test_config(dir, path, before)?
         let reset_pos = run_command_at(path, "config", ["reset", "hud_position"])?
         assert reset_pos.exit_code == 0
-        assert read_test_config(path)? == std.text.replace(before, "hud_position = \"top\"\n", "")
+        assert read_test_config(path)? == before.replace("hud_position = \"top\"\n", "")
 
         // The comment above `outer` goes with it and the table it empties; nothing else does.
         write_test_config(dir, path, before)?
         let reset_outer = run_command_at(path, "config", ["reset", "gaps.outer"])?
         assert reset_outer.exit_code == 0
         assert read_test_config(path)?
-            == std.text.replace(before, "[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n", "")
+            == before.replace("[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n", "")
 
         write_test_config(dir, path, before)?
         let set_layout = run_command_at(path, "config", ["set", "layout", "dwindle"])?
         assert set_layout.exit_code == 0
         assert read_test_config(path)?
-            == std.text.replace(before, "layout = \"columns\"", "layout = \"dwindle\"")
+            == before.replace("layout = \"columns\"", "layout = \"dwindle\"")
 
         let before_comments = count_comment_lines(before)
         let edit_cases: Vec<(str, Vec<str>)> = [
@@ -579,7 +579,7 @@ test "removing_one_of_two_equal_rules_keeps_the_survivors_own_comments" {
             write_test_config(dir, path, before)?
             let outcome = run_command_at(path, "rules", ["remove", index.clone()])?
             assert outcome.exit_code == 0
-            assert read_test_config(path)? == std.text.replace(before, gone, "")
+            assert read_test_config(path)? == before.replace(gone, "")
         }
     }
 }
@@ -602,7 +602,7 @@ test "removing_a_key_or_entry_keeps_the_comment_a_blank_line_sets_off_from_it" {
         ]
         for (before, command, args, gone) in cases {
             write_test_config(dir, path, before)?
-            let after = std.text.replace(before, gone, "")
+            let after = before.replace(gone, "")
             for _ in 0..2 {
                 let outcome = run_command_at(path, command, args)?
                 assert outcome.exit_code == 0

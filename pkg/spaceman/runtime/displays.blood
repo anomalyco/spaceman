@@ -104,9 +104,11 @@ priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spa
     } else {
         runtime.config.spacing()
     }
-    spaceman.Settings.for_output(output)
-        .with_spacing(spacing)
-        .with_layout(runtime.config.layout())
+    spaceman.Settings {
+        spacing
+        layout: runtime.config.layout()
+        ..spaceman.Settings.for_output(output)
+    }
 }
 
 /// The last known display canvas for `workspace`, or an empty rect before

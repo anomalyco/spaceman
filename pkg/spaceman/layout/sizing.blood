@@ -16,10 +16,6 @@ pub fn Minimums.floor_only() -> Minimums {
     Minimums {}
 }
 
-pub fn Minimums.with_floor(floor: i32) -> Minimums {
-    Minimums { known: .None, floor }
-}
-
 pub fn Minimums.with_known(
     move known: std.BTreeMap<SlotId, (i32, i32)>,
     floor: i32,

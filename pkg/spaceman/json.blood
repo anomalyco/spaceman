@@ -122,14 +122,6 @@ priv fn read_u16(cursor: std.json.Cursor) -> u16 fails { JsonError } {
     value.to_u16()
 }
 
-priv fn read_u8(cursor: std.json.Cursor) -> u8 fails { JsonError } {
-    let value = read_u64(cursor)?
-    if value > std.u8.MAX.to_u64() {
-        fail json_fail("integer $value out of u8 range")
-    }
-    value.to_u8()
-}
-
 priv fn read_str(cursor: std.json.Cursor) -> str fails { JsonError } {
     try { cursor.as_str()? } catch { bad => fail json_bad(bad) }
 }
@@ -142,11 +134,6 @@ priv fn read_optional_str(cursor: std.json.Cursor, key: str) -> Option<str> fail
 priv fn read_optional_u64(cursor: std.json.Cursor, key: str) -> Option<u64> fails { JsonError } {
     let .Some(field) = json_find_non_null_field(cursor, key)? else { return .None }
     .Some(read_u64(field)?)
-}
-
-priv fn read_optional_bool(cursor: std.json.Cursor, key: str) -> Option<bool> fails { JsonError } {
-    let .Some(field) = json_find_non_null_field(cursor, key)? else { return .None }
-    .Some(read_bool(field)?)
 }
 
 pub fn Axis.write_json(axis: Axis, mut w: std.json.Writer) {
@@ -165,20 +152,12 @@ pub fn Rect.from_json_cursor(cursor: std.json.Cursor) -> Rect fails { JsonError 
     decode_rect(cursor)?
 }
 
-pub fn AppInstanceId.from_json_cursor(cursor: std.json.Cursor) -> AppInstanceId fails { JsonError } {
-    decode_app_id(cursor)?
-}
-
 pub fn PhysicalWindowId.from_json_cursor(cursor: std.json.Cursor) -> PhysicalWindowId fails { JsonError } {
     decode_window_id(cursor)?
 }
 
 pub fn BindingState.from_json_cursor(cursor: std.json.Cursor) -> BindingState fails { JsonError } {
     decode_binding(cursor)?
-}
-
-pub fn Slot.from_json_cursor(cursor: std.json.Cursor) -> Slot fails { JsonError } {
-    decode_slot(cursor)?
 }
 
 priv fn step_elem(mut cursor: std.json.Cursor) -> Option<std.json.Cursor> fails { JsonError } {
@@ -745,7 +724,7 @@ priv fn decode_settings(cursor: std.json.Cursor) -> Settings fails { JsonError }
     let output = decode_rect(read_field(cursor, "output")?)?
     let frame_tolerance = match find_field(cursor, "frame_tolerance")? {
         .Some(field) => read_i32(field)?
-        .None => DEFAULT_FRAME_TOLERANCE
+        .None => FRAME_TOLERANCE
     }
     let spacing = match find_field(cursor, "spacing")? {
         .Some(field) => decode_spacing(field)?

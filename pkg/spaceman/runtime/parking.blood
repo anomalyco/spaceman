@@ -136,7 +136,7 @@ priv fn honor_reappearance(
         Backend.log("heal: re-home floating $window -> workspace $workspace")
         runtime.workspaces.own_floating(window, workspace)
     } else if move_tiled_to(mut runtime, window, workspace, target.output) is .Some(source) {
-        if runtime.workspaces.deck(workspace).is_monocle() {
+        if runtime.workspaces.deck(workspace) is .Monocle {
             joined_fullscreen = .Some(workspace)
         }
         clear_fullscreen_restore_if_inactive(mut runtime, source)

@@ -17,14 +17,17 @@ pub struct LayoutTree.Error {
     pub message: str
 }
 
-pub fn LayoutTree.Error.to_str(error: LayoutTree.Error) -> str {
-    error.message.clone()
-}
-
 impl std.Show for LayoutTree.Error {
     fn show(error: LayoutTree.Error, mut out: str) {
         out.push(error.message)
     }
+}
+
+/// Whether a split node keeps a fixed axis or reorients automatically to its frame.
+@derive(Copy, Eq, Show)
+priv enum SplitAxisMode {
+    Fixed
+    Auto
 }
 
 /// Whether `layout_insert_dwindle` may consult the caller's `shown` fit layout.

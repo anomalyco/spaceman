@@ -176,7 +176,7 @@ priv fn NativeTabParitySuite.switch_to(
     move outputs: DisplayOutputs,
 ) -> CycleStatus needs { Backend } {
     let fallback = outputs.clone()
-    match (try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct)) {
+    match try switch_with(mut runtime, workspace, move outputs, .KeepFocus, .Direct) {
         .Ok(status) => move status
         .Err(_) => {
             assert false
@@ -2145,6 +2145,6 @@ test "native_tab_second_group: a tab switch in an apps second tab group keeps it
         assert runtime.workspaces.engine(one).slot_for_window(first) == first_slot
         assert runtime.workspaces.engine(one).slot_for_window(next) == second_slot
         assert runtime.workspaces.engine(one).slot_for_window(other) == other_slot
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
     }
 }

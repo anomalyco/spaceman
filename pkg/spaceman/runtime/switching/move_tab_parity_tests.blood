@@ -452,7 +452,7 @@ test "move_tab: hand-back restores pinned shown focus on secondary" {
             assert test_focused() == .Some(source)
 
             // Pin the followed window on Secondary while moving history back to Main.
-            match (try toggle_pin(mut runtime, test_outputs())) {
+            match try toggle_pin(mut runtime, test_outputs()) {
                 .Ok(_) => {}
                 .Err(_) => {
                     assert false

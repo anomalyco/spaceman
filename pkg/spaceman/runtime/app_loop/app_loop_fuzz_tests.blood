@@ -77,8 +77,8 @@ priv fn AppLoopFuzz.set_overlay_hold(
     mut model: AppLoopFuzz.Model,
     state: spaceman.ToggleState,
 ) needs { AppLoopInputPort.TestControl } {
-    model.overlay_held = state.is_on()
-    let modifiers = if model.overlay_held { model.overlay_chord } else { spaceman.Modifiers.default() }
+    model.overlay_held = state is .On
+    let modifiers = if model.overlay_held { model.overlay_chord } else { spaceman.Modifiers {} }
     AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
         modifiers
         mouse: if model.mouse_down { .Down } else { .Up }
@@ -169,7 +169,7 @@ priv fn AppLoopFuzz.build_result(
     mode: AppLoopFuzz.ReplyMode,
 ) -> WorkerResult {
     let interruptible = command.is_interruptible()
-    let cues = UiFocusCues.default()
+    let cues = UiFocusCues {}
     match move command {
         .Action { action, .. } => {
             if mode is .Random {

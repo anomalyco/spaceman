@@ -106,10 +106,6 @@ pub fn Swipe.Threshold.max() -> Swipe.Threshold {
     Swipe.Threshold { percent: SWIPE_THRESHOLD_MAX }
 }
 
-pub fn Swipe.Threshold.default() -> Swipe.Threshold {
-    Swipe.Threshold.normal()
-}
-
 impl std.Default for Swipe.Threshold {
     fn default() -> Swipe.Threshold {
         Swipe.Threshold.normal()
@@ -195,7 +191,7 @@ pub enum ScrollDirection {
 /// Whether an AppKit gesture report included any contact ending or cancelling.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum TouchLift {
-    None
+    Steady
     Lifted
 }
 
@@ -256,7 +252,7 @@ pub fn Swipe.Tracker.new(threshold: Swipe.Threshold) -> Swipe.Tracker {
 }
 
 pub fn Swipe.Tracker.default() -> Swipe.Tracker {
-    Swipe.Tracker.new(Swipe.Threshold.default())
+    Swipe.Tracker.new(Swipe.Threshold.normal())
 }
 
 impl std.Default for Swipe.Tracker {
@@ -351,10 +347,6 @@ pub fn SpaceSlide.new() -> SpaceSlide {
     SpaceSlide { anchor: .None }
 }
 
-pub fn SpaceSlide.default() -> SpaceSlide {
-    SpaceSlide.new()
-}
-
 impl std.Default for SpaceSlide {
     fn default() -> SpaceSlide {
         SpaceSlide.new()
@@ -444,18 +436,6 @@ pub fn TouchReport.new(
     }
 }
 
-/// An empty report with no touching contacts and no reported lift.
-pub fn TouchReport.empty() -> TouchReport {
-    TouchReport {
-        touching: swipe_empty_points()
-        touch_count: 0
-        began: 0
-        lifted: false
-        identities: swipe_empty_identities()
-        identity_count: 0
-    }
-}
-
 /// Number of touching contacts in this report, bounded by `MAX_TOUCH_CONTACTS`.
 pub fn TouchReport.len(report: TouchReport) -> u64 {
     std.num.min(report.touch_count, MAX_TOUCH_CONTACTS)
@@ -468,7 +448,7 @@ pub fn TouchReport.is_empty(report: TouchReport) -> bool {
 
 /// The lift flag as a `TouchLift`.
 pub fn TouchReport.lift(report: TouchReport) -> TouchLift {
-    if report.lifted { .Lifted } else { .None }
+    if report.lifted { .Lifted } else { .Steady }
 }
 
 impl std.Eq for TouchReport {
@@ -594,10 +574,6 @@ pub fn TouchFilter.new() -> TouchFilter {
         short_since: .None
         last_report: .None
     }
-}
-
-pub fn TouchFilter.default() -> TouchFilter {
-    TouchFilter.new()
 }
 
 impl std.Default for TouchFilter {

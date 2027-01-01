@@ -874,7 +874,7 @@ priv fn is_restored_on_screen(
     }
     for display in display_slice {
         let parked = spaceman.Rect.parked_frame_clear_of(display, display_slice, screen_slice, frame)
-        if frame.is_parked_at(parked, 1) && !frame.shows_wider_than(display_slice, 2) {
+        if frame.is_parked_at(parked, 1) && !frame.shows_on(display_slice, 2) {
             return false
         }
     }

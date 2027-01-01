@@ -110,7 +110,7 @@ priv fn has_sibling_tab_surface(
     let .Some(frame) = server_frames.get_cloned(window.window_id) else {
         return false
     }
-    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let tolerance = spaceman.FRAME_TOLERANCE
     let nearby: Vec<u32> = []
     for (id, other) in server_frames.entries_cloned() {
         if id != window.window_id && other.position_approximately_equals(frame, tolerance) {

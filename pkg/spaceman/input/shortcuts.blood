@@ -81,10 +81,6 @@ pub enum ShiftLayer {
     Shifted
 }
 
-pub fn ShiftLayer.is_shifted(layer: ShiftLayer) -> bool {
-    layer is .Shifted
-}
-
 /// One non-workspace built-in default shortcut entry.
 @derive(Eq, Show)
 pub struct Shortcuts.BuiltInAction {
@@ -202,7 +198,7 @@ pub fn OptionKey.parse(raw: str) -> OptionKey fails { Shortcuts.Error } {
 /// stripped by a key remapper or a synthetic event).
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OptionSide {
-    None
+    Neither
     Left
     Right
     Both
@@ -213,7 +209,7 @@ pub enum OptionSide {
 /// untouched when `key` is `.Left` or `.Right`.
 pub fn OptionKey.matches(key: OptionKey, side: OptionSide) -> bool {
     match key {
-        .Both => !(side is .None)
+        .Both => !(side is .Neither)
         .Left => side is .Left
         .Right => side is .Right
     }
@@ -242,8 +238,6 @@ pub const Modifiers.OPTION: Modifiers = Modifiers {
     shift: false
 }
 
-pub fn Modifiers.default() -> Modifiers { Modifiers {} }
-
 impl std.Default for Modifiers {
     fn default() -> Modifiers { Modifiers {} }
 }
@@ -255,7 +249,7 @@ pub fn Modifiers.with_shift(modifiers: Modifiers) -> Modifiers {
 
 /// These modifiers, adding Shift when `layer` is `.Shifted`.
 pub fn Modifiers.with_shift_layer(modifiers: Modifiers, layer: ShiftLayer) -> Modifiers {
-    if layer.is_shifted() { modifiers.with_shift() } else { modifiers }
+    if layer is .Shifted { modifiers.with_shift() } else { modifiers }
 }
 
 /// Whether a shortcut holding these keeps working while Secure Event Input is held (a

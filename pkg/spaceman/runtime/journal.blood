@@ -39,7 +39,7 @@ priv fn journal_state_default() -> JournalState {
         force_check: false
         observation: .None
         last_restore_all_inaccessible: .None
-        tracker: spaceman.Anomaly.Tracker.default()
+        tracker: spaceman.Anomaly.Tracker.new()
     }
 }
 
@@ -367,7 +367,7 @@ priv fn journal_anomalies(
             continue
         }
         if runtime.frame_state[tile.workspace.index()].constrained.contains(tile.window) {
-            if !runtime.workspaces.deck(tile.workspace).is_monocle() {
+            if !(runtime.workspaces.deck(tile.workspace) is .Monocle) {
                 if JournalState.find_window_index(windows, tile.window) is .Some(index) {
                     let overlaps_sibling = for (other, entry) in windows {
                         if other != tile.window

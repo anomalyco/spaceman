@@ -174,7 +174,7 @@ priv fn TearSuite.monitors() -> DisplayOutputs {
         test_rect(left.x, left.y - 30, left.width, left.height + 30),
         test_rect(right.x, right.y - 30, right.width, right.height + 30),
     ]
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => outputs
         .Err(_) => {
             assert false

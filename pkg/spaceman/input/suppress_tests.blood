@@ -12,7 +12,7 @@ priv fn sample_suppress_continuous(phase: ScrollPhase, delta_x: f64, delta_y: f6
     ScrollEvent {
         is_continuous: true
         phase
-        momentum: .None
+        momentum: .Idle
         delta_x
         delta_y
     }
@@ -21,7 +21,7 @@ priv fn sample_suppress_continuous(phase: ScrollPhase, delta_x: f64, delta_y: f6
 priv fn sample_suppress_momentum(phase: MomentumPhase, delta_x: f64, delta_y: f64) -> ScrollEvent {
     ScrollEvent {
         is_continuous: true
-        phase: .None
+        phase: .Idle
         momentum: phase
         delta_x
         delta_y
@@ -37,7 +37,7 @@ priv fn sample_suppress_step_touch(
     let swipe = tracker.frame(at, touches)
     let fire: SwipeFire = match swipe {
         .Some((_, count)) if count == suppressor.fingers() => .Fired
-        _ => .None
+        _ => .Unfired
     }
     suppressor.on_frame(at, touches, fire)
     swipe
@@ -110,8 +110,8 @@ test "ordinary two finger scroll and discrete mouse wheel pass through untouched
     assert suppressor.is_armed()
     let wheel = ScrollEvent {
         is_continuous: false
-        phase: .None
-        momentum: .None
+        phase: .Idle
+        momentum: .Idle
         delta_x: 0.0
         delta_y: -3.0
     }
@@ -242,7 +242,7 @@ test "fresh two finger scroll immediately interrupts post swipe momentum" {
 }
 
 test "missed lift and partial hold never trap fresh two finger scroll or stale input" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let suppressor = ScrollSuppressor.new(.Three)
     let empty: Vec<(f64, f64)> = []
@@ -256,14 +256,14 @@ test "missed lift and partial hold never trap fresh two finger scroll or stale i
         mut tracker,
         mut suppressor,
         0.0,
-        TouchReport.new(sample_suppress_fingers(0.6, 0.5, 3), 3, .None, first_ids),
+        TouchReport.new(sample_suppress_fingers(0.6, 0.5, 3), 3, .Steady, first_ids),
     )
     sample_suppress_feed_raw(
         mut filter,
         mut tracker,
         mut suppressor,
         0.03,
-        TouchReport.new(sample_suppress_fingers(0.4, 0.5, 3), 0, .None, first_ids),
+        TouchReport.new(sample_suppress_fingers(0.4, 0.5, 3), 0, .Steady, first_ids),
     )
     assert suppressor.is_armed()
     sample_suppress_feed_raw(
@@ -271,7 +271,7 @@ test "missed lift and partial hold never trap fresh two finger scroll or stale i
         mut tracker,
         mut suppressor,
         0.07,
-        TouchReport.new(sample_suppress_fingers(0.5, 0.5, 2), 0, .None, next_ids),
+        TouchReport.new(sample_suppress_fingers(0.5, 0.5, 2), 0, .Steady, next_ids),
     )
     assert !suppressor.is_armed()
     assert !suppressor.should_suppress_scroll(0.075, sample_suppress_continuous(.Began, 0.0, 10.0))
@@ -427,7 +427,7 @@ test "rapid consecutive swipes absorb prior momentum end without disarming next 
     let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.17, sample_suppress_fingers(0.56, 0.5, 3))
     assert suppressor.should_suppress_scroll(0.175, sample_suppress_continuous(.Began, -10.0, 0.5))
 
-    suppressor.pointer_pressed()
+    suppressor.reset()
     assert !suppressor.is_armed()
 
     let _ = sample_suppress_step_touch(mut tracker, mut suppressor, 0.40, sample_suppress_fingers(0.6, 0.5, 3))
@@ -439,7 +439,7 @@ test "rapid consecutive swipes absorb prior momentum end without disarming next 
 }
 
 test "scroll suppressor is zero alloc and maps raw phases and scrub hold" {
-    assert ScrollPhase.from_raw(0) == .None
+    assert ScrollPhase.from_raw(0) == .Idle
     assert ScrollPhase.from_raw(1) == .Began
     assert ScrollPhase.from_raw(2) == .Changed
     assert ScrollPhase.from_raw(4) == .Ended
@@ -447,7 +447,7 @@ test "scroll suppressor is zero alloc and maps raw phases and scrub hold" {
     assert ScrollPhase.from_raw(128) == .MayBegin
     assert ScrollPhase.from_raw(99) == .Other(99)
 
-    assert MomentumPhase.from_raw(0) == .None
+    assert MomentumPhase.from_raw(0) == .Idle
     assert MomentumPhase.from_raw(1) == .Begin
     assert MomentumPhase.from_raw(2) == .Continue
     assert MomentumPhase.from_raw(3) == .End
@@ -460,16 +460,16 @@ test "scroll suppressor is zero alloc and maps raw phases and scrub hold" {
     let coast = sample_suppress_momentum(.Begin, -10.0, 0.0)
     let coast_end = sample_suppress_momentum(.End, 0.0, 0.0)
 
-    suppress_frame_no_alloc(mut suppressor, 0.0, start, .None)
+    suppress_frame_no_alloc(mut suppressor, 0.0, start, .Unfired)
     suppress_frame_no_alloc(mut suppressor, 0.03, moved, .Fired)
     assert suppress_scroll_no_alloc(mut suppressor, 0.035, began)
-    suppress_frame_no_alloc(mut suppressor, 0.05, start[0..0], .None)
+    suppress_frame_no_alloc(mut suppressor, 0.05, start[0..0], .Unfired)
     assert suppress_scroll_no_alloc(mut suppressor, 0.07, coast)
     assert suppress_scroll_no_alloc(mut suppressor, 0.12, coast_end)
     assert !suppressor.is_armed()
 
     // Scrub hold extends the motionless active timeout past 0.5s, and note_scrub_committed arms momentum.
-    suppress_frame_no_alloc(mut suppressor, 1.0, start, .None)
+    suppress_frame_no_alloc(mut suppressor, 1.0, start, .Unfired)
     suppress_frame_no_alloc(mut suppressor, 1.02, moved, .Fired)
     suppressor.set_scrub_hold(.Enabled)
     assert suppress_scroll_no_alloc(mut suppressor, 2.5, sample_suppress_continuous(.Changed, -2.0, 0.0))

@@ -337,10 +337,10 @@ priv fn slice_source(source: str, start: u64, end: u64) -> str {
 /// Normalizes CRLF line endings to LF to match `toml_edit`'s `DocumentMut::to_string()` encoding,
 /// which strips `\r` from every `RawString` and emits `\n` for newlines.
 priv fn normalize_crlf(source: str) -> str {
-    if !std.text.contains(source, "\r\n") {
+    if !source.contains("\r\n") {
         return source.clone()
     }
-    std.text.replace(source, "\r\n", "\n")
+    source.replace("\r\n", "\n")
 }
 
 priv fn extract_cst_array(source: str, arr: toml.CstArray) -> ParsedArray {
@@ -809,7 +809,7 @@ priv fn format_toml_value_inline(value: toml.Value) -> str {
                 if number < 0.0 { "-inf" } else { "inf" }
             } else {
                 let text = "$number"
-                if !std.text.contains(text, ".") && !std.text.contains(text, "e") && !std.text.contains(text, "E") {
+                if !text.contains(".") && !text.contains("e") && !text.contains("E") {
                     "$text.0"
                 } else {
                     text

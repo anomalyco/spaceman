@@ -475,7 +475,7 @@ priv fn StoreFuzz.check_window_memory_boundaries(mut tape: std.Tape) -> bool {
 }
 
 priv fn StoreFuzz.check_workspace_state(mut tape: std.Tape) -> bool {
-    let state = spaceman.WorkspaceState.default()
+    let state = spaceman.WorkspaceState {}
     if tape.bool() {
         state.active.push((.Main, StoreFuzz.draw_workspace(mut tape)))
     }

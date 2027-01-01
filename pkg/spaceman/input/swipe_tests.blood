@@ -38,7 +38,7 @@ priv fn sample_swipe_drag(
 
 priv fn sample_swipe_report(touching: [(f64, f64)]) -> TouchReport {
     let no_ids: Vec<u64> = []
-    TouchReport.new(touching, 0, .None, no_ids)
+    TouchReport.new(touching, 0, .Steady, no_ids)
 }
 
 /// Feeds one gesture event through the filter to the tracker, ending the
@@ -94,7 +94,7 @@ priv fn sample_swipe_filtered_sweep(
         let x = from_x + (to_x - from_x) * step.to_f64() / 10.0
         let began: u64 = if step == 0 && landing is .Landing { 3 } else { 0 }
         let touches = sample_swipe_fingers(x, 0.5, 3)
-        if sample_swipe_feed(mut filter, mut tracker, start + step.to_f64() * 0.01, touches, began, .None) is .Some(hit) {
+        if sample_swipe_feed(mut filter, mut tracker, start + step.to_f64() * 0.01, touches, began, .Steady) is .Some(hit) {
             out.push(hit)
         }
     }
@@ -187,7 +187,7 @@ test "swipes follow the natural scrolling setting" {
 }
 
 test "horizontal space slide requires horizontal travel above threshold" {
-    let slide = SpaceSlide.default()
+    let slide = SpaceSlide.new()
     assert !slide.frame(sample_swipe_fingers(0.5, 0.5, 3))
 
     // Sub-threshold horizontal jitter (stationary tap / resting palm).
@@ -206,7 +206,7 @@ test "horizontal space slide requires horizontal travel above threshold" {
 /// finger set landed.
 test "space slide survives finger count changes that spend a swipe" {
     let tracker = Swipe.Tracker.default()
-    let slide = SpaceSlide.default()
+    let slide = SpaceSlide.new()
     let frames: [(f64, u64); 4] = [(0.0, 4), (0.01, 3), (0.02, 5), (0.03, 3)]
     for (at, count) in frames {
         let touches = sample_swipe_fingers(0.5, 0.5, count)
@@ -233,15 +233,15 @@ test "empty and partial reports mid swipe keep its origin" {
         reports.push(move frame)
     }
 
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let swipes: Vec<(Swipe, Fingers)> = []
-    if sample_swipe_feed(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.6, 0.5, 3), 3, .None) is .Some(hit) {
+    if sample_swipe_feed(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.6, 0.5, 3), 3, .Steady) is .Some(hit) {
         swipes.push(hit)
     }
     for i in 0..reports.len() {
         let at = (i + 1).to_f64() * 0.01
-        if sample_swipe_feed(mut filter, mut tracker, at, reports[i], 0, .None) is .Some(hit) {
+        if sample_swipe_feed(mut filter, mut tracker, at, reports[i], 0, .Steady) is .Some(hit) {
             swipes.push(hit)
         }
     }
@@ -257,7 +257,7 @@ test "empty and partial reports mid swipe keep its origin" {
 }
 
 test "fresh fingers after a missed lift start a new swipe" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let first = sample_swipe_filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, .Landing)
     assert first.len() == 1 && first[0] == (.Left, .Three)
@@ -267,7 +267,7 @@ test "fresh fingers after a missed lift start a new swipe" {
 }
 
 test "the same fingers resuming after a pause switch once until they lift" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let first = sample_swipe_filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, .Landing)
     assert first.len() == 1 && first[0] == (.Left, .Three)
@@ -279,7 +279,7 @@ test "the same fingers resuming after a pause switch once until they lift" {
 }
 
 test "fewer contacts are believed once they persist" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let three = sample_swipe_fingers(0.5, 0.5, 3)
     let two = sample_swipe_fingers(0.5, 0.5, 2)
     let empty: Vec<(f64, f64)> = []
@@ -298,7 +298,7 @@ test "fewer contacts are believed once they persist" {
 /// too, must not swallow the next quick swipe: empty reports that persist
 /// count as the lift.
 test "persistent empty reports count as the missed lift" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let empty: Vec<(f64, f64)> = []
     let first = sample_swipe_filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, .Landing)
@@ -306,7 +306,7 @@ test "persistent empty reports count as the missed lift" {
     let limit: u64 = 21
     for step in 1..limit {
         let at = 0.1 + step.to_f64() * 0.01
-        assert sample_swipe_feed(mut filter, mut tracker, at, empty, 0, .None).is_none()
+        assert sample_swipe_feed(mut filter, mut tracker, at, empty, 0, .Steady).is_none()
     }
     let second = sample_swipe_filtered_sweep(mut filter, mut tracker, 0.32, 0.4, 0.6, .Continuing)
     assert second.len() == 1 && second[0] == (.Right, .Three)
@@ -315,44 +315,44 @@ test "persistent empty reports count as the missed lift" {
 /// #820: a partial report of only a newly landed fourth finger is not a
 /// fresh set of fingers, so it must not rearm a swipe that already fired.
 test "a stray finger landing does not rearm a fired swipe" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let three: [u64; 3] = [1, 2, 3]
     let stray_pt: [(f64, f64); 1] = [(0.5, 0.3)]
     let stray_id: [u64; 1] = [4]
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), three, 3, .None).is_none()
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), three, 0, .None) == .Some((.Right, .Three))
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.04, stray_pt, stray_id, 1, .None).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), three, 3, .Steady).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), three, 0, .Steady) == .Some((.Right, .Three))
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.04, stray_pt, stray_id, 1, .Steady).is_none()
     assert sample_swipe_feed_identified(mut filter, mut tracker, 0.06, sample_swipe_fingers(0.45, 0.3, 3), three, 0, .Lifted).is_none()
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.65, 0.3, 3), three, 0, .None).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.65, 0.3, 3), three, 0, .Steady).is_none()
 }
 
 /// The same, without contact identities: phases alone must not rearm it.
 test "a stray finger landing does not rearm without identities" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let stray_pt: [(f64, f64); 1] = [(0.5, 0.3)]
-    assert sample_swipe_feed(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), 3, .None).is_none()
-    assert sample_swipe_feed(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), 0, .None).is_some()
-    assert sample_swipe_feed(mut filter, mut tracker, 0.04, stray_pt, 1, .None).is_none()
+    assert sample_swipe_feed(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), 3, .Steady).is_none()
+    assert sample_swipe_feed(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), 0, .Steady).is_some()
+    assert sample_swipe_feed(mut filter, mut tracker, 0.04, stray_pt, 1, .Steady).is_none()
     assert sample_swipe_feed(mut filter, mut tracker, 0.06, sample_swipe_fingers(0.45, 0.3, 3), 0, .Lifted).is_none()
-    assert sample_swipe_feed(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.65, 0.3, 3), 0, .None).is_none()
+    assert sample_swipe_feed(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.65, 0.3, 3), 0, .Steady).is_none()
 }
 
 /// #820: a quick second swipe whose lift and landing phases were both
 /// lost still switches, because its contacts are all new.
 test "new contacts after a lost lift and landing start a new swipe" {
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let tracker = Swipe.Tracker.default()
     let first: [u64; 3] = [1, 2, 3]
     let second: [u64; 3] = [4, 5, 6]
     let empty: Vec<(f64, f64)> = []
     let no_ids: Vec<u64> = []
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), first, 3, .None).is_none()
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), first, 0, .None) == .Some((.Right, .Three))
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.04, empty, no_ids, 0, .None).is_none()
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.6, 0.3, 3), second, 0, .None).is_none()
-    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.11, sample_swipe_fingers(0.4, 0.3, 3), second, 0, .None) == .Some((.Left, .Three))
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.0, sample_swipe_fingers(0.2, 0.3, 3), first, 3, .Steady).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.02, sample_swipe_fingers(0.4, 0.3, 3), first, 0, .Steady) == .Some((.Right, .Three))
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.04, empty, no_ids, 0, .Steady).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.08, sample_swipe_fingers(0.6, 0.3, 3), second, 0, .Steady).is_none()
+    assert sample_swipe_feed_identified(mut filter, mut tracker, 0.11, sample_swipe_fingers(0.4, 0.3, 3), second, 0, .Steady) == .Some((.Left, .Three))
 }
 
 test "threshold validates bounds and scales three and four finger travel" {
@@ -362,8 +362,7 @@ test "threshold validates bounds and scales three and four finger travel" {
         let expected = "settings.trackpad_swipe_threshold must be between 3 and 40%, got $invalid"
         assert result is .Err(error) && error.to_str() == expected
     }
-    assert Swipe.Threshold.default() == Swipe.Threshold.normal()
-    assert Swipe.Threshold.default().percent() == 15
+    assert Swipe.Threshold.normal().percent() == 15
     assert Swipe.Threshold.min().percent() == 3
     assert Swipe.Threshold.short().percent() == 6
     assert Swipe.Threshold.long().percent() == 25
@@ -436,14 +435,14 @@ test "fingers check validates three and four and swipe frame is zero alloc" {
     }
 
     let tracker = Swipe.Tracker.default()
-    let filter = TouchFilter.default()
+    let filter = TouchFilter.new()
     let start: [(f64, f64); 3] = [(0.6, 0.5), (0.65, 0.5), (0.7, 0.5)]
     let moved: [(f64, f64); 3] = [(0.4, 0.5), (0.45, 0.5), (0.5, 0.5)]
     let ids: [u64; 3] = [1, 2, 3]
-    let first = touch_filter_report_no_alloc(mut filter, 0.0, start, 3, .None, ids)
+    let first = touch_filter_report_no_alloc(mut filter, 0.0, start, 3, .Steady, ids)
     assert first.is_some()
     assert swipe_frame_no_alloc(mut tracker, 0.0, start).is_none()
-    let second = touch_filter_report_no_alloc(mut filter, 0.03, moved, 0, .None, ids)
+    let second = touch_filter_report_no_alloc(mut filter, 0.03, moved, 0, .Steady, ids)
     assert second.is_some()
     assert swipe_frame_no_alloc(mut tracker, 0.03, moved) == .Some((.Left, .Three))
     assert swipe_frame_no_alloc(mut tracker, 0.05, start[0..0]).is_none()

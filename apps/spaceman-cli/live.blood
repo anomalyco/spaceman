@@ -467,9 +467,11 @@ priv fn run_retile(
         .Ok(pair) => pair
         .Err(error) => fail Error { message: snapshot_error_message(error) }
     }
-    let settings = base_settings
-        .with_spacing(configured_spacing_for(base_settings.output))
-        .with_layout(configured_layout())
+    let settings = spaceman.Settings {
+        spacing: configured_spacing_for(base_settings.output)
+        layout: configured_layout()
+        ..base_settings
+    }
     validate_retile_observation(observation, mode)?
     let engine = spaceman.Engine.default()
     let ticket = engine.begin_cycle()

@@ -112,12 +112,6 @@ pub fn WorkspaceState.DisplayPool.write_json(pool: WorkspaceState.DisplayPool, m
     }
 }
 
-pub fn WorkspaceState.DisplayPool.from_json_cursor(
-    cursor: std.json.Cursor,
-) -> WorkspaceState.DisplayPool fails { JsonError } {
-    WorkspaceState.decode_display_pool(cursor, 0)?
-}
-
 priv fn WorkspaceState.decode_display_pool(
     cursor: std.json.Cursor,
     outer_depth: u64,
@@ -179,12 +173,8 @@ pub struct WorkspaceState {
     pub display_pools: Vec<WorkspaceState.DisplayPool> = []
 }
 
-pub fn WorkspaceState.default() -> WorkspaceState {
-    WorkspaceState {}
-}
-
 impl std.Default for WorkspaceState {
-    fn default() -> WorkspaceState { WorkspaceState.default() }
+    fn default() -> WorkspaceState { WorkspaceState {} }
 }
 
 pub fn WorkspaceState.validate(state: WorkspaceState) fails { WorkspaceState.Error } {

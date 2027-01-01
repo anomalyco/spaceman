@@ -377,7 +377,7 @@ priv fn ScrollTrace.reset(mut trace: ScrollTrace) {
 priv fn ScrollTrace.pointer_pressed(mut trace: ScrollTrace) {
     wire_write_u8(mut trace.ops, 1u8)
     trace.op_count += 1u32
-    trace.model.pointer_pressed()
+    trace.model.reset()
 }
 
 priv fn ScrollTrace.set_fingers(mut trace: ScrollTrace, fingers: spaceman.Fingers) {
@@ -407,7 +407,7 @@ priv fn ScrollTrace.note_raw_report(
     trace.op_count += 1u32
     let pts = native_touch_row(count, 0.5, 0.5)
     let ids = Vec.new<u64>()
-    let report = spaceman.TouchReport.new(pts, began, .None, ids)
+    let report = spaceman.TouchReport.new(pts, began, .Steady, ids)
     trace.model.note_raw_report(report, freshness)
 }
 
@@ -461,7 +461,7 @@ priv fn ScrollTrace.scroll(
     delta_x: f64,
     delta_y: f64,
 ) {
-    let is_continuous = continuous.is_on()
+    let is_continuous = continuous is .On
     wire_write_u8(mut trace.ops, 8u8)
     wire_write_f64(mut trace.ops, at)
     wire_write_u8(mut trace.ops, if is_continuous { 1u8 } else { 0u8 })
@@ -967,7 +967,7 @@ test "native option_click predicate matches OptionClickContext across all combin
 
         // Sided option_key x option_side differential parity.
         let opt_keys: [spaceman.OptionKey; 3] = [.Both, .Left, .Right]
-        let opt_sides: [spaceman.OptionSide; 5] = [.None, .Left, .Right, .Both, .Unknown]
+        let opt_sides: [spaceman.OptionSide; 5] = [.Neither, .Left, .Right, .Both, .Unknown]
         for opt_key in opt_keys {
             for opt_side in opt_sides {
                 let sided = spaceman.OptionClickContext {
@@ -1015,17 +1015,17 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
         let t1 = ScrollTrace.new(.Three)
         t1.check_armed()
         t1.scroll(1.0, .On, 1u32, 0u32, 12.0, 0.0)
-        t1.on_frame(1.0, native_touch_row(3, 0.50, 0.50), .None)
+        t1.on_frame(1.0, native_touch_row(3, 0.50, 0.50), .Unfired)
         t1.check_armed()
         t1.scroll(1.01, .Off, 0u32, 0u32, 15.0, 0.0)
         t1.scroll(1.01, .On, 128u32, 0u32, 0.0, 0.0)
         t1.scroll(1.02, .On, 1u32, 0u32, 10.0, 2.0)
-        t1.on_frame(1.05, native_touch_row(3, 0.55, 0.50), .None)
+        t1.on_frame(1.05, native_touch_row(3, 0.55, 0.50), .Unfired)
         t1.scroll(1.06, .On, 2u32, 0u32, 8.0, 1.0)
         t1.on_frame(1.10, native_touch_row(3, 0.70, 0.50), .Fired)
         t1.scroll(1.11, .On, 2u32, 0u32, 6.0, 0.0)
         // Lift -> post-lift tail + momentum window (0.6 s).
-        t1.on_frame(1.15, empty, .None)
+        t1.on_frame(1.15, empty, .Unfired)
         t1.check_armed()
         t1.scroll(1.18, .On, 2u32, 0u32, 3.0, 0.0)
         t1.scroll(1.19, .On, 4u32, 0u32, 0.0, 0.0)
@@ -1036,7 +1036,7 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
         t1.check_armed()
         // Momentum End clears window immediately.
         t1.on_frame(2.00, native_touch_row(3, 0.50, 0.50), .Fired)
-        t1.on_frame(2.05, empty, .None)
+        t1.on_frame(2.05, empty, .Unfired)
         t1.scroll(2.06, .On, 0u32, 1u32, 10.0, 0.0)
         t1.scroll(2.10, .On, 0u32, 3u32, 0.0, 0.0)
         t1.check_armed()
@@ -1045,8 +1045,8 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
 
         // Trace 2: vertical gesture, unclosed Began closing zero-delta Ended, and non-horizontal Began after fire.
         let t2 = ScrollTrace.new(.Three)
-        t2.on_frame(1.00, native_touch_row(3, 0.50, 0.50), .None)
-        t2.on_frame(1.02, native_touch_row(3, 0.50, 0.55), .None)
+        t2.on_frame(1.00, native_touch_row(3, 0.50, 0.50), .Unfired)
+        t2.on_frame(1.02, native_touch_row(3, 0.50, 0.55), .Unfired)
         t2.scroll(1.03, .On, 128u32, 0u32, 0.0, 0.0)
         t2.scroll(1.04, .On, 1u32, 0u32, 0.0, 12.0)
         t2.scroll(1.05, .On, 2u32, 0u32, 0.0, 10.0)
@@ -1056,10 +1056,10 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
         t2.reset()
         t2.check_armed()
         // Same unclosed Began closing during momentum window.
-        t2.on_frame(2.00, native_touch_row(3, 0.50, 0.50), .None)
+        t2.on_frame(2.00, native_touch_row(3, 0.50, 0.50), .Unfired)
         t2.scroll(2.01, .On, 1u32, 0u32, 0.0, 5.0)
         t2.on_frame(2.03, native_touch_row(3, 0.75, 0.50), .Fired)
-        t2.on_frame(2.05, empty, .None)
+        t2.on_frame(2.05, empty, .Unfired)
         t2.scroll(2.06, .On, 8u32, 0u32, 0.0, 0.0)
         t2.scroll(2.07, .On, 8u32, 0u32, 0.0, 0.0)
         t2.scroll(2.12, .On, 2u32, 0u32, 4.0, 0.0)
@@ -1072,21 +1072,21 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
 
         // Trace 3: 4-finger mode, Spent transitions (3<->4, 5+), peel-off, raw report, hold, scrub, pointer.
         let t3 = ScrollTrace.new(.Three)
-        t3.on_frame(1.00, native_touch_row(4, 0.50, 0.50), .None)
-        t3.on_frame(1.05, native_touch_row(3, 0.60, 0.50), .None)
+        t3.on_frame(1.00, native_touch_row(4, 0.50, 0.50), .Unfired)
+        t3.on_frame(1.05, native_touch_row(3, 0.60, 0.50), .Unfired)
         t3.check_armed()
         t3.hold(1.08)
         t3.hold(2.00)
-        t3.on_frame(2.01, native_touch_row(5, 0.50, 0.50), .None)
+        t3.on_frame(2.01, native_touch_row(5, 0.50, 0.50), .Unfired)
         t3.check_armed()
-        t3.on_frame(2.05, empty, .None)
+        t3.on_frame(2.05, empty, .Unfired)
         // Switch to 4 fingers and test 4->3 drop before firing.
         t3.set_fingers(.Four)
-        t3.on_frame(3.00, native_touch_row(4, 0.40, 0.50), .None)
+        t3.on_frame(3.00, native_touch_row(4, 0.40, 0.50), .Unfired)
         t3.check_armed()
-        t3.on_frame(3.05, native_touch_row(3, 0.45, 0.50), .None)
+        t3.on_frame(3.05, native_touch_row(3, 0.45, 0.50), .Unfired)
         t3.check_armed()
-        t3.on_frame(3.10, empty, .None)
+        t3.on_frame(3.10, empty, .Unfired)
         // Scrub hold extends stale timeout past 0.5 s up to 4.0 s.
         t3.on_frame(4.00, native_touch_row(4, 0.40, 0.50), .Fired)
         t3.set_scrub_hold(.Enabled)
@@ -1114,7 +1114,7 @@ test "native scroll_suppress mirror matches ScrollSuppressor across traces" {
         t3.check_armed()
         t3.scroll(8.03, .On, 0u32, 2u32, 9.0, 0.0)
         // Unfired active touch receiving momentum fails open.
-        t3.on_frame(9.00, native_touch_row(4, 0.40, 0.50), .None)
+        t3.on_frame(9.00, native_touch_row(4, 0.40, 0.50), .Unfired)
         t3.scroll(9.02, .On, 0u32, 1u32, 9.0, 0.0)
         t3.check_armed()
         // Fresh 2-finger Began during momentum fails open.
@@ -3294,7 +3294,7 @@ test "native frame write_plan, drifted, arrived_short, frame_outcome, and positi
         let right_half = native_rect(1280, 30, 1280, 1410)
         let left_half = native_rect(0, 30, 1280, 1410)
         let portrait = native_rect(-1440, -583, 1440, 2530)
-        let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+        let tolerance = spaceman.FRAME_TOLERANCE
         let none_written = FrameWriteFlags { moved: false, sized: false }
 
         // #797: growing on same display moves then sizes once; shrinking sizes then moves.
@@ -3373,7 +3373,7 @@ test "native frame write order, refused writes, and Little Arc re-anchor match o
     provide { TestNative } {
         let display = native_rect(0, 30, 2560, 1410)
         let right_half = native_rect(1280, 30, 1280, 1410)
-        let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+        let tolerance = spaceman.FRAME_TOLERANCE
 
         let plan_cases: [(u8, str); 3] = [
             (0u8, "PS"),
@@ -4903,7 +4903,7 @@ test "native sided option helpers and hotkey tap decision match Blood spec" {
         assert NativePureParity.option_side(cg_alt) == SM_OPTION_SIDE_UNKNOWN
 
         let keys: [spaceman.OptionKey; 3] = [.Both, .Left, .Right]
-        let sides: [spaceman.OptionSide; 5] = [.None, .Left, .Right, .Both, .Unknown]
+        let sides: [spaceman.OptionSide; 5] = [.Neither, .Left, .Right, .Both, .Unknown]
         for key in keys {
             for side in sides {
                 assert NativePureParity.option_key_matches(

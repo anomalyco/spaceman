@@ -198,21 +198,11 @@ pub fn Shortcuts.Command.to_worker_action(command: Shortcuts.Command) -> WorkerA
 }
 
 priv fn HotkeyPlan.contains_workspace(workspaces: [WorkspaceId], target: WorkspaceId) -> bool {
-    for workspace in workspaces {
-        if workspace == target {
-            return true
-        }
-    }
-    false
+    workspaces.any { workspace => workspace == target }
 }
 
 priv fn HotkeyPlan.contains_char(chars: [std.text.Char], target: std.text.Char) -> bool {
-    for item in chars {
-        if item == target {
-            return true
-        }
-    }
-    false
+    chars.any { item => item == target }
 }
 
 /// The built-in shortcuts, in priority order.
@@ -271,7 +261,7 @@ priv fn HotkeyPlan.push_defaults(
         PlanBuilder.push_if_unclaimed(
             mut builder,
             layout,
-            claimed_letters,
+            claimed_letters.view_of(),
             shortcut_logical_key(entry.key),
             modifiers,
             command.to_worker_action(),
@@ -408,7 +398,7 @@ priv fn PlanBuilder.push_binding(
 priv fn PlanBuilder.push_if_unclaimed(
     mut builder: PlanBuilder,
     layout: KeyboardLayout,
-    claimed_letters: Vec<std.text.Char>,
+    claimed_letters: [std.text.Char],
     key: LogicalKey,
     modifiers: u32,
     move action: WorkerAction,

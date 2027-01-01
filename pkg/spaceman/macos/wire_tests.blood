@@ -322,7 +322,7 @@ test "SMW1 keyboard layout decodes fingerprint and full tables and rejects surro
 }
 
 test "present encoders emit valid SMW1 headers and StatusItem key equivalents" {
-    let snap = StatusItem.Snapshot.default()
+    let snap = StatusItem.Snapshot {}
     snap.set_automatic(.On)
     snap.set_layouts([
         spaceman.runtime.WorkspaceLayout {
@@ -493,7 +493,7 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     }
     assert (try wire_expect_end(ghost_bytes, gc)) is .Ok(())
 
-    let empty_focus = present_encode_focus_cues(spaceman.runtime.UiFocusCues.default(), .Full)
+    let empty_focus = present_encode_focus_cues(spaceman.runtime.UiFocusCues {}, .Full)
     let efc = wire_cursor_new()
     assert (try wire_read_header(empty_focus, mut efc, SM_WIRE_FOCUS_CUES)) is .Ok(())
     assert (try wire_read_u8(empty_focus, mut efc)) == .Ok(0u8)
@@ -539,14 +539,14 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     assert ghost_preview == empty_ghost
 
     let (border_id, border_preview) = present_encode_preview(.FocusBorder {
-        cues: spaceman.runtime.UiFocusCues.default()
+        cues: spaceman.runtime.UiFocusCues {}
         motion: .Full
     })
     assert border_id == SM_PREVIEW_FOCUS_BORDER
     assert border_preview == empty_focus
 
     let (dim_id, dim_preview) = present_encode_preview(.FocusDim {
-        cues: spaceman.runtime.UiFocusCues.default()
+        cues: spaceman.runtime.UiFocusCues {}
         motion: .Full
     })
     assert dim_id == SM_PREVIEW_FOCUS_DIM

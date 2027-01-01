@@ -62,7 +62,7 @@ priv fn settle_empty_desktop_click(
 
 /// Computes the current `UiFocusCues` for `outputs` and the reported/effective focus.
 ///
-/// Returns `UiFocusCues.default()` immediately when both focus Labs are disabled, during Mission
+/// Returns `UiFocusCues {}` immediately when both focus Labs are disabled, during Mission
 /// Control / App Expose / Show Desktop, or when no active display can be determined.
 priv fn focus_cues_with(
     mut runtime: WorkspaceRuntime,
@@ -73,14 +73,14 @@ priv fn focus_cues_with(
 ) -> UiFocusCues needs { Backend } {
     let labs = runtime.config.labs()
     if !labs.focus_border && !labs.dim_inactive_displays {
-        return UiFocusCues.default()
+        return UiFocusCues {}
     }
     let mission_control_clear = match cache {
         .Some(entry) => entry.mission_control_clear
         .None => false
     }
     if !mission_control_clear && Backend.mission_control_active(outputs) {
-        return UiFocusCues.default()
+        return UiFocusCues {}
     }
     let screens = outputs.screens()
     let all_displays = outputs.displays()

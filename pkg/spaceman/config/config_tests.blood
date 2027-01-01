@@ -192,14 +192,13 @@ test "workspace_order accepts numbers and letters in the given order" {
 test "workspace_order rejects duplicate and unknown workspaces" {
     let duplicate =
         sample_config_err("version = 1\n[settings]\nworkspace_order = [\"Q\", \"W\", \"q\"]")
-    assert std.text.contains(
-        duplicate,
+    assert duplicate.contains(
         "workspace Q appears more than once in settings.workspace_order",
     )
     let numbered = sample_config_err("version = 1\n[settings]\nworkspace_order = [3, \"3\"]")
-    assert std.text.contains(numbered, "workspace 3 appears more than once")
+    assert numbered.contains("workspace 3 appears more than once")
     let unknown = sample_config_err("version = 1\n[settings]\nworkspace_order = [\"AA\"]")
-    assert std.text.contains(unknown, "workspace must be 1 through 10 or A through Z")
+    assert unknown.contains("workspace must be 1 through 10 or A through Z")
 }
 
 test "accepts named workspace routes and assignments" {
@@ -471,7 +470,7 @@ test "shortcuts default to built-ins and reject bad bindings" {
     ]
     for (snippet, message) in cases {
         let error = sample_config_err("version = 1\n$snippet")
-        assert std.text.contains(error, message)
+        assert error.contains(message)
     }
 }
 
@@ -486,7 +485,7 @@ test "shortcuts never bind a plain or shift-only key" {
     ]
     for chord in chords {
         let error = sample_config_err("version = 1\n[shortcuts.bindings]\n$chord = \"float\"")
-        assert std.text.contains(error, "needs at least one of alt, cmd, or ctrl")
+        assert error.contains("needs at least one of alt, cmd, or ctrl")
     }
     assert (try Config.parse("version = 1\n[shortcuts.bindings]\n\"alt+h\" = \"none\"")).is_ok()
 }
@@ -514,11 +513,11 @@ test "shortcuts.option_key defaults to both, parses valid values, and rejects in
     assert Config.parse("version = 1\n[shortcuts]\noption_key = \"right\"\n")?.shortcuts().option_key == .Right
 
     let bad_val = sample_config_err("version = 1\n[shortcuts]\noption_key = \"middle\"\n")
-    assert std.text.contains(bad_val, "shortcuts.option_key must be \"both\", \"left\", or \"right\"")
+    assert bad_val.contains("shortcuts.option_key must be \"both\", \"left\", or \"right\"")
     assert (try Config.parse("version = 1\n[shortcuts]\noption_key = true\n")).is_err()
 
     let unknown = sample_config_err("version = 1\n[shortcuts]\nbogus = 1\n")
-    assert std.text.contains(unknown, "`option_key`")
+    assert unknown.contains("`option_key`")
 }
 
 // --- src/config/tests/launch.rs (pure tests) ---
@@ -606,7 +605,7 @@ test "workspace launch accepts multi-app arrays, validates duplicates, and prese
     let bad_member = sample_config_err(
         "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"not a bundle\"]\n",
     )
-    assert std.text.contains(bad_member, "workspace 2 launch")
+    assert bad_member.contains("workspace 2 launch")
 
     assert (try Config.parse(
         "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.brave.Browser\", \"COM.BRAVE.BROWSER\"]\n",
@@ -717,7 +716,7 @@ test "window_overlay round trips through toml" {
     assert labs.is_enabled(.WindowOverlay)
     assert (spaceman.LabsConfig.from_fn { _ => false }) == spaceman.LabsConfig {}
     let written = LabsDocument.from_config(labs).to_toml_str()
-    assert std.text.contains(written, "window_overlay = true")
+    assert written.contains("window_overlay = true")
     assert LabsDocument.parse(written)?.to_config() == labs
     assert spaceman.LabFeature.parse("window_overlay") == .Some(.WindowOverlay)
 }
@@ -727,7 +726,7 @@ test "command_tab is off by default and round trips" {
     let labs = LabsDocument.parse("command_tab = true")?.to_config()
     assert labs.is_enabled(.CommandTab)
     let written = LabsDocument.from_config(labs).to_toml_str()
-    assert std.text.contains(written, "command_tab = true")
+    assert written.contains("command_tab = true")
     assert spaceman.LabFeature.parse("command_tab") == .Some(.CommandTab)
 }
 
@@ -736,7 +735,7 @@ test "swipe_scrub is off by default and round trips" {
     let labs = LabsDocument.parse("swipe_scrub = true")?.to_config()
     assert labs.is_enabled(.SwipeScrub)
     let written = LabsDocument.from_config(labs).to_toml_str()
-    assert std.text.contains(written, "swipe_scrub = true")
+    assert written.contains("swipe_scrub = true")
     assert spaceman.LabFeature.parse("swipe_scrub") == .Some(.SwipeScrub)
 }
 
@@ -750,10 +749,10 @@ test "retired labs deserialize to default and round trip cleanly" {
     assert labs.activity
     assert labs == spaceman.LabsConfig { activity: true }
     let written = LabsDocument.from_config(labs).to_toml_str()
-    assert std.text.contains(written, "activity = true")
+    assert written.contains("activity = true")
     assert LabsDocument.parse(written)?.to_config() == labs
     for retired in spaceman.RETIRED_LAB_KEYS {
-        assert !std.text.contains(written, retired)
+        assert !written.contains(retired)
         assert spaceman.LabFeature.parse(retired) == .None
     }
     let active_only = raw.active()

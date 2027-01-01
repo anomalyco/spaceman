@@ -153,21 +153,10 @@ pub enum Error {
     Message { message: str }
 }
 
-pub fn Error.is_cancelled(error: Error) -> bool {
-    error is .Cancelled
-}
-
-pub fn Error.message(error: Error) -> Option<view str> {
-    match error {
-        .Cancelled => .None
-        .Message(message) => .Some(message)
-    }
-}
-
 pub fn Error.contains(error: Error, needle: str) -> bool {
     match error {
         .Cancelled => false
-        .Message(message) => std.text.contains(message, needle)
+        .Message(message) => message.contains(needle)
     }
 }
 
@@ -277,7 +266,7 @@ pub enum SnapshotError {
     Cancelled
 }
 
-pub fn SnapshotError.format_with_list_name(error: SnapshotError, list_name: str) -> str {
+pub fn SnapshotError.to_str(error: SnapshotError, list_name: str = "Accessibility") -> str {
     match error {
         .AccessibilityPermissionRequired => "$list_name permission is required for live snapshots"
         .MainThreadRequired => "snapshot must run on the main thread"
@@ -286,10 +275,6 @@ pub fn SnapshotError.format_with_list_name(error: SnapshotError, list_name: str)
         .TargetWindowUnavailable => "the target window is unavailable on attached displays"
         .Cancelled => "snapshot cancelled"
     }
-}
-
-pub fn SnapshotError.to_str(error: SnapshotError) -> str {
-    error.format_with_list_name("Accessibility")
 }
 
 impl std.Show for SnapshotError {
@@ -1302,23 +1287,6 @@ pub struct SwipeMonitorInput {
     pub automatic: bool = false
     pub enabled: bool = false
     pub suppress_scroll: bool = false
-}
-
-/// Inputs for the `pause_on_builtin_display` policy.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct BuiltinDisplayInput {
-    pub enabled: bool = false
-    pub automatic: bool = false
-    pub trusted: bool = false
-    pub exiting: bool = false
-}
-
-/// Inputs deciding whether a queued `ctl debug` request may be dispatched.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct DebugDispatchGate {
-    pub worker_idle: bool = false
-    pub has_pending: bool = false
-    pub exiting: bool = false
 }
 
 /// Startup options for `TilingStartup` in `app_loop`.

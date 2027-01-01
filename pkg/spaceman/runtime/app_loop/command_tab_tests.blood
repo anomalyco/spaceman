@@ -128,7 +128,7 @@ priv fn CommandTabSuite.boot_armed(
     status.active = [test_ws(1), test_ws(2)]
     LoopHost.TestControl.push_worker_result(.Status {
         result: .Ok(move status)
-        focus_cues: UiFocusCues.default()
+        focus_cues: UiFocusCues {}
         scrub_displays: .None
         switcher: .Some(CommandTabSuite.sample_snapshot())
     })
@@ -190,7 +190,7 @@ priv fn CommandTabSuite.assert_released(agent: AppLoop) needs { LoopHost.TestCon
 }
 
 test "command_tab: a snapshot becomes the session's choices" {
-    assert command_tab_choices(.None) == spaceman.Switcher.Choices.default()
+    assert command_tab_choices(.None) == spaceman.Switcher.Choices {}
     let snapshot = UiSwitcherSnapshot {
         active: .Some(CommandTabSuite.plain_window(2, 20))
         focused_visible_workspace: .Some(test_ws(2))
@@ -657,7 +657,7 @@ test "command_tab: tap-enable failure rolls back without showing panel or commit
             .Some(state) => assert !state.open
             .None => assert false
         }
-        assert after.logs.any { line => std.text.contains(line, "tap denied") }
+        assert after.logs.any { line => line.contains("tap denied") }
 
         // Subsequent Q and CommandUp are ignored because the session was cancelled.
         CommandTabSuite.set_command(.Up)
@@ -701,7 +701,7 @@ test "command_tab: panel-present failure on show or update rolls back and disabl
             .Some(state) => assert !state.open
             .None => assert false
         }
-        assert after.logs.any { line => std.text.contains(line, "panel failed") }
+        assert after.logs.any { line => line.contains("panel failed") }
 
         CommandTabSuite.set_command(.Up)
         LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
@@ -733,7 +733,7 @@ test "command_tab: panel-present failure on show or update rolls back and disabl
             .None => assert false
         }
         let after = LoopHost.TestControl.snapshot_host()
-        assert after.logs.any { line => std.text.contains(line, "update failed") }
+        assert after.logs.any { line => line.contains("update failed") }
 
         CommandTabSuite.set_command(.Up)
         LoopHost.TestControl.push_action(.Key { event: .CommandUp })
@@ -843,9 +843,9 @@ test "command_tab: disarm failure logs error instead of success" {
         assert agent.command_tab.guard is .Disarmed
         let logs = LoopHost.TestControl.snapshot_host().logs
         assert logs.any { line =>
-            std.text.contains(line, "could not restore native \u{2318}Tab: readback off")
+            line.contains("could not restore native \u{2318}Tab: readback off")
         }
-        assert !(logs.any { line => std.text.contains(line, "native \u{2318}Tab is back") })
+        assert !(logs.any { line => line.contains("native \u{2318}Tab is back") })
     }
 }
 

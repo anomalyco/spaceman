@@ -87,14 +87,14 @@ pub fn OnboardingWindow.Step.to_wire(step: OnboardingWindow.Step) -> u8 {
 /// Direction of the transition into the current step.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OnboardingWindow.Direction {
-    None
+    Still
     Forward
     Backward
 }
 
 pub fn OnboardingWindow.Direction.to_wire(direction: OnboardingWindow.Direction) -> u8 {
     match direction {
-        .None => 0u8
+        .Still => 0u8
         .Forward => 1u8
         .Backward => 2u8
     }
@@ -116,26 +116,17 @@ pub fn OnboardingWindow.PermissionState.to_wire(state: OnboardingWindow.Permissi
     }
 }
 
-/// Launch-at-login registration status displayed beside the onboarding checkbox.
-@derive(Eq, Show)
-pub enum OnboardingWindow.LoginStatus {
-    Off
-    On
-    NeedsApproval
-    Failed { message: str }
-}
-
 /// Quiet macOS system sound cue played only when a real user completes a Try-it lesson.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OnboardingWindow.SoundCue {
-    None
+    Silent
     Tick
     Chime
 }
 
 pub fn OnboardingWindow.SoundCue.to_wire(cue: OnboardingWindow.SoundCue) -> u8 {
     match cue {
-        .None => 0u8
+        .Silent => 0u8
         .Tick => 1u8
         .Chime => 2u8
     }
@@ -263,7 +254,7 @@ pub struct OnboardingWindow.TryIt {
 pub struct OnboardingWindow.Snapshot {
     pub appearance: SettingsWindow.Appearance = .System
     pub step: OnboardingWindow.Step = .Welcome
-    pub direction: OnboardingWindow.Direction = .None
+    pub direction: OnboardingWindow.Direction = .Still
     pub step_index: u8 = 0u8
     pub step_count: u8 = 4u8
     pub accessibility: OnboardingWindow.PermissionState = .Missing
@@ -275,7 +266,7 @@ pub struct OnboardingWindow.Snapshot {
     pub launch_at_login: bool = true
     pub float_window: bool = false
     pub nothing_to_arrange: bool = false
-    pub login_status: OnboardingWindow.LoginStatus = .Off
+    pub login_status: spaceman.runtime.UiLaunchAtLogin = .Off
     pub permission_list_name: str = "Accessibility"
     pub permission_waiting_hint: str = ""
     pub undo_notice: Option<str> = .None
@@ -394,25 +385,7 @@ priv fn onboarding_write_snapshot(
     wire_write_u8(mut out, flags0)
     wire_write_u8(mut out, flags1)
 
-    match snapshot.login_status {
-        .Off => {
-            wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .On => {
-            wire_write_u8(mut out, SM_LOGIN_ENABLED.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .NeedsApproval => {
-            wire_write_u8(mut out, SM_LOGIN_REQUIRES_APPROVAL.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .Failed { message } => {
-            wire_write_u8(mut out, SM_SETTINGS_LOGIN_FAILED)
-            wire_write_u8(mut out, 1u8)
-            wire_write_str(mut out, message)
-        }
-    }
+    wire_write_login_status(mut out, snapshot.login_status)
 
     wire_write_str(mut out, snapshot.permission_list_name)
     wire_write_str(mut out, snapshot.permission_waiting_hint)

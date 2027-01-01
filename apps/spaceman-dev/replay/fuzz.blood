@@ -165,8 +165,8 @@ priv fn replay_run_fuzz_campaign(
         let orc = exit_to_code(o.status)
         let brc = exit_to_code(b.status)
         if orc != 0 || brc != 0 {
-            let oerr = std.text.trim(std.text.from_utf8_lossy(o.stderr.view_of()))
-            let berr = std.text.trim(std.text.from_utf8_lossy(b.stderr.view_of()))
+            let oerr = std.text.from_utf8_lossy(o.stderr.view_of()).trim()
+            let berr = std.text.from_utf8_lossy(b.stderr.view_of()).trim()
             runner.failures.push("fuzz-$seed: rc oracle=$orc ($oerr) blood=$brc ($berr)")
             break
         }

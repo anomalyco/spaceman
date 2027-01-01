@@ -22,7 +22,7 @@ priv struct DisplaysSuite.ReconnectCase {
 }
 
 priv fn DisplaysSuite.parse_ws(label: str) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.parse(label)) {
+    match try spaceman.WorkspaceId.parse(label) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -45,7 +45,7 @@ priv fn DisplaysSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -1993,7 +1993,7 @@ test "displays: move workspace preserves fullscreen layout and focused tile" {
 
         assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
         let secondary_frame = test_outputs().displays()[1].frame
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
         assert DisplaysSuite.must_frame(first) == secondary_frame
         assert DisplaysSuite.must_frame(second) == secondary_frame
         assert test_focused() == .Some(second)
@@ -2028,7 +2028,7 @@ test "displays: move workspace persisted assignment survives config reload" {
         }
         runtime.replace_config(test_parse_config(saved_two))
         assert runtime.workspaces.assignment(one) == .Main
-        assert !std.text.contains(saved_two, "[[workspaces]]")
+        assert !saved_two.contains("[[workspaces]]")
     }
 }
 
@@ -2248,7 +2248,7 @@ test "displays: minimized window is not refocused or raised by reclaim restore o
         assert (try cycle_workspace(mut rt2, test_outputs())) is .Ok(_)
         assert !DisplaysSuite.has_focus_or_raise_call(target)
         assert rt2.workspaces.windows(one).contains(target)
-        assert rt2.workspaces.deck(one).is_monocle()
+        assert rt2.workspaces.deck(one) is .Monocle
         assert !focus_tracker_restores_fullscreen(rt2.focus, one)
 
         // Case 3: move_workspace_to_display does not raise a set-aside replacement monocle tile.
@@ -2887,8 +2887,8 @@ test "displays: dual 2560x1410 studio displays keep fullscreen layout pinned mai
         Backend.TestControl.set_focused(.Some(sec_a))
         Backend.TestControl.set_frontmost(.Some(sec_a.app))
         DisplaysSuite.act_clean(mut runtime, .ToggleFullscreenLayout, dual)
-        assert runtime.workspaces.deck(ws1).is_monocle()
-        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert runtime.workspaces.deck(ws1) is .Monocle
+        assert runtime.workspaces.deck(ws6) is .Monocle
         assert DisplaysSuite.must_frame(main_a) == test_rect(0, 30, 2560, 1410)
         assert DisplaysSuite.must_frame(main_b) == test_rect(0, 30, 2560, 1410)
         assert DisplaysSuite.must_frame(sec_a) == test_rect(2560, 30, 2560, 1410)
@@ -2930,8 +2930,8 @@ test "displays: dual 2560x1410 studio displays keep fullscreen layout pinned mai
         follow_displays(mut runtime, dual)
         assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(hidden_main), dual_screens.view_of())
         assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(pinned_seven), dual_screens.view_of())
-        assert runtime.workspaces.deck(ws1).is_monocle()
-        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert runtime.workspaces.deck(ws1) is .Monocle
+        assert runtime.workspaces.deck(ws6) is .Monocle
         assert runtime.workspaces.assignment(ws7) == .Main
     }
 }

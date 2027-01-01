@@ -65,10 +65,6 @@ pub fn OverlayHold.new() -> OverlayHold {
     }
 }
 
-pub fn OverlayHold.default() -> OverlayHold {
-    OverlayHold.new()
-}
-
 impl std.Default for OverlayHold {
     fn default() -> OverlayHold { OverlayHold.new() }
 }

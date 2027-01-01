@@ -269,7 +269,7 @@ priv fn build_live_settings_snapshot(
         .Some(topology) => topology.builtin > 0u64
         .None => false
     }
-    let reduce_motion = spaceman.macos.Host.motion_policy().is_reduced()
+    let reduce_motion = spaceman.macos.Host.motion_policy() is .Reduced
     let permission_list_name = spaceman.macos.Platform.permission_list_name()
 
     let agent_fields = match move agent_snapshot {

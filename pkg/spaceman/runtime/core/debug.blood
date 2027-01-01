@@ -187,7 +187,7 @@ priv fn runtime_debug_state(
                     frame: display.frame
                     workspace: resolved.workspace
                     axis: runtime.workspaces.engine(resolved.workspace).root_axis()
-                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace).is_monocle()
+                    fullscreen_layout: runtime.workspaces.deck(resolved.workspace) is .Monocle
                     layout: preview_layout(runtime, resolved.workspace, HUD_PREVIEW_RECT)
                 })
                 break

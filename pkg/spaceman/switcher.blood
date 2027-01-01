@@ -59,10 +59,6 @@ pub struct Switcher.Choices {
     pub shown: Vec<WorkspaceId> = []
 }
 
-pub fn Switcher.Choices.default() -> Switcher.Choices {
-    Switcher.Choices {}
-}
-
 impl std.Default for Switcher.Choices {
     fn default() -> Switcher.Choices { Switcher.Choices {} }
 }

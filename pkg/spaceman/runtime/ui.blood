@@ -83,17 +83,6 @@ pub enum UiAction {
     SwitcherDrop { drop: UiSwitcherDrop }
 }
 
-/// Converts a `UiAction` into the corresponding main-loop `Action`.
-pub fn UiAction.into_action(move action: UiAction) -> Action {
-    match move action {
-        .SwitchWorkspace(workspace) => .Worker(.SelectWorkspace(workspace))
-        .Retile => .Worker(.Retile)
-        .MarkWrong => .Worker(.MarkWrong(.None))
-        .WindowOverlay(command) => .Worker(.WindowOverlay(command))
-        other => .Ui(move other)
-    }
-}
-
 /// Why a `UiHudEvent` was emitted.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum UiHudEvent.Kind {
@@ -345,10 +334,6 @@ pub struct UiFocusCues {
     pub dimmed_displays: Vec<str> = []
 }
 
-pub fn UiFocusCues.default() -> UiFocusCues {
-    UiFocusCues {}
-}
-
 impl std.Default for UiFocusCues {
     fn default() -> UiFocusCues { UiFocusCues {} }
 }
@@ -360,10 +345,6 @@ pub enum UiLaunchAtLogin {
     On
     NeedsApproval
     Failed { message: str }
-}
-
-pub fn UiLaunchAtLogin.default() -> UiLaunchAtLogin {
-    .Off
 }
 
 impl std.Default for UiLaunchAtLogin {
@@ -412,10 +393,6 @@ pub enum UiUpdateStatus {
     Failed
 }
 
-pub fn UiUpdateStatus.default() -> UiUpdateStatus {
-    .Unavailable
-}
-
 impl std.Default for UiUpdateStatus {
     fn default() -> UiUpdateStatus { .Unavailable }
 }
@@ -445,19 +422,6 @@ pub fn UiUpdateStatus.ready_version(status: UiUpdateStatus) -> Option<view str> 
     }
 }
 
-/// Whether a manual update check may start now.
-pub fn UiUpdateStatus.can_check(status: UiUpdateStatus) -> bool {
-    match status {
-        .Idle
-        | .UpToDate
-        | .Failed
-        | .Ready
-        | .Switch
-        | .Download => true
-        _ => false
-    }
-}
-
 /// Snapshot of main-thread agent state published to Settings and `ctl settings`.
 @derive(Eq, Show)
 pub struct UiAgentSnapshot {
@@ -476,10 +440,6 @@ pub struct UiAgentSnapshot {
     pub shortcut_workspaces: Option<Vec<spaceman.WorkspaceId>> = .None
     /// Monotonic count of `UiAction.UndoArrangement` actions processed by `AppLoop`.
     pub undo_ack: u64 = 0
-}
-
-pub fn UiAgentSnapshot.default() -> UiAgentSnapshot {
-    UiAgentSnapshot {}
 }
 
 impl std.Default for UiAgentSnapshot {
@@ -512,32 +472,4 @@ pub fn UiAgentSnapshot.to_settings_json(snapshot: UiAgentSnapshot, version: str)
         w.field_str("version", version)
     }
     w.finish()
-}
-
-/// Batched UI updates drained by the host UI bridge.
-@derive(Eq, Show)
-pub struct UiNews {
-    pub snapshot: Option<UiAgentSnapshot> = .None
-    pub hud: Option<UiHudEvent> = .None
-    pub toast: Option<UiHudEvent.Toast> = .None
-    pub window_overlay: Option<UiWindowOverlay.News> = .None
-    /// `.Some(.Some(outline))` shows or moves it, `.Some(.None)` hides it, `.None` is unchanged.
-    pub drag_outline: Option<Option<UiDragOutline>> = .None
-    /// Ghost Slot launch reservations update; `.None` means unchanged since the last poll.
-    pub ghost_displays: Option<Vec<UiGhostDisplay>> = .None
-    /// Focus border / inactive-display dim update; `.None` means unchanged since the last poll.
-    pub focus_cues: Option<UiFocusCues> = .None
-    /// The open windows the setup tour asked for, title-free.
-    pub inventory: Option<spaceman.OnboardingPlan.Inventory> = .None
-    /// Windows whose original size Undo could not restore.
-    pub undo_kept: Option<u64> = .None
-    pub config_changed: bool = false
-}
-
-pub fn UiNews.default() -> UiNews {
-    UiNews {}
-}
-
-impl std.Default for UiNews {
-    fn default() -> UiNews { UiNews {} }
 }

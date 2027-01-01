@@ -195,9 +195,9 @@ priv fn parked_with_file_name(path: str, name: str) -> str {
     }
 }
 
-/// Darwin `EOPNOTSUPP` (distinct from `ENOTSUP` = 45; absent from `std.os` in Blood `v0.0.26`).
+/// Darwin `EOPNOTSUPP` (distinct from `ENOTSUP` = 45; absent from `std.os` in Blood `v0.0.27`).
 priv const DARWIN_EOPNOTSUPP: i32 = 102
-/// POSIX `EMLINK` on Linux and macOS (absent from `std.os` in Blood `v0.0.26`).
+/// POSIX `EMLINK` on Linux and macOS (absent from `std.os` in Blood `v0.0.27`).
 priv const POSIX_EMLINK: i32 = 31
 
 priv fn quarantine_slot_path(path: str, stem: str, slot: u64) -> str {
@@ -289,7 +289,7 @@ priv fn publish_quarantine_staged(
     bytes: [u8],
 ) -> str needs { std.sys.Fs } fails { Error } {
     defer {
-        let _ = try std.sys.Fs.remove_os(tmp)
+        std.sys.Fs.remove_os(tmp) ?? ()
     }
     let stage_err: Option<std.sys.IoError> = try {
         std.sys.set_file_mode(fd, OWNER_ONLY_FILE_MODE)?

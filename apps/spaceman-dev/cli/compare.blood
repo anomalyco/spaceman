@@ -33,7 +33,7 @@ priv enum CliStderrMode {
 
 @derive(Copy, Eq)
 priv enum CliCaseSetup {
-    None
+    Plain
     Journal { now_ms: i64 }
 }
 
@@ -56,7 +56,7 @@ priv struct CliCase {
     priv allow_second_tick: bool = false
     priv expect_write: bool = false
     priv invalid_config: bool = false
-    priv setup: CliCaseSetup = .None
+    priv setup: CliCaseSetup = .Plain
 }
 
 priv struct CliRunResult {
@@ -320,11 +320,11 @@ priv fn cli_seconds_ago_close(oracle_text: str, blood_text: str, max_delta: u64)
 }
 
 priv fn CliCompareOutcome.collapse_whitespace(text: str) -> Vec<str> {
-    let normalized = std.text.replace(text, "\r\n", "\n")
+    let normalized = text.replace("\r\n", "\n")
     let raw_lines = std.text.lines(normalized)
     let out = Vec.new<str>()
     for line in raw_lines {
-        let trimmed = std.text.trim(line)
+        let trimmed = line.trim()
         if !trimmed.is_empty() {
             out.push(trimmed)
         }
@@ -558,12 +558,12 @@ priv fn cli_compare_case(
             }
             .Contains => {
                 let b_err_text = std.text.from_utf8_lossy(b_err)
-                if std.text.trim(b_err_text).is_empty() {
+                if b_err_text.trim().is_empty() {
                     reasons.push("  stderr: expected non-empty stderr from blood")
                     exact = false
                 }
                 for needle in item.stderr_contains {
-                    if !std.text.contains(b_err_text, needle) {
+                    if !b_err_text.contains(needle) {
                         let q_needle = CliCompareOutcome.format_quoted_str(needle)
                         let q_err = CliCompareOutcome.format_quoted_str(b_err_text)
                         reasons.push("  stderr: missing $q_needle in $q_err")
@@ -663,14 +663,14 @@ priv fn cli_compare_case(
 
         if !item.expected_comments.is_empty() {
             let b_text = std.text.from_utf8_lossy(b_config)
-            let normalized = std.text.replace(b_text, "\r\n", "\n")
+            let normalized = b_text.replace("\r\n", "\n")
             let b_lines = std.BTreeSet.new<str>()
             for line in std.text.lines(normalized) {
-                let _ = b_lines.insert(std.text.trim(line))
+                let _ = b_lines.insert(line.trim())
             }
             for comment in item.expected_comments {
-                let trimmed = std.text.trim(comment)
-                if !b_lines.contains(trimmed) && !std.text.contains(b_text, comment) {
+                let trimmed = comment.trim()
+                if !b_lines.contains(trimmed) && !b_text.contains(comment) {
                     let q_comment = CliCompareOutcome.format_quoted_str(comment)
                     reasons.push("  config.toml: dropped expected comment $q_comment")
                 }
@@ -792,7 +792,7 @@ priv fn cli_verify_red_witness() -> Option<str> {
         returncode: 0,
         stdout: std.bytes.of_str("set hud = false\n"),
         stderr: Vec.new(),
-        config_bytes: .Some(std.bytes.of_str(std.text.replace(good_config, "\n", "\r\n"))),
+        config_bytes: .Some(std.bytes.of_str(good_config.replace("\n", "\r\n"))),
     }
     if cli_compare_case(base_case, good, bad_crlf).ok {
         return .Some("red-witness: missed CRLF-vs-LF config byte mismatch")
