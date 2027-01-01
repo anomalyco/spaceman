@@ -1308,6 +1308,7 @@ priv fn WireFuzz.random_focus_cues(mut tape: std.Tape) -> spaceman.runtime.UiFoc
     let border: Option<spaceman.runtime.UiFocusBorder> = if tape.bool() {
         .Some(spaceman.runtime.UiFocusBorder {
             display_id: WireFuzz.text(mut tape)
+            window_id: WireFuzz.u32_value(mut tape)
             screen: WireFuzz.rect(mut tape)
             frame: WireFuzz.rect(mut tape)
         })
@@ -1342,7 +1343,7 @@ priv fn WireFuzz.probe_native(
     if ghost_rc != SM_OK && ghost_rc != SM_ERR_INVALID && ghost_rc != SM_ERR_BUFFER_TOO_SMALL {
         return false
     }
-    let focus_counts: [u32] = std.slice.new<u32>(if tape.bool() { 3u64 } else { 1u64 }, 0u32)
+    let focus_counts: [u32] = std.slice.new<u32>(if tape.bool() { 4u64 } else { 1u64 }, 0u32)
     let focus_cues_rc = TestNative.test_focus_cues_decode(payload, mut focus_counts)
     if focus_cues_rc != SM_OK && focus_cues_rc != SM_ERR_INVALID
         && focus_cues_rc != SM_ERR_BUFFER_TOO_SMALL {
@@ -1472,9 +1473,16 @@ priv fn WireFuzz.native_decoders_trial(mut tape: std.Tape) -> bool needs { TestN
         // Valid FocusCues encoded payload must decode with SM_OK, and reject truncation/tail.
         let focus_motion: MotionPolicy = if tape.bool() { .Reduced } else { .Full }
         let focus_cues = WireFuzz.random_focus_cues(mut tape)
+        let expected_window_id: u32 = match focus_cues.border {
+            .Some(border) => border.window_id
+            .None => 0u32
+        }
         let focus_encoded = present_encode_focus_cues(focus_cues, focus_motion)
-        let focus_counts: [u32] = std.slice.new<u32>(3u64, 0u32)
+        let focus_counts: [u32] = std.slice.new<u32>(4u64, 0u32)
         if TestNative.test_focus_cues_decode(focus_encoded, mut focus_counts) != SM_OK {
+            return false
+        }
+        if focus_counts[3u64] != expected_window_id {
             return false
         }
         let focus_cut = tape.pick(focus_encoded.len())

@@ -128,21 +128,19 @@ priv fn focus_cues_with(
                     .Some((index, screen, rect)) => {
                         let display = all_displays[index]
                         let managed = runtime.scope.manages_selector(outputs.selector_for(display))
-                        let own_process = labs.focus_border
+                        let border_candidate = labs.focus_border
                             && managed
-                            && is_own_process(window.app.pid)
-                        let native_fullscreen = labs.focus_border
-                            && managed
-                            && !own_process
+                            && window.window_id != 0u32
+                            && !is_own_process(window.app.pid)
+                        let native_fullscreen = border_candidate
                             && Backend.confirms_native_fullscreen(window)
-                        let next_border: Option<UiFocusBorder> = if labs.focus_border
-                            && managed
-                            && !own_process
+                        let next_border: Option<UiFocusBorder> = if border_candidate
                             && !native_fullscreen
                             && focus_cues_eligible_border_frame(rect, screen)
                         {
                             .Some(UiFocusBorder {
                                 display_id: display.id.clone()
+                                window_id: window.window_id
                                 screen
                                 frame: rect
                             })

@@ -89,6 +89,10 @@ static inline bool sm_rect_contains_center(SmRect outer, SmRect inner) {
 }
 /* Current key NSWindow.windowNumber of Spaceman's own process (0 when none), thread-safe. */
 uint32_t sm_own_key_window_id(void);
+/* Current NSWindow.windowNumber of Spaceman's click-through focus border panel (0 when hidden),
+ * thread-safe. The border sits at its target window's layer (0..23) rather than
+ * SM_LAYER_CLICK_THROUGH (#1007), so WindowServer scans exclude it by (own PID, window ID). */
+uint32_t sm_focus_border_window_id(void);
 void sm_status_item_cancel_tracking(void);
 void sm_hud_cancel_menu_tracking(void);
 void sm_settings_cancel_tracking(void);

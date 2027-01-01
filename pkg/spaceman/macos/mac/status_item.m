@@ -8,6 +8,7 @@
  * contain strictly live `NSRunningApplication.localizedName` values.
  */
 #include "internal.h"
+#include "spaceman_mac_test.h"
 
 #include <math.h>
 
@@ -364,10 +365,20 @@ static void sm_status_draw_paused(SmPausedGlyphGeometry g, NSColor *ink) {
                                      yRadius:kSmPauseBarRadius] fill];
 }
 
+static NSFont *sm_status_label_font(void) {
+    return [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+}
+
+static NSFont *sm_status_numbers_font(void) {
+    CGFloat size = [NSFont menuBarFontOfSize:0.0].pointSize;
+    return [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular];
+}
+
 static NSArray<NSNumber *> *sm_status_measure_labels(NSArray<SmStatusLayout *> *layouts) {
+    NSDictionary *attrs = @{ NSFontAttributeName: sm_status_label_font() };
     NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:layouts.count];
     for (SmStatusLayout *layout in layouts) {
-        CGFloat w = ceil([layout.workspace sizeWithAttributes:nil].width);
+        CGFloat w = ceil([layout.workspace sizeWithAttributes:attrs].width);
         [widths addObject:@(w)];
     }
     return widths;
@@ -397,9 +408,10 @@ static void sm_status_draw_layouts(
 ) {
     [ink setStroke];
     [ink setFill];
+    NSFont *labelFont = sm_status_label_font();
     NSDictionary *textAttrs = explicitTextColor
-        ? @{ NSForegroundColorAttributeName: ink }
-        : nil;
+        ? @{ NSFontAttributeName: labelFont, NSForegroundColorAttributeName: ink }
+        : @{ NSFontAttributeName: labelFont };
     CGFloat x = kSmLayoutStartX;
     for (NSUInteger i = 0; i < layouts.count; i++) {
         SmStatusLayout *layout = layouts[i];
@@ -444,7 +456,9 @@ static void sm_status_draw_layouts(
             }
             [NSGraphicsContext restoreGraphicsState];
         }
-        [layout.workspace drawAtPoint:NSMakePoint(x + size.width + kSmLabelGap, 0.5)
+        CGFloat labelH = [layout.workspace sizeWithAttributes:textAttrs].height;
+        CGFloat labelY = round((kSmStatusImageHeight - labelH) * 0.5 * 2.0) * 0.5;
+        [layout.workspace drawAtPoint:NSMakePoint(x + size.width + kSmLabelGap, labelY)
                        withAttributes:textAttrs];
         x += size.width + kSmLabelGap + kSmLayoutGap + labelW;
     }
@@ -974,6 +988,7 @@ static BOOL sm_status_opt_str_equal(NSString *a, NSString *b) {
         } else {
             _button.alphaValue = kSmActiveAlpha;
             _button.image = nil;
+            _button.font = sm_status_numbers_font();
             _button.title = sm_status_format_numbers(snap.numbers);
         }
         _lastVisualKey = snap.visualKey;
@@ -1079,7 +1094,7 @@ int32_t spaceman_mac_status_item_apply(const uint8_t *payload, uint64_t payload_
     } else {
         numbersText = sm_status_format_numbers(snap.numbers);
         numbersAttrs = @{
-            NSFontAttributeName: [NSFont menuBarFontOfSize:0.0],
+            NSFontAttributeName: sm_status_numbers_font(),
             NSForegroundColorAttributeName: ink,
         };
         contentW = ceil([numbersText sizeWithAttributes:numbersAttrs].width);
@@ -1182,4 +1197,83 @@ NSView *sm_preview_build_status_item(const uint8_t *payload, size_t len, CGSize 
         initWithFrame:NSMakeRect(0.0, 0.0, size.width, size.height)];
     view.snapshot = snap;
     return view;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_status_label_widths(
+    uint32_t *out_info, uint64_t out_cap
+) {
+    if (![NSThread isMainThread]) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (out_info == NULL) {
+        return SM_ERR_INVALID;
+    }
+    if (out_cap < 6u) {
+        return SM_ERR_BUFFER_TOO_SMALL;
+    }
+    @autoreleasepool {
+        NSDictionary *labelAttrs = @{ NSFontAttributeName: sm_status_label_font() };
+        NSDictionary *numbersAttrs = @{ NSFontAttributeName: sm_status_numbers_font() };
+        NSArray<NSString *> *samples = @[
+            @"A", @"S", @"D", @"F", @"G", @"I", @"W",
+            @"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9",
+        ];
+
+        NSSize firstLabel = [samples[0] sizeWithAttributes:labelAttrs];
+        CGFloat labelW = ceil(firstLabel.width);
+        CGFloat numbersW = ceil([samples[0] sizeWithAttributes:numbersAttrs].width);
+        BOOL labelEqual = labelW > 0.0;
+        BOOL numbersEqual = numbersW > 0.0;
+        for (NSString *s in samples) {
+            if (ceil([s sizeWithAttributes:labelAttrs].width) != labelW) {
+                labelEqual = NO;
+            }
+            if (ceil([s sizeWithAttributes:numbersAttrs].width) != numbersW) {
+                numbersEqual = NO;
+            }
+        }
+
+        CGFloat labelTenW = ceil([@"10" sizeWithAttributes:labelAttrs].width);
+        CGFloat numbersTenW = ceil([@"10" sizeWithAttributes:numbersAttrs].width);
+        BOOL tenWider = (labelTenW > labelW) && (numbersTenW > numbersW);
+
+        NSArray<NSString *> *layoutSamples = @[ @"A", @"F", @"G", @"W", @"I" ];
+        CGFloat expectedLayoutW = -1.0;
+        BOOL layoutEqual = YES;
+        for (NSString *s in layoutSamples) {
+            SmStatusLayout *layout = [[SmStatusLayout alloc] init];
+            layout.workspace = s;
+            layout.portrait = NO;
+            NSArray<SmStatusLayout *> *one = @[ layout ];
+            NSArray<NSNumber *> *widths = sm_status_measure_labels(one);
+            CGFloat w = sm_status_layout_width(one, widths);
+            if (expectedLayoutW < 0.0) {
+                expectedLayoutW = w;
+            } else if (fabs(w - expectedLayoutW) > 1e-6) {
+                layoutEqual = NO;
+            }
+        }
+
+        uint32_t bits = 0u;
+        if (labelEqual) {
+            bits |= 1u;
+        }
+        if (numbersEqual) {
+            bits |= 2u;
+        }
+        if (tenWider) {
+            bits |= 4u;
+        }
+        if (layoutEqual && expectedLayoutW > 0.0) {
+            bits |= 8u;
+        }
+
+        out_info[0] = bits;
+        out_info[1] = (uint32_t)llround(labelW);
+        out_info[2] = (uint32_t)llround(labelTenW);
+        out_info[3] = (uint32_t)llround(numbersW);
+        out_info[4] = (uint32_t)llround(numbersTenW);
+        out_info[5] = (uint32_t)llround(firstLabel.height * 100.0);
+        return SM_OK;
+    }
 }

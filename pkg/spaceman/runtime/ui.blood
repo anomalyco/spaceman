@@ -329,10 +329,11 @@ impl std.Default for UiGhostDisplay {
     fn default() -> UiGhostDisplay { UiGhostDisplay {} }
 }
 
-/// Active-window highlight ring geometry for `[labs] focus_border` (#886).
+/// Active-window highlight ring geometry for `[labs] focus_border` (#886, #1007).
 @derive(Eq, Show)
 pub struct UiFocusBorder {
     pub display_id: str
+    pub window_id: u32
     pub screen: spaceman.Rect
     pub frame: spaceman.Rect
 }

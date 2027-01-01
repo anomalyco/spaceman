@@ -614,3 +614,17 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   window-based `focused` field, `workspace` / `display` can name a chosen empty workspace or the
   managed display under a focused pinned or unmanaged window. Listeners starting after Spaceman
   still call `spaceman ctl state` once for initial state.
+- **Behind-window focus border, instant snap, and fixed-width menu bar labels (`#1007`, `#1008`,
+  `#1004`):** `UiFocusBorder` and `SM_WIRE_FOCUS_CUES` carry the focused `window_id` (skipping
+  `0` / `kCGNullWindowID`), and `focus_overlay.m` draws the 2 pt ring strictly outside the window
+  (concentric 14 pt outer radius) on a non-floating `SmFocusBorderPanel` (unconstrained by
+  `constrainFrameRect:toScreen:`) ordered directly behind the target window via
+  `orderWindow:NSWindowBelow relativeTo:` at the target's `kCGWindowLayer` (queried via
+  `CGWindowListCreateDescriptionFromArray` without reading `kCGWindowName`, hidden if missing or
+  outside `0..<NSMainMenuWindowLevel`; inactive-display dim panels stay at `SM_LAYER_CLICK_THROUGH`).
+  The 0.14 s focus-border slide spring is removed so focus changes, moves, and resizes snap
+  immediately with zero display-link ticks while already visible, keeping only the 33 ms / 90 ms
+  reveal and leave alpha fades (snapped on Reduce Motion). `status_item.m` renders workspace labels
+  in 12 pt regular SF Mono (vertically centered in the 16 pt template image) and numbers-only mode
+  in monospaced menu-bar-sized system font so labels stay fixed-width across letters and digits.
+  No new `config.toml` keys are added.

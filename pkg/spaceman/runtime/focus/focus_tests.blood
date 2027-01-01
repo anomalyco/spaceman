@@ -1600,6 +1600,7 @@ test "focus: cues border and dim inactive displays track focused window across m
         let cues1 = focus_cues_with(mut runtime, outs, .Some(w1), .Some(w1), .None)
         assert cues1.border == .Some(UiFocusBorder {
             display_id: "main-id"
+            window_id: 10u32
             screen: test_rect(0, 0, 2560, 1440)
             frame: left
         })
@@ -1608,10 +1609,36 @@ test "focus: cues border and dim inactive displays track focused window across m
         let cues2 = focus_cues_with(mut runtime, outs, .Some(w2), .Some(w2), .None)
         assert cues2.border == .Some(UiFocusBorder {
             display_id: "sec-id"
+            window_id: 20u32
             screen: test_rect(2560, 0, 2560, 1440)
             frame: right
         })
         assert cues2.dimmed_displays == ["main-id"]
+    }
+}
+
+test "focus: cues border distinguishes identically-framed windows and skips null window id" {
+    provide { Backend.Memory } {
+        let w1 = test_window(10)
+        let w2 = test_window(20)
+        let w0 = test_window(0)
+        let shared = test_rect(16, 40, 1200, 900)
+        Backend.TestControl.set_frame(w1, shared)
+        Backend.TestControl.set_frame(w2, shared)
+        Backend.TestControl.set_frame(w0, shared)
+        let outs = FocusSuite.cues_single_output()
+        let runtime = test_runtime_with_config(test_parse_config(
+            "version = 1\n[labs]\nfocus_border = true\n",
+        ))
+
+        let cues1 = focus_cues_with(mut runtime, outs, .Some(w1), .Some(w1), .None)
+        let cues2 = focus_cues_with(mut runtime, outs, .Some(w2), .Some(w2), .None)
+        assert cues1.border.is_some()
+        assert cues2.border.is_some()
+        assert cues1.border != cues2.border
+
+        let cues0 = focus_cues_with(mut runtime, outs, .Some(w0), .Some(w0), .None)
+        assert cues0.border == .None
     }
 }
 

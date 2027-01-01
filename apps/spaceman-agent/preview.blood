@@ -593,6 +593,7 @@ priv fn build_preview_spec(name: str) -> Option<PreviewSpec> {
                 cues: spaceman.runtime.UiFocusCues {
                     border: .Some(spaceman.runtime.UiFocusBorder {
                         display_id: "studio-display-left"
+                        window_id: 0u32
                         screen: preview_rect(0, 0, 1280, 720)
                         frame: preview_rect(16, 40, 616, 664)
                     })
