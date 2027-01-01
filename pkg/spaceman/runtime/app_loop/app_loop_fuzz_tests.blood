@@ -119,6 +119,7 @@ priv fn AppLoopFuzz.push_state_control(
 priv fn AppLoopFuzz.sample_state() -> StateSnapshot {
     StateSnapshot {
         focused: .None
+        focused_workspace: .None
         displays: [
             StateSnapshot.Display {
                 id: "main"

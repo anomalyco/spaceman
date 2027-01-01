@@ -15,6 +15,14 @@ pub struct StateSnapshot.Focused {
     pub display: Option<str>
 }
 
+/// Focused visible managed `(workspace, display)` entry in `StateSnapshot`, populated even when
+/// that workspace is empty (`focused` is `null`).
+@derive(Eq, Show)
+pub struct StateSnapshot.FocusedWorkspace {
+    pub workspace: str
+    pub display: str
+}
+
 /// Visible display entry in `StateSnapshot`.
 @derive(Eq, Show)
 pub struct StateSnapshot.Display {
@@ -47,6 +55,7 @@ pub struct StateSnapshot.Workspace {
 @derive(Eq, Show)
 pub struct StateSnapshot {
     pub focused: Option<StateSnapshot.Focused>
+    pub focused_workspace: Option<StateSnapshot.FocusedWorkspace>
     pub displays: Vec<StateSnapshot.Display>
     pub workspaces: Vec<StateSnapshot.Workspace>
 }
@@ -76,6 +85,13 @@ pub fn StateSnapshot.to_json_str(snapshot: StateSnapshot, mode: str) -> str {
                 StateSnapshot.write_optional_str(mut w, "display", focused.display)
             }
             .None => w.field_null("focused")
+        }
+        match snapshot.focused_workspace {
+            .Some(focused_workspace) => w.field_object("focused_workspace") { w =>
+                w.field_str("workspace", focused_workspace.workspace)
+                w.field_str("display", focused_workspace.display)
+            }
+            .None => w.field_null("focused_workspace")
         }
         w.field_array("displays") { w =>
             for display in snapshot.displays {
@@ -232,16 +248,24 @@ priv fn runtime_state_snapshot(
     } else {
         effective
     }
+    let fresh_visible_workspace: Option<spaceman.WorkspaceId> = .None
     let focused: Option<StateSnapshot.Focused> = match origin {
         .Some(window) if !park_table_contains(runtime.parked, window)
             && focus_tracker_guarded_window(runtime.focus) != .Some(window) =>
         {
             let (workspace, display): (Option<str>, Option<str>) =
                 match runtime.workspaces.workspace_of_any(window) {
-                    .Some(ws) => (
-                        .Some(ws.to_str()),
-                        .Some(StateSnapshot.display_id_for(runtime, ws, visible_view, outputs)),
-                    )
+                    .Some(ws) => {
+                        if !stays_on_screen(runtime, window) {
+                            fresh_visible_workspace = .Some(
+                                visible_workspace_for_display(runtime, ws, visible_view, outputs),
+                            )
+                        }
+                        (
+                            .Some(ws.to_str()),
+                            .Some(StateSnapshot.display_id_for(runtime, ws, visible_view, outputs)),
+                        )
+                    }
                     .None => (.None, .None)
                 }
             .Some(StateSnapshot.Focused {
@@ -253,9 +277,31 @@ priv fn runtime_state_snapshot(
         }
         .Some(_) | .None => .None
     }
+    // Prefer a freshly reported managed window that does not stay on screen (neither pinned nor
+    // parking-exempt), mapped to its display's visible workspace so paused one-shot `ctl state`
+    // matches `focused.display` (and `focused.workspace` when visible; a restored window from a
+    // hidden workspace maps to the workspace still shown on its display). Otherwise reuse the
+    // in-memory focused visible workspace shared with `workspace_menu` and
+    // `anomaly.spaceman.workspace-changed` (zero extra AX or WindowServer IPC; displays outside
+    // `runtime.scope` resolve to `null` even when `focused` is populated).
+    let focused_workspace_id: Option<spaceman.WorkspaceId> = match fresh_visible_workspace {
+        .Some(ws) => .Some(ws)
+        .None => current_focused_visible_workspace(runtime, visible_view, outputs)
+    }
+    let focused_workspace: Option<StateSnapshot.FocusedWorkspace> = match focused_workspace_id {
+        .Some(ws) => match managed_visible_workspace_focus(runtime, visible_view, ws) {
+            .Some(entry) => .Some(StateSnapshot.FocusedWorkspace {
+                workspace: entry.workspace
+                display: entry.display
+            })
+            .None => .None
+        }
+        .None => .None
+    }
 
     StateSnapshot {
         focused: move focused
+        focused_workspace: move focused_workspace
         displays: move displays
         workspaces: move workspaces
     }

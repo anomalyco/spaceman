@@ -584,8 +584,9 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   before completing, and cleans up both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale
   staging directories (failing closed on unreadable or corrupt `updates/retained-recovery`).
 - **Read-only `spaceman ctl state` and `spaceman ctl subscribe` v1 (`#621`):** adds title-free,
-  document-free JSON v1 live state snapshots (`version`, `mode`, `focused`, `displays`,
-  `workspaces` including hidden and empty enabled workspaces) as a one-shot `ctl state` command and
+  document-free JSON v1 live state snapshots (`version`, `mode`, `focused`, `focused_workspace`,
+  `displays`, `workspaces` including hidden and empty enabled workspaces) as a one-shot `ctl state`
+  command and
   a newline-delimited `ctl subscribe` stream (Blood-only, zero `config.toml` changes, zero extra
   Accessibility IPC when no subscribers are connected). `Server` promotes `subscribe` connections
   into a separate bounded pool (`MAX_SUBSCRIBERS = 16`, `SUBSCRIBER_WRITE_TIMEOUT_MS = 5_000` only
@@ -595,7 +596,17 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   When `per_display_workspaces` is enabled, `(display, id)` uniquely identifies a workspace.
   Streamed focus and layout updates run live while `mode` is `"automatic"`; while paused,
   subscribers keep the last snapshot with `mode: "paused"` (one-shot `ctl state` still reads fresh
-  focus).
+  focus). `focused` stays `null` when no window is focused; the additive `focused_workspace` field
+  (`{ "workspace", "display" }` or `null`) reports the focused visible managed workspace even when
+  empty. For a freshly reported managed window that is neither pinned nor parking-exempt, it maps
+  that window's workspace to its display's visible workspace via `visible_workspace_for_display`
+  (so paused one-shot reads match `focused.display`, and `focused.workspace` when visible, while a
+  restored hidden-workspace window reports the workspace still shown on its display); otherwise
+  (empty workspaces, pinned/parking-exempt windows, and unmanaged windows) it shares in-memory
+  `current_focused_visible_workspace` and `managed_visible_workspace_focus` with `#1076` at zero
+  extra Accessibility or WindowServer IPC, returning `null` outside `runtime.scope`. Moving focus
+  between two empty visible workspaces therefore emits a new snapshot. Window titles remain
+  excluded.
 - **Distributed workspace-change notification v1 (`#1076`):** posts
   `anomaly.spaceman.workspace-changed` on `NSDistributedNotificationCenter` (current user login
   session only, `deliverImmediately:YES`, `object:nil`) for the release bundle, and
@@ -610,9 +621,10 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   `displays` (`[{ "id", "workspace" }]`, managed displays only, unlike `ctl state` which lists every
   display with a visible workspace), matching `ctl state` v1 IDs with zero window titles, document
   paths, window IDs, PIDs, display names, or bundle IDs. When multiple things change in one cycle,
-  `reason` precedence is `"switch"`, then `"displays"`, then `"focus"`. Unlike `ctl state`'s
-  window-based `focused` field, `workspace` / `display` can name a chosen empty workspace or the
-  managed display under a focused pinned or unmanaged window. Listeners starting after Spaceman
+  `reason` precedence is `"switch"`, then `"displays"`, then `"focus"`. Like `ctl state`'s
+  `focused_workspace` (and unlike its window-based `focused` field), `workspace` / `display` can
+  name a chosen empty workspace or the managed display under a focused pinned or unmanaged window.
+  Listeners starting after Spaceman
   still call `spaceman ctl state` once for initial state.
 - **Behind-window focus border, instant snap, and fixed-width menu bar labels (`#1007`, `#1008`,
   `#1004`):** `UiFocusBorder` and `SM_WIRE_FOCUS_CUES` carry the focused `window_id` (skipping

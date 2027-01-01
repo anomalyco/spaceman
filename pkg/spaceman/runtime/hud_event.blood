@@ -10,7 +10,8 @@ priv struct HudMenuSection {
 
 /// Resolves the currently focused visible workspace from in-memory focus tracking (live shown
 /// focus, including pinned/unmanaged windows, falling back to workspace focus history), with zero
-/// Accessibility IPC. Shared by `workspace_menu`, `status_layouts`, and `runtime_workspace_change_snapshot`.
+/// Accessibility IPC. Shared by `workspace_menu`, `status_layouts`, `runtime_workspace_change_snapshot`,
+/// and `runtime_state_snapshot`.
 priv fn current_focused_visible_workspace(
     runtime: WorkspaceRuntime,
     visible: [ResolvedWorkspace],

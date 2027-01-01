@@ -35,6 +35,10 @@ test "state_snapshot: to_json_str matches exact v1 schema and null fields" {
             workspace: .Some("2")
             display: .Some("main")
         })
+        focused_workspace: .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "2"
+            display: "main"
+        })
         displays: [
             StateSnapshot.Display {
                 id: "main"
@@ -62,7 +66,7 @@ test "state_snapshot: to_json_str matches exact v1 schema and null fields" {
     }
     let encoded = populated.to_json_str("automatic")
     assert !encoded.contains("\n")
-    assert encoded == "{\"version\":1,\"mode\":\"automatic\",\"focused\":{\"window_id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"workspace\":\"2\",\"display\":\"main\"},\"displays\":[{\"id\":\"main\",\"name\":\"Built-in Retina Display\",\"workspace\":\"2\",\"fullscreen_layout\":false}],\"workspaces\":[{\"id\":\"2\",\"display\":\"main\",\"visible\":true,\"fullscreen_layout\":false,\"windows\":[{\"id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"floating\":false,\"pinned\":false}]}]}"
+    assert encoded == "{\"version\":1,\"mode\":\"automatic\",\"focused\":{\"window_id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"workspace\":\"2\",\"display\":\"main\"},\"focused_workspace\":{\"workspace\":\"2\",\"display\":\"main\"},\"displays\":[{\"id\":\"main\",\"name\":\"Built-in Retina Display\",\"workspace\":\"2\",\"fullscreen_layout\":false}],\"workspaces\":[{\"id\":\"2\",\"display\":\"main\",\"visible\":true,\"fullscreen_layout\":false,\"windows\":[{\"id\":412,\"bundle_id\":\"com.mitchellh.ghostty\",\"floating\":false,\"pinned\":false}]}]}"
 
     let with_nulls = StateSnapshot {
         focused: .Some(StateSnapshot.Focused {
@@ -71,6 +75,7 @@ test "state_snapshot: to_json_str matches exact v1 schema and null fields" {
             workspace: .None
             display: .None
         })
+        focused_workspace: .None
         displays: []
         workspaces: [
             StateSnapshot.Workspace {
@@ -90,15 +95,28 @@ test "state_snapshot: to_json_str matches exact v1 schema and null fields" {
         ]
     }
     assert with_nulls.to_json_str("paused")
-        == "{\"version\":1,\"mode\":\"paused\",\"focused\":{\"window_id\":9,\"bundle_id\":null,\"workspace\":null,\"display\":null},\"displays\":[],\"workspaces\":[{\"id\":\"A\",\"display\":\"secondary\",\"visible\":false,\"fullscreen_layout\":true,\"windows\":[{\"id\":9,\"bundle_id\":null,\"floating\":true,\"pinned\":true}]}]}"
+        == "{\"version\":1,\"mode\":\"paused\",\"focused\":{\"window_id\":9,\"bundle_id\":null,\"workspace\":null,\"display\":null},\"focused_workspace\":null,\"displays\":[],\"workspaces\":[{\"id\":\"A\",\"display\":\"secondary\",\"visible\":false,\"fullscreen_layout\":true,\"windows\":[{\"id\":9,\"bundle_id\":null,\"floating\":true,\"pinned\":true}]}]}"
+
+    let empty_focused = StateSnapshot {
+        focused: .None
+        focused_workspace: .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "2"
+            display: "secondary"
+        })
+        displays: []
+        workspaces: []
+    }
+    assert empty_focused.to_json_str("automatic")
+        == "{\"version\":1,\"mode\":\"automatic\",\"focused\":null,\"focused_workspace\":{\"workspace\":\"2\",\"display\":\"secondary\"},\"displays\":[],\"workspaces\":[]}"
 
     let unfocused = StateSnapshot {
         focused: .None
+        focused_workspace: .None
         displays: []
         workspaces: []
     }
     assert unfocused.to_json_str("restoring")
-        == "{\"version\":1,\"mode\":\"restoring\",\"focused\":null,\"displays\":[],\"workspaces\":[]}"
+        == "{\"version\":1,\"mode\":\"restoring\",\"focused\":null,\"focused_workspace\":null,\"displays\":[],\"workspaces\":[]}"
 }
 
 test "state_snapshot: covers multi-display, hidden, empty, float, pin, monocle, and privacy" {
@@ -205,6 +223,10 @@ test "state_snapshot: covers multi-display, hidden, empty, float, pin, monocle, 
             workspace: .Some("1")
             display: .Some(main_id.clone())
         })
+        assert initial.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "1"
+            display: main_id.clone()
+        })
 
         // All 10 default enabled workspaces are present, including empty ones.
         assert initial.workspaces.len() == 10
@@ -272,6 +294,10 @@ test "state_snapshot: covers multi-display, hidden, empty, float, pin, monocle, 
             return
         }
         assert after_switch.focused.is_none()
+        assert after_switch.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "2"
+            display: main_id.clone()
+        })
         assert after_switch.displays[0].workspace == "2"
         assert !after_switch.displays[0].fullscreen_layout
 
@@ -301,5 +327,260 @@ test "state_snapshot: covers multi-display, hidden, empty, float, pin, monocle, 
             return
         }
         assert while_parked_focused.focused.is_none()
+        assert while_parked_focused.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "2"
+            display: main_id.clone()
+        })
+    }
+}
+
+test "state_snapshot: focused_workspace tracks empty workspaces, per-display pools, fresh focus, and scope" {
+    provide { Backend.Memory } {
+        let outputs = test_outputs()
+        let main_id = outputs.displays()[0].id.clone()
+        let secondary_id = outputs.displays()[1].id.clone()
+        let main_frame = outputs.displays()[0].frame
+        let secondary_frame = outputs.displays()[1].frame
+
+        // Before any focus or workspace switch, both `focused` and `focused_workspace` are null.
+        let runtime = test_runtime()
+        let .Some(boot) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert boot.focused.is_none()
+        assert boot.focused_workspace.is_none()
+
+        // Moving between two already-visible empty workspaces keeps `focused` null while changing
+        // `focused_workspace` and the serialized JSON line (so `ctl subscribe` emits an update).
+        assert test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(1) },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(on_main) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert on_main.focused.is_none()
+        assert on_main.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "1"
+            display: main_id.clone()
+        })
+
+        assert test_run_action(
+            mut runtime,
+            .SwitchWorkspace { workspace: test_ws(6) },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(on_secondary) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert on_secondary.focused.is_none()
+        assert on_secondary.displays == on_main.displays
+        assert on_secondary.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "6"
+            display: secondary_id.clone()
+        })
+        assert on_secondary.to_json_str("automatic") != on_main.to_json_str("automatic")
+
+        // A display outside `runtime.scope` resolves to `focused_workspace: null`, matching #1076.
+        runtime.scope = .Main
+        let .Some(unmanaged) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert unmanaged.focused_workspace.is_none()
+        runtime.scope = .Both
+
+        assert test_run_action(
+            mut runtime,
+            .SwitchTarget { workspace: test_ws(1), target: .None, origin: .Control },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(back_main) = StateSuite.execute_state(mut runtime, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert back_main.focused.is_none()
+        assert back_main.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "1"
+            display: main_id.clone()
+        })
+
+        // With `per_display_workspaces = true`, both displays can show empty workspace "1" and
+        // `focused_workspace.display` distinguishes them.
+        let per_display_config = test_parse_config(
+            "version = 1\n[settings]\nper_display_workspaces = true\n",
+        )
+        let per_display = test_runtime_with_config(move per_display_config)
+        per_display.note_outputs(outputs)
+        let .Some(secondary_one) = spaceman.WorkspaceId.for_pool(1, 1) else {
+            assert false
+            return
+        }
+        assert test_run_action(
+            mut per_display,
+            .SwitchTarget { workspace: test_ws(1), target: .None, origin: .Direct },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(pd_main) = StateSuite.execute_state(mut per_display, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert pd_main.focused.is_none()
+        assert pd_main.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "1"
+            display: main_id.clone()
+        })
+        assert test_run_action(
+            mut per_display,
+            .SwitchTarget { workspace: secondary_one, target: .None, origin: .Direct },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(pd_secondary) = StateSuite.execute_state(mut per_display, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert pd_secondary.focused.is_none()
+        assert pd_secondary.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "1"
+            display: secondary_id.clone()
+        })
+        assert pd_secondary.to_json_str("automatic") != pd_main.to_json_str("automatic")
+
+        // One-shot `ctl state` (for example while paused) keeps `focused_workspace` in sync with a
+        // freshly focused visible non-pinned managed window, while a pinned window reports the
+        // visible workspace on its display rather than its hidden home workspace.
+        Backend.TestControl.reset_state()
+        let app_a = test_app(31)
+        let app_b = test_app(32)
+        let pinned = test_window_for(app_a, 301u32)
+        let sec_first = test_window_for(app_b, 302u32)
+        let sec_second = test_window_for(app_b, 303u32)
+        let pinned_frame = test_rect(main_frame.x + 20, main_frame.y + 20, 400, 300)
+        let sec_frame_a = test_rect(secondary_frame.x + 20, secondary_frame.y + 20, 400, 300)
+        let sec_frame_b = test_rect(secondary_frame.x + 440, secondary_frame.y + 20, 400, 300)
+        Backend.TestControl.set_frame(pinned, pinned_frame)
+        Backend.TestControl.set_frame(sec_first, sec_frame_a)
+        Backend.TestControl.set_frame(sec_second, sec_frame_b)
+        Backend.TestControl.set_focused(.Some(pinned))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        let fresh_rt = test_runtime()
+        fresh_rt.note_outputs(outputs)
+        test_bind(mut fresh_rt, test_ws(1), pinned)
+        test_bind(mut fresh_rt, test_ws(6), sec_first)
+        test_bind(mut fresh_rt, test_ws(6), sec_second)
+        assert test_run_action(mut fresh_rt, .TogglePin, outputs.clone()) is .Ok(_)
+        assert test_run_action(
+            mut fresh_rt,
+            .SwitchWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(with_pin) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert with_pin.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "2"
+            display: main_id.clone()
+        })
+
+        // Switch main to empty workspace 3 while `sec_first` holds focus, then move macOS focus to
+        // `sec_second` without running a worker cycle: `focused_workspace` follows `focused` to 6.
+        Backend.TestControl.set_focused(.Some(sec_first))
+        Backend.TestControl.set_frontmost(.Some(app_b))
+        assert test_run_action(
+            mut fresh_rt,
+            .SwitchWorkspace { workspace: test_ws(3) },
+            outputs.clone(),
+        ) is .Ok(_)
+        let .Some(empty_three) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert empty_three.focused.is_none()
+        assert empty_three.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "3"
+            display: main_id.clone()
+        })
+
+        Backend.TestControl.set_focused(.Some(sec_second))
+        let .Some(paused_fresh) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert paused_fresh.focused == .Some(StateSnapshot.Focused {
+            window_id: 303u32
+            bundle_id: .None
+            workspace: .Some("6")
+            display: .Some(secondary_id.clone())
+        })
+        assert paused_fresh.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "6"
+            display: secondary_id.clone()
+        })
+
+        // Paused restored-from-hidden window: `hidden_main` belongs to hidden workspace 1 on main
+        // (unparked, as after `.RestoreAll`) while main still shows workspace 3 and in-memory
+        // history points at workspace 6 on secondary. `focused_workspace` maps to main's visible
+        // workspace 3 (matching `focused.display`), and returns null when main is outside scope.
+        let hidden_main = test_window_for(app_a, 304u32)
+        Backend.TestControl.set_frame(hidden_main, pinned_frame)
+        test_bind(mut fresh_rt, test_ws(1), hidden_main)
+        record_focused_workspace(mut fresh_rt, test_ws(6))
+        Backend.TestControl.set_focused(.Some(hidden_main))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        let .Some(restored_hidden) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert restored_hidden.focused == .Some(StateSnapshot.Focused {
+            window_id: 304u32
+            bundle_id: .None
+            workspace: .Some("1")
+            display: .Some(main_id.clone())
+        })
+        assert restored_hidden.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "3"
+            display: main_id.clone()
+        })
+        fresh_rt.scope = .Secondary
+        let .Some(restored_out_of_scope) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert restored_out_of_scope.focused.is_some()
+        assert restored_out_of_scope.focused_workspace.is_none()
+        fresh_rt.scope = .Both
+
+        // Unguarded pinned window whose home workspace 1 is still visible on main while shown
+        // focus tracks it on secondary workspace 6: `!stays_on_screen` keeps `focused_workspace`
+        // on ("6", secondary) instead of its home ("1", main).
+        assert test_run_action(
+            mut fresh_rt,
+            .SwitchWorkspace { workspace: test_ws(1) },
+            outputs.clone(),
+        ) is .Ok(_)
+        focus_tracker_clear_guard(mut fresh_rt.focus)
+        focus_tracker_set_empty_choice(mut fresh_rt.focus, .None)
+        focus_tracker_note_shown_focus(mut fresh_rt.focus, pinned, test_ws(6))
+        Backend.TestControl.set_focused(.Some(pinned))
+        Backend.TestControl.set_frontmost(.Some(app_a))
+        let .Some(pinned_on_sec) = StateSuite.execute_state(mut fresh_rt, .Some(outputs.clone())) else {
+            assert false
+            return
+        }
+        assert pinned_on_sec.focused == .Some(StateSnapshot.Focused {
+            window_id: 301u32
+            bundle_id: .None
+            workspace: .Some("1")
+            display: .Some(main_id.clone())
+        })
+        assert pinned_on_sec.focused_workspace == .Some(StateSnapshot.FocusedWorkspace {
+            workspace: "6"
+            display: secondary_id.clone()
+        })
     }
 }
