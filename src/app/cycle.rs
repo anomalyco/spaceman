@@ -103,6 +103,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             self.reclaim_from_sibling(reported, &visible);
         }
+        self.note_closed_focus(server_snapshot.as_ref());
         let mut suppressed = self.focus.holds_back(
             self.backend.now(),
             focused.as_ref(),

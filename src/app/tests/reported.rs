@@ -10,6 +10,7 @@ mod chrome_extension_popup;
 mod chrome_profile_menu;
 mod close_all_frontmost;
 mod closed_aux_window_sibling;
+mod closed_last_window_focus;
 mod closed_resident_float;
 mod config_removed_named;
 mod config_same_display_alias;
