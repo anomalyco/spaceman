@@ -8,7 +8,7 @@ Package {
     entry: "spaceman_dev.main"
     caps: [.Env, .Fs, .Stdio, .Process, .Clock, .Random]
     deps: [
-        // Only pure `release.is_version` is called; Blood v0.0.26 requires granting the dep's declared caps.
+        // Only pure `release.is_version` is called; Blood v0.0.27 requires granting the dep's declared caps.
         Dep { name: "release", caps: [.Clock, .Fs, .Process, .Random] }
         Dep { name: "toml", source: .Blood }
         Dep { name: "regex", source: .Blood }

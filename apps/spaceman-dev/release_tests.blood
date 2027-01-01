@@ -1,0 +1,564 @@
+/// Deterministic negative and positive tests for `scripts/check.sh`, `scripts/lib.sh`, and
+/// `scripts/validate-release.sh` (mode validation, release env, and ZIP listing safety).
+namespace spaceman_dev
+
+priv const RELEASE_TEST_TIMEOUT_NS: u64 = 10_000_000_000
+priv const RELEASE_LIB_ENV_SCRIPT: str =
+    ". \"\x241\" && spaceman_validate_release_env \"\x242\""
+priv const RELEASE_LIB_INT_SCRIPT: str =
+    ". \"\x241\" && spaceman_is_positive_int \"\x242\""
+priv const RELEASE_LIB_ZIP_SCRIPT: str =
+    ". \"\x241\" && spaceman_validate_zip_listing \"\x242\" \"\x243\""
+priv const RELEASE_HAS_UNZIP_SCRIPT: str =
+    "command -v unzip >/dev/null 2>&1"
+priv const RELEASE_DIR_EMPTY_SCRIPT: str =
+    "test -z \"\x24(find \"\x241\" -mindepth 1 -print)\""
+
+@derive(Copy, Eq)
+priv enum ZipEntryKind {
+    RegularFile
+    Symlink
+}
+
+priv struct ReleaseCommandResult {
+    priv code: i32
+    priv stdout: str
+    priv stderr: str
+}
+
+priv struct BadZipCase {
+    priv file_name: str
+    priv member_name: str
+    priv payload: str
+    priv kind: ZipEntryKind
+    priv expected_reason: str
+}
+
+priv fn find_release_repo_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for candidate in [".", "..", "../.."] {
+        let probe = std.path.join(candidate, "scripts/validate-release.sh")
+        if std.sys.Fs.exists(probe)? {
+            return candidate.clone()
+        }
+    }
+    fail std.sys.io(.NotFound, "could not locate repository root containing scripts/validate-release.sh")
+}
+
+priv fn base_release_env(tmp_dir: str) -> Vec<str> {
+    let env = Vec.with_capacity<str>(8)
+    env.push("PATH=/usr/bin:/bin")
+    env.push("LC_ALL=C")
+    env.push("TMPDIR=$tmp_dir")
+    env
+}
+
+priv fn run_release_command(
+    program: str,
+    args: [str],
+    move env: Vec<str>,
+) -> ReleaseCommandResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let command_args = Vec.with_capacity<str>(args.len())
+    for arg in args {
+        command_args.push(arg.clone())
+    }
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: command_args,
+        cwd: "",
+        env: .Some(move env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: RELEASE_TEST_TIMEOUT_NS,
+    }
+    let output = std.sys.run_bytes(command, 0)?
+    if output.truncated {
+        fail std.sys.io(.Invalid, "release test command output truncated")
+    }
+    ReleaseCommandResult {
+        code: exit_to_code(output.status),
+        stdout: std.text.from_utf8_lossy(output.stdout.view_of()),
+        stderr: std.text.from_utf8_lossy(output.stderr.view_of()),
+    }
+}
+
+priv fn run_lib_env_check(
+    lib_path: str,
+    target: str,
+    tmp_dir: str,
+    extra_env: [str],
+) -> ReleaseCommandResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let env = base_release_env(tmp_dir)
+    for entry in extra_env {
+        env.push(entry.clone())
+    }
+    let args = ["-c", RELEASE_LIB_ENV_SCRIPT.clone(), "_", lib_path.clone(), target.clone()]
+    run_release_command("/bin/sh", args, move env)?
+}
+
+priv fn run_lib_positive_int(
+    lib_path: str,
+    value: str,
+    tmp_dir: str,
+) -> i32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let env = base_release_env(tmp_dir)
+    let args = ["-c", RELEASE_LIB_INT_SCRIPT.clone(), "_", lib_path.clone(), value.clone()]
+    let result = run_release_command("/bin/sh", args, move env)?
+    result.code
+}
+
+priv fn run_validate_metadata(
+    script_path: str,
+    tmp_dir: str,
+    extra_env: [str],
+) -> ReleaseCommandResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let env = base_release_env(tmp_dir)
+    for entry in extra_env {
+        env.push(entry.clone())
+    }
+    let args = [script_path.clone(), "--metadata-only"]
+    run_release_command("/bin/sh", args, move env)?
+}
+
+priv fn zip_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+priv fn append_le_u16(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8) & 0xffu32).to_u8())
+}
+
+priv fn append_le_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8) & 0xffu32).to_u8())
+    out.push(((value >> 16) & 0xffu32).to_u8())
+    out.push(((value >> 24) & 0xffu32).to_u8())
+}
+
+priv fn append_bytes(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// Builds a single-entry uncompressed (STORE, method 0) ZIP archive with a real IEEE CRC-32.
+priv fn build_stored_zip(name: str, payload: str, kind: ZipEntryKind) -> Vec<u8> {
+    let name_bytes: [u8] = name
+    let payload_bytes: [u8] = payload
+    let name_len = name_bytes.len().to_u32()
+    let payload_len = payload_bytes.len().to_u32()
+    let crc = zip_crc32(payload_bytes)
+    // Unix mode shifted into the upper 16 bits: 0o100644 (0x81a4) or 0o120777 (0xa1ff).
+    let external_attr: u32 = match kind {
+        .RegularFile => 0x81a40000u32
+        .Symlink => 0xa1ff0000u32
+    }
+    let out = Vec.with_capacity<u8>(98 + name_bytes.len() * 2 + payload_bytes.len())
+
+    // Local file header.
+    append_le_u32(mut out, 0x04034b50u32)
+    append_le_u16(mut out, 20u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u32(mut out, crc)
+    append_le_u32(mut out, payload_len)
+    append_le_u32(mut out, payload_len)
+    append_le_u16(mut out, name_len)
+    append_le_u16(mut out, 0u32)
+    append_bytes(mut out, name_bytes)
+    append_bytes(mut out, payload_bytes)
+
+    let central_offset = out.len().to_u32()
+
+    // Central directory file header (version made by 0x031e = Unix, 3.0).
+    append_le_u32(mut out, 0x02014b50u32)
+    append_le_u16(mut out, 0x031eu32)
+    append_le_u16(mut out, 20u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u32(mut out, crc)
+    append_le_u32(mut out, payload_len)
+    append_le_u32(mut out, payload_len)
+    append_le_u16(mut out, name_len)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u32(mut out, external_attr)
+    append_le_u32(mut out, 0u32)
+    append_bytes(mut out, name_bytes)
+
+    let central_size = out.len().to_u32() - central_offset
+
+    // End of central directory record.
+    append_le_u32(mut out, 0x06054b50u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 0u32)
+    append_le_u16(mut out, 1u32)
+    append_le_u16(mut out, 1u32)
+    append_le_u32(mut out, central_size)
+    append_le_u32(mut out, central_offset)
+    append_le_u16(mut out, 0u32)
+    out
+}
+
+test "check.sh rejects unknown mode before locating Blood" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-check-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = find_release_repo_root()?
+        let check_script = std.path.join(root, "scripts/check.sh")
+
+        let env = base_release_env(tmp.path())
+        env.push("BLOOD_BIN=/nonexistent/blood")
+        let result = run_release_command("/bin/bash", [check_script.clone(), "bogus-mode"], move env)?
+        assert result.code == 2
+        assert result.stderr.contains("unknown mode: bogus-mode")
+        assert !result.stderr.contains("BLOOD_BIN")
+    }
+}
+
+test "lib.sh and validate-release.sh enforce release env pairing, SemVer, and build numbers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-release-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = tmp.path()
+        let root = find_release_repo_root()?
+        let lib_path = std.path.join(root, "scripts/lib.sh")
+        let validate_path = std.path.join(root, "scripts/validate-release.sh")
+
+        // Positive integer helper (used for both CFBundleVersion and SPACEMAN_BUILD_NUMBER).
+        for good_int in ["1", "10", "471"] {
+            assert run_lib_positive_int(lib_path, good_int, tmp_dir)? == 0
+        }
+        for bad_int in ["", "0", "00", "01", "-1", "+1", "abc", "1a", " 1", "1\n"] {
+            assert run_lib_positive_int(lib_path, bad_int, tmp_dir)? != 0
+        }
+
+        // Valid release environments.
+        let empty: Vec<str> = []
+        assert run_lib_env_check(lib_path, "release", tmp_dir, empty.view_of())?.code == 0
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_RELEASE_UNSIGNED=1"])?.code == 0
+        assert run_lib_env_check(lib_path, "dev", tmp_dir, empty.view_of())?.code == 0
+        assert run_lib_env_check(lib_path, "previews", tmp_dir, empty.view_of())?.code == 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1"],
+        )?.code == 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            [
+                "SPACEMAN_RELEASE_CHANNEL=stable",
+                "SPACEMAN_RELEASE_VERSION=1.2.3",
+                "SPACEMAN_BUILD_NUMBER=471",
+            ],
+        )?.code == 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            [
+                "SPACEMAN_RELEASE_CHANNEL=dev",
+                "SPACEMAN_RELEASE_VERSION=0.0.0-check.1",
+                "SPACEMAN_BUILD_NUMBER=1",
+            ],
+        )?.code == 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_RELEASE_VERSION=9007199254740991.0.0-01a"],
+        )?.code == 0
+
+        // Missing or partial pairing.
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_RELEASE_CHANNEL=beta"])?.code != 0
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_RELEASE_VERSION=0.4.0-beta.1"])?.code != 0
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_BUILD_NUMBER=1"])?.code != 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_BUILD_NUMBER=1"],
+        )?.code != 0
+        assert run_lib_env_check(
+            lib_path,
+            "release",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_VERSION=0.4.0-beta.1", "SPACEMAN_BUILD_NUMBER=1"],
+        )?.code != 0
+
+        // Refused for dev and previews builds, and invalid SPACEMAN_RELEASE_UNSIGNED.
+        assert run_lib_env_check(
+            lib_path,
+            "dev",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1"],
+        )?.code != 0
+        assert run_lib_env_check(
+            lib_path,
+            "previews",
+            tmp_dir,
+            ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1"],
+        )?.code != 0
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_RELEASE_UNSIGNED=0"])?.code != 0
+        assert run_lib_env_check(lib_path, "release", tmp_dir, ["SPACEMAN_RELEASE_UNSIGNED=true"])?.code != 0
+
+        // Invalid channels.
+        for bad_channel in ["check", "nightly", "BETA"] {
+            assert run_lib_env_check(
+                lib_path,
+                "release",
+                tmp_dir,
+                ["SPACEMAN_RELEASE_CHANNEL=$bad_channel", "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1"],
+            )?.code != 0
+        }
+
+        // Invalid SemVer 2.0.0 versions (including +build, leading zeros, and > MAX_SAFE_INTEGER).
+        let oversized: str = "1.0.0-"
+        for _ in 0..123u64 {
+            oversized.push("a")
+        }
+        assert oversized.len() == 129
+        for bad_version in [
+            "invalid",
+            "v0.4.0",
+            "0.4",
+            "0.4.0.1",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3+build",
+            "1.2.3-",
+            "1.2.3-01",
+            "1.2.3-a.",
+            "1.2.3-.a",
+            "1.2.3-a..b",
+            "9007199254740992.0.0",
+            "1.2.3-9007199254740992",
+            "1.2.3\n",
+            oversized.clone(),
+        ] {
+            assert run_lib_env_check(
+                lib_path,
+                "release",
+                tmp_dir,
+                ["SPACEMAN_RELEASE_CHANNEL=beta", "SPACEMAN_RELEASE_VERSION=$bad_version"],
+            )?.code != 0
+        }
+
+        // Invalid SPACEMAN_BUILD_NUMBER values (0 and leading zeros rejected).
+        for bad_build in ["0", "00", "01", "-1", "abc"] {
+            assert run_lib_env_check(
+                lib_path,
+                "release",
+                tmp_dir,
+                [
+                    "SPACEMAN_RELEASE_CHANNEL=beta",
+                    "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1",
+                    "SPACEMAN_BUILD_NUMBER=$bad_build",
+                ],
+            )?.code != 0
+        }
+
+        // validate-release.sh CLI usage and early env validation (runs before plutil on all OSes).
+        let usage_result = run_release_command("/bin/sh", [validate_path.clone()], base_release_env(tmp_dir))?
+        assert usage_result.code == 2
+
+        let partial_meta = run_validate_metadata(validate_path, tmp_dir, ["SPACEMAN_RELEASE_CHANNEL=beta"])?
+        assert partial_meta.code != 0
+        assert partial_meta.stderr.contains("SPACEMAN_RELEASE_VERSION")
+
+        let leading_zero_meta = run_validate_metadata(
+            validate_path,
+            tmp_dir,
+            [
+                "SPACEMAN_RELEASE_CHANNEL=beta",
+                "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1",
+                "SPACEMAN_BUILD_NUMBER=01",
+            ],
+        )?
+        assert leading_zero_meta.code != 0
+        assert leading_zero_meta.stderr.contains("SPACEMAN_BUILD_NUMBER")
+
+        if std.os.target() is .MacOs {
+            let ok_unstamped = run_validate_metadata(validate_path, tmp_dir, empty.view_of())?
+            assert ok_unstamped.code == 0
+            assert ok_unstamped.stdout.contains("Metadata valid:")
+
+            let ok_stamped = run_validate_metadata(
+                validate_path,
+                tmp_dir,
+                [
+                    "SPACEMAN_RELEASE_CHANNEL=beta",
+                    "SPACEMAN_RELEASE_VERSION=0.4.0-beta.1",
+                    "SPACEMAN_BUILD_NUMBER=471",
+                ],
+            )?
+            assert ok_stamped.code == 0
+            assert ok_stamped.stdout.contains("Metadata valid:")
+        }
+    }
+}
+
+test "validate-release.sh rejects traversal, absolute, outside, and symlink ZIP entries" {
+    assert zip_crc32("123456789") == 0xcbf43926u32
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-release-zip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = tmp.path()
+
+        let has_unzip = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_HAS_UNZIP_SCRIPT.clone()],
+            base_release_env(tmp_dir),
+        )?
+        assert has_unzip.code == 0
+
+        let root = find_release_repo_root()?
+        let lib_path = std.path.join(root, "scripts/lib.sh")
+        let validate_path = std.path.join(root, "scripts/validate-release.sh")
+        let dummy_bundle = std.path.join(tmp_dir, "Spaceman.app")
+        let script_tmp = std.path.join(tmp_dir, "script-tmp")
+        std.sys.Fs.make_dir_all(dummy_bundle)?
+        std.sys.Fs.make_dir_all(script_tmp)?
+
+        let bad_cases = [
+            BadZipCase {
+                file_name: "nested-dotdot.zip",
+                member_name: "Spaceman.app/../../evil",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "..",
+            },
+            BadZipCase {
+                file_name: "leading-dotdot.zip",
+                member_name: "../evil",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "..",
+            },
+            BadZipCase {
+                file_name: "bare-dotdot.zip",
+                member_name: "..",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "..",
+            },
+            BadZipCase {
+                file_name: "abs.zip",
+                member_name: "/abs/evil",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "absolute",
+            },
+            BadZipCase {
+                file_name: "outside.zip",
+                member_name: "Other.app/Contents/Info.plist",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "outside Spaceman.app",
+            },
+            BadZipCase {
+                file_name: "trailing-dotdot.zip",
+                member_name: "Spaceman.app/..",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "..",
+            },
+            BadZipCase {
+                file_name: "backslash.zip",
+                member_name: "Spaceman.app/..\\..\\evil",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "backslash",
+            },
+            BadZipCase {
+                file_name: "bare-app-file.zip",
+                member_name: "Spaceman.app",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "outside Spaceman.app",
+            },
+            BadZipCase {
+                file_name: "dot-segment.zip",
+                member_name: "Spaceman.app/./Contents/Info.plist",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "non-canonical",
+            },
+            BadZipCase {
+                file_name: "double-slash.zip",
+                member_name: "Spaceman.app//Contents/Info.plist",
+                payload: "x",
+                kind: .RegularFile,
+                expected_reason: "non-canonical",
+            },
+            BadZipCase {
+                file_name: "symlink.zip",
+                member_name: "Spaceman.app/Contents/link",
+                payload: "Info.plist",
+                kind: .Symlink,
+                expected_reason: "symlink",
+            },
+        ]
+        for entry in bad_cases {
+            let zip_path = std.path.join(tmp_dir, entry.file_name)
+            let archive = build_stored_zip(entry.member_name, entry.payload, entry.kind)
+            std.sys.Fs.write(zip_path, archive)?
+
+            let env = base_release_env(script_tmp)
+            env.push("SPACEMAN_RELEASE_ARCH=arm64")
+            // Poison Info-ZIP env vars to verify scripts/lib.sh clears them before listing.
+            env.push("ZIPINFO=-1")
+            env.push("UNZIP=-j")
+            let result = run_release_command(
+                "/bin/sh",
+                [validate_path.clone(), dummy_bundle.clone(), zip_path.clone()],
+                move env,
+            )?
+            assert result.code != 0
+            assert result.stderr.contains(entry.expected_reason)
+        }
+
+        // EXIT trap must remove every temporary working directory on rejected runs.
+        let empty_check = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_DIR_EMPTY_SCRIPT.clone(), "_", script_tmp.clone()],
+            base_release_env(tmp_dir),
+        )?
+        assert empty_check.code == 0
+
+        // Clean single-entry archive passes the shared ZIP listing gate.
+        let clean_zip = std.path.join(tmp_dir, "clean.zip")
+        let clean_listing = std.path.join(tmp_dir, "clean.txt")
+        let clean_bytes = build_stored_zip("Spaceman.app/Contents/Info.plist", "plist\n", .RegularFile)
+        std.sys.Fs.write(clean_zip, clean_bytes)?
+        let clean_result = run_release_command(
+            "/bin/sh",
+            ["-c", RELEASE_LIB_ZIP_SCRIPT.clone(), "_", lib_path.clone(), clean_zip.clone(), clean_listing.clone()],
+            base_release_env(tmp_dir),
+        )?
+        assert clean_result.code == 0
+        assert std.sys.Fs.read_text(clean_listing)? == "Spaceman.app/Contents/Info.plist\n"
+    }
+}
